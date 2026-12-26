@@ -489,10 +489,13 @@ export class UnheardAnswers {
   #heard: Utterance[] = [];
   /** By the turn of hers. */
   #corrections = new Map<object, Correction>();
+  /** When she was last given one, also if they have heard that by now. */
+  newestAt = 0;
 
   /** The parts of one that is kept out are told apart by nothing, and a question is one thing. */
   sent(id: string | undefined, answer: UnheardAnswer): void {
     answer.sentAt ??= Date.now();
+    this.newestAt = Math.max(this.newestAt, answer.sentAt);
     answer.sentAs = id;
     const { about, sources, isQuestion, isPassing, notesToHer } = answer;
     const isWhole = isPassing || isQuestion || sources === "kept-out";
@@ -825,6 +828,7 @@ export class UnheardAnswers {
   carried(): UnheardAnswers {
     const next = new UnheardAnswers();
     next.#corrections = this.#corrections;
+    next.newestAt = this.newestAt;
     const copies = new Map<UnheardAnswer, UnheardAnswer>();
     for (const answer of this.#answers) {
       if (answer.isPassing) continue;
@@ -865,6 +869,8 @@ export class UnheardAnswers {
   static restored(answers: readonly StoredAnswer[]): UnheardAnswers {
     const next = new UnheardAnswers();
     for (const answer of answers) next.follow(answer, -Infinity);
+    // What else she was given until then is not known here.
+    next.newestAt = Date.now();
     return next;
   }
 

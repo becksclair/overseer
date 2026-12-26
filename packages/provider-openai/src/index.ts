@@ -1741,6 +1741,20 @@ const isCueDue = (answer: UnheardAnswer) =>
   !answer.isForHer &&
   noteDue(answer) === "soon";
 
+/** What a note says of one that is open rests on these. */
+type OpenAnswer = Pick<
+  UnheardAnswer,
+  | "isForHer"
+  | "isUnclear"
+  | "isLikelyTold"
+  | "doubtful"
+  | "toldInPart"
+  | "isFresh"
+  | "wanted"
+  | "request"
+  | "sentAt"
+>;
+
 /** She has probably told it, or may have. */
 const isPerhapsTold = (answer: UnheardAnswer) => answer.isLikelyTold === true || isDoubted(answer);
 
@@ -4766,8 +4780,8 @@ export class OpenAiLiveGateway {
       ({ isRefused, askedIn }) => isRefused || isJudged || askedIn !== turn,
     );
     if (!ready.length) return;
-    const wording = ({ isForHer }: UnheardAnswer) =>
-      this.openWording(call, { isForHer, isUnclear: true });
+    const wording = ({ isForHer, sentAt }: UnheardAnswer) =>
+      this.openWording(call, { isForHer, isUnclear: true, sentAt });
     for (const together of apart(ready))
       for (const answer of this.noteAnswers(call, "thinking", together, wording, isRead))
         call.unheard.notedLast(answer, turn.startMs);
@@ -4821,21 +4835,27 @@ export class OpenAiLiveGateway {
     call.unheardTimer.unref?.();
   }
 
-  /** What she reads of one that is open. */
-  private openWording(
-    call: ActiveCall,
-    answer: Pick<
-      UnheardAnswer,
-      | "isForHer"
-      | "isUnclear"
-      | "isLikelyTold"
-      | "doubtful"
-      | "toldInPart"
-      | "isFresh"
-      | "wanted"
-      | "request"
-    >,
-  ) {
+  /**
+   * Whether she was given any other answer or update after this. It can have changed what the answer
+   * says, as when a card was approved that waited then. When she was given a rule is not kept.
+   */
+  private hasNewer(call: ActiveCall, sentAt: number): boolean {
+    return (
+      call.unheard.newestAt > sentAt ||
+      [...call.watchFacts.values()].some(({ givenAt = 0 }) => givenAt > sentAt)
+    );
+  }
+
+  /** What she reads of one that is open, and that it is an older one once she was given a newer. */
+  private openWording(call: ActiveCall, answer: OpenAnswer) {
+    const { sentAt } = answer;
+    const wording = this.howOpen(call, answer);
+    if (sentAt === undefined || !this.hasNewer(call, sentAt)) return wording;
+    const older = openAiPrompts(call.locale).functionOutput.older(secondsSince(sentAt));
+    return (about: string) => `${older} ${wording(about)}`;
+  }
+
+  private howOpen(call: ActiveCall, answer: OpenAnswer) {
     const { isForHer, isFresh, wanted, request } = answer;
     const isUnclear = answer.isLikelyTold || isHedged(answer);
     const { functionOutput: prompts } = openAiPrompts(call.locale);

@@ -3202,6 +3202,110 @@ describe("only a turn that says it settles an answer", () => {
   });
 });
 
+describe("what may no longer hold", () => {
+  const BYE = "That's all I need. Bye!";
+  const WAITING = "The message to Nora is waiting for your approval on the card.";
+  const LATER = "the later one holds";
+  const older = (texts: readonly string[]) => texts.filter((text) => text.includes(LATER));
+  type Call = Awaited<ReturnType<typeof call>>;
+  const isLeaving = (asked: Asked) => finishes(asked, BYE);
+  /** She is told in the background what became of the card, or of a rule. */
+  const learns = (c: Call, input: Partial<Parameters<Call["gateway"]["noteWatch"]>[0]> = {}) => {
+    c.gateway.noteWatch({
+      voiceSessionId: "session",
+      providerSessionId: "provider",
+      key: "card:1",
+      brief: "The owner approved the card with the message to Nora.",
+      bare: true,
+      ...input,
+    });
+    for (const kind of ["thinking", "instructions"])
+      for (const client_event_id of c.ids(kind))
+        c.push(`session.${kind}.appended`, { client_event_id });
+  };
+
+  test("she reads how old it is as they leave, if a card has changed since", async () => {
+    const c = await call(() => "unclear", { isLeaving, mayBegin: () => false });
+    await c.result(WAITING, 1_000);
+    await Bun.sleep(1_000);
+    learns(c);
+    await Bun.sleep(300_000);
+    c.she(300_000, 301_000, "Anything else?");
+    await exchange(c, 303, BYE);
+    const [cue] = maybe(c);
+    expect(cue).toStartWith(
+      "You were given this 5 minutes ago. Where something that you were given",
+    );
+    expect(cue).toContain(LATER);
+    expect(cue).toContain(`“${WAITING}”`);
+  });
+
+  test("nothing is said of that while it is the newest", async () => {
+    const c = await call(() => "awaited", { isLeaving });
+    learns(c);
+    await Bun.sleep(1_000);
+    await c.result(WAITING, 1_000);
+    await exchange(c, 20, BYE);
+    expect(c.cues()).toHaveLength(1);
+    expect(older([...c.notes(), ...c.cues()])).toEqual([]);
+  });
+
+  test("a later answer counts, also once they have heard that one", async () => {
+    const c = await call((text) => (text === ROSES ? "told" : "awaited"));
+    await c.result(WAITING, 1_000);
+    await Bun.sleep(1_000);
+    await c.result(ROSES, 2_000);
+    await exchange(c, 4, "I see.");
+    await exchange(c, 8, "And now?");
+    expect(c.notes().length).toBeGreaterThan(1);
+    expect(older(c.notes())).toEqual(c.notes());
+    expect(c.notes().join()).not.toContain(ROSES);
+  });
+
+  test("a rule that Overseer enforces is no news on it", async () => {
+    const c = await call(() => "awaited");
+    await c.result(WAITING, 1_000);
+    await Bun.sleep(1_000);
+    learns(c, { standing: {} });
+    await exchange(c, 4, "I see.");
+    expect(c.notes()).toHaveLength(1);
+    expect(older(c.notes())).toEqual([]);
+  });
+
+  test("it says so of what was left for her, and of what nobody can tell any more", async () => {
+    for (const options of [{}, { judgeHeard: async () => ({ verdicts: [], mayBegin: false }) }]) {
+      const c = await call(() => "awaited", options);
+      await c.result(WAITING, 1_000, { notesToHer: [WAITING] });
+      await Bun.sleep(1_000);
+      learns(c);
+      await c.talk(30, 4_000);
+      const notes = c.contents("thinking").filter((text) => text.includes("left for you"));
+      expect(notes.length).toBeGreaterThan(0);
+      expect(older(notes)).toEqual(notes);
+    }
+  });
+
+  test("a new connection still knows it", async () => {
+    const c = await call(() => "awaited");
+    await c.result(WAITING, 1_000);
+    await Bun.sleep(1_000);
+    await c.result(ROSES, 2_000);
+    c.gateway.closeCall("session");
+    await c.reconnect(snapshot("So?"));
+    await ask(c, 1);
+    expect(older(c.notes())).toEqual([expect.stringContaining(WAITING)]);
+  });
+
+  test("after a restart it is as old as it was, whatever came since", async () => {
+    const { stored } = storedAnswer([], WAITING);
+    const sentAt = Date.now() - 600_000;
+    const answers = stored.answers.map((answer) => ({ ...answer, sentAt }));
+    const c = await call(() => "awaited", { stored: { ...stored, answers } });
+    await ask(c, 1);
+    expect(c.notes()).toEqual([expect.stringContaining("You were given this 10 minutes ago.")]);
+  });
+});
+
 describe("as they are leaving", () => {
   const BYE = "That's all I need. Bye!";
   const isLeaving = (asked: Asked) => finishes(asked, BYE);

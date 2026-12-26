@@ -125,6 +125,10 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   - She reads whether they asked for it and still want to know. She also reads that it came after her
     last words, as long as she has not spoken since. Until then nothing counts as perhaps told, and
     only a clear verdict closes it.
+  - A part can be overtaken, as when the card that it calls waiting was approved since. Once she was
+    given another result or update after it, its note also says how long ago she was given it and that
+    the later one holds. That goes for a cue as well. After a restart it is not known what else she
+    was given, so every note from before says it. Whether the part still holds is hers to judge.
   - A result that says what she had already told them by herself is given to her silently. If she had
     finished and they had not talked over her, it is closed with that, and no later reading opens it
     again. One in several parts stays open until each part is found told, and one text that answers
