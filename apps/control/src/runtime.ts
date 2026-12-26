@@ -2762,8 +2762,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return;
     }
     if (cleared.legs.has(connection.providerSessionId)) {
-      // No model may read the call, so the owner gets what the recap says.
-      if (call) saveCallBrief(sessionId, call, baseline.summary);
+      // No model may read the call, so the owner gets what the recap says, unless they already have a
+      // brief: they can ask for it before the call is over.
+      if (call && call.brief.state !== "ready") saveCallBrief(sessionId, call, baseline.summary);
       return;
     }
     const refiner = options.episodeRefiner;
