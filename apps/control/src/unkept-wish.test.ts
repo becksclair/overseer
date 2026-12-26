@@ -143,6 +143,8 @@ describe("a wish that should stay, heard on a call", () => {
     (locale, none, say) => {
       const { keptForWishBrief: brief } = controlPrompts(locale);
       expect(brief(0)).toContain(none);
+      // The judge can have heard one in plain talk, so she is told of none.
+      for (const count of [0, 1, 2]) expect(brief(count)).not.toMatch(/heard|oído/);
       const replaced = [brief(1, 1), brief(2, 1), brief(2, 2)];
       for (const [index, words] of say.entries()) {
         expect(replaced[index]).toContain(words);

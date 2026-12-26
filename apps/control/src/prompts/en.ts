@@ -98,8 +98,9 @@ export interface ControlPrompts {
   /** Goes ahead of a result whose author did not know yet what came of a card. */
   readonly olderThanCardBrief: string;
   /**
-   * Goes ahead of the result of a request with a wish that should stay. `count` is how many standing
-   * rules and reminders have changed for it, which can be fewer than it takes.
+   * Goes ahead of the result of a request in which the judge heard a wish that should stay. It says
+   * only what is certain, as the judge can have been wrong. `count` is how many standing rules and
+   * reminders the work has changed, which can be fewer than were asked for.
    */
   readonly keptForWishBrief: (count: number, replaced?: number) => string;
   /** What a text does not know of the cards that were open when it was written. Names nobody. */
@@ -610,17 +611,17 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   olderThanCardBrief:
     "The result that comes now was written before its author knew the latest about the approval card. Where they differ, what you were told about the card is what holds.",
   keptForWishBrief: (count, replaced = 0) =>
-    `A wish for the future, or a correction of something that is kept for the owner, was heard in the request that the next result is about. Up to now that work has saved, changed or removed ${
+    `Up to now, the work that the next result is about has saved, changed or removed ${
       count === 0
         ? "no standing rule and no reminder"
         : count === 1
           ? "just one standing rule or reminder"
           : `just ${count} standing rules or reminders`
-    } for it. That is certain, whatever the result says.${count ? " If more was wished for than that, nothing is saved for the rest." : ""}${
+    }. That is certain, whatever the result says.${count ? " If more was wished for than that, nothing is saved for the rest." : ""}${
       replaced === 0
         ? ""
         : ` Since then, ${replaced === count ? (count === 1 ? "it has" : "all of them have") : `${replaced} of them ${replaced === 1 ? "has" : "have"}`} been changed or removed again, and what holds is how it is now.`
-    } What was saved before can already say the same.`,
+    } Something that they want to be kept can have been saved before.`,
   cardsChanged: ({ now, waits }) => {
     const each = [...new Set(now.map(cardBecame))].join("; ");
     return [

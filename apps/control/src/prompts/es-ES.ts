@@ -331,15 +331,15 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   olderThanCardBrief:
     "El resultado que llega ahora se escribió antes de saber lo último de la tarjeta de aprobación. Donde no coincidan, vale lo que se te ha dicho de la tarjeta.",
   keptForWishBrief: (count, replaced = 0) =>
-    `En la petición de la que trata el siguiente resultado se ha oído un deseo para el futuro, o una corrección de algo que está guardado. Hasta ahora ese trabajo ${
+    `Hasta ahora, el trabajo del que trata el siguiente resultado ${
       count === 0
-        ? "no ha guardado, cambiado ni quitado para ello ninguna instrucción permanente ni ningún recordatorio"
-        : `solo ha guardado, cambiado o quitado para ello ${count === 1 ? "una instrucción permanente o un recordatorio" : `${count} instrucciones permanentes o recordatorios`}`
+        ? "no ha guardado, cambiado ni quitado ninguna instrucción permanente ni ningún recordatorio"
+        : `solo ha guardado, cambiado o quitado ${count === 1 ? "una instrucción permanente o un recordatorio" : `${count} instrucciones permanentes o recordatorios`}`
     }. Eso es seguro, diga lo que diga el resultado.${count ? " Si se pidió algo más, no hay nada guardado para el resto." : ""}${
       replaced === 0
         ? ""
         : ` Desde entonces ${replaced === count ? (count === 1 ? "ese cambio se ha" : "todos esos cambios se han") : replaced === 1 ? "uno de esos cambios se ha" : `${replaced} de esos cambios se han`} vuelto a cambiar o quitar, y vale lo que hay ahora.`
-    } Lo que ya estaba guardado puede decir lo mismo.`,
+    } Algo que quiera que quede guardado puede estarlo ya de antes.`,
   cardsChanged: ({ now, waits }) => {
     const each = [...new Set(now.map(cardBecame))].join("; ");
     return [
