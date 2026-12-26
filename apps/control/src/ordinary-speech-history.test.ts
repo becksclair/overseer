@@ -302,6 +302,8 @@ test.each(["and the line hangs up", "and no hang-up follows"])(
 
       lastWords.resolve();
       await timers.until(() => runtime.openCall(sessionId)?.isSettled !== false);
+      // Those of a phone call are written a moment after that, once they were checked for secrets.
+      await timers.until(() => spoken().length > 0);
       // They are the caller's, so they are never taken for the owner's own.
       expect(spoken().map(({ ingestionPolicy }) => ingestionPolicy)).toEqual(["exclude"]);
       expect(kept()).toEqual([]);
