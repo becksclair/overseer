@@ -393,7 +393,7 @@ import {
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
-import { helperNameSources, isVisualTask, openWork } from "./open-work.ts";
+import { helperNameSources, isVisualTask, nameOf, openWork } from "./open-work.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { DaemonToolTrigger } from "./daemon-tool-policy.ts";
@@ -2461,6 +2461,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     pointerBinding?: Pick<ContextSnapshot, "threadGeneration" | "contextEpoch">;
     episodeSaved?: boolean;
     privateStartup?: boolean;
+    /** The jobs that it stopped and has yet to be told of as stopped, by ID. */
+    awaitedStops?: Set<string>;
     /** Until it hung up it was told what is in another session, which that session can take back. */
     heardOthers?: boolean;
     /** What her turns until now drew on. */
@@ -12788,14 +12790,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   };
 
-  /** What a call in this session may say of a job. Without it, the job can still be stopped. */
-  const openJob = (sessionId: string, id: string | undefined): Partial<OpenWork> => {
+  /** What a call in this session may say of a job now. Without it, the job can still be stopped. */
+  const jobName = (
+    sessionId: string,
+    job: Parameters<typeof nameOf>[2],
+  ): ReturnType<typeof nameOf> => {
     try {
-      return workFor(sessionId)?.find(({ job }) => job && job.id === id) ?? {};
+      if (isOwnersSession(sessionId)) return nameOf({ ledger, service }, sessionId, job);
     } catch (error) {
       options.onError?.(error);
-      return {};
     }
+    return { sources: [] };
   };
 
   /**
@@ -15078,37 +15083,53 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // Without a name it is for what calls ask for, and never for what was typed.
         queuedTask(...here, call.taskId === undefined ? "work" : undefined) ??
         taskElsewhere(...here);
-      const { what, sources = [] } = openJob(call.voiceSessionId, call.taskId ?? task?.taskId);
+      type Receipt = Pick<FunctionCall, "providerSessionId" | "providerCallId">;
       const answered = (
         status: AcknowledgementFailed["status"],
-        {
-          providerSessionId,
-          providerCallId,
-        }: Pick<FunctionCall, "providerSessionId" | "providerCallId"> = call,
+        { providerSessionId, providerCallId }: Receipt = call,
+        { what, sources }: Partial<ReturnType<typeof jobName>> = {},
       ) =>
         delivered(status, () =>
           options.openAiRealtime!.sendFunctionOutput({
             voiceSessionId: call.voiceSessionId,
             providerSessionId,
             providerCallId,
-            output: { status, ...(status === "stopped" && what !== undefined && { what }) },
-            ...(status === "stopped" && { sources }),
+            output: { status, ...(what !== undefined && { what }) },
+            ...(sources && { sources }),
             restsOn: NOTHING,
           }),
         );
-      /** A message that the owner approved is still sent, so it can take as long as the messenger. */
-      const answeredOnceDone = async (done: Promise<void>) => {
+      /**
+       * A message that the owner approved is still sent, so it can take as long as the messenger.
+       * `job` is what stops, and a helper stops with the request `within` which it is at work.
+       */
+      const answeredOnceDone = async (
+        done: Promise<void>,
+        id: string,
+        job: Parameters<typeof jobName>[1],
+        within?: string,
+      ) => {
+        // One word of it is enough, however often they ask.
+        const awaited = (connection.awaitedStops ??= new Set());
+        if (awaited.has(id) || (within !== undefined && awaited.has(within)))
+          return answered("cancellation_requested");
+        awaited.add(id);
+        const isDone = () => void awaited.delete(id);
+        done.then(isDone, isDone);
+        // The name can have been taken back while it stopped.
+        const stopped = (receipt?: Receipt) =>
+          answered("stopped", receipt, jobName(call.voiceSessionId, job));
         const { promise: late, resolve } = Promise.withResolvers<true>();
         const timer = setTimeout(resolve, options.helperStopMs ?? 3_000, true);
         const isLate = await Promise.race([done, late]);
         clearTimeout(timer);
-        if (!isLate) return answered("stopped");
+        if (!isLate) return stopped();
         // Nothing else tells of it. The words that asked for it are answered by then.
         const tellLater = async () => {
           await done;
-          const { providerSessionId } = connection;
-          if (openAiConnections.get(call.voiceSessionId) === connection && providerSessionId)
-            await answered("stopped", { providerSessionId, providerCallId: crypto.randomUUID() });
+          const { providerSessionId, state } = connection;
+          if (openAiConnections.get(call.voiceSessionId) === connection && state === "ready")
+            await stopped({ providerSessionId, providerCallId: crypto.randomUUID() });
         };
         try {
           await answered("cancellation_requested");
@@ -15118,11 +15139,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       };
       // A helper goes on after its request has ended, and then what it is at has an ID of its own.
       if (!task && call.taskId !== undefined && isOwnersSession(call.voiceSessionId)) {
-        const done = options.brainSubagents?.stop(
+        const helper = options.brainSubagents?.stop(
           call.taskId,
           (id) => id === call.voiceSessionId || canStopIn(call.voiceSessionId, id),
         );
-        if (done) return answeredOnceDone(done);
+        if (helper) return answeredOnceDone(helper.done, call.taskId, helper, helper.taskId);
       }
       const isElsewhere = task && task.sessionId !== call.voiceSessionId;
       if (!task || !(isElsewhere || isKnownToCall(task)))
@@ -15142,7 +15163,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // No result of what this call did not ask for is told on it.
       const isToldHere = delegation && !isElsewhere;
       if (!settled && outcome === "accepted" && !isToldHere)
-        return answeredOnceDone(options.brainSubagents?.whenDone(task.taskId) ?? Promise.resolve());
+        return answeredOnceDone(
+          options.brainSubagents?.whenDone(task.taskId) ?? Promise.resolve(),
+          task.taskId,
+          { sessionId: task.sessionId, taskId: task.taskId },
+        );
       return answered(
         settled
           ? "cancellation_settled"
@@ -15640,7 +15665,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // A held request the drain claimed stays cancellable as held until it is running.
       const held =
         queuedTask(sessionId, undefined, "work") ??
-        runningIn(sessionId).find((task) => task.state === "dispatching" && task.queuedAt);
+        runningIn(sessionId).find(
+          (task) => task.state === "dispatching" && task.queuedAt && task.lane === "work",
+        );
       return held && isKnownToCall(held)
         ? { state: "queued", instruction: held.instruction, taskId: held.taskId }
         : undefined;

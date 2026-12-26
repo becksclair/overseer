@@ -57,7 +57,9 @@ type Options = {
   /** Whether a call in this session can stop what was asked for in the other one. */
   canStopIn: (sessionId: string, otherId: string) => boolean;
   /** What a helper is at now, by the ID that stops it, and the request that it does so for. */
-  helpersJob: (agentId: string) => { id: string; taskId: string | undefined } | undefined;
+  helpersJob: (
+    agentId: string,
+  ) => { id: string; taskId: string | undefined; isStopping: boolean } | undefined;
   /** By the owner's calendar. */
   isToday: (atMs: number) => boolean;
 };
@@ -73,9 +75,6 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
   const { database } = ledger;
   const works = workOf(sessionId, options);
 
-  const isLeg = (id: string) =>
-    ledger.conversation.id !== undefined &&
-    readableConversation(database, id) === ledger.conversation.id;
   const elsewhere = new Set(
     [
       ...running.map((task) => task.sessionId),
@@ -86,9 +85,9 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
       ...ledger.phoneErrands.sessionsWith(Object.keys(errandStates) as PhoneErrandState[]),
     ].filter((id) => id !== sessionId && isOwners(id)),
   );
-  const isShared = isLeg(sessionId);
+  const isShared = isLeg(ledger, sessionId);
   for (const id of elsewhere) {
-    if (isShared && isLeg(id)) {
+    if (isShared && isLeg(ledger, id)) {
       const { kind, name } = conversation.devices([id])[0] ?? {};
       const device = { ...(kind && { kind }), ...(name && { name }) };
       works.push(...workOf(id, options, device, options.canStopIn(sessionId, id)));
@@ -115,6 +114,10 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
   }
   return works;
 }
+
+/** Whether a session is a part of the owner's one conversation that the others may draw on. */
+const isLeg = ({ conversation, database }: Ledger, sessionId: string) =>
+  conversation.id !== undefined && readableConversation(database, sessionId) === conversation.id;
 
 /**
  * Whether a request may be named where the call can say it. What is done on their Mac may be
@@ -154,6 +157,33 @@ export function helperNameSources(
     return task ? mayName(options, sessionId, task, isElsewhere) : !isElsewhere;
   });
   return isNamed ? sources : undefined;
+}
+
+/**
+ * What a call in this session may say now of a request or a helper, also of one that has ended: its
+ * name, if it may have that, and what the name draws on.
+ */
+export function nameOf(
+  options: Pick<Options, "ledger" | "service">,
+  callSessionId: string,
+  { sessionId, ...job }: { sessionId: string } & ({ taskId: string } | { agentId: string }),
+): Pick<OpenWork, "what" | "sources"> {
+  const { ledger } = options;
+  const isElsewhere = sessionId !== callSessionId;
+  const mayShare = !isElsewhere || (isLeg(ledger, callSessionId) && isLeg(ledger, sessionId));
+  if (!mayShare) return { sources: [] };
+  // A helper can come with the request that it is at work for.
+  if ("agentId" in job) {
+    const sources = helperNameSources(options, sessionId, job.agentId, isElsewhere);
+    const what = sources && ledger.subagents.get(job.agentId)?.taskName;
+    return { ...(what !== undefined && { what }), sources: sources ?? [] };
+  }
+  const task = requestOf(ledger, sessionId, job.taskId);
+  const isNamed =
+    task &&
+    !ledger.isAskedByCaller(task.commandId) &&
+    mayName(options, sessionId, task, isElsewhere);
+  return { ...(isNamed && { what: task.instruction }), sources: [] };
 }
 
 /** The same of one session. `askedOn` is its device, unless the call is in this session. */
@@ -259,7 +289,11 @@ function workOf(
       ...(job &&
         isAlone && { job: jobOf(job.id, taskName, sources && taskName, { by: "helper" }) }),
       by: "helper",
-      state: isHelperAwaitingApproval(agentId) ? "waits_for_approval" : "running",
+      state: job?.isStopping
+        ? "stopping"
+        : isHelperAwaitingApproval(agentId)
+          ? "waits_for_approval"
+          : "running",
       at: Date.parse(since),
       sources: sources ?? own,
     });

@@ -10,7 +10,7 @@ import { MAC, note, session, working } from "./chat-lane-fixture.ts";
 import { reset } from "./main-conversation-fixture.ts";
 import { openCall, toolDefinition } from "./phone-runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
-import { resetCommand } from "./runtime-fixture.ts";
+import { openAiCall, resetCommand } from "./runtime-fixture.ts";
 import { write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -58,6 +58,15 @@ async function cardLeft({ work, typed, owner }: Both) {
   return (await owner()).card();
 }
 
+/** The same while the request is still at work. */
+async function writing({ work, owner: device }: Both) {
+  const owner = await device();
+  work.follow([write("See you at eight")]);
+  const input = task(MAC, owner.socket.epoch, "nora", "Tell Nora about eight");
+  owner.socket.send({ ...input, source: "desktop" });
+  return owner.card();
+}
+
 /** A call, and what it can stop: the ID of each by its request or name. */
 async function calling(all: Both) {
   const { runtime } = all.work;
@@ -94,6 +103,7 @@ async function callFrom(all: Both, sessionId: string, begin?: (epoch: number) =>
       .map(({ output }) => output as { status: string; what?: string });
   return {
     socket,
+    hangUp: () => openAiCall(runtime, "DELETE", { sessionId, connectionEpoch: socket.epoch }),
     /** Cancel in the app there, on a job of the Mac. */
     cancelInApp: (commandId: string, taskId: string) =>
       socket.send({
@@ -118,6 +128,25 @@ async function callFrom(all: Both, sessionId: string, begin?: (epoch: number) =>
     heard: () => told().map(({ status }) => status),
     told,
   };
+}
+
+/** What else is told of the same end is told before anything new is read. */
+const atOnce = () => Bun.sleep(0);
+/**
+ * Another device has asked to stop a helper that still sends what they approved. `answer` lets the
+ * messenger finish.
+ */
+async function stopping(getCard: (all: Both) => ReturnType<typeof cardLeft>) {
+  const all = await both({ helperStopMs: 1 });
+  const answer = all.work.holdAnswers();
+  const card = await getCard(all);
+  (await all.owner()).approve(card);
+  await until(() => all.work.notes.length === 1);
+  const from = await callFrom(all, "kitchen");
+  const [job] = from.jobs();
+  await from.stop(job!.id);
+  expect(from.heard()).toEqual(["cancellation_requested"]);
+  return { all, answer, from, job: job! };
 }
 
 /** One request of the chat and one of the call, each with a helper at it. */
@@ -390,6 +419,22 @@ describe("by voice", () => {
     release();
   });
 
+  test("a typed message that waited its turn is not what the call holds, also as it starts", async () => {
+    const all = await both();
+    const release = all.work.holdWorkers();
+    const owner = await all.typeWorking("ferns", "Ferns");
+    await owner.leave("cactus", "Water the cactus", []);
+    const { stop } = await calling(all);
+    const goOn = all.work.holdRequests();
+    release();
+    await until(() => all.work.state("cactus") === "dispatching");
+    // A stop that names nothing would be for what this returns.
+    expect(all.runtime.waitingTask(MAC)).toBeUndefined();
+    await expect(stop()).rejects.toThrow("No matching active task to cancel");
+    goOn();
+    await until(() => all.work.state("cactus") === "completed");
+  });
+
   test("a stop for what a helper was at does not stop what it was given since", async () => {
     const all = await both();
     const release = all.work.holdWorkers();
@@ -412,16 +457,7 @@ describe("by voice", () => {
   });
 
   test.each([
-    [
-      "with its request at work",
-      async ({ work, owner: device }: Both) => {
-        const owner = await device();
-        work.follow([write("See you at eight")]);
-        const input = task(MAC, owner.socket.epoch, "nora", "Tell Nora about eight");
-        owner.socket.send({ ...input, source: "desktop" });
-        return owner.card();
-      },
-    ],
+    ["with its request at work", writing],
     ["alone", cardLeft],
   ])(
     "a helper %s has stopped only once a message that they approved is out",
@@ -443,6 +479,57 @@ describe("by voice", () => {
       expect(all.states()["Write to Nora"]).not.toBe("running");
     },
   );
+
+  describe("while a helper that is to stop still sends what they approved", () => {
+    test("it is listed as stopping, and said to have stopped once", async () => {
+      const { answer, from, job, all } = await stopping(cardLeft);
+      expect(all.runtime.openWork("kitchen")).toMatchObject([
+        { by: "helper", state: "stopping", job: { id: job.id } },
+      ]);
+      await from.stop(job.id);
+      expect(from.heard()).toEqual(["cancellation_requested", "cancellation_requested"]);
+      answer();
+      await until(() => from.heard().includes("stopped"));
+      await atOnce();
+      expect(from.heard().filter((status) => status === "stopped")).toHaveLength(1);
+    });
+
+    test("one stop of its request and one of the helper are confirmed once", async () => {
+      const { answer, from, job, all } = await stopping(writing);
+      await until(() => all.ends().length === 1);
+      const [helper] = from.jobs();
+      expect(helper).toMatchObject({ by: "helper" });
+      expect(helper!.id).not.toBe(job.id);
+      await from.stop(helper!.id);
+      answer();
+      await until(() => from.heard().includes("stopped"));
+      await atOnce();
+      expect(from.heard()).toEqual(["cancellation_requested", "cancellation_requested", "stopped"]);
+    });
+
+    test.each([
+      ["its device", MAC],
+      ["that of the call", "kitchen"],
+    ])("it is not named once %s has left the conversation", async (_, sessionId) => {
+      const { answer, from, job, all } = await stopping(writing);
+      expect(job.request).toBe("Tell Nora about eight");
+      all.work.ledger.conversation.leave(sessionId);
+      answer();
+      await until(() => from.heard().includes("stopped"));
+      expect(from.told().at(-1)).toEqual({ status: "stopped" });
+    });
+
+    test("nothing is said to a call that has ended", async () => {
+      const { all, answer, from, job } = await stopping(cardLeft);
+      const other = await callFrom(all, "hall");
+      await other.stop(job.id);
+      await from.hangUp();
+      answer();
+      await until(() => other.heard().includes("stopped"));
+      await atOnce();
+      expect(from.heard()).toEqual(["cancellation_requested"]);
+    });
+  });
 
   test("a call on another device stops a helper that outlived its request", async () => {
     const all = await both();

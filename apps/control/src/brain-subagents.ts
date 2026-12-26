@@ -420,6 +420,8 @@ type LiveSubagent = {
   /** Its calls that are waiting for the owner to answer an approval card. */
   awaitingApproval: Set<Parameters<PortableMcpCallAuthorization>[0]>;
   activeRun?: Promise<void>;
+  /** The run that was told to stop. It goes on until a message that is on its way is out. */
+  stoppingRun?: Promise<void>;
   activeAbort?: AbortController;
   /** Whether an instruction that has not reached it yet may still do so. */
   isDeliverable?: boolean;
@@ -995,10 +997,12 @@ export class BrainSubagentCoordinator {
   }
 
   /** What a worker is at now, and the request that gave it that, if known. */
-  jobOf(agentId: string): { id: string; taskId: string | undefined } | undefined {
+  jobOf(
+    agentId: string,
+  ): { id: string; taskId: string | undefined; isStopping: boolean } | undefined {
     const live = this.#live.get(agentId);
     return live?.activeRun && live.jobId !== undefined
-      ? { id: live.jobId, taskId: live.taskId }
+      ? { id: live.jobId, taskId: live.taskId, isStopping: live.stoppingRun === live.activeRun }
       : undefined;
   }
 
@@ -1371,13 +1375,14 @@ export class BrainSubagentCoordinator {
 
   /**
    * Stops one worker by itself, as its request has ended. `jobId` is what it was at, so a worker
-   * that has begun something else since goes on. `mayStopIn` is asked of its session. Returns what
-   * resolves once it has stopped, or undefined if nobody is at that any more.
+   * that has begun something else since goes on. `mayStopIn` is asked of its session. Returns whose
+   * it is and `done`, which resolves once it has stopped, or undefined if nobody is at that any more.
    */
-  stop(jobId: string, mayStopIn: (voiceSessionId: string) => boolean): Promise<void> | undefined {
+  stop(jobId: string, mayStopIn: (voiceSessionId: string) => boolean) {
     const live = [...this.#live.values()].find((entry) => entry.jobId === jobId);
     if (!live?.activeRun || live.closing || !mayStopIn(live.voiceSessionId)) return;
-    return this.#stop(live.voiceSessionId, [live]);
+    const { agentId, taskId, voiceSessionId: sessionId } = live;
+    return { agentId, taskId, sessionId, done: this.#stop(sessionId, [live]) };
   }
 
   async #stop(voiceSessionId: string, active: readonly LiveSubagent[]): Promise<void> {
@@ -2779,6 +2784,7 @@ export class BrainSubagentCoordinator {
   async #abortTurn(live: LiveSubagent): Promise<void> {
     const run = live.activeRun;
     if (!run) return;
+    live.stoppingRun = run;
     await live.pluginRuntime?.stopAsking();
     if (live.activeRun !== run) return;
     await live.operator
