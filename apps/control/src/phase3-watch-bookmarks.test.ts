@@ -443,3 +443,27 @@ test("a watched update that newer ones pushed out of a call stays unread", async
     await timers.through(talk.close());
   }
 });
+
+test("a watched update that a call did not get to before the hang-up stays unread", async () => {
+  const talk = await conversation({ judgeScreen: async () => "ordinary" });
+  using timers = stoppedClock();
+  const { call, runtime, sent } = talk;
+  try {
+    expect((await timers.through(call("POST"))).ok).toBe(true);
+    runtime.watchRules.addRule({ name: "Builds", source: "build", action: "nudge" });
+    await runtime.watchRules.ingest({
+      eventId: "Ada",
+      source: "build",
+      subjectId: "Ada",
+      kind: "failed",
+      title: "Build",
+      summary: "The build of Ada failed.",
+    });
+    expect((await timers.through(call("DELETE"))).ok).toBe(true);
+    await timers.pass(120_000);
+    expect(sent.filter((text) => text.includes("The build of Ada"))).toEqual([]);
+    expect(runtime.watchRules.unreadBadges().map(({ eventId }) => eventId)).toEqual(["Ada"]);
+  } finally {
+    await timers.through(talk.close());
+  }
+});
