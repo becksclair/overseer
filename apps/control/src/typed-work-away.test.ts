@@ -7,6 +7,7 @@ import { HeldByApproval } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
+import { startSession } from "./main-conversation-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { type Card, send, startTypedWork } from "./typed-work-fixture.ts";
 
@@ -112,6 +113,11 @@ describe("typed work while the owner is away", () => {
       ["Send this to Ana", "waits_for_approval"],
       ["Send a file", "waits_for_approval"],
     ]);
+    // So it does for them on another device, although nobody runs it.
+    startSession(away.ledger, "kitchen");
+    const elsewhere = away.runtime.openWork("kitchen")!;
+    expect(elsewhere.map(({ what, state }) => [what, state])).toEqual(works());
+    expect(elsewhere[0]!.askedOn).toEqual({ name: "Fixture" });
     owner.approve(card, "deny");
     await until(() => works().length === 0);
     // Nothing of it is known on a call that may not be with them.

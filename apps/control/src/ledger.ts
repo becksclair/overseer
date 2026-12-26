@@ -5857,7 +5857,8 @@ export class Ledger {
 
   /**
    * The spoken requests of a session that have ended and whose outcome no call has been given yet,
-   * oldest first. What is left of an earlier run of the daemon is told as a late outcome instead.
+   * oldest first. One that ended after a hang-up counts until its late outcome was presented, or
+   * belongs to a conversation from before a Reset.
    */
   untoldEndings(sessionId: string): Pick<TaskDispatch, "taskId" | "instruction" | "completedAt">[] {
     return this.database
@@ -5868,6 +5869,11 @@ export class Ledger {
              SELECT 1 FROM late_outcome_candidates c
              WHERE c.session_id = d.session_id AND c.delegation_id = d.delegation_id
                AND c.task_id = d.task_id
+               AND (c.state <> 'hidden' OR NOT EXISTS (
+                 SELECT 1 FROM operator_thread_bindings b
+                 WHERE b.voice_session_id = c.session_id AND b.status = 'active'
+                   AND b.thread_generation = c.thread_generation
+                   AND b.context_epoch = c.context_epoch))
            )
          ORDER BY updated_at`,
       )

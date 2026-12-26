@@ -187,7 +187,6 @@ import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import type {
   ActiveWork,
   OpenWork,
-  OpenWorkState,
   FactReach,
   AndroidScreenOffer,
   LiveCallStart,
@@ -230,7 +229,6 @@ import {
   type DisplayAsset,
   type OpenAiSpeechEagerness,
   type PhoneAuthState,
-  type PhoneErrandState,
   type PhoneCallDirection,
   type TrustTier,
   type VoiceLocale,
@@ -317,7 +315,6 @@ import {
   ambientSources,
   lentSources,
   clearTurn,
-  helperWorkSources,
   recordedSources,
   recordSources,
   snapshotSources,
@@ -338,11 +335,11 @@ import {
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
-import { openCodingJobs } from "./worker-jobs.ts";
 import { workerResultState } from "./worker-results.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
+import { isVisualTask, openWork } from "./open-work.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { DaemonToolTrigger } from "./daemon-tool-policy.ts";
@@ -1517,24 +1514,6 @@ function spokenInstruction({ question, desktopOffer, desktopRecentAction }: Visu
   return `${question}\n(You had just asked: ${JSON.stringify(desktopOffer)}${recent})`;
 }
 
-function isVisualTask(task: Pick<TaskDispatch, "requiredLookup">) {
-  return task.requiredLookup === "window" || task.requiredLookup === "desktop";
-}
-/** The ledger only knows that a coding job was handed over, and not whether its agent works on it. */
-const codingStates = {
-  launching: "starting",
-  open: "unconfirmed",
-  cancelling: "stopping",
-} as const satisfies Record<string, OpenWorkState>;
-/** Those that have ended are left out. */
-const errandStates: Partial<Record<PhoneErrandState, OpenWorkState>> = {
-  pending_dial: "starting",
-  dialing: "running",
-  active: "running",
-  awaiting_venue_callback: "waits",
-  scheduled_retry: "waits",
-  awaiting_owner_input: "waits_for_answer",
-};
 const desktopLookups = {
   desktop: {
     name: "desktop_observe",
@@ -3420,6 +3399,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (isPhoneCallSessionId(sessionId)) return "external_phone";
     return DEFAULT_TRUST_TIER;
   };
+  const isOwnersSession = (sessionId: string) => sessionTrustTier(sessionId) === "owner";
   const ownerRules = (sessionId: string) =>
     sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId)
       ? ledger.standingInstructions.prompt()
@@ -13556,107 +13536,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return service.bindDaemonTools(sessionId, dispatchId, trigger, sessionTrustTier(sessionId));
     },
     activeWork,
-    /**
-     * All that the owner asked for in this session and that is not over for them: what runs, waits
-     * for them or is held, and what has ended without its result having reached the call.
-     */
+    /** `openWork` for a call in this session, or undefined if it may not be with the owner. */
     openWork(sessionId: string): OpenWork[] | undefined {
-      if (sessionTrustTier(sessionId) !== "owner") return undefined;
-      const { database } = ledger;
-      // Nobody has worked on it yet, or only its request is named, and that is the owner's own.
-      const own: Sources = [];
-      const requested = (
-        task: Pick<TaskDispatch, "taskId" | "instruction" | "requiredLookup">,
-        state: OpenWork["state"],
-        since?: string,
-      ): OpenWork => ({
-        // What is done on their Mac may be private, and so is what may only show on one device.
-        ...(!isVisualTask(task) &&
-          !service.isWithheldTask(sessionId, task.taskId) && { what: task.instruction }),
-        state,
-        ...(since && { at: Date.parse(since) }),
-        sources: own,
+      if (!isOwnersSession(sessionId)) return undefined;
+      const { task } = slot;
+      return openWork(sessionId, {
+        ledger,
+        service,
+        conversation: conversationReader,
+        running: task && {
+          ...task,
+          question: openQuestion(task)
+            ?.questions.map(({ question }) => question)
+            .join(" "),
+        },
+        activeWork,
+        offered: openAiConnections.get(sessionId)?.offer?.instruction,
+        isOwners: isOwnersSession,
+        isHelperAwaitingApproval: (agentId) =>
+          options.brainSubagents?.isAwaitingApproval(agentId) === true,
       });
-
-      const works: OpenWork[] = [];
-      const listed = new Set<string>();
-      const running = slot.task?.sessionId === sessionId ? slot.task : undefined;
-      if (running) {
-        listed.add(running.taskId);
-        const { step, waitsFor, sources } = activeWork(sessionId) ?? {};
-        const question = openQuestion(running)
-          ?.questions.map((asked) => asked.question)
-          .join(" ");
-        const state: OpenWorkState = running.cancelledBy
-          ? "stopping"
-          : waitsFor
-            ? `waits_for_${waitsFor}`
-            : running.state === "active"
-              ? "running"
-              : running.state === "indeterminate"
-                ? "unconfirmed"
-                : "starting";
-        const work = requested(running, state, running.createdAt);
-        if (work.what !== undefined && sources && (question || step)) {
-          work.sources = sources;
-          if (waitsFor) work.question = question;
-          else work.step = step;
-        }
-        works.push(work);
-      }
-      for (const { completedAt, ...task } of ledger.untoldEndings(sessionId)) {
-        listed.add(task.taskId);
-        works.push(requested(task, "ended", completedAt));
-      }
-      for (const { taskId: asking, waitsFor } of service.waitingCards(sessionId)) {
-        const latest = listed.has(asking) ? undefined : ledger.taskOutcome(sessionId, asking);
-        const task = latest && ledger.taskDispatchForCommand(latest.commandId);
-        if (!task) continue;
-        listed.add(asking);
-        works.push(requested(task, `waits_for_${waitsFor}`, task.createdAt));
-      }
-      const offer = openAiConnections.get(sessionId)?.offer;
-      if (offer) works.push({ what: offer.instruction, state: "offered", sources: own });
-      for (const task of ledger.queuedTaskDispatches())
-        if (task.sessionId === sessionId && !listed.has(task.taskId))
-          works.push(requested(task, "held", task.queuedAt ?? task.createdAt));
-
-      const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
-      if (generation === undefined) return works;
-      for (const { agentId, taskName, since } of ledger.subagents.atWork(sessionId, generation))
-        works.push({
-          what: taskName,
-          by: "helper",
-          state: options.brainSubagents?.isAwaitingApproval(agentId)
-            ? "waits_for_approval"
-            : "running",
-          at: Date.parse(since),
-          sources: asCarried(helperWorkSources(database, sessionId, agentId)),
-        });
-      for (const { project, state, createdAt } of openCodingJobs(database, sessionId, generation))
-        works.push({
-          what: project,
-          by: "coding_agent",
-          state: codingStates[state],
-          at: createdAt,
-          sources: own,
-        });
-      for (const { goal, state, createdAt } of ledger.phoneErrands.listWorkItems(
-        sessionId,
-        generation,
-      )) {
-        const stands = errandStates[state];
-        // Nobody recorded what its goal was written from.
-        if (stands)
-          works.push({
-            what: goal,
-            by: "phone",
-            state: stands,
-            at: Date.parse(createdAt),
-            sources: "unknown",
-          });
-      }
-      return works;
     },
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = slot.task;

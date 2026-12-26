@@ -2279,11 +2279,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
     conversationFeed?.cards(sessionId);
     cardAlerts.changed(sessionId);
   }
+  const showsTask = (sessionId: string, taskId: string) =>
+    options.conversation?.showsTask(NO_DEVICE, sessionId, taskId);
   const cardAlerts = new CardAlerts({
     ledger,
     read: openCards,
-    isShared: ({ sessionId, taskId }) =>
-      options.conversation?.showsTask(NO_DEVICE, sessionId, taskId) === true,
+    isShared: ({ sessionId, taskId }) => showsTask(sessionId, taskId) === true,
     isOnOlderApp(sessionId) {
       const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
       return !!socket && !socket.data.conversationCards;
@@ -8597,9 +8598,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
+    /** The sessions in which a card or a question waits for the owner. */
+    cardSessions: () => ownerCards?.sessionIds ?? [],
+    /** Whether the owner's other devices may show a task. Undefined outside of their conversation. */
+    showsTask,
     /** Whether only the device that asks may show a card of this task, because of a secret. */
-    isWithheldTask: (sessionId: string, taskId: string) =>
-      options.conversation?.showsTask(NO_DEVICE, sessionId, taskId) === false,
+    isWithheldTask: (sessionId: string, taskId: string) => showsTask(sessionId, taskId) === false,
     /** Snapshot of live in-memory and reminder pending approval cards for WorkGraph projection. */
     pendingApprovalNodes(sessionId: string): WorkGraphApprovalInput[] {
       const target = targetFor(ledger.actionSession(sessionId), false);

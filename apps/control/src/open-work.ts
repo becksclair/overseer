@@ -1,0 +1,205 @@
+import { areNamed, asCarried, type PhoneErrandState, type Sources } from "@overseer/protocol";
+import type { ActiveWork, AskedOn, OpenWork, OpenWorkState } from "@overseer/provider-openai";
+import type { ConversationReader } from "./conversation-reader.ts";
+import type { Ledger, TaskDispatch } from "./ledger.ts";
+import { readableConversation } from "./main-conversation.ts";
+import type { ControlService } from "./service.ts";
+import { contributors, helperWorkSources } from "./source-labels.ts";
+import { openCodingJobs, sessionsWithCodingJobs } from "./worker-jobs.ts";
+
+/** The ledger only knows that a coding job was handed over, and not whether its agent works on it. */
+const codingStates = {
+  launching: "starting",
+  open: "unconfirmed",
+  cancelling: "stopping",
+} as const satisfies Record<string, OpenWorkState>;
+/** Those that have ended are left out. */
+const errandStates: Partial<Record<PhoneErrandState, OpenWorkState>> = {
+  pending_dial: "starting",
+  dialing: "running",
+  active: "running",
+  awaiting_venue_callback: "waits",
+  scheduled_retry: "waits",
+  awaiting_owner_input: "waits_for_answer",
+};
+
+export function isVisualTask(task: Pick<TaskDispatch, "requiredLookup">) {
+  return task.requiredLookup === "window" || task.requiredLookup === "desktop";
+}
+
+type Running = Pick<
+  TaskDispatch,
+  "sessionId" | "taskId" | "instruction" | "requiredLookup" | "state" | "createdAt"
+> & {
+  cancelledBy?: unknown;
+  /** What it asks them now. */
+  question?: string | undefined;
+};
+type Options = {
+  ledger: Ledger;
+  service: Pick<ControlService, "waitingCards" | "showsTask" | "cardSessions">;
+  conversation: Pick<ConversationReader, "devices">;
+  running: Running | undefined;
+  activeWork: (sessionId: string) => ActiveWork | undefined;
+  /** The request that she offered to hold until T3 answers. */
+  offered: string | undefined;
+  isOwners: (sessionId: string) => boolean;
+  isHelperAwaitingApproval: (agentId: string) => boolean;
+};
+
+/**
+ * All that the owner asked for and that is not over for them: what runs, waits for them or is held
+ * in any session of their conversation, and what has ended in this one without its result having
+ * reached the call. The list draws only on the owner's own words and on named sources, so that what
+ * is said after it can still be remembered. What draws on anything else is listed without its words.
+ */
+export function openWork(sessionId: string, options: Options): OpenWork[] {
+  const { ledger, running, conversation, isOwners } = options;
+  const works = workOf(sessionId, options, undefined);
+
+  const isLeg = (id: string) =>
+    ledger.conversation.id !== undefined &&
+    readableConversation(ledger.database, id) === ledger.conversation.id;
+  const elsewhere = new Set(
+    isLeg(sessionId)
+      ? [
+          ...(running ? [running.sessionId] : []),
+          ...ledger.queuedTaskDispatches().map((task) => task.sessionId),
+          ...options.service.cardSessions(),
+          ...ledger.subagents.sessionsAtWork(),
+          ...sessionsWithCodingJobs(ledger.database),
+          ...ledger.phoneErrands.sessionsWith(Object.keys(errandStates) as PhoneErrandState[]),
+        ].filter((id) => id !== sessionId && isOwners(id) && isLeg(id))
+      : [],
+  );
+  for (const id of elsewhere) {
+    const { kind, name } = conversation.devices([id])[0] ?? {};
+    works.push(...workOf(id, options, { ...(kind && { kind }), ...(name && { name }) }));
+  }
+  // A session that the conversation does not have shares nothing, but she must not say that nothing
+  // runs.
+  if (
+    running &&
+    running.sessionId !== sessionId &&
+    !elsewhere.has(running.sessionId) &&
+    isOwners(running.sessionId)
+  )
+    works.push({
+      askedOn: {},
+      state: "running",
+      at: Date.parse(running.createdAt),
+      sources: [],
+    });
+  return works;
+}
+
+/** The same of one session. `askedOn` is its device, unless the call is in this session. */
+function workOf(
+  sessionId: string,
+  { ledger, service, running, activeWork, offered, isHelperAwaitingApproval }: Options,
+  askedOn: AskedOn | undefined,
+): OpenWork[] {
+  const { database } = ledger;
+  // Nobody has worked on it yet, or only its request is named, and that is the owner's own.
+  const own: Sources = [];
+  // What is done on their Mac may be private, and so is what may only show on one device.
+  const mayName = (task: Pick<TaskDispatch, "taskId" | "requiredLookup">) => {
+    const isShown = service.showsTask(sessionId, task.taskId);
+    return !isVisualTask(task) && (askedOn ? isShown === true : isShown !== false);
+  };
+  const requested = (
+    task: Pick<TaskDispatch, "taskId" | "instruction" | "requiredLookup">,
+    state: OpenWork["state"],
+    since?: string,
+  ): OpenWork => ({
+    ...(mayName(task) && { what: task.instruction }),
+    state,
+    ...(since && { at: Date.parse(since) }),
+    sources: own,
+  });
+  const requestOf = (taskId: string) => {
+    const latest = ledger.taskOutcome(sessionId, taskId);
+    return latest ? ledger.taskDispatchForCommand(latest.commandId) : undefined;
+  };
+
+  const works: OpenWork[] = [];
+  const listed = new Set<string>();
+  if (running?.sessionId === sessionId) {
+    listed.add(running.taskId);
+    const { step, waitsFor, sources } = activeWork(sessionId) ?? {};
+    const state: OpenWorkState = running.cancelledBy
+      ? "stopping"
+      : waitsFor
+        ? `waits_for_${waitsFor}`
+        : running.state === "active"
+          ? "running"
+          : running.state === "indeterminate"
+            ? "unconfirmed"
+            : "starting";
+    const work = requested(running, state, running.createdAt);
+    const { question } = running;
+    if (work.what !== undefined && sources && areNamed(sources) && (question || step)) {
+      work.sources = sources;
+      if (waitsFor) work.question = question;
+      else work.step = step;
+    }
+    works.push(work);
+  }
+  // A request can have ended and still have a card of its helper open.
+  for (const { taskId, waitsFor } of service.waitingCards(sessionId)) {
+    const task = listed.has(taskId) ? undefined : requestOf(taskId);
+    if (!task) continue;
+    listed.add(taskId);
+    works.push(requested(task, `waits_for_${waitsFor}`, task.createdAt));
+  }
+  if (!askedOn) {
+    for (const { completedAt, ...task } of ledger.untoldEndings(sessionId))
+      works.push(requested(task, "ended", completedAt));
+    if (offered !== undefined) works.push({ what: offered, state: "offered", sources: own });
+  }
+  for (const task of ledger.queuedTaskDispatches())
+    if (task.sessionId === sessionId && !listed.has(task.taskId))
+      works.push(requested(task, "held", task.queuedAt ?? task.createdAt));
+
+  const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+  if (generation !== undefined) {
+    for (const { agentId, taskName, since } of ledger.subagents.atWork(sessionId, generation)) {
+      const sources = asCarried(helperWorkSources(database, sessionId, agentId));
+      const isShown =
+        !askedOn ||
+        contributors(database, sessionId, "subagent", agentId).every(
+          (taskId) => service.showsTask(sessionId, taskId) === true,
+        );
+      const isNamed = isShown && areNamed(sources);
+      works.push({
+        ...(isNamed && { what: taskName }),
+        by: "helper",
+        state: isHelperAwaitingApproval(agentId) ? "waits_for_approval" : "running",
+        at: Date.parse(since),
+        sources: isNamed ? sources : own,
+      });
+    }
+    // The newest first: a job that has ended stays among them for good.
+    for (const { taskId, state, createdAt } of openCodingJobs(
+      database,
+      sessionId,
+      generation,
+    ).toReversed()) {
+      const task = taskId === null ? undefined : requestOf(taskId);
+      works.push({
+        ...(task && mayName(task) && { what: task.instruction }),
+        by: "coding_agent",
+        state: codingStates[state],
+        at: createdAt,
+        sources: own,
+      });
+    }
+    for (const errand of ledger.phoneErrands.listWorkItems(sessionId, generation)) {
+      const state = errandStates[errand.state];
+      // Nobody recorded what its goal was written from.
+      if (state && !errand.isRehearsal)
+        works.push({ by: "phone", state, at: Date.parse(errand.createdAt), sources: own });
+    }
+  }
+  return askedOn ? works.map((work) => ({ ...work, askedOn })) : works;
+}

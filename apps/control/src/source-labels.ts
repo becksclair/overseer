@@ -430,6 +430,21 @@ export function recordSources(
     labelPointer(database, sessionId, kind, refId);
 }
 
+/** The tasks and turns that contributed to a piece of work. */
+export const contributors = (
+  database: Database,
+  sessionId: string,
+  kind: string,
+  refId: string,
+): string[] =>
+  database
+    .query<{ source: string }, [string, string, string]>(
+      `SELECT source FROM work_sources
+       WHERE session_id = ? AND kind = ? AND ref_id = ? AND source NOT GLOB '${TITLE_ONLY}*'`,
+    )
+    .all(sessionId, kind, refId)
+    .map(({ source }) => source);
+
 /** What each task and turn drew on that contributed to a piece of work. */
 export function contributedSources(
   database: Database,
@@ -438,13 +453,9 @@ export function contributedSources(
   refId: string,
 ): Sources[] {
   if (!hasSourceLabels(database)) return ["unknown"];
-  return database
-    .query<{ source: string }, [string, string, string]>(
-      `SELECT source FROM work_sources
-       WHERE session_id = ? AND kind = ? AND ref_id = ? AND source NOT GLOB '${TITLE_ONLY}*'`,
-    )
-    .all(sessionId, kind, refId)
-    .map(({ source }) => recordedSources(database, sessionId, source));
+  return contributors(database, sessionId, kind, refId).map((source) =>
+    recordedSources(database, sessionId, source),
+  );
 }
 
 /**

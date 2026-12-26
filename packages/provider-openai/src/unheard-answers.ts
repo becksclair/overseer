@@ -49,6 +49,8 @@ export type UnheardAnswer = {
   atMs?: number;
   /** How many turns have ended since then. Endless once she may have told it out of sight. */
   turns?: number;
+  /** The end of her last words of which a judge has read whether she told it there. */
+  readToMs?: number | undefined;
   /** The appends with its parts that Live has not confirmed. Missing once she may have lost it. */
   unread?: Set<string>;
   /** Live refused some of it, so she can neither have read nor told all of it. */

@@ -13,6 +13,7 @@ import {
   OpenAiLiveGateway,
   type OpenWork,
 } from "./index.ts";
+import { createDecisionsClassifier } from "./intent.ts";
 import { openAiPrompts } from "./prompts/index.ts";
 
 ownClock();
@@ -20,6 +21,7 @@ ownClock();
 const { notWork } = openAiPrompts("en");
 const FERRY = "Find a ferry to the island";
 const NOTHING = "nothing she asked for is running";
+const RUNNING = "asked for 2 minutes ago, running now, no result yet";
 const UNKNOWN = "could not be looked up just now";
 
 /** So long before the moment at which it is asked how things stand. */
@@ -137,11 +139,11 @@ async function call(
 }
 
 const EN = [
-  [{}, `- "${FERRY}": started 2 minutes ago, no result yet.\n`],
+  [{}, `- "${FERRY}": ${RUNNING}.\n`],
   [{ step: 30 }, 'no result yet. Latest step, begun 30 seconds ago: "Reading the timetable".'],
   [
     { state: "waits_for_answer", question: "Which day?" },
-    'started 2 minutes ago, waiting for her answer to: "Which day?".',
+    'asked for 2 minutes ago, waiting for her answer to: "Which day?".',
   ],
   [{ state: "waits_for_approval" }, "waiting for her to approve or decline something."],
   [{ state: "starting" }, "asked for 2 minutes ago, being handed over now."],
@@ -149,13 +151,25 @@ const EN = [
   [{ state: "stopping" }, "being cancelled, not confirmed as stopped."],
   [{ state: "held" }, "asked for 2 minutes ago, held for later, not started."],
   [{ state: "offered", at: undefined }, "she has not said yes."],
-  [{ state: "waits", by: "phone" }, "(a phone call): started 2 minutes ago, waiting to go on"],
-  [{ by: "helper" }, "(a helper): started"],
+  [
+    { state: "waits", by: "phone", what: undefined },
+    "- A phone call: asked for 2 minutes ago, waiting to go on",
+  ],
+  [{ by: "helper" }, "(a helper): begun 2 minutes ago, running"],
+  [{ askedOn: { kind: "desktop" } }, `- "${FERRY}" (from her computer): ${RUNNING}.`],
+  [
+    { askedOn: { kind: "phone", name: "Pocket" }, by: "helper" },
+    '(a helper, from "Pocket"): begun',
+  ],
+  [{ askedOn: {}, what: undefined }, `- Something (from another device): ${RUNNING}.`],
   [{ state: "ended" }, "ended 2 minutes ago, its result has not reached you yet."],
-  [{ what: undefined }, "- Something private: started 2 minutes ago"],
+  [{ what: undefined }, `- Something private: ${RUNNING}.`],
+  [{ at: ago(90 * 24 * 60 * 60) }, "asked for 90 days ago"],
 ] as const;
 const ES = [
-  [{}, `- "${FERRY}": iniciado hace 2 minutos, todavía sin resultado.\n`],
+  [{}, `- "${FERRY}": pedido hace 2 minutos, en marcha ahora, todavía sin resultado.\n`],
+  [{ askedOn: { kind: "phone" } }, "(desde su teléfono): pedido hace 2 minutos"],
+  [{ by: "helper", what: undefined }, "- Un ayudante: iniciado hace 2 minutos"],
   [{ step: 30 }, 'Último paso, iniciado hace 30 segundos: "Reading the timetable".'],
   [{ state: "waits_for_answer", question: "¿Qué día?" }, 'su respuesta a: "¿Qué día?".'],
   [{ state: "ended" }, "terminado hace 2 minutos, el resultado todavía no te ha llegado."],
@@ -180,7 +194,7 @@ describe("when she answers herself", () => {
     expect(c.calls).toEqual([]);
   });
 
-  test("she reads of all of it, not only the newest", async () => {
+  test("she reads of all of it, and first of what waits for them", async () => {
     const c = await call({
       openWork: () => [
         work({ what: "Ferry" }),
@@ -189,7 +203,62 @@ describe("when she answers herself", () => {
       ],
     });
     const told = await c.asks();
-    expect(told.match(/^- "\w+"/gmu)).toEqual(['- "Ferry"', '- "Visa"', '- "Hotel"']);
+    expect(told.match(/^- "\w+"/gmu)).toEqual(['- "Visa"', '- "Ferry"', '- "Hotel"']);
+    expect(told).toContain("Not in it: routines, reminders, long-running objectives");
+  });
+
+  test("jobs of which nobody knows whether they still run share the last line", async () => {
+    const unconfirmed = { by: "coding_agent", state: "unconfirmed" } as const;
+    const c = await call({
+      openWork: () => [
+        work({ ...unconfirmed, what: "Fix the clock", at: ago(180) }),
+        work({ ...unconfirmed, what: undefined, at: ago(240) }),
+        work(),
+        work({ what: "Send the map", by: "coding_agent", state: "starting" }),
+      ],
+    });
+    const told = await c.asks();
+    expect(told.split("\n").slice(-4)).toEqual([
+      `- "${FERRY}": ${RUNNING}.`,
+      '- "Send the map" (a coding agent): begun 2 minutes ago, being handed over now.',
+      '- Handed to a coding agent, and not known whether it is still being worked on: "Fix the clock" 3 minutes ago; something 4 minutes ago.',
+      "work>>>",
+    ]);
+  });
+
+  test("small talk does not bring it, and what may ask for it does", async () => {
+    const answers = [
+      { choice: "no", confidence: 0.9 },
+      { choice: "no", confidence: 0.6 },
+      { choice: "yes", confidence: 0.6 },
+      undefined,
+    ];
+    const questions: string[][] = [];
+    const c = await call({
+      openWork: () => [work()],
+      classify: createDecisionsClassifier({
+        apiKey: "fixture",
+        fetch: (async (_url: string, init: RequestInit) => {
+          const { questions: asked } = JSON.parse(String(init.body));
+          questions.push(asked.map(({ name }: { name: string }) => name));
+          const state = answers[questions.length - 1];
+          return Response.json({
+            answers: asked.map(({ name }: { name: string }) =>
+              name === "intent"
+                ? { choice: "none", confidence: 0.9 }
+                : name === "asks_state"
+                  ? state
+                  : { choice: "nothing", confidence: 0.9 },
+            ),
+          });
+        }) as unknown as typeof fetch,
+      }),
+    });
+    expect(await c.asks("Lovely morning.", "talk")).toBe(notWork);
+    for (const [index, words] of ["Hm, all good?", "And the ferry?", "Well?"].entries())
+      expect(await c.asks(words, `state-${index}`)).toContain(FERRY);
+    // It is asked in the one request that every turn makes.
+    expect(questions).toEqual(answers.map(() => ["intent", "asks_state", "called_off"]));
   });
 
   test("nothing open is said as that, and what is not known as not known", async () => {
@@ -253,6 +322,45 @@ describe("when she answers herself", () => {
     expect(told).toContain(FERRY);
   });
 
+  test("a result of which she may have spoken is not called unheard", async () => {
+    let verdict: "awaited" | "told" = "awaited";
+    const judged = Promise.withResolvers<void>();
+    const c = await call({
+      openWork: () => [],
+      judgeHeard: async ({ results }) => {
+        await judged.promise;
+        return { verdicts: results.map(() => verdict), mayBegin: false };
+      },
+    });
+    await c.result({ request: "When does it leave?" });
+    c.she("Nine, it leaves at nine.");
+    await Bun.sleep(2_000);
+    expect(await c.asks("So how is it going?", "first")).toContain(
+      '"When does it leave?": you were given word on this 3 seconds ago, and you may have told her already',
+    );
+    // A judge has read what she said, and it was not that.
+    judged.resolve();
+    await Bun.sleep(3_000);
+    expect(await c.asks("And now?", "second")).toContain("she has not heard it.");
+    verdict = "told";
+    await c.asks("Fine.", "third");
+    expect(await c.asks("And now?", "fourth")).toContain(NOTHING);
+  });
+
+  test("a question she was given has one line, with whether they have heard it", async () => {
+    const c = await call({
+      openWork: () => [work({ state: "waits_for_answer", question: "Which day?" })],
+    });
+    const output = { status: "question", prompt: "Which day?", choices: [] } as const;
+    await c.result({ output, isPending: () => true });
+    await Bun.sleep(3_000);
+    const told = await c.asks();
+    expect(told.match(/Which day\?/gu)).toHaveLength(1);
+    expect(told).toContain(
+      'waiting for her answer to: "Which day?". As far as is known, she has not heard the question from you.',
+    );
+  });
+
   test("a result is not said to have been given before she has it", async () => {
     const c = await call({ openWork: () => [] });
     await c.result({ request: "When does it leave?" }, true);
@@ -266,9 +374,10 @@ describe("when she answers herself", () => {
     const output = { status: "completed", summary: "The code is 4711." };
     await c.result({ output, sources: "kept-out", request: "What is the code?" });
     await c.result({ output, sources: "kept-out", providerCallId: "other" });
+    await c.result({ output, sources: "unknown", providerCallId: "third" });
     const told = await c.asks();
     expect(told).toContain('- "What is the code?": you were given word');
-    expect(told).toContain("- Something private: you were given word");
+    expect(told.match(/- Something private: you were given word/gu)).toHaveLength(2);
     expect(told).not.toContain("4711");
   });
 
@@ -300,13 +409,23 @@ describe("when she answers herself", () => {
   test("what does not fit is counted, and never passes for nothing", async () => {
     const c = await call({
       openWork: () =>
-        Array.from({ length: 40 }, (_, at) => work({ what: `Job ${at} ${"x".repeat(300)}` })),
+        Array.from({ length: 40 }, (_, at) =>
+          work({
+            what: `Job ${at} ${"x".repeat(300)}`,
+            state: at === 39 ? "waits_for_approval" : at % 2 ? "held" : "running",
+          }),
+        ),
     });
     const told = await c.asks();
     expect(Buffer.byteLength(told)).toBeLessThanOrEqual(1_600);
     const listed = told.match(/^- "Job/gmu)!.length;
     expect(listed).toBeGreaterThan(5);
-    expect(told).toContain(`(${40 - listed} more left out, for lack of room.)`);
+    // What waits for them is never the one left out.
+    expect(told.match(/^- "Job \d+/mu)![0]).toBe('- "Job 39');
+    const [, running, held] = told.match(
+      /\(Left out for lack of room: (\d+) running, (\d+) held for later\.\)/u,
+    )!;
+    expect(Number(held) + Number(running)).toBe(40 - listed);
     expect(told).toEndWith("work>>>");
   });
 

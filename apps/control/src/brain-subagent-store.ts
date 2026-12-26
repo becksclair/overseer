@@ -489,6 +489,17 @@ export class BrainSubagentStore {
       .all(voiceSessionId, threadGeneration);
   }
 
+  /** The sessions in which a worker is at work. */
+  sessionsAtWork(): string[] {
+    return this.#ready()
+      .query<{ sessionId: string }, []>(
+        `SELECT DISTINCT voice_session_id AS sessionId FROM brain_subagents
+         WHERE status = 'running' ORDER BY sessionId`,
+      )
+      .all()
+      .map(({ sessionId }) => sessionId);
+  }
+
   updateStatus(
     agentId: string,
     status: BrainSubagentStatus,

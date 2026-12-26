@@ -32,6 +32,7 @@ export {
   type CausalSink,
 } from "./analysis-causal.ts";
 import {
+  areNamed,
   asCarried,
   ContextSources,
   contextSnapshotSchema,
@@ -77,10 +78,13 @@ import {
 import { type LookKind, UnheardLooks } from "./unheard-looks.ts";
 
 import {
+  isUnconfirmedJob,
   openAiPrompts,
+  openWorkText,
   type DesktopHostLabelInput,
   type OpenAiLivePrompts,
   type OpenWorkLine,
+  type OpenWorkState,
   type ReconnectUpdate,
 } from "./prompts/index.ts";
 import type { DesktopPhrase } from "./desktop-phrases.ts";
@@ -864,6 +868,8 @@ type DialogueTurn = {
   isSpokenSince?: boolean;
   /** The judge heard that these words say themselves what they are about. */
   standsAlone?: true;
+  /** The judge heard that these words do not ask how things stand with what was asked for. */
+  asksNoState?: true;
   /** The judge heard a request for a message to go out, asked only while something stops that. */
   sendsMessage?: true;
   /** The judge heard only a listening sound or brief acknowledgement. */
@@ -972,13 +978,24 @@ export type ActiveWork = {
   waitsFor?: "answer" | "approval";
   sources: Sources;
 };
-export type { OpenWorkState } from "./prompts/index.ts";
+export type { AskedOn, OpenWorkState } from "./prompts/index.ts";
 /** One thing the owner asked for. `sources` are those of all its words. */
 export type OpenWork = Omit<OpenWorkLine, "seconds" | "step"> & {
   at?: number;
   step?: ActiveWork["step"];
   sources: Sources;
 };
+/**
+ * Whether she can have told them this already. She may have done so in words that no judge has
+ * read yet, or that none may read.
+ */
+const mayBeTold = (
+  { atMs, readToMs = -Infinity, isUnclear, turns }: UnheardAnswer,
+  { lastSpokeMs = -Infinity }: ActiveCall,
+) =>
+  isUnclear === true ||
+  turns === Infinity ||
+  (atMs !== undefined && lastSpokeMs > Math.max(atMs, readToMs));
 /** What a held-back handoff is told. How things stand is looked up when it is sent, and sent once. */
 type HeldNote = { text: string; saysState?: boolean };
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
@@ -4628,6 +4645,7 @@ export class OpenAiLiveGateway {
     const asked = readable.slice(-MAX_JUDGED);
     if (!this.opts.judgeHeard || !asked.length) return NOTHING_JUDGED;
     const started = Date.now();
+    const readToMs = recent.findLast(({ role }) => role === "assistant")?.endMs;
     try {
       const { verdicts, isUnclear, mayBegin } = await this.opts.judgeHeard(
         {
@@ -4649,6 +4667,7 @@ export class OpenAiLiveGateway {
       const unheard = asked.flatMap(({ answer }, index) => {
         const verdict = verdicts[index];
         if (!verdict || !call.unheard.has(answer)) return [];
+        answer.readToMs = readToMs;
         if (verdict === "told") call.unheard.settle(answer);
         else if (verdict === "likely_told") call.unheard.leansTold(answer);
         else if (!answer.isLikelyTold) {
@@ -5469,6 +5488,8 @@ export class OpenAiLiveGateway {
           },
         },
       }),
+      ...(this.opts.openWork &&
+        this.isOwnersCall(call) && { onAsksNoState: () => void (turn.asksNoState = true) }),
       ...(call.sessionChannel !== "phone_call" ? { allowHangup: true } : {}),
       ...(call.ownerBriefingCovers?.length && !call.analysis && !this.isExternalPhone(call)
         ? { ownerBriefingCovers: call.ownerBriefingCovers }
@@ -5509,6 +5530,7 @@ export class OpenAiLiveGateway {
     turn.knownPlans = false;
     turn.offeredScreen = undefined;
     turn.standsAlone = undefined;
+    turn.asksNoState = undefined;
     const input: TurnIntentRequest = {
       ...request,
       onKnownPlans: () => {
@@ -5582,12 +5604,12 @@ export class OpenAiLiveGateway {
   /** What a handoff that needs no work comes back with. */
   private answerYourself({ locale }: ActiveCall, turn: DialogueTurn): HeldNote {
     const { knownPlans, notWork } = openAiPrompts(locale);
-    return turn.knownPlans ? { text: knownPlans } : { text: notWork, saysState: true };
+    return turn.knownPlans ? { text: knownPlans } : { text: notWork, saysState: !turn.asksNoState };
   }
 
   /**
-   * How all stands that the owner asked for, for an answer that she gives herself. `room` is what
-   * one append still holds. What does not fit is counted.
+   * How all stands that the owner asked for, for an answer that she gives herself. What waits for
+   * the owner comes first. `room` is what one append still holds, and what does not fit is counted.
    */
   private openWorkNote(
     call: ActiveCall,
@@ -5602,39 +5624,62 @@ export class OpenAiLiveGateway {
       this.opts.onError?.(error);
     }
     if (!open) return { text: openWorkUnknown, sources: [] };
-    const works: OpenWork[] = [
-      ...call.unheard.awaited().map(({ request, about, sources, sentAt, unread }): OpenWork => {
-        const isNamed = request !== undefined || sources === "kept-out";
-        return {
-          what: isNamed ? request : about,
-          sources: isNamed ? [] : asCarried(sources),
-          // Live has not taken all of it.
-          state: unread?.size ? "arriving" : "unheard",
-          at: unread?.size ? undefined : sentAt,
-        };
-      }),
-      ...open,
-    ];
-    const write = (limit: number, count = works.length) =>
-      openWork(
-        works.slice(0, count).map(({ what, at, step, question, by, state }) => ({
-          by,
+    const works = [...open];
+    const words: OpenWork[] = [];
+    for (const answer of call.unheard.awaited()) {
+      const { request, about, sources, sentAt, unread, isPending } = answer;
+      // Live has not taken all of it.
+      const state = unread?.size ? "arriving" : mayBeTold(answer, call) ? "maybe_told" : "unheard";
+      const asking = isPending
+        ? works.findIndex((work) => work.state === "waits_for_answer" && !work.by && !work.askedOn)
+        : -1;
+      // The question of the work that runs has its line already.
+      if (asking >= 0) works[asking] = { ...works[asking]!, questionIs: state };
+      else
+        words.push({
+          // The list itself draws only on named sources, or nothing she says next could be kept.
+          what: request ?? (areNamed(sources) ? about : undefined),
+          sources: request === undefined && areNamed(sources) ? asCarried(sources) : [],
           state,
-          what: what && clip(what, limit, cutShort),
-          question: question && clip(question, limit, cutShort),
-          seconds: at === undefined ? undefined : secondsSince(at),
-          step: step && {
-            text: clip(step.text, limit, cutShort),
-            seconds: secondsSince(step.at),
-          },
-        })),
-        works.length - count,
+          at: state === "arriving" ? undefined : sentAt,
+        });
+    }
+    const rank = (work: OpenWork) =>
+      work.state === "waits_for_answer" || work.state === "waits_for_approval"
+        ? 0
+        : isUnconfirmedJob(work)
+          ? 2
+          : 1;
+    works.unshift(...words);
+    const ranked = works.toSorted((one, other) => rank(one) - rank(other));
+    const write = (limit: number, count = works.length) => {
+      const leftOut: Partial<Record<OpenWorkState, number>> = {};
+      for (const { state } of ranked.slice(count)) leftOut[state] = (leftOut[state] ?? 0) + 1;
+      return openWorkText(
+        openWork,
+        ranked
+          .slice(0, count)
+          .map(({ by, askedOn, state, questionIs, what, at, step, question }) => ({
+            by,
+            askedOn,
+            state,
+            questionIs,
+            what: what && clip(what, limit, cutShort),
+            question: question && clip(question, limit, cutShort),
+            seconds: at === undefined ? undefined : secondsSince(at),
+            step: step && {
+              text: clip(step.text, limit, cutShort),
+              seconds: secondsSince(step.at),
+            },
+          })),
+        leftOut,
       );
+    };
     let count = works.length;
     let text = write(250);
     if (byteLength(text) > room) text = write(80);
     while (byteLength(text) > room && count > 1) text = write(80, (count -= 1));
-    return { text, sources: joinSources(works.slice(0, count).map(({ sources }) => sources)) };
+    return { text, sources: joinSources(ranked.slice(0, count).map(({ sources }) => sources)) };
   }
 
   private async judgeOnce(call: ActiveCall, turn: DialogueTurn, input: TurnIntentRequest) {
@@ -5660,6 +5705,8 @@ export class OpenAiLiveGateway {
         needsScreen: answer?.needsScreen,
         operatesScreen: answer?.operatesScreen,
         shown: answer?.shown,
+        answersTo: answer?.answersTo,
+        asksState: answer?.asksState,
         calledOff: answer?.calledOff,
         latencyMs: Math.round(performance.now() - started),
         input,

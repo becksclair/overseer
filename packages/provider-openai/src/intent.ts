@@ -126,6 +126,8 @@ export type TurnIntentRequest = {
    * own words say what, or the assistant has asked it since.
    */
   hiddenReply?: { before?: string; onAnswersTo: (what: "itself" | "asked_since") => void };
+  /** Called if this turn is known not to ask how things stand with what was asked for before. */
+  onAsksNoState?: () => void;
   /**
    * Analysis Mode, the assistant's private diagnostic mode. `available` lets the turn ask to enter
    * it. `active` judges a turn spoken inside it, and `recall` a turn right after it that may ask
@@ -152,6 +154,8 @@ export type TurnAnswer = {
   shown?: { choice: string; confidence: number };
   /** What shows what the turn is about, where some of what was said before is private. */
   answersTo?: { choice: string; confidence: number };
+  /** Whether the turn asks how things stand with what was asked for before, where it was asked. */
+  asksState?: { choice: string; confidence: number };
   /** What the turn calls off, if anything. */
   calledOff?: { choice: string; confidence: number };
 };
@@ -212,6 +216,29 @@ const ANSWERS_TO = (before?: string): Question => ({
   ],
 });
 const ANSWERS_TO_MIN_CONFIDENCE = 0.75;
+
+/**
+ * Asked beside the intent on the owner's own calls. An assistant that answers a turn herself is told
+ * how all requests stand, and small talk should not bring that.
+ */
+const ASKS_STATE: Question = {
+  name: "asks_state",
+  instructions:
+    "Does the user's last turn ask how things stand with something the user asked for before?",
+  choices: [
+    {
+      value: "yes",
+      description:
+        "Asks whether something is done, still running, waiting or forgotten, how far it is, what came of it, or what is open. Also a question that can mean that, such as how it is going",
+    },
+    {
+      value: "no",
+      description:
+        "Anything else: a greeting, thanks, a remark, talk about the day or about how somebody is, a new request, or a question about something else",
+    },
+  ],
+};
+const ASKS_STATE_MIN_CONFIDENCE = 0.75;
 
 /**
  * Asked beside the intent. Calling off a reminder sounds like calling off the work that runs, so as
@@ -688,6 +715,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       onDesktopPhrase,
       onSendsMessage,
       hiddenReply,
+      onAsksNoState,
       onLookupMode,
       signal,
       onAnswer,
@@ -1148,11 +1176,15 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(askScreen && desktopMode ? [OPERATES_SCREEN] : []),
           ...(askShown ? [SHOWN(askShown)] : []),
           ...(hiddenReply ? [ANSWERS_TO(hiddenReply.before)] : []),
+          ...(onAsksNoState ? [ASKS_STATE] : []),
           CALLED_OFF,
         ],
         signal,
       );
       const calledOff = additional.pop();
+      const asksState = onAsksNoState && additional.pop();
+      if (asksState?.choice === "no" && asksState.confidence >= ASKS_STATE_MIN_CONFIDENCE)
+        onAsksNoState?.();
       const answersTo = hiddenReply && additional.pop();
       if (
         (answersTo?.choice === "itself" || answersTo?.choice === "asked_since") &&
@@ -1184,6 +1216,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(operatesScreen && { operatesScreen: verdictOf(operatesScreen) }),
           ...(shown && { shown: verdictOf(shown) }),
           ...(answersTo && { answersTo: verdictOf(answersTo) }),
+          ...(asksState && { asksState: verdictOf(asksState) }),
           ...(calledOff && { calledOff: verdictOf(calledOff) }),
         },
       );

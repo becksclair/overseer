@@ -1,6 +1,8 @@
 /** All that the owner asked for in a session and that is not over for them, as a call may read it. */
 import { afterEach, describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import { linkWork } from "./main-conversation.ts";
+import { startSession } from "./main-conversation-fixture.ts";
 import {
   cleanUpRuntimeDatabases,
   FakeOperator,
@@ -48,6 +50,11 @@ async function open() {
         { queued: true },
       );
     },
+    /** What is told of it on another device, which shares the conversation. */
+    elsewhere() {
+      startSession(ledger, "kitchen");
+      return call.runtime.openWork("kitchen")!;
+    },
     async asks() {
       operator.emit({
         kind: "question",
@@ -84,6 +91,76 @@ describe("what is open for the owner", () => {
       expect(work).toMatchObject({ state: "running", at: c.askedAt, sources: MAIL });
       expect(work!.step!.text).toBe("Reading a mail");
       expect(work!.step!.at).toBeGreaterThanOrEqual(before);
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("a step that draws on something private is left out, and not the request", async () => {
+    const c = await open();
+    try {
+      recordSources(c.ledger.database, SESSION, c.taskId, "kept-out");
+      c.operator.emit({
+        kind: "progress",
+        eventId: "progress",
+        threadId: "operator-session",
+        text: "Reading.",
+        activity: "Reading a password",
+      });
+      await until(() => c.runtime.activeWork(SESSION)?.step !== undefined);
+      expect(c.works()).toEqual([{ what: REQUEST, state: "running", at: c.askedAt, sources: [] }]);
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("work of another device, with where it was asked for", async () => {
+    const c = await open();
+    try {
+      c.hold("second", "Find the ferry");
+      const [running, held, ...rest] = c.elsewhere();
+      expect(running).toMatchObject({
+        what: REQUEST,
+        state: "running",
+        at: c.askedAt,
+        askedOn: { kind: "desktop" },
+      });
+      expect(held).toMatchObject({ what: "Find the ferry", state: "held" });
+      expect(rest).toEqual([]);
+      await c.asks();
+      expect(c.runtime.openWork("kitchen")![0]).toMatchObject({
+        state: "waits_for_answer",
+        question: "Which checkout?",
+      });
+      // On its own device nothing says so.
+      expect(c.works()[0]!.askedOn).toBeUndefined();
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("work of another device without its words, if only that one may show them", async () => {
+    const c = await open();
+    try {
+      // As when a secret was opened there.
+      recordSources(c.ledger.database, SESSION, c.taskId, "kept-out");
+      c.ledger.conversation.withhold(SESSION);
+      expect(c.works()[0]!.what).toBeUndefined();
+      expect(c.elsewhere()).toEqual([
+        { state: "running", at: c.askedAt, sources: [], askedOn: { kind: "desktop" } },
+      ]);
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("work of a session outside of the conversation is still not called nothing", async () => {
+    const c = await open();
+    try {
+      c.ledger.conversation.leave(SESSION);
+      expect(c.elsewhere()).toEqual([
+        { state: "running", at: c.askedAt, sources: [], askedOn: {} },
+      ]);
     } finally {
       await c.close();
     }
@@ -135,6 +212,44 @@ describe("what is open for the owner", () => {
       await until(() => c.works().length === 0);
     } finally {
       given.resolve();
+      await c.close();
+    }
+  });
+
+  test("one that ended after a hang-up, until its result was presented", async () => {
+    const c = await open();
+    try {
+      operatorReply(c.operator, "result", "Three files");
+      operatorFinish(c.operator, "finished");
+      await until(() => c.works().length === 0);
+      const { database } = c.ledger;
+      database.run("UPDATE delegations SET callback_state = 'eligible'");
+      const { id, sequence } = database
+        .query<{ id: string; sequence: number }, []>(
+          "SELECT delegation_id AS id, terminal_event_sequence AS sequence FROM delegations",
+        )
+        .get()!;
+      const { threadGeneration, contextEpoch } = c.ledger.operatorGeneration(SESSION)!;
+      c.ledger.createLateOutcomeCandidate({
+        candidateId: "late",
+        voiceSessionId: SESSION,
+        delegationId: id,
+        taskId: c.taskId,
+        terminalEventSequence: sequence,
+        expectedThreadGeneration: threadGeneration,
+        expectedContextEpoch: contextEpoch,
+        outcomeKind: "research",
+        originCallExpired: true,
+      });
+      expect(c.works()).toMatchObject([{ what: REQUEST, state: "ended" }]);
+      database.run("UPDATE late_outcome_candidates SET context_epoch = context_epoch + 1");
+      expect(c.works()).toEqual([]);
+      database.run(
+        `UPDATE late_outcome_candidates
+         SET context_epoch = context_epoch - 1, state = 'presented', claimed_at = updated_at`,
+      );
+      expect(c.works()).toEqual([]);
+    } finally {
       await c.close();
     }
   });
@@ -200,9 +315,13 @@ describe("what is open for the owner", () => {
          VALUES (?, ?, ?, 'local', ?, 'test', 'test-model', ?, ?, ?)`,
         [id, SESSION, generation, `project-${id}`, `thread-${id}`, state, at],
       );
-    const errand = (state: "active" | "awaiting_owner_input" | "scheduled_retry" | "confirmed") => {
+    const errand = (
+      state: "active" | "awaiting_owner_input" | "scheduled_retry" | "confirmed",
+      rehearsal?: object,
+    ) => {
+      const errandId = rehearsal ? "rehearsal" : state;
       ledger.phoneErrands.createErrand({
-        errandId: state,
+        errandId,
         originatingSessionId: SESSION,
         venueName: "Vet",
         normalizedPhone: "+34900111222",
@@ -210,9 +329,10 @@ describe("what is open for the owner", () => {
         state,
       });
       ledger.database.run(
-        `UPDATE phone_errands SET brief_json = json_object('originatingGeneration', ?)
+        `UPDATE phone_errands
+         SET brief_json = json_object('originatingGeneration', ?, 'rehearsal', json(?))
          WHERE errand_id = ?`,
-        [generation, state],
+        [generation, JSON.stringify(rehearsal ?? null), errandId],
       );
     };
     try {
@@ -227,6 +347,16 @@ describe("what is open for the owner", () => {
       job("starts", "launching", Date.parse(LONG_AGO) + 1);
       job("ends", "cancelling", Date.parse(LONG_AGO) + 2);
       job("over", "stopped");
+      linkWork(ledger.database, { sessionId: SESSION, kind: "subagent", refId: "reads" }, [
+        c.taskId,
+      ]);
+      for (const id of ["reads", "unlinked"]) recordSources(ledger.database, SESSION, id, []);
+      recordSources(ledger.database, SESSION, c.taskId, []);
+      recordSources(ledger.database, SESSION, "subagent:reads", MAIL);
+      c.hold("clock", "Fix the clock");
+      const thread = { sessionId: SESSION, kind: "t3_thread", refId: "thread-open" } as const;
+      linkWork(ledger.database, thread, [c.taskId, "task-clock"]);
+      errand("active", {});
       for (const state of [
         "active",
         "awaiting_owner_input",
@@ -235,22 +365,34 @@ describe("what is open for the owner", () => {
       ] as const)
         errand(state);
 
-      const [first, ...others] = c.works();
+      const [first, held, ...others] = c.works();
       expect(first).toMatchObject({ what: REQUEST });
+      expect(held).toMatchObject({ what: "Fix the clock", state: "held" });
       expect(others.map(({ what, by, state }) => [by, what, state])).toEqual([
         ["helper", "Read the guide", "running"],
-        ["coding_agent", "project-open", "unconfirmed"],
-        ["coding_agent", "project-starts", "starting"],
-        ["coding_agent", "project-ends", "stopping"],
-        ["phone", "Book a visit (active)", "running"],
-        ["phone", "Book a visit (awaiting_owner_input)", "waits_for_answer"],
-        ["phone", "Book a visit (scheduled_retry)", "waits"],
+        ["coding_agent", undefined, "stopping"],
+        ["coding_agent", undefined, "starting"],
+        // Named by the last request that instructed it.
+        ["coding_agent", "Fix the clock", "unconfirmed"],
+        // Nobody recorded what its goal draws on. Without it, what she says next can be remembered.
+        ["phone", undefined, "running"],
+        ["phone", undefined, "waits_for_answer"],
+        ["phone", undefined, "waits"],
+      ]);
+      expect(others.map(({ sources }) => sources)).toEqual([
+        [{ kind: "connector", ref: "mail", isCarried: true }],
+        ...Array.from({ length: 6 }, () => []),
       ]);
       // The helper counts from its last job, and not from when it was first asked.
-      expect(others.slice(0, 2).map(({ at }) => at)).toEqual([
-        Date.parse(LONG_AGO),
-        Date.parse(LONG_AGO),
-      ]);
+      expect([others[0]!.at, others[3]!.at]).toEqual([Date.parse(LONG_AGO), Date.parse(LONG_AGO)]);
+
+      const elsewhere = c.elsewhere().filter(({ by }) => by);
+      expect(elsewhere.map(({ what }) => what)).toEqual(others.map(({ what }) => what));
+      for (const { askedOn } of elsewhere) expect(askedOn).toEqual({ kind: "desktop" });
+      // A helper without a record of what it draws on.
+      ledger.database.run("DELETE FROM source_labels WHERE source = 'subagent:reads'");
+      expect(c.works().find(({ by }) => by === "helper")).toMatchObject({ sources: [] });
+      expect(c.works().find(({ by }) => by === "helper")!.what).toBeUndefined();
     } finally {
       await c.close();
     }

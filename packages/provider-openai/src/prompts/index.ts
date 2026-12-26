@@ -16,12 +16,17 @@ export type {
   FileChangeCounts,
   FunctionOutputPrompts,
   OpenAiLivePrompts,
-  OpenWorkLine,
-  OpenWorkState,
   ReconnectUpdate,
   WaitingStatus,
   WorkState,
 } from "./en.ts";
+export {
+  type AskedOn,
+  isUnconfirmedJob,
+  type OpenWorkLine,
+  type OpenWorkState,
+  openWorkText,
+} from "./open-work.ts";
 export { EN_OPENAI_LIVE_PROMPTS } from "./en.ts";
 export { ES_ES_OPENAI_LIVE_PROMPTS } from "./es-ES.ts";
 
