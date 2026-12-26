@@ -8,7 +8,7 @@ import {
 } from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
-import { readSharedTurns } from "./conversation-history.ts";
+import { readRepliesSince } from "./said-elsewhere.ts";
 import { saveJobItem } from "./job-items.ts";
 import { isHiddenReply, isHiddenTask, recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import type { Ledger } from "./ledger.ts";
@@ -556,34 +556,15 @@ export class JobAlerts {
   ) {
     const { ledger, judge } = this.options;
     const { session_id: sessionId } = row;
-    let checkedThrough = after;
+    const checked = new Set<string>();
     return () => {
       if (!judge || results.some((result) => !result) || !this.#isOpen(row)) return;
-      const through = ledger.sessionEventSequence(sessionId);
-      if (through <= checkedThrough) return;
-      // An inbox item need not have an event of its own. Avoid projecting the whole session.
-      const boundary =
-        this.#database
-          .query<{ sequence: number }, [string, string]>(
-            "SELECT sequence FROM session_events WHERE session_id = ? AND created_at <= ? ORDER BY sequence DESC LIMIT 1",
-          )
-          .get(sessionId, finishedAt)?.sequence ?? 0;
-      const previous = checkedThrough;
-      checkedThrough = through;
-      if (through <= boundary) return;
-      const answers = readSharedTurns(this.#database, sessionId, {
-        after: Math.max(after, boundary),
-        spoken: false,
-      }).turns.filter(
-        ({ event, message }) =>
-          (event.type === "AssistantTurnFinal" || event.type === "TaskCompleted") &&
-          !message.isHidden &&
-          message.createdAt > finishedAt &&
-          event.taskId &&
-          ledger.typedRequest(event.taskId)?.sessionId === sessionId,
+      const answers = readRepliesSince(this.#database, sessionId, finishedAt, after).filter(
+        (reply) => ledger.typedRequest(reply.taskId)?.sessionId === reply.sessionId,
       );
-      if (!answers.some(({ event }) => event.sequence > previous)) return;
-      const said = answers.map(({ message }) => message.text);
+      if (!answers.some(({ eventId }) => !checked.has(eventId))) return;
+      for (const { eventId } of answers) checked.add(eventId);
+      const said = answers.map(({ text }) => text);
       // One answer about one worker cannot settle the rest of the job.
       return Promise.all(
         results.map(async (result) => {

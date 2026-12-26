@@ -1356,6 +1356,52 @@ export function requestsInThread(
   return found;
 }
 
+/** Visible written replies since a time across the owner's conversation. Only in the
+ * originating session does the sequence of the job's own answer also apply. */
+export function readRepliesSince(
+  database: Database,
+  readerId: string,
+  since: string,
+  after: number,
+) {
+  const conversationId = conversationOf(database, readerId);
+  const legs = database
+    .query<{ sessionId: string; sequences: string }, [string, string, string | null, number]>(`
+      SELECT e.session_id AS sessionId, json_group_array(e.sequence) AS sequences
+      FROM session_events e INDEXED BY session_events_history
+      CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
+      WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at > ?1
+        AND e.event_type IN ('AssistantTurnFinal', 'TaskCompleted')
+        AND ${EVENT_TASK("e")} IS NOT NULL AND e.event_id NOT GLOB 'voice:*'
+        AND (e.session_id = ?2 OR (leg.conversation_id = ?3 AND leg.kind <> 'objective'))
+        AND (e.session_id <> ?2 OR e.sequence > ?4)
+        AND ${isShared(database)}
+      GROUP BY e.session_id
+    `)
+    .all(since, readerId, conversationId ?? null, after);
+  return legs
+    .flatMap(({ sessionId, sequences }) =>
+      readSharedTurns(database, sessionId, {
+        sequences: JSON.parse(sequences),
+        spoken: false,
+      }).turns.flatMap(({ event, message }) =>
+        message.isHidden || !event.taskId
+          ? []
+          : [
+              {
+                sessionId,
+                sequence: event.sequence,
+                eventId: event.eventId,
+                taskId: event.taskId,
+                at: message.createdAt,
+                text: message.text,
+              },
+            ],
+      ),
+    )
+    .toSorted(byTime);
+}
+
 /**
  * What the owner typed after a time, in any session that this one may know, oldest first, without
  * what the thread for the work of this one has already. `given` has what came from another one, for
