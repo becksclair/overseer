@@ -3885,13 +3885,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Whether the owner asked for it there. */
   const isPrivateTask = (task: TaskDispatch) =>
     isPrivateConversation(task.sessionId) && taskTrustTier(task) === "owner";
+  /** The owner themselves in their own conversation, and not somebody on the phone line. */
+  const isOwnerThere = (sessionId: string) =>
+    !phoneTrustSessions.has(sessionId) && isPrivateConversation(sessionId);
   const canPeekContext = (sessionId: string) => {
-    if (
-      options.liveContextEnabled === false ||
-      phoneTrustSessions.has(sessionId) ||
-      !isPrivateConversation(sessionId)
-    )
-      return false;
+    if (options.liveContextEnabled === false || !isOwnerThere(sessionId)) return false;
     const generation = ledger.operatorGeneration(sessionId);
     return Boolean(
       generation &&
@@ -7734,24 +7732,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   const cardNoteKey = (connection: OpenAiConnection, approvalId: string) =>
     `${callIdForUsage(connection)} ${approvalId}`;
+  /** Whether the owner is in a part of their one conversation, also one that has left memory. */
+  const isOwnersPart = (sessionId: string) =>
+    ledger.conversation.has(sessionId) && isOwnerThere(sessionId);
   /**
    * The calls that hear of a card: that of its own session first, and those that the owner is on
-   * elsewhere if every device may show it. One that heard of it before is told what comes of it.
+   * elsewhere if every device may show it. One that heard of it before is told what comes of it,
+   * whatever has become of the session of the card since.
    */
   const callsForCard = (
     card: Pick<PluginApprovalChange, "sessionId" | "taskId" | "approvalId"> & { state: string },
+    isCleared = false,
   ) =>
     [...new Set([card.sessionId, ...openAiConnections.keys()])].flatMap((voiceSessionId) => {
       const connection = openAiConnections.get(voiceSessionId);
       if (!takesNews(connection)) return [];
+      const isNoted = cardsNoted.has(cardNoteKey(connection, card.approvalId));
       const isTold =
         voiceSessionId === card.sessionId
-          ? isOwnersSession(voiceSessionId)
-          : isOwnersLeg(voiceSessionId) &&
-            isOwnersLeg(card.sessionId) &&
-            (service.showsTask(card.sessionId, card.taskId) === true ||
-              (card.state !== "waiting" &&
-                cardsNoted.has(cardNoteKey(connection, card.approvalId))));
+          ? !isCleared && isOwnersSession(voiceSessionId)
+          : isOwnersPart(voiceSessionId) &&
+            ((card.state !== "waiting" && isNoted) ||
+              (!isCleared &&
+                isOwnersPart(card.sessionId) &&
+                service.showsTask(card.sessionId, card.taskId) === true));
       return isTold ? [{ voiceSessionId, connection }] : [];
     });
   /** What a card draws on, or with its author the message on it, for a call in this session. */
@@ -7834,10 +7838,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /** Tells the calls that are up of a card, and what came of it. */
   const noteApprovalCard = (change: PluginApprovalChange) => {
-    const { threadGeneration } = ledger.operatorGeneration(change.sessionId) ?? {};
-    if (change.threadGeneration !== threadGeneration) return;
+    // A Reset leaves the card behind, with what it was about. Another call still takes it to wait.
+    const isCleared =
+      change.threadGeneration !== ledger.operatorGeneration(change.sessionId)?.threadGeneration;
     const onlyHere = service.isWithheldTask(change.sessionId, change.taskId);
-    for (const call of callsForCard(change)) {
+    for (const call of callsForCard(change, isCleared)) {
       const { voiceSessionId, connection } = call;
       const { approvalCardBrief } = controlPrompts(sessionLocale(voiceSessionId));
       const isNoted = options.openAiRealtime?.noteWatch?.({
@@ -7848,7 +7853,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         brief: approvalCardBrief({ ...change, onlyHere }),
         sources: cardSources(change, voiceSessionId),
         // It can name what the work had read, as the one a draft is to.
-        restsOn: cardWork(change, voiceSessionId),
+        restsOn: isCleared ? NOTHING : cardWork(change, voiceSessionId),
         bare: true,
         // The owner tapped Send and takes it for done.
         ...(cameToNothing(change.state) && {

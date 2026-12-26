@@ -128,8 +128,8 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier" | "messag
    * not known to be recorded yet, or the thread was cut since.
    */
   told?: { state: OwnerCard["state"]; at: number; by?: string; isInDoubt?: true };
-  /** The call that was told what became of it. */
-  toldOnCall?: string;
+  /** The calls that were told what became of it. */
+  toldOnCall?: readonly string[];
   /**
    * Its work ended before the operator had read all of it: a new message ended Overseer's own check
    * of a reply, somebody cancelled the work, or the daemon stopped in it and the thread goes on.
@@ -612,7 +612,7 @@ export class PluginApprovals {
   outcomesSince(sessionId: string, since: number, callId: string): PluginApprovalChange[] {
     return this.#everywhere(sessionId).flatMap((card, index, cards) => {
       const state = MOST_TELLING.find((outcome) => outcome === card.state);
-      if (!state || card.since < since || card.toldOnCall === callId) return [];
+      if (!state || card.since < since || card.toldOnCall?.includes(callId)) return [];
       const { threadGeneration, approvalId, taskId, plugin, tool, sendsMessage, to } = card;
       const of = { sessionId: card.sessionId, threadGeneration, taskId, approvalId };
       const about = { ...of, plugin, tool, sendsMessage, ...(to && { to }) };
@@ -624,7 +624,8 @@ export class PluginApprovals {
   toldOnCall({ sessionId, approvalId }: Pick<OwnerCard, "sessionId" | "approvalId">, id: string) {
     const card = this.#cards.get(sessionId)?.find((other) => other.approvalId === approvalId);
     if (!card || !MOST_TELLING.some((outcome) => outcome === card.state)) return;
-    card.toldOnCall = id;
+    if (card.toldOnCall?.includes(id)) return;
+    card.toldOnCall = [...(card.toldOnCall ?? []), id];
     this.#save(card);
   }
 

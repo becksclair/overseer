@@ -130,7 +130,7 @@ export class ApprovedCardStore {
         Number(card.isUntracked ?? false),
         card.cutOff ?? null,
         toldJson(card),
-        card.toldOnCall ?? null,
+        card.toldOnCall ? JSON.stringify(card.toldOnCall) : null,
       );
   }
 
@@ -146,13 +146,17 @@ export class ApprovedCardStore {
         card.since,
         card.cutOff ?? null,
         toldJson(card),
-        card.toldOnCall ?? null,
+        card.toldOnCall ? JSON.stringify(card.toldOnCall) : null,
         card.approvalId,
       );
   }
 }
 
 const toldJson = ({ told }: OwnerCard) => (told ? JSON.stringify(told) : null);
+
+/** Earlier builds kept only the last call, by its bare ID. */
+const toldCalls = (saved: string): string[] =>
+  saved.startsWith("[") ? (JSON.parse(saved) as string[]) : [saved];
 
 const toCard = (row: CardRow): OwnerCard => ({
   approvalId: row.approval_id,
@@ -170,6 +174,6 @@ const toCard = (row: CardRow): OwnerCard => ({
   ...(row.is_own_tool === 1 && { isOwnTool: true }),
   ...(row.is_untracked === 1 && { isUntracked: true }),
   ...(row.cut_off && { cutOff: row.cut_off }),
-  ...(row.told_on_call !== null && { toldOnCall: row.told_on_call }),
+  ...(row.told_on_call !== null && { toldOnCall: toldCalls(row.told_on_call) }),
   ...(row.told !== null && { told: JSON.parse(row.told) as NonNullable<OwnerCard["told"]> }),
 });

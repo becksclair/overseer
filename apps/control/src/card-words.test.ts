@@ -11,8 +11,9 @@ import { recordTaskSources } from "./conversation-archive.ts";
 import { recordLegReads } from "./leg-reads.ts";
 import { ControlSocket, FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { MAX_MESSAGE_BYTES, messageOnCard } from "./message-on-card.ts";
-import { openAiCall } from "./runtime-fixture.ts";
+import { openAiCall, resetCommand } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { isWithheldFromMemory } from "./private-memory.ts";
 import { callOf, helperSource, recordSources } from "./source-labels.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { startTypedWork, write } from "./typed-work-fixture.ts";
@@ -309,6 +310,20 @@ describe("a message that waits for the owner's approval during a call", () => {
     expect(texts()).toHaveLength(2);
   });
 
+  test("is not told of again after a Reset, which that call goes on with", async () => {
+    const { work, desk, voice, waits } = await onCall();
+    work.follow([["spawn_agent", { ...write(WRITTEN)[1], wait: false }]]);
+    desk.socket.send(task("mac", desk.socket.epoch, "send", `Tell Nora: ${READ_OUT}`));
+    await desk.card();
+    await waits();
+    await until(() => work.state("send") === "completed");
+    const told = voice.noted.length;
+    desk.socket.send(resetCommand("mac", desk.socket.epoch));
+    const isUp = () => work.runtime.pendingApprovalNodes("mac").length > 0;
+    await until(() => work.ledger.operatorGeneration("mac")?.threadGeneration === 2 && !isUp());
+    expect(voice.noted).toHaveLength(told);
+  });
+
   test("is not told to a caller who takes the line while it waits", async () => {
     const { work, desk, voice, asks, texts, unseen } = await onCall("later");
     asks(WRITTEN);
@@ -330,7 +345,12 @@ const on = <T extends { voiceSessionId: string }>(told: T[], call: string) =>
  */
 async function onAnotherDevice(...calls: ("pocket" | "line")[]) {
   const voice = new Voice();
-  const work = await startTypedWork({ openAiRealtime: voice });
+  // With the daemon's own check of what has left memory.
+  const work = await startTypedWork((ledger) => ({
+    openAiRealtime: voice,
+    isSessionExcludedFromHindsight: (sessionId, threadGeneration) =>
+      isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
+  }));
   enrollPhone(work.ledger, "phone");
   const desk = await work.owner("mac", undefined, CARD);
   const pocket = await work.owner("pocket", "phone", CARD);
@@ -432,17 +452,67 @@ describe("a message that waits on the owner's Mac while they are on a call elsew
     expect([notes("pocket"), about("pocket")]).toEqual([[], []]);
   });
 
-  test("is not left as waiting if a secret comes in after the call was told of it", async () => {
+  test("is told if a secret was read in that chat before, which has no part in it", async () => {
     const { work, desk, asks, notes, about } = await onAnotherDevice("pocket");
     work.ledger.conversation.withhold("mac");
     asks();
     const card = await desk.card();
     await until(() => about("pocket").length > 0);
+    desk.approve(card);
+    await until(() => work.state("send") === "completed");
+    expect(notes("pocket").at(-1)!.brief).toStartWith("The owner approved it and the plugin has");
+  });
+
+  test("is not left as waiting if the call itself leaves memory", async () => {
+    const { work, desk, asks, notes, about } = await onAnotherDevice("pocket");
+    asks();
+    const card = await desk.card();
+    await until(() => about("pocket").length > 0);
+    work.ledger.conversation.withhold("pocket");
+    desk.approve(card);
+    await until(() => work.state("send") === "completed");
+    expect(notes("pocket").at(-1)!.brief).toStartWith("The owner approved it and the plugin has");
+  });
+
+  test("is not left as waiting if a secret comes in after the call was told of it", async () => {
+    const { work, desk, asks, notes, about } = await onAnotherDevice("pocket");
+    asks();
+    const card = await desk.card();
+    await until(() => about("pocket").length > 0);
+    work.ledger.conversation.withhold("mac");
     recordTaskSources(work.ledger.database, "mac", "task-send", "kept-out");
     expect(about("pocket")[0]!.isCurrent!()).toBe(false);
     desk.approve(card, "deny");
     await until(() => work.state("send") === "completed");
     expect(notes("pocket").at(-1)!.brief).toStartWith("The owner declined the card");
+  });
+
+  test("is not left as waiting if a Reset of the Mac takes its card away", async () => {
+    const { work, desk, notes, about } = await onAnotherDevice("pocket");
+    // The request ends, and its worker still waits for the owner.
+    const start = work.holdWorkers();
+    work.follow([["spawn_agent", { ...write(WRITTEN)[1], wait: false }]]);
+    desk.socket.send(task("mac", desk.socket.epoch, "send", `Tell Nora: ${READ_OUT}`));
+    await until(() => work.workers.length > 0);
+    recordTaskSources(work.ledger.database, "mac", "task-send", [{ kind: "mail" }]);
+    start();
+    await desk.card();
+    await until(() => about("pocket").length > 0 && work.state("send") === "completed");
+    const [waiting] = notes("pocket");
+    desk.socket.send(resetCommand("mac", desk.socket.epoch));
+    await until(() => notes("pocket").length > 1);
+    expect(notes("pocket").slice(1)).toMatchObject([
+      {
+        key: waiting!.key,
+        sources: [{ kind: "mail" }],
+        brief: expect.stringContaining("is no longer on screen"),
+      },
+    ]);
+    expect(about("pocket")[0]!.isCurrent!()).toBe(false);
+    // Nothing from before the Reset is on record for the call again.
+    expect(
+      work.ledger.database.query("SELECT 1 FROM call_told WHERE source_session_id = 'mac'").all(),
+    ).toEqual([]);
   });
 });
 
