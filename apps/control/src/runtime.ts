@@ -12478,17 +12478,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // A call that is still being set up has asked for nothing.
     const connection = openAiConnections.get(sessionId);
     const call = connection?.ambient === ambient ? connection : undefined;
-    const results = workers.workerResults(sessionId, generation, {
-      callId: call && callIdForUsage(call),
-    });
+    const owedTasks = call
+      ? ledger.tasksOwedTo({ sessionId, providerSessionId: call.providerSessionId })
+      : [];
+    const isWorkedOn = (asked: string) => slot.task?.taskId === asked || owedTasks.includes(asked);
+    const results = workers
+      .workerResults(sessionId, generation, { callId: call && callIdForUsage(call) })
+      ?.map((result) => {
+        const interim = workers.interimOf(result, sessionId, generation, isWorkedOn);
+        return Object.assign({}, result, interim && { interim });
+      });
     const onTheirWay = new Set<string>();
-    if (call)
-      for (const owed of ledger.tasksOwedTo({
-        sessionId,
-        providerSessionId: call.providerSessionId,
-      }))
-        if (slot.task?.taskId !== owed || !slot.task.slowToolCalls)
-          for (const agentId of workers.awaited(owed)) onTheirWay.add(agentId);
+    for (const owed of owedTasks)
+      if (slot.task?.taskId !== owed || !slot.task.slowToolCalls)
+        for (const agentId of workers.awaited(owed)) onTheirWay.add(agentId);
     const state = workerResultState(results, {
       locale,
       onTheirWay,

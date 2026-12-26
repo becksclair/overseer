@@ -122,6 +122,14 @@ export type WorkerResult = {
   followUp?: { state: "unfiled" | "failed" | "cancelled"; number: number };
   /** Its words are kept from this reader. What was asked and how it ended stay. */
   isHidden?: true;
+  /** The request that it is for is not over. Only a call is told, which may take it for the answer. */
+  interim?: Interim;
+};
+export type Interim = {
+  /** The request itself goes on, or only what it has started. */
+  isWorkedOn: boolean;
+  /** The names of its other workers that still run. */
+  running: readonly string[];
 };
 
 type RunRow = {
@@ -577,6 +585,18 @@ export class WorkerResultStore {
       .all(voiceSessionId, threadGeneration, taskId);
   }
 
+  /** The request for which a worker filed its result, or if it filed none, took its last turn. */
+  requestOf(agentId: string): string | undefined {
+    return (
+      this.#db()
+        .query<{ taskId: string | null }, [string]>(
+          `SELECT task_id AS taskId FROM brain_worker_runs WHERE agent_id = ?
+           ORDER BY state IN ('answered', 'empty', 'unknown') DESC, seq DESC LIMIT 1`,
+        )
+        .get(agentId)?.taskId ?? undefined
+    );
+  }
+
   /**
    * The thread was told these items as they were at `at`, and what it knew of the workers in `gone`
    * no longer counts.
@@ -774,6 +794,13 @@ const words = {
     },
     result: "result",
     profile: "Worker profile: ",
+    interim: ({ isWorkedOn, running }: Interim) =>
+      `Interim, not yet the answer to the request it is for: ${[
+        isWorkedOn && "that request is still being worked on",
+        running.length && `still running for it: ${running.join(", ")}`,
+      ]
+        .filter(Boolean)
+        .join("; ")}.`,
   },
   "es-ES": {
     card: ({ plugin, tool, sendsMessage, saysWhatSentMeans, to, at, state }: WorkerCard) => {
@@ -834,6 +861,13 @@ const words = {
     },
     result: "resultado",
     profile: "Perfil: ",
+    interim: ({ isWorkedOn, running }: Interim) =>
+      `Provisional, todavía no es la respuesta a la petición para la que se hizo: ${[
+        isWorkedOn && "se sigue trabajando en esa petición",
+        running.length && `siguen en marcha para ella: ${running.join(", ")}`,
+      ]
+        .filter(Boolean)
+        .join("; ")}.`,
   },
 } satisfies Record<VoiceLocale, unknown>;
 
@@ -848,6 +882,7 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   const { outcome, decision, reference, uncertain, source, supersededBy } = result;
   // Ahead of the worker's account, which can only infer what the owner saw.
   const body = (result.cards ?? []).map(w.card);
+  if (result.interim) body.push(w.interim(result.interim));
   if (result.isHidden) body.push(`${w[outcome].trim()} ${REPLY_NOT_SHOWN}`);
   else if (outcome === "unfiled" || outcome === "cancelled") body.push(w[outcome]);
   else if (outcome === "failed") body.push(w.failed + (result.error ? sentence(result.error) : ""));
@@ -910,7 +945,17 @@ export const forLaterReader = (result: WorkerResult, wasThere = () => false): Wo
  * if only the words around them do, as after an update, it is not. A new field counts by itself.
  */
 function factsOf(result: WorkerResult): string {
-  const { sources: _, plugins: _p, number: _n, used, cards, error, ...facts } = result;
+  const {
+    sources: _,
+    plugins: _p,
+    number: _n,
+    // The end of the request brings news of its own.
+    interim: _i,
+    used,
+    cards,
+    error,
+    ...facts
+  } = result;
   const stated = {
     ...facts,
     error: error === STOPPED || error,

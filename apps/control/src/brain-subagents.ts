@@ -49,6 +49,7 @@ import {
   type SessionChannel,
   type SessionChannelContext,
 } from "./session-channel.ts";
+import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { contributedSources, isHelperOfCall, type LaterCall } from "./source-labels.ts";
 import {
   modelUnavailable,
@@ -65,6 +66,7 @@ import {
   withReportTool,
   workerResultText,
   workerSourceSchema,
+  type Interim,
   type UseOutcome,
   type WorkerPlace,
   type WorkerResult,
@@ -725,6 +727,28 @@ export class BrainSubagentCoordinator {
             )
           : result,
       );
+  }
+
+  /**
+   * What still goes on for the request that this result is for, if anything does. `isWorkedOn` says
+   * whether a request does.
+   */
+  interimOf(
+    { handle }: WorkerResult,
+    voiceSessionId: string,
+    threadGeneration: number,
+    isWorkedOn: (taskId: string) => boolean,
+  ): Interim | undefined {
+    const taskId = this.results.requestOf(handle);
+    if (taskId === undefined) return;
+    const running = this.results
+      .forJob(voiceSessionId, threadGeneration, taskId)
+      .flatMap((other) => {
+        const isOther = other.running && other.agentId !== handle;
+        const worker = isOther ? this.#options.store.get(other.agentId) : undefined;
+        return worker ? [scrubOwnerPointerText(worker.taskName)] : [];
+      });
+    if (isWorkedOn(taskId) || running.length) return { isWorkedOn: isWorkedOn(taskId), running };
   }
 
   /** What the workers of one job have done, for the owner to read. */

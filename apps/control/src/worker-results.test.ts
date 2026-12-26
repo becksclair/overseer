@@ -2121,6 +2121,7 @@ async function delegated(
     losesSendBack?: boolean;
     isSentBack?: boolean;
     slowToolCallMs?: number;
+    outcome?: "answered" | "empty";
   } = {},
 ) {
   let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
@@ -2130,7 +2131,7 @@ async function delegated(
       const { promise, resolve } = Promise.withResolvers<string>();
       files.push(resolve);
       await report(tools, {
-        outcome: "answered",
+        outcome: options.outcome ?? "answered",
         decision: await promise,
         reference: "Notes, under Waiting",
       });
@@ -2255,6 +2256,33 @@ describe("a result that the call is about to be given to say", () => {
     await until(() => places(FRAMER).length === 2);
     expect(line()).toBe(places(FRAMER)[0]!);
     expect(heard[places(FRAMER)[1]!]).toContain(`Answered: ${FRAMER}`);
+    expect(heard[places(FRAMER)[1]!]).not.toContain("Interim");
+  });
+
+  test("is no answer to the request while that is worked on, or while others look for the same", async () => {
+    const NOTHING = "No note names a place for the key";
+    const SHED = "It hangs in the shed";
+    const { heard, files, use, answer, places, line } = await delegated({ outcome: "empty" });
+    const search = (task_name: string, wait: boolean) =>
+      use("spawn_agent", { task_name, message: "Where is the spare key?", wait });
+    await search("Key in the notes", false);
+    await search("Key in the chats", false);
+    await until(() => files.length === 2);
+    files[0]!(NOTHING);
+    await until(() => places(NOTHING).length === 1);
+    const said = heard[places(NOTHING)[0]!]!;
+    expect(said).toContain("still being worked on");
+    expect(said).toContain("still running for it: Key in the chats");
+    expect(said).toContain(`Looked and found nothing: ${NOTHING}`);
+
+    // The request ends before the other search does. What it answers is not the end of it either.
+    answer("Nothing so far.");
+    await until(() => line() >= 0);
+    files[1]!(SHED);
+    await until(() => places(SHED).length === 1);
+    expect(heard[places(SHED)[0]!]).not.toContain("Interim");
+    // That the first one is no longer interim is no news of it.
+    expect(places(NOTHING)).toHaveLength(1);
   });
 
   test("is known at once when the request goes on working with it", async () => {
