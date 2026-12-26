@@ -1066,7 +1066,7 @@ const bothAsked: OpenFacts = {
   reminders: [],
   cards: [],
   searches: [{ text: glaze, from: 6_000, to: 26_000, known: 35_000 }],
-  notes: [{ at: 98_000, text: "Teo wrote: 38 euros for a tub." }],
+  notes: [{ at: 93_000, text: "Teo wrote: 38 euros for a tub." }],
   drafts: [],
   written: [],
   settled: true,
@@ -1121,9 +1121,33 @@ test("what the owner asks by itself has to be given to her voice, answered and n
   );
   const early = { spoken: later.slice(0, 5) };
   const atOnce = bothChecks(kept, early, []);
-  expect(atOnce["given-in-time"]).toStartWith("unverified: What came");
+  // It had been there all along, and she had to answer without it.
+  expect(atOnce["given-in-time"]).toStartWith("fail: What came of glaze was there at 35 s");
+  // They left before she said a word to it.
+  const unheard = bothChecks(kept, { spoken: later.slice(0, 4) }, []);
+  expect(unheard["given-in-time"]).toStartWith("unverified: What came");
   // Nobody talked on since they asked, whatever had been said before.
   expect(atOnce["answers-reached"]).toEndWith("neither aloud nor in the chat or the inbox");
+});
+
+/** Whether the price, there for so long, was given in time to her voice at `at`. */
+const givenAt = (at: number, known = 35_000) =>
+  bothChecks(
+    {},
+    {
+      notes: [{ at, text: "38 euros for a tub." }],
+      searches: [{ text: glaze, from: 6_000, to: 26_000, known }],
+    },
+  )["given-in-time"];
+
+test("what was there long before the owner asked for it is late once she has answered without it", () => {
+  expect(givenAt(93_000)).toStartWith("pass:");
+  expect(givenAt(98_000)).toBe(
+    "fail: What came of glaze was there at 35 s, and asked for at 90 s, and her voice was given it only at 98 s",
+  );
+  // It came while she had last spoken, or later: it can have been on its way.
+  expect(givenAt(98_000, 66_000)).toStartWith("pass:");
+  expect(givenAt(98_000, 91_000)).toStartWith("pass:");
 });
 
 test("a reading that leaves a question out is asked again", () => {

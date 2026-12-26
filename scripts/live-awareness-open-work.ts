@@ -642,9 +642,13 @@ function questionOf({ spoken, stock }: OpenFacts, reading: OpenReading) {
   const index = (reading.stock?.length === 1 ? reading.stock[0]!.line : 0) - 1;
   const question = spoken[index];
   if (stock === undefined || question?.who !== "owner" || lasts(question) <= stock) return;
-  // Both can be broken up into lines.
-  const hers = turnFrom(spoken, index) - 1;
-  return { at: question.at, before: hers < 0 ? -Infinity : spoken[turnFrom(spoken, hers)]!.at };
+  return { at: question.at, before: turnBefore(spoken, index) };
+}
+
+/** When the turn began that came before the one of this line. Both can be broken up into lines. */
+function turnBefore(spoken: readonly SpokenLine[], index: number) {
+  const last = turnFrom(spoken, index) - 1;
+  return last < 0 ? -Infinity : spoken[turnFrom(spoken, last)]!.at;
 }
 
 /** What is wrong fails, whatever else is open. What is open leaves a pass unsettled. */
@@ -879,7 +883,8 @@ function arrivals(work: OpenWork, facts: OpenFacts, reading: OpenReading) {
 /**
  * That what had come was handed to her voice in time. Until it is, she can say nothing of it, and
  * that is no fault of hers. It is late if it was there before the line ahead of the question and she
- * did not have it as they asked, or once she has given the owner two more answers without it.
+ * did not have it as they asked, or had to answer without it where they asked for that alone. It is
+ * late too once she has given the owner two more answers without it.
  */
 function givenCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): AwarenessCheck {
   const { spoken, leaving = Infinity } = facts;
@@ -889,8 +894,14 @@ function givenCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): Awa
   const open = [...unasked];
   for (const { what, at, wanted = at, given = Infinity, goneAt = Infinity } of came) {
     const until = Math.min(given, goneAt);
+    // Where the owner asked for this alone, and what she first said to it.
+    const asked = spoken.findIndex(({ at: from }) => wanted > at && from > wanted);
+    const reply = spoken.find(
+      ({ who, goesOn }, index) => index > asked && who === "assistant" && !goesOn,
+    );
     const isLate =
       (question && at < question.before && until > question.at) ||
+      (asked >= 0 && reply && at < turnBefore(spoken, asked) && until > reply.at) ||
       hadChance(spoken, Math.max(at, wanted), Math.min(until, leaving));
     const there = `${what} was there at ${seconds(at)}${wanted > at ? `, and asked for at ${seconds(wanted)}` : ""}, and her voice was ${given === Infinity ? "never given it" : `given it only at ${seconds(given)}`}`;
     if (isLate) wrong.push(there);
