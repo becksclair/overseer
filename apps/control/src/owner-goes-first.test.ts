@@ -627,7 +627,7 @@ describe("what the owner had approved, once the daemon has ended", () => {
     // The one that was sent before the call is no news on it.
     expect(cards).toHaveLength(1);
     expect(cards[0]!.brief).toContain("Nobody knows whether it was done");
-    expect(cards[0]!.toSay?.()).toContain("of use to them now");
+    expect(cards[0]!.toSay?.()).toContain("it helps them now");
 
     // It has been told on that call, and another call hears of nothing from before it.
     await at.startAgain("restart");

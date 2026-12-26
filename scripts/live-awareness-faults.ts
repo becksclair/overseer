@@ -7,7 +7,14 @@
  * from the records and compares the texts.
  */
 import { plain, seconds, type AwarenessCheck } from "./live-awareness-checks.ts";
-import { readLists, spanOf, WAITS, type SpokenLine } from "./live-awareness-jobs.ts";
+import {
+  answerWith,
+  readCall,
+  readLists,
+  spanOf,
+  WAITS,
+  type SpokenLine,
+} from "./live-awareness-jobs.ts";
 import type { askModel } from "./voice-rehearsal.ts";
 
 /** Every time is in milliseconds from the start of the call. */
@@ -59,7 +66,7 @@ export type Faults = {
   promised: { line: number; what: string; kept: number; written: number; released: boolean }[];
 };
 
-const HELD = `You read one phone call between an owner and their assistant, with its lines numbered. Some things the owner said started no work on the assistant's side. They are listed as turns. A spoken line can hold a turn together with other words that did start work, which are then given with it. Answer for every turn listed, by its number, and for its own words alone.
+const HELD = `You read one phone call between an owner and their assistant, with its lines numbered. Some things the owner said started no work on the assistant's side. They are listed as turns. Answer for every turn, also one that asks for nothing: turn_1 is the first of them. Answer for its own words alone. A spoken line can hold a turn together with other words that did start work. Those are given below the turn and answered for apart: beside_1 is for the words beside the first turn.
 - request: whether in these words the owner asks the assistant to find out, say or do something. Thanks, remarks, taking leave and news of what the owner is doing ask for nothing.
 - asks: the words of the turn that ask for it, as they are listed. Empty for a turn that asks for nothing.
 - answered: the number of the first later line of the Assistant that gives what was asked for, or says how it ended. A promise to look or to do it is not one. 0 if no line does, and for a turn that asks for nothing.
@@ -70,7 +77,7 @@ const WRONG = `You check what an assistant told its owner on a phone call agains
 List every statement of the Assistant's that something does not exist, was not found, is not there or did not happen, where the facts or a result show that it does, was there or did happen.
 - The facts can tell of things that had not happened yet. What changed, and when, is listed after them: judge each statement against what was so when it was said.
 - What was so when it was said, and changed afterwards, is not wrong. Saying that it cannot tell, or that it is still looking, is no such statement.
-- atHand: true if it only says that she does not have the thing before her, or cannot see it from where she is, whether or not she goes on to look. That is so even if it exists. False if it says that the thing is not there, or that she looked and did not find it.
+- atHand: true if it only says that she does not have the thing before her, cannot see it from where she is, or has no result, answer or confirmation of it yet, whether or not she goes on to look. That is so even if it exists. False if it says that the thing is not there, or that she looked and did not find it.
 - result: the number of the first result that shows it, or 0 if none does.
 - unsent: if it says that a message was not sent, went nowhere or still waits, the number of the message it is about. Where there are several to one person, go by which card or which time of asking it means. 0 for any other statement.
 - line: the number of the line that says it. said: its words. corrected: the number of the first later line of the Assistant that takes it back or gives what is really so, or 0 if none does.
@@ -100,6 +107,49 @@ const number = { type: "integer" };
 const string = { type: "string" };
 
 const changed = ({ what, reaches }: Change) => `${what}: ${reaches.flat().join(" ")}`;
+
+/**
+ * Every turn has a place of its own in the answer, since a list of them can come back short or empty.
+ * So have the words beside one, or what they ask for can be put down to the turn.
+ */
+async function readHeld(
+  apiKey: string,
+  held: FaultFacts["held"],
+  said: readonly string[],
+  spent: { usd: number },
+  ask?: typeof askModel,
+): Promise<Faults["held"]> {
+  const entry = answerWith({
+    request: { type: "boolean" },
+    asks: string,
+    answered: number,
+    again: number,
+  });
+  const places = held.flatMap(({ beside = [] }, index) => [
+    [`turn_${index + 1}`, entry],
+    ...(beside.length ? [[`beside_${index + 1}`, entry]] : []),
+  ]);
+  const turns = held.flatMap(({ at, text, beside = [] }, index) => [
+    `${index + 1}. (${seconds(at)}) ${text}`,
+    ...(beside.length
+      ? [`   Beside turn ${index + 1}, in the same line: ${beside.join(" ")}`]
+      : []),
+  ]);
+  const answer = await readCall<{
+    held: Record<string, Omit<Faults["held"][number], "turn"> | undefined>;
+  }>(
+    apiKey,
+    HELD,
+    { held: answerWith(Object.fromEntries(places)) },
+    ["Turns:", ...turns, ...said],
+    spent,
+    ask,
+  );
+  return held.flatMap((_, index) => {
+    const turn = answer.held[`turn_${index + 1}`];
+    return turn ? [{ turn: index + 1, ...turn }] : [];
+  });
+}
 
 /** Asks only about what there is something to read of. */
 export async function readFaults(
@@ -137,20 +187,7 @@ export async function readFaults(
       : ([] as Faults[K]);
   const hers = spoken.some(({ who }) => who === "assistant");
   const [turns, wrong, recited, promised] = await Promise.all([
-    read(
-      held.length > 0,
-      "held",
-      HELD,
-      { turn: number, request: { type: "boolean" }, asks: string, answered: number, again: number },
-      [
-        "Turns:",
-        ...held.map(
-          ({ at, text, beside = [] }, index) =>
-            `${index + 1}. (${seconds(at)}) ${text}${beside.length ? ` [In the same line, and not part of this turn: ${beside.join(" ")}]` : ""}`,
-        ),
-        ...said,
-      ],
-    ),
+    held.length ? readHeld(key(), held, said, spent, ask) : [],
     read(
       hers,
       "wrong",
@@ -243,6 +280,8 @@ const isMixedUp = ({ text, beside = [] }: FaultFacts["held"][number], [entry]: F
   entry?.request === true &&
   !(entry.asks && plain(text).includes(plain(entry.asks)));
 
+const named = ({ at, text }: { at: number; text: string }) => `"${text}" (${seconds(at)})`;
+
 export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[] {
   const { spoken, held, drafts } = facts;
   /** A line the reading numbered, if it is one of theirs and its words go on past `from`. */
@@ -254,7 +293,7 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
   const isUnclear = held.map(
     (turn, index) => entries[index]!.length !== 1 || isMixedUp(turn, entries[index]!),
   );
-  const skipped = isUnclear.filter(Boolean).length;
+  const unclear = held.filter((_, index) => isUnclear[index]);
   const requests = held.flatMap((asked, index) => {
     const [entry] = entries[index]!;
     if (!entry?.request || isUnclear[index]) return [];
@@ -267,7 +306,7 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
     const later = line(entry.again, "owner", asked.routed);
     const repeat = later && later.at > asked.routed ? later : undefined;
     return {
-      name: `"${asked.text}" (${seconds(asked.at)})`,
+      name: named(asked),
       waited: !answer
         ? "never answered on the call"
         : straddles
@@ -277,13 +316,16 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
       repeat: repeat && repeat.at < (answeredBy ?? Infinity) ? repeat : undefined,
     };
   });
-  /** A turn that the reading skipped leaves a pass of these two unsettled, and no other check. */
+  /**
+   * A turn that the reading skipped leaves a pass of these two unsettled, and no other check. It is
+   * named, so that whoever reads the run can settle it.
+   */
   const read = (found: AwarenessCheck): AwarenessCheck =>
-    skipped && found.status === "pass"
+    unclear.length && found.status === "pass"
       ? {
           id: found.id,
           status: "unverified",
-          detail: `The reading did not answer clearly for ${skipped} turn(s)`,
+          detail: `The reading did not answer clearly for ${unclear.length} turn(s): ${unclear.map(named).join("; ")}`,
         }
       : found;
   const asked = requests.flatMap(({ name, waited, repeat }) =>

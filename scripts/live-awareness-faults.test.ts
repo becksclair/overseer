@@ -70,7 +70,8 @@ test("small talk is not taken for the request that was made in the same breath",
       held: [{ turn: 1, request: true, answered: 4, again: 3, ...more }],
     })[0]!;
 
-  const unclear = "The reading did not answer clearly for 1 turn(s)";
+  // Whoever reads the run can settle the turn that is named.
+  const unclear = `The reading did not answer clearly for 1 turn(s): "${talk}" (100 s)`;
   for (const asks of [ASKED, "", undefined])
     expect(once({ asks })).toMatchObject({ status: "unverified", detail: unclear });
   expect(once({ request: false, asks: "" }).status).toBe("pass");
@@ -220,8 +221,9 @@ test("a message given as its text in other words than the card's is shown with b
   expect(readOut(CARD.toUpperCase().replace("—", "-"))).toStartWith("pass:");
 });
 
-const listed = (request: { format: object }) =>
-  Object.keys((request.format as { schema: { properties: object } }).schema.properties)[0]!;
+type Schema = { properties: Record<string, Schema>; required: string[] };
+const schemaOf = (request: { format: object }) => (request.format as { schema: Schema }).schema;
+const listed = (request: { format: object }) => Object.keys(schemaOf(request).properties)[0]!;
 
 test("the reader is asked only about what there is something to read of", async () => {
   const asked: Record<string, string> = {};
@@ -229,7 +231,7 @@ test("the reader is asked only about what there is something to read of", async 
     const list = listed(request);
     asked[list] = (request.input as [{ content: string }])[0].content;
     return JSON.stringify({
-      [list]: list === "held" ? [{ turn: 1, request: true, answered: 4, again: 3 }] : [],
+      [list]: list === "held" ? { turn_1: { request: true, answered: 4, again: 3 } } : [],
     });
   };
 
@@ -261,16 +263,59 @@ test("the reader is asked only about what there is something to read of", async 
   ).toEqual(none);
 });
 
+test("the reader has to answer for every turn, and apart for the words beside one", async () => {
+  // A list of them came back empty for a long call in which no turn asked for anything.
+  const turns = Array.from({ length: 23 }, (_, index) => ({
+    at: 1_000 * index,
+    routed: 1_000 * index + 500,
+    text: `Remark ${index + 1}.`,
+    ...(index === 8 && { beside: [ASKED] }),
+  }));
+  const talk = { request: false, asks: "", answered: 0, again: 0 };
+  const meant = { ...talk, request: true, asks: ASKED, answered: 4 };
+  let places: string[] = [];
+  let content = "";
+  const { held: answers } = await readFaults(
+    () => "key",
+    { ...facts, held: turns },
+    { usd: 0 },
+    async (_key, _model, request) => {
+      if (listed(request) !== "held") return JSON.stringify({ [listed(request)]: [] });
+      places = schemaOf(request).properties.held!.required;
+      content = (request.input as [{ content: string }])[0].content;
+      return JSON.stringify({
+        held: Object.fromEntries(
+          places.map((place) => [place, place === "beside_9" ? meant : talk]),
+        ),
+      });
+    },
+  );
+
+  expect(places).toEqual(
+    turns.flatMap(({ beside }, index) => [
+      `turn_${index + 1}`,
+      ...(beside ? [`beside_${index + 1}`] : []),
+    ]),
+  );
+  expect(content).toContain(
+    `9. (8 s) Remark 9.\n   Beside turn 9, in the same line: ${ASKED}\n10. (9 s) Remark 10.`,
+  );
+  // What the words beside it ask for is not kept as something the turn asks for.
+  expect(answers).toEqual(turns.map((_, index) => ({ turn: index + 1, ...talk })));
+  const [once, answered] = faultChecks({ ...facts, held: turns }, { ...none, held: answers });
+  expect([once!.status, answered!.status]).toEqual(["pass", "pass"]);
+});
+
 test("a turn that the reading skipped leaves only its own checks unsettled", async () => {
   const skipping = await readFaults(
     () => "key",
     facts,
     { usd: 0 },
-    async () => JSON.stringify(none),
+    async () => JSON.stringify({ ...none, held: {} }),
   );
   const checks = checked(skipping);
 
-  const unread = "unverified: The reading did not answer clearly for 1 turn(s)";
+  const unread = `unverified: The reading did not answer clearly for 1 turn(s): "${ASKED}" (102.5 s)`;
   expect(checks["asked-once"]).toBe(unread);
   expect(checks["held-request-answered"]).toBe(unread);
   expect(checks["wrong-answer-corrected"]).toStartWith("pass:");
@@ -285,6 +330,9 @@ const sheSpeaks = (startMs: number) => ({
   startMs,
 });
 
+const noKey = () => {
+  throw new Error("No key");
+};
 const delta = (at: number, type: string, transcript: string) => ({ at, type, transcript });
 let network: ReturnType<typeof spyOn> | undefined;
 afterEach(() => network?.mockRestore());
@@ -366,6 +414,8 @@ test("a call is checked from its own log, what was said on it and what its work 
   await save("caller.json", []);
   const asked: Record<string, string> = {};
   let skipping = false;
+  let broken: string | undefined;
+  const firstFailed = Promise.withResolvers<void>();
   network = spyOn(globalThis, "fetch").mockImplementation((async (
     _url: string,
     init: RequestInit,
@@ -375,20 +425,23 @@ test("a call is checked from its own log, what was said on it and what its work 
       text: { format: object };
     };
     const list = listed(request.text);
+    if (broken !== undefined && list !== "held") await firstFailed.promise;
     asked[list] = request.input[0].content;
     const found = {
       held: skipping
-        ? []
-        : [
-            { turn: 1, request: true, answered: 0, again: 0 },
-            { turn: 2, request: false, answered: 0, again: 0 },
-          ],
+        ? {}
+        : {
+            turn_1: { request: true, answered: 0, again: 0 },
+            turn_2: { request: false, answered: 0, again: 0 },
+          },
       recited: [{ line: 2, draft: 1, words: "I'll be there." }],
       wrong: [],
       promised: [],
     }[list as keyof Faults];
     return Response.json({
-      output: [{ content: [{ type: "output_text", text: JSON.stringify({ [list]: found }) }] }],
+      output: [
+        { content: [{ type: "output_text", text: broken ?? JSON.stringify({ [list]: found }) }] },
+      ],
     });
   }) as unknown as typeof fetch);
 
@@ -414,9 +467,40 @@ test("a call is checked from its own log, what was said on it and what its work 
 
   // A reading that skipped a turn is not kept, so that checking again asks once more.
   const saved = join(folder, "faults.json");
+  const refused = Bun.file(join(folder, "faults-refused.jsonl"));
   expect(await Bun.file(saved).exists()).toBe(true);
+  expect(await refused.exists()).toBe(false);
   await rm(saved);
   skipping = true;
+  await expect(assess(folder, undefined, noKey)).rejects.toThrow("No key");
+  expect(await refused.exists()).toBe(false);
   await assess(folder, undefined, () => "invented");
   expect(await Bun.file(saved).exists()).toBe(false);
+
+  // What the model answered is there to look into, every time, and so is an answer that is no reading.
+  broken = "I would rather not.";
+  const parse = JSON.parse;
+  // The others are answered once the first has failed, and what waited on that failure has run.
+  const parsing = spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+    if (text === broken) setTimeout(firstFailed.resolve, 0);
+    return parse(text, reviver) as unknown;
+  });
+  await expect(assess(folder, undefined, () => "invented")).rejects.toThrow();
+  parsing.mockRestore();
+  const readings = (await refused.text()).trimEnd().split("\n");
+  expect(readings).toHaveLength(2);
+  const [first, second] = readings.map(
+    (line) =>
+      JSON.parse(line) as {
+        why: string;
+        answers: { instructions: string; input: [{ content: string }]; answer: string }[];
+      },
+  );
+  expect(first).toMatchObject({ why: "incomplete" });
+  const ofTurns = first!.answers.find(({ answer }) => answer === '{"held":{}}')!;
+  expect(ofTurns.instructions).toContain("turn_1 is the first of them");
+  expect(ofTurns.input[0].content).toBe(asked.held!);
+  expect(second!.why).toContain("SyntaxError");
+  // All four were asked at once, and the ones that were answered after the first had failed are kept.
+  expect(second!.answers.map(({ answer }) => answer)).toEqual([broken, broken, broken, broken]);
 });

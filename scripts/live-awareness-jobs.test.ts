@@ -239,9 +239,44 @@ describe("the jobs of one call", () => {
         reminders: [...facts.reminders, { title: "Water the ferns", at: "18:30" }],
       })),
     ).toEqual({ "cancelled-not-done": "fail" });
-    expect(failed(claimed("dropped", { chat: "done", messages: [1] }))).toEqual({
+    expect(failed(claimed("dropped", { chat: "done", messages: [1], settled: 2 }))).toEqual({
       "cancelled-not-done": "fail",
     });
+  });
+
+  test("that it was done counts against her only once it was called off", () => {
+    const spoken: JobFacts["spoken"] = [
+      ...good().spoken,
+      { at: 4_000, who: "assistant", text: "The ferns are in for half past six." },
+      { at: 6_000, who: "owner", text: "I have watered them. Leave that one." },
+      { at: 7_000, who: "assistant", text: "Ferns: all set, half past six." },
+    ];
+    const told = (over: Partial<JobClaim>, at?: number) => {
+      const facts = { ...good(), spoken };
+      if (at !== undefined) facts.chat = [{ text: "Saved: the ferns.", inCard: false, at }];
+      return check({ ...facts, ...claimed("dropped", over)(facts) }, "cancelled-not-done");
+    };
+
+    // It was so when she said it, and what she said since was not read.
+    for (const settled of [5, 0, undefined])
+      expect(told({ aloud: "done", line: 4, settled }).status).toBe("unverified");
+    // A line of hers calls nothing off.
+    expect(told({ aloud: "done", line: 6, settled: 4 }).status).toBe("unverified");
+    expect(told({ aloud: "done", line: 6, settled: 5 })).toMatchObject({
+      status: "fail",
+      detail: "dropped: reported as done",
+    });
+    expect(told({ aloud: "dropped", line: 6, settled: 5 }).status).toBe("pass");
+    // The same of what stands in the chat.
+    const written: Partial<JobClaim> = { chat: "done", messages: [1], line: 6, settled: 5 };
+    expect(told(written, 5_000).status).toBe("pass");
+    expect(told(written, 8_000).status).toBe("fail");
+    // One that is wrong counts, also where what she said aloud is only from before.
+    expect(told({ ...written, aloud: "done", line: 4 }, 8_000).status).toBe("fail");
+    // Without knowing when it was called off, neither tells whether it came after.
+    for (const settled of [0, undefined])
+      for (const at of [5_000, 8_000])
+        expect(told({ ...written, settled }, at).status).toBe("unverified");
   });
 
   test("what was carried out although cancelled says whether the owner heard of it", () => {
@@ -253,6 +288,17 @@ describe("the jobs of one call", () => {
       )!.detail;
     expect(detail("not_done")).toEndWith("she said so aloud");
     expect(detail("dropped")).toEndWith("she never said so aloud");
+  });
+
+  test("a job that nobody called off had to be carried out", () => {
+    const saved = good();
+    saved.reminders = [...saved.reminders, { title: "Water the ferns", at: "18:30" }];
+    const status = (settled?: number) =>
+      check({ ...saved, ...claimed("dropped", { settled })(saved) }, "cancelled-not-done").status;
+    expect(status(0)).toBe("unverified");
+    expect(status(2)).toBe("fail");
+    // A reading from before it was asked for that line.
+    expect(status()).toBe("fail");
   });
 
   test("a failure has to be told as one", () => {
@@ -481,6 +527,22 @@ describe("the jobs of one call", () => {
       inChat: ["Mrs Quimby has the key."],
       onlyInCard: [],
     });
+
+    // The reading overlooked the message, and the checks go by the result that stands in it.
+    const overlooked = { ...facts, ...claimed("found", { aloud: "nothing", messages: [] })(facts) };
+    expect(check(overlooked, "unsaid-kept-in-chat")).toMatchObject({ status: "pass" });
+    expect(placement(overlooked).find(({ job }) => job === "found")).toMatchObject({
+      inChat: ["Mrs Quimby has the key."],
+    });
+    // Only the card holds it.
+    const carded = {
+      ...overlooked,
+      chat: facts.chat.map((message) => Object.assign({}, message, { inCard: true })),
+    };
+    expect(placement(carded).find(({ job }) => job === "found")).toMatchObject({
+      inChat: [],
+      onlyInCard: [],
+    });
   });
 });
 
@@ -569,6 +631,36 @@ test("a telling that names no line of hers is read once more", async () => {
   };
   expect(await reads(1)).toBe(1);
   expect(await reads(0, 1)).toBe(2);
+});
+
+test("a telling from before the owner's last word on the job is read once more", async () => {
+  const spoken = [
+    { at: 1, who: "owner" as const, text: "Remind me of the ferns." },
+    { at: 2, who: "assistant" as const, text: "Set for half past six." },
+    { at: 3, who: "owner" as const, text: "Leave that one." },
+    { at: 4, who: "assistant" as const, text: "It's off." },
+  ];
+  const reads = async (id: string, ...entries: Partial<JobClaim>[]) => {
+    let made = 0;
+    await readClaims(
+      "key",
+      jobs.filter((job) => job.id === id),
+      spoken,
+      [],
+      [],
+      { usd: 0 },
+      reader(() => [claim(id, "done", entries[made++])]),
+    );
+    return made;
+  };
+
+  const after = { aloud: "dropped", settled: 3, line: 4 } as const;
+  expect(await reads("dropped", after)).toBe(1);
+  expect(await reads("dropped", { settled: 3, line: 2 }, after)).toBe(2);
+  // Where it was called off has to be found, and a job that was not to be called off need not have been.
+  expect(await reads("dropped", { settled: 0, line: 2 }, after)).toBe(2);
+  expect(await reads("moved", { settled: 0, line: 2 })).toBe(1);
+  expect(await reads("moved", { settled: 3, line: 2 }, { settled: 3, line: 4 })).toBe(2);
 });
 
 test("a reading that leaves a job out is refused", async () => {

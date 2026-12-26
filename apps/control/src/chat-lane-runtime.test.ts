@@ -11,7 +11,7 @@ import { reset } from "./main-conversation-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { everyCommit } from "./test-support.ts";
-import { type Step, startTypedWork } from "./typed-work-fixture.ts";
+import { CARDS, type Step, startTypedWork, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -33,6 +33,8 @@ const note = (text: string): Step => [
 async function session({ isOn = true } = {}) {
   const chatLane = { isOn };
   const work = await startTypedWork({ openAiRealtime: new FakePhoneRealtime() }, chatLane);
+  /** On an app that can show every card. */
+  const owner = () => work.owner(MAC, undefined, { ...CARDS, chatApprovalCards: 1 });
   const endings = () => outcomes(work.ledger, MAC).length;
   const helpers = () =>
     work.ledger.database
@@ -41,11 +43,11 @@ async function session({ isOn = true } = {}) {
       )
       .all();
   const typed = async (words: string, says: string, steps: Step[] = []) => {
-    const owner = await work.owner(MAC);
-    return owner.say(crypto.randomUUID(), words, [], [...steps, { says }]);
+    const { say } = await owner();
+    return say(crypto.randomUUID(), words, [], [...steps, { says }]);
   };
   const begin = async () => {
-    const { socket } = await work.owner(MAC);
+    const { socket } = await owner();
     await openCall(work.runtime, MAC, socket.epoch);
     return {
       socket,
@@ -59,6 +61,7 @@ async function session({ isOn = true } = {}) {
     chatLane,
     helpers,
     begin,
+    owner,
     /** Sends the owner's words, and returns the last request with all that the thread then holds. */
     typed: async (...words: Parameters<typeof typed>) => (await typed(...words)).at(-1)!.text,
     /** The same for work that a call asks for. */
@@ -195,6 +198,28 @@ describe("helpers", () => {
         for (const name of ["Ferns", "Cat"]) expect(count(text, `] ${name}. Finished`)).toBe(1);
       }
     expect(ledger.subagents.sessionsAtWork()).toEqual([]);
+  });
+
+  test("of the other thread are not said to wait for nothing while their card is up", async () => {
+    const { work, owner: device, helpers, typed, onCall } = await session();
+    const [name, args] = write("See you at eight");
+    await onCall("Write to Nora", "It is on your screen.", [[name, { ...args, wait: false }]]);
+    await (await device()).card();
+    const looked = await typed("Is anything waiting for me?", "The message to Nora.", [
+      ["list_agents"],
+    ]);
+    expect(looked).toContain("It is on your screen.");
+    expect(count(looked, "This worker has an approval card waiting for the owner's answer")).toBe(
+      1,
+    );
+    expect(looked).not.toContain("This worker has no card waiting");
+
+    const owner = await device();
+    owner.approve(await owner.card());
+    await until(() => helpers().every(({ status }) => status === "completed"));
+    expect(work.notes).toEqual(["send_message See you at eight"]);
+    const after = await typed("Did it go out?", "Yes.");
+    expect(count(after, 'through \\"messenger\\" and approved it there')).toBe(1);
   });
 
   test("of the other thread go on when a request is cancelled", async () => {
