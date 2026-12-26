@@ -4672,9 +4672,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const noteWhatIsKept = (call: OnLine, id: string) => {
     const kept = keptForWishes.get(id);
     if (!kept) return;
-    const count = [...kept.values()].filter((done) => done.stillHolds()).length;
+    const replaced = [...kept.values()].filter((done) => !done.stillHolds()).length;
     const { keptForWishBrief } = controlPrompts(sessionLocale(call.voiceSessionId));
-    noteAheadOfResult(call, `kept-for-wish:${id}`, keptForWishBrief(count));
+    noteAheadOfResult(call, `kept-for-wish:${id}`, keptForWishBrief(kept.size, replaced));
   };
 
   /** What has changed about the cards since a text was written, asked anew each time. */

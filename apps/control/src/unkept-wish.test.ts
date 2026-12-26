@@ -82,6 +82,10 @@ async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
     },
     changes,
     rules: () => store.list().map(({ text }) => text),
+    ownerSets(text: string) {
+      const { id, revision } = store.list()[0]!;
+      store.change({ action: "update", id, revision, text }, "owner");
+    },
     /** Hands the words over and waits for what comes of them. Returns what the Brain was given. */
     async asks(words: string, steps: Step[], isLasting = true) {
       const asked = work.requests.length;
@@ -115,6 +119,37 @@ describe("a wish that should stay, heard on a call", () => {
     // There can have been more in the words than that.
     expect(voice.given.at(-2)).toBe(keptForWishBrief(1));
   });
+
+  test("that the owner changed again before the reply is not told to her as never saved", async () => {
+    const { asks, voice, rules, changes, ownerSets } = await onCall();
+    const finch = "When you order coffee, order the Finch.";
+    await asks(WORDS, [LISTS, changes, () => (ownerSets(finch), LISTS), SAYS_SO]);
+    expect(rules()).toEqual([finch]);
+    const brief = voice.given.at(-2);
+    expect(brief).toBe(keptForWishBrief(1, 1));
+    expect(brief).toContain("has saved, changed or removed just one standing rule or reminder");
+    expect(brief).toContain("Since then, it has been changed or removed again");
+  });
+
+  test.each([
+    ["en", "no standing rule and no reminder", ["it has", "1 of them has", "all of them have"]],
+    [
+      "es-ES",
+      "ninguna instrucción permanente ni ningún recordatorio",
+      ["ese cambio se ha", "uno de esos cambios se ha", "todos esos cambios se han"],
+    ],
+  ] as const)(
+    "is called unsaved only if nothing was ever saved for it, in %s",
+    (locale, none, say) => {
+      const { keptForWishBrief: brief } = controlPrompts(locale);
+      expect(brief(0)).toContain(none);
+      const replaced = [brief(1, 1), brief(2, 1), brief(2, 2)];
+      for (const [index, words] of say.entries()) {
+        expect(replaced[index]).toContain(words);
+        expect(replaced[index]).not.toContain(none);
+      }
+    },
+  );
 
   test("whose change was refused is told to her as not saved", async () => {
     const { asks, voice, rules, changes } = await onCall({ judgeRuleChange: async () => false });
