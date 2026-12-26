@@ -8,6 +8,7 @@ import {
 } from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
+import { readSharedTurns } from "./conversation-history.ts";
 import { saveJobItem } from "./job-items.ts";
 import { isHiddenReply, isHiddenTask, recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import type { Ledger } from "./ledger.ts";
@@ -60,6 +61,8 @@ export type JobWorkers = {
   /** Oldest first. Workers that were stopped on purpose are left out. */
   finished: ReadonlyArray<{
     at: string;
+    /** The parent can finish successfully even when this worker failed. */
+    failed?: boolean;
     /** When the job itself received this result, if it did. */
     toldAt?: string;
     /** Whether the owner has heard it on a call. */
@@ -88,7 +91,14 @@ const statusOf = (errand: PhoneErrandRecord | undefined): EndedWork["status"] =>
  * Accepting the report changes toldAt without changing any of those facts. */
 const stateOf = (finished: JobWorkers["finished"]) =>
   JSON.stringify(
-    finished.map(({ at, text, said, report, sources }) => [at, text, said, report, sources]),
+    finished.map(({ at, failed, text, said, report, sources }) => [
+      at,
+      failed,
+      text,
+      said,
+      report,
+      sources,
+    ]),
   );
 
 type JobAlertsOptions = {
@@ -426,6 +436,18 @@ export class JobAlerts {
           this.#isOpen(row)
         );
       },
+      // Hearing a result leaves open a decision or the reason for a failure.
+      ...(status === "finished" &&
+        !later.some(({ failed }) => failed) && {
+          toldInChat: this.#chatCheck(
+            row,
+            about,
+            updates,
+            later.at(-1)!.at,
+            terminalSequence,
+            commandId,
+          ),
+        }),
       forThread: () => {
         const known = this.options.knownReports?.(sessionId);
         const given = later.flatMap(({ report }) =>
@@ -479,7 +501,11 @@ export class JobAlerts {
     if (!tell || this.#isCleared(row)) return settle("alert");
 
     const { summary, title, openItems = [] } = item;
-    const errand = item.errandId ? store.getErrand(item.errandId) : undefined;
+    const errandOf = ({ errandId }: PhoneInboxItem) =>
+      errandId ? store.getErrand(errandId) : undefined;
+    const errand = errandOf(item);
+    const about = errand?.goal ?? title;
+    const status = item.job?.status ?? statusOf(errand);
     const sources = this.options.itemSources?.(item);
     const outcome = [
       errand && title,
@@ -491,8 +517,11 @@ export class JobAlerts {
     const work: EndedWork = {
       id: key,
       sessionId,
-      about: errand?.goal ?? title,
-      status: item.job?.status ?? statusOf(errand),
+      about,
+      status,
+      ...(status === "finished" && {
+        toldInChat: this.#chatCheck(row, about, [outcome], item.updatedAt, 0, key),
+      }),
       outcome,
       // Nobody recorded what the goal of an errand was written from.
       forCall: errand ? outcome : `${title}: ${outcome}`,
@@ -504,6 +533,7 @@ export class JobAlerts {
           !!current &&
           current.summary === summary &&
           current.title === title &&
+          (current.job?.status ?? statusOf(errandOf(current))) === status &&
           !isTold() &&
           JSON.stringify(this.options.itemSources?.(current)) === JSON.stringify(sources)
         );
@@ -512,6 +542,59 @@ export class JobAlerts {
     };
     if (this.options.isOutOfReach?.(work)) return settle("alert");
     tell(work);
+  }
+
+  /** Read the same visible answers as chat history, even after a restart. No call to the
+   * judge for an ordinary turn or for an answer that came before the last result. */
+  #chatCheck(
+    row: JobRow,
+    request: string,
+    results: string[],
+    finishedAt: string,
+    after: number,
+    commandId: string,
+  ) {
+    const { ledger, judge } = this.options;
+    const { session_id: sessionId } = row;
+    let checkedThrough = after;
+    return () => {
+      if (!judge || results.some((result) => !result) || !this.#isOpen(row)) return;
+      const through = ledger.sessionEventSequence(sessionId);
+      if (through <= checkedThrough) return;
+      // An inbox item need not have an event of its own. Avoid projecting the whole session.
+      const boundary =
+        this.#database
+          .query<{ sequence: number }, [string, string]>(
+            "SELECT sequence FROM session_events WHERE session_id = ? AND created_at <= ? ORDER BY sequence DESC LIMIT 1",
+          )
+          .get(sessionId, finishedAt)?.sequence ?? 0;
+      const previous = checkedThrough;
+      checkedThrough = through;
+      if (through <= boundary) return;
+      const answers = readSharedTurns(this.#database, sessionId, {
+        after: Math.max(after, boundary),
+        spoken: false,
+      }).turns.filter(
+        ({ event, message }) =>
+          (event.type === "AssistantTurnFinal" || event.type === "TaskCompleted") &&
+          !message.isHidden &&
+          message.createdAt > finishedAt &&
+          event.taskId &&
+          ledger.typedRequest(event.taskId)?.sessionId === sessionId,
+      );
+      if (!answers.some(({ event }) => event.sequence > previous)) return;
+      const said = answers.map(({ message }) => message.text);
+      // One answer about one worker cannot settle the rest of the job.
+      return Promise.all(
+        results.map(async (result) => {
+          const verdict = await judge(
+            { request, result, said, asked: [], callPlaced: false },
+            commandId,
+          );
+          return verdict.told;
+        }),
+      ).then((told) => told.every(Boolean));
+    };
   }
 
   /** The post is in the inbox. Unless the owner has it in front of them, it alerts them as well. */

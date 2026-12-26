@@ -9,6 +9,7 @@ import {
 import type { JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { Ledger } from "./ledger.ts";
+import { recordSources } from "./source-labels.ts";
 import type { EndedWork } from "./own-posts.ts";
 import type { ResultItem, SaidOnCall } from "./worker-results.ts";
 import { reset } from "./main-conversation-fixture.ts";
@@ -526,10 +527,18 @@ describe("a delegated job", () => {
 
 /** A finished job in the ledger, without a call, and workers the test controls. */
 async function handedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => void) {
-  const { runtime, hangUp, finish, taskId, settled } = await delegated();
-  await hangUp();
-  await finish();
-  await settled();
+  const job = await delegated();
+  await job.hangUp();
+  await job.finish();
+  await job.settled();
+  return withWorkers(job, mayBeSeen, tell);
+}
+
+function withWorkers(
+  { runtime, taskId }: Awaited<ReturnType<typeof delegated>>,
+  mayBeSeen: () => boolean,
+  tell?: (work: EndedWork) => void,
+) {
   const { ledger } = runtime;
   const [item] = jobs(ledger);
   ledger.phoneErrands.removeInboxItem(item!.itemId);
@@ -627,6 +636,36 @@ describe("an app that loses its connection while the result waits", () => {
 });
 
 describe("a job that left work to background workers", () => {
+  test("a typed answer cannot silence a failure whose reason is still owed", async () => {
+    const job = await delegated();
+    await job.hangUp();
+    const reason = "The booking site did not answer.";
+    recordSources(job.runtime.ledger.database, "voice-1", job.taskId, "unrecorded");
+    operatorFail(job.operator, "broken", reason);
+    await until(() => job.operator.actions.length === 2);
+    operatorFail(job.operator, "broken-again", reason);
+    await job.settled();
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts } = withWorkers(
+      job,
+      () => false,
+      (work) => offered.push(work),
+    );
+    const failed = ledger.replay("voice-1", 0).events.find(({ type }) => type === "TaskFailed")!;
+    expect(ledger.wasToldWithoutReason(failed)).toBeTrue();
+    workers.running = false;
+    workers.finished = [
+      { at: later(1), text: "Hotel Luna has no rooms.", said: "no", sources: [] },
+    ];
+    alerts.changed("voice-1");
+    await until(() => offered.length > 0);
+    expect(offered[0]!.toldInChat).toBeUndefined();
+    offered[0]!.settle("alert");
+    expect(jobs(ledger)).toMatchObject([
+      { priority: "high", summary: expect.stringContaining(reason) },
+    ]);
+  });
+
   test("alerts once with the new result first, keeping the whole answer for the judge", async () => {
     const { ledger, workers, alerts, said } = await handedOn();
     alerts.changed("voice-1");
