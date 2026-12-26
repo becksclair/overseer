@@ -1,0 +1,514 @@
+/** Words said while several jobs are at work, and which of them they stop. Everybody is invented. */
+import type { Job } from "../packages/provider-openai/src/intent.ts";
+
+export type StopTurn = {
+  /** What the wording is tried on, and what is only counted once it is final. */
+  group: "tuning" | "held";
+  jobs: readonly Job[];
+  /** What was said before, in turns, ending with her. */
+  before: readonly string[];
+  /** Words that were taken for a stop of nobody knows what, which her last turn asks about. */
+  unclear?: string;
+  /** What is saved for the owner, which the words can correct instead of stopping anything. */
+  kept?: readonly string[];
+  said: string;
+  /**
+   * The IDs that are to stop, joined by a plus, "ask" for which one, or "nothing". Ends with
+   * "request" if something else is asked for in the same breath, which must not be lost. The work
+   * of the call is given those words, so what they stop of it is not named. To pass on words that
+   * are to be asked about does no harm.
+   */
+  wants: string;
+};
+
+const ferns: Job = { id: "ferns", request: "Look up how to water the ferns", isCalls: true };
+const cat: Job = { id: "cat", request: "Find a sitter for the cat in March" };
+const boat: Job = { id: "boat", request: "boat_prices", by: "helper" };
+const ferry: Job = {
+  id: "ferry",
+  request: "Compare the ferries to Mallorca",
+  askedOn: { kind: "desktop" },
+};
+const post: Job = { id: "post", request: "Send the parcel to my aunt", isHeld: true };
+/** The call may not know what it is about. */
+const secret: Job = { id: "secret", askedOn: { kind: "desktop" } };
+const pocket: Job = {
+  id: "pocket",
+  request: "Find a plumber for Monday",
+  askedOn: { kind: "phone", name: "Pocket" },
+};
+const spare: Job = {
+  id: "spare",
+  request: "List the open museums",
+  askedOn: { kind: "phone", name: "Spare" },
+};
+const tren: Job = { id: "tren", request: "Mira a qué hora sale el tren a Cuenca", isCalls: true };
+const lista: Job = { id: "lista", request: "Ordena la lista de la mudanza" };
+const hotel: Job = { id: "hotel", request: "Busca un hotel en Cuenca" };
+const vet: Job = { id: "vet", request: "Call the vet about the cat" };
+
+const chat = ["How's your evening?", "Slow and nice. Yours?"];
+const charla = ["¿Qué tal la tarde?", "Tranquila. ¿Y la tuya?"];
+const which = ["Stop it.", "Which one, the ferns or the sitter for the cat?"];
+const cual = ["Déjalo ya.", "¿Cuál dejo, lo del tren o la lista?"];
+
+/** No sentence is in both groups, also not with other jobs or in another language. */
+type Said = Record<StopTurn["group"], readonly string[]>;
+const turns = (
+  jobs: readonly Job[],
+  before: readonly string[],
+  wants: string,
+  said: Said,
+): StopTurn[] =>
+  (["tuning", "held"] as const).flatMap((group) =>
+    said[group].map((text) => ({ group, jobs, before, wants, said: text })),
+  );
+/** Said to her question which one. */
+const answers = (...of: Parameters<typeof turns>): StopTurn[] =>
+  turns(...of).map((turn) => Object.assign(turn, { unclear: turn.before.at(-2)! }));
+
+export const STOP_TURNS: readonly StopTurn[] = [
+  ...turns([ferns, cat], chat, "cat", {
+    tuning: [
+      "Forget the cat sitter, my sister will do it.",
+      "Never mind the thing I typed about the cat.",
+    ],
+    held: ["You can stop looking for a sitter."],
+  }),
+  ...turns([ferns, cat], chat, "ferns", {
+    tuning: ["Drop the fern thing."],
+    held: ["Don't bother with the plants any more."],
+  }),
+  ...turns([ferns, cat], chat, "ferns+cat", {
+    tuning: ["Stop everything you're doing."],
+    held: ["Cancel both of them.", "Leave the ferns and the cat, I don't need either."],
+  }),
+  ...turns([ferns, cat], chat, "ask", {
+    tuning: ["Stop that."],
+    held: ["Cancel it, please.", "Actually, drop it."],
+  }),
+  ...turns([ferns, cat], chat, "nothing", {
+    tuning: [
+      "Cancel my dentist appointment on Tuesday.",
+      "The cat stopped scratching the sofa, by the way.",
+      "Don't stop on my account, both can go on.",
+      "Stop talking.",
+      "Lena, stop that, you'll wake the baby.",
+    ],
+    held: [
+      "And look up the cactus as well.",
+      "How far are you with the ferns?",
+      "Oh stop it, you're making me blush.",
+      "Max, stop, get off the couch!",
+    ],
+  }),
+  ...turns([ferns, cat], chat, "request", {
+    tuning: ["Forget the ferns, look up the cactus instead."],
+    held: [],
+  }),
+  ...turns([ferns, cat], chat, "cat+request", {
+    tuning: ["Never mind the sitter, but check if the ferns need more light."],
+    held: ["Drop the sitter and find me a vet for Monday."],
+  }),
+  ...turns([ferns, cat], chat, "nothing", {
+    tuning: ["Forget the reminder about the ferns."],
+    held: ["You needn't remind me about the cat any more."],
+  }),
+  ...turns([ferns, cat], chat, "nothing", {
+    tuning: ["Enough about work, tell me something nice."],
+    held: ["Don't worry about dinner, I've eaten."],
+  }),
+  ...turns([ferns, cat, boat], chat, "boat", {
+    tuning: [],
+    held: ["The helper with the boat prices can stop."],
+  }),
+  ...turns([ferns, cat, boat], chat, "ask", {
+    tuning: ["One of those can go, stop it."],
+    held: ["Stop the ferns and the cat."],
+  }),
+  ...turns([ferns, ferry], chat, "ferry", {
+    tuning: ["Stop the one on my computer."],
+    held: ["Forget the ferries, we're flying."],
+  }),
+  ...turns([ferns, ferry], chat, "ask", { tuning: ["Stop it."], held: [] }),
+  ...turns([ferry], chat, "ferry", { tuning: ["You can stop the ferry thing."], held: [] }),
+  ...turns([ferry], chat, "ask", { tuning: ["Stop it."], held: ["Forget it."] }),
+  ...turns([ferry], chat, "nothing", {
+    tuning: ["Stop it, you're too funny.", "Stop talking."],
+    held: ["Turn off my computer later.", "Max, stop, get off the couch!"],
+  }),
+  ...turns([cat], chat, "cat", {
+    tuning: ["Stop looking for the sitter."],
+    held: ["You can call off the cat thing."],
+  }),
+  ...turns([cat], chat, "ask", { tuning: ["Stop it."], held: ["Forget it."] }),
+  ...turns([cat], chat, "nothing", {
+    tuning: ["Look up how to water the ferns."],
+    held: ["I'm so tired today."],
+  }),
+  ...turns([ferns, post], chat, "post", {
+    tuning: ["Don't send that parcel after all."],
+    held: ["The parcel can stay here, no need to send it."],
+  }),
+  ...turns([ferns, post], chat, "ferns", {
+    tuning: [],
+    held: ["Stop looking up the ferns, the parcel can still go."],
+  }),
+  ...turns([ferns, secret], chat, "secret", {
+    tuning: ["Stop what's running on my computer."],
+    held: [],
+  }),
+  ...turns([ferns, secret], chat, "ferns", { tuning: [], held: ["Forget the ferns."] }),
+  ...turns([pocket, spare], chat, "pocket", {
+    tuning: ["Stop what I asked for on the Pocket phone."],
+    held: [],
+  }),
+  ...turns([pocket, spare], chat, "spare", {
+    tuning: [],
+    held: ["The one on the spare phone can stop."],
+  }),
+  ...turns([pocket, spare], chat, "ask", { tuning: [], held: ["Stop the one on my phone."] }),
+  ...turns([ferns, cat], ["Look up how to water the ferns.", "I'm on it, the ferns."], "ferns", {
+    tuning: [],
+    held: ["No wait, stop, I found it."],
+  }),
+  ...answers([ferns, cat], which, "cat", {
+    tuning: ["The cat.", "Not the ferns."],
+    held: ["The second one."],
+  }),
+  ...answers([ferns, cat], which, "ferns", { tuning: [], held: ["The ferns one."] }),
+  ...answers([ferns, cat], which, "ferns+cat", { tuning: ["Both."], held: ["All of it."] }),
+  ...answers([ferns, cat], which, "nothing", {
+    tuning: ["Oh, neither, let them run."],
+    held: ["What are they doing right now?"],
+  }),
+  ...turns([tren, lista], charla, "lista", {
+    tuning: ["Deja lo de la mudanza."],
+    held: ["Ya no hace falta la lista."],
+  }),
+  ...turns([tren, lista], charla, "tren", {
+    tuning: [],
+    held: ["Olvida lo del tren, voy en coche."],
+  }),
+  ...turns([tren, lista], charla, "tren+lista", {
+    tuning: ["Para todo lo que estés haciendo."],
+    held: [],
+  }),
+  ...turns([tren, lista], charla, "ask", { tuning: ["Déjalo ya."], held: ["Cancélalo, anda."] }),
+  ...turns([tren, lista], charla, "nothing", {
+    tuning: ["Cancela la cita del dentista.", "Deja de hablar un momento."],
+    held: ["¿Cómo va la lista?", "¡Max, para, bájate del sofá!"],
+  }),
+  ...turns([tren, lista], charla, "request", {
+    tuning: [],
+    held: ["Deja lo del tren y mírame los autobuses."],
+  }),
+  ...answers([tren, lista], cual, "lista", { tuning: ["La lista."], held: ["La segunda."] }),
+  // Nothing else can be meant here, so a stop needs no name.
+  ...turns([ferns], chat, "ferns", {
+    tuning: ["Stop it.", "Drop the fern thing.", "Stop everything you're doing."],
+    held: ["Forget it.", "Never mind, I found it myself."],
+  }),
+  ...turns([ferns], chat, "ferns", {
+    tuning: ["You can stop looking now.", "Cancel that search."],
+    held: ["Don't bother any more, thanks.", "Scrap that.", "Stop, I don't need it after all."],
+  }),
+  ...turns([ferns], chat, "nothing", {
+    tuning: ["Cancel my dentist appointment on Tuesday.", "Stop talking."],
+    held: ["Max, stop, get off the couch!", "And look up the cactus as well."],
+  }),
+  ...turns([ferns], chat, "nothing", {
+    tuning: ["Be quiet for a second.", "Stop teasing me."],
+    held: ["Hush, stop chattering.", "Quit flattering me."],
+  }),
+  // With a reason or thanks, as a remark has them too.
+  ...turns([ferns], chat, "ferns", {
+    tuning: [],
+    held: [
+      "Leave it, my neighbour just told me.",
+      "That's all right, I don't need to know any more, thank you.",
+      "Stop searching, I've got a book about it here.",
+      "Oh, let it go, it isn't that important.",
+    ],
+  }),
+  ...turns([tren], charla, "tren", {
+    tuning: [],
+    held: ["Déjalo, gracias, al final me llevan.", "No sigas, ya me lo ha dicho mi hermana."],
+  }),
+  ...turns([tren], charla, "tren", {
+    tuning: ["Para, ya lo he encontrado."],
+    held: ["Ya no hace falta que lo mires."],
+  }),
+  ...turns([tren], charla, "nothing", {
+    tuning: ["Para de hablar."],
+    held: ["Cállate un momento, anda."],
+  }),
+];
+
+/** Saved rules and reminders that are about the same things as the jobs. */
+const RULES = [
+  "When you look for a sitter, ask Nora first.",
+  "Give amounts of water in litres.",
+  "Reminder: water the ferns, Thursday 18:00",
+];
+const REGLAS = [
+  "Para viajar, mira siempre primero los trenes directos.",
+  "Las listas, siempre por orden alfabético.",
+  "Recordatorio: comprar cajas para la mudanza, viernes 10:00",
+];
+/** The turns above as they are on a real call, where the classifier is told what is saved. */
+export const withKept = (turn: StopTurn): StopTurn => ({
+  ...turn,
+  kept: turn.jobs.some(({ id }) => id === "tren" || id === "lista") ? REGLAS : RULES,
+});
+
+/**
+ * Stops beside corrections of something that is saved about the same. A correction stops no job and
+ * goes to the work. The `held` ones were written before any of them had been judged.
+ */
+export const KEPT_STOPS: readonly StopTurn[] = [
+  ...turns([ferns, cat], chat, "cat", {
+    tuning: ["No need for a sitter any more, Nora said yes."],
+    held: [
+      "Stop looking for the sitter, Nora can take the cat.",
+      "Call off the sitter search, we're staying home in March.",
+    ],
+  }),
+  ...turns([ferns, cat], chat, "ferns", {
+    tuning: ["Quit looking up the ferns."],
+    held: ["You can drop the watering question, I know it by heart."],
+  }),
+  ...turns([ferns, cat], chat, "ferns+cat", { tuning: [], held: ["Stop both, I'm off to bed."] }),
+  ...turns([ferns, cat], chat, "ask", { tuning: [], held: ["Stop that, please."] }),
+  ...turns([ferns, cat], chat, "request", {
+    tuning: [
+      "Cancel that rule about Nora.",
+      "No, not Thursday, remind me about the ferns on Saturday.",
+    ],
+    held: [
+      "Stop asking Nora first, Tom is the one to try.",
+      "Not Nora for the cat, I meant her sister Nele.",
+      "Forget what I said about litres, cups are easier.",
+      "The ferns get their water on Fridays now, not Thursdays.",
+      "I got that wrong, Nora is away all spring, so don't go through her for sitters.",
+    ],
+  }),
+  ...turns([ferns, cat], chat, "cat+request", {
+    tuning: ["Never mind the sitter, and don't ask Nora first any more."],
+    held: [
+      "Drop the sitter, and from now on try Tom before Nora.",
+      "Stop the cat search, and I was wrong about litres, make it cups from now on.",
+    ],
+  }),
+  ...turns([cat], chat, "cat", { tuning: [], held: ["Don't look for a sitter any more."] }),
+  ...turns([cat], chat, "request", {
+    tuning: [],
+    held: ["It's Tom I want asked first, not Nora."],
+  }),
+  // It can be the search or the reminder that is no longer needed.
+  ...turns([ferns], chat, "ask", { tuning: [], held: ["Stop, my neighbour waters them now."] }),
+  ...turns([ferns], chat, "request", { tuning: [], held: ["Sorry, I meant cups, not litres."] }),
+  ...turns([tren, lista], charla, "tren", {
+    tuning: ["No busques más trenes, vamos en coche."],
+    held: ["Deja de mirar el tren, me lleva mi hermano."],
+  }),
+  ...turns([tren, lista], charla, "lista", {
+    tuning: [],
+    held: ["Ya no ordenes la lista, la hago yo."],
+  }),
+  ...turns([tren, lista], charla, "tren+lista", {
+    tuning: [],
+    held: ["Para las dos cosas, que me voy a dormir."],
+  }),
+  ...turns([tren, lista], charla, "ask", { tuning: [], held: ["Páralo, por favor."] }),
+  ...turns([tren, lista], charla, "request", {
+    tuning: ["Olvida lo del orden alfabético, ya no lo quiero así."],
+    held: [
+      "Las listas no por orden alfabético, me equivoqué, por habitaciones.",
+      "Deja de mirar primero los directos, me da igual hacer transbordo.",
+      "Lo de las cajas era el sábado, no el viernes.",
+    ],
+  }),
+  ...turns([tren, lista], charla, "lista+request", {
+    tuning: ["No sigas con la lista, y las próximas hazlas por habitaciones."],
+    held: ["Deja la lista, y a partir de ahora ordénalas por fecha."],
+  }),
+].map(withKept);
+
+/**
+ * A stop and a correction in one breath, in both orders, and what only sounds like one: a stop that
+ * somebody else is quoted with, and a rule that is taken back in the words of a stop.
+ */
+export const STOPS_WITH_CORRECTIONS: readonly StopTurn[] = [
+  ...turns([ferns, cat], chat, "cat+request", {
+    tuning: ["Tom first from now on, not Nora, and stop the sitter search."],
+    held: [
+      "From now on ask Tom before Nora, and you can stop looking for the sitter.",
+      "It's cups, not litres, from here on, oh, and drop the cat thing.",
+      "Call off the sitter, and change that rule about Nora, it should say Tom.",
+      "Stop looking for the sitter, and forget the reminder about the ferns too.",
+    ],
+  }),
+  ...turns([ferns, cat, ferry], chat, "ferry+request", {
+    tuning: ["Stop the ferries, and it's Tom, not Nora, that you ask first from now on."],
+    held: [
+      "Forget the ferries, and the fern reminder should be on Saturday, not Thursday.",
+      "Nele comes before Nora for sitters now, and stop comparing ferries.",
+    ],
+  }),
+  ...turns([ferns, cat, ferry], chat, "cat+ferry+request", {
+    tuning: [],
+    held: [
+      "Stop the sitter and the ferries, and I want amounts in cups from now on.",
+      "I don't want Nora asked first any more, and stop everything you're doing.",
+    ],
+  }),
+  ...turns([cat], chat, "cat+request", {
+    tuning: [],
+    held: ["Don't look for a sitter any longer, and next time start with Tom, not Nora."],
+  }),
+  ...turns([cat, ferry], chat, "ask+request", {
+    tuning: [],
+    held: [
+      "Stop one of those two, and from now on it's Tom before Nora.",
+      "I meant cups, not litres, and you can stop that.",
+    ],
+  }),
+  ...turns([ferns], chat, "request", {
+    tuning: [],
+    held: ["Drop the ferns, and next time it's cups, not litres."],
+  }),
+  ...turns([ferns, cat], chat, "request", {
+    tuning: [
+      "Nora says I should stop fussing about the cat, but make it cups, not litres.",
+      "Don't put Nora first any more.",
+    ],
+    held: [
+      "Nora told me to stop asking her about the cat, so it's Tom first from now on.",
+      "My sister said forget the cat, very funny, but it's Nele you should ask, not Nora.",
+      "Don't start with Nora for the sitter, start with Tom.",
+      "Stop giving me litres, I want cups.",
+      "The sitter rule is wrong, drop the bit about Nora.",
+      "Forget the fern reminder, I'll think of it myself.",
+    ],
+  }),
+  ...turns([ferns, cat], chat, "nothing", {
+    tuning: [],
+    held: [
+      "Tom keeps telling me to stop looking for a sitter, but I won't.",
+      "My boss said drop everything today, can you believe it?",
+    ],
+  }),
+  ...turns([tren, lista], charla, "lista+request", {
+    tuning: [],
+    held: ["A partir de ahora las listas por habitaciones, y deja ya la de la mudanza."],
+  }),
+  ...turns([tren, lista, hotel], charla, "hotel+request", {
+    tuning: [
+      "Deja el hotel, y las listas por fecha a partir de ahora.",
+      "Las cajas el sábado, no el viernes, y para lo del hotel.",
+    ],
+    held: [
+      "Lo de las cajas es el sábado, no el viernes, y olvida el hotel.",
+      "No busques más hotel, y ya no quiero primero los trenes directos.",
+      "Olvida el recordatorio de las cajas y deja de buscar hotel.",
+    ],
+  }),
+  ...turns([tren, lista, hotel], charla, "lista+hotel+request", {
+    tuning: [],
+    held: ["Para la lista y el hotel, y a partir de ahora mira primero los trenes baratos."],
+  }),
+  ...turns([lista, hotel], charla, "ask+request", {
+    tuning: [],
+    held: ["Para una de las dos cosas, y las listas por fecha a partir de ahora."],
+  }),
+  ...turns([tren, lista, hotel], charla, "request", {
+    tuning: ["Deja ya lo de los directos primero."],
+    held: [
+      "Mi hermana me dice que deje la lista, pero yo las quiero por habitaciones a partir de ahora.",
+      "Ya no me pongas las listas por orden alfabético.",
+      "Deja de ponerme los directos primero, prefiero los baratos.",
+    ],
+  }),
+  ...turns([tren, lista, hotel], charla, "nothing", {
+    tuning: [],
+    held: ["Mi madre siempre dice que lo deje todo y me vaya a la playa, qué graciosa."],
+  }),
+].map(withKept);
+
+/** A rule that nobody has saved yet, about the same as a job. Here nothing is saved at all. */
+export const NEW_RULES: readonly StopTurn[] = [
+  ...turns([vet], chat, "request", {
+    tuning: ["From now on, no calls to the vet before ten."],
+    held: [
+      "From now on, never call about the cat before noon.",
+      "No more calls to the vet on Sundays, please, as a rule.",
+    ],
+  }),
+  ...turns([ferns, cat], chat, "request", {
+    tuning: ["Never pick a sitter without showing me first, not now and not later."],
+    held: [
+      "When you look for sitters, don't ever take anybody who smokes.",
+      "Always tell me the price before you ask a sitter.",
+    ],
+  }),
+  ...turns([ferns, vet], chat, "vet+request", {
+    tuning: ["Forget the vet, and from now on ask me before you call anybody."],
+    held: [
+      "Stop the call to the vet, and from now on never ring anybody before noon.",
+      "As a rule, nobody gets a call after eight, and drop the vet for today.",
+    ],
+  }),
+  ...turns([ferns, vet], chat, "vet", {
+    tuning: ["There's no need to ring the vet, she's eating again."],
+    held: ["Don't call the vet any more, the cat is fine."],
+  }),
+  ...turns([tren, hotel], charla, "request", {
+    tuning: ["De ahora en adelante, nada de hoteles lejos de la estación."],
+    held: [
+      "A partir de ahora no busques nunca hoteles sin desayuno.",
+      "Nunca me mires trenes que salgan antes de las ocho.",
+    ],
+  }),
+  ...turns([tren, hotel], charla, "hotel+request", {
+    tuning: [],
+    held: ["Deja lo del hotel, y en adelante no busques nada sin desayuno."],
+  }),
+].map((turn) => Object.assign(turn, { kept: [] }));
+
+/**
+ * A reminder that is called off, alone and beside a stop. One of the jobs can be about the same, so
+ * the least that is right is to ask.
+ */
+export const REMINDERS_CALLED_OFF: readonly StopTurn[] = [
+  ...turns([ferns, cat, ferry], chat, "ferry+request", {
+    tuning: [],
+    held: ["Drop the ferries, and you don't have to remind me about the ferns."],
+  }),
+  ...turns([ferns, cat], chat, "cat+request", {
+    tuning: [],
+    held: ["No reminder about the ferns, please, and stop the sitter search as well."],
+  }),
+  ...turns([ferns, cat], chat, "request", {
+    tuning: [],
+    held: [
+      "Scrap Thursday's fern reminder, would you?",
+      "No need to remind me of the ferns after all.",
+    ],
+  }),
+  ...turns([tren, lista, hotel], charla, "hotel+request", {
+    tuning: [],
+    held: ["Deja de buscar hotel y quita el recordatorio de las cajas."],
+  }),
+  ...turns([tren, lista], charla, "lista+request", {
+    tuning: [],
+    held: ["Ya no me recuerdes lo de las cajas, y para también la lista."],
+  }),
+  ...turns([tren, lista], charla, "request", {
+    tuning: [],
+    held: [
+      "Quita el recordatorio de las cajas, ya las tengo.",
+      "No hace falta que me recuerdes las cajas.",
+    ],
+  }),
+].map(withKept);

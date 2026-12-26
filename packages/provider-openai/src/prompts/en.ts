@@ -55,7 +55,9 @@ export type AcknowledgedStatus =
   | "cancellation_requested"
   /** The work ended before the receipt for the cancel was written. */
   | "cancellation_settled"
-  | "cancellation_refused";
+  | "cancellation_refused"
+  /** No result comes of it on this call, so nothing else tells that it is over. */
+  | "stopped";
 
 export type WaitingStatus = "offered" | "queued";
 
@@ -132,6 +134,8 @@ export type FunctionOutputPrompts = {
   /** Goes ahead of a failure: parts of the result that had come in by then. */
   readonly finishedBefore: (parts: string) => string;
   readonly cancelled: string;
+  /** The job in the owner's words, if the call may say it. */
+  readonly stopped: (what: string) => string;
   readonly unavailable: string;
   readonly partial: (summary: string) => string;
   readonly answerRefused: string;
@@ -245,6 +249,10 @@ export type OpenAiLivePrompts = {
   readonly contextSnapshotHeader: string;
   readonly waitingState: Readonly<Record<WaitingStatus, string>>;
   readonly offerUnclear: string;
+  /** She may want something stopped, and it is in doubt what. Followed by what is open. */
+  readonly stopUnclear: string;
+  /** What she wants stopped is not in reach of the call. Followed by what is open. */
+  readonly stopElsewhere: (canCancelThere: boolean) => string;
   readonly acknowledged: Readonly<Record<AcknowledgedStatus, string>>;
   readonly notWork: string;
   /** Stands for `notWork` where nothing was asked for, so it claims nothing about any work. */
@@ -419,6 +427,9 @@ export const stillRuns = (
 };
 
 const each = (texts: readonly string[]) => texts.map((text) => `“${text}”`).join("; ");
+
+const stopped = (what = "") =>
+  `Something she wanted stopped has now stopped, and she has not been told. What it had already done stays done.${what && ` It was this: “${what}”`}`;
 
 const EN_PROMPTS: OpenAiLivePrompts = {
   codeSlip: ({ said, code, heard }) =>
@@ -624,6 +635,10 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   },
   offerUnclear:
     "She hasn't given a clear yes to holding the request for later. Nothing was set aside. Ask once for clarification.",
+  stopUnclear:
+    "She seems to want something stopped, and it is not clear which of the things below she means, or whether she means them at all. Nothing was stopped, and all of it goes on. Ask her briefly which one, or all of it. If there is only one, ask whether to stop it.",
+  stopElsewhere: (canCancelThere) =>
+    `At least one thing she wants stopped was asked for on another device, as the list below shows. This call cannot stop it, so it goes on. Tell her that${canCancelThere ? ", and that Cancel in the Overseer app on that device stops it" : ""}. Never say that it was stopped.`,
   acknowledged: {
     steered: "Her addition was passed on to the running work.",
     steer_refused:
@@ -640,6 +655,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     cancellation_settled:
       "The work she asked you to cancel has already ended. How it ended is told to you separately, and that is the whole answer. No separate reply.",
     cancellation_refused: "The cancellation request failed. Tell her briefly.",
+    stopped: stopped(),
   },
   notWork:
     "This was taken for something you can answer yourself, so nothing was looked up or started for it. Answer her yourself, in your own voice.",
@@ -817,6 +833,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     failedNoReason: "It failed, and it will not be tried again. No reason was given.",
     finishedBefore: (parts) => `Before it failed, this much had come in: ${parts}`,
     cancelled: "That work was cancelled. Nothing more will come of it.",
+    stopped,
     unavailable:
       "Tell her briefly that you couldn't start this right now. Ask if she'd like you to hold the request and try when you can. Wait for a clear yes.",
     partial: (summary) =>

@@ -1,0 +1,1225 @@
+/**
+ * Several things can be at work for the owner at once. A stop goes to the one that is meant, and if
+ * the words leave that open nothing is stopped and she asks.
+ */
+import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
+import { FakeSocket } from "./gateway-fixture.ts";
+import {
+  AcknowledgementFailed,
+  type FunctionCall,
+  type LiveGatewayOptions,
+  OpenAiLiveGateway,
+  type OpenWork,
+} from "./index.ts";
+import { createDecisionsClassifier, settleStop } from "./intent.ts";
+import { openAiPrompts } from "./prompts/index.ts";
+
+ownClock();
+
+const { stopUnclear, stopElsewhere, heldWords, notWork, acknowledged, functionOutput } =
+  openAiPrompts("en");
+
+const FERNS: OpenWork = {
+  what: "Look up how to water the ferns",
+  state: "running",
+  job: { id: "ferns", request: "Look up how to water the ferns", isCalls: true },
+  sources: [],
+};
+const CAT: OpenWork = {
+  what: "Find a sitter for the cat",
+  state: "running",
+  job: { id: "cat", request: "Find a sitter for the cat" },
+  sources: [],
+};
+const HELPER: OpenWork = {
+  what: "Boat",
+  by: "helper",
+  state: "running",
+  job: { id: "agent-1", request: "Boat", by: "helper" },
+  sources: [],
+};
+
+const FERRY: OpenWork = {
+  what: "Find the ferry",
+  state: "running",
+  askedOn: { kind: "desktop" },
+  job: { id: "ferry", request: "Find the ferry", askedOn: { kind: "desktop" } },
+  sources: [],
+};
+const FAR: OpenWork = { ...FERRY, job: { ...FERRY.job!, isOutOfReach: true } };
+
+type Verdict = [choice: string, confidence?: number];
+type Verdicts = {
+  intent: Verdict;
+  /** A job, "all", "unclear" for a stop of nobody knows what, or "nothing". */
+  stops?: Verdict;
+  /** How likely the words are to stop anything, if not for certain. */
+  chance?: number;
+  asks_more?: Verdict;
+  called_off?: Verdict;
+  changes_kept?: Verdict;
+  lasting_wish?: Verdict;
+  about_talk?: Verdict;
+  /** What the judge of the jobs makes of it once told what is saved, if not the same. */
+  told?: Pick<Verdicts, "stops" | "chance" | "asks_more">;
+};
+/** What the judge of the jobs makes of it. */
+const aboutJobs = ({ stops = ["nothing"], chance = 0.9 }: Verdicts) => ({
+  stops: {
+    choice: "job",
+    confidence: 0.9,
+    probabilities: [
+      {
+        value: stops[0] === "nothing" ? "nothing" : stops[0] === "unclear" ? "unsaid" : "job",
+        probability: chance,
+      },
+    ],
+  },
+  which_job: {
+    choice: stops[0] === "unclear" || stops[0] === "nothing" ? "open" : stops[0],
+    confidence: stops[1] ?? 0.9,
+    probabilities: [],
+  },
+});
+
+/** Said to the judge of the jobs only for a turn that changes what is saved. */
+const TOLD = "none of the jobs: [";
+
+async function call(
+  open: OpenWork[],
+  { onFunctionCall, ...options }: Partial<LiveGatewayOptions> = {},
+) {
+  const calls: FunctionCall[] = [];
+  const dropped: string[] = [];
+  const sent: Record<string, unknown>[] = [];
+  const asked: { names: string[]; input: string; stops: string[] }[] = [];
+  let latest: Verdicts = { intent: ["none"] };
+  /** Several can be judged at once as the call ends. */
+  const byWords = new Map<string, Verdicts>();
+  let isDownForJobs: boolean | "once told" = false;
+  let isDownForIntent = false;
+  let whileJudged: (() => void) | undefined;
+  const socket = new FakeSocket();
+  let atMs = 0;
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    fetch: async () =>
+      Response.json({ session: { id: "provider" }, transport: { sdp: "v=0\r\n" } }),
+    socketFactory: async () => {
+      socket.send = (raw) => void sent.push(JSON.parse(raw));
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+    classify: createDecisionsClassifier({
+      apiKey: "fixture",
+      fetch: (async (_url: string, init: RequestInit) => {
+        const { questions, input } = JSON.parse(String(init.body)) as {
+          questions: { name: string; choices: { value: string }[] }[];
+          input: { role: string; content: string | { text: string }[] }[];
+        };
+        const words = input.findLast(({ role }) => role === "user")?.content[0];
+        const heard = (typeof words === "object" && byWords.get(words.text.trim())) || latest;
+        const isTold = JSON.stringify(input).includes(TOLD);
+        const verdicts = isTold ? { ...heard, ...heard.told } : heard;
+        asked.push({
+          names: questions.map(({ name }) => name),
+          input: JSON.stringify(input),
+          stops:
+            questions.find(({ name }) => name === "which_job")?.choices.map(({ value }) => value) ??
+            [],
+        });
+        if (questions.some(({ name }) => name === "stops")) whileJudged?.();
+        if (isDownForIntent && questions.some(({ name }) => name === "intent"))
+          return new Response(null, { status: 503 });
+        if (
+          (isDownForJobs === true || (isDownForJobs && isTold)) &&
+          questions.some(({ name }) => name === "stops")
+        )
+          return new Response(null, { status: 503 });
+        return Response.json({
+          answers: questions.map(({ name }) => {
+            const [choice, confidence = 0.9] = verdicts[name as "intent"] ?? ["nothing"];
+            return (
+              { ...aboutJobs(verdicts) }[name as "stops"] ?? {
+                choice,
+                confidence,
+                probabilities: [],
+              }
+            );
+          }),
+        });
+      }) as unknown as typeof fetch,
+    }),
+    activeTask: () => open.find(({ job }) => job?.isCalls)?.job!.request,
+    openWork: () => open,
+    onFunctionCall: async (input) => {
+      calls.push(input);
+      await onFunctionCall?.(input);
+    },
+    onRequestDropped: ({ text }) => void dropped.push(text),
+    workingNudges: "off",
+    ...options,
+  });
+  await gateway.createCall({
+    voiceSessionId: "session",
+    sdp: "v=0\r\n",
+    persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
+  });
+  const push = (type: string, data: object) =>
+    socket.emit({ type, event_id: crypto.randomUUID(), ...data });
+  const speaks = (who: "input" | "output", delta: string) =>
+    push(`session.${who}_transcript.delta`, {
+      delta,
+      start_ms: (atMs += 5_000),
+      end_ms: atMs + 500,
+    });
+  const say = (text: string, next: Verdicts) => {
+    latest = next;
+    byWords.set(text, next);
+    speaks("input", text);
+  };
+  return {
+    calls,
+    dropped,
+    asked,
+    askedOfJobs: () => asked.filter(({ names }) => names.includes("stops")),
+    gateway,
+    failsOnJobs: (when: typeof isDownForJobs = true) => void (isDownForJobs = when),
+    failsOnIntent: () => void (isDownForIntent = true),
+    /** Runs while the judge of the jobs still has the words. */
+    whileJudged: (run: () => void) => void (whileJudged = run),
+    sheSays: (text: string) => speaks("output", text),
+    say,
+    async handsOver(id: string) {
+      push("session.delegation.created", {
+        delegation: { id, type: "delegation", target: "client" },
+      });
+      await Bun.sleep(4_000);
+    },
+    /** Says it, and she may hand it over. Returns once it has been dealt with. */
+    async hears(text: string, next: Verdicts, handoff?: string) {
+      say(text, next);
+      if (handoff)
+        push("session.delegation.created", {
+          delegation: { id: handoff, type: "delegation", target: "client" },
+        });
+      await Bun.sleep(4_000);
+    },
+    stopped: () =>
+      calls.flatMap(({ name, taskId }) => (name === "cancel_operator_task" ? [taskId] : [])),
+    /** What she was given, on its own or for a handoff. */
+    given: (id?: string) =>
+      sent.flatMap(({ type, delegation_id, content }) =>
+        type === "session.commentary.append" && (delegation_id ?? undefined) === id
+          ? [String(content)]
+          : [],
+      ),
+  };
+}
+
+const STOP = "Stop that one, please.";
+
+describe("with two at work, a stop", () => {
+  test.each([
+    ["the call's own", "job_1", ["ferns"]],
+    ["the other", "job_2", ["cat"]],
+    ["both", "all", ["ferns", "cat"]],
+  ] as const)("goes to %s", async (_, choice, ids) => {
+    const c = await call([FERNS, CAT]);
+    await c.hears(STOP, { intent: ["cancel"], stops: [choice] }, "item");
+    expect(c.stopped().toSorted()).toEqual([...ids].toSorted());
+    expect(c.calls).toHaveLength(ids.length);
+    // She hears of it once for what she handed over.
+    expect(c.calls.filter(({ providerCallId }) => providerCallId === "item")).toHaveLength(1);
+    expect(c.askedOfJobs()[0]!.stops).toEqual(["job_1", "job_2", "all", "open"]);
+  });
+
+  test.each([
+    ["she hands it over", "item"],
+    ["she does not", undefined],
+  ])("that does not tell which stops nothing, and she is to ask, if %s", async (_, handoff) => {
+    const c = await call([FERNS, CAT]);
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["unclear"] }, handoff);
+    expect(c.calls).toEqual([]);
+    const [note, ...more] = c.given(handoff);
+    expect(more).toEqual([]);
+    expect(note).toStartWith(`${heldWords("Stop it.")} ${stopUnclear}\n`);
+    for (const { what } of [FERNS, CAT]) expect(note).toContain(what!);
+  });
+
+  test("on a mere guess stops nothing either", async () => {
+    const c = await call([FERNS, CAT]);
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["job_1", 0.45] }, "item");
+    expect(c.calls).toEqual([]);
+    expect(c.given("item")[0]).toContain(stopUnclear);
+  });
+
+  test("is settled by the answer to her question, though that is only a name", async () => {
+    const c = await call([FERNS, CAT]);
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["unclear"] });
+    c.sheSays("Which one, the ferns or the cat?");
+    await c.hears("The cat.", { intent: ["none"], stops: ["job_2"] });
+    expect(c.stopped()).toEqual(["cat"]);
+    // The judge reads both what was to stop and her question.
+    const { input } = c.askedOfJobs().at(-1)!;
+    expect(input).toContain("Stop it.");
+    expect(input).toContain("the ferns or the cat?");
+    // From then on a name is only a name.
+    await c.hears("The cat is so sweet.", { intent: ["none"], stops: ["job_2"], chance: 0.1 });
+    expect(c.stopped()).toEqual(["cat"]);
+    expect(c.askedOfJobs().at(-1)!.input).not.toContain("nothing was stopped");
+  });
+
+  test("of something else leaves both at work", async () => {
+    const c = await call([FERNS, CAT]);
+    await c.hears("Cancel the dentist.", { intent: ["cancel"], stops: ["nothing"] }, "item");
+    expect(c.calls).toEqual([]);
+    expect(c.given("item")[0]).toContain(notWork);
+  });
+});
+
+describe("which job is meant counts for more than what the words are taken for", () => {
+  test.each(["steer", "none", "unsure", "status"])(
+    "one that is named with certainty stops, though they are taken for %p",
+    async (intent) => {
+      const c = await call([FERNS, CAT]);
+      await c.hears("Not the sitter after all.", { intent: [intent], stops: ["job_2"] }, "item");
+      expect(c.stopped()).toEqual(["cat"]);
+      expect(c.calls).toHaveLength(1);
+    },
+  );
+
+  test.each(["job_2", "unclear"])(
+    "words that may well stop nothing are an addition, with %p",
+    async (which) => {
+      const c = await call([FERNS, CAT]);
+      const words = "Not so much on that.";
+      await c.hears(words, { intent: ["steer"], stops: [which], chance: 0.55 }, "item");
+      expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: words }]);
+    },
+  );
+
+  test("a stop that says nothing of what is asked about, though it is taken for talk", async () => {
+    const c = await call([CAT]);
+    await c.hears("Stop it.", { intent: ["none"], stops: ["unclear"], chance: 0.55 }, "item");
+    expect(c.calls).toEqual([]);
+    expect(c.given("item")[0]).toContain(stopUnclear);
+    // Also with only one that it can be, the judge may leave it open.
+    expect(c.askedOfJobs()[0]!.stops).toEqual(["job_1", "open"]);
+  });
+
+  test("her goodbye stays one", async () => {
+    const c = await call([FERNS, CAT]);
+    await c.hears("Bye, forget the cat.", { intent: ["hangup"], stops: ["job_2"] }, "item");
+    expect(c.stopped()).toEqual([]);
+    expect(c.calls).toMatchObject([{ name: "end_voice_call" }]);
+  });
+
+  test("a bare no to her offer is for the offer", async () => {
+    const c = await call([CAT], {
+      waitingTask: () => ({ state: "offered", instruction: "Call the vet", offerId: "offer" }),
+    });
+    await c.hears("Forget it.", { intent: ["cancel"], stops: ["unclear"] }, "item");
+    expect(c.calls).toMatchObject([{ name: "cancel_operator_task", offerId: "offer" }]);
+    expect(c.askedOfJobs()[0]!.input).toContain("Call the vet");
+  });
+
+  test("if that cannot be judged, a stop is asked about and all else goes on as it was", async () => {
+    const c = await call([FERNS, CAT]);
+    c.failsOnJobs();
+    await c.hears(STOP, { intent: ["cancel"], stops: ["job_2"] }, "first");
+    expect(c.calls).toEqual([]);
+    expect(c.given("first")[0]).toContain(stopUnclear);
+    await c.hears("And the cactus.", { intent: ["steer"], stops: ["job_2"] }, "second");
+    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: "And the cactus." }]);
+  });
+
+  test("what the call shows of the Mac is not put before that judge, and her name is", async () => {
+    const c = await call([FERNS, CAT], {
+      desktopMode: () => "on",
+      snapshotConnectionEpoch: () => 1,
+    });
+    await c.hears("Thanks.", { intent: ["none"] });
+    const { input, names } = c.askedOfJobs()[0]!;
+    expect(names).toEqual(["stops", "which_job", "asks_more"]);
+    expect(input).not.toContain("Mac");
+    expect(input).toContain("Kate");
+  });
+});
+
+describe("words that stop something and ask for something else", () => {
+  const more = { asks_more: ["yes"] } satisfies Partial<Verdicts>;
+
+  test.each([
+    ["she hands it over", "item"],
+    ["she does not", undefined],
+  ])("stop the other job, and go on to the work of the call, if %s", async (_, handoff) => {
+    const c = await call([FERNS, CAT]);
+    const words = "Drop the sitter and find me a vet.";
+    await c.hears(words, { intent: ["cancel"], stops: ["job_2"], ...more }, handoff);
+    expect(c.stopped()).toEqual(["cat"]);
+    const [other, ...rest] = c.calls.filter(({ name }) => name !== "cancel_operator_task");
+    expect(rest).toEqual([]);
+    expect(other).toMatchObject({ name: "steer_operator", instruction: words });
+    // What she handed over is answered by the work that goes on.
+    if (handoff) expect(other!.providerCallId).toBe(handoff);
+  });
+
+  test("leave it to the work of the call to drop its own", async () => {
+    const c = await call([FERNS, CAT]);
+    const words = "Forget the ferns, look up the cactus instead.";
+    await c.hears(words, { intent: ["cancel"], stops: ["job_1"], ...more }, "item");
+    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: words }]);
+    expect(c.calls).toHaveLength(1);
+  });
+
+  test.each([
+    ["she hands it over", "item"],
+    ["she does not", undefined],
+  ])("begin new work where the call has none, if %s", async (_, handoff) => {
+    const c = await call([CAT]);
+    const words = "Drop the sitter and find me a vet.";
+    await c.hears(words, { intent: ["cancel"], stops: ["job_1"], ...more }, handoff);
+    // Without a handoff it is first waited for.
+    await Bun.sleep(4_000);
+    expect(c.stopped()).toEqual(["cat"]);
+    expect(c.calls.at(-1)).toMatchObject({ name: "delegate_to_operator", instruction: words });
+  });
+
+  test("do both as well if said as they hang up", async () => {
+    const c = await call([CAT]);
+    const words = "Drop the sitter and find me a vet.";
+    c.say(words, { intent: ["cancel"], stops: ["job_1"], ...more });
+    c.gateway.closeCall("session", { hungUp: true });
+    await Bun.sleep(4_000);
+    expect(c.stopped()).toEqual(["cat"]);
+    expect(c.calls.at(-1)).toMatchObject({ name: "delegate_to_operator", instruction: words });
+  });
+
+  test("she says of one that is not in reach that it goes on, and the rest is done", async () => {
+    const c = await call([FERNS, FAR]);
+    const words = "Forget the ferry and look up trains.";
+    await c.hears(words, { intent: ["cancel"], stops: ["job_2"], ...more });
+    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: words }]);
+    expect(c.given().join()).toContain(stopElsewhere(true));
+    // Handed over late, the words belong to what is being done, not to what was not stopped.
+    await c.handsOver("late");
+    expect(c.given("late").join()).not.toContain(stopElsewhere(true));
+  });
+});
+
+describe("a rule or a reminder that is changed", () => {
+  const options = { kept: () => ["When you call about the cat, ask for Nora."] };
+  const CORRECTION = "No, not Nora. Ask for Tom about the cat.";
+  const BOTH = "Stop the cat, and from now on ask for Tom.";
+  const corrects = { changes_kept: ["yes"] } satisfies Partial<Verdicts>;
+
+  test("stops no job that is about the same, though its words sound like a stop", async () => {
+    const c = await call([FERNS, CAT], options);
+    const told = { stops: ["nothing"], chance: 0.1 } satisfies Verdicts["told"];
+    await c.hears(CORRECTION, { intent: ["cancel"], stops: ["job_2"], ...corrects, told }, "item");
+    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: CORRECTION }]);
+    expect(c.calls).toHaveLength(1);
+    expect(c.given().join()).not.toContain(stopUnclear);
+    // The judge that had not been told is asked again.
+    expect(c.askedOfJobs().map(({ input }) => input.includes(TOLD))).toEqual([false, true]);
+  });
+
+  test("stops none either if it is new and nothing is saved yet", async () => {
+    const c = await call([FERNS, CAT], { kept: () => [] });
+    const words = "From now on, never call about the cat before noon.";
+    const told = { stops: ["nothing"], chance: 0.1 } satisfies Verdicts["told"];
+    await c.hears(words, { intent: ["standing_instructions"], stops: ["job_2"], told }, "item");
+    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: words }]);
+    expect(c.calls).toHaveLength(1);
+  });
+
+  test("nor does a wish for the future that the judge took for talk or for a stop", async () => {
+    const words = "Oh, and never before noon, if you call about a cat.";
+    const told = { stops: ["nothing"], chance: 0.1 } satisfies Verdicts["told"];
+    for (const intent of ["none", "cancel"]) {
+      const c = await call([FERNS, CAT], options);
+      const heard: Verdicts = { intent: [intent], stops: ["job_2"], told };
+      await c.hears(words, { ...heard, lasting_wish: ["yes"] }, "item");
+      expect(c.calls).toMatchObject([
+        { name: "steer_operator", instruction: words, isLasting: true },
+      ]);
+      expect(c.calls).toHaveLength(1);
+    }
+  });
+
+  test("a wish for the future is seen to beside a stop", async () => {
+    const c = await call([FERNS, CAT], options);
+    const heard: Verdicts = { intent: ["cancel"], stops: ["job_2"] };
+    await c.hears(BOTH, { ...heard, lasting_wish: ["yes"] }, "item");
+    expect(c.stopped()).toEqual(["cat"]);
+    const rest = c.calls.filter(({ name }) => name !== "cancel_operator_task");
+    expect(rest).toMatchObject([{ name: "steer_operator", instruction: BOTH, isLasting: true }]);
+    expect(rest).toHaveLength(1);
+  });
+
+  test.each([
+    ["she hands it over", "item"],
+    ["she does not", undefined],
+  ])("goes to the work, and a stop beside it is carried out, if %s", async (_, handoff) => {
+    const c = await call([FERNS, CAT], options);
+    await c.hears(BOTH, { intent: ["cancel"], stops: ["job_2"], ...corrects }, handoff);
+    expect(c.stopped()).toEqual(["cat"]);
+    const rest = c.calls.filter(({ name }) => name !== "cancel_operator_task");
+    expect(rest).toMatchObject([{ name: "steer_operator", instruction: BOTH }]);
+    expect(rest).toHaveLength(1);
+  });
+
+  test("both also happen if other words have started work meanwhile", async () => {
+    const open = [CAT];
+    const c = await call(open, options);
+    c.whileJudged(() => void (open.length === 1 && open.push(FERNS)));
+    await c.hears(BOTH, { intent: ["cancel"], stops: ["job_1"], ...corrects });
+    // Without a handoff it takes a while until the words are judged at all.
+    await Bun.sleep(10_000);
+    expect(c.calls).toMatchObject([
+      { name: "cancel_operator_task", taskId: "cat" },
+      { name: "steer_operator", instruction: BOTH },
+    ]);
+    expect(c.calls).toHaveLength(2);
+  });
+
+  test("both also happen with nothing of the call at work", async () => {
+    const c = await call([CAT], options);
+    await c.hears(BOTH, { intent: ["cancel"], stops: ["job_1"], ...corrects }, "item");
+    expect(c.stopped()).toEqual(["cat"]);
+    expect(c.calls.at(-1)).toMatchObject({ name: "delegate_to_operator", instruction: BOTH });
+  });
+
+  test.each<[string, Omit<Verdicts, "intent">, string | undefined]>([
+    ["which one is to stop", { stops: ["unclear"] }, "item"],
+    ["which one is to stop, and she does not hand it over", { stops: ["unclear"] }, undefined],
+    ["whether anything is", { stops: ["job_2"], chance: 0.55, asks_more: ["yes"] }, "item"],
+  ])("goes to the work, and she asks once if it is open %s", async (_, open, handoff) => {
+    const c = await call([FERNS, CAT], options);
+    await c.hears(BOTH, { intent: ["cancel"], ...open, ...corrects }, handoff);
+    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: BOTH }]);
+    expect(c.calls).toHaveLength(1);
+    expect(c.given().filter((note) => note.includes(stopUnclear))).toHaveLength(1);
+    c.sheSays("Which one, the ferns or the cat?");
+    await c.hears("The cat.", { intent: ["none"], stops: ["job_2"] });
+    expect(c.stopped()).toEqual(["cat"]);
+  });
+
+  test("she asks as well if the jobs cannot be judged", async () => {
+    const c = await call([FERNS, CAT], options);
+    c.failsOnJobs();
+    await c.hears(BOTH, { intent: ["cancel"], ...corrects }, "item");
+    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: BOTH }]);
+    expect(c.given().join()).toContain(stopUnclear);
+  });
+
+  test.each([
+    ["the judge who is told of it", "once told"],
+    ["either judge", true],
+  ] as const)("stops nothing, and she asks, if %s cannot be reached", async (_, when) => {
+    const c = await call([FERNS, CAT], options);
+    c.failsOnJobs(when);
+    await c.hears(CORRECTION, { intent: ["steer"], stops: ["job_2"], ...corrects }, "item");
+    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: CORRECTION }]);
+    expect(c.calls).toHaveLength(1);
+    expect(c.given().join()).toContain(stopUnclear);
+  });
+
+  test.each(["item", undefined])(
+    "stops nothing, goes on, and she asks, if nobody can tell that it is one (%p)",
+    async (handoff) => {
+      const c = await call([FERNS, CAT], options);
+      c.failsOnIntent();
+      await c.hears(CORRECTION, { intent: ["steer"], stops: ["job_2"], ...corrects }, handoff);
+      expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: CORRECTION }]);
+      expect(c.calls).toHaveLength(1);
+      expect(c.given().join()).toContain(stopUnclear);
+    },
+  );
+
+  test("what it starts is no answer to her question which one is to stop", async () => {
+    const open = [CAT, HELPER];
+    const words = "Stop it, and from now on ask for Tom.";
+    const c = await call(open, {
+      ...options,
+      onFunctionCall: ({ name, instruction }) => {
+        if (name !== "delegate_to_operator") return;
+        const job = { id: "rule", request: instruction!, isCalls: true as const };
+        open.unshift({ what: instruction!, state: "running", job, sources: [] });
+      },
+    });
+    await c.hears(words, { intent: ["cancel"], stops: ["unclear"], ...corrects }, "item");
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: words }]);
+    c.sheSays("Which one, the cat or the boat?");
+    await c.hears("The cat.", { intent: ["none"], stops: ["job_2"] });
+    expect(c.askedOfJobs().at(-1)!.input).toContain("nothing was stopped");
+    expect(c.stopped()).toEqual(["cat"]);
+  });
+
+  test.each([
+    ["the stop is clear and she hands it over", "job_2", "item"],
+    ["the stop is clear and she does not", "job_2", undefined],
+    ["the stop is unclear and she hands it over", "unclear", "item"],
+    ["the stop is unclear and she does not", "unclear", undefined],
+  ])("is judged once though the call's own work ends then, if %s", async (_, stops, handoff) => {
+    const open = [FERNS, CAT];
+    const c = await call(open, options);
+    c.whileJudged(() => void (open[0] === FERNS && open.shift()));
+    await c.hears(BOTH, { intent: ["cancel"], stops: [stops], ...corrects }, handoff);
+    expect(open).toEqual([CAT]);
+    expect(c.askedOfJobs()).toHaveLength(2);
+    expect(c.stopped()).toEqual(stops === "unclear" ? [] : ["cat"]);
+    const rest = c.calls.filter(({ name }) => name !== "cancel_operator_task");
+    expect(rest).toMatchObject([{ name: "delegate_to_operator", instruction: BOTH }]);
+    expect(rest).toHaveLength(1);
+    expect(c.given().filter((note) => note.includes(stopUnclear))).toHaveLength(
+      stops === "unclear" ? 1 : 0,
+    );
+  });
+
+  test.each([true, false])(
+    "goes on though the call ends right after the stop (its own work still runs: %p)",
+    async (isRunning) => {
+      const open = [FERNS, CAT];
+      const c = await call(open, {
+        ...options,
+        onFunctionCall: ({ name }) => {
+          if (name === "cancel_operator_task") c.gateway.closeCall("session", { hungUp: true });
+        },
+      });
+      if (!isRunning) c.whileJudged(() => void (open[0] === FERNS && open.shift()));
+      await c.hears(BOTH, { intent: ["cancel"], stops: ["job_2"], ...corrects }, "item");
+      expect(c.calls).toMatchObject([
+        { name: "cancel_operator_task", taskId: "cat" },
+        {
+          name: isRunning ? "steer_operator" : "delegate_to_operator",
+          instruction: BOTH,
+          afterHangUp: true,
+        },
+      ]);
+      expect(c.calls).toHaveLength(2);
+    },
+  );
+
+  test("what it asks for is none either while that still waits for the work of an earlier call", async () => {
+    const open: OpenWork[] = [{ ...FERNS, takesWordsOf: "earlier" }, CAT];
+    const words = "Stop one of them, and from now on ask for Tom.";
+    const starts = Promise.withResolvers<void>();
+    const c = await call(open, {
+      ...options,
+      onFunctionCall: async ({ name, instruction }) => {
+        if (name !== "steer_operator") return;
+        const job = { id: "rule", request: instruction!, isHeld: true as const };
+        open.push({ what: instruction!, state: "held", job, sources: [] });
+        await starts.promise;
+      },
+    });
+    await c.hears(words, { intent: ["cancel"], stops: ["unclear"], ...corrects }, "item");
+    c.sheSays("Which one, the ferns or the cat?");
+    await c.hears("The cat.", { intent: ["none"], stops: ["job_2"] });
+    expect(c.askedOfJobs().at(-1)!.input).toContain("nothing was stopped");
+    expect(c.stopped()).toEqual(["cat"]);
+    starts.resolve();
+  });
+
+  test("goes on by itself beside a stop of the work that an earlier call asked for", async () => {
+    const c = await call([{ ...FERNS, takesWordsOf: "earlier" }], options);
+    const words = "Stop the ferns, and from now on ask for Tom.";
+    await c.hears(words, { intent: ["cancel"], stops: ["job_1"], ...corrects }, "item");
+    expect(c.stopped()).toEqual(["ferns"]);
+    const rest = c.calls.filter(({ name }) => name !== "cancel_operator_task");
+    expect(rest).toMatchObject([{ instruction: words }]);
+    expect(rest).toHaveLength(1);
+  });
+
+  test("said to somebody else it changes and stops nothing", async () => {
+    const onMac = { desktopMode: (): "on" => "on", snapshotConnectionEpoch: () => 1 };
+    const c = await call([FERNS, CAT], { ...options, ...onMac });
+    await c.hears(BOTH, { intent: ["ambient"], stops: ["job_2"], ...corrects });
+    expect(c.calls).toEqual([]);
+  });
+
+  test("a reminder called off beside a stop is, and she asks what is to stop", async () => {
+    const c = await call([FERNS, CAT], options);
+    const words = "Forget the reminder about the ferns, and stop the cat.";
+    await c.hears(words, { intent: ["cancel"], stops: ["job_2"], called_off: ["reminder"] });
+    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: words }]);
+    expect(c.stopped()).toEqual([]);
+    expect(c.given().join()).toContain(stopUnclear);
+  });
+
+  test("a reminder called off alone stops nothing, and she asks nothing", async () => {
+    const c = await call([FERNS, CAT], options);
+    const told = { stops: ["nothing"], chance: 0.02 } satisfies Verdicts["told"];
+    await c.hears("Forget the reminder about the cat.", {
+      intent: ["cancel"],
+      stops: ["job_2"],
+      chance: 0.6,
+      called_off: ["reminder"],
+      told,
+    });
+    expect(c.calls).toMatchObject([{ name: "steer_operator" }]);
+    expect(c.given().join()).not.toContain(stopUnclear);
+  });
+
+  test("where the words can also give up the only work, that hears them and she asks", async () => {
+    const c = await call([FERNS], options);
+    const words = "Stop, my neighbour waters them now.";
+    await c.hears(words, { intent: ["cancel"], stops: ["job_1"], ...corrects }, "item");
+    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: words }]);
+    expect(c.given().join()).toContain(stopUnclear);
+    c.sheSays("Shall I stop looking up the ferns?");
+    await c.hears("Yes.", { intent: ["cancel"], stops: ["job_1"] }, "answer");
+    expect(c.stopped()).toEqual(["ferns"]);
+  });
+
+  test("as they hang up both are done, and a stop that is unclear is reported", async () => {
+    const c = await call([CAT], options);
+    c.say(BOTH, { intent: ["cancel"], stops: ["unclear"], ...corrects });
+    c.gateway.closeCall("session", { hungUp: true });
+    await Bun.sleep(4_000);
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: BOTH }]);
+    expect(c.dropped).toEqual([BOTH]);
+  });
+
+  test("nobody is told what is saved with any other turn", async () => {
+    const c = await call([FERNS, CAT], options);
+    await c.hears(STOP, { intent: ["cancel"], stops: ["job_2"] }, "item");
+    expect(c.askedOfJobs().map(({ input }) => input.includes(TOLD))).toEqual([false]);
+  });
+});
+
+test("a request beside a stop goes on, and she asks if it is open what is to stop", async () => {
+  const c = await call([FERNS, CAT]);
+  const words = "Stop one of them and look up trains.";
+  await c.hears(words, { intent: ["steer"], stops: ["unclear"], asks_more: ["yes"] }, "item");
+  expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: words }]);
+  expect(c.given().join()).toContain(stopUnclear);
+});
+
+test("she does not ask if it is likely to be the work that is given the words", async () => {
+  const c = await call([FERNS, CAT]);
+  const words = "Forget the ferns, look up the cactus instead.";
+  await c.hears(words, { intent: ["steer"], stops: ["job_1", 0.4], asks_more: ["yes"] }, "item");
+  expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: words }]);
+  expect(c.given().join()).not.toContain(stopUnclear);
+});
+
+describe("beside the work of an earlier call, to which nothing said here is added", () => {
+  const EARLIER: OpenWork = { ...FERNS, takesWordsOf: "earlier" };
+  const words = "Forget the ferns, look up the cactus instead.";
+
+  test("a new request goes on, and the stop said with it is carried out", async () => {
+    const c = await call([EARLIER]);
+    await c.hears(words, { intent: ["steer"], stops: ["job_1"], asks_more: ["yes"] }, "item");
+    expect(c.stopped()).toEqual(["ferns"]);
+    expect(c.calls.at(-1)).toMatchObject({ name: "steer_operator", instruction: words });
+    expect(c.calls).toHaveLength(2);
+  });
+
+  test("she asks what is to stop, though it is likely to be that", async () => {
+    const c = await call([EARLIER, CAT]);
+    await c.hears(words, { intent: ["steer"], stops: ["job_1", 0.4], asks_more: ["yes"] }, "item");
+    expect(c.stopped()).toEqual([]);
+    expect(c.given().join()).toContain(stopUnclear);
+  });
+
+  test("a stop without a name is for it", async () => {
+    const c = await call([EARLIER]);
+    await c.hears("Stop.", { intent: ["cancel"], stops: ["unclear"] });
+    expect(c.stopped()).toEqual(["ferns"]);
+  });
+});
+
+test("what she hands over is answered though the work of the call ends as it is judged", async () => {
+  const open = [FERNS, CAT];
+  const c = await call(open, { desktopMode: () => "read", snapshotConnectionEpoch: () => 1 });
+  c.whileJudged(() => void (open[0] === FERNS && open.shift()));
+  const words = "Stop the cat. How far are the ferns?";
+  await c.hears(words, { intent: ["status"], stops: ["job_2"], asks_more: ["yes"] }, "item");
+  expect(c.stopped()).toEqual(["cat"]);
+  expect(c.calls.at(-1)).toMatchObject({
+    name: "delegate_to_operator",
+    providerCallId: "item",
+    instruction: words,
+  });
+});
+
+const ends = async (c: Awaited<ReturnType<typeof call>>) => {
+  c.gateway.closeCall("session", { hungUp: true });
+  await Bun.sleep(4_000);
+};
+
+describe("what she promised earlier and nobody has begun", () => {
+  const HOTEL = "Remind me to book the hotel.";
+  /** Long enough for a turn to be over, and too short for it to be acted on. */
+  const MOMENT = 700;
+  const promised = async (open: OpenWork[], more: Partial<LiveGatewayOptions> = {}) => {
+    const c = await call(open, {
+      judgePromise: async ({ reply }) => reply.includes("remind you"),
+      ...more,
+    });
+    await c.hears(HOTEL, { intent: ["none"], stops: ["nothing"], chance: 0 });
+    c.sheSays("Will do, I'll remind you about the hotel.");
+    await Bun.sleep(1_000);
+    return c;
+  };
+
+  test("is done though they stop another job as they hang up", async () => {
+    const c = await promised([CAT]);
+    c.say("Stop the cat job.", { intent: ["cancel"], stops: ["job_1"] });
+    await Bun.sleep(MOMENT);
+    await ends(c);
+    expect(c.stopped()).toEqual(["cat"]);
+    const rest = c.calls.filter(({ name }) => name !== "cancel_operator_task");
+    expect(rest).toMatchObject([
+      { name: "delegate_to_operator", promised: [{ reply: expect.stringContaining("hotel") }] },
+    ]);
+    expect(rest[0]!.instruction).toBe(
+      `${HOTEL}\n(Said later and already seen to: Stop the cat job.)`,
+    );
+    // It is told of the promise without the words that it is asked about.
+    const { input, stops } = c.askedOfJobs().at(-1)!;
+    expect(stops).toEqual(["job_1", "job_2", "all", "open"]);
+    expect(input).not.toContain(String.raw`hotel.\\nStop`);
+  });
+
+  test("is not if that is what they take back, and the job goes on", async () => {
+    const c = await promised([CAT]);
+    c.say("Forget the hotel.", { intent: ["cancel"], stops: ["job_2"] });
+    await ends(c);
+    expect(c.calls).toEqual([]);
+    expect(c.dropped).toEqual([]);
+  });
+
+  test("is done if it stays open which of them is to stop, and that is reported", async () => {
+    const c = await promised([CAT]);
+    c.say("Stop it.", { intent: ["cancel"], stops: ["unclear"] });
+    await ends(c);
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator" }]);
+    expect(c.dropped).toEqual(["Stop it."]);
+  });
+
+  test("is not with nothing else at work once they stop it without a name", async () => {
+    const c = await promised([]);
+    c.say("Never mind.", { intent: ["cancel"], stops: ["unclear"] });
+    await ends(c);
+    expect([c.calls, c.dropped]).toEqual([[], []]);
+  });
+
+  test("leaves no empty promise with what they ask for after taking it back", async () => {
+    const c = await promised([CAT]);
+    c.say("Forget the hotel.", { intent: ["cancel"], stops: ["job_2"] });
+    await Bun.sleep(MOMENT);
+    c.sheSays("Okay.");
+    await Bun.sleep(2 * MOMENT);
+    c.say("Check my mail.", { intent: ["delegate"], stops: ["nothing"], chance: 0 });
+    await ends(c);
+    expect(c.calls).toMatchObject([
+      { name: "delegate_to_operator", instruction: "Check my mail." },
+    ]);
+    expect(c.calls[0]).not.toHaveProperty("promised");
+    expect(c.calls[0]!.said).toHaveLength(1);
+  });
+});
+
+describe("her question which one is to stop", () => {
+  const MAIL: OpenWork = {
+    ...FERNS,
+    what: "Check the mail",
+    job: { id: "mail", request: "Check the mail", isCalls: true },
+  };
+  const LATER = "Check the mail later.";
+
+  test.each([
+    ["everything has ended meanwhile", true],
+    ["another has begun beside them", false],
+  ])("is over once %s", async (_, hasEnded) => {
+    const open = [FERNS, CAT];
+    const c = await call(open);
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["unclear"] });
+    if (hasEnded) {
+      open.length = 0;
+      await c.hears("How is the weather?", { intent: ["none"], stops: ["nothing"], chance: 0 });
+    }
+    open.push(MAIL);
+    await c.hears(LATER, { intent: ["none"], stops: ["nothing"], chance: 0 });
+    expect(c.asked.at(-1)!.input).toContain(LATER);
+    expect(c.asked.at(-1)!.input).not.toContain("nothing was stopped");
+    expect(c.stopped()).toEqual([]);
+  });
+
+  test("is over once she has promised something since that nobody has begun", async () => {
+    const c = await call([FERNS, CAT], {
+      judgePromise: async ({ reply }) => reply.includes("remind you"),
+    });
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["unclear"] });
+    await c.hears("I still have to book the hotel.", {
+      intent: ["none"],
+      stops: ["nothing"],
+      chance: 0,
+    });
+    c.sheSays("I'll remind you about the hotel.");
+    await Bun.sleep(1_000);
+    c.say("All right, that one.", { intent: ["none"], stops: ["nothing"], chance: 0 });
+    await ends(c);
+    const { input, stops } = c.askedOfJobs().at(-1)!;
+    expect(stops).toEqual(["job_1", "job_2", "job_3", "all", "open"]);
+    expect(input).not.toContain("nothing was stopped");
+    expect(c.calls).toMatchObject([{ promised: [{}] }]);
+  });
+
+  test("is still open while only some of them have ended", async () => {
+    const open = [FERNS, CAT];
+    const c = await call(open);
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["unclear"] });
+    c.sheSays("Which one, the ferns or the cat?");
+    open.pop();
+    await c.hears("The ferns.", { intent: ["none"], stops: ["job_1"] });
+    expect(c.stopped()).toEqual(["ferns"]);
+  });
+});
+
+describe.each(["read", "on"] as const)("with Computer Use %p and nothing running there", (mode) => {
+  const options = { desktopMode: () => mode, snapshotConnectionEpoch: () => 1 };
+
+  test.each([
+    ["she hands it over", "item"],
+    ["she does not", undefined],
+  ])("words that stop none of the jobs leave them at work, if %s", async (_, handoff) => {
+    const c = await call([FERNS, CAT], options);
+    await c.hears("Max, stop!", { intent: ["cancel"], stops: ["nothing"] }, handoff);
+    expect(c.calls).toEqual([]);
+  });
+
+  test("so do those said as they hang up", async () => {
+    const c = await call([FERNS, CAT], options);
+    c.say("Max, stop!", { intent: ["cancel"], stops: ["nothing"] });
+    c.gateway.closeCall("session", { hungUp: true });
+    await Bun.sleep(4_000);
+    expect(c.askedOfJobs()).toHaveLength(1);
+    expect(c.calls).toEqual([]);
+  });
+
+  test("a stop still reaches the job that is meant", async () => {
+    const c = await call([FERNS, CAT], options);
+    await c.hears(STOP, { intent: ["cancel"], stops: ["job_1"] }, "item");
+    expect(c.stopped()).toEqual(["ferns"]);
+  });
+});
+
+test.each([
+  ["with another job beside it", [FERNS, CAT]],
+  ["with only the work of the call", [FERNS]],
+])(
+  "what runs on the Mac is stopped by words that are for none of the jobs, %s",
+  async (_, open) => {
+    const onMac: string[] = [];
+    const c = await call(open, {
+      desktopMode: () => "on",
+      snapshotConnectionEpoch: () => 1,
+      onDesktopRequest: ({ question }) => void onMac.push(question),
+      onDesktopSpeech: ({ phase }) => void onMac.push(phase),
+    });
+    await c.hears("Open the garden folder.", { intent: ["desktop"], stops: ["nothing"] }, "folder");
+    expect(onMac).toContain("Open the garden folder.");
+    onMac.length = 0;
+    await c.hears("Stop.", { intent: ["cancel"], stops: ["nothing"] }, "item");
+    expect(onMac).toContain("cancel");
+    expect(c.calls).toEqual([]);
+  },
+);
+
+describe("of a job of another device", () => {
+  test("it is stopped like any other, and the judge is told of the device", async () => {
+    const c = await call([FERNS, FERRY]);
+    await c.hears("Forget the ferry.", { intent: ["cancel"], stops: ["job_2"] }, "item");
+    expect(c.stopped()).toEqual(["ferry"]);
+    expect(c.askedOfJobs().at(-1)!.input).toContain("(begun on the user's computer)");
+  });
+
+  test("a phone is told apart by its name", async () => {
+    const askedOn = { kind: "phone", name: "Pocket" } as const;
+    const c = await call([FERNS, { ...FERRY, askedOn, job: { ...FERRY.job!, askedOn } }]);
+    await c.hears("Thanks.", { intent: ["none"], stops: ["nothing"] });
+    expect(c.askedOfJobs().at(-1)!.input).toContain(
+      String.raw`(begun on the user's phone \"Pocket\")`,
+    );
+  });
+
+  test("a doubt stops nothing, also with nothing else at work", async () => {
+    const c = await call([FERRY]);
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["job_1", 0.4] }, "item");
+    expect(c.calls).toEqual([]);
+    expect(c.given("item")[0]).toContain(stopUnclear);
+  });
+
+  test("a stop said as they hang up reaches it, and what is not in reach is reported", async () => {
+    const c = await call([FERRY, { ...FAR, job: { ...FAR.job!, id: "far" } }]);
+    c.say("Stop everything.", { intent: ["cancel"], stops: ["all"] });
+    c.gateway.closeCall("session", { hungUp: true });
+    await Bun.sleep(4_000);
+    expect(c.stopped()).toEqual(["ferry"]);
+    expect(c.dropped).toEqual(["Stop everything."]);
+  });
+});
+
+describe("of a job of another device that is not in reach", () => {
+  test.each([
+    ["she hands it over", "item"],
+    ["she does not", undefined],
+  ])("a stop sends nothing, and she is to say that and where, if %s", async (_, handoff) => {
+    const c = await call([FERNS, FAR]);
+    await c.hears("Forget the ferry.", { intent: ["cancel"], stops: ["job_2"] }, handoff);
+    expect(c.calls).toEqual([]);
+    const [note, ...more] = c.given(handoff);
+    expect(more).toEqual([]);
+    expect(note).toStartWith(`${heldWords("Forget the ferry.")} ${stopElsewhere(true)}\n`);
+    expect(note).toContain('"Find the ferry" (from her computer)');
+  });
+
+  test("and one of this call, a stop reaches this one, and she says that the other goes on", async () => {
+    const c = await call([FERNS, FAR]);
+    await c.hears("Stop everything.", { intent: ["cancel"], stops: ["all"] }, "item");
+    expect(c.stopped()).toEqual(["ferns"]);
+    expect(c.given()[0]).toContain(stopElsewhere(true));
+  });
+
+  test("with nothing else at work, a stop is no more than that", async () => {
+    const c = await call([FAR]);
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["job_1"] }, "item");
+    expect(c.calls).toEqual([]);
+    expect(c.given("item")[0]).toContain(stopElsewhere(true));
+  });
+
+  test("she names no Cancel for a helper, as the app has none", async () => {
+    const helper = { ...HELPER.job!, isOutOfReach: true as const };
+    const c = await call([{ ...HELPER, askedOn: {}, job: helper }]);
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["job_1"] }, "item");
+    expect(c.given("item")[0]).toContain(stopElsewhere(false));
+    expect(stopElsewhere(false)).not.toContain("Cancel");
+  });
+
+  test("a stop said as they hang up is reported as not done", async () => {
+    const c = await call([FERNS, FAR]);
+    c.say("Forget the ferry.", { intent: ["cancel"], stops: ["job_2"] });
+    c.gateway.closeCall("session", { hungUp: true });
+    await Bun.sleep(4_000);
+    expect(c.calls).toEqual([]);
+    expect(c.dropped).toEqual(["Forget the ferry."]);
+  });
+});
+
+test("an addition goes to the work of the call, whatever else runs", async () => {
+  const c = await call([FERNS, CAT]);
+  await c.hears("And look up the cactus.", { intent: ["steer"], stops: ["nothing"] }, "item");
+  expect(c.calls).toMatchObject([
+    { name: "steer_operator", instruction: "And look up the cactus." },
+  ]);
+  expect(c.calls[0]!.taskId).toBeUndefined();
+});
+
+describe("with nothing of the call at work", () => {
+  test.each([
+    ["a typed request", CAT, "cat"],
+    ["a helper that outlived its request", HELPER, "agent-1"],
+  ])("%s can be stopped", async (_, work, id) => {
+    const c = await call([work]);
+    await c.hears(STOP, { intent: ["cancel"], stops: ["job_1"] }, "item");
+    expect(c.calls).toMatchObject([
+      { name: "cancel_operator_task", taskId: id, providerCallId: "item" },
+    ]);
+  });
+
+  test.each([
+    ["a typed request", CAT],
+    ["a helper that outlived its request", HELPER],
+  ])("%s goes on if it is doubtful that it is meant, and she is to ask", async (_, work) => {
+    const c = await call([work]);
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["job_1", 0.45] }, "item");
+    expect(c.calls).toEqual([]);
+    expect(c.given("item")[0]).toContain(stopUnclear);
+  });
+
+  test("a new request is begun beside it", async () => {
+    const c = await call([CAT]);
+    await c.hears("Look up the cactus.", { intent: ["delegate"], stops: ["nothing"] }, "item");
+    expect(c.calls).toMatchObject([
+      { name: "delegate_to_operator", instruction: "Look up the cactus." },
+    ]);
+  });
+});
+
+describe("while only the work of the call can be meant", () => {
+  const own = [FERNS, { ...CAT, job: undefined, askedOn: {} }];
+  const QUIET: Verdicts = { intent: ["cancel"], stops: ["nothing"], about_talk: ["quiet"] };
+  const DOUBTFUL: Verdicts = { ...QUIET, about_talk: ["neither"] };
+
+  test("what is no stop is asked nothing more about, and no job is listed", async () => {
+    const c = await call(own);
+    await c.hears("And the cactus.", { intent: ["steer"], stops: ["job_1"] }, "item");
+    expect(c.askedOfJobs()).toEqual([]);
+    expect(c.asked).toHaveLength(1);
+    expect(c.asked[0]!.input).not.toContain("These jobs");
+    expect(c.calls).toMatchObject([{ name: "steer_operator" }]);
+  });
+
+  test("a stop is checked once, and stops it without a name", async () => {
+    const c = await call(own);
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["unclear"], chance: 0.55 }, "item");
+    expect(c.askedOfJobs()).toHaveLength(1);
+    expect(c.calls).toMatchObject([{ name: "cancel_operator_task", providerCallId: "item" }]);
+    expect(c.calls[0]!.taskId).toBeUndefined();
+  });
+
+  test.each([
+    ["to be quiet, handed over", "quiet", "item"],
+    ["to be quiet", "quiet", undefined],
+    ["somebody else, handed over", "somebody_else", "item"],
+  ])("words that only tell %s leave it at work without a word", async (_, talk, handoff) => {
+    const c = await call(own);
+    await c.hears("Stop talking.", { ...QUIET, about_talk: [talk] }, handoff);
+    expect(c.askedOfJobs()).toHaveLength(1);
+    expect(c.calls).toEqual([]);
+    expect(c.given(handoff).join()).not.toContain(stopUnclear);
+  });
+
+  test.each([
+    ["she hands it over", "item"],
+    ["she does not", undefined],
+  ])("a doubtful stop is asked about while it goes on, if %s", async (_, handoff) => {
+    const c = await call(own);
+    await c.hears("Never mind, I found it.", DOUBTFUL, handoff);
+    expect(c.askedOfJobs()).toHaveLength(1);
+    expect(c.calls).toEqual([]);
+    const [note] = c.given(handoff);
+    expect(note).toContain(stopUnclear);
+    expect(note).toContain("ferns");
+    c.sheSays("Shall I stop looking up the ferns?");
+    await c.hears("Yes.", { intent: ["cancel"], stops: ["job_1"] }, "answer");
+    expect(c.stopped()).toEqual(["ferns"]);
+  });
+
+  test("being quiet has to be clear, or she asks", async () => {
+    const c = await call(own);
+    await c.hears("Leave it.", { ...QUIET, about_talk: ["quiet", 0.4] }, "item");
+    expect(c.calls).toEqual([]);
+    expect(c.given("item")[0]).toContain(stopUnclear);
+  });
+
+  test("a doubtful stop as they hang up is reported as not done", async () => {
+    const c = await call(own);
+    c.say("Never mind, I found it.", DOUBTFUL);
+    c.gateway.closeCall("session", { hungUp: true });
+    await Bun.sleep(4_000);
+    expect(c.calls).toEqual([]);
+    expect(c.dropped).toEqual(["Never mind, I found it."]);
+  });
+
+  test("words that only tell her to be quiet do so as they hang up too", async () => {
+    const c = await call(own);
+    c.say("Stop talking.", QUIET);
+    c.gateway.closeCall("session", { hungUp: true });
+    await Bun.sleep(4_000);
+    expect(c.askedOfJobs()).toHaveLength(1);
+    expect(c.calls).toEqual([]);
+    expect(c.dropped).toEqual([]);
+  });
+
+  test.each([true, false])(
+    "a doubtful stop stops what runs on the Mac (about talk: %s)",
+    (talk) => {
+      const about = { chance: 0.1, which: "unclear", asksMore: false, isAboutTalk: talk } as const;
+      const now = { isWorking: true, isOffered: false, isForMac: true, isOwnOnly: true };
+      expect(settleStop("cancel", about, now)).toEqual({ intent: "cancel" });
+    },
+  );
+
+  test("a stop that cannot be checked is one", async () => {
+    const c = await call(own);
+    c.failsOnJobs();
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["nothing"] }, "item");
+    expect(c.askedOfJobs()).toHaveLength(1);
+    expect(c.calls).toMatchObject([{ name: "cancel_operator_task", providerCallId: "item" }]);
+  });
+
+  test("a request that is held for the call is treated the same", async () => {
+    const held = { ...CAT, state: "held", job: { ...CAT.job!, isHeld: true } } as const;
+    const c = await call([held], {
+      waitingTask: () => ({ state: "queued", instruction: "Find a sitter", taskId: "cat" }),
+    });
+    await c.hears("Stop talking.", QUIET, "first");
+    expect(c.calls).toEqual([]);
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["unclear"] }, "second");
+    expect(c.calls).toMatchObject([{ name: "cancel_operator_task", taskId: "cat" }]);
+  });
+});
+
+test("what is being stopped already is not among them", async () => {
+  const c = await call([FERNS, { ...CAT, state: "stopping" }]);
+  await c.hears(STOP, { intent: ["cancel"], stops: ["job_1"] }, "item");
+  expect(c.askedOfJobs()[0]!.stops).toEqual(["job_1", "open"]);
+});
+
+/** What she is given once the job has stopped. */
+const wordOfStop = async (output: object, more: { sources?: OpenWork["sources"] } = {}) => {
+  const c = await call([CAT]);
+  await c.gateway.sendFunctionOutput({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    providerCallId: "none-of-hers",
+    output: { status: "stopped", ...output },
+    ...more,
+  });
+  return c.given();
+};
+
+describe("once one has stopped that has no result to tell of here", () => {
+  test("she is given it to say, also if she had handed nothing over", async () => {
+    expect(await wordOfStop({ what: "Find a sitter for the cat" }, { sources: [] })).toEqual([
+      functionOutput.stopped("Find a sitter for the cat"),
+    ]);
+    expect(functionOutput.stopped("Find a sitter for the cat")).toContain("sitter for the cat");
+  });
+
+  test("one of several lines is named whole", async () => {
+    const [note] = await wordOfStop({ what: "Find a sitter\nfor the cat" }, { sources: [] });
+    expect(note).toContain("Find a sitter for the cat");
+  });
+
+  test("she is not told which if the call may not know", async () => {
+    expect(await wordOfStop({})).toEqual([acknowledged.stopped]);
+  });
+
+  test("she is given it as well if word of it failed the first time", async () => {
+    const c = await call([FERNS, CAT], {
+      onFunctionCall: async () => {
+        throw new AcknowledgementFailed("stopped");
+      },
+    });
+    await c.hears(STOP, { intent: ["cancel"], stops: ["job_2"] });
+    expect(c.given()).toEqual([acknowledged.stopped]);
+  });
+});
+
+describe("said as they hang up, a stop", () => {
+  test("goes to the one that is meant", async () => {
+    const c = await call([FERNS, CAT]);
+    c.say(STOP, { intent: ["cancel"], stops: ["job_2"] });
+    c.gateway.closeCall("session", { hungUp: true });
+    await Bun.sleep(4_000);
+    expect(c.stopped()).toEqual(["cat"]);
+    expect(c.dropped).toEqual([]);
+  });
+
+  test("that does not tell which is reported as not done", async () => {
+    const c = await call([FERNS, CAT]);
+    c.say("Stop it.", { intent: ["cancel"], stops: ["unclear"] });
+    c.gateway.closeCall("session", { hungUp: true });
+    await Bun.sleep(4_000);
+    expect(c.calls).toEqual([]);
+    expect(c.dropped).toEqual(["Stop it."]);
+  });
+});

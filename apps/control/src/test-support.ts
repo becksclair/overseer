@@ -191,3 +191,6 @@ export function everyCommit(database: Database) {
   });
   return { copies, stop: () => (isLooking = false) };
 }
+
+/** The same for the work and for the chat, where a test does not look at which of them it was. */
+export const inBothLanes = <T>(one: T) => ({ work: one, chat: one });

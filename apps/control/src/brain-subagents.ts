@@ -463,7 +463,11 @@ type LiveSubagent = {
   checking: number;
   /** Its calls that are waiting for the owner to answer an approval card. */
   awaitingApproval: Set<Parameters<PortableMcpCallAuthorization>[0]>;
+  /** Those that first wait for the answer to a card of the other lane. */
+  awaitingTurn: Set<Parameters<PortableMcpCallAuthorization>[0]>;
   activeRun?: Promise<void>;
+  /** The run that was told to stop. It goes on until a message that is on its way is out. */
+  stoppingRun?: Promise<void>;
   activeAbort?: AbortController;
   /** Whether an instruction that has not reached it yet may still do so. */
   isDeliverable?: boolean;
@@ -473,6 +477,10 @@ type LiveSubagent = {
   files: boolean;
   /** The row of its last run, if it files results. */
   runId?: number | undefined;
+  /** The request that gave it its present instruction. It belongs to that one alone. */
+  taskId?: string | undefined;
+  /** Names its present instruction, as the same worker can be given another one later. */
+  jobId?: string;
   turnLock: Promise<void>;
   closing: boolean;
   closingPromise?: Promise<void>;
@@ -606,16 +614,19 @@ function authorizeWorker(
     const delegate = worker?.currentAuthorize ?? spawnedWith;
     if (!delegate) return invocation.decision === "allow";
     if (!worker || invocation.decision === "allow") return delegate(invocation);
+    const onQueued = () => void worker.awaitingTurn.add(invocation);
     const onCard = () => {
       invocation.onCard?.();
+      worker.awaitingTurn.delete(invocation);
       worker.awaitingApproval.add(invocation);
       onWaiting();
     };
     worker.checking++;
     try {
-      return await delegate({ ...invocation, onCard });
+      return await delegate({ ...invocation, onCard, onQueued });
     } finally {
       worker.checking--;
+      worker.awaitingTurn.delete(invocation);
       if (worker.awaitingApproval.delete(invocation)) onWaiting();
     }
   };
@@ -1128,6 +1139,23 @@ export class BrainSubagentCoordinator {
     return Boolean(this.#live.get(agentId)?.awaitingApproval.size);
   }
 
+  /** What a worker is at now, and the request that gave it that, if known. */
+  jobOf(
+    agentId: string,
+  ): { id: string; taskId: string | undefined; isStopping: boolean } | undefined {
+    const live = this.#live.get(agentId);
+    return live?.activeRun && live.jobId !== undefined
+      ? { id: live.jobId, taskId: live.taskId, isStopping: live.stoppingRun === live.activeRun }
+      : undefined;
+  }
+
+  /** Resolves once no worker is at work for this request any more. */
+  async whenDone(taskId: string): Promise<void> {
+    await Promise.allSettled(
+      [...this.#live.values()].map((live) => (live.taskId === taskId ? live.activeRun : undefined)),
+    );
+  }
+
   /** The request does something else first, or is over. Returns whether it had waited for any. */
   goesOn(taskId: string): boolean {
     return this.#awaited.delete(taskId);
@@ -1494,24 +1522,44 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * Abort the subagent turns that one thread of a session runs, without closing the subagents.
-   * Those in `except` go on, also if a tool call that waits for them is cut off.
+   * Abort the subagent turns that one thread of a session runs for a request, without closing the
+   * subagents. Those in `except` go on, also if a tool call that waits for them is cut off.
    */
   async abortActive(
     voiceSessionId: string,
     threadGeneration: number,
+    taskId: string,
     except: ReadonlySet<Promise<void>> = new Set(),
   ): Promise<number> {
     for (const run of except) this.#outlivesWait.add(run);
     const active = [...this.#live.values()].filter(
-      ({ activeRun, closing, voiceSessionId: session, threadGeneration: generation }) =>
+      ({ activeRun, closing, voiceSessionId: session, threadGeneration: generation, taskId: of }) =>
         session === voiceSessionId &&
         generation === threadGeneration &&
+        // One that nobody can tell the request of is stopped too.
+        (of ?? taskId) === taskId &&
         !closing &&
         activeRun &&
         !except.has(activeRun),
     );
     if (active.length === 0) return 0;
+    await this.#stop(voiceSessionId, active);
+    return active.length;
+  }
+
+  /**
+   * Stops one worker by itself, as its request has ended. `jobId` is what it was at, so a worker
+   * that has begun something else since goes on. `mayStopIn` is asked of its session. Returns whose
+   * it is and `done`, which resolves once it has stopped, or undefined if nobody is at that any more.
+   */
+  stop(jobId: string, mayStopIn: (voiceSessionId: string) => boolean) {
+    const live = [...this.#live.values()].find((entry) => entry.jobId === jobId);
+    if (!live?.activeRun || live.closing || !mayStopIn(live.voiceSessionId)) return;
+    const { agentId, taskId, voiceSessionId: sessionId } = live;
+    return { agentId, taskId, sessionId, done: this.#stop(sessionId, [live]) };
+  }
+
+  async #stop(voiceSessionId: string, active: readonly LiveSubagent[]): Promise<void> {
     await Promise.allSettled(
       active.map(async (entry) => {
         await this.#abortTurn(entry);
@@ -1519,7 +1567,6 @@ export class BrainSubagentCoordinator {
       }),
     );
     this.#notifyChanged(voiceSessionId);
-    return active.length;
   }
 
   /** Close any live subagents belonging to a session (e.g. session reset/delete) or one plugin (disable/uninstall). */
@@ -2185,6 +2232,7 @@ export class BrainSubagentCoordinator {
         currentAuthorize: authorizePluginCall,
         checking: 0,
         awaitingApproval: new Set(),
+        awaitingTurn: new Set(),
         namedFrom,
         files: mayRead,
         turnLock: Promise.resolve(),
@@ -2648,6 +2696,7 @@ export class BrainSubagentCoordinator {
         currentAuthorize: authorizePluginCall,
         checking: 0,
         awaitingApproval: new Set(),
+        awaitingTurn: new Set(),
         files,
         turnLock: Promise.resolve(),
         closing: false,
@@ -2733,7 +2782,9 @@ export class BrainSubagentCoordinator {
       }
       if (parentSignal?.aborted) {
         for (const entry of running) {
-          if (!entry.activeRun || !this.#outlivesWait.has(entry.activeRun))
+          // One that an earlier request gave its instruction goes on, and so does its card.
+          const isOfThis = (entry.taskId ?? taskId) === taskId;
+          if (isOfThis && (!entry.activeRun || !this.#outlivesWait.has(entry.activeRun)))
             void this.#abortTurn(entry);
         }
       }
@@ -2782,6 +2833,7 @@ export class BrainSubagentCoordinator {
         : request;
     const runId = live.files ? this.results.begin(live, details) : undefined;
     live.runId = runId;
+    live.taskId = details.taskId;
     const tools =
       runId === undefined
         ? live.pluginRuntime?.binding
@@ -2803,6 +2855,7 @@ export class BrainSubagentCoordinator {
     this.#notifyChanged(live.voiceSessionId);
 
     const commandId = `subagent-${live.agentId}-${this.#instanceId}-${++live.commandSeq}`;
+    live.jobId = commandId;
     let run!: Promise<void>;
     run = (async () => {
       let iterator: AsyncIterator<import("@overseer/operator-contract").OperatorEvent> | undefined;
@@ -2931,7 +2984,8 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * How long to wait for workers. The time the owner takes over an approval card does not count.
+   * How long to wait for workers. The time the owner takes over an approval card does not count,
+   * nor does the time that a worker waits behind a card of the other lane.
    * If the owner adds to the request meanwhile, the wait ends so the Brain can read it: it may call
    * the work off. The workers carry on, and a card stays up, since it may not concern them.
    */
@@ -2942,7 +2996,8 @@ export class BrainSubagentCoordinator {
     const timer = setInterval(
       () => {
         const now = performance.now();
-        if (!live.some((entry) => entry.awaitingApproval.size > 0)) left -= now - last;
+        if (!live.some((entry) => entry.awaitingApproval.size + entry.awaitingTurn.size > 0))
+          left -= now - last;
         last = now;
         if (left <= 0 || ownerAdded()) resolve();
       },
@@ -2960,6 +3015,7 @@ export class BrainSubagentCoordinator {
   async #abortTurn(live: LiveSubagent): Promise<void> {
     const run = live.activeRun;
     if (!run) return;
+    live.stoppingRun = run;
     await live.pluginRuntime?.stopAsking();
     if (live.activeRun !== run) return;
     await live.operator

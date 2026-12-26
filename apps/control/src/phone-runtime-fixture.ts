@@ -228,6 +228,23 @@ export class FakePhoneRealtime implements Realtime {
   }
 }
 
+/** Each connection of a call has an ID of its own, as with the service. */
+export class FakePhoneLines extends FakePhoneRealtime {
+  override async createCall(input: Parameters<FakePhoneRealtime["createCall"]>[0]) {
+    await super.createCall(input);
+    return { answerSdp: "v=0\r\nanswer", providerSessionId: this.#name(input) };
+  }
+
+  override isCallActive(input: Parameters<FakePhoneRealtime["isCallActive"]>[0]) {
+    return this.active.has(input.voiceSessionId) && input.providerSessionId === this.#name(input);
+  }
+
+  #name({ voiceSessionId }: { voiceSessionId: string }) {
+    const lines = this.created.filter((one) => one.voiceSessionId === voiceSessionId);
+    return `line-${lines.length}`;
+  }
+}
+
 export async function openCall(
   runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
   sessionId: string,

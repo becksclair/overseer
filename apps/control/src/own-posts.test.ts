@@ -16,6 +16,7 @@ import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
+import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall, resetCommand } from "./runtime-fixture.ts";
@@ -1564,6 +1565,86 @@ describe("the owner comes first while she writes", () => {
     expect(written).toEqual([
       { thread_generation: work.ledger.operatorGeneration("mac", "work")!.threadGeneration },
     ]);
+  });
+
+  test("she does not begin while the chat still answers", async () => {
+    const { work, desk, finish, posts, turns } = await asked({}, [NOTE], true);
+    const goOn = work.keepBusy();
+    desk.socket.send(task("mac", desk.socket.epoch, "next", "And the market?"));
+    await until(() => work.requests.some(({ text }) => text.includes("And the market?")));
+    finish();
+    await until(() => ended(work) === 1);
+    await quiet();
+    expect(work.state("next")).toBe("active");
+    expect(turns()).toEqual([]);
+    work.follow(["answers", writes("The bakery opens at nine.")]);
+    goOn();
+    await until(() => posts().length === 1);
+    expect(work.state("next")).toBe("completed");
+  });
+
+  test.each([true, false])(
+    "what the chat answers while a result waits is read once it is whole, and told is %p",
+    async (told) => {
+      const judged: (readonly string[])[] = [];
+      const { work, desk, finish, posts, items, open, turns } = await asked(
+        {
+          judgeJob: async ({ said }) => {
+            if (!said.length) return { told: false, stands: "done" };
+            judged.push(said);
+            return { told, stands: "done" };
+          },
+        },
+        [NOTE],
+        true,
+      );
+      fileReport(work.ledger);
+      const goOn = work.keepBusy();
+      work.follow([{ says: "It opens at nine." }, writes("The bakery opens at nine.")]);
+      desk.socket.send(task("mac", desk.socket.epoch, "next", "What did the bakery say?"));
+      await until(() =>
+        work.requests.some(({ text }) => text.includes("What did the bakery say?")),
+      );
+      expect(work.ledger.laneOf("next")).toBe("chat");
+      finish();
+      await until(() => ended(work) === 1);
+      await quiet();
+      expect(judged).toEqual([]);
+      goOn();
+      await until(() => open().length === 0);
+      expect(judged).toEqual([["It opens at nine."]]);
+      expect(posts()).toEqual(told ? [] : ["The bakery opens at nine."]);
+      expect(turns().length > 0).toBe(!told);
+      const left = items().filter(({ dedupeKey }) => dedupeKey === "job:task-ask-0:workers");
+      expect(left.map(({ priority }) => priority)).toEqual(told ? ["normal"] : []);
+    },
+  );
+
+  test("a card in the chat holds up neither her nor, once it is answered, the chat", async () => {
+    const { work, desk, finish, posts } = await asked({}, [NOTE], true);
+    // The worker of the note is still held. The next one is not.
+    work.holdWorkers()();
+    work.follow([writeToNora("See you at eight")]);
+    desk.socket.send(task("mac", desk.socket.epoch, "nora", "Tell Nora about eight"));
+    const card = await desk.card();
+    expect(work.ledger.laneOf("nora")).toBe("chat");
+    let hasBegun = false;
+    const stopListening = addDiagnosticSink({
+      record: (type) => (hasBegun ||= type === "own_post.started"),
+      protect: () => {},
+    });
+    const goOn = work.holdRequests();
+    finish();
+    await until(() => hasBegun);
+    stopListening();
+    // Only her turn is still held. What comes after it is not.
+    work.holdRequests()();
+    desk.approve(card);
+    await until(() => work.state("nora") === "completed");
+    expect([work.notes.at(-1), posts()]).toEqual(["send_message See you at eight", []]);
+    work.follow([writes("The bakery opens at nine.")]);
+    goOn();
+    await until(() => posts().length === 1);
   });
 
   test("a message is answered at once, and she writes after it", async () => {

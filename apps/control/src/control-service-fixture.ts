@@ -1,4 +1,5 @@
 import { expect } from "bun:test";
+import type { OperatorLane } from "@overseer/operator-contract";
 import { z } from "zod";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
@@ -61,7 +62,8 @@ export function toolService(
     displayName: "Fixture",
   });
 
-  const scopes = new Map<string, DaemonToolScope>();
+  /** The running task of each session, by lane. */
+  const scopes = new Map<string, Partial<Record<OperatorLane, DaemonToolScope>>>();
   const sockets: WebSocket[] = [];
   const service = createControlService({
     ledger,
@@ -69,9 +71,11 @@ export function toolService(
       request.headers.has("x-fixture-device") ? { kind: "device", deviceId } : { kind: "admin" },
     prepareSession: async () => ({ commit() {}, rollback() {} }),
     afterCommit(command, _result, scope) {
-      if (scope) scopes.set(command.sessionId, scope);
+      if (!scope) return;
+      const lane = ledger.laneOf(scope.dispatchId);
+      scopes.set(command.sessionId, { ...scopes.get(command.sessionId), [lane]: scope });
     },
-    activeToolDispatch: (sessionId) => scopes.get(sessionId),
+    activeToolDispatches: (sessionId) => Object.values(scopes.get(sessionId) ?? {}),
     ...options,
     onError: failOnUnjudgedTool(options.onError),
   });
@@ -135,14 +139,14 @@ export function toolService(
     ledger,
     service,
     connect,
-    scope: (sessionId: string) => scopes.get(sessionId)!,
+    scope: (sessionId: string, lane: OperatorLane = "work") => scopes.get(sessionId)![lane]!,
     /** The tools a run of this session's current task would be given. */
     offered(
       sessionId: string,
       trigger: Trigger = "user",
       { accepted = Promise.resolve(true), isCurrent = () => true, lookup }: OfferOptions = {},
     ) {
-      const scope = scopes.get(sessionId);
+      const scope = scopes.get(sessionId)?.work;
       expect(scope).toBeDefined();
       return service.bindOperatorTools(scope!, trigger, accepted, isCurrent, undefined, lookup)!;
     },

@@ -544,7 +544,7 @@ test("ControlService binds plugin subagent tools on read-only voice turns while 
     ledger,
     authenticate: () => ({ kind: "admin" }),
     prepareSession: async () => ({ commit() {}, rollback() {} }),
-    activeToolDispatch: () => activeScope,
+    activeToolDispatches: () => (activeScope ? [activeScope] : []),
     brainSubagents: coordinator,
   });
   const sessionId = "voice-plugin-session";

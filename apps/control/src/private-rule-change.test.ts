@@ -6,7 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { enrollPhone, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
-import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
 import { createPublicWebVerifyBinding, PUBLIC_WEB_SEARCH_TOOL_NAME } from "./public-web-verify.ts";
 import { type Call, startTypedWork, type Step } from "./typed-work-fixture.ts";
 
@@ -23,23 +23,6 @@ const REFUSED = "They can ask for just this change in a request of its own";
 const SEARCHES: Call = [PUBLIC_WEB_SEARCH_TOOL_NAME, { query: "Tollgate Roasters" }];
 const STANDS: Step = { says: "That is how it stands." };
 
-/** Each connection of a call has an ID of its own, as with the service. */
-class Lines extends FakePhoneRealtime {
-  override async createCall(input: Parameters<FakePhoneRealtime["createCall"]>[0]) {
-    await super.createCall(input);
-    return { answerSdp: "v=0\r\nanswer", providerSessionId: this.#name(input) };
-  }
-
-  override isCallActive(input: Parameters<FakePhoneRealtime["isCallActive"]>[0]) {
-    return this.active.has(input.voiceSessionId) && input.providerSessionId === this.#name(input);
-  }
-
-  #name({ voiceSessionId }: { voiceSessionId: string }) {
-    const lines = this.created.filter((one) => one.voiceSessionId === voiceSessionId);
-    return `line-${lines.length}`;
-  }
-}
-
 /**
  * The rule says Heron, and what the page of the roaster says asks for the Marlin. The judge would
  * allow whatever it is asked about.
@@ -47,7 +30,7 @@ class Lines extends FakePhoneRealtime {
 async function atTheRoaster() {
   const judged: { dialogue: unknown }[] = [];
   const work = await startTypedWork({
-    openAiRealtime: new Lines(),
+    openAiRealtime: new FakePhoneLines(),
     judgeRuleChange: async (input) => {
       judged.push(input);
       return true;
@@ -228,17 +211,17 @@ test("a request whose words are shown is judged by them, and by no others in the
   expect(on.rules()).toEqual([MARLIN]);
 });
 
-/** Types it, and says something on the call while she is at it. What she was last given comes back. */
+/** Types it, and says something on the call while she is at it. What she was given comes back. */
 const asksBoth = async (on: Roaster, line: string, typed: string) => {
   const goOn = on.keepBusy();
   const asked = on.mac.say("typed", typed, [], [SEARCHES, ...on.does.update()]);
   await until(() => on.requests.length === 1);
   const words = { ...on.says(line, "Any new opening hours?"), name: "steer_operator" as const };
-  await expect(on.runtime.handleOpenAiFunctionCall(words)).rejects.toThrow(
-    "No matching active delegation to steer",
-  );
+  // A request of its own, which waits for the typed one to end.
+  await on.runtime.handleOpenAiFunctionCall(words);
+  expect(on.ledger.queuedTaskDispatches()).toMatchObject([{ instruction: words.instruction }]);
   goOn();
-  return (await asked).at(-1)!.text;
+  return (await asked).map(({ text }) => text).join("\n");
 };
 
 describe("a typed request beside words on the call that the work did not take", () => {
