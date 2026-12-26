@@ -960,6 +960,23 @@ const countCards = (on: { socket: { messages: Record<string, unknown>[] } }) =>
       .flatMap(({ approval }) => (approval as Card | null)?.approvalId ?? []),
   ).size;
 
+test("she and her helpers know which step needs this card, and that a message has its own", async () => {
+  const { work, mac, buys, start } = await shopping();
+  work.helpWith((tools) => buys(tools));
+  const desk = await mac();
+  start(desk);
+  desk.approve(await desk.card());
+  await isDone(work);
+  for (const text of [askToBuyTool.description, work.workers[0]!.prompt])
+    for (const part of [
+      "Right before the click, key or command that buys, pays or places a binding order, stop and ask here",
+      "also if that step is in a messaging app and also if nothing is charged today",
+      "such as a WhatsApp or an e-mail that orders from a shop, is no such step either",
+      "with the approval that messages have",
+    ])
+      expect(text).toContain(part);
+});
+
 describe("Kate herself", () => {
   test("sees the question without a search, and nothing in it buys anything", async () => {
     const { work, mac, shop } = await shopping();
