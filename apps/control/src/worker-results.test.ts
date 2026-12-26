@@ -769,6 +769,30 @@ describe("reading files", () => {
     expect(second.results()?.[0]?.decision).toBe("Deposit €360");
   });
 
+  test("a worker does not read what lies beside the ledger in use", async () => {
+    const ledger = ledgerPath();
+    const path = join(ledger, "../control.token");
+    writeFileSync(path, "invented-token");
+    const replies: unknown[] = [];
+    const { spawn } = session(
+      async (_id, _prompt, _turn, tools) => {
+        const options = { toolCallId: "read" };
+        replies.push(
+          await tools!.invoke("read_file", { path }, options),
+          await tools!.invoke("find_files", { folder: join(path, "..") }, options),
+        );
+        return "done";
+      },
+      { path: ledger },
+    );
+    await spawn("Look");
+    const reason = expect.stringContaining("closed to workers");
+    expect(replies).toEqual([
+      { kind: "unavailable", reason },
+      { kind: "unavailable", reason },
+    ]);
+  });
+
   test("a plugin worker keeps to its plugins, and a session without results gets no files", async () => {
     const offered: string[][] = [];
     const handler: Handler = (_id, _prompt, _turn, tools) => {

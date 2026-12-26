@@ -15,7 +15,7 @@ test("a plugin worker passes on a file it was handed, and only the plugin gets t
   const path = join(dir, "red lighthouse.jpg");
   writeFileSync(path, photo);
 
-  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  const ledger = new Ledger(join(dir, "data/ledger.sqlite"));
   ledger.operatorDriver = "brain";
   const session = "session-files";
   ledger.startSessionConnection(session, "openai", "desktop");
@@ -110,6 +110,13 @@ test("a plugin worker passes on a file it was handed, and only the plugin gets t
     const missing = await spawn({ plugins: ["messenger"], files: [path, join(dir, "none.jpg")] });
     expect(missing).toMatchObject({ kind: "denied" });
     expect(missing.reason).toContain("Nothing exists at this path.");
+    const token = join(dir, "data/control.token");
+    writeFileSync(token, "invented-token");
+    const closed = await spawn({ plugins: ["messenger"], files: [token] });
+    expect(closed).toMatchObject({
+      kind: "denied",
+      reason: expect.stringContaining("closed to workers"),
+    });
     expect(await spawn({ agent_type: "general", files: [path] })).toMatchObject({ kind: "denied" });
     allowed = false;
     expect(await spawn({ plugins: ["messenger"], files: [path] })).toMatchObject({

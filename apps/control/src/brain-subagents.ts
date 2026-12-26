@@ -625,7 +625,12 @@ export class BrainSubagentCoordinator {
     if (live.pluginRuntime) return live.pluginRuntime.binding;
     return workerFiles(
       () => !live.closing && this.#options.allowResults?.(live.voiceSessionId) === true,
+      this.#closedPlaces,
     );
+  }
+
+  get #closedPlaces() {
+    return { ledger: this.#options.store.database.filename };
   }
 
   /** The name of a plugin the worker read that is no longer installed and enabled. */
@@ -1575,7 +1580,7 @@ export class BrainSubagentCoordinator {
 
       let handed: HandedFile[] = [];
       if (input.files?.length) {
-        const result = await handFiles(input.files, parentSignal, async (id) =>
+        const result = await handFiles(input.files, this.#closedPlaces, parentSignal, async (id) =>
           this.#options.readUpload?.(sessionId, id),
         );
         if ("files" in result) handed = await withPhotoCopies(result.files);

@@ -79,9 +79,21 @@ A general worker of the owner's private session finds and reads files itself, wi
 is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, or
 `OVERSEER_OBSIDIAN_VAULT_ROOT`).
 
-- **Everything the daemon's user can open,** including text, exports in the old Windows character
-  set and PDFs that hold text. There is no list of allowed folders and no filter for private files.
-  What a worker reads goes to the provider of its model.
+- **What the daemon's user can open,** including text, exports in the old Windows character set and
+  PDFs that hold text. There is no list of allowed folders and no filter for private files. What a
+  worker reads goes to the provider of its model.
+- **Some places are closed** (`closed-places.ts`), also to `spawn_agent({ files })` and
+  `show_in_conversation`: `~/.overseer`, the folder of the ledger in use and the app's data folders,
+  the files that the daemon's settings name for keys, sign-ins and configuration, `/proc` and `/dev`,
+  and stores that exist to hold keys or sign-ins, such as `~/.ssh`, keychains, password managers and
+  the credential files of cloud and command-line tools. The refusal says that the place is closed, and
+  a search from above names it under `closedToWorkers`. A link or another spelling leads to the same
+  answer, and the check is made on the file that is open. Nothing is guessed from a file's name: a key
+  that the owner keeps among their documents, or a project's own `.env`, stays readable. If
+  `OVERSEER_DATABASE` puts the ledger into a folder of its own, that whole folder is closed. In the home
+  folder, a visible folder directly in it, or the folder for temporary files, only the ledger and the
+  files Overseer keeps beside it are. This does not cover `js` (`node_repl`), which runs with the rights
+  of the daemon's user.
 - **Read only.** It has no tool that changes, sends or runs anything.
 - **Nothing is left out unseen.** An answer names the folders it did not search (hidden ones,
   `node_modules`, the home folder's `Library`, links to folders) and the files it could not read. It

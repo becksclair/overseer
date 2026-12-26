@@ -4,6 +4,8 @@
  */
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, developmentCollective, task } from "./brain-driver-fixture.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
@@ -136,6 +138,16 @@ test("a picture she shows reaches the conversation, and she learns whether it is
   const refused = await owner.say("text", "Show me the letter", [letter], [show(letter)]);
   expect(refused.at(-1)?.text).toContain("is not a picture, video or sound");
   expect(displays()).toHaveLength(1);
+});
+
+test("a file that lies beside the ledger in use is not shown", async () => {
+  const work = await startTypedWork();
+  const owner = await work.owner("closed");
+  const path = join(work.ledger.database.filename, "../control.token");
+  writeFileSync(path, "invented-token");
+  const call: Call = ["show_in_conversation", { files: [path] }];
+  const turn = await owner.say("closed", "Show me this", [], [call]);
+  expect(turn.at(-1)?.text).toContain("closed to workers");
 });
 
 test.each([
