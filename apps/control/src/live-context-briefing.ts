@@ -29,6 +29,7 @@ import {
   type AmbientState,
 } from "./ambient-context.ts";
 import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
+import { statements } from "./hindsight-collective.ts";
 import { saidLater, WHOLE_MEMORY_CHARS } from "./hindsight-recall.ts";
 import { NOW_FOLLOWUP_NOTE_PATH, NOW_FOLLOWUP_SECTIONS } from "./now-followup-tool.ts";
 import { obsidianReadNoteToolName, type ObsidianReadBinding } from "./obsidian-read.ts";
@@ -527,23 +528,30 @@ function clean(value: string, maxChars: number): string {
 
 /** The whole of a line without its label. Two that differ only at the end are not the same. */
 export function normalizeBriefFingerprint(text: string): string {
-  return text
-    .replace(/^\s*[-*•]\s*(?:\((?:[^)]{1,40}|[^);]{1,40}; [^)]*)\)|\[[^\]]{1,48}\])\s*/u, "")
-    .toLowerCase()
-    .replaceAll(/[^\p{L}\p{M}\p{N}\p{S}]+/gu, " ")
-    .trim();
+  return (
+    text
+      .replace(/^\s*[-*•]\s*(?:\((?:[^)]{1,40}|[^);]{1,40}; [^)]*)\)|\[[^\]]{1,48}\])\s*/u, "")
+      .toLowerCase()
+      // A hyphen before a number is a minus sign, unless something stands right before it.
+      .replaceAll(/(?<![\p{L}\p{N}])-(?=\p{N})/gu, "−")
+      .replaceAll(/[^\p{L}\p{M}\p{N}\p{S}%]+/gu, " ")
+      .trim()
+  );
 }
 
 const CUT = "…";
+/** By its own words, however they begin. The label that is taken off is ours. */
+const memoryFingerprint = (body: string) => normalizeBriefFingerprint("- (m) " + body);
+
 /** Notes what a call is told, for `exclude` of a later look-up. A start alone is not the whole. */
 export function noteTold(
   told: Set<string>,
-  items: Iterable<Pick<AmbientItem, "text" | "cutFrom">>,
+  items: Iterable<Pick<AmbientItem, "text" | "toldAs">>,
 ): void {
-  for (const { text, cutFrom } of items) {
+  for (const { text, toldAs } of items) {
     const fp = normalizeBriefFingerprint("- " + text);
     if (fp) told.add(fp);
-    if (cutFrom) told.add(CUT + normalizeBriefFingerprint(cutFrom));
+    if (toldAs) told.add(toldAs);
   }
 }
 
@@ -792,6 +800,9 @@ function domainTagOf(domain: string | undefined, isEs: boolean): string {
   return domain && !domain.startsWith("private:") ? domain : isEs ? "recuerdo" : "memory";
 }
 
+/** A longer memory is told in parts, one each time it is found again. */
+const MEMORY_PART_BYTES = 4_000;
+
 export function formatHindsightMemories(
   items: readonly HindsightBackgroundItem[],
   options: {
@@ -800,7 +811,10 @@ export function formatHindsightMemories(
     maxBytes?: number;
     /** The room up to which long memories stay whole, if it is not `maxBytes`. */
     wholeBytes?: number;
-    /** What she was told already, by `noteTold`. What was cut then is told again, whole. */
+    /**
+     * What she was told already, by `noteTold`. What was cut then is told again, whole, or the next
+     * part of it if it is very long.
+     */
     exclude?: ReadonlySet<string>;
     locale?: VoiceLocale;
     timeZone?: string;
@@ -810,30 +824,43 @@ export function formatHindsightMemories(
   const maxBytes = options.maxBytes ?? 1_800;
   const isEs = options.locale === "es-ES";
   // A search always finds something, so being found says little and only the rank counts.
-  type Close = HindsightBackgroundItem & { body: string; domainTag: string };
+  type Close = HindsightBackgroundItem & { body: string; domainTag: string; fp: string };
   const close = new Map<string, Close>();
   for (const item of items) {
     const body = clean(item.text, item.text.length);
-    const fp = normalizeBriefFingerprint(body);
+    const fp = memoryFingerprint(body);
     const same = close.get(fp);
     // What the owner said again holds from the last time.
     if (fp && (same ? saidLater(item, same) : close.size < maxItems))
-      close.set(fp, { ...item, body, domainTag: domainTagOf(item.domain, isEs) });
+      close.set(fp, { ...item, body, domainTag: domainTagOf(item.domain, isEs), fp });
   }
   const { exclude = new Set<string>() } = options;
   const left: Close[] = [];
-  const isAgain = (fp: string) => exclude.has(CUT + fp);
-  const untold = [...close].filter(([fp]) => !exclude.has(fp));
+  const untold = [...close.values()].filter(({ fp }) => !exclude.has(fp));
+  const cutBefore = untold.filter(({ fp }) => exclude.has(CUT + fp));
   // These have the same room once more, and the best match always comes. Each comes back only once.
-  const whole = new Set<Close>();
+  const [best] = close.values();
+  const whole = new Map<Close, { words: string; part?: string; toldAs?: string }>();
   let wholeBytes = 0;
-  for (const [, item] of untold.filter(([fp]) => isAgain(fp))) {
-    wholeBytes += Buffer.byteLength(item.body);
-    if (whole.size && wholeBytes > maxBytes) break;
-    whole.add(item);
+  for (const item of cutBefore) {
+    const parts = statements(item.body, MEMORY_PART_BYTES, true);
+    const partAs = (index: number) => `${CUT}${index} ${item.fp}`;
+    const next = parts.findIndex((_, index) => !exclude.has(partAs(index)));
+    const words = parts[next]!.text.trim();
+    const size = Buffer.byteLength(words);
+    if (item !== best && wholeBytes + size > maxBytes) continue;
+    wholeBytes += size;
+    whole.set(item, {
+      words,
+      ...(parts.length > 1 && {
+        part: `${isEs ? "parte" : "part"} ${next + 1} ${isEs ? "de" : "of"} ${parts.length}`,
+        toldAs: next + 1 < parts.length ? partAs(next) : item.fp,
+      }),
+    });
   }
+  const waiting = cutBefore.filter((item) => !whole.has(item));
   const ordered = untold
-    .flatMap(([fp, item]) => (isAgain(fp) && !whole.has(item) ? [] : item))
+    .filter((item) => !waiting.includes(item))
     .toSorted((a, b) => domainPriority(a.domain) - domainPriority(b.domain));
   const fresh = ordered.filter((item) => !whole.has(item));
   // The room is for memories. What a tag adds must not push one out.
@@ -856,9 +883,12 @@ export function formatHindsightMemories(
     bytes += size;
     kept.push(item);
   }
+  const missing = [...left, ...waiting];
   return kept.map((item) => {
     const { sources, domainTag, eventTime = "" } = item;
-    const body = whole.has(item) ? item.body : clean(item.body, maxChars);
+    const retold = whole.get(item);
+    const body = retold?.words ?? clean(item.body, maxChars);
+    const isCut = !retold && body !== item.body;
     // The name comes from outside, and a bracket would end the tags.
     const author = clean((item.sourceAuthor ?? "").replaceAll(/[();]/gu, " "), 60);
     const kinds = (isCarried: boolean) => [
@@ -882,7 +912,7 @@ export function formatHindsightMemories(
       read.length && `${isEs ? "según" : "as claimed in"} ${read.join(", ")}`,
       held.length && `${isEs ? "puede venir de" : "may go back to"} ${held.join(", ")}`,
     ];
-    const line = (words: string, ...more: (string | false)[]) =>
+    const line = (words: string, ...more: (string | false | undefined)[]) =>
       `(${[...tags, ...more].filter(Boolean).join("; ")}) ${words}`;
     const same = line(item.body);
     const said = Date.parse(eventTime);
@@ -898,15 +928,17 @@ export function formatHindsightMemories(
       text: line(
         body,
         date && item.derived ? `${newest} ${date}` : date,
-        body !== item.body && (isEs ? "recortado, sigue" : "cut short, there is more"),
-        left.some((later) => saidLater(later, item)) &&
+        retold?.part,
+        isCut && (isEs ? "recortado, sigue" : "cut short, there is more"),
+        missing.some((later) => saidLater(later, item)) &&
           (isEs
             ? "algo que Bex dijo después no cabía aquí"
             : "something Bex said later did not fit here"),
       ),
     };
     if (sources) told.sources = sources;
-    if (body !== item.body) told.cutFrom = item.body;
+    const toldAs = isCut ? CUT + item.fp : retold?.toldAs;
+    if (toldAs) told.toldAs = toldAs;
     return told;
   });
 }

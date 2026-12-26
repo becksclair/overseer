@@ -11315,10 +11315,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (connection?.ambient?.slots !== slots) return;
         const { providerSessionId } = connection;
         const { source, items, isNews } = message;
-        const cutFrom = new Map(items.map((item) => [item.text, item.cutFrom]));
+        const toldAs = new Map(items.map((item) => [item.text, item.toldAs]));
         noteBriefed(
           connection,
-          message.texts.map((text) => ({ text, cutFrom: cutFrom.get(text) })),
+          message.texts.map((text) => ({ text, toldAs: toldAs.get(text) })),
         );
         const found = ambientSources(ledger.database, sessionId, source, items);
         // A recap that says it is unknown is told as at the start of a call.
