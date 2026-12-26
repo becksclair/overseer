@@ -14,7 +14,7 @@ import {
   type StillUnheard,
 } from "./index.ts";
 import { createHeardJudge, type HeardJudge, type HeardVerdict } from "./intent.ts";
-import { partsOf, UnheardAnswers } from "./unheard-answers.ts";
+import { type KeptResult, partsOf, type UnheardAnswer, UnheardAnswers } from "./unheard-answers.ts";
 
 ownClock();
 
@@ -285,10 +285,29 @@ describe("a result that answers several requests", () => {
     // What only announces the next paragraph stays with it.
     for (const lead of ["# The key", "**The key**", "This is what I found:", "**The key:**"])
       expect(partsOf(`${PLANTS}\n\n${lead}\n\n${KEY}`)).toEqual([PLANTS, `${lead}\n\n${KEY}`]);
-    expect(partsOf(`${PLANTS}\n\nAnd then:`)).toEqual([PLANTS, "And then:"]);
-    const many = Array.from({ length: 23 }, (_, index) => `${"So. ".repeat(index % 5)}${index}.`);
-    expect(partsOf(many.join("\n\n")).length).toBeLessThanOrEqual(4);
+    const many = Array.from({ length: 23 }, (_, index) => `${"So. ".repeat(index % 9)}${index}.`);
+    expect(partsOf(many.join("\n\n"))).toHaveLength(4);
     expect(partsOf(many.join("\n\n")).join("\n\n")).toBe(many.join("\n\n"));
+  });
+
+  test.each([
+    ["a rule", [PLANTS, "---", KEY], [[0, 1], [2]]],
+    ["a rule before all of it", ["---", PLANTS, KEY], [[0, 1], [2]]],
+    ["a word ahead of all of it", ["Here you go!", "Yes.", PLANTS, KEY], [[0, 1, 2], [3]]],
+    ["a caveat", [PLANTS, "(Only on weekdays.)", KEY], [[0, 1], [2]]],
+    ["a last word", [PLANTS, KEY, "Yes."], [[0], [1, 2]]],
+    ["an announcement of nothing", [PLANTS, KEY, "And then:"], [[0], [1, 2]]],
+    ["a plain title", [PLANTS, "1. The key", "In the shed.", DRAFT], [[0], [1, 2], [3]]],
+    ["a short question", [PLANTS, "And the key?", KEY], [[0], [1, 2]]],
+    ["titles alone", ["Milk", "Eggs", "Bread"], [[0, 1, 2]]],
+    ["code", [PLANTS, "```sh\nopen the-shed\n\n\ntake the-key\n```", KEY], [[0], [1], [2]]],
+    ["a short block of code", [PLANTS, "```\nls\n```", KEY], [[0, 1], [2]]],
+    ["code that does not end", [PLANTS, `~~~\n${KEY}\n\n${DRAFT}`], [[0], [1]]],
+    ["short facts", [PLANTS, "The shop is closed.", "It leaves at nine."], [[0], [1], [2]]],
+  ] as const)("keeps %s with what it belongs to", (_, paragraphs, parts) => {
+    expect(partsOf(paragraphs.join("\n\n"))).toEqual(
+      parts.map((each) => each.map((index) => paragraphs[index]).join("\n\n")),
+    );
   });
 
   /** They hear of the plants, and of the key nothing. Of the draft they need no word. */
@@ -314,6 +333,9 @@ describe("a result that answers several requests", () => {
       [PLANTS, KEY, DRAFT],
       [PLANTS, KEY],
     ]);
+    // Each says what it is a part of, or a judge could take any word of hers for a short one.
+    for (const { results } of c.asked)
+      for (const result of results) expect(result.partOfAnswerTo).toBe(REQUEST);
     // The key is what the draft is not, something that they wait for.
     expect(c.notes()).toEqual([
       expect.stringContaining(rest(DRAFT)),
@@ -326,7 +348,89 @@ describe("a result that answers several requests", () => {
     // After a compaction she knows what they have heard of it and what not.
     const state = c.compact();
     expect(state).toContain(`Result 1 she was told: ${PLANTS}`);
-    expect(state).toMatch(/Result 1 she may not have heard: Ilse wrote about it/u);
+    expect(state).toContain(
+      `Result 1 she may not have heard: About “${REQUEST}”: Ilse wrote about it`,
+    );
+  });
+
+  /** What she reads after a compaction of a result in short parts, the first of which is told. */
+  const GATE = "The garden gate sticks.";
+  const stateOf = (told: string, ...unheard: string[]) =>
+    `Result 1 she was told: ${told}\nResult 1 she may not have heard: About “${REQUEST}”: ${unheard.join("\n\n")}\nstate>>>`;
+
+  test("is not called unheard again once the rest of it is let go", async () => {
+    const stands = new Map<string, HeardVerdict>([[PLANTS, "told"]]);
+    const c = await call((text) => stands.get(text) ?? "awaited");
+    await c.result([PLANTS, GATE, DRAFT].join("\n\n"), 1_000, { request: REQUEST });
+    for (let turn = 0; turn < 3; turn += 1) {
+      c.owner(2_000 + turn * 4_000, 3_000 + turn * 4_000, "So.");
+      await turnEnds();
+    }
+    expect(c.lastNotes()).toEqual([]);
+    await c.talk(40, 20_000);
+    const { length } = c.asked;
+    await c.talk(2, 120_000);
+    // Nothing of it is followed any more.
+    expect(c.asked).toHaveLength(length);
+    expect(c.compact()).toContain(stateOf(PLANTS, GATE, DRAFT));
+  });
+
+  test("keeps what was told of it apart if Live then refuses it", async () => {
+    const c = await call((text) => (text === PLANTS ? "told" : "awaited"));
+    const id = await c.result([PLANTS, GATE, DRAFT].join("\n\n"), 1_000, { request: REQUEST });
+    c.owner(2_000, 3_000, "So.");
+    await turnEnds();
+    c.refuse(id);
+    expect(c.compact()).toContain(stateOf(PLANTS, GATE, DRAFT));
+  });
+
+  test("is not all told while a part of it was let go", () => {
+    const answers = new UnheardAnswers();
+    const result: KeptResult = { text: ALL, isUnheard: true };
+    let isTold = false;
+    answers.sent("append", { about: ALL, sources: [], result, onTold: () => (isTold = true) });
+    const [plants, key, draft] = answers.awaited() as [UnheardAnswer, UnheardAnswer, UnheardAnswer];
+    answers.settle(plants);
+    answers.letGo(key);
+    answers.settle(draft);
+    expect(isTold).toBe(false);
+    expect(result.isUnheard).toBe(true);
+    expect([...result.whole!.told].map(({ about }) => about)).toEqual([PLANTS, DRAFT]);
+  });
+
+  test("is split as well if it came early, while the work goes on", async () => {
+    let isPending = true;
+    const c = await call((text) => (text === PLANTS ? "told" : "awaited"));
+    await c.result("", 1_000, {
+      output: { status: "partial", summary: [PLANTS, GATE, DRAFT].join("\n\n") },
+      request: REQUEST,
+      isPending: () => isPending,
+    });
+    c.owner(2_000, 3_000, "So.");
+    await turnEnds();
+    expect(c.notes()).toEqual([expect.stringContaining(rest(GATE, DRAFT))]);
+    expect(c.compact()).toContain(
+      `Result 1 she was told: (partial) ${PLANTS}\nResult 1 she may not have heard: About “${REQUEST}”: (partial) ${GATE}\n\n${DRAFT}\n`,
+    );
+    // Once it is taken back, no part of it is brought up again.
+    isPending = false;
+    c.owner(6_000, 7_000, "And now?");
+    await turnEnds();
+    await longSilence();
+    expect(c.notes()).toHaveLength(1);
+    expect(c.cues()).toEqual([]);
+  });
+
+  test("is one thing if it is a question", async () => {
+    const prompt = [PLANTS, GATE, "Shall I send the draft to Nora?"].join("\n\n");
+    const c = await call(() => "awaited");
+    await c.result("", 1_000, {
+      output: { status: "question", prompt, choices: [] },
+      isPending: () => true,
+    });
+    c.owner(2_000, 3_000, "So.");
+    await turnEnds();
+    expect(c.asked[0]!.results).toEqual([{ text: prompt }]);
   });
 
   test("is told once the last part of it is, and not before", async () => {

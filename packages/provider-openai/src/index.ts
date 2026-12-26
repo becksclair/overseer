@@ -3514,15 +3514,21 @@ export class OpenAiLiveGateway {
                     }
                   : undefined,
               ),
-        ...call.results.flatMap(({ text, isUnheard, parts }, index) => {
-          if (!isUnheard) return prompts.compactionResultTold(index, worded(text));
-          if (!parts?.open.size) return prompts.compactionResultUnheard(index, worded(text));
+        ...call.results.flatMap(({ text, isPartial, isUnheard, whole }, index) => {
+          const marker = isPartial ? `${prompts.partialResultMarker} ` : "";
+          if (!isUnheard) return prompts.compactionResultTold(index, worded(`${marker}${text}`));
+          if (!whole) return prompts.compactionResultUnheard(index, worded(`${marker}${text}`));
           // Each has half of the room that the whole had.
-          const half = (of: readonly string[]) =>
-            worded(clip(of.join("\n\n"), 150, prompts.cutShort));
+          const half = (isTold: boolean) => {
+            const parts = whole.parts.filter((part) => whole.told.has(part) === isTold);
+            const abouts = parts.map(({ about }) => about).join("\n\n");
+            return `${marker}${worded(clip(abouts, 150, prompts.cutShort))}`;
+          };
+          const { request } = whole;
+          const asked = request ? prompts.functionOutput.forRequest(clip(request, 150, "")) : "";
           return [
-            prompts.compactionResultTold(index, half(parts.told)),
-            prompts.compactionResultUnheard(index, half([...parts.open].map(({ about }) => about))),
+            prompts.compactionResultTold(index, half(true)),
+            prompts.compactionResultUnheard(index, `${asked}${half(false)}`),
           ];
         }),
       ]);
@@ -5707,7 +5713,7 @@ export class OpenAiLiveGateway {
     const works = [...open];
     const words: OpenWork[] = [];
     for (const parts of byResult(call.unheard.awaited())) {
-      const [{ request, sources, sentAt, unread, isPending }] = parts as [UnheardAnswer];
+      const [{ request, sources, sentAt, unread, isQuestion }] = parts as [UnheardAnswer];
       const asked =
         isRest(parts) && request !== undefined ? forRequest(clip(request, 150, "")) : "";
       const about = `${asked}${parts.map((part) => part.about).join("\n\n")}`;
@@ -5719,7 +5725,7 @@ export class OpenAiLiveGateway {
           : "unheard";
       // The list itself draws only on named sources, or nothing she says next could be kept.
       const givesWords = areNamed(sources) && (request === undefined || isRest(parts));
-      const asking = isPending
+      const asking = isQuestion
         ? works.findIndex((work) => work.state === "waits_for_answer" && !work.by && !work.askedOn)
         : -1;
       // The question of the work that runs has its line already.
@@ -10094,7 +10100,8 @@ export class OpenAiLiveGateway {
 
   /**
    * She was just given word of what became of something, in Overseer's own words. Like a result, it
-   * can be passed over, and then the owner waits for something that will not come.
+   * can be passed over, and then the owner waits for something that will not come. `isPending` is
+   * for word of a question, and says whether that still waits for its answer.
    */
   private followNews(
     call: ActiveCall,
@@ -10105,7 +10112,15 @@ export class OpenAiLiveGateway {
   ): void {
     const id = call.lastAppend!;
     const isPassing = !this.opts.judgeHeard || !this.isOwnersCall(call);
-    call.unheard.sent(id, { about, sources, isPending, unread: new Set([id]), isPassing, onTold });
+    call.unheard.sent(id, {
+      about,
+      sources,
+      isPending,
+      isQuestion: isPending !== undefined,
+      unread: new Set([id]),
+      isPassing,
+      onTold,
+    });
   }
 
   /**
@@ -10272,6 +10287,7 @@ export class OpenAiLiveGateway {
         sources,
         request,
         isPending: input.isPending,
+        isQuestion: output.status === "question",
         unread: unread.add(last),
         isPassing: !this.opts.judgeHeard || !this.isOwnersCall(call),
         onHeard: input.onHeard,
@@ -10279,7 +10295,10 @@ export class OpenAiLiveGateway {
       call.unheard.sent(last, answer);
     };
     const told = (result: string) => {
-      const kept: KeptResult = { text: clip(result, 300, prompts.cutShort) };
+      const kept: KeptResult = {
+        text: clip(result, 300, prompts.cutShort),
+        isPartial: output.status === "partial",
+      };
       if (answer) {
         kept.isUnheard = !answer.isPassing;
         answer.result = kept;
@@ -10337,7 +10356,7 @@ export class OpenAiLiveGateway {
       if (!this.noteAnswers(call, "thinking", [answer], outputPrompts.answeredMeanwhile))
         throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
       call.unheard.sent(appendId("thinking", call.appends), answer);
-      told(output.status === "partial" ? `${prompts.partialResultMarker} ${summary}` : summary);
+      told(summary);
     } else if (output.status === "completed" && output.earlierPartsTold) {
       this.endWork(call, id);
       if (summary) {
@@ -10383,7 +10402,7 @@ export class OpenAiLiveGateway {
       this.followNews(call, prompts.acknowledged[output.status]);
     } else if (output.status === "partial") {
       deliverResult(outputPrompts.partial(spoken(summary)));
-      if (summary) told(`${prompts.partialResultMarker} ${summary}`);
+      if (summary) told(summary);
     } else if (output.status === "answered") deliver("conclude", prompts.acknowledged.answered);
     else if (output.status === "answer_refused") {
       deliver("commentary", outputPrompts.answerRefused);

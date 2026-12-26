@@ -1831,8 +1831,14 @@ export function createLastWordsJudge(options: DecisionsOptions): LastWordsJudge 
  */
 export type HeardVerdict = "told" | "likely_told" | "minor" | "awaited";
 
-/** What the judge reads of a result. The request names one whose own words may not be shown. */
-export type HeardResult = { text: string; request?: string };
+/** What the judge reads of a result. */
+export type HeardResult = {
+  text: string;
+  /** Names one whose own words may not be shown. */
+  request?: string;
+  /** What the user had asked for, if the text is only a part of what came back on it. */
+  partOfAnswerTo?: string;
+};
 
 export type HeardJudge = (
   input: {

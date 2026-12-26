@@ -9,8 +9,10 @@ export type KeptResult = {
   text: string;
   /** Nothing shows yet that the owner has heard it. */
   isUnheard?: boolean;
+  /** It is only what had come in so far. */
+  isPartial?: boolean;
   /** Its parts, once they have heard one of them. */
-  parts?: Pick<SplitAnswer, "open" | "told">;
+  whole?: SplitAnswer;
 };
 
 /**
@@ -46,8 +48,13 @@ export type UnheardAnswer = {
   sources: Sources;
   /** What the owner asked for. It names an answer whose own words no judge may read. */
   request?: string | undefined;
-  /** Whether a question still waits for its answer, which can be given on a card as well. */
+  /**
+   * Whether it still stands: a question that waits for its answer, which can be given on a card as
+   * well, or an early result that nobody has taken back.
+   */
   isPending?: (() => boolean) | undefined;
+  /** It asks them something, or is about a question that still waits for its answer. */
+  isQuestion?: boolean;
   result?: KeptResult;
   /** When it was sent to her, unless that was on an earlier connection that left no more of it. */
   sentAt?: number;
@@ -93,34 +100,64 @@ export type UnheardAnswer = {
   onTold?: (() => void) | undefined;
 };
 type SplitAnswer = UnheardAnswer & {
-  /** The parts that they have not heard, in their order. */
+  /** All of them, in their order. */
+  parts: readonly UnheardAnswer[];
+  /** Those that are still followed. */
   open: Set<UnheardAnswer>;
-  /** What was told of it, or is no longer needed. */
-  told: string[];
-  /** How many parts it was split into. */
-  count: number;
+  /** Those that they have heard, or need no word of. Of the others nobody knows that. */
+  told: Set<UnheardAnswer>;
 };
 
 /** Each part is judged on its own, so a result has only a few. */
 const MAX_PARTS = 4;
+/**
+ * Characters below which a paragraph, such as "Yes." or a rule, tells nothing by itself. The
+ * shortest sentences that do have about as many. Joined wrongly, two are only followed as one.
+ */
+const MIN_PART = 17;
+const wordsIn = (text: string) => text.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const isShort = (text: string) => wordsIn(text).length < MIN_PART;
+/** It ends like a sentence or a block of code, and not like a title or an item of a list. */
+const isFinished = (text: string) => /(?:[.!…]["”’»)\]*_]*|```|~~~)$/u.test(text);
 /** A heading, or a line that announces what comes after it, says nothing by itself. */
 const isLeadIn = (text: string) =>
-  /^(?:#{1,6}\s[^\n]*|\*\*[^\n*]+\*\*)$/u.test(text) || /:\**$/u.test(text);
+  /^(?:#{1,6}\s[^\n]*|\*\*[^\n*]+\*\*)$/u.test(text) ||
+  /:\**$/u.test(text) ||
+  (isShort(text) && wordsIn(text) !== "" && !isFinished(text));
+
+/** The text between blank lines. Those inside a block of code belong to it. */
+function paragraphsOf(text: string): string[] {
+  const paragraphs = [""];
+  let isCode = false;
+  for (const line of text.split("\n")) {
+    if (/^\s*(?:```[^`]*|~~~.*)$/u.test(line)) isCode = !isCode;
+    if (isCode || line.trim()) paragraphs[paragraphs.length - 1] += `${line}\n`;
+    else paragraphs.push("");
+  }
+  return paragraphs.map((paragraph) => paragraph.trim()).filter(Boolean);
+}
 
 /**
  * The parts of a result by its own blank lines. One text can answer several requests, and they can
- * hear one answer and not the next. Neighbours are joined until there are few enough.
+ * hear one answer and not the next. What tells nothing by itself stays with a neighbour, and
+ * neighbours are joined until there are few enough.
  */
 export function partsOf(text: string): string[] {
   const parts: string[] = [];
   let leadIn = "";
-  for (const paragraph of text.split(/\n\s*\n/u)) {
-    if (!paragraph.trim()) continue;
-    const part = [leadIn, paragraph.trim()].filter(Boolean).join("\n\n");
-    leadIn = isLeadIn(paragraph.trim()) ? part : "";
+  const addToLast = (more: string) => parts.push(`${parts.pop()}\n\n${more}`);
+  for (const paragraph of paragraphsOf(text)) {
+    const isTitle = isLeadIn(paragraph);
+    if (!leadIn && !isTitle && parts.length && isShort(paragraph)) {
+      addToLast(paragraph);
+      continue;
+    }
+    const part = leadIn ? `${leadIn}\n\n${paragraph}` : paragraph;
+    leadIn = isTitle || isShort(part) ? part : "";
     if (!leadIn) parts.push(part);
   }
-  if (leadIn) parts.push(leadIn);
+  if (leadIn && parts.length) addToLast(leadIn);
+  else if (leadIn) parts.push(leadIn);
   while (parts.length > MAX_PARTS) {
     const sizes = parts.slice(1).map((part, index) => part.length + parts[index]!.length);
     const shortest = sizes.indexOf(Math.min(...sizes));
@@ -131,7 +168,7 @@ export function partsOf(text: string): string[] {
 
 /** Whether these parts of a result are not all of it. */
 export const isRest = (parts: readonly UnheardAnswer[]) =>
-  parts.length < (parts[0]?.whole?.count ?? 1);
+  parts.length < (parts[0]?.whole?.parts.length ?? 1);
 
 /** Those of one result together, in the order they came in. */
 export function byResult(answers: readonly UnheardAnswer[]): UnheardAnswer[][] {
@@ -154,19 +191,24 @@ const shortened = (text: string) =>
 
 /**
  * What the judge reads of an answer to recognise it. The words of one that is kept out, such as an
- * opened password, stay out of it. Without a request to name it by it cannot be judged.
+ * opened password, stay out of it. Without a request to name it by it cannot be judged. A part of a
+ * result can be understood only with what was asked for.
  */
 export function forJudge({
   about,
   sources,
   request,
-}: Pick<UnheardAnswer, "about" | "sources" | "request">): HeardResult | undefined {
+  whole,
+}: Pick<UnheardAnswer, "about" | "sources" | "request" | "whole">): HeardResult | undefined {
   if (sources === "kept-out")
     return request ? { request: shortened(request), text: "(private)" } : undefined;
-  return { text: shortened(about) };
+  return {
+    text: shortened(about),
+    ...(whole && request && { partOfAnswerTo: shortened(request) }),
+  };
 }
 
-/** It was a question that has been answered, on a card or by voice. */
+/** It no longer stands: a question was answered, on a card or by voice, or a result taken back. */
 const isAnswered = ({ isPending }: UnheardAnswer) => isPending?.() === false;
 
 /** Live has confirmed every part of it. It may not say which one it refused. */
@@ -195,7 +237,7 @@ function statesOfParts({ open, told }: SplitAnswer): HeardState[] {
   const any = (state: HeardState) => parts.some((states) => states.includes(state));
   return [
     ...(all("likely") ? (["likely"] as const) : []),
-    ...(told.length || any("unclear") || any("likely") ? (["unclear"] as const) : []),
+    ...(told.size || any("unclear") || any("likely") ? (["unclear"] as const) : []),
     ...(all("noted") ? (["noted"] as const) : []),
     ...(any("unsure") ? (["unsure"] as const) : []),
   ];
@@ -250,16 +292,19 @@ export class UnheardAnswers {
   sent(id: string | undefined, answer: UnheardAnswer): void {
     answer.sentAt ??= Date.now();
     answer.sentAs = id;
-    const { about, sources, isPending, isPassing } = answer;
-    const parts = isPassing || isPending || sources === "kept-out" ? [] : partsOf(about);
-    if (parts.length > 1) {
+    const { about, sources, isQuestion, isPassing } = answer;
+    const texts = isPassing || isQuestion || sources === "kept-out" ? [] : partsOf(about);
+    if (texts.length > 1) {
+      const parts = texts.map((text): UnheardAnswer => Object.assign({}, answer, { about: text }));
       const whole: SplitAnswer = Object.assign(answer, {
-        open: new Set<UnheardAnswer>(),
-        told: [],
-        count: parts.length,
+        parts,
+        open: new Set(parts),
+        told: new Set<UnheardAnswer>(),
       });
-      for (const part of parts) whole.open.add({ ...answer, about: part, whole });
-      for (const part of whole.open) this.#answers.add(part);
+      for (const part of parts) {
+        part.whole = whole;
+        this.#answers.add(part);
+      }
       report(whole, statesOfParts(whole));
       return;
     }
@@ -414,11 +459,11 @@ export class UnheardAnswers {
   /** They have heard it, or need no word of it. */
   settle(answer: UnheardAnswer): void {
     const { whole } = answer;
-    whole?.told.push(answer.about);
+    whole?.told.add(answer);
     this.letGo(answer);
     const { result, onTold } = whole ?? answer;
-    if (result && whole) result.parts = whole;
-    if (whole?.open.size) return;
+    if (result && whole) result.whole = whole;
+    if (whole && whole.told.size < whole.parts.length) return;
     if (result) result.isUnheard = false;
     onTold?.();
   }
@@ -441,7 +486,7 @@ export class UnheardAnswers {
   /** For a new connection of the same call, whose clock is another one and which has read nothing. */
   carried(): UnheardAnswers {
     const next = new UnheardAnswers();
-    const wholes = new Map<SplitAnswer, SplitAnswer>();
+    const copies = new Map<UnheardAnswer, UnheardAnswer>();
     for (const answer of this.#answers) {
       if (answer.isPassing) continue;
       const copy: UnheardAnswer = {
@@ -452,12 +497,17 @@ export class UnheardAnswers {
         isLeftToHer: undefined,
       };
       next.#answers.add(copy);
-      const { whole } = answer;
-      if (whole) {
-        copy.whole = wholes.get(whole) ?? { ...whole, open: new Set(), told: [...whole.told] };
-        copy.whole.open.add(copy);
-        wholes.set(whole, copy.whole);
-      }
+      copies.set(answer, copy);
+    }
+    const wholes = new Set([...this.#answers].flatMap(({ whole }) => whole ?? []));
+    for (const old of wholes) {
+      const whole: SplitAnswer = {
+        ...old,
+        parts: old.parts.map((part) => copies.get(part) ?? part),
+        open: new Set([...old.open].map((part) => copies.get(part)!)),
+        told: new Set(old.told),
+      };
+      for (const part of whole.open) part.whole = whole;
     }
     for (const answer of next.#answers) report(answer);
     // What the old connection still hears about its own copy says nothing about the new one.

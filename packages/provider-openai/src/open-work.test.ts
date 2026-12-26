@@ -369,7 +369,7 @@ describe("when she answers herself", () => {
         mayBegin: false,
       }),
     });
-    const summary = "The ferry leaves at nine.\n\nThe cabin costs €80.\n\nDogs may come.";
+    const summary = "The ferry leaves at nine.\n\nThe cabin costs €80.\n\nDogs may come along.";
     const given = {
       output: { status: "completed", summary },
       request: "Everything about the ferry",
@@ -379,7 +379,7 @@ describe("when she answers herself", () => {
     await c.asks("Right.", "first");
     const told = await c.asks("And now?", "second");
     expect(told).toContain(
-      '- "About “Everything about the ferry”: The cabin costs €80.\\n\\nDogs may come.": you were given word',
+      '- "About “Everything about the ferry”: The cabin costs €80.\\n\\nDogs may come along.": you were given word',
     );
     expect(told).not.toContain("nine");
 
@@ -401,6 +401,19 @@ describe("when she answers herself", () => {
     expect(told).toContain(
       'waiting for her answer to: "Which day?". As far as is known, she has not heard the question from you.',
     );
+  });
+
+  test("an early result does not pass for the question that the work waits on", async () => {
+    const c = await call({
+      openWork: () => [work({ state: "waits_for_answer", question: "Which day?" })],
+    });
+    const output = { status: "partial", summary: "The ferry leaves at nine." } as const;
+    await c.result({ output, isPending: () => true });
+    await Bun.sleep(3_000);
+    const told = await c.asks();
+    expect(told).toContain('waiting for her answer to: "Which day?"');
+    expect(told).not.toContain("she has not heard the question");
+    expect(told).toContain('- "The ferry leaves at nine.": you were given word');
   });
 
   test("a result is not said to have been given before she has it", async () => {
