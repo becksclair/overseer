@@ -1342,9 +1342,14 @@ export async function openLab(options: {
         cardMayCome = async (since) => {
           using ledger = labDatabase(database);
           ledger.run("PRAGMA busy_timeout = 5000");
-          const { trace } = await evidenceNow();
+          const pageNow = await evidenceNow();
           const entries = await readDiagnostics<LogEntry & { seq: number }>(home);
-          return mayBringCard(ledger, entries, { sessionId, trace, told: motive.at, since });
+          return mayBringCard(ledger, entries, {
+            sessionId,
+            page: pageNow,
+            told: motive.at,
+            since,
+          });
         };
         /** Reaches only the simulated caller. `commentary` also has her speak. */
         const tellCaller = async (kind: "instructions" | "commentary", content: string) => {

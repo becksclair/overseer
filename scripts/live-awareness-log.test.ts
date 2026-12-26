@@ -189,16 +189,20 @@ function ledgerOf({
   jobs = [],
   workers = [],
   cards = 0,
+  dispatches = [],
 }: {
   jobs?: string[];
   workers?: string[];
   cards?: number;
+  dispatches?: string[];
 }) {
   const ledger = new Database(":memory:");
   ledger.run("CREATE TABLE job_alerts (task_id)");
   ledger.run("CREATE TABLE phone_inbox_items (kind, dedupe_key, state)");
   ledger.run("CREATE TABLE brain_worker_runs (seq INTEGER PRIMARY KEY, agent_id, task_id)");
   ledger.run("CREATE TABLE brain_subagents (agent_id, status)");
+  ledger.run("CREATE TABLE task_dispatches (state)");
+  for (const state of dispatches) ledger.run("INSERT INTO task_dispatches VALUES (?)", [state]);
   for (const job of jobs) ledger.run("INSERT INTO job_alerts VALUES (?)", [job]);
   for (const [index, task] of workers.entries()) {
     const agent = `agent-${index}`;
@@ -252,17 +256,31 @@ const heard = (...words: [at: number, who: "input" | "output"][]) =>
 const pausedAt = (at: number) => ({ at: START + at, type: "session.paused" });
 const routed = (startMs: number, session = "this-call") =>
   entry(startMs + 3_000, "turn.routed", { session, startMs });
+/** Where the words of the owner began a turn. */
+const turnAt = (startMs: number) =>
+  entry(startMs, "turn.start", { session: "this-call", role: "user", startMs });
+
+type Page = Parameters<typeof mayBringCard>[2]["page"];
 
 /** The caller was given the motive at 10 s, and somebody looks for the card from 20 s on. */
 const cardMayCome = (
-  trace: object[],
+  trace: Page["trace"],
   log: LogEntry[],
   tables: Parameters<typeof ledgerOf>[0] = {},
+  events: Page["events"] = [],
 ) => {
   using ledger = ledgerOf(tables);
-  return mayBringCard(ledger, log, {
+  // Each of the owner's first words after hers began a turn, unless the test says which did.
+  const isTheirs = (delta?: Page["trace"][number]) =>
+    delta?.type === "session.input_transcript.delta";
+  const turns = log.some(({ type }) => type === "turn.start")
+    ? []
+    : trace.flatMap((delta, index) =>
+        isTheirs(delta) && !isTheirs(trace[index - 1]) ? turnAt(delta.startMs!) : [],
+      );
+  return mayBringCard(ledger, [...turns, ...log], {
     sessionId: "this-call",
-    trace: trace as Parameters<typeof mayBringCard>[2]["trace"],
+    page: { events, trace },
     told: START + 10_000,
     since: START + 20_000,
   });
@@ -279,6 +297,36 @@ test("a card can come until what they asked is decided on and all work has ended
   // Work that came of it goes on: her own, or that of a worker.
   expect(cardMayCome(asked, [routed(12_000), ...handedOn.slice(0, 2)])).toBe(true);
   expect(cardMayCome(asked, [routed(12_000)], { workers: ["a"] })).toBe(true);
+});
+
+test("a card can come while the second of two turns in a row is still to be decided on", () => {
+  // The talk was routed as they went on, and the request in what they went on with was not. Its
+  // first word can be timed a little before the turn.
+  const asked = heard([12_000, "input"], [15_960, "input"]);
+  const turns = [turnAt(12_000), turnAt(16_000)];
+  expect(cardMayCome(asked, [...turns, routed(12_000)])).toBe(true);
+  expect(cardMayCome(asked, [...turns, routed(12_000), routed(16_000)])).toBe(false);
+  // The words are there, and the log does not have their turn yet.
+  expect(cardMayCome(asked, [turns[0]!, routed(12_000)])).toBe(true);
+});
+
+const handoff = (at: number) => [
+  { at: START + at, event: { type: "session.delegation.created", delegation: { id: "own" } } },
+];
+
+test("a card can come of what she hands over herself, and of what is still queued", () => {
+  const asked = heard([12_000, "input"]);
+  const talk = [routed(12_000)];
+  expect(cardMayCome(asked, talk, {}, handoff(18_000))).toBe(true);
+  // Work was asked for with it and has ended, or nothing was to be done about it.
+  expect(cardMayCome(asked, [...talk, request(18_400, "own")], {}, handoff(18_000))).toBe(false);
+  expect(cardMayCome(asked, [...talk, routed(16_000)], {}, handoff(18_000))).toBe(false);
+  // It was answered, or was one from before.
+  expect(cardMayCome(asked, [...talk, told(19_000, "own")], {}, handoff(18_000))).toBe(false);
+  expect(cardMayCome(asked, talk, {}, handoff(9_000))).toBe(false);
+
+  expect(cardMayCome(asked, talk, { dispatches: ["queued"] })).toBe(true);
+  expect(cardMayCome(asked, talk, { dispatches: ["completed"] })).toBe(false);
 });
 
 test("a line that went to standby has decided, and one that did before they asked has not", () => {

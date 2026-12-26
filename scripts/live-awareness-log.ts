@@ -21,7 +21,8 @@ export type LogEntry = {
   thread?: string;
   request?: number;
   outcome?: string;
-  /** Of the owner's words, once the daemon has decided what to do about them. */
+  /** Of the words of one side, and once the daemon has decided what to do about them. */
+  role?: string;
   startMs?: number;
   /** Of a request of hers for work. */
   name?: string;
@@ -226,8 +227,16 @@ const workingFor = (ledger: Database) =>
         .map(({ task }) => task)
     : [];
 
-/** Whether a word was heard from the owner, and not said by her. */
-const isOwner = ({ type }: { type: string }) => type.startsWith("session.input");
+/** Whether something is still to be begun once other work has ended. */
+const isQueued = (ledger: Database) =>
+  tableExists(ledger, "task_dispatches") &&
+  ledger.query("SELECT 1 FROM task_dispatches WHERE state = 'queued' LIMIT 1").get() !== null;
+
+const handoffOf = ({ event }: DeviceCallEvidence["events"][number]) =>
+  event.type === "session.delegation.created" ? (event.delegation as { id: string }).id : undefined;
+
+/** How far the times of a word and of the turn it began can be apart. */
+const SLACK_MS = 50;
 
 /**
  * Whether a card can still come of what the owner asked, on a call that shows none. It is over once
@@ -240,26 +249,54 @@ export function mayBringCard(
   log: readonly LogEntry[],
   {
     sessionId,
-    trace,
+    page: { events, trace },
     told,
     since,
   }: {
     sessionId: string;
-    trace: DeviceCallEvidence["trace"];
+    page: Pick<DeviceCallEvidence, "events" | "trace">;
     told: number;
     since: number;
   },
 ): boolean {
-  if (isThinking(log) || workingFor(ledger).length) return true;
-  const said = trace.filter(({ type }) => /^session\.(?:in|out)put_transcript\.delta$/u.test(type));
-  const asks = said.filter((word) => isOwner(word) && word.at >= told);
+  if (isThinking(log) || workingFor(ledger).length || isQueued(ledger)) return true;
+  // What was taken for talk she can still hand over herself. That is decided on once work is asked
+  // for with it, it is answered or the daemon has routed something since. It can stay open after.
+  const isUndecided = events.some((seen) => {
+    const id = handoffOf(seen);
+    return (
+      id !== undefined &&
+      seen.at >= told &&
+      !saidFor(log, id).length &&
+      !log.some(
+        ({ type, session, at, providerCallId }) =>
+          (type === "request" && providerCallId === id) ||
+          (type === "turn.routed" && session === sessionId && Date.parse(at) >= seen.at),
+      )
+    );
+  });
+  if (isUndecided) return true;
+  const asks = trace.filter(
+    ({ type, at }) => type === "session.input_transcript.delta" && at >= told,
+  );
   const last = asks.findLast(({ at }) => at <= since) ?? asks[0];
   // They have not asked yet.
   if (!last) return true;
-  const line = said[said.findLastIndex((word) => !isOwner(word) && word.at < last.at) + 1]!;
+  // They can take two turns in a row, and the first is decided on while they still speak.
+  const turn = log.findLast(
+    ({ type, session, role, startMs = Infinity }) =>
+      type === "turn.start" &&
+      session === sessionId &&
+      role === "user" &&
+      startMs <= (last.startMs ?? -Infinity) + SLACK_MS,
+  );
+  // The word can be heard before the log has its turn. What was decided before it was another.
   const isDecided = log.some(
-    ({ type, session, startMs = -1 }) =>
-      type === "turn.routed" && session === sessionId && startMs >= (line.startMs ?? Infinity),
+    ({ type, session, startMs, at }) =>
+      type === "turn.routed" &&
+      session === sessionId &&
+      startMs === turn?.startMs &&
+      Date.parse(at) >= last.at,
   );
   // It sleeps only once it has heard them out and holds no handoff any more.
   const slept = trace.some(({ type, at }) => type === "session.paused" && at > last.at);
@@ -309,9 +346,10 @@ export function standbyChecks(
   const ends = Math.max(startedAt, ...events.map(({ at }) => at));
   const isWhole = appended.some(({ delegationId }) => delegationId !== undefined);
   const words = trace.flatMap(({ type, at }) => (type.endsWith("_transcript.delta") ? at : []));
-  const handoffs = events.flatMap(({ at: from, event }) => {
-    if (event.type !== "session.delegation.created") return [];
-    const own = (event.delegation as { id: string }).id;
+  const handoffs = events.flatMap((seen) => {
+    const { at: from } = seen;
+    const own = handoffOf(seen);
+    if (own === undefined) return [];
     // The first commentary that went out with its ID concluded it. The log also gives the ID to
     // what was sent without it, so for a recording that has only the log it is the last one.
     const released = isWhole
