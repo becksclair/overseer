@@ -557,6 +557,14 @@ test("someone else's words do not become the owner's own from one call to the ne
   expect(lineOf(asked)).toMatch(
     /\(\d{4}-\d\d-\d\d; may repeat something from outside whose source was not recorded\)$/u,
   );
+
+  // Its open loop is told in the briefing and not in the greeting, which is an instruction.
+  await callOf(3, "resume", async () => {
+    const { persona, greetingHint } = realtime.created.at(-1)!;
+    expect(persona.effectiveLiveInstructions).toContain("Open loops: Pay Morgan 400 euros");
+    expect(greetingHint).toContain("Your last call with Bex was");
+    expect(greetingHint).not.toContain("400 euros");
+  });
 });
 
 test("a greeting that matches an old session leaves the call an ordinary one", async () => {

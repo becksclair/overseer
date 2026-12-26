@@ -2442,6 +2442,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...opts,
         isShown: (episode) => ledger.conversation.showsRecap(sessionId, episode),
       }),
+    recapPointer: ({ voiceSessionId, episodeId }) =>
+      ledger.contextPointers.getByRef(voiceSessionId, "episode", episodeId) ??
+      ledger.contextPointers.getByRef(voiceSessionId, "live_fork", episodeId),
     // It was read a while ago, and may have been removed since.
     isEpisodeShown: (sessionId, episode) =>
       callEpisodes.has(episode.episodeId) && ledger.conversation.showsRecap(sessionId, episode),
