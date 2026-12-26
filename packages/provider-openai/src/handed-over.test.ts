@@ -25,7 +25,11 @@ type Verdict = {
 /** A call on which the judge answers as told. `state` is whether the words ask how things stand. */
 async function call(
   intent: Verdict,
-  { state, ...options }: Partial<LiveGatewayOptions> & { state?: Verdict } = {},
+  {
+    state,
+    channel,
+    ...options
+  }: Partial<LiveGatewayOptions> & { state?: Verdict; channel?: "phone_call" } = {},
 ) {
   const calls: FunctionCall[] = [];
   const errors: unknown[] = [];
@@ -68,6 +72,7 @@ async function call(
   await gateway.createCall({
     voiceSessionId: "session",
     sdp: "v=0\r\n",
+    ...(channel && { sessionChannel: channel }),
     persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
   });
   const push = (type: string, data: object) =>
@@ -141,6 +146,19 @@ test("nothing is done if it can be for either of two things that were said", asy
   await Bun.sleep(4_000);
   expect(c.calls).toEqual([]);
   expect(c.told()).toEqual([notWork]);
+});
+
+test("a caller's request goes on whichever of their words it was for", async () => {
+  const c = await call(TALK, { channel: "phone_call", isExternalPhoneSession: () => true });
+  c.says("I am calling about the lemon trees.");
+  await Bun.sleep(2_000);
+  c.says("Can somebody call me back?");
+  await Bun.sleep(5_000);
+  expect(c.judged()).toBe(2);
+  c.sheHandsOver();
+  await Bun.sleep(4_000);
+  expect(c.calls).toHaveLength(1);
+  expect(c.told()).not.toContain(notWork);
 });
 
 test("what she does not hand over stays talk", async () => {

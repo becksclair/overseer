@@ -419,7 +419,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     answerRefused:
       "Su respuesta no ha llegado. Díselo en pocas palabras y vuelve a hacerle la pregunta.",
     answerUnclear:
-      "El trabajo en curso sigue esperando que ella responda a su pregunta. Sus palabras no se han pasado, porque nadie puede saber si son esa respuesta: también pueden referirse a otra cosa que le dijiste antes, pedirte otra cosa o no responder todavía. No se ha empezado nada por ellas. Guíate por lo que quería decir y, si puede que fuera la pregunta del trabajo, vuelve a hacérsela.",
+      "El trabajo en curso sigue esperando que ella responda a su pregunta. Sus palabras no se han pasado: pueden ser esa respuesta, referirse a otra cosa que dijiste, pedirte algo distinto o no responder todavía. No se ha empezado nada por ellas, y nada más puede empezar antes de que tenga su respuesta. Guíate por lo que quería decir y, si puede que fuera la pregunta, vuelve a hacérsela.",
     retrying:
       "El primer intento no terminó, así que se está reintentando. Todavía no hay resultado. Dilo solo si pregunta cómo va.",
     finishing:

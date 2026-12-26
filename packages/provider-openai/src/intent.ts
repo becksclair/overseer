@@ -235,7 +235,7 @@ const ASKS_STATE: Question = {
     {
       value: "no",
       description:
-        "Anything else: a greeting, thanks, a remark, talk about the day or about how somebody is, a new request, or a question about something else",
+        "Anything else: a greeting, thanks, a remark, talk about the day or about how somebody is, a new request, or a question about something else, such as what notes, messages or a calendar say, also where they name what is open",
     },
   ],
 };

@@ -1468,9 +1468,10 @@ const pickGreeting = (styles: readonly string[], random = Math.random) =>
 const REGISTER_CONFIDENCE = 0.75;
 /**
  * Words taken for talk may be work if the judge gave these choices so much together. In the recorded
- * calls it gave more to nearly every request that it took for talk, and less to nearly all real talk.
+ * calls it gave 0.21 or more to nearly every request that it took for talk, and 0.13 or less to nearly
+ * all real talk.
  */
-const MAY_BE_WORK = 0.2;
+const MAY_BE_WORK = 0.17;
 const WORK_CHOICES = ["steer", "delegate", "other_work", "episode_detail", "standing_instructions"];
 /** Below this, a verdict neither switches nor counts towards two agreeing in a row. */
 const REGISTER_AGREE_CONFIDENCE = 0.6;
@@ -5596,9 +5597,10 @@ export class OpenAiLiveGateway {
       WORK_CHOICES.reduce((sum, name) => sum + (answer!.probabilities[name] ?? 0), 0) >=
         MAY_BE_WORK &&
       // These have an answer of their own, or a question to ask first. With the camera on, the judge
-      // calls it no work to be asked about what she sees.
+      // calls it no work to be asked about what she sees. What a caller says is not routed by this.
       !turn.desktopSpeech &&
       !turn.camera &&
+      !this.isExternalPhone(call) &&
       !turn.knownPlans &&
       !turn.offeredScreen &&
       (!input.onAsksNoState || answer.asksState?.choice === "no");
