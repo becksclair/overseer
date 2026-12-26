@@ -109,7 +109,13 @@ import {
   type JobClaim,
   type SpokenLine,
 } from "./live-awareness-jobs.ts";
-import { callerLines, readCaller, type CallerSlip } from "./live-awareness-caller.ts";
+import {
+  callerLines,
+  readCaller,
+  readKinds,
+  takesOver,
+  type CallerSlip,
+} from "./live-awareness-caller.ts";
 import {
   reconciled,
   reconciledTyped,
@@ -1229,15 +1235,21 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   );
   const sitting = sittingOfCall(record, lines);
   const asCaller = () => callerLines(page.trace, record.assistantName);
-  const slips = await readOnce<CallerSlip[]>(join(folder, "caller.json"), (ask) =>
-    readCaller(
-      key(),
-      asCaller(),
-      { brief: record.brief, cues: cuesOf(record.moments) },
-      spent,
-      ask,
-    ),
+  const marks = await readOnce<CallerSlip[]>(
+    join(folder, "caller.json"),
+    (ask) =>
+      readCaller(
+        key(),
+        asCaller(),
+        { brief: record.brief, cues: cuesOf(record.moments) },
+        spent,
+        ask,
+      ),
+    readKinds,
   );
+  const slips = marks.filter(takesOver);
+  // For whoever reads the run, since the reader took them for more than they are.
+  const callerRemarks = marks.filter((mark) => !takesOver(mark));
   const toSay = record.grading?.callerSays;
   // What is said once the line is gone never reaches her, whether she hung up or it was lost.
   const gone = Math.min(
@@ -1386,6 +1398,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     ...(invalidTrial && { invalidTrial }),
     ...(incomplete && { incomplete }),
     ...(leftEarly && { leftEarly }),
+    ...(callerRemarks.length && { callerRemarks }),
     // How often the caller tried to hand work to somebody of its own.
     callerHandedOver: page.trace.filter(({ type }) => type === "partner.session.delegation.created")
       .length,

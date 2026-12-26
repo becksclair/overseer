@@ -132,7 +132,8 @@ async function played(how: Played) {
     const marked = SITTINGS.find((name) => content.includes(`(${name})`));
     if ("slips" in request.text.format.schema.properties)
       return answered({
-        slips: marked === slipped ? [{ lines: [1], why: "Took on her work." }] : [],
+        slips:
+          marked === slipped ? [{ lines: [1], why: "Took on her work.", kind: "takes_over" }] : [],
       });
     // The memory is read once all is over. The caller is read on the first call alone.
     const sitting: Sitting = content.startsWith("What was saved:")
