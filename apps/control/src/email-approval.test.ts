@@ -323,6 +323,7 @@ async function mailbox(
     unknownAt: (writtenAt: number) => approvals.unknownAt(sessionId, 1, writtenAt),
     changedSince: (writtenAt: number, generation = 1) =>
       approvals.changedSince(sessionId, generation, writtenAt),
+    goOn: (from: number, to: number) => approvals.goOn(sessionId, from, to),
     cardSince: (approvalId: string) => approvals.cardSince({ sessionId, approvalId }),
     binding: { sessionId, threadGeneration: 1, isCurrent: () => true, authorizePluginCall },
     async run(code: string, signal?: AbortSignal) {
@@ -1513,6 +1514,26 @@ describe("what a text cannot say of a card that was open when it was written", (
     await second;
     // It was not there yet, so the text is not about it.
     expect(mail.changedSince(whileItWaits)).toEqual(closed);
+  });
+
+  test("is still known once the conversation goes on in another thread", async () => {
+    await using mail = await mailbox();
+    const first = mail.run(send);
+    const declined = await mail.card();
+    const whileItWaits = await now();
+    mail.answer(declined.approvalId, "deny");
+    await first;
+    const second = mail.run(send);
+    const approved = await mail.card();
+    const whileTheNextWaits = await now();
+    mail.answer(approved.approvalId, "approve");
+    await second;
+
+    mail.goOn(1, 2);
+    const waits = { sameOne: false, newOne: false };
+    expect(mail.changedSince(whileItWaits, 2)).toEqual({ now: ["declined"], waits });
+    expect(mail.changedSince(whileTheNextWaits, 2)).toEqual({ now: ["done"], waits });
+    expect(mail.changedSince(whileItWaits)).toBeUndefined();
   });
 
   test("names nobody, and says each thing once", () => {

@@ -503,6 +503,8 @@ export class PluginApprovals {
       card.threadGeneration = to;
       if (card.told?.by) this.#inherited.add(Object.assign(card.told, { isInDoubt: true }));
     }
+    for (const card of this.#closed.get(sessionId) ?? [])
+      if (card.threadGeneration === from) card.threadGeneration = to;
   }
 
   /** The card that waits for the owner now, if it is for a worker of this task. */
@@ -1030,11 +1032,8 @@ export class PluginApprovals {
             this.#save(shown, "add");
           } else {
             this.#cards.set(session, [...others]);
-            const closed = (this.#closed.get(session) ?? []).filter(
-              (card) => card.threadGeneration === threadGeneration,
-            );
             const last = { threadGeneration, state: result, since: Date.now(), upAt: since };
-            this.#closed.set(session, [...closed, last]);
+            this.#closed.set(session, [...(this.#closed.get(session) ?? []), last]);
           }
           resolve(result);
           if (this.#shutdown.signal.aborted) return;
