@@ -8,6 +8,7 @@ import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts"
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
+import { renderPointerIndex } from "./context-pointers.ts";
 import { Ledger } from "./ledger.ts";
 import { OPERATOR_MODEL } from "./runtime-fixture.ts";
 import { createOperatorRuntime, isQuietNothingRelevant } from "./runtime.ts";
@@ -1482,6 +1483,13 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
         content: "La Barraca — 22 euros por persona, 44 € para 2.",
       },
     ]);
+    // Later calls and typed requests list it with what the owner was told.
+    for (const surface of ["brain", "live"] as const) {
+      const pointers = ledger.contextPointers.listPointers("origin");
+      const { text } = renderPointerIndex(pointers, { surface, viewerSessionId: "origin" });
+      expect(text).toContain("Phone errand: La Barraca");
+      expect(text).toContain("22 euros por persona, 44 € para 2.");
+    }
   } finally {
     for (const socket of owners) socket.close();
     await runtime.close();

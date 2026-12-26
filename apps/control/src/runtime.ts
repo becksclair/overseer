@@ -140,6 +140,7 @@ import {
 } from "./context-pointer-peek.ts";
 import {
   computePointerIndexDelta,
+  CONTEXT_POINTER_MAX_SUMMARY_CHARS,
   pointerSources,
   saysUnknown,
   pointersToldInIndex,
@@ -9669,7 +9670,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       onWrapUpComplete: (
         { errandId, outcome, ownerChatPosted },
-        { originatingSessionId: id, originatingGeneration, createdAt },
+        { originatingSessionId: id, originatingGeneration, createdAt, summary },
       ) => {
         try {
           if (
@@ -9682,8 +9683,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             parentSessionId: id,
             kind: "phone_call",
             refId: errandId,
-            title: "Outbound phone errand",
-            summary: "Phone errand wrap-up: " + outcome.status,
+            // The post in the chat is kept out of memory, so nothing else tells her how it ended.
+            title: `Phone errand: ${outcome.venueName}`,
+            summary: summary.slice(0, 4 * CONTEXT_POINTER_MAX_SUMMARY_CHARS),
             state:
               outcome.status === "failed" || outcome.status === "unanswered"
                 ? "failed"
