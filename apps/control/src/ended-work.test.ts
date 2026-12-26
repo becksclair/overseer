@@ -134,6 +134,23 @@ test("work that Overseer stopped is not called cancelled, and only its own reaso
   expect(since(episode, "es-ES")[0]!.end).toStartWith("detenida por Overseer");
 });
 
+test("a reason that passes is told without the wait, which is stale by the time of a recap", () => {
+  accept("tides", "Read the tides");
+  const { episode } = recap([], ["tides"]);
+  minutes(5);
+  const { passingFailures, tryAgainIn } = controlPrompts("es-ES");
+  append(ledger, MAC, {
+    type: "TaskFailed",
+    payload: {
+      code: "operator_failed",
+      message: `${passingFailures.claudeBusy}. ${tryAgainIn(3600)}`,
+      retryable: false,
+    },
+    taskId: "tides",
+  });
+  expect(since(episode, "es-ES")[0]!.end).toBe(`fallida: ${passingFailures.claudeBusy}`);
+});
+
 test("a task that is kept out later gives no title, only how it ended", () => {
   accept("kayak", "Book the kayak");
   const { episode } = recap([], ["title:kayak"]);
