@@ -81,11 +81,12 @@ const quoted = (words: string) =>
     .join("\n");
 
 type AskedTask = Pick<TaskDispatch, "commandId" | "instruction" | "createdAt">;
-/** Whether a Brain had begun on a request when it ended. */
-export type CallerWork = "untouched" | "unfinished";
+/** What became of a request. `call_ended`: the assistant ended the call instead of handing it over. */
+export type CallerWork = "untouched" | "unfinished" | "call_ended";
 const WORK = {
   untouched: "Nobody has worked on it.",
   unfinished: "The work on it stopped before it was finished.",
+  call_ended: "The assistant ended the call, and nobody has worked on it.",
 };
 
 /**
@@ -121,9 +122,9 @@ const toldBefore = (database: Database, commandId: string): string | undefined =
     .get(EVENT_IDS, commandId)?.said;
 
 /** What the tools for a caller's work can read, apart from the call itself. */
-const CALLER_READS: Sources = (["calendar", "notes", "mail", "whatsapp", "web"] as const).map(
-  (kind) => ({ kind }),
-);
+const CALLER_READS: Sources = (
+  ["calendar", "notes", "mail", "whatsapp", "memory", "web"] as const
+).map((kind) => ({ kind }));
 /**
  * What the assistant on a call can have told the caller. Such work names nothing once it has read or
  * said something, since memory keeps none of it. The owner has to get this message all the same, so
@@ -168,6 +169,8 @@ function callerMessage(
 ): EventDraft | undefined {
   const { words, isDialogue } = newWords(instruction, before);
   if (!words && before) return;
+  // The request was only the assistant's wish to hang up, unless the caller said more before it.
+  if (work === "call_ended" && isDialogue && !/^Caller:/mu.test(words)) return;
   const turnId = turnIdOf(commandId);
   const who = number
     ? `The call came from ${number}, but nobody checked who it was.`

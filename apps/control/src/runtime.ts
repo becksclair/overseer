@@ -1301,6 +1301,7 @@ const LINE_OPEN = "If it was to end this call: the call has not ended.";
 const PASSED_ON: Record<CallerWork, string> = {
   untouched: `This was passed on to the owner as a message. Nobody has worked on it or answered it. ${LINE_OPEN}`,
   unfinished: `This could not be finished. It was passed on to the owner as a message. ${LINE_OPEN}`,
+  call_ended: "The call has ended.",
 };
 
 function controlAction(command: CommandEnvelope): OperatorAction | undefined {
@@ -4350,8 +4351,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /** Ends a caller's request that no Brain has begun on as passed on, if the owner can be told. */
-  const endPassedOn = (task: ActiveTask, reason: string): boolean => {
-    if (!passOn(task, "untouched", reason)) return false;
+  const endPassedOn = (
+    task: ActiveTask,
+    reason: string,
+    work: CallerWork = "untouched",
+  ): boolean => {
+    if (!passOn(task, work, reason)) return false;
     append(
       task,
       {
@@ -4359,7 +4364,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         source: "operator",
         ingestionPolicy: "exclude",
         type: "TaskCompleted",
-        payload: { summary: PASSED_ON.untouched },
+        payload: { summary: PASSED_ON[work] },
       },
       "completed",
     );
@@ -12961,7 +12966,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * Ends a phone call if its assistant wants nothing else, and only while the operator, who else does
-   * that, is busy. Returns whether there is nothing left to do for the request.
+   * that, is busy. Returns whether it did.
    */
   const endsCall = async (
     { voiceSessionId, providerSessionId, providerCallId }: FunctionCall,
@@ -12971,10 +12976,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const dialogue = phoneHandoffDialogue(instruction);
     const usage = usageForLeg(voiceSessionId, providerSessionId);
     if (!dialogue || !(await options.judgeCallEnd?.(dialogue, usage))) return false;
-    if (openAiConnections.get(voiceSessionId) !== connection || connection.state !== "ready")
-      return true;
-    // Whoever called may still wait for something. The assistant decided against that.
-    const args = { reason: "The assistant ended the call", evenIfWaiting: true };
+    // Her goodbye plays out first, and whoever called may answer it. They may still want something.
+    const target = { voiceSessionId, providerSessionId };
+    const unanswered = await options.openAiRealtime?.finishPhoneSpeech?.(target);
+    if (unanswered?.length) return false;
+    // This also refuses if the caller hung up meanwhile.
+    const args = { reason: "The assistant ended the call" };
     const result = await invokePhoneCallToolFor(
       voiceSessionId,
       connection,
@@ -12982,7 +12989,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       args,
       providerCallId,
     );
-    if (isDeniedToolResult(result)) throw new Error("The phone call could not be ended");
+    if (isDeniedToolResult(result)) return false;
+    note("caller.call_ended", { session: voiceSessionId, call: providerCallId });
     return true;
   };
 
@@ -13293,8 +13301,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // There is one operator for everybody. A caller does not wait for other work, which may need the
     // owner first, and hears nothing of it: their request goes to the owner as a message.
     const isCaller = externalPhoneSession && connection.callerNumber !== undefined;
-    if (isCaller && !slot.free && (await endsCall(call, connection, sanitizedDelegateInstruction)))
-      return;
+    const hasEndedCall =
+      isCaller && !slot.free && (await endsCall(call, connection, sanitizedDelegateInstruction));
     const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
       protocolVersion: 1,
       sessionId: call.voiceSessionId,
@@ -13323,7 +13331,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         service.isWithheldTask(holder.sessionId, holder.taskId);
       throw new HeldByApproval(holder.taskId, isElsewhere);
     }
-    const isPassedOn = isCaller && !slot.free;
+    const isPassedOn = hasEndedCall || (isCaller && !slot.free);
     ledger.commitCommand(
       command,
       isPassedOn ? () => [taskAccepted(command)] : decide,
@@ -13352,7 +13360,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     turnLedger?.linkRequest(call, delegatedTaskId, commandId);
     const pending = ledger.taskDispatchForCommand(commandId);
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
-    if (isPassedOn && endPassedOn(pending, "Other work holds the operator")) return;
+    // If the model was wrong about the wish to hang up, the owner still has what the caller said.
+    const became = hasEndedCall ? "call_ended" : "untouched";
+    if (isPassedOn && endPassedOn(pending, "Other work holds the operator", became)) return;
     // The background goes only to the operator: the task stays her words, which the turn and
     // reply judges and the task title read.
     const scenes = connection.scenes?.context();

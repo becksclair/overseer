@@ -403,6 +403,7 @@ async function phoneLine(options: Partial<OperatorRuntimeOptions> = {}) {
   const mac = await work.owner("mac");
   return Object.assign(work, {
     mac,
+    voice,
     /** Somebody calls. Each of their requests brings all that was said until then, as a real call does. */
     async ring(sessionId: string, number = NUMBER) {
       const line = await connect(work.runtime.port!, sessionId, {
@@ -477,6 +478,7 @@ test.each([
   ["is not asked before a restart", "untouched"],
   ["has no thread before a restart", "untouched"],
   ["is asked, and a restart ends it", "unfinished"],
+  ["is asked again when a restart comes", "unfinished"],
 ])("the owner hears what a caller wanted if the provider %s", async (how, work) => {
   const line = await phoneLine();
   const { ledger, owner, requests, follow, restart, keyFile, holdRequests } = line;
@@ -488,15 +490,24 @@ test.each([
   if (how === "fails twice") follow(["fails", "fails"]);
   const isUnsent = how.endsWith("before a restart");
   if (isUnsent) holdRequests();
-  const release = how === "is asked, and a restart ends it" ? line.keepBusy() : undefined;
+  const isAskedAgain = how.startsWith("is asked again");
+  if (isAskedAgain) follow(["fails"]);
+  const release =
+    isAskedAgain || how === "is asked, and a restart ends it" ? line.keepBusy() : undefined;
   const asked = caller.ask(...CALLER);
   await caller.hangUp();
   const state = () =>
     ledger.database.query<{ state: string }, []>("SELECT state FROM task_dispatches").get()?.state;
   if (isUnsent) await until(() => state() === "dispatching");
   if (release) await until(() => requests.length > 0);
+  if (isAskedAgain) {
+    holdRequests();
+    release!();
+    await until(() => ledger.database.query("SELECT 1 FROM operator_followup_sends").get());
+  }
   const whileDown = () => {
     release?.();
+    if (isAskedAgain) follow(["fails", "fails"]);
     if (how.startsWith("has no thread"))
       ledger.database.run(`
         UPDATE operator_thread_bindings SET opencode_session_id = NULL, directory = NULL,
@@ -630,13 +641,35 @@ test("the owner hears what a caller added while the work ran, and later only wha
   expect(later.split("\n\n").at(-1)).toBe("> Caller: Before Friday, please.");
 });
 
+test("the owner hears what a caller added as the daemon stopped", async () => {
+  const line = await phoneLine();
+  const caller = await line.ring("caller");
+  const free = line.keepBusy();
+  await caller.ask(...CALLER);
+  await until(() => line.requests.length === 1);
+  line.holdRequests();
+  void caller.add("Caller: Before Friday, please.");
+  const added = () =>
+    line.ledger.database.query<{ state: string }, []>("SELECT state FROM delegation_steers").get();
+  await until(() => added()?.state === "dispatching");
+  await line.restart(free);
+  await caller.ended();
+  const messages = await line.chat();
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toContain("stopped before it was finished.");
+  expect(messages[0]).toContain("> Caller: Before Friday, please.");
+});
+
 /** The kinds of sources that something names. */
 const named = (sources?: Sources) =>
   (sources as readonly { kind: string }[]).map(({ kind }) => kind).toSorted();
 
 test.each([
   ["its first words", []],
-  ["what the assistant may have told them", ["calendar", "mail", "notes", "web", "whatsapp"]],
+  [
+    "what the assistant may have told them",
+    ["calendar", "mail", "memory", "notes", "web", "whatsapp"],
+  ],
 ])("a message with %s names what it can draw on, and so does the news of it", async (_, kinds) => {
   const line = await phoneLine();
   const { database } = line.ledger;
@@ -679,34 +712,76 @@ async function busyLine(judgeCallEnd: OperatorRuntimeOptions["judgeCallEnd"], en
 describe("a call that its assistant wants to end while other work runs", () => {
   const GOODBYE = ["Caller: You have won a boat.", "Assistant: No, thank you. Goodbye."];
 
-  test("ends at once, and the owner gets no message", async () => {
+  test("ends after her goodbye, and the owner has what the caller said", async () => {
+    const noted: unknown[] = [];
+    onCleanup(
+      addDiagnosticSink({
+        record: (type, fields) => void (type === "caller.call_ended" && noted.push(fields)),
+        protect() {},
+      }),
+    );
     const judged: string[] = [];
     const line = await busyLine(async (dialogue) => judged.push(dialogue) > 0);
+    let hasPlayed = false;
+    line.voice.finishPhoneSpeech = async () => {
+      expect(line.ended).toEqual([]);
+      hasPlayed = true;
+      return undefined;
+    };
     await line.caller.ask(...GOODBYE);
     expect(judged).toEqual([GOODBYE.join("\n")]);
+    expect(hasPlayed).toBe(true);
     expect(line.ended).toEqual(["caller"]);
-    expect(await line.chat()).toEqual([]);
-    expect(line.caller.heard()).not.toContain("passed on");
+    const [message, ...others] = await line.chat();
+    expect(others).toEqual([]);
+    expect(message).toContain("The assistant ended the call, and nobody has worked on it.");
+    expect(message).toContain("> Caller: You have won a boat.");
+    expect(noted).toEqual([{ session: "caller", call: expect.any(String) }]);
   });
 
-  test("goes on if that is not all, and its assistant hears that it has not ended", async () => {
-    const line = await busyLine(async () => false);
+  test("ends without another message if the caller said nothing more", async () => {
+    let isOver = false;
+    const line = await busyLine(async () => isOver);
     await line.caller.ask(...CALLER);
-    await line.caller.ended();
-    expect(line.ended).toEqual([]);
-    expect(await line.chat()).toHaveLength(1);
-    expect(line.caller.heard()).toContain("the call has not ended");
+    const messages = await line.chat();
+    expect(messages).toHaveLength(1);
+    isOver = true;
+    await line.caller.ask("Assistant: The owner has it. Goodbye.");
+    expect(line.ended).toEqual(["caller"]);
+    expect(await line.chat()).toEqual(messages);
   });
 
-  test("is not taken for ended if hanging up fails", async () => {
-    const line = await busyLine(
-      async () => true,
-      () => {
-        throw new Error("The line does not answer");
-      },
-    );
-    await expect(line.caller.ask(...GOODBYE)).rejects.toThrow("could not be ended");
-    expect(await line.chat()).toEqual([]);
+  test.each(["is more to do", "is more that the caller wants", "is no way to hang up"])(
+    "goes on if there %s, and its assistant hears that it has not ended",
+    async (why) => {
+      const line = await busyLine(
+        async () => why !== "is more to do",
+        () => {
+          if (why === "is no way to hang up") throw new Error("The line does not answer");
+        },
+      );
+      if (why === "is more that the caller wants")
+        line.voice.finishPhoneSpeech = async () => ["Caller: Wait, one more thing."];
+      await line.caller.ask(...CALLER);
+      await line.caller.ended();
+      expect(line.ended).toEqual([]);
+      expect(await line.chat()).toHaveLength(1);
+      expect(line.caller.heard()).toContain("the call has not ended");
+    },
+  );
+
+  test("leaves its message if the caller hangs up during the goodbye", async () => {
+    const line = await busyLine(async () => true);
+    line.voice.finishPhoneSpeech = async () => {
+      await line.caller.hangUp();
+      return undefined;
+    };
+    await line.caller.ask(...CALLER);
+    expect(line.ended).toEqual([]);
+    const messages = await line.chat();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain(MESSAGE);
+    expect(messages[0]).not.toContain("The assistant ended the call");
   });
 
   test("leaves its message even if the caller hangs up meanwhile", async () => {
