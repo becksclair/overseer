@@ -85,12 +85,13 @@ test("a request that sent a message before it failed asks the owner to check fir
   expect(work.notes).toEqual(["send_message The kettle is here"]);
 });
 
-test("a worker's call that was cut off before its answer was recorded asks to check first", async () => {
+test.each([
+  ["was at its job", "Note the kettle"],
+  ["had filed its result", "Filed the kettle"],
+])("a call cut off before its answer, by a worker that %s, asks to check first", async (_, job) => {
   const { work, type, end } = await onTheMac();
   work.holdAnswers();
-  work.follow([
-    ["spawn_agent", { task_name: "Note", message: "Note the kettle", plugins: ["messenger"] }],
-  ]);
+  work.follow([["spawn_agent", { task_name: "Note", message: job, plugins: ["messenger"] }]]);
   type("note", "Note that the kettle is here");
   await until(() => work.notes.length > 0);
 
@@ -101,7 +102,7 @@ test("a worker's call that was cut off before its answer was recorded asks to ch
     type: "TaskFailed",
     payload: { sendAgain: "check-first" },
   });
-  expect(work.notes).toEqual(["remember Note the kettle"]);
+  expect(work.notes).toEqual([`remember ${job}`]);
 });
 
 test("deleting the part with the second attempt does not let the first be sent once more", async () => {

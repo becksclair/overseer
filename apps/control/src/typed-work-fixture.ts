@@ -95,7 +95,16 @@ export async function startTypedWork(
       ...call.media,
       data_base64: (given.includes("original") ? original : (photo ?? original))?.[0],
     };
-    const tool = { Note: "remember", Post: "post", Look: "look" }[given.split(" ", 1)[0]!];
+    // This one files its result first and acts afterwards.
+    if (given.startsWith("Filed "))
+      await (tools as OperatorToolBinding).invoke(
+        "report_result",
+        { outcome: "unknown", decision: "Noting it", uncertain: "Whether it is kept" },
+        { toolCallId: "report" },
+      );
+    const tool = { Note: "remember", Filed: "remember", Post: "post", Look: "look" }[
+      given.split(" ", 1)[0]!
+    ];
     const code = tool
       ? `return await tools.messenger.${tool}(${JSON.stringify({ text: given })});`
       : `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;

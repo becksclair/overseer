@@ -25,6 +25,7 @@ type WorkerRun = {
   isOpen: number;
 };
 type WorkerEvent =
+  | { type: "interrupted"; at: string; detail: unknown }
   | { type: "owner_card"; at: string; detail: WorkerCard }
   | { type: "mcp_call"; at: string; detail: McpCall };
 type McpCall = { plugin: string; tool: string; isError: boolean; mayChange?: boolean };
@@ -47,8 +48,8 @@ function doneByWorkers(
     stated: [] as string[],
     /** What the workers that are still at it drew on. */
     atWork: [] as Sources[],
-    /** Whether a turn of one has no end on record, so a call of it may have gone out unrecorded. */
-    hasOpenRun: false,
+    /** Whether one is at a turn or was cut off in it, so that a call may have gone out unrecorded. */
+    mayHaveUnrecorded: false,
     /** How each card stands, also one that nobody has answered. */
     states: [] as WorkerCard["state"][],
   };
@@ -65,13 +66,14 @@ function doneByWorkers(
     `)
     .all(sessionId, taskId);
   for (const { agentId, startedAt, until, isRunning, isOpen } of runs) {
-    if (isOpen) found.hasOpenRun = true;
+    if (isOpen) found.mayHaveUnrecorded = true;
     if (isRunning) found.atWork.push(helperWorkSources(database, sessionId, agentId));
     const events = database
       .query<{ type: string; at: string; detail: string }, [string, string]>(`
         SELECT event_type AS type, created_at AS at, detail_json AS detail
         FROM brain_subagent_events
-        WHERE agent_id = ? AND event_type IN ('owner_card', 'mcp_call') AND created_at >= ?
+        WHERE agent_id = ? AND event_type IN ('owner_card', 'mcp_call', 'interrupted')
+          AND created_at >= ?
         ORDER BY seq
       `)
       .all(agentId, startedAt)
@@ -81,6 +83,11 @@ function doneByWorkers(
     const asked: string[] = [];
     for (const { type, at, detail } of events) {
       const isInRun = until === null || at < until;
+      if (type === "interrupted") {
+        // Also after it had filed its result, which ends the turn on record.
+        if (isInRun) found.mayHaveUnrecorded = true;
+        continue;
+      }
       const tool = `the ${quotedLabel(detail.plugin)} action ${quotedLabel(detail.tool)}`;
       if (type === "owner_card") {
         if (!isInRun && !cards.has(detail.id)) continue;
@@ -349,7 +356,7 @@ export function mayHaveActed(database: Database, sessionId: string, taskId: stri
   ];
   return (
     // A call is written down only once it has answered.
-    workers.hasOpenRun ||
+    workers.mayHaveUnrecorded ||
     workers.calls.length > 0 ||
     workers.states.some((state) => !NEVER_CAME.has(state)) ||
     cards.some(({ state }) => !NEVER_CAME.has(state)) ||
