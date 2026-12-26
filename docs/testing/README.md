@@ -48,7 +48,7 @@ What she says without a call, such as a tip before a lunch, has [scenes of its o
 
 ## Claims about papers
 
-`bun scripts/paper-claims-eval.ts` asks the typed chat's Brain about 40 invented papers, one message with the file attached each, and has another model check everything an answer claims, asked for or not. It reports the answers that claim something wrong, the useful remarks beyond the question, and reply times. `--chat` times ordinary messages. It needs the Fireworks key file, costs a few cents and places no call.
+`bun scripts/paper-claims-eval.ts` asks the typed chat's Brain about 40 invented papers, one message with the file attached each, and has another model check everything an answer claims, asked for or not. It reports the answers that claim something wrong, the useful remarks beyond the question, and reply times. `--chat` times ordinary messages. It needs the Fireworks key file for her answers and the OpenAI key for the judge, and places no call. Its model calls are noted with what the test calls cost (`bun run voice:spend`), and `--limit` (2 dollars unless given) is the most it spends before it starts no new one.
 
 One run draws one answer for each paper, so compare a change with `--runs 5` or more. Try a change on `--group tuning` alone, and count on `--group held` once it is final. It asks Fireworks for the Ultrafast router, as the daemon does; `--tier priority` asks as a rehearsal's lab does. Read a sample of what the judge called wrong before trusting a count.
 

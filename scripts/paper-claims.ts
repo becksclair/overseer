@@ -4,13 +4,8 @@
  * and sums itself. Used by `paper-claims-eval.ts` and by the paperwork scene.
  */
 
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { fireworksKeyReader } from "../packages/brain-operator/src/index.ts";
 import type { AwarenessCheck } from "./live-awareness-checks.ts";
-
-/** Not the model that answers. It read the same claims the same way on repeated tries. */
-export const CLAIM_JUDGE_MODEL = "accounts/fireworks/models/kimi-k3";
+import { askModel, REHEARSAL_MODEL } from "./voice-rehearsal.ts";
 
 export type Claim = {
   claim: string;
@@ -60,15 +55,6 @@ const SCHEMA = object({
   remarks: { type: "array", items: object({ remark: text, useful: flag }) },
 });
 
-export const claimKeyFile = () =>
-  process.env.OVERSEER_FIREWORKS_KEY_FILE || join(homedir(), ".overseer", "fireworks.key");
-
-export async function claimJudgeKey() {
-  const key = await fireworksKeyReader(claimKeyFile())();
-  if (!key) throw new Error("The claim judge needs the Fireworks key file");
-  return key;
-}
-
 /** What the answers to each message claimed that the papers do not bear out, asked for or not. */
 export function claimCheck(
   verdicts: readonly (ClaimsVerdict & { turn: number })[],
@@ -85,48 +71,24 @@ export function claimCheck(
   };
 }
 
+/** `apiKey` is an OpenAI key. What the judging cost is added to `spent`. */
 export async function judgeClaims(
   apiKey: string,
   { today, paper, said, answer }: PaperAnswer,
-  send: (url: string, init: RequestInit) => Promise<Response> = fetch,
+  spent: { usd: number },
 ): Promise<ClaimsVerdict> {
-  const request = {
-    method: "POST",
-    headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-    body: JSON.stringify({
-      model: CLAIM_JUDGE_MODEL,
-      reasoning_effort: "low",
-      max_tokens: 8_000,
-      response_format: {
-        type: "json_schema",
-        json_schema: { name: "claims", strict: true, schema: SCHEMA },
-      },
-      messages: [
-        { role: "system", content: JUDGE },
-        {
-          role: "user",
-          content: `Today: ${today}\n\nPaper:\n${paper}\n\nThe owner said: ${said}\n\nAnswer:\n${answer}`,
-        },
-      ],
-    }),
-  };
-  for (let attempt = 1; ; attempt++) {
-    const response = await send("https://api.fireworks.ai/inference/v1/chat/completions", {
-      ...request,
-      signal: AbortSignal.timeout(120_000),
-    });
-    // The provider refuses some requests in short bursts.
-    if ((response.status === 429 || response.status >= 500) && attempt < 3) {
-      await Bun.sleep(2_000 * attempt);
-      continue;
-    }
-    if (!response.ok) throw new Error(`The claim judge answered HTTP ${response.status}`);
-    const { choices } = (await response.json()) as {
-      choices: { finish_reason: string; message: { content: string } }[];
-    };
-    const [choice] = choices;
-    if (choice?.finish_reason !== "stop")
-      throw new Error(`The claim judge did not finish: ${choice?.finish_reason}`);
-    return JSON.parse(choice.message.content) as ClaimsVerdict;
-  }
+  const verdict = await askModel(
+    apiKey,
+    REHEARSAL_MODEL,
+    {
+      instructions: JUDGE,
+      input: `Today: ${today}\n\nPaper:\n${paper}\n\nThe owner said: ${said}\n\nAnswer:\n${answer}`,
+      format: { type: "json_schema", name: "claims", strict: true, schema: SCHEMA },
+      maxOutputTokens: 8_000,
+      timeoutMs: 120_000,
+    },
+    spent,
+  );
+  if (!verdict) throw new Error("The claim judge gave no verdict");
+  return JSON.parse(verdict) as ClaimsVerdict;
 }

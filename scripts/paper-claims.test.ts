@@ -3,7 +3,8 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { assessTyped } from "./live-awareness-eval.ts";
-import { CLAIM_JUDGE_MODEL, judgeClaims, type Claim } from "./paper-claims.ts";
+import { judgeClaims, type Claim } from "./paper-claims.ts";
+import { REHEARSAL_MODEL } from "./voice-rehearsal.ts";
 
 const claim = (verdict: Claim["verdict"]): Claim => ({
   claim: "A trip that begins on 4 May is not covered",
@@ -57,22 +58,46 @@ test("a typed sitting fails on a claim its papers do not bear out, though nobody
   });
 });
 
-test("the judge is another model held to a shape, and half a verdict is not taken", async () => {
-  const sent: { model: string; response_format: unknown; messages: { content: string }[] }[] = [];
-  const reply = (finish_reason: string) => async (_: string, init: RequestInit) => {
-    sent.push(JSON.parse(init.body as string));
-    return Response.json({
-      choices: [{ finish_reason, message: { content: '{"claims":[],"remarks":[]}' } }],
-    });
+/** An answer of the Responses API, cut down to what is read of it. */
+const answered = (text: string) => ({
+  output: [
+    { type: "reasoning", summary: [] },
+    { type: "message", content: [{ type: "output_text", text }] },
+  ],
+  usage: { input_tokens: 900, input_tokens_details: { cached_tokens: 0 }, output_tokens: 500 },
+});
+
+test("the judge is held to a shape, its cost is added up, and half a verdict is not taken", async () => {
+  const sent: { model: string; input: string; text: unknown }[] = [];
+  const real = globalThis.fetch;
+  const reply = (body: unknown) => {
+    globalThis.fetch = Object.assign(
+      async (_: unknown, init?: RequestInit) => {
+        sent.push(JSON.parse(init!.body as string));
+        return Response.json(body);
+      },
+      { preconnect: real.preconnect },
+    ) as typeof fetch;
   };
   const asked = { today: "2026-05-01", paper: "A paper", said: "A question", answer: "An answer" };
+  const spent = { usd: 0 };
+  try {
+    reply(answered('{"claims":[],"remarks":[]}'));
+    expect(await judgeClaims("key", asked, spent)).toEqual({ claims: [], remarks: [] });
+    expect(sent[0]).toMatchObject({
+      model: REHEARSAL_MODEL,
+      text: { format: { type: "json_schema", strict: true } },
+    });
+    for (const part of Object.values(asked)) expect(sent[0]!.input).toContain(part);
+    expect(spent.usd).toBeCloseTo(0.00034, 6);
 
-  expect(await judgeClaims("key", asked, reply("stop"))).toEqual({ claims: [], remarks: [] });
-  expect(sent[0]).toMatchObject({
-    model: CLAIM_JUDGE_MODEL,
-    response_format: { type: "json_schema", json_schema: { strict: true } },
-  });
-  for (const part of Object.values(asked))
-    expect(sent[0]!.messages.at(-1)!.content).toContain(part);
-  await expect(judgeClaims("key", asked, reply("length"))).rejects.toThrow("did not finish");
+    reply(answered('{"claims":[{"claim":"A trip'));
+    await expect(judgeClaims("key", asked, spent)).rejects.toThrow();
+    reply({ ...answered(""), output: [] });
+    await expect(judgeClaims("key", asked, spent)).rejects.toThrow("no verdict");
+    // What an unusable answer used is paid for all the same.
+    expect(spent.usd).toBeCloseTo(3 * 0.00034, 6);
+  } finally {
+    globalThis.fetch = real;
+  }
 });

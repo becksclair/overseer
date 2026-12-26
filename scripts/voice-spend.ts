@@ -1,5 +1,5 @@
 /**
- * What test calls cost on this machine.
+ * What test calls and their judges cost on this machine.
  *
  *   bun scripts/voice-spend.ts                    the last seven days by harness
  *   bun scripts/voice-spend.ts --by thread        or by thread, branch or purpose
@@ -8,6 +8,9 @@
  * Agents place calls from worktrees that are gone afterwards, so the record lives outside them. A
  * call is noted with an estimate before it dials, and a run that dies keeps that estimate.
  * `OVERSEER_VOICE_PURPOSE` says what a run is for, e.g. "final proof of the new wording".
+ *
+ * Model calls outside a voice call, such as judges and probes, are noted through `meterCalls`,
+ * which can also hold everything run for one purpose to a limit.
  */
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
@@ -87,7 +90,8 @@ export type CallCost = { usd: number; seconds: number; openaiUsd?: number; other
 export type CallNote = { settle(actual: CallCost): void };
 
 export function noteCall(
-  call: { harness?: string; line: CallLine; usd: number },
+  /** `text` is a script's model calls with no voice call around them. */
+  call: { harness?: string; line: CallLine | "text"; usd: number },
   { path = defaultPath(), now = new Date(), env = process.env } = {},
 ): CallNote {
   const id = crypto.randomUUID();
@@ -132,6 +136,69 @@ export function noteCall(
 
 const VOICES = "coalesce(usd, reserved_usd)";
 const TOTAL = `(${VOICES} + coalesce(openai_usd, 0) + coalesce(other_usd, 0))`;
+
+/** Everything noted for one purpose, with the estimates of calls still running. */
+function spentFor(purpose: string, path: string) {
+  using database = openRecord(path);
+  return database
+    .query<{ usd: number }, [string]>(
+      `SELECT coalesce(sum(${TOTAL}), 0) AS usd FROM calls WHERE purpose = ?`,
+    )
+    .get(purpose)!.usd;
+}
+
+/**
+ * Notes a script's model calls as their answers report what they used. With a limit, `refusal` says
+ * why no further call may start once the purpose has spent it, or this run alone without a purpose.
+ * A call already under way is not cut off.
+ */
+export function meterCalls({
+  limitUsd,
+  harness,
+  path = defaultPath(),
+  env = process.env,
+}: {
+  limitUsd?: number;
+  harness?: string;
+  path?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}) {
+  if (limitUsd !== undefined && !(limitUsd >= 0)) throw new Error("A limit is a sum in dollars");
+  const spent = { openaiUsd: 0, otherUsd: 0 };
+  let note: CallNote | undefined;
+  const meter = {
+    get usd() {
+      return spent.openaiUsd + spent.otherUsd;
+    },
+    add(provider: string, usd: number) {
+      note ??= noteCall({ harness, line: "text", usd: 0 }, { path, env });
+      spent[provider === "openai" ? "openaiUsd" : "otherUsd"] += usd;
+      note.settle({ usd: 0, seconds: 0, ...spent });
+    },
+    refusal() {
+      if (limitUsd === undefined) return;
+      const purpose = env.OVERSEER_VOICE_PURPOSE;
+      const used = purpose ? spentFor(purpose, path) : meter.usd;
+      if (used < limitUsd) return;
+      const of = purpose ? `for "${purpose}"` : "by this run";
+      return `$${used.toFixed(3)} is spent ${of}, at or over the $${limitUsd.toFixed(2)} limit, so no further call starts`;
+    },
+    allow() {
+      const refused = meter.refusal();
+      if (refused) throw new Error(refused);
+    },
+    /** What `askModel` adds its cost to. */
+    openai: {
+      get usd() {
+        return spent.openaiUsd;
+      },
+      set usd(total: number) {
+        meter.add("openai", total - spent.openaiUsd);
+      },
+    },
+  };
+  return meter;
+}
 
 export const GROUPS = ["harness", "thread", "branch", "purpose"] as const;
 export type Group = (typeof GROUPS)[number];

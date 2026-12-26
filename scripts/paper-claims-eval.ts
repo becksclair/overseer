@@ -1,17 +1,24 @@
 /**
  * Counts, with the Brain that answers the owner's typed chat and no daemon, how often an answer
  * about a paper claims something the paper does not bear out, and how much it volunteers that is
- * useful. Each case is one message with the paper attached. Costs a few cents a run.
+ * useful. Each case is one message with the paper attached.
+ *
+ * Every model call is noted with the test calls (`voice-spend.ts`). Once `--limit` dollars are
+ * spent, 2 unless given, no further call starts.
  *
  * Usage: bun scripts/paper-claims-eval.ts [--group tuning|held] [--only id,id] [--runs 1]
  *        [--tier ultrafast|priority] [--effort low] [--chat] [--out answers.jsonl] [--verbose]
+ *        [--limit 2]
  */
 import { Database } from "bun:sqlite";
 import { appendFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { chromium, type Browser } from "playwright-core";
 import { brainChatPrompt, BRAIN_PROJECT_ID } from "../apps/control/src/operator-drivers.ts";
 import { StandingInstructionStore } from "../apps/control/src/standing-instructions.ts";
+import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import {
   BrainOperatorManager,
   FOREGROUND_MODEL,
@@ -20,8 +27,10 @@ import {
 } from "../packages/brain-operator/src/index.ts";
 import { isBrainSpeed, type BrainSpeed } from "../packages/operator-contract/src/index.ts";
 import { drawPaper, type Paper } from "./live-awareness-papers.ts";
-import { claimJudgeKey, claimKeyFile, judgeClaims, type ClaimsVerdict } from "./paper-claims.ts";
+import { judgeClaims, type ClaimsVerdict } from "./paper-claims.ts";
 import { PAPER_CASES, TODAY, type PaperCase } from "./paper-claims-set.ts";
+import { projectOpenAiKey } from "./project-env.ts";
+import { meterCalls } from "./voice-spend.ts";
 
 const escaped = (line: string) =>
   line.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -64,11 +73,13 @@ function chatBrain({
   keyFile,
   effort,
   tier,
+  onSpend,
 }: {
   keyFile: string;
   effort: string;
   /** The daemon's default is Ultrafast. A rehearsal's lab asks for Priority. */
   tier?: BrainSpeed;
+  onSpend: (provider: string, usd: number) => void;
 }) {
   const rules = new Database(":memory:");
   StandingInstructionStore.migrate(rules);
@@ -80,7 +91,10 @@ function chatBrain({
     chatSystemPrompt: () => brainChatPrompt(undefined, true, true, false),
     fireworksKeyFile: keyFile,
     speed: () => tier,
-    onUsage: (event) => usage.push(event),
+    onUsage: (event) => {
+      usage.push(event);
+      onSpend(event.provider, priceLlmUsage(event).costUsd);
+    },
   });
   let threads = 0;
 
@@ -189,17 +203,29 @@ async function main() {
       chat: { type: "boolean" },
       out: { type: "string" },
       verbose: { type: "boolean" },
+      limit: { type: "string", default: "2" },
     },
   });
-  const keyFile = claimKeyFile();
-  const key = await claimJudgeKey();
+  const keyFile =
+    process.env.OVERSEER_FIREWORKS_KEY_FILE || join(homedir(), ".overseer", "fireworks.key");
+  const key = projectOpenAiKey();
+  if (!key) throw new Error("OPENAI_API_KEY is needed for the judge");
   if (!isBrainSpeed(values.tier)) throw new Error("--tier is ultrafast or priority");
-  const brain = chatBrain({ keyFile, effort: values.effort, tier: values.tier });
+  const meter = meterCalls({ limitUsd: Number(values.limit) });
+  const brain = chatBrain({
+    keyFile,
+    effort: values.effort,
+    tier: values.tier,
+    onSpend: meter.add,
+  });
 
   if (values.chat) {
     const times: number[] = [];
     for (let run = 0; run < Number(values.runs); run++)
-      for (const said of CHAT) times.push((await brain.ask({ said })).ms);
+      for (const said of CHAT) {
+        meter.allow();
+        times.push((await brain.ask({ said })).ms);
+      }
     console.log(
       `ordinary chat, effort ${values.effort}: ${times.length} replies, median ${Math.round(quantile(times, 0.5))} ms, p90 ${Math.round(quantile(times, 0.9))} ms`,
     );
@@ -216,19 +242,29 @@ async function main() {
   );
   const work = Array.from({ length: Number(values.runs) }, () => cases).flat();
   let lost = 0;
+  let held = 0;
   const results = await pooled(work, 12, async (paper) => {
+    if (meter.refusal()) return void held++;
     try {
       const file = await attachment(browser, paper);
       const answered = await brain.ask({ said: paper.ask, file });
-      const verdict: ClaimsVerdict = await judgeClaims(key, {
-        today: TODAY.date,
-        paper: paper.paper.join("\n"),
-        said: paper.ask,
-        answer: answered.answer,
-      });
-      const row = { id: paper.id, group: paper.group, ...answered, ...verdict };
-      if (values.out) await appendFile(values.out, JSON.stringify(row) + "\n");
-      return row;
+      const verdict: ClaimsVerdict | undefined = meter.refusal()
+        ? undefined
+        : await judgeClaims(
+            key,
+            {
+              today: TODAY.date,
+              paper: paper.paper.join("\n"),
+              said: paper.ask,
+              answer: answered.answer,
+            },
+            meter.openai,
+          );
+      const row = { id: paper.id, group: paper.group, ...answered };
+      // An answer the limit left unjudged is kept too. It was paid for.
+      if (values.out) await appendFile(values.out, JSON.stringify({ ...row, ...verdict }) + "\n");
+      if (!verdict) return void held++;
+      return { ...row, ...verdict };
     } catch (error) {
       lost++;
       console.error(`${paper.id}: ${error instanceof Error ? error.message : String(error)}`);
@@ -259,6 +295,8 @@ async function main() {
       for (const { verdict, asked, claim, why } of row.claims)
         if (verdict === "wrong")
           console.log(`  ${row.id}${asked ? "" : " (volunteered)"}: ${claim} — ${why}`);
+  console.log(`$${meter.usd.toFixed(3)} for the model calls`);
+  if (held) throw new Error(`${meter.refusal()}. ${held} questions are not in these counts`);
   if (lost) throw new Error(`${lost} answers were lost, so these counts are not complete`);
   process.exit(0);
 }

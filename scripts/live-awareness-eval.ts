@@ -7,6 +7,10 @@
  *   bun scripts/live-awareness-eval.ts --persona sky --suite --line live
  *   bun scripts/live-awareness-eval.ts --scenario asks-to-check --line live --speech-eagerness medium
  *   bun scripts/live-awareness-eval.ts --recheck <run>/private
+ *   bun scripts/live-awareness-eval.ts --scenario ten-jobs --limit 2
+ *
+ * `--limit` is in dollars, for everything run for one `OVERSEER_VOICE_PURPOSE` (`voice-spend.ts`):
+ * once that much is noted, no further conversation or grading starts.
  *
  * A call is rehearsed unless `--line live` is given: text models find the words for both sides over
  * a local line (`voice-rehearsal.ts`). That settles what reached her and what the system did. Only a
@@ -45,6 +49,7 @@ import { createHash } from "node:crypto";
 import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { Database } from "bun:sqlite";
 import {
   openAiSpeechEagernessSchema,
   type EventEnvelope,
@@ -75,7 +80,7 @@ import { callerLines, readCaller, type CallerSlip } from "./live-awareness-calle
 import { failedSends } from "./failed-send.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import { nextZoneAt, openLab, zoneAt, type Lab, type LabCall } from "./live-awareness-lab.ts";
-import { claimCheck, claimJudgeKey, judgeClaims } from "./paper-claims.ts";
+import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
   readAnswers,
   readingChecks,
@@ -99,13 +104,14 @@ import {
   analyzeRecording,
   FEMALE_PARTNER_VOICES,
   mixToMono,
+  paidExtras,
   readBrainEvidence,
   until,
 } from "./voice-selftest.ts";
 import { openAttachmentsTool } from "../packages/operator-contract/src/index.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { createReader, RehearsalLine, rehearsalUsd } from "./voice-rehearsal.ts";
-import { liveUsd, noteCall, type CallLine } from "./voice-spend.ts";
+import { liveUsd, meterCalls, noteCall, type CallLine } from "./voice-spend.ts";
 import { afterOpening, fits, saidOn, takeFrom, type CallTake, type Turn } from "./voice-takes.ts";
 import { conversation, format } from "./voice-transcript.ts";
 
@@ -438,24 +444,28 @@ async function claimsAbout(
   folder: string,
   { turns }: TypedRecord,
   replies: readonly (readonly { text: string }[])[],
+  spent: { usd: number },
 ) {
-  const verdicts = await readOnce(join(folder, "claims.json"), async () => {
-    const key = await claimJudgeKey();
-    return Promise.all(
+  const verdicts = await readOnce(join(folder, "claims.json"), () =>
+    Promise.all(
       turns.map(async ({ text, askedAt }, index) => ({
         turn: index + 1,
-        ...(await judgeClaims(key, {
-          today: dayOf(askedAt),
-          paper: turns
-            .slice(0, index + 1)
-            .flatMap(({ papers }) => papers ?? [])
-            .join("\n\n"),
-          said: text,
-          answer: replies[index]!.map((reply) => reply.text).join("\n\n"),
-        })),
+        ...(await judgeClaims(
+          readingKey(),
+          {
+            today: dayOf(askedAt),
+            paper: turns
+              .slice(0, index + 1)
+              .flatMap(({ papers }) => papers ?? [])
+              .join("\n\n"),
+            said: text,
+            answer: replies[index]!.map((reply) => reply.text).join("\n\n"),
+          },
+          spent,
+        )),
       })),
-    );
-  });
+    ),
+  );
   return claimCheck(verdicts);
 }
 
@@ -579,7 +589,7 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
       detail: fault ?? leaves.map(({ about, at }) => `${about} at ${at}`).join(", "),
     });
   }
-  if (record.grading.claims) checks.push(await claimsAbout(folder, record, replies));
+  if (record.grading.claims) checks.push(await claimsAbout(folder, record, replies, spent));
   const unanswered = record.turns.flatMap(({ outcome }, index) =>
     outcome === "TaskCompleted" && replies[index]!.length ? [] : `${index + 1}: ${outcome}`,
   );
@@ -808,12 +818,14 @@ async function run(
     line,
     fresh,
     speechEagerness,
+    limit,
   }: {
     personaId: PersonaId;
     root: string;
     line: CallLine;
     fresh: boolean;
     speechEagerness: OpenAiSpeechEagerness | undefined;
+    limit: ReturnType<typeof meterCalls>;
   },
 ) {
   const language = languages[personaId];
@@ -867,6 +879,22 @@ async function run(
   const taken: CallTake[] = [];
   let seconds = 0;
   let closed = false;
+  // Her own model's calls, which neither voice's price covers.
+  const extras = paidExtras();
+  const settle = () => note.settle({ usd: cost(seconds), seconds, ...extras.spent });
+  /** Her calls are read from the lab's ledger first, which goes with the lab. */
+  const closeLab = async () => {
+    closed = true;
+    try {
+      using ledger = new Database(join(lab.home, "ledger.sqlite"), { readonly: true });
+      ledger.run("PRAGMA busy_timeout = 5000");
+      extras.addLedger(ledger);
+    } catch (error) {
+      console.error("  Her own model's calls are not in the spend:", error);
+    } finally {
+      await lab.close();
+    }
+  };
   try {
     if (scenario.typed) {
       typed = join(evidence, "typed", "private");
@@ -980,26 +1008,27 @@ async function run(
         );
       calls.push(folder);
     }
-    // A live run that failed on the way keeps its estimate: how long it was billed is unknown.
-    if (!reader) note.settle({ usd: cost(seconds), seconds });
     if (taken.length)
       await writeFile(join(shared, "take.json"), JSON.stringify(taken, null, 2) + "\n");
     const brain = await readBrainEvidence(lab.home, join(lab.home, "ledger.sqlite"));
     await writeFile(join(shared, "brain.json"), JSON.stringify(brain, null, 2));
     // The log is complete only after the daemon has stopped.
-    await lab.close();
-    closed = true;
+    await closeLab();
+    // A live run that failed on the way keeps its estimate: how long it was billed is unknown.
+    settle();
+    // What follows asks models too. The records are written, so `--recheck` can grade them later.
+    limit.allow();
     const reports = [];
     if (typed) reports.push(await assessTyped(typed, reader?.spent));
     for (const folder of calls) reports.push(await assess(folder, reader?.spent));
     return reports;
   } finally {
-    if (!closed) await lab.close();
+    if (!closed) await closeLab();
     await rehearsal?.close();
-    const usd = cost(seconds);
-    if (reader) note.settle({ usd, seconds });
+    // By now the readers of the records have added what they cost.
+    if (reader) settle();
     console.log(
-      `  ${line}: ${Math.round(seconds)} s on the line, $${usd.toFixed(3)} for both voices`,
+      `  ${line}: ${Math.round(seconds)} s on the line, $${cost(seconds).toFixed(3)} for both voices`,
     );
   }
 }
@@ -1017,16 +1046,23 @@ if (import.meta.main) {
       "speech-eagerness": { type: "string" },
       list: { type: "boolean" },
       recheck: { type: "string" },
+      limit: { type: "string" },
     },
   });
   if (values.list) {
     console.log(Object.keys(scenarios).join("\n"));
     process.exit();
   }
+  if (values.limit !== undefined && !process.env.OVERSEER_VOICE_PURPOSE)
+    throw new Error("--limit is for everything run for one OVERSEER_VOICE_PURPOSE, so set it");
+  const meter = meterCalls({
+    limitUsd: values.limit === undefined ? undefined : Number(values.limit),
+  });
   if (values.recheck) {
+    meter.allow();
     const folder = resolve(values.recheck);
     const typed = await Bun.file(join(folder, "typed.json")).exists();
-    process.exit(await (typed ? assessTyped : assess)(folder));
+    process.exit(await (typed ? assessTyped : assess)(folder, meter.openai));
   }
   const personas = values.persona as PersonaId[];
   if (!personas.every((id) => languages[id])) throw new Error("--persona takes sky or marta");
@@ -1046,7 +1082,8 @@ if (import.meta.main) {
   if (!Object.keys(chosen).length) throw new Error("Choose --suite, --scenario or --file");
   const codes: number[] = [];
   for (const personaId of personas)
-    for (const [id, build] of Object.entries(chosen))
+    for (const [id, build] of Object.entries(chosen)) {
+      meter.allow();
       codes.push(
         ...(await run(id, build, {
           personaId,
@@ -1054,7 +1091,9 @@ if (import.meta.main) {
           line,
           fresh,
           speechEagerness,
+          limit: meter,
         })),
       );
+    }
   process.exit(exitCode(codes));
 }
