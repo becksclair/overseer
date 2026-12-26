@@ -39,19 +39,21 @@ import {
 const projectRoot = resolve(import.meta.dir, "..");
 const probe = join(import.meta.dir, "lab-wall-probe.ts");
 
-// The tools on their own, so that a fault in the wall fails these tests and does not skip them.
+// The tools on their own, so that a fault in the wall fails these tests and does not skip them. CI's
+// job for the wall sets OVERSEER_TEST_REQUIRE_WALL, and there nothing is skipped for a missing tool.
 const canWall =
-  process.platform === "linux" &&
-  process.arch === "x64" &&
-  ["/usr/bin/keyctl", "/usr/bin/pasta", "/usr/sbin/nft", "/usr/bin/bwrap"].every((tool) =>
-    existsSync(tool),
-  ) &&
-  Bun.spawnSync(
-    // prettier-ignore
-    ["/usr/bin/keyctl", "session", "-", "/usr/bin/pasta", "--config-net", "-4", "--quiet", "--no-map-gw", "--host-lo-to-ns-lo",
-      "-t", "none", "-u", "none", "-T", "none", "-U", "none", "--",
-      "/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "/usr/bin/true"],
-  ).success;
+  Boolean(process.env.OVERSEER_TEST_REQUIRE_WALL) ||
+  (process.platform === "linux" &&
+    process.arch === "x64" &&
+    ["/usr/bin/keyctl", "/usr/bin/pasta", "/usr/sbin/nft", "/usr/bin/bwrap"].every((tool) =>
+      existsSync(tool),
+    ) &&
+    Bun.spawnSync(
+      // prettier-ignore
+      ["/usr/bin/keyctl", "session", "-", "/usr/bin/pasta", "--config-net", "-4", "--quiet", "--no-map-gw", "--host-lo-to-ns-lo",
+        "-t", "none", "-u", "none", "-T", "none", "-U", "none", "--",
+        "/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "/usr/bin/true"],
+    ).success);
 
 const made: string[] = [];
 const scratch = async (parent: string, name: string) => {
