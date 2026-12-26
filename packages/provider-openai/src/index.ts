@@ -124,6 +124,7 @@ export {
   type Register,
   type RegisterJudge,
   type ReplyJudge,
+  type ReplyVerdict,
   type TandemPicker,
   type ToolIntentJudge,
   type TurnClassifier,

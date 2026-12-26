@@ -3713,6 +3713,23 @@ describe("Decisions judges", () => {
     expect(errors).toHaveLength(1);
   });
 
+  test("the reply judge tells what waits for the user from what was left out", async () => {
+    const input = {
+      asked: ["Draft a note to Amparo. Send it once I've okayed it."],
+      reply: "Here is the draft. Say the word and it goes.",
+    };
+    const waiting = answering([{ choice: "waiting", confidence: 0.9 }]);
+    expect(await createReplyJudge({ apiKey: "key", fetch: waiting.fetcher })(input)).toBe(
+      "waiting",
+    );
+    const [question] = waiting.bodies[0].questions;
+    expect(question.choices.map(({ value }: { value: string }) => value)).toEqual([
+      "complete",
+      "waiting",
+      "partial",
+    ]);
+  });
+
   test("the reply judge is told what was left to the voice, apart from the reply", async () => {
     const { bodies, fetcher } = answering([{ choice: "complete", confidence: 0.9 }]);
     const judge = createReplyJudge({ apiKey: "key", fetch: fetcher });
