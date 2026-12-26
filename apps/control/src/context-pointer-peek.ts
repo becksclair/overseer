@@ -756,7 +756,10 @@ export function recallVoiceTurns(
     if (query.filter((token) => words.has(token)).length < 2) break;
     chars += text.length;
     if (chars > DEFAULT_PEEK_MAX_CHARS) return [];
-    suffix.push({ pointerId: pointer.pointerId, createdAt: row.createdAt, text });
+    // Words can be recorded after what followed them. They were said before it.
+    const next = suffix.at(-1)?.createdAt;
+    const createdAt = next && next < row.createdAt ? next : row.createdAt;
+    suffix.push({ pointerId: pointer.pointerId, createdAt, text });
     if (missing.some((token) => words.has(token))) through = suffix.length;
   }
   return suffix.slice(0, through).toReversed();

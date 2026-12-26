@@ -119,22 +119,30 @@ test("words that were judged late are found where they were said", async () => {
   const ledger = new Ledger(":memory:");
   try {
     const epoch = ledger.startSessionConnection("chat", "openai", "desktop");
-    const say = (leg: string, startMs: number, text: string) => {
+    const start = Date.now();
+    const at = (ms: number) => new Date(start + ms).toISOString();
+    const say = (leg: string, startMs: number, text: string, recordedMs = startMs) => {
       const turnId = voiceTurnId(leg, "user", startMs);
       ledger.appendEvent("chat", epoch, {
         eventId: turnId,
+        createdAt: at(recordedMs),
         source: "openai",
         type: "UserTurnFinal",
         ingestionPolicy: "eligible",
         payload: { turnId, text },
       });
     };
-    const createdAt = new Date().toISOString();
-    ledger.usage.upsertVoiceUsage({ voiceSessionId: "chat", providerSessionId: "call" });
+    const connect = (providerSessionId: string, ms: number) =>
+      ledger.usage.upsertVoiceUsage({
+        voiceSessionId: "chat",
+        providerSessionId,
+        firstSeenAt: at(ms),
+      });
+    connect("call", 0);
     const original = "The mural paint is in locker lilac.";
     const correction = "For the mural paint, not lilac. Use amber.";
     say("call", 900, correction);
-    say("call", 100, original);
+    say("call", 100, original, 2_000);
     const pointer = {
       parentSessionId: "chat",
       kind: "episode",
@@ -142,8 +150,8 @@ test("words that were judged late are found where they were said", async () => {
       title: "Lighthouse mural",
       summary: "The mural is ready.",
       trust: "owner_memory",
-      createdAt,
-      completedAt: new Date(Date.now() + 1).toISOString(),
+      createdAt: at(0),
+      completedAt: at(3_000),
     } as const;
     const whole = ledger.contextPointers.upsertPointer({ ...pointer, refId: "whole" });
     const call = ledger.contextPointers.upsertPointer({
@@ -158,15 +166,19 @@ test("words that were judged late are found where they were said", async () => {
     }
 
     // The words of the call that asks are compared with what the request took along.
-    ledger.usage.upsertVoiceUsage({ voiceSessionId: "chat", providerSessionId: "next" });
+    connect("next", 4_000);
     const question = "Where is the lighthouse mural paint?";
-    say("next", 900, question);
-    say("next", 100, "Good morning.");
+    say("next", 900, question, 5_000);
+    say("next", 100, "Good morning.", 6_000);
     const found = recallVoiceTurns(ledger.database, ledger.contextPointers, "chat", question, {
       providerSessionId: "next",
       userTurns: ["Good morning.", question],
     });
-    expect(found.map(({ text }) => text)).toEqual([original, correction]);
+    // It was said before the correction, however late it was recorded.
+    expect(found.map(({ text, createdAt }) => ({ text, createdAt }))).toEqual([
+      { text: original, createdAt: at(900) },
+      { text: correction, createdAt: at(900) },
+    ]);
   } finally {
     ledger.close();
   }
