@@ -13,6 +13,7 @@ import {
   endOf,
   type Failure,
   MESSAGE_BYTES,
+  requestsInThread,
   SAID_BYTES,
   STOPPED,
   wasSent,
@@ -114,7 +115,9 @@ export function readFailedRequests(
   });
   const clock = clockIn(timeZone, true);
   const ends = failures.map((failure) => endOf(database, sessionId, failure, false, workersToldOf));
-  const unsent = failures.filter((failure) => !wasSent(failure)).length;
+  const inThread = requestsInThread(database, sessionId);
+  const has = (failure: Failure) => wasSent(failure) && inThread.has(failure.taskId ?? "");
+  const unsent = failures.filter((failure) => !has(failure)).length;
   const limit = Math.min(MESSAGE_BYTES, Math.floor(SAID_BYTES / (unsent || 1)));
   /** When each of these happened, so that the same one is told once. */
   const lines = new Map<string, string[]>();
@@ -122,8 +125,8 @@ export function readFailedRequests(
     const { at, request, askedAt, requestSequence } = failure;
     const words = scrubOwnerPointerText(request, { preserveNewlines: true });
     const left = words.length - NAMED_BY;
-    // The chat keeps the whole of either. Only what never arrived has to be opened to read it.
-    const { text, more } = !wasSent(failure)
+    // The chat keeps the whole of either. Only what the thread does not have has to be opened to read it.
+    const { text, more } = !has(failure)
       ? beginning(words, limit, askedAt)
       : left > 0
         ? { text: words.slice(0, NAMED_BY), more: `${left} more characters` }

@@ -147,7 +147,7 @@ const OWN_BECAME: Partial<typeof BECAME> = {
 };
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
-function ownerCardBrief(card: OwnerCard, isCutOff: boolean): string {
+export function ownerCardBrief(card: OwnerCard, isCutOff: boolean): string {
   const { at, plugin, tool, sendsMessage, to, state } = card;
   const what = sendsMessage
     ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
@@ -320,6 +320,13 @@ export class PluginApprovals {
   cards(sessionId: string, threadGeneration: number): readonly OwnerCard[] {
     const cards = this.#cards.get(sessionId) ?? [];
     return cards.filter((card) => card.threadGeneration === threadGeneration);
+  }
+
+  /** The card that waits for the owner now, if it is for a worker of this task. */
+  waitingFor(sessionId: string, taskId: string): readonly OwnerCard[] {
+    return (this.#cards.get(sessionId) ?? []).filter(
+      (card) => card.taskId === taskId && card.state === "waiting",
+    );
   }
 
   /**

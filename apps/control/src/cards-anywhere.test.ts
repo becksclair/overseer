@@ -835,6 +835,8 @@ describe("a request that ended after its worker had sent a file", () => {
       const early = await tell(table);
       expect(early).toContain("The work ended before you had finished it.");
       expect(early).not.toMatch(SENT);
+      expect(early).toContain("A worker of it is still at work");
+      expect(early.includes("has waited for the owner")).toBe(when === "the card waits");
       if (when === "the call is under way") expect(early).toContain("The call is under way.");
       else desk.approve(card);
       expect(await tell(table, "And now?")).not.toContain("Send this file");

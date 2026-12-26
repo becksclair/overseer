@@ -25,6 +25,7 @@ import {
   readableConversation,
   tableExists,
 } from "./main-conversation.ts";
+import type { OwnerCard } from "./plugin-approvals.ts";
 import { saidPiece } from "./said-reads.ts";
 import {
   eventSources,
@@ -66,6 +67,8 @@ const heardSchema = z.object({
   spans: z.array(z.tuple([z.number().int().nonnegative(), sequenceSchema])),
   /** Events in them that may have to be told again: see `sortWatched`. */
   open: z.array(sequenceSchema).optional(),
+  /** Requests among those whose end was told, while a worker of theirs went on. */
+  ended: z.array(sequenceSchema).optional(),
   /** Those of earlier prompts that this one told, or that nobody can be told any more. */
   settled: z.array(sequenceSchema).optional(),
 });
@@ -83,14 +86,19 @@ export type SaidMark = z.infer<typeof markSchema>;
  * it is missing here, whatever was told before and after it.
  */
 function readMarks(marks: readonly unknown[]) {
-  const heard = new Map<string, { spans: Span[]; open: Set<number> }>();
+  const heard = new Map<string, { spans: Span[]; open: Set<number>; ended: Set<number> }>();
   const settled: [string, number[]][] = [];
   for (const mark of marks)
     for (const [sessionId, next] of Object.entries(markSchema.safeParse(mark).data?.said ?? {})) {
-      const known = heard.get(sessionId) ?? { spans: [], open: new Set() };
+      const known = heard.get(sessionId) ?? {
+        spans: [],
+        open: new Set(),
+        ended: new Set(),
+      };
       heard.set(sessionId, known);
       known.spans.push(...next.spans);
       for (const sequence of next.open ?? []) known.open.add(sequence);
+      for (const sequence of next.ended ?? []) known.ended.add(sequence);
       settled.push([sessionId, next.settled ?? []]);
     }
   for (const [sessionId, sequences] of settled)
@@ -303,10 +311,15 @@ export function endOf(
   failure: Failure,
   isElsewhere = false,
   toldOf?: ReadonlySet<string>,
+  waitingCards?: WaitingCards,
 ): { text: string; sources: Sources; hasCards: boolean } {
   const reason = reasonOf(database, sessionId, failure);
   if (!wasSent(failure)) return { ...reason, hasCards: false };
-  const done = workOnRecord(database, sessionId, failure.taskId, { isElsewhere, toldOf });
+  const done = workOnRecord(database, sessionId, failure.taskId, {
+    isElsewhere,
+    toldOf,
+    waiting: waitingCards?.(sessionId, failure.taskId),
+  });
   return {
     text: [
       failure.code === null
@@ -328,14 +341,14 @@ const withEnds = (
   database: Database,
   entries: readonly Entry[],
   turns: readonly SharedTurn[],
-  tell = fullEnd,
+  tell: TellEnd,
 ) => entries.map((entry, index) => withEnd(database, entry, turns[index]!.event.taskId, tell));
 
 function withEnd(
   database: Database,
   entry: Entry,
   taskId: string | null | undefined,
-  tell: typeof fullEnd,
+  tell: TellEnd,
 ): Entry {
   const state = [STATE_NOTES.failed, STATE_NOTES.stopped].find((note) =>
     entry.note.startsWith(note),
@@ -359,18 +372,25 @@ function withEnd(
   };
 }
 
-/** All that is known of the end of a request, for a thread in another session. */
-function fullEnd(
+type TellEnd = (
   database: Database,
-  { sessionId }: Entry,
+  entry: Entry,
   failure: Failure,
-): { text: string; sources: Sources } {
-  const { text, sources } = endOf(database, sessionId, failure, true);
-  const how = wasSent(failure)
-    ? failure.code !== null && "This request failed."
-    : "This request failed and never reached you.";
-  return { text: [how, text].filter(Boolean).join(" "), sources };
-}
+) => { text: string; sources: Sources };
+
+/** The cards that wait for the owner now, for the workers of a task. */
+export type WaitingCards = (sessionId: string, taskId: string) => readonly OwnerCard[];
+
+/** All that is known of the end of a request, for a thread in another session. */
+const fullEnd =
+  (waitingCards?: WaitingCards): TellEnd =>
+  (database, { sessionId }, failure) => {
+    const { text, sources } = endOf(database, sessionId, failure, true, undefined, waitingCards);
+    const how = wasSent(failure)
+      ? failure.code !== null && "This request failed."
+      : "This request failed and never reached you.";
+    return { text: [how, text].filter(Boolean).join(" "), sources };
+  };
 
 export const isShared = (database: Database) =>
   isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden));
@@ -384,8 +404,8 @@ type Watched = Pick<SharedTurn["event"], "sequence" | "eventId" | "type" | "task
  * What a thread may have to hear of again, however old it is by then. A request without an end may
  * still fail or be cancelled, and more can be done for one that failed while a worker is still at
  * it. A turn of a call that is kept out, or a reply that is not shown, may only be waiting for the
- * verdict that it was not about a screen. Those are `open`. The ones in `told` can be told now, and
- * all others never will be.
+ * verdict that it was not about a screen. Those are `open`, and `ended` has the requests among them
+ * whose end can be told already. The ones in `told` can be told now, and all others never will be.
  */
 function sortWatched(
   database: Database,
@@ -404,7 +424,7 @@ function sortWatched(
       WHERE e.session_id = ? AND ${among} ORDER BY e.sequence
     `)
     .all(sessionId, ...params);
-  const sorted = { open: [] as number[], told: [] as number[] };
+  const sorted = { open: [] as number[], ended: [] as number[], told: [] as number[] };
   if (events.length === 0) return sorted;
   const cleared = readCleared(database, sessionId);
   const isHidden = hiddenReplies(database, sessionId);
@@ -414,10 +434,10 @@ function sortWatched(
     const isRequest = event.type === "TaskAccepted" && event.taskId;
     if (!event.isShared && (isRequest || !event.isPending)) continue;
     const state = isRequest && requestState(database, sessionId, event.taskId!);
-    const isOpen = state
-      ? state === "open" || (event.isWorkedOn && (state === "failed" || state === "stopped"))
-      : !event.isShared || isHidden(event);
+    const goesOn = event.isWorkedOn && (state === "failed" || state === "stopped");
+    const isOpen = state ? state === "open" || goesOn : !event.isShared || isHidden(event);
     sorted[isOpen ? "open" : "told"].push(event.sequence);
+    if (goesOn) sorted.ended.push(event.sequence);
   }
   return sorted;
 }
@@ -752,6 +772,7 @@ export type SaidReader = {
   timeZone?: string | undefined;
   /** Gives the times to the second, to compare them with what else the prompt tells. */
   withSeconds?: boolean | undefined;
+  waitingCards?: WaitingCards | undefined;
 };
 
 /** Marks only these words, which the prompt itself says are missing. They can still be told later. */
@@ -784,6 +805,7 @@ export function readSaidElsewhere(
     toldBeside,
     timeZone,
     withSeconds,
+    waitingCards,
   }: SaidReader,
   told: readonly unknown[],
 ): LateBackground | undefined {
@@ -804,7 +826,11 @@ export function readSaidElsewhere(
       if (signed.length > 0) said[sessionId] = heardSigned(signed);
       continue;
     }
-    const { spans: known = [], open = new Set<number>() } = heard.get(sessionId) ?? {};
+    const {
+      spans: known = [],
+      open = new Set<number>(),
+      ended = new Set<number>(),
+    } = heard.get(sessionId) ?? {};
     const gaps = gapsBetween(known, leg);
     const watched = sortWatched(
       database,
@@ -814,25 +840,33 @@ export function readSaidElsewhere(
     );
     for (const sequence of watched.open) open.delete(sequence);
     const settled = [...open];
-    if (gaps.length === 0 && settled.length === 0) continue;
+    const hasEnded = watched.ended.filter((sequence) => !ended.has(sequence));
+    if (gaps.length === 0 && settled.length === 0 && hasEnded.length === 0) continue;
     // What is left out stays a gap for the next prompt.
     const left = isOwn ? unsigned.map((sequence): Span => [sequence - 1, sequence]) : [];
     const spans = left.length > 0 ? gapsBetween([...known, ...left], leg) : [...gaps];
-    const unsettled = spans.flatMap(
-      (span) =>
-        sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), span).open,
+    const unsettled = spans.map((span) =>
+      sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), span),
     );
+    const nowOpen = unsettled.flatMap((sorted) => sorted.open);
+    const nowEnded = [...hasEnded, ...unsettled.flatMap((sorted) => sorted.ended)];
     said[sessionId] = {
       spans,
-      ...(unsettled.length > 0 && { open: unsettled }),
+      ...(nowOpen.length > 0 && { open: nowOpen }),
+      ...(nowEnded.length > 0 && { ended: nowEnded }),
       ...(settled.length > 0 && { settled }),
     };
-    if (settled.length > 0 || gaps.some(([from, to]) => to - from > IDLE_EVENTS)) isIdle = false;
+    if (
+      settled.length > 0 ||
+      hasEnded.length > 0 ||
+      gaps.some(([from, to]) => to - from > IDLE_EVENTS)
+    )
+      isIdle = false;
 
     const read = (turns: SharedTurn[]) => {
       const entries = toEntries(database, leg, turns, isOwn, notRepeated);
       // The thread that had the request is told of its end by `failed-requests.ts`.
-      return isOwn ? entries : withEnds(database, entries, turns);
+      return isOwn ? entries : withEnds(database, entries, turns, fullEnd(waitingCards));
     };
     for (const gap of gaps)
       newest.add(
@@ -842,7 +876,9 @@ export function readSaidElsewhere(
       );
     // They can lie far apart, and reading several takes everything between them.
     const followed = toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: !isOwn });
-    const again = new Map([...watched.told, ...followed].map((sequence) => [sequence, !isOwn]));
+    const again = new Map(
+      [...watched.told, ...hasEnded, ...followed].map((sequence) => [sequence, !isOwn]),
+    );
     const requests = isOwn ? toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: true }) : [];
     for (const sequence of requests)
       if (!again.has(sequence) && !toldBeside?.has(sequence)) again.set(sequence, true);
@@ -977,11 +1013,14 @@ const TYPED_TEXTS = {
 
 /** The end of a request in the few words that a call has room for, with what was done by then. */
 const shortEnd =
-  (locale: keyof typeof TYPED_TEXTS, allowOutside: boolean): typeof fullEnd =>
+  (locale: keyof typeof TYPED_TEXTS, allowOutside: boolean, waitingCards?: WaitingCards): TellEnd =>
   (database, { sessionId, at }, failure) => {
     const texts = TYPED_TEXTS[locale];
     if (!wasSent(failure)) return { text: texts.neverSent, sources: [] };
-    const done = workOnRecord(database, sessionId, failure.taskId, { allowOutside });
+    const done = workOnRecord(database, sessionId, failure.taskId, {
+      allowOutside,
+      waiting: waitingCards?.(sessionId, failure.taskId),
+    });
     const { text, more } = beginning(done.text, TYPED_MESSAGE_BYTES, at, texts.more);
     const rest = more ? `(${more})` : texts.details(handleOf(at, at));
     return { text: [texts.ended, text, rest].filter(Boolean).join(" "), sources: done.sources };
@@ -1015,11 +1054,13 @@ export function readTypedElsewhere(
     locale = "en",
     timeZone,
     allowOutside,
+    waitingCards,
   }: {
     sessionId: string;
     locale?: keyof typeof TYPED_TEXTS;
     timeZone?: string | undefined;
     allowOutside: boolean;
+    waitingCards?: WaitingCards;
   },
 ): TypedElsewhere | undefined {
   const conversationId = conversationOf(database, callerId);
@@ -1036,7 +1077,7 @@ export function readTypedElsewhere(
         database,
         toEntries(database, leg, turns, false, () => texts.notRepeated),
         turns,
-        shortEnd(locale, allowOutside),
+        shortEnd(locale, allowOutside, waitingCards),
       )
         // What she wrote for another call is in its recap.
         .filter(({ isSpoken }) => !isSpoken)
@@ -1070,7 +1111,7 @@ export function readTypedElsewhere(
  * counts, or its place in the record of a recovery. A compaction can have taken what was sent before
  * it.
  */
-function requestsInThread(database: Database, sessionId: string, since = "") {
+export function requestsInThread(database: Database, sessionId: string, since = "") {
   const found = new Set<string>();
   if (!tableExists(database, "brain_transcript_entries")) return found;
   const records = database
@@ -1250,7 +1291,12 @@ export function openSaid(
         event.sessionId === sessionId ? event.sequence : [],
       );
       const { turns } = readSharedTurns(database, sessionId, { sequences });
-      return withEnds(database, toEntries(database, leg, turns, sessionId === readerId), turns);
+      return withEnds(
+        database,
+        toEntries(database, leg, turns, sessionId === readerId),
+        turns,
+        fullEnd(),
+      );
     });
   }
   if (entries.length === 0) return;

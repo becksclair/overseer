@@ -8,7 +8,9 @@ import {
   append,
   exchange,
   pointerTools,
+  recordInThread,
   reset,
+  sendRequest,
   startSession,
 } from "./main-conversation-fixture.ts";
 import { SAID_BYTES } from "./said-elsewhere.ts";
@@ -84,11 +86,14 @@ test("the same request that failed several times for the same reason is one line
   expect((read()!.told as { failed: number[] }).failed).toHaveLength(2);
 });
 
-test("a long request is named by its beginning, and given whole if it never arrived", () => {
+test("a long request is named by its beginning, and given whole if the thread does not have it", () => {
   const long = `Sort this list: ${"kayak ".repeat(100)}end`;
-  fails(long);
+  sendRequest(ledger, MAC, fails(long), long);
   expect(read()!.text).toMatch(/\(\d+ more characters\)\. The work/u);
   expect(read()!.text).not.toContain("kayak end");
+  // A summary has taken it out.
+  recordInThread(ledger, MAC, "compaction", {});
+  expect(read()!.text).toContain('kayak end". The work');
   reset(ledger, MAC);
   fails(long, { code: "operator_unavailable", message: "Not sent", sources: "unknown" });
   expect(lines()).toEqual([

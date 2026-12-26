@@ -2233,6 +2233,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             timeZone: options.ownerClock?.timeZone,
             // To compare them with those of the failures.
             withSeconds: failed !== undefined,
+            waitingCards: service.waitingCards,
           },
           told,
         );
@@ -8400,6 +8401,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     locale: personaLanguage(persona),
                     timeZone: callDevice?.timeZone ?? options.ownerClock?.timeZone,
                     allowOutside,
+                    waitingCards: service.waitingCards,
                   });
                 } catch (error) {
                   // The call starts without it.
