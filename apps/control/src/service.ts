@@ -7019,6 +7019,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
               } else if (foregroundToolScope) held = options.holdTask?.(command);
             }
           }
+          // Files belong to the command that brought them, so a message sent again gets copies. A
+          // command that is asked about again has them.
+          const original =
+            command.type === "TaskSteer" &&
+            command.payload.repeats !== undefined &&
+            !ledger.taskDispatchForCommand(command.commandId)
+              ? ledger.typedRequest(command.payload.repeats)
+              : undefined;
+          const copies =
+            original &&
+            (await attachments.copy(original, {
+              sessionId: command.sessionId,
+              ownerId: data.clientId,
+              epoch: command.connectionEpoch,
+            }));
           const result = ledger.commitCommand(
             command,
             held ? () => held : decide,
@@ -7028,6 +7043,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             {
               ...(held && { queued: true, needsOwner: true }),
               afterHiddenQuestion: options.lastHiddenReply?.(command.sessionId),
+              ...(copies && { copies }),
             },
           );
           if (command.type === "TaskSteer") {

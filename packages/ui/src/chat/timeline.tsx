@@ -29,6 +29,7 @@ import {
   itemKey,
   readable,
   rowTime,
+  sendableAgain,
   shownIn,
   showsRow,
   withCallCards,
@@ -39,6 +40,7 @@ import {
   type Found,
   type IdentifiedRow,
   type OutsideCall,
+  type SendableAgain,
   type WorkElsewhere,
 } from "./model.ts";
 import { MessageTime, OpenElsewhere, TimeDividerRow, WorkStatus } from "./parts.tsx";
@@ -75,6 +77,7 @@ const LINE_PX = 24;
 const LONG_PRESS_MS = 350;
 const LONG_PRESS_MOVE_LIMIT_PX = 10;
 const LONG_PRESS_CLICK_SUPPRESS_MS = 400;
+const NOTHING_SENDING: ReadonlySet<string> = new Set();
 
 const ChatSearch = lazy(async () => ({ default: (await import("./search.tsx")).ChatSearch }));
 const RichText = lazy(async () => ({ default: (await import("./markdown.tsx")).ChatMarkdown }));
@@ -136,10 +139,13 @@ export const Message = memo(function Message({
   updating,
   actionsVisible,
   found,
+  again,
   onRevealActions,
   onDismissActions,
 }: {
   copy: boolean;
+  /** This says why a typed request failed, and the request can be sent again. */
+  again?: SendableAgain;
   /** Offers the time of the message. */
   timed?: boolean;
   row: IdentifiedRow;
@@ -283,6 +289,16 @@ export const Message = memo(function Message({
     >
       {row.speaker && <div className="chat-speaker">{row.speaker}</div>}
       {row.role === "user" ? <div className="chat-bubble">{prose}</div> : prose}
+      {again && (
+        <div className="chat-send-again">
+          {again.checkFirst && (
+            <p>Some of this may already have been done. Check before you send it again.</p>
+          )}
+          <button type="button" onClick={() => options.onSendAgain?.(again)}>
+            {again.checkFirst ? "Send again anyway" : "Send again"}
+          </button>
+        </div>
+      )}
       {hasMeta && (
         <div className="chat-message-meta">
           {copyMessage && (
@@ -417,6 +433,7 @@ function Feed({
   thinking,
   onStage,
   found,
+  sending = NOTHING_SENDING,
   onOpenCall,
   onJump,
   onOlder,
@@ -441,6 +458,8 @@ function Feed({
   thinking?: string;
   onStage?: boolean;
   found?: Found;
+  /** The failed requests that are on their way from this device to be sent again. */
+  sending?: ReadonlySet<string>;
   onOpenCall?: (callId: string) => void;
   onJump: () => void;
   /** Tries again to read what is older. */
@@ -528,6 +547,8 @@ function Feed({
   const items = range ? range.apply(all, !pinned, MOST_ITEMS) : all;
   const atEnd = !range || range.reachesEnd();
   const isEmpty = items.length === 0 && elsewhere.length === 0;
+  const offered =
+    options.readOnly || !options.onSendAgain ? undefined : sendableAgain(rows, sending);
   const message = (row: IdentifiedRow) => (
     <Message
       key={row.id}
@@ -539,6 +560,7 @@ function Feed({
       updating={updatingIds.get(row.id)}
       actionsVisible={revealedRowId === row.id}
       found={found?.id === row.id}
+      again={offered?.get(row.id)}
       onRevealActions={setRevealedRowId}
       onDismissActions={dismissActions}
     />
@@ -830,6 +852,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   let reportedPinned = true;
   let reportedLatest = true;
   let thinking: string | undefined;
+  let repeating = NOTHING_SENDING;
   let onStage = false;
   let hydrated = false;
   let disposed = false;
@@ -1095,6 +1118,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
         onOlder={() => options.onOlder?.(false)}
         onLaidOut={onLaidOut}
         thinking={thinking}
+        sending={repeating}
         onStage={onStage}
         found={reading() ? undefined : found}
         onOpenCall={(callId) => {
@@ -1361,6 +1385,12 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       if (thinking === label && onStage === stage) return;
       thinking = label;
       onStage = stage;
+      render();
+    },
+    /** The failed requests that are on their way from this device to be sent again. */
+    sendingAgain(taskIds: ReadonlySet<string>) {
+      if (!taskIds.size && !repeating.size) return;
+      repeating = taskIds;
       render();
     },
     setAssistantName(name: string) {

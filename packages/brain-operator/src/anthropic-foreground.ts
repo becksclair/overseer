@@ -36,6 +36,8 @@ const OVERLOADED = new Set([503, 529]);
 
 /** Waits `ms`, or throws as soon as the signal aborts. On timers that a test can control. */
 export async function waitForClaude(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  // A signal that aborted before now says so no more.
+  signal?.throwIfAborted();
   const either = AbortSignal.any([AbortSignal.timeout(ms), ...(signal ? [signal] : [])]);
   await new Promise((resolve) => either.addEventListener("abort", resolve, { once: true }));
   signal?.throwIfAborted();
@@ -215,6 +217,13 @@ export function claudeWait(reason: string, ms: number): string {
       ? "Anthropic is overloaded"
       : "Anthropic's rate limit is reached";
   return `${why}. Trying again in ${Math.ceil(ms / 1000)} s`;
+}
+
+/** To follow the reason why Claude did not answer: when another request is worth trying. */
+export function claudeLater(ms: number): string {
+  const seconds = Math.ceil(ms / 1000);
+  const when = seconds < 120 ? `${seconds} s` : `about ${Math.ceil(seconds / 60)} minutes`;
+  return `. Worth trying again in ${when}`;
 }
 
 /** `error.details.error_code` of the answers that say a spend limit was reached. */
