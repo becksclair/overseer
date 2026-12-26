@@ -551,3 +551,18 @@ test("missing and unavailable judges require native consent for each coding muta
     expect(f.effects).toEqual(["launch", instruction, followup.message]);
   }
 });
+
+test("the card for a follow-up goes away once its job is stopped, and nothing is sent", async () => {
+  await using f = await fixture();
+  const start = { toolCallId: "start" };
+  const { jobId } = (await f.tools.invoke("delegate_coding", proposal, start)) as { jobId: string };
+  const steer = f.tools.invoke("coding_steer", { jobId, message: "Go on" }, tainted);
+  const { approvalId } = await f.card();
+  await f.tools.invoke("coding_cancel", { jobId }, { toolCallId: "cancel" });
+  expect(await steer).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("was stopped after"),
+  });
+  expect((await f.decide(approvalId)).type).toBe("error");
+  expect(f.effects).toEqual(["launch", proposal.task, "stop"]);
+});

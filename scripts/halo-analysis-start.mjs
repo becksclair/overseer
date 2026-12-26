@@ -163,6 +163,15 @@ export function installCalls(catalogItem) {
         }
         if (!qa.losesAnswers) control({ type: "command", commandId, duplicate: taken.duplicate });
       }
+      if (request.type === "ApprovalRespond" && qa.refusesAnswers) {
+        const { commandId } = request;
+        await qa.slowAnswer;
+        control({
+          type: "error",
+          commandId,
+          error: { code: "invalid_message", message: qa.refusesAnswers },
+        });
+      }
       if (request.type === "SessionReset") {
         await qa.holdReset;
         const { commandId } = request;

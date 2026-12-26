@@ -25,6 +25,7 @@ import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
 import type {
+  AllowedCallOutcome,
   OwnerAnswer,
   PortableMcpCallAuthorization,
   PortableMcpPool,
@@ -865,6 +866,8 @@ export async function createPluginSubagentRuntime(
             const callStarted = performance.now();
             let resumeClock: (() => void) | undefined;
             let cameTo: Promise<void> | undefined;
+            /** What came of a call that needed no card, as nothing else records that. */
+            let cardFree: Promise<AllowedCallOutcome> | undefined;
             /** What this run read is recorded only once it is over. */
             const drawnOn = () =>
               joinSources([
@@ -927,6 +930,7 @@ export async function createPluginSubagentRuntime(
                       });
                   }
                   if (requested) options.draftsChanged?.();
+                  if (approved && !asks) cardFree = invocation.outcome;
                   if (approved && invocation.message) sending.add(execution);
                   if (asks) {
                     const approvalDetail = sanitizeEventPayload({
@@ -998,11 +1002,13 @@ export async function createPluginSubagentRuntime(
               const durationMs = Math.round(performance.now() - callStarted);
               const authRequired = error instanceof PortableMcpAuthRequiredError;
               const message = error instanceof Error ? error.message : String(error);
+              const isUnsettled = mayChange && (await cardFree) === "unknown";
               const detail = sanitizeEventPayload({
                 plugin: pkg.name,
                 server: bindingForNs.serverName,
                 tool: matched.name,
                 ...mayChange,
+                ...(isUnsettled && { isUnsettled }),
                 isError: true,
                 authRequired,
                 error: message,
