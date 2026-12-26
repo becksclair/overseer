@@ -258,6 +258,21 @@ describe("a repeated recall", () => {
   });
 });
 
+/** An event of one hour in the owner's calendar. */
+const invitation = (
+  title: string,
+  responseStatus: "accepted" | "declined" | null,
+  availability: "busy" | "free",
+) => ({
+  title,
+  responseStatus,
+  availability,
+  status: "confirmed" as const,
+  allDay: false,
+  start: "2026-12-19T11:00:00+01:00",
+  endExclusive: "2026-12-19T12:00:00+01:00",
+});
+
 describe("owner Live startup briefing", () => {
   test("only private Kate and Marta receive the whole owner card", async () => {
     let reads = 0;
@@ -934,6 +949,52 @@ profile>>>`,
     expect(sent.map(({ source }) => source).toSorted()).toEqual(["now", "threads"]);
     expect(sent.every(({ trust }) => trust === "untrusted")).toBe(true);
   });
+
+  test.each([
+    ["en", "invitation declined", "marked as free"],
+    ["es-ES", "invitación rechazada", "marcado como libre"],
+  ] as const)(
+    "an event that was declined or is marked as free says so (%s)",
+    async (locale, declined, free) => {
+      const builder = new LiveContextBriefingBuilder({
+        now: () => Date.parse("2026-12-19T08:45:00.000Z"),
+        googleCalendarRead: {
+          bind: () => ({
+            tools: [],
+            invoke: async () => ({
+              kind: "untrusted" as const,
+              source: "google-calendar" as const,
+              data: {
+                observedAt: "2026-12-19T08:45:00Z",
+                timeZone: "Europe/Madrid",
+                coverage: "unknown" as const,
+                ...calendarCoverage,
+                hasMore: false,
+                truncated: false,
+                events: [
+                  invitation("Glaze the bowls", "accepted", "busy"),
+                  invitation("Kiln inspection", "declined", "busy"),
+                  invitation("Pottery fair", null, "free"),
+                  invitation("Clay delivery", "declined", "free"),
+                ],
+              },
+            }),
+          }),
+        },
+      });
+      const { instructionsBlock } = await builder.prepareOwnerBriefing({
+        sessionId: "s-marks",
+        timeZone: "Europe/Madrid",
+        locale,
+      });
+      const lines = instructionsBlock!.split("\n");
+      const said = (title: string) => lines.find((line) => line.includes(title))!.split(title)[1];
+      expect(said("Glaze the bowls")).toBe("");
+      expect(said("Kiln inspection")).toBe(` (${declined})`);
+      expect(said("Pottery fair")).toBe(` (${free})`);
+      expect(said("Clay delivery")).toBe(` (${declined}; ${free})`);
+    },
+  );
 
   test("computes coveredAreas, included items, and hasUntrustedExternal strictly from surviving lines, sends the rest later, and separates workGraph from t3_threads", async () => {
     const nowMs = Date.parse("2026-12-19T08:45:00.000Z");

@@ -70,6 +70,9 @@ export type LiveContextCalendarEvent = {
   endExclusive?: string;
   allDay?: boolean;
   status?: string;
+  /** What the owner answered to the invitation. */
+  responseStatus?: string;
+  availability?: string;
 };
 
 export type LiveContextT3Thread = {
@@ -1041,15 +1044,22 @@ function calendarItems(
     if (Number.isFinite(startMs) && (effectiveEnd < nowMs - 15 * 60_000 || startMs > windowEndMs))
       continue;
     const when = formatEventSpan(event, timeZone, locale);
-    const isTentative = event.status === "tentative";
-    const tentative = isTentative ? (locale === "es-ES" ? " (tentativo)" : " (tentative)") : "";
+    const isEs = locale === "es-ES";
+    // Without these an event that the owner turned down would be told as one they go to.
+    const marks = [
+      event.status === "tentative" && (isEs ? "tentativo" : "tentative"),
+      event.responseStatus === "declined" &&
+        (isEs ? "invitación rechazada" : "invitation declined"),
+      event.availability === "free" && (isEs ? "marcado como libre" : "marked as free"),
+    ].filter(Boolean);
+    const marked = marks.length ? ` (${marks.join("; ")})` : "";
     // A moved event keeps its title and day. A second one that day with that title needs its time.
     const name = event.start.slice(0, 10) + "\n" + foldTitle(event.title);
     const key = items.has(name) ? name + "\n" + event.start : name;
     items.set(key, {
       key,
-      text: `${when}: ${clean(event.title, 100)}${tentative}`,
-      version: eventVersion(event) + tentative,
+      text: `${when}: ${clean(event.title, 100)}${marked}`,
+      version: eventVersion(event) + marked,
       order: event.start,
       ...(Number.isFinite(effectiveEnd) && {
         sinceMs: startMs - CALENDAR_RANGE_MS,
@@ -1855,6 +1865,8 @@ export class LiveContextBriefingBuilder {
         ...(typeof e.endExclusive === "string" ? { endExclusive: e.endExclusive } : {}),
         ...(typeof e.allDay === "boolean" ? { allDay: e.allDay } : {}),
         ...(typeof e.status === "string" ? { status: e.status } : {}),
+        ...(typeof e.responseStatus === "string" ? { responseStatus: e.responseStatus } : {}),
+        ...(typeof e.availability === "string" ? { availability: e.availability } : {}),
       });
     }
     signal.throwIfAborted();
