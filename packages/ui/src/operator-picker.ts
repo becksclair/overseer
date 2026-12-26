@@ -8,8 +8,6 @@ import {
   withOperatorOption,
   type OperatorModelChoice,
   type OperatorSettings,
-  type SessionModel,
-  type SessionModelUpdate,
   type SettingsCapabilities,
 } from "@overseer/protocol";
 type Providers = SettingsCapabilities["operator"]["providers"];
@@ -130,15 +128,12 @@ export function bindBrainDefaults(
 
     const label = (choice ?? brain)?.model_label;
     fields.note.textContent = [
-      choice
-        ? "Applies the next time you talk."
-        : label
-          ? `Uses ${label} the next time you talk.`
-          : "Applies the next time you talk.",
+      !choice && label && `Uses ${label}.`,
       choice?.note,
       speed?.note,
+      brains.length > 1 && "Another model applies the next time you talk.",
+      reasoning && "A new effort applies from your next request.",
       speed && "A new speed also applies to work that is going on with this model.",
-      label && "To change the effort only for now, use the badge beside the message box.",
     ]
       .filter(Boolean)
       .join(" ");
@@ -170,117 +165,5 @@ export function bindBrainDefaults(
       speed: entry?.speed?.id,
       effort: reasoning && fields.effort.value,
     };
-  };
-}
-
-export function mountBrainModel(
-  container: HTMLElement,
-  model: (id: string, change?: SessionModelUpdate) => Promise<SessionModel>,
-) {
-  const doc = container.ownerDocument;
-  const button = doc.createElement("button");
-  button.type = "button";
-  button.className = "operator-picker-trigger";
-  button.setAttribute("aria-label", "Brain model and reasoning effort");
-  const label = doc.createElement("span");
-  label.className = "brain-model-label";
-  button.append(label);
-
-  const info = doc.createElement("div");
-  info.className = "brain-model-info";
-  info.popover = "auto";
-  const title = doc.createElement("strong");
-  const note = doc.createElement("p");
-  const choices = doc.createElement("div");
-  choices.setAttribute("role", "group");
-  choices.setAttribute("aria-label", "Reasoning effort for this chat");
-  const status = doc.createElement("div");
-  status.setAttribute("role", "status");
-  info.append(title, note, choices, status);
-  button.popoverTargetElement = info;
-  button.hidden = true;
-  container.append(button, info);
-
-  let sessionId: string | undefined;
-  let generation: number | undefined;
-  let request = 0;
-  let saving = false;
-
-  function show(selection: SessionModel) {
-    const { instanceId, model: name, effort, efforts, threadGeneration, adaptive } = selection;
-    const value = effort ?? "Provider default";
-    label.textContent = adaptive ? "Auto" : effort ? effortLabel(effort) : "Brain";
-    button.title = [name, value].join(" · ");
-    title.textContent = [selection.modelLabel ?? name, value].join(" · ");
-    button.setAttribute("aria-description", title.textContent);
-    button.hidden = false;
-    note.textContent = adaptive
-      ? "Typed tasks can choose effort automatically. Pick a level to keep it fixed for now."
-      : "Reasoning effort for now. Your settings apply the next time you talk.";
-    choices.replaceChildren();
-    note.hidden = !efforts?.length || threadGeneration === undefined;
-    if (threadGeneration === undefined) return;
-    for (const level of efforts ?? []) {
-      const option = doc.createElement("button");
-      option.type = "button";
-      option.textContent = effortLabel(level);
-      option.setAttribute("aria-pressed", String(!adaptive && level === effort));
-      option.addEventListener("click", () => {
-        if (saving || (!adaptive && level === effort)) return;
-        void load({
-          instanceId,
-          model: name,
-          effort: level,
-          expectedThreadGeneration: threadGeneration,
-        });
-      });
-      choices.append(option);
-    }
-  }
-
-  async function load(change?: SessionModelUpdate) {
-    if (!sessionId) return;
-    const current = ++request;
-    saving = !!change;
-    choices.inert = true;
-    status.textContent = change ? "Saving…" : "Loading…";
-    try {
-      const result = await model(sessionId, change);
-      if (current !== request) return;
-      show(result);
-      status.textContent = change ? "Saved." : "";
-    } catch (error) {
-      if (current !== request) return;
-      if (!change) {
-        button.hidden = false;
-        label.textContent = "Brain";
-        button.title = title.textContent = "Brain model unavailable";
-        button.setAttribute("aria-description", button.title);
-        note.hidden = true;
-        choices.replaceChildren();
-      }
-      status.textContent =
-        error instanceof Error ? error.message : "Could not load Brain settings.";
-    } finally {
-      if (current === request) {
-        saving = false;
-        choices.inert = false;
-      }
-    }
-  }
-
-  info.addEventListener("toggle", (event) => {
-    if (event.newState === "open" && !saving) void load();
-  });
-  return {
-    setSession(id: string | undefined, threadGeneration: number | undefined) {
-      if (id === sessionId && generation === threadGeneration) return;
-      ++request;
-      generation = threadGeneration;
-      sessionId = id;
-      info.hidePopover();
-      button.hidden = true;
-      if (id) void load();
-    },
   };
 }

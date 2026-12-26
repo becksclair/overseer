@@ -599,14 +599,84 @@
   }
 }
 
-/* The search of the chat stands beside its title, or at the edge of a drawer that shows none. */
+/*
+ * The head of the chat: its title, then search, the plan and the phone inbox at the far edge. It
+ * spans the whole chat, so what they open hangs below them and ends above the composer. A drawer
+ * has its grip in the middle and shows no title, so there the inbox has the far edge alone.
+ */
 .chat-drawer__title {
   position: absolute;
-  z-index: 24;
-  left: max(0.75rem, env(safe-area-inset-left));
+  inset: var(--chat-head-top, 4px) max(var(--chat-head-side, 0.75rem), env(safe-area-inset-right)) 0
+    max(var(--chat-head-side, 0.75rem), env(safe-area-inset-left));
+  z-index: 25;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+  container-type: inline-size;
+  pointer-events: none;
 }
-.chat-drawer[data-open="false"] .chat-drawer__title {
+.chat-drawer__title
+  :is(#search-chat, .plan-checklist, .phone-inbox-drawer__trigger, .phone-inbox-drawer) {
+  pointer-events: auto;
+}
+.chat-drawer__heading {
   display: none;
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--halo-ink);
+  font-size: 1.75rem;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+  line-height: 44px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.plan-checklist-host {
+  min-width: 0;
+  max-width: calc(50% - 44px - 2.2rem);
+}
+#phone-inbox-root {
+  flex: none;
+  margin-left: auto;
+}
+.chat-drawer__title .plan-checklist:not([data-collapsed]),
+.phone-inbox-drawer {
+  position: absolute;
+  top: calc(44px + 0.5rem);
+  right: 0;
+  overflow: auto;
+}
+.chat-drawer__title .plan-checklist:not([data-collapsed]) {
+  z-index: 1;
+  width: var(--plan-width, min(24rem, 100%));
+  max-height: calc(100% - 44px - 3rem - var(--chat-composer-height, 0px));
+}
+.phone-inbox-drawer {
+  z-index: 2;
+  max-height: min(40rem, calc(100% - 44px - 1.15rem));
+}
+@container (width < 22rem) {
+  .plan-checklist__label {
+    display: none;
+  }
+}
+/* A closed drawer has no head. Only news from the inbox stays, above it. */
+.chat-drawer[data-open="false"] {
+  .chat-drawer__title {
+    display: contents;
+  }
+  .chat-drawer__title > :not(#phone-inbox-root),
+  #phone-inbox-root:not(:has(.phone-inbox-arrival)) {
+    display: none;
+  }
+  #phone-inbox-root {
+    position: absolute;
+    right: max(0.75rem, env(safe-area-inset-right));
+    bottom: calc(100% + 0.6rem);
+    z-index: 26;
+  }
 }
 #search-chat {
   display: inline-grid;

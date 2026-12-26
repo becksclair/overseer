@@ -308,9 +308,7 @@ Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](do
 
 ### Brain driver
 
-**Change reasoning effort.** On desktop or Android, open a chat and select the effort badge beside the message box. It shows the current level or **Auto** for adaptive effort. Open it to see the model and its available levels. When the chat is idle, choose a level for subsequent tasks. The conversation and model stay in place across restarts. Reset clears that choice and returns to the session’s original settings. For new chats, set **Operator effort** in Settings and save the defaults.
-
-The first Brain generation after a T3 migration starts at **High**, including sessions migrated by earlier versions. A level you choose afterward takes precedence. Other Brain chats keep their existing settings.
+**Change reasoning effort.** Set **Operator effort** in Settings, on any device. It applies from your next request, in the conversation you already have. A task in progress keeps the level it started with. A conversation still on another Brain model than the one in Settings, and a phone call, keep the effort they started with.
 
 On upgrade, the daemon preserves old T3 thread references for history and deletion. Settled T3 sessions start fresh Brain conversations. The daemon isolates sessions with unresolved work. Their saved messages stay in the conversation, and the apps go on in another session. Resolve the outstanding work before restarting to retry the migration. Overseer never resends it to Brain. Existing Brain bindings keep their models. The obsolete `OVERSEER_OPERATOR_DRIVER` and `OVERSEER_BACKGROUND_INSTANCE` settings have no effect.
 
@@ -542,7 +540,7 @@ picker = "decisions"
 candidates = ["quick", "careful"]
 ```
 
-**When it applies.** The session must already use the named default tandem. A fixed effort chosen in the chat or set by T3 migration takes precedence over automatic selection.
+**When it applies.** The session must already use the named default tandem. Your own conversation follows the effort in Settings, so another level there turns automatic selection off.
 This example matches a new Brain session with the stock settings,
 `gpt-6.1-terra` at `low`. If your session uses another model or effort, the
 picker stays off. To match an existing session, set the default tandem in the

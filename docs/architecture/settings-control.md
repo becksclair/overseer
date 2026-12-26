@@ -22,13 +22,14 @@ The provider contract was rechecked on 2026-07-28 against OpenAI's [Realtime cli
 
 ## Scope and precedence
 
-Daemon defaults are a template for future voice sessions. Creating a session validates the current defaults and stores the complete snapshot in the same SQLite transaction as the new session and its exclusive OpenCode binding. Later default changes never mutate an existing session.
+Daemon defaults are a template for future voice sessions. Creating a session validates the current defaults and stores the complete snapshot in the same SQLite transaction as the new session and its exclusive OpenCode binding. Later default changes never mutate that snapshot. The effort of Brain is the one setting read again for every task, as described below.
 
 Each stored document has a schema version and monotonically increasing revision. PATCH requests carry the expected revision and the complete resulting document; stale writers receive `revision_conflict` plus the current record. Arbitrary provider/model/effort identifiers and unknown fields are rejected rather than ignored or coerced.
 
 Application semantics are fixed:
 
 - persona package, provider voices, realtime model, and operator effort are pinned when a new session and OpenCode thread are created;
+- the owner's own conversation takes the Brain effort from the current defaults at the first prompt of each task, and a running task keeps it. A session on another Brain model than the defaults, a call on the phone line and a session of anyone else keep the effort in their snapshot;
 - explicit resume uses the exact recorded session snapshot and binding;
 - no setting changes on an active call. The GPT-Live voice model decides turn-taking itself and a Live session takes no noise-reduction, turn-detection or transcription setting, so the Realtime-era `audio.input.noise_reduction` and `audio.input.turn_detection` settings were removed; ledger schema 27 strips them from stored defaults and session snapshots.
 

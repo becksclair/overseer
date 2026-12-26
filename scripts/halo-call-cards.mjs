@@ -516,7 +516,90 @@ export async function proveCallsWithOthers(
     assert(!said.includes(word), `"${word}" stays on the screen`);
 }
 
-/** The search shortcut, the badge of the inbox, and a brief on a connection that comes and goes. */
+const middleOf = (box) => box.y + box.height / 2;
+
+/** The controls over the chat stay in one row at its edge, and news stays in the inbox. */
+export const proveChatHead =
+  (...sizes) =>
+  async (page) => {
+    const at = new Date().toISOString();
+    const message = {
+      itemId: "news",
+      kind: "whatsapp",
+      state: "unread",
+      priority: "normal",
+      title: "WhatsApp · Isla",
+      summary: "The ferry is late",
+      lockScreenSummary: "WhatsApp message",
+      openItems: [],
+      scrubbedTranscript: [],
+      actions: [],
+      deepLink: "overseer://phone-inbox/news",
+      createdAt: at,
+      updatedAt: at,
+      expiresAt: "2030-01-01T00:00:00Z",
+      dedupeKey: "news",
+      whatsappMessage: { chatId: "isla", messageId: "late" },
+    };
+    await page.evaluate(
+      (item) =>
+        window.qaCall.setInbox({
+          items: [item],
+          pendingDecisions: [],
+          unreadCount: 12,
+          updatedAt: item.updatedAt,
+          recordCalls: false,
+        }),
+      message,
+    );
+    const inbox = page.locator(".phone-inbox-drawer__trigger");
+    const said = page.getByText(message.summary);
+    await inbox.locator(".phone-inbox-drawer__badge").waitFor();
+    const box = (selector) => page.locator(selector).boundingBox();
+    for (const [width, height] of sizes) {
+      await page.setViewportSize({ width, height });
+      const isWide = await page.locator(".chat-drawer__heading").isVisible();
+      assert.equal(isWide, width >= 700, `The title at ${width} px`);
+      const row = [];
+      for (const selector of isWide
+        ? [
+            ".chat-drawer__heading",
+            ".plan-checklist",
+            "#search-chat",
+            ".phone-inbox-drawer__trigger",
+          ]
+        : ["#search-chat", ".plan-checklist", ".chat-drawer__grip", ".phone-inbox-drawer__trigger"])
+        row.push(await box(selector));
+      for (const [index, it] of row.entries()) {
+        const before = row[index - 1];
+        assert(!before || before.x + before.width <= it.x, `The head overlaps at ${width} px`);
+        assert(Math.abs(middleOf(it) - middleOf(row[0])) < 6, `The head is one row at ${width} px`);
+      }
+      const composer = await box(".task-form");
+      const last = row.at(-1);
+      const gap = composer.x + composer.width - last.x - last.width;
+      assert(Math.abs(gap) < 2, `The inbox is ${gap} px from the edge at ${width} px`);
+
+      // What waits is told by the badge alone, until the inbox is opened.
+      assert.equal(await said.count(), 0);
+      await inbox.click();
+      await said.waitFor();
+      const drawer = await box(".phone-inbox-drawer");
+      assert(drawer.y >= last.y + last.height && drawer.y + drawer.height <= height);
+      await inbox.click();
+      await said.waitFor({ state: "detached" });
+
+      const plan = page.locator(".plan-checklist");
+      const search = await box("#search-chat");
+      await plan.getByRole("button", { name: "Expand plan" }).click();
+      assert.deepEqual(await box("#search-chat"), search, "Opening the plan moves nothing");
+      const open = await plan.boundingBox();
+      assert(open.y >= last.y + last.height && open.y + open.height <= (await box(".task-form")).y);
+      await plan.getByRole("button", { name: "Collapse plan" }).click();
+    }
+  };
+
+/** The search shortcut, and a brief on a connection that comes and goes. */
 export async function proveDesktopKeysAndBriefs(page) {
   // Where the shortcut of a Mac is Cmd+F, Ctrl+F belongs to the text field.
   const search = page.locator(".chat-search");
@@ -536,15 +619,6 @@ export async function proveDesktopKeysAndBriefs(page) {
     if (opens) await page.keyboard.press("Escape");
     await search.waitFor({ state: "detached" });
   }
-
-  // The badge of the inbox needs room beside the plan.
-  for (const width of [1194, 880]) {
-    await page.setViewportSize({ width, height: 834 });
-    const plan = await page.locator(".plan-checklist").boundingBox();
-    const inbox = await page.locator(".phone-inbox-drawer__trigger").boundingBox();
-    assert(plan.x + plan.width + 4 <= inbox.x, `Plan and Phone inbox are apart at ${width} px`);
-  }
-  await page.setViewportSize({ width: 1194, height: 834 });
 
   const { call } = conversation();
   const failed = page.locator('[data-call-id="failed"]');
