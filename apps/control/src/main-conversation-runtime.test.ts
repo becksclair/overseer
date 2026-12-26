@@ -730,13 +730,17 @@ test("a reply found late to be kept out leaves the archive that had it", async (
 });
 
 /** She hands a job over by voice, with the last words of the call. */
-const handOver = (providerCallId: string, providerSessionId = call.providerSessionId) =>
+const handOver = (
+  providerCallId: string,
+  providerSessionId = call.providerSessionId,
+  instruction = "Report readiness",
+) =>
   runtime.handleOpenAiFunctionCall({
     ...call,
     providerSessionId,
     providerCallId,
     name: "delegate_to_operator",
-    instruction: "Report readiness",
+    instruction,
   });
 
 /** The owner types a request that takes the words of the call along. */
@@ -958,6 +962,29 @@ test("a job that knows what the camera showed has no title in the recap", async 
   for (const told of [persona.effectiveLiveInstructions, greetingHint, opened]) {
     expect(told).toContain("background task (accepted)");
     expect(told).not.toMatch(/marzipan|pistachio/u);
+  }
+});
+
+test("a job asked for after a look has no title in the recap, also while it has only begun", async () => {
+  let connectionEpoch = await lookAtTheCamera();
+  await handOver("order", undefined, "Order the marzipan submarine");
+  await until(() => operator.actions.length > 0);
+  const { taskId } = ledger
+    .replay("voice-1", 0)
+    .events.find(({ type }) => type === "TaskAccepted")!;
+  // Nothing is recorded for the job itself before its first step.
+  await until(() => Array.isArray(recordedSources(ledger.database, "voice-1", taskId!)));
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+
+  const seen = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
+  expect(seen.openLoops).toEqual(["background task (accepted)"]);
+  connectionEpoch = await connect("friday");
+  await openAiCall(runtime, "POST", { sessionId: "friday", connectionEpoch });
+  const { persona, greetingHint } = realtime.created.at(-1)!;
+  const opened = JSON.stringify(await pointerTools(ledger, "friday").peek(seen.pointerId));
+  for (const told of [persona.effectiveLiveInstructions, greetingHint, opened]) {
+    expect(told).toContain("background task (accepted)");
+    expect(told).not.toContain("marzipan");
   }
 });
 

@@ -58,7 +58,7 @@ export type CallEpisodeTurnInput = {
 };
 
 export type CallEpisodeTaskInput = {
-  /** What it was about is kept from the recap, which has its status only. */
+  /** What it was about is kept from the recap, which can only say how it stands. */
   isHidden?: boolean;
   status: string;
   title?: string;

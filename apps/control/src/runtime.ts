@@ -314,6 +314,7 @@ import {
   tellsOutsideRecap,
   hiddenReplies,
   isHiddenTask,
+  isUntitledTask,
   askedSources,
   recapLinks,
   REPLY_NOT_SHOWN,
@@ -2627,9 +2628,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const hiddenTasks = new Set(
       [...tasksById.keys()].filter((id) => isHiddenTask(ledger.database, sessionId, id)),
     );
-    const tasks = [...tasksById].map(([id, task]) =>
-      hiddenTasks.has(id) ? { status: task.status, isHidden: true } : task,
-    );
+    const tasks = [...tasksById].map(([id, task]) => {
+      if (!isUntitledTask(ledger.database, sessionId, id)) return task;
+      const summary = hiddenTasks.has(id) ? undefined : task.summary;
+      return { status: task.status, summary, isHidden: true };
+    });
     const isPartial = [...turns, ...tasks].some((said) => "isHidden" in said && said.isHidden);
     // Of work that may not be summarized, no model gets an answer to judge either.
     const answers = callRecords
