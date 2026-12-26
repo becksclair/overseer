@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
   areNamed,
+  fromStored,
   joinSources,
   sourcesSchema,
   voiceTurnLeg,
@@ -99,6 +100,9 @@ export function markOutsideRecaps(database: Database): void {
         SELECT 1 FROM json_each(sources) AS label
         WHERE json_extract(sources, label.fullkey || '.kind')
           NOT IN (SELECT value FROM json_each(?))
+          -- A memory with a name, as in fromStored.
+          OR (json_extract(sources, label.fullkey || '.kind') = 'memory'
+            AND json_extract(sources, label.fullkey || '.name') IS NOT NULL)
       )
     `)
     .run(JSON.stringify(OWN_KINDS));
@@ -202,7 +206,7 @@ export function hasSourceLabels(database: Database): boolean {
 export function parseSources(labels: string | null): Sources {
   if (labels === null) return "unknown";
   try {
-    return sourcesSchema.parse(JSON.parse(labels));
+    return fromStored(sourcesSchema.parse(JSON.parse(labels)));
   } catch {
     return "kept-out";
   }
@@ -277,6 +281,14 @@ export const callOf = (database: Database, sessionId: string, leg: string): stri
  * `currentCallId`, keeps what it said.
  */
 
+/** The connection that asked for a task by voice. */
+const askingLeg = (database: Database, sessionId: string, taskId: string): string | undefined =>
+  database
+    .query<{ leg: string }, [string, string]>(
+      "SELECT provider_session_id AS leg FROM delegations WHERE session_id = ? AND task_id = ?",
+    )
+    .get(sessionId, taskId)?.leg;
+
 /** Whether the replies, summary and other words of a task are kept from such a reader. */
 export function isHiddenTask(
   database: Database,
@@ -286,12 +298,8 @@ export function isHiddenTask(
 ): boolean {
   if (recordedSources(database, sessionId, taskId) !== "kept-out") return false;
   if (currentCallId === undefined) return true;
-  const asked = database
-    .query<{ leg: string }, [string, string]>(
-      "SELECT provider_session_id AS leg FROM delegations WHERE session_id = ? AND task_id = ?",
-    )
-    .get(sessionId, taskId);
-  return !asked || callOf(database, sessionId, asked.leg) !== currentCallId;
+  const leg = askingLeg(database, sessionId, taskId);
+  return leg === undefined || callOf(database, sessionId, leg) !== currentCallId;
 }
 
 /** Whether a call asked for any of the work of a helper, and so keeps what that says. */
@@ -333,6 +341,17 @@ export function askedSources(database: Database, sessionId: string, leg: string)
       .map(({ eventId }) => recordedSources(database, sessionId, eventId))
       .filter((sources) => sources !== "unknown"),
   );
+}
+
+/**
+ * Whether a recap leaves out what a task was called. Her voice wrote that, so it can say what a call
+ * saw before the task has a step of its own to show it. That holds for all tasks of such a call,
+ * because a reply can be saved after the work that it asks for.
+ */
+export function isUntitledTask(database: Database, sessionId: string, taskId: string): boolean {
+  if (isHiddenTask(database, sessionId, taskId)) return true;
+  const leg = askingLeg(database, sessionId, taskId);
+  return leg !== undefined && askedSources(database, sessionId, leg) === "kept-out";
 }
 
 /** Whether the words of this event are kept from such a reader. The owner's words never are. */

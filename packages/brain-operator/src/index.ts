@@ -54,6 +54,7 @@ import {
   OperatorBackendError,
   OperatorUnavailableError,
   REDACTED_PASSPHRASE_MARKER,
+  fromStored,
   sourcesSchema,
   type OperatorAction,
   type OperatorAttachment,
@@ -5091,7 +5092,7 @@ function restore(
           payload.sources !== undefined
             ? sourcesSchema.safeParse(payload.sources).data
             : [];
-        if (sources) promptSources.set(commandId, sources);
+        if (sources) promptSources.set(commandId, fromStored(sources));
         cutOff = approved = undefined;
         // An idle thread's admission also starts its run.
         if (typeof payload.run === "number")

@@ -24,6 +24,14 @@ test("a screen, a password, arbitrary code and someone else's call are kept out 
   expect(stored("a-new-plugin", { preserveCapture: false })).toBe("kept-out");
 });
 
+test("a stored memory with the name of its author is their words", () => {
+  const sourceLabels = [{ kind: "memory" }, { kind: "memory", name: "Morgan" }];
+  expect(resultSources("hindsight", { sourceLabels })).toEqual([
+    { kind: "memory" },
+    { kind: "outside", name: "Morgan" },
+  ]);
+});
+
 test("a result from before labels is known by its fence, or stays kept out", () => {
   expect(resultSources("google-calendar", EXCLUDE_CAPTURE)).toEqual([{ kind: "calendar" }]);
   expect(resultSources("context_pointer_untrusted", EXCLUDE_CAPTURE)).toBe("kept-out");

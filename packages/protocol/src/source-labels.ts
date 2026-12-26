@@ -52,6 +52,19 @@ export type Sources = readonly SourceLabel[] | Exclude<z.infer<typeof sourcesSch
 export const areNamed = (sources: Sources): sources is readonly SourceLabel[] =>
   typeof sources !== "string";
 
+/**
+ * For labels that were stored. Before there was `outside`, a memory that someone else wrote was a
+ * memory with their name. The owner's own never had one.
+ */
+export function fromStored(sources: readonly SourceLabel[]): readonly SourceLabel[];
+export function fromStored(sources: Sources): Sources;
+export function fromStored(sources: Sources): Sources {
+  if (!areNamed(sources)) return sources;
+  return sources.map((label) =>
+    label.kind === "memory" && label.name ? { ...label, kind: "outside" } : label,
+  );
+}
+
 const identity = ({ kind, ref, name }: SourceLabel) => JSON.stringify([kind, ref ?? name]);
 
 /** For what the context holds without this turn having read it. */

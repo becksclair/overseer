@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, onTestFinished, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { readBtwContextSnapshot } from "./btw-mode.ts";
 import { ControlSocket } from "./phone-runtime-fixture.ts";
@@ -348,6 +348,65 @@ test("a phone call whose line died without a hang-up is over once its last words
   }
 });
 
+/** With Computer Use, words are recorded only once they are judged. */
+const stopWhileOpen = async (timers: ReturnType<typeof stoppedClock>, { hungUp = false } = {}) => {
+  const verdict = Promise.withResolvers<"ordinary" | "screen">();
+  let isAsked = false;
+  const talk = await conversation({
+    judgeScreen: () => ((isAsked = true), verdict.promise),
+    mayUseComputer: true,
+  });
+  onTestFinished(() => talk.ledger.close());
+  expect((await timers.through(talk.call("POST"))).ok).toBe(true);
+  talk.say("input", "Is the fair on?", 100);
+  await timers.until(() => isAsked);
+  if (hungUp) expect((await timers.through(talk.call("DELETE"))).ok).toBe(true);
+  expect(talk.kept()).toEqual([]);
+  let isDone = false;
+  const stopped = talk.runtime.close().then(() => (isDone = true));
+  await timers.pass(5);
+  expect(isDone).toBe(false);
+  return { ...talk, verdict, stopped, isDone: () => isDone };
+};
+
+describe("a daemon that stops while words are still open", () => {
+  test.each([{ hungUp: false }, { hungUp: true }])(
+    "waits for their verdict and keeps them (%p)",
+    async (how) => {
+      using timers = stoppedClock();
+      const { verdict, stopped, kept, call } = await stopWhileOpen(timers, how);
+      expect((await call("POST")).ok).toBe(false);
+      verdict.resolve("ordinary");
+      await stopped;
+      expect(kept()).toEqual(["Is the fair on?"]);
+    },
+  );
+
+  test("waits for five seconds and no longer", async () => {
+    using timers = stoppedClock();
+    const { stopped, kept, isDone } = await stopWhileOpen(timers);
+    jest.advanceTimersByTime(4_900);
+    await timers.pass(5);
+    expect(isDone()).toBe(false);
+    jest.advanceTimersByTime(100);
+    await stopped;
+    expect(kept()).toEqual([]);
+  });
+});
+
+test("a daemon stops at once when no words are open", async () => {
+  using timers = stoppedClock();
+  const { call, say, kept, runtime, ledger } = await conversation({
+    judgeScreen: async () => "ordinary",
+  });
+  expect((await timers.through(call("POST"))).ok).toBe(true);
+  say("input", "Is the fair on?", 100);
+  await timers.until(() => kept().length === 1);
+  // No time passes any more.
+  await runtime.close();
+  ledger.close();
+});
+
 test.each(["screen", "ordinary"] as const)(
   "the next call hears the last words of a camera call only if they were ordinary (%s)",
   async (verdict) => {
@@ -451,7 +510,7 @@ describe("a call that goes on", () => {
 
       if (lost === "media") await call("DELETE", { ...attempt, reason: "media-recovery" });
       if (lost === "daemon") {
-        await timers.through(host.stop());
+        await timers.over(host.stop());
         host = await conversation({ ...options, goesOn: host });
       }
       const heard = host.remember();
@@ -488,7 +547,10 @@ describe("a call that goes on", () => {
 test("words that the daemon's stop cut short count as about the screen for the call that goes on", async () => {
   using timers = stoppedClock();
   const options: Parameters<typeof conversation>[0] = {
-    judgeScreen: async () => "ordinary",
+    judgeScreen: ({ dialogue }) =>
+      dialogue.at(-1)!.text === "What does COBALT"
+        ? Promise.withResolvers<never>().promise
+        : Promise.resolve("ordinary"),
     classify: async () => "none",
   };
   let host = await conversation(options);
@@ -496,7 +558,7 @@ test("words that the daemon's stop cut short count as about the screen for the c
   try {
     expect((await timers.through(host.call("POST", attempt))).ok).toBe(true);
     host.say("input", "What does COBALT", 100);
-    await timers.through(host.stop());
+    await timers.over(host.stop());
     host = await conversation({ ...options, goesOn: host });
     expect((await timers.through(host.call("POST", attempt))).ok).toBe(true);
     host.say("input", "Is the fair on?", 200);
@@ -504,7 +566,7 @@ test("words that the daemon's stop cut short count as about the screen for the c
     host.say("output", "It opens at ten.", 300);
     await timers.pass(80);
     expect((await timers.through(host.call("DELETE", attempt))).ok).toBe(true);
-    expect(host.remember()).toEqual(["What does COBALT", "Is the fair on?"]);
+    expect(host.remember()).toEqual(["Is the fair on?"]);
   } finally {
     await host.close();
   }

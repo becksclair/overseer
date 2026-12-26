@@ -52,6 +52,7 @@ import {
   callOf,
   isHiddenReply,
   isHiddenTask,
+  isUntitledTask,
   lentSources,
   recordedSources,
   REPLY_NOT_SHOWN,
@@ -1514,10 +1515,10 @@ export function createSqliteContextPointerResolvers(options: {
           if (typeof envelope.taskId === "string" && excludedTaskIds.has(envelope.taskId)) return;
           const payload = envelope.payload;
           if (!payload || typeof payload !== "object") return;
-          const isHidden =
-            readOptions?.isLaterRead &&
-            !!envelope.taskId &&
-            isHiddenTask(options.database, sessionId, envelope.taskId);
+          const isLater = readOptions?.isLaterRead && !!envelope.taskId;
+          const isHidden = isLater && isHiddenTask(options.database, sessionId, envelope.taskId!);
+          const isUntitled =
+            isLater && isUntitledTask(options.database, sessionId, envelope.taskId!);
           const summary = isHidden ? undefined : (payload.summary ?? payload.message);
           return ofTask(
             {
@@ -1529,7 +1530,7 @@ export function createSqliteContextPointerResolvers(options: {
                     : row.event_type === "TaskCancelled"
                       ? "cancelled"
                       : "accepted",
-              ...(typeof payload.title === "string" && !isHidden ? { title: payload.title } : {}),
+              ...(typeof payload.title === "string" && !isUntitled ? { title: payload.title } : {}),
               ...(typeof summary === "string" ? { summary } : {}),
             },
             isHidden ? undefined : envelope.taskId,

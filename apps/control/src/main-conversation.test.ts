@@ -737,6 +737,13 @@ describe("the prompt index", () => {
       ["rowing", false, [given], ` (${unnamed})`],
       ["diving", false, [{ kind: "memory" }, given], ` (from memory; ${unnamed})`],
       ["fishing", false, [chat, { kind: "outside" }], ` (from whatsapp; ${unnamed})`],
+      // Someone else's words that nobody can place are said to be there, also if only given.
+      [
+        "surfing",
+        false,
+        [chat, { kind: "outside", isCarried: true }],
+        ` (from whatsapp; ${unnamed})`,
+      ],
       ["skating", true, [{ kind: "memory", isCarried: true }], ""],
     ] as const) {
       const call = saveCall(ledger, "monday", topic, { trusted, sources: labels });
