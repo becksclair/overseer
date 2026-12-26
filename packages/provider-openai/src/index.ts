@@ -84,6 +84,7 @@ import {
   type StoredAnswer,
   type UnheardAnswer,
   UnheardAnswers,
+  withoutNotes,
 } from "./unheard-answers.ts";
 import { type LookKind, UnheardLooks } from "./unheard-looks.ts";
 
@@ -11261,17 +11262,29 @@ export class OpenAiLiveGateway {
       call.unheard.sent(appendId("thinking", call.appends), answer);
       told(summary);
       if (answered === "heard") call.unheard.saidBefore(answer);
-    } else if (output.status === "completed" && output.earlierPartsTold) {
-      this.endWork(call, id);
-      if (summary) {
-        deliverResult(outputPrompts.completedRest(spoken(summary)));
-        told(summary);
-      } else deliver("conclude", outputPrompts.completedAlreadyHeard);
     } else if (output.status === "completed") {
       this.endWork(call, id);
-      if (summary) deliver("thinking", outputPrompts.completedWrapUpThinking);
-      deliverResult(spoken(summary) || outputPrompts.completedDefault);
-      if (summary) told(summary);
+      if (summary) {
+        // A telephone caller has no chat. What was left to the voice alone has no written answer.
+        const written =
+          call.sessionChannel === "standard" &&
+          (!notesToHer?.length || withoutNotes(summary, notesToHer).rest);
+        const note = [
+          !output.earlierPartsTold && outputPrompts.completedWrapUpThinking,
+          written && outputPrompts.completedInChat,
+        ]
+          .filter(Boolean)
+          .join(" ");
+        if (note) deliver("thinking", note);
+        const result = spoken(summary);
+        deliverResult(
+          output.earlierPartsTold
+            ? outputPrompts.completedRest(result)
+            : result || outputPrompts.completedDefault,
+        );
+        told(summary);
+      } else if (output.earlierPartsTold) deliver("conclude", outputPrompts.completedAlreadyHeard);
+      else deliverResult(outputPrompts.completedDefault);
     } else if (output.status === "failed") {
       this.endWork(call, id);
       deliverFailure(
