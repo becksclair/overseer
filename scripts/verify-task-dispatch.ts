@@ -13,7 +13,10 @@
  * while its prompt is still on its way, and an eighth, one that interrupts
  * after an ambiguous send without a receipt proving delivery, must leave a
  * run nobody tracks, and a ninth, a slot that lets go of an interrupt T3
- * answered ambiguously, must leave it able to land on the next task's run. The
+ * answered ambiguously, must leave it able to land on the next task's run. With
+ * one thread for both lanes a Cancel must stop the other lane's run, and a
+ * recovery that looks for the other lane's thread must fail work the operator
+ * took. The
  * traces below then run those crash states through the real ledger and the
  * real runtime startup gate, and run the operator slot's Cancel races live.
  *
@@ -628,6 +631,55 @@ async function realTraces(): Promise<void> {
   }
 }
 
+/** Each lane recovers by its own thread, whichever of the two has one. */
+async function laneTraces(): Promise<void> {
+  const directory = await mkdtemp(join(tmpdir(), "overseer-task-lanes-"));
+  try {
+    for (const boundLane of ["work", "chat"] as const) {
+      const path = join(directory, `${boundLane}.sqlite`);
+      const before = new Ledger(path);
+      before.operatorDriver = "t3";
+      try {
+        const epoch = before.startSessionConnection(SESSION, "openai", "desktop");
+        for (const lane of ["work", "chat"] as const) {
+          before.commitCommand(
+            steer(lane, `task-${lane}`, epoch),
+            () => [accepted(lane, `task-${lane}`)],
+            undefined,
+            undefined,
+            undefined,
+            { lane },
+          );
+          if (before.claimTaskDispatch(lane)?.state !== "dispatching")
+            throw new Error(`the ${lane} lane could not claim its task beside the other one`);
+        }
+        const { threadGeneration, contextEpoch } = before.operatorGeneration(SESSION, boundLane)!;
+        if (!before.bindOperatorThread({ ...binding(), threadGeneration, contextEpoch }))
+          throw new Error(`the thread of the ${boundLane} lane could not be bound`);
+      } finally {
+        before.close();
+      }
+
+      const after = new Ledger(path);
+      try {
+        after.recoverTaskDispatches();
+        for (const lane of ["work", "chat"] as const) {
+          const state = after.taskDispatchForCommand(lane)?.state;
+          const expected = lane === boundLane ? "indeterminate" : "failed";
+          if (state !== expected)
+            throw new Error(
+              `with a thread only in the ${boundLane} lane, the ${lane} task is ${state}, not ${expected}`,
+            );
+        }
+      } finally {
+        after.close();
+      }
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
 async function until(what: string, ready: () => boolean): Promise<void> {
   const deadline = Date.now() + 2000;
   while (!ready()) {
@@ -870,6 +922,8 @@ const [
   unreconciled,
   forgotten,
   resent,
+  shared,
+  crossed,
 ] = await Promise.all([
   tlc(jar, "TaskDispatch.cfg"),
   tlc(jar, "TaskDispatchBroken.cfg"),
@@ -881,6 +935,8 @@ const [
   tlc(jar, "TaskDispatchInterruptUnknownSend.cfg"),
   tlc(jar, "TaskDispatchForgetUnresolvedAbort.cfg"),
   tlc(jar, "TaskDispatchResendOnCancel.cfg"),
+  tlc(jar, "TaskDispatchSharedThread.cfg"),
+  tlc(jar, "TaskDispatchWrongLane.cfg"),
 ]);
 if (sound.code !== 0 || !sound.output.includes("No error has been found"))
   fail("the dispatch model failed", sound.output);
@@ -905,9 +961,14 @@ if (forgotten.code === 0 || !forgotten.output.includes("Invariant NoInterruptLea
   fail("letting go of an ambiguous interrupt did not fail the check", forgotten.output);
 if (resent.code === 0 || !resent.output.includes("Invariant NoSendAfterCancel is violated"))
   fail("resending a lost prompt on Cancel did not fail the check", resent.output);
+if (shared.code === 0 || !shared.output.includes("Invariant OtherLaneGoesOn is violated"))
+  fail("one thread for both lanes did not fail the check", shared.output);
+if (crossed.code === 0 || !crossed.output.includes("Invariant FailedMeansNotTaken is violated"))
+  fail("recovering by the other lane's thread did not fail the check", crossed.output);
 await realTraces();
+await laneTraces();
 await slotTraces();
 
 process.stdout.write(
-  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, or fails it unsent when its thread was never bound and queues it again when it was held, a Cancel that lands first stops the send, a Cancel acknowledged before a crash ends the unsent task at startup, a held task is queued again only when nothing was sent, a Cancel interrupts only after T3 answered the send with proof it took the prompt, an ambiguous interrupt holds the operator until T3 answers it, and removing any of those guards makes the model fail.\n`,
+  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, or fails it unsent when its thread was never bound and queues it again when it was held, a Cancel that lands first stops the send, a Cancel acknowledged before a crash ends the unsent task at startup, a held task is queued again only when nothing was sent, a Cancel interrupts only after T3 answered the send with proof it took the prompt, an ambiguous interrupt holds the operator until T3 answers it, neither lane stops or recovers the other's task, and removing any of those guards makes the model fail.\n`,
 );

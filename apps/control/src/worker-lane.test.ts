@@ -1533,7 +1533,7 @@ test("a coding thread is hidden from other sessions once any task that instructe
     return lane.bind({ ...local.scope(), taskId }, () => true)!;
   };
   const isLent = () => {
-    refreshScopedPointers(ledger, "voice-1", 1);
+    refreshScopedPointers(ledger, "voice-1");
     return ledger.contextPointers.listPointers("friday", { kinds: ["t3_thread"] }).length === 1;
   };
   const { jobId } = (await during("first").invoke(
@@ -1704,7 +1704,7 @@ test("a coding thread that was told something of another session is withheld onc
   clearSession(local.ledger, "source");
   expect(job.isShown()).toBe(false);
   expect(job.withdrawn.toSorted()).toEqual(["friday/1", "t3_thread:worker-thread", "voice-1/1"]);
-  refreshScopedPointers(local.ledger, "voice-1", 1);
+  refreshScopedPointers(local.ledger, "voice-1");
   expect(job.isShown()).toBe(false);
 });
 

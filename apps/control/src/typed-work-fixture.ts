@@ -4,6 +4,7 @@ import { BrainOperatorManager, fence, FIREWORKS_PROVIDER } from "@overseer/brain
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import {
   FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_GLM_MODEL,
   type OperatorToolBinding,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
@@ -49,6 +50,11 @@ export async function startTypedWork(
   runtimeOptions:
     | Partial<OperatorRuntimeOptions>
     | ((ledger: Ledger) => Partial<OperatorRuntimeOptions>) = {},
+  /**
+   * Whether what the owner types gets a thread of its own, from the next start of the daemon on. It
+   * runs the same scripted model.
+   */
+  chatLane: { isOn: boolean } = { isOn: false },
 ) {
   const { directory, openLedger, start } = await daemonParts((request) => {
     const client = request.headers.get("x-client-id");
@@ -149,6 +155,14 @@ export async function startTypedWork(
         manager,
         model: DEFAULT_BRAIN_MODEL,
         foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+        ...(chatLane.isOn && {
+          chat: {
+            instanceId: FIREWORKS_PROVIDER,
+            model: FIREWORKS_BRAIN_MODEL,
+            options: [{ id: "reasoningEffort", value: "low" }],
+          },
+        }),
+        alternatives: () => [{ provider: FIREWORKS_PROVIDER, model: FIREWORKS_GLM_MODEL }],
       },
       (id, generation) => ledger.operatorGenerationDriver(id, generation),
     );
@@ -237,14 +251,17 @@ export async function startTypedWork(
       },
       /** Sends the owner's words while the model follows `calls`, and returns its requests. */
       async say(id: string, words: string, uploads: string[], calls: Step[]) {
-        const [asked, ended] = [requests.length, outcomes(ledger, sessionId).length];
+        const asked = requests.length;
         script = calls;
         const input = task(sessionId, socket.epoch, id, words);
         input.payload.attachmentIds.push(...uploads);
         socket.send(from(input));
-        await until(() => outcomes(ledger, sessionId).length > ended || socket.errors.length > 0);
+        // An earlier request, which a new daemon has taken up again, can end before this one.
+        const outcome = () =>
+          outcomes(ledger, sessionId).findLast(({ taskId }) => taskId === input.taskId);
+        await until(() => outcome() || socket.errors.length > 0);
         expect(socket.errors).toEqual([]);
-        expect(outcomes(ledger, sessionId).at(-1)?.type).toBe("TaskCompleted");
+        expect(outcome()?.type).toBe("TaskCompleted");
         return requests.slice(asked);
       },
       /** Sends the owner's words while she is busy, which then wait their turn. */

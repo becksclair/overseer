@@ -1175,6 +1175,7 @@ type OpenTurn = {
     text: string;
     answers: readonly UnheardAnswer[];
     settled: readonly UnheardAnswer[];
+    isLeaving?: boolean;
   };
   cueTimer?: Timer;
   /** What she could see while these words were spoken. It can be gone before they are finished. */
@@ -3518,6 +3519,7 @@ export class OpenAiLiveGateway {
         const sooner = Date.now() + this.userQuietMs(call, call.open.user);
         if (sooner < (call.open.user.endsAt ?? Infinity))
           this.armTurn(call, "user", call.open.user);
+        this.addAtGoodbye(call, call.open.user);
       }
     } else if (event.type === "session.input_transcript.delta") this.heard(call, "user", event);
     else if (event.type === "session.output_transcript.delta") {
@@ -4803,9 +4805,12 @@ export class OpenAiLiveGateway {
     return left;
   }
 
-  /** Only that something is open, never what. Nothing of Analysis Mode is reported. */
+  /**
+   * Only that something is open, never what. Nothing of Analysis Mode is reported. Once a call has
+   * ended, what it left open stands, though its work is cleared away then.
+   */
   private reportLooks(call: ActiveCall): void {
-    if (call.analysis) return;
+    if (call.analysis || this.calls.get(call.voiceSessionId) !== call) return;
     const open = [...this.looksLeft(call).left()].toSorted();
     if (call.reportedLooks === open.join()) return;
     call.reportedLooks = open.join();
@@ -4963,14 +4968,22 @@ export class OpenAiLiveGateway {
               : toAdd.includes(answer) && !isPerhapsTold(answer);
             return isNow ? [answer] : [];
           });
-          // Her goodbye follows at once, so it cannot wait until their turn counts as over. Their
-          // voice is heard before the words of what they add.
-          const isDone = turn.text === text && call.userSpeechStopped !== false;
-          if (judged.isLeaving && isDone && this.mayNoteIn(call, turn)) this.addToReply(call, turn);
+          read.isLeaving = judged.isLeaving;
+          this.addAtGoodbye(call, turn);
         });
       },
       Math.max(0, (heardAt + endsAt) / 2 - Date.now()),
     );
+  }
+
+  /**
+   * Her goodbye follows theirs at once, so what is open cannot wait until their turn counts as over.
+   * But their voice is heard before the words of what they add.
+   */
+  private addAtGoodbye(call: ActiveCall, turn: OpenTurn): void {
+    const { cue, text } = turn;
+    const isDone = cue?.text === text && call.userSpeechStopped !== false;
+    if (cue?.isLeaving && isDone && this.mayNoteIn(call, turn)) this.addToReply(call, turn);
   }
 
   /**
@@ -5020,7 +5033,7 @@ export class OpenAiLiveGateway {
         !isSettled(answer),
     );
     for (const kind of ["thinking", "commentary"] as const) {
-      // What is surely open comes last, because the last one is the cue.
+      // The last one is the cue. So among those that rank the same, what is surely open comes last.
       const those = answers
         .filter((answer) => free.includes(answer) === (kind === "commentary"))
         .toSorted((one, other) => Number(isPerhapsTold(other)) - Number(isPerhapsTold(one)));
@@ -5046,7 +5059,7 @@ export class OpenAiLiveGateway {
     const { stillOpen, severalOpen } = openAiPrompts(call.locale).functionOutput;
     const count = groups.reduce((sum, { answers }) => sum + answers.length, 0);
     if (kind === "commentary" && count > 1)
-      this.append(call, "thinking", undefined, severalOpen(count), []);
+      this.append(call, "thinking", undefined, severalOpen, []);
     for (const [index, { answers, isLate }] of groups.entries()) {
       const as = index === groups.length - 1 ? kind : "thinking";
       const wording = (answer: UnheardAnswer) => (about: string) => {
@@ -9128,13 +9141,10 @@ export class OpenAiLiveGateway {
     call.replies = left?.replies ?? [{ ...HIDDEN_REPLY }];
     // All of it is for the owner.
     if (this.isExternalPhone(call)) return;
+    const stored = stillUnheard?.();
+    const answers = stored?.answers.flatMap((answer) => this.withWords(call, answer)) ?? [];
     if (!left) {
-      const stored = stillUnheard?.();
       if (!stored) return;
-      const answers = stored.answers.flatMap(({ output, ...answer }) => {
-        const about = wordsOf(output, call.locale);
-        return about ? { ...answer, about } : [];
-      });
       call.unheard = UnheardAnswers.restored(answers);
       call.looks = UnheardLooks.restored(stored.looks);
       return;
@@ -9148,9 +9158,30 @@ export class OpenAiLiveGateway {
       if (!gone.thisConnectionOnly) call.watchDropped.set(key, gone);
     call.idleNudges.push(...left.idleNudges);
     call.unheard = left.unheard;
+    // The last connection knows of all that it sent itself. Of the rest it can have missed some.
+    for (const answer of answers)
+      if (answer.id !== undefined) call.unheard.follow(answer, -Infinity);
     call.looks = left.looks;
     this.flushWatch(call);
     this.scheduleIdleNudge(call);
+  }
+
+  private withWords(call: ActiveCall, { output, ...answer }: StillUnheard["answers"][number]) {
+    const about = wordsOf(output, call.locale);
+    return about ? [{ ...answer, about }] : [];
+  }
+
+  /**
+   * The device that the call is on has this result and gives it to her itself. Nothing says whether
+   * she got it, so it is open from now on, under its `id` once, until the owner has heard it.
+   */
+  followLateResult(
+    identity: { voiceSessionId: string; providerSessionId: string },
+    result: StillUnheard["answers"][number],
+  ): void {
+    const call = this.calls.get(identity.voiceSessionId);
+    for (const answer of call ? this.withWords(call, result) : [])
+      this.followResult(identity, answer);
   }
 
   /** What stops a message from going out now, until she has been told of it as one was asked for. */
