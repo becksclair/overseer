@@ -34,6 +34,7 @@ import {
   lentSources,
   recordedSources,
   REPLY_NOT_SHOWN,
+  SAID_IN_PRIVATE,
 } from "./source-labels.ts";
 import { shownTurns } from "./spoken-order.ts";
 import { IS_WORKED_ON, workOnRecord } from "./work-on-record.ts";
@@ -132,6 +133,8 @@ type Entry = {
   at: string;
   /** Where it was said, as a heading. */
   place: string;
+  /** Stands on a line of its own before it, for what is not among the messages. */
+  lead?: string;
   /** Scrubbed, with who said it. */
   text: string;
   /**
@@ -531,6 +534,7 @@ function toEntries(
       taskId,
       at: message.createdAt,
       ...placeOf(event),
+      ...(message.hiddenReplyBefore && { lead: `You: ${SAID_IN_PRIVATE}` }),
       sources: [] as Sources,
       note: "",
       isGiven: true,
@@ -612,6 +616,7 @@ function render(entries: readonly Entry[], clock: Clock) {
     const next = `[${entry.place}, ${clock.day(entry.at)}]`;
     if (next !== heading) add((heading = next));
     const from = at;
+    if (entry.lead) add(`${clock.time(entry.at)} ${entry.lead}`);
     add(`${clock.time(entry.at)} ${entry.text}${entry.note}`);
     spans.push({ entry, from, to: at - 1 });
   }
@@ -668,7 +673,7 @@ const spanning = (a: Stretch, b: Stretch): Stretch => ({
 });
 
 const hashOf = (note: string) => Bun.hash(note).toString(36);
-const sizeOf = ({ text, note }: Entry) => bytes(text) + bytes(note);
+const sizeOf = ({ lead = "", text, note }: Entry) => bytes(lead) + bytes(text) + bytes(note);
 
 /** Collects messages and keeps the newest that fit. */
 class Newest {

@@ -11,7 +11,7 @@ import {
   KEEPS_TASK_OUT,
 } from "./main-conversation.ts";
 import { hiddenReplies } from "./source-labels.ts";
-import { ownerTurnsBeforeHidden } from "./spoken-order.ts";
+import { ownerTurnsBeforeHidden, turnsAfterHidden } from "./spoken-order.ts";
 
 /** Who asks. A client connection is not enough: a phone names itself and is looked up each time. */
 export type HistoryReader = { kind: "admin" } | { kind: "device"; deviceId: string };
@@ -139,9 +139,14 @@ export function readConversationHistory(
 
 /**
  * `isHidden`: a reply whose words a model may not be shown. `laterWordsNotShown`: the owner said
- * something after this that it may not be shown either.
+ * something after this that it may not be shown either. `hiddenReplyBefore`: the voice said something
+ * private before this, which is not among the messages.
  */
-export type SharedMessage = SessionChatMessage & { isHidden?: true; laterWordsNotShown?: true };
+export type SharedMessage = SessionChatMessage & {
+  isHidden?: true;
+  laterWordsNotShown?: true;
+  hiddenReplyBefore?: true;
+};
 
 type SharedEvent = Pick<EventRow, "sequence" | "begun"> & {
   eventId: string;
@@ -207,11 +212,13 @@ export function readSharedTurns(
     saidByOwner.map(({ eventId }) => eventId),
     { cleared, withTyped: !spoken },
   );
+  const isAfterHidden = turnsAfterHidden(database, sessionId, events.toReversed());
   const turns = events.flatMap((event) => {
     const message: SharedMessage | undefined = messages.get(event.sequence);
     if (!message) return [];
     if (isHidden(event)) message.isHidden = true;
     if (marked.has(event.eventId)) message.laterWordsNotShown = true;
+    if (isAfterHidden.has(event)) message.hiddenReplyBefore = true;
     return { event, message };
   });
   return { turns, isAll };
