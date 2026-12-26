@@ -7928,12 +7928,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const { to, text, subject } = message;
           const changed = "You have added something since.";
           for (let attempt = 0; attempt < 2; attempt++) {
-            // Speech can start before its transcript arrives. Wait for the whole turn within
-            // the same time budget as a check, then leave it to the owner if still unresolved.
-            const deadline = Date.now() + TOOL_INTENT_LIMITS.maxTimeoutMs;
+            // The judge's timeout starts only once the owner has finished speaking. A normal
+            // spoken turn can last longer than the entire check.
             while (speechPending()) {
               signal.throwIfAborted();
-              if (Date.now() >= deadline) return changed;
+              if (!cardsLive()) return "That request is over.";
               await Bun.sleep(50);
             }
             const words = wordsToJudge();

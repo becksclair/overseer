@@ -3,7 +3,7 @@
  * shows it. The service, the workers, their scripts, the plugin connection and the receipts are the
  * real ones. The chat plugin runs on loopback and reaches nobody.
  */
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { OutgoingMessage, Sources } from "@overseer/protocol";
@@ -1511,4 +1511,25 @@ test("a message in chat cannot erase an unknown send on the same session's call"
   expect(await send(scope.taskId, scope.threadGeneration, "Tuesday works.")).toBe(true);
   expect(await send("chat-task", chat.threadGeneration, "Noon works.")).toBe(true);
   expect(await send("retry", chat.threadGeneration, "Tuesday works.")).toBe(false);
+});
+
+test("an ordinary turn longer than the judge timeout gets checked once it finishes", async () => {
+  const at = await onCall(request);
+  at.state.givenSources = [{ kind: "whatsapp" }];
+  let pending = true;
+  const spoken = "The lines on the cover are starting to look like water.";
+  at.state.speechPending = () => {
+    if (!pending) return false;
+    pending = false;
+    setSystemTime(Date.now() + 6000);
+    at.say(spoken);
+    return true;
+  };
+  try {
+    await at.goes(asked());
+    expect(at.state.judged).toMatchObject([{ instruction: request + "\n" + spoken }]);
+    expect(at.chat.sent).toHaveLength(1);
+  } finally {
+    setSystemTime();
+  }
 });
