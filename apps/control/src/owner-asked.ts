@@ -28,7 +28,9 @@ const askedMessageSchema = z.strictObject({
     .trim()
     .min(1)
     .max(20_000)
-    .describe("What goes out, word for word. Nothing is added to it, not even a greeting."),
+    .describe(
+      "What goes out, word for word. Nothing is added to it, not even a greeting. It is only what the owner wants this person to be told. What they say to you in the same breath, about their day, what they are doing, the person or you, stays between the two of you. If you cannot tell whether a part was meant for the person, omit this message, and the owner sees it on a card first.",
+    ),
   subject: z
     .string()
     .trim()

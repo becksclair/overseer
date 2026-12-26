@@ -27,7 +27,7 @@ import { projectOpenAiKey } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 /** What one question can come to, rounded up. */
-const TOKENS = { inputTokens: 1_000, outputTokens: 600 };
+const TOKENS = { inputTokens: 1_000, outputTokens: 900 };
 const AT_ONCE = 4;
 /** One late answer says nothing about the rest. With more of them, something is wrong. */
 const MAX_FAILED = 3;

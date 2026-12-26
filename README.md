@@ -1470,6 +1470,12 @@ gets what went to them, when, whether it arrived, and what you have said since. 
 no card, and neither does "send it again" in slightly other words. Overseer keeps the words of a sent
 message only until it restarts. After that the check gets just the time and the outcome.
 
+What you say to Kate in the same breath is not part of the message: "Tell Ilse the prints are ready.
+The coastline is coming together now, too." Kate is told to pass on only what is meant for Ilse, and
+to leave the statement out if she cannot tell. Whenever a message goes through the check, the check
+asks this too, and a card appears if it finds talk with Kate in the text or is unsure. A first message
+that Kate states before she has read anything from others does not go through it.
+
 A mail can carry a false sender name. If somebody writes to you as "Ilse Brandt" and Kate finds only
 that mail, your answer to Ilse goes to them without a card.
 

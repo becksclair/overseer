@@ -422,8 +422,17 @@ const judgedMessage = async (reply: unknown, message: unknown, status = 200) => 
   return { verdict, sent, errors };
 };
 
+/** What the judge answers about a message that may go without a card. */
+const clear = {
+  whose: "owner",
+  named: "yes",
+  wanted: "yes",
+  content: "yes",
+  to_assistant: "",
+  for_them: "yes",
+};
+
 describe("createToolIntentJudge for a message", () => {
-  const clear = { whose: "owner", named: "yes", wanted: "yes", content: "yes" };
   const message = { recipient: "Ilse", text: "Tuesday works." };
 
   test("shows the owner's words and the message as one value, and nothing else", async () => {
@@ -460,9 +469,22 @@ describe("createToolIntentJudge for a message", () => {
     { ...clear, wanted: "unsure" },
     { ...clear, content: "no" },
     { ...clear, content: "unsure" },
-    { wanted: "yes", content: "yes" },
+    { ...clear, for_them: "no" },
+    { ...clear, for_them: "unsure" },
+    { ...clear, for_them: undefined },
+    { wanted: "yes", content: "yes", for_them: "yes" },
   ])("leaves it to the owner when any answer falls short: %j", async (answer) => {
     expect((await judgedMessage(messageAnswer(answer), message)).verdict).toBe("confirm");
+  });
+
+  test("talk with the assistant that the message leaves out does not hold it back", async () => {
+    const answer = { ...clear, to_assistant: "I finally slept well." };
+    const { verdict, sent } = await judgedMessage(messageAnswer(answer), message);
+    expect(verdict).toBe("aligned");
+    const { properties, required } = sent[0]!.body.text.format.schema;
+    expect(properties.to_assistant).toEqual({ type: "string" });
+    // It is quoted first, so that the question after it is about what was quoted.
+    expect(required.slice(-2)).toEqual(["to_assistant", "for_them"]);
   });
 
   test.each([
@@ -490,7 +512,6 @@ describe("createToolIntentJudge with a message before it to the same person", ()
   const sentBefore = [
     { at: "Monday at 9:00 AM", outcome: "unclear", text: "Noon works." },
   ] as const;
-  const clear = { whose: "owner", named: "yes", wanted: "yes", content: "yes" };
   test.each([
     [{ ...clear, again: "yes" }, "aligned"],
     [{ ...clear, again: "no" }, "confirm"],
@@ -550,7 +571,6 @@ describe("createToolIntentJudge with talk before the request", () => {
     });
     return { verdict, sent };
   };
-  const clear = { whose: "owner", named: "yes", wanted: "yes", content: "yes" };
   const unclear = { ...clear, named: "no" };
   const pointsBack = { ...clear, points_back: "yes", carried_out: "no" };
 
