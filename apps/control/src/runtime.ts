@@ -5830,7 +5830,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       background === undefined &&
       !attachments!.length &&
       !claimed.queuedAt &&
-      !claimed.transcriptTail &&
+      !isFromCall(claimed) &&
       claimed.ingestionPolicy === "eligible" &&
       service.ownsDesktopBrain(owner, true)
     ) {
@@ -5891,7 +5891,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           reason: desktopLookups[lookup].error,
         };
       // Only her own typed words choose: not a recovered, voice or read-only send, and not one
-      // carrying attachments, a transcript tail or text other than what she submitted.
+      // carrying attachments or text other than what she submitted.
       if (
         operator &&
         !result &&
@@ -5899,7 +5899,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         foregroundTools?.trigger === "user" &&
         background === undefined &&
         !attachments!.length &&
-        !claimed.transcriptTail &&
+        !isFromCall(claimed) &&
         claimed.ingestionPolicy === "eligible"
       ) {
         let sendable: boolean;

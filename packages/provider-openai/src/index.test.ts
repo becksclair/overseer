@@ -2198,6 +2198,41 @@ describe("OpenAiLiveGateway", () => {
     expect(text).toContain("more left out");
   });
 
+  test.each([
+    ["minor", { bare: true, isMinor: true }],
+    ["card", { bare: true }],
+    ["news", {}],
+  ] as const)("a %s update that made room for newer ones is counted", async (_kind, given) => {
+    const updates = Array.from({ length: 19 }, (_, index) => ({ brief: `No ${index}.`, ...given }));
+    const text = (await restatedUpdates(updates))[1]!;
+    expect(text.split("\n").filter((line) => line.startsWith("- "))).toHaveLength(16);
+    expect(text).toContain("(3 more left out");
+  });
+
+  test("the updates that made room are counted on a new connection, and are gone with a Reset", async () => {
+    const { live, note, reconnect } = await reconnecting();
+    for (let index = 0; index < 18; index += 1)
+      note({ key: `card-${index}`, brief: `Card ${index}.` });
+    // One that is told anew is there again.
+    note({ key: "card-0", brief: "Card 0 again." });
+    live.gateway.closeCall("voice-1");
+    const after = await reconnect();
+    const compact = async (): Promise<string> => {
+      const before = after("instructions").length;
+      for (const usage_ratio of [0.92, 0.31])
+        live.push({ type: "session.usage.updated", context_window: { usage_ratio } });
+      await until(() => after("instructions").length > before + 1);
+      return after("instructions").at(-1)!;
+    };
+    expect(await compact()).toContain("(2 more left out");
+    live.gateway.forgetConversation("voice-1");
+    note({ key: "later", brief: "A later card." });
+    const text = await compact();
+    expect(text).toContain("A later card.");
+    expect(text).not.toContain("left out");
+    live.gateway.closeCall("voice-1");
+  });
+
   test("no newer card is left out while an older one stays", async () => {
     // What is newest fills the append, up to less than the start of another long one.
     const long = [1, 2, 3, 4].map((index) => ({

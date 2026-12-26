@@ -42,6 +42,7 @@ import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { FakePhoneRealtime, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
+import { learnFromPreviousToolName } from "./learning/brain-learning-tools.ts";
 import { Ledger } from "./ledger.ts";
 import { excludeTask } from "./main-conversation-fixture.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
@@ -4052,6 +4053,48 @@ describe("brain driver", () => {
     } finally {
       freshControl?.close();
       legacyControl?.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a request typed during a call has the choices of any typed one, also with what was said there", async () => {
+    const { directory, fixture, openLedger, start } = await daemonParts(() => ({
+      kind: "admin",
+      ownedDesktop: true,
+    }));
+    const ledger = openLedger("brain");
+    const low = tandem("low");
+    const picked: string[] = [];
+    const paths = {
+      workspace: join(directory, "procedures"),
+      ledgerPath: join(directory, "brain.sqlite"),
+      statePath: join(directory, "learning.sqlite"),
+    };
+    const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+      // Something private was said last.
+      openAiRealtime: Object.assign(new FakePhoneRealtime(), { lastHiddenReply: () => ({}) }),
+      procedureDiscovery: () => undefined,
+      nativeLearning: { paths, signal: new AbortController().signal },
+      taskEffort: {
+        selection: { static: low, candidates: [low, tandem("high")] },
+        probe: async () => {},
+        pick: async ({ excerpt }) => {
+          picked.push(excerpt);
+          return "high";
+        },
+      },
+    });
+    const socket = await connect(runtime.port!, "typed", { type: "start", owner: "desktop" });
+    try {
+      socket.send(task("typed", socket.epoch, "yes", "Yes, please."));
+      await until(() => outcomes(ledger, "typed").length === 1);
+      expect(ledger.taskDispatchForCommand("yes")!.transcriptTail).toBeDefined();
+      expect(picked).toEqual(["Yes, please."]);
+      expect(fixture.requests[0]!.reasoningEffort).toBe("high");
+      expect(fixture.requests[0]!.tools).toContain(learnFromPreviousToolName);
+    } finally {
+      socket.close();
       await runtime.close();
       ledger.close();
     }

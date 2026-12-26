@@ -1412,6 +1412,8 @@ type ActiveCall = {
   /** The latest watch update per watched thing, and those not yet given to the voice model. */
   watchFacts: Map<string, WatchFact>;
   watchPending: Set<string>;
+  /** Those that had to make room for newer ones, so that she is told that there were more. */
+  watchDropped: Map<string, Pick<WatchFact, "bare">>;
   watchTimer?: Timer;
   /** She read them again after a compaction. That stays in force until another block replaces it. */
   isWatchRestated?: true;
@@ -2185,6 +2187,7 @@ export class OpenAiLiveGateway {
       | "providerSessionId"
       | "watchFacts"
       | "watchPending"
+      | "watchDropped"
       | "idleNudges"
       | "unheard"
       | "looks"
@@ -2719,6 +2722,7 @@ export class OpenAiLiveGateway {
         results: [],
         watchFacts: new Map(),
         watchPending: new Set(),
+        watchDropped: new Map(),
         lastTranscriptAt: Date.now(),
         idleNudges: swapFrom ? [...swapFrom.idleNudges] : [],
         analysisTriggerTrace: swapFrom ? [...swapFrom.analysisTriggerTrace] : [],
@@ -2806,6 +2810,7 @@ export class OpenAiLiveGateway {
         call.background = [...swapFrom.background];
         call.watchFacts = forNewConnection(swapFrom.watchFacts);
         call.watchPending = new Set(swapFrom.watchPending);
+        call.watchDropped = new Map(swapFrom.watchDropped);
         // The new session has not been told how things stand.
         for (const [key, { standing }] of call.watchFacts) if (standing) call.watchPending.add(key);
         call.idleNudges = [...swapFrom.idleNudges];
@@ -3535,7 +3540,7 @@ export class OpenAiLiveGateway {
     const write = () =>
       prompts.compactionUpdates(
         facts.flatMap((fact) => kept.get(fact) ?? []),
-        facts.length - kept.size,
+        facts.length - kept.size + call.watchDropped.size,
       );
     const fits = (fact: WatchFact, brief: string) => {
       kept.set(fact, brief);
@@ -8402,7 +8407,10 @@ export class OpenAiLiveGateway {
   }
 
   /** What came of the owner's own request, unlike news from outside, goes with a Reset. */
-  private forgetBareFacts(of: Pick<ActiveCall, "watchFacts" | "watchPending">): void {
+  private forgetBareFacts(
+    of: Pick<ActiveCall, "watchFacts" | "watchPending" | "watchDropped">,
+  ): void {
+    for (const [key, { bare }] of of.watchDropped) if (bare) of.watchDropped.delete(key);
     for (const [key, { bare }] of of.watchFacts)
       if (bare) {
         of.watchFacts.delete(key);
@@ -8436,6 +8444,7 @@ export class OpenAiLiveGateway {
       call.watchFacts.set(key, fact);
       call.watchPending.add(key);
     }
+    call.watchDropped = left.watchDropped;
     call.idleNudges.push(...left.idleNudges);
     call.unheard = left.unheard;
     call.looks = left.looks;
@@ -8545,6 +8554,7 @@ export class OpenAiLiveGateway {
     if (input.bare && call.watchFacts.get(key)?.brief === brief) return true;
     this.supersedeWatch(call, key);
     call.watchFacts.delete(key);
+    call.watchDropped.delete(key);
     call.watchFacts.set(key, {
       brief,
       sources: input.standing ? [] : (input.sources ?? "unknown"),
@@ -8562,7 +8572,9 @@ export class OpenAiLiveGateway {
       );
       if (history.length <= MAX_WATCH_FACTS) break;
       // A rule in force outlasts news: it may still wait to be told, and is not sent again.
-      const [oldest] = history.find(([, { standing }]) => !standing) ?? history[0]!;
+      const [oldest, gone] = history.find(([, { standing }]) => !standing) ?? history[0]!;
+      // A compaction gives back neither a rule nor what was over once it was given.
+      if (!gone.standing && !gone.isPassing) call.watchDropped.set(oldest, { bare: gone.bare });
       call.watchFacts.delete(oldest);
       call.watchPending.delete(oldest);
     }
@@ -10906,6 +10918,7 @@ export class OpenAiLiveGateway {
       watchFacts: call.watchFacts,
       // The next connection has been told none of them, so it marks its own.
       watchPending: new Set(),
+      watchDropped: call.watchDropped,
       idleNudges: [...call.idleNudges],
       unheard: call.unheard.carried(),
       looks: this.looksLeft(call),
