@@ -142,7 +142,7 @@ async function fixture(
     false,
     false,
     undefined,
-    progress && { progress: () => progress },
+    progress && { progress: () => ({ ...progress }) },
   )!;
   return {
     tools,
@@ -265,6 +265,9 @@ test("parallel coding calls after outside text get distinct cards in order, with
   expect(second.args).toEqual({ task: "Second" });
   expect(second.approvalId).not.toBe(first.approvalId);
   expect(second.expiresAt).toBe(Date.now() + 120_000);
+  // A late answer to the first card is none to this one.
+  expect((await f.decide(first.approvalId, "late")).type).toBe("error");
+  expect(f.effects).toEqual([]);
   await f.decide(second.approvalId, "second");
   expect(await two).toMatchObject({ status: "started" });
   expect(f.effects).toEqual(["launch", "Second"]);
@@ -281,6 +284,39 @@ test("several jobs of one request start without a card, together and one after a
   ]);
   expect(await start("Third")).toMatchObject(started);
   expect(f.effects).toEqual(["launch", "First", "launch", "Second", "launch", "Third"]);
+});
+
+test("another try does not start the same job twice, unless the owner spoke or it was stopped", async () => {
+  const progress = { run: 0, additions: 0, isOwnerSilent: false };
+  await using f = await fixture({ cards: false, progress });
+  const start = async (task: string) =>
+    (await f.tools.invoke("delegate_coding", { task }, { toolCallId: crypto.randomUUID() })) as {
+      jobId: string;
+      status: string;
+    };
+  const { jobId } = await start("First");
+  // Within one run she can want it twice.
+  expect((await start("First")).status).toBe("started");
+
+  progress.run = 1;
+  expect(await start("First")).toEqual({
+    kind: "result",
+    jobId,
+    status: "already started",
+  } as never);
+  progress.isOwnerSilent = true;
+  expect((await start("First")).status).toBe("already started");
+  progress.isOwnerSilent = false;
+  expect((await start("Second")).status).toBe("started");
+  progress.run = 2;
+  const second = await start("Second");
+  expect(second.status).toBe("already started");
+  await f.tools.invoke("coding_cancel", { jobId: second.jobId }, { toolCallId: "stop" });
+  expect((await start("Second")).status).toBe("started");
+  progress.additions = 1;
+  expect((await start("First")).status).toBe("started");
+  const launched = f.effects.filter((effect) => effect !== "launch");
+  expect(launched).toEqual(["First", "First", "Second", "stop", "Second", "First"]);
 });
 
 test.each([false, true])(
