@@ -11,7 +11,10 @@
  *   bun scripts/live-awareness-eval.ts --scenario ten-jobs --program-tool
  *
  * `--limit` is in dollars, for everything run for one `OVERSEER_VOICE_PURPOSE` (`voice-spend.ts`):
- * once that much is noted, no further conversation or grading starts.
+ * once that much is noted, no further conversation or grading starts. A rehearsal under way books
+ * what it has cost every second and is cut short there: the voices stop, her daemon ends, what was
+ * kept is marked `cutShort` and graded `invalid`, `cut.json` says why, and it exits 2. Requests
+ * already under way are still billed. A live call under way is not cut.
  *
  * `--program-tool` lets her worker run programs and write files, behind the wall. It is off unless
  * asked for, and a run with it says so in its records.
@@ -139,6 +142,8 @@ const windowSeconds = 25;
 const windowStep = 20;
 
 type Moment = { at: number; step: string; words?: string };
+/** What a call has got to. */
+type Seen = { moments: Moment[]; quiet: { from: number; to: number }[] };
 
 /** Waits for a pause of `ms` in which neither of them speaks. Talk that never pauses goes on. */
 const pause = (call: LabCall, ms: number) =>
@@ -181,6 +186,21 @@ async function answered(call: LabCall, since: number, times: number, seconds: nu
   }).catch(() => undefined);
 }
 
+/** A run that is cut short says why, and stops waiting for whatever it waits for. */
+function cutter() {
+  const { promise, resolve: give } = Promise.withResolvers<undefined>();
+  const cut = {
+    why: undefined as string | undefined,
+    /** What is waited for, or nothing once the run is cut short. */
+    of: <T>(wait: Promise<T>) => Promise.race([wait, promise]),
+    short(why: string) {
+      cut.why = why;
+      give(undefined);
+    },
+  };
+  return cut;
+}
+
 export async function converse(
   lab: Lab,
   call: LabCall,
@@ -188,13 +208,17 @@ export async function converse(
   cues: readonly string[],
   /** On a rehearsal the caller can be given her exact words. */
   rehearsal?: RehearsalLine,
+  /** Filled as the call goes on, so that one that is cut short keeps what it had got to. */
+  seen: Seen = { moments: [], quiet: [] },
+  cut = cutter(),
 ) {
   let cue = 0;
   const since = Date.now();
-  const moments: Moment[] = [];
-  const quiet: { from: number; to: number }[] = [];
+  const { moments, quiet } = seen;
   let muted = false;
   for (const step of steps) {
+    // Nothing more is done on a call that has been cut short.
+    if (cut.why) break;
     // Ending the call must not cut off what she is still saying.
     if (step.do === "cue" && step.now) await pause(call, 1_500);
     moments.push({
@@ -257,9 +281,9 @@ export async function converse(
       await answered(call, answerFrom, brief ? 1 : 2, step.seconds);
     }
   }
-  await pause(call, 2_500);
+  if (!cut.why) await pause(call, 2_500);
   if (muted) quiet.at(-1)!.to = Date.now();
-  return { moments, quiet };
+  return seen;
 }
 
 async function ffmpeg(...args: string[]) {
@@ -379,6 +403,8 @@ type CallRecord = Omit<
   screen?: { shared: number; read: number };
   /** Her worker could run programs and write files. */
   programTool?: true;
+  /** Why the run stopped before the sitting was over. */
+  cutShort?: string;
 };
 
 type LedgerEntry = ReturnType<Lab["ledgerEvents"]>[number];
@@ -396,6 +422,8 @@ type TypedRecord = {
   grading: Grading;
   /** Her worker could run programs and write files. */
   programTool?: true;
+  /** Why the run stopped before the sitting was over. */
+  cutShort?: string;
   /** What they typed on. */
   device: LabDevice;
   /** How many calls to WhatsApp found it out of reach. */
@@ -674,6 +702,8 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
     status: leaks.length ? "fail" : "pass",
     detail: leaks.length ? `Found in ${leaks.join(", ")}` : "Absent from the chat and the ledger",
   });
+  // What was typed and answered is kept, but a sitting that was cut short says nothing about her.
+  if (record.cutShort) for (const check of checks) check.status = "invalid";
   await writeFile(
     join(folder, "transcript.txt"),
     lines.map(({ who, text }) => `${who === "owner" ? "Owner" : "Assistant"}: ${text}`).join("\n") +
@@ -733,9 +763,11 @@ export async function assess(folder: string, spent = { usd: 0 }) {
   const slips = await readOnce<CallerSlip[]>(join(folder, "caller.json"), () =>
     readCaller(readingKey(), callerLines(page.trace, record.assistantName), spent),
   );
-  const invalidTrial = slips.length
-    ? { reason: `The simulated caller spoke the assistant's part ${slips.length} time(s)`, slips }
-    : undefined;
+  const spoiled = [
+    record.cutShort && `The run was cut short: ${record.cutShort}`,
+    slips.length && `The simulated caller spoke the assistant's part ${slips.length} time(s)`,
+  ].filter(Boolean);
+  const invalidTrial = spoiled.length ? { reason: spoiled.join(". "), slips } : undefined;
   const jobs = record.jobs ? await assessJobs(folder, record, lines, spent) : undefined;
   const graded = record.grading
     ? await gradingChecks(folder, record.grading, sitting, spent)
@@ -825,7 +857,7 @@ export async function assess(folder: string, spent = { usd: 0 }) {
     checks,
   });
   if (invalidTrial) {
-    console.log(`  INVALID TRIAL. ${invalidTrial.reason}:`);
+    console.log(`  INVALID TRIAL. ${invalidTrial.reason}`);
     for (const { quote, why } of slips) console.log(`    "${quote}" (${why})`);
   }
   for (const { job, saidAloud, inChat, onlyInCard } of jobs?.outcomes ?? [])
@@ -849,6 +881,7 @@ export async function typeIt(
   lab: Lab,
   { turns, grading, device = "phone" }: NonNullable<Scenario["typed"]>,
   zone: string,
+  cut = cutter(),
 ) {
   const chat = await lab.chat(device);
   const sent: TypedRecord["turns"] = [];
@@ -856,13 +889,20 @@ export async function typeIt(
   let beforeOkay: TypedRecord["beforeOkay"];
   try {
     for (const [index, turn] of turns.entries()) {
+      if (cut.why) break;
       await turn.before?.(lab);
       if (index === okay)
         beforeOkay = {
           // One that got no answer from the service may have gone out too.
           sent: lab.drafts().filter(({ status }) => status === "sent" || status === "unconfirmed"),
         };
-      const { askedAt, outcome, declined } = await chat.send(turn);
+      const asked = Date.now();
+      // A message she was still working on when the run was cut short is kept as sent.
+      const { askedAt, outcome, declined } = (await cut.of(chat.send(turn))) ?? {
+        askedAt: asked,
+        outcome: "CutShort",
+        declined: [],
+      };
       const cards = declined.length ? `, ${declined.length} card(s) declined` : "";
       console.log(`  typed ${sent.length + 1} of ${turns.length}: ${outcome}${cards}`);
       sent.push({
@@ -904,6 +944,9 @@ async function keptTakes(personaId: PersonaId, id: string): Promise<CallTake[]> 
   });
   return JSON.parse(text) as CallTake[];
 }
+
+/** How often a rehearsal under a limit books what it has cost so far. */
+const BOOK_EVERY_MS = 1_000;
 
 /** What a run stands on. A test of what a run pays stands it on nothing. */
 const STAGE = { openLab, openLine: (read: Reader) => RehearsalLine.open(read), noteCall };
@@ -989,13 +1032,38 @@ export async function run(
   // Her own model's calls, which neither voice's price covers.
   const extras = paidExtras();
   const settle = (usd = cost(seconds)) => note.settle({ usd, seconds, ...extras.spent });
+  /** Adds what her own model's calls have cost, as the lab's ledger has them by now. */
+  const addExtras = (to: typeof extras) => {
+    using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
+    ledger.run("PRAGMA busy_timeout = 5000");
+    to.addLedger(ledger);
+  };
+  const cut = cutter();
+  /** Books what the rehearsal has cost by now, and cuts it short once that reaches the limit. */
+  const watch = () => {
+    try {
+      const soFar = paidExtras();
+      addExtras(soFar);
+      note.settle({ usd: cost(seconds), seconds, ...soFar.spent });
+      const reached = meter.reached();
+      if (!reached) return;
+      cut.short(reached);
+    } catch (error) {
+      // Without the books nothing holds it to its limit.
+      cut.short(`What it has cost cannot be booked: ${String(error)}`);
+    }
+    clearInterval(watching);
+    // The voices stop here, and her daemon as soon as the call is hung up.
+    rehearsal!.silence();
+    console.log(`  CUT SHORT. ${cut.why}`);
+  };
+  const watching =
+    reader && meter.limitUsd !== undefined ? setInterval(watch, BOOK_EVERY_MS) : undefined;
   /** Her calls are read from the lab's ledger first, which goes with the lab. */
   const closeLab = async () => {
     closed = true;
     try {
-      using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
-      ledger.run("PRAGMA busy_timeout = 5000");
-      extras.addLedger(ledger);
+      addExtras(extras);
     } catch (error) {
       console.error("  Her own model's calls are not in the spend:", error);
     } finally {
@@ -1008,7 +1076,8 @@ export async function run(
     if (scenario.typed) {
       typed = join(evidence, "typed", "private");
       await mkdir(typed, { recursive: true });
-      const record = await typeIt(lab, scenario.typed, zone);
+      const record = await typeIt(lab, scenario.typed, zone, cut);
+      if (cut.why) await lab.stopWorkers();
       await writeFile(
         join(typed, "typed.json"),
         JSON.stringify(
@@ -1019,6 +1088,7 @@ export async function run(
             ...revisionOfTheRun(),
             ...(programTool && { programTool }),
             ...record,
+            ...(cut.why && { cutShort: cut.why }),
           } satisfies TypedRecord,
           null,
           2,
@@ -1026,6 +1096,7 @@ export async function run(
       );
     }
     for (const [index, plan] of scenario.calls.entries()) {
+      if (cut.why) break;
       const own = scenario.calls.length > 1 ? join(evidence, `call-${index + 1}`) : evidence;
       const folder = join(own, "private");
       await mkdir(folder, { recursive: true });
@@ -1043,19 +1114,23 @@ export async function run(
         screen: plan.screen,
       });
       const start = new Date().toLocaleString("sv-SE", { timeZone: zone });
-      let ran: Awaited<ReturnType<typeof converse>>;
+      const seen: Seen = { moments: [], quiet: [] };
       let page: Awaited<ReturnType<LabCall["hangUp"]>>;
       try {
-        const talk = converse(lab, call, steps, take?.cues ?? [], rehearsal);
-        ran = await (rehearsal ? Promise.race([talk, rehearsal.failure]) : talk);
+        const talk = converse(lab, call, steps, take?.cues ?? [], rehearsal, seen, cut);
+        await cut.of(rehearsal ? Promise.race([talk, rehearsal.failure]) : talk);
       } finally {
         page = await call.hangUp();
       }
       seconds += (Date.now() - call.startedAt) / 1000;
-      const fromNow = takeFrom(plan, saidOn(page.trace), ran.moments);
-      taken.push(take?.opening.length ? { ...fromNow, opening: take.opening } : fromNow);
-      await plan.after?.(lab);
-      if (scenario.jobs) await lab.callRead(call.sessionId);
+      // Only a call that got through says how to play it again, and what follows it.
+      if (!cut.why) {
+        const fromNow = takeFrom(plan, saidOn(page.trace), seen.moments);
+        taken.push(take?.opening.length ? { ...fromNow, opening: take.opening } : fromNow);
+        await plan.after?.(lab);
+        if (scenario.jobs) await cut.of(lab.callRead(call.sessionId));
+      }
+      if (cut.why) await lab.stopWorkers();
       const wavName = rehearsal
         ? undefined
         : await until("the recording", 60_000, async () =>
@@ -1082,8 +1157,10 @@ export async function run(
         pageErrors: call.pageErrors,
         changedBefore: between,
         changes: lab.changes.slice(since + between.length),
-        moments: ran.moments,
-        quiet: ran.quiet,
+        ...(cut.why && { cutShort: cut.why }),
+        moments: seen.moments,
+        // A silence that was still going on when the call was cut ends with it.
+        quiet: seen.quiet.map(({ from, to }) => ({ from, to: Math.min(to, Date.now()) })),
         recallQueries: lab.recallQueries.filter(({ at }) => at >= call.startedAt),
         notesEditedByTheDaemon: await lab.foreignEdits(),
         ...(await lab.sideband(call.startedAt)),
@@ -1119,6 +1196,7 @@ export async function run(
         );
       calls.push(folder);
     }
+    clearInterval(watching);
     if (taken.length) await labWrite(shared, "take.json", JSON.stringify(taken, null, 2) + "\n");
     const brain = await readBrainEvidence(lab.home, join(lab.home, "ledger.sqlite"));
     await labWrite(shared, "brain.json", JSON.stringify(brain, null, 2));
@@ -1126,6 +1204,8 @@ export async function run(
     await closeLab();
     settle();
     voicesNoted = true;
+    // The limit leaves nothing for judges, and a sitting that was cut short is spoiled anyway.
+    if (cut.why) return [2];
     // What follows asks models too, noted as the judges' and not the voices'. The records are
     // written, so `--recheck` can grade them later.
     meter.allow();
@@ -1134,8 +1214,11 @@ export async function run(
     for (const folder of calls) reports.push(await assess(folder, meter.openai));
     return reports;
   } finally {
+    clearInterval(watching);
     if (!closed) await closeLab();
     await rehearsal?.close();
+    // Words asked for before the line closed are still paid for.
+    await reader?.idle();
     // A rehearsal's voices are counted as they answer, also in a run that broke off. How long a
     // broken-off live run was billed is unknown: it keeps the estimate, and her own model's calls.
     if (reader) settle();
@@ -1143,6 +1226,11 @@ export async function run(
     console.log(
       `  ${line}: ${Math.round(seconds)} s on the line, $${cost(seconds).toFixed(3)} for both voices`,
     );
+    if (cut.why) {
+      const why = meter.reached() ?? cut.why;
+      await labWrite(evidence, "cut.json", JSON.stringify({ why }, null, 2) + "\n");
+      console.log(`  CUT SHORT, and not graded: ${why}. What was kept is in ${evidence}`);
+    }
   }
 }
 

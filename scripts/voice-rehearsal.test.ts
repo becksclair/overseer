@@ -162,6 +162,28 @@ test("a web page cannot reach the line", async () => {
   expect(response.status).toBe(403);
 });
 
+test("a silenced line ends its sessions, asks for no more words and takes no new one", async () => {
+  let reads = 0;
+  const { line, connect } = await openLine(async () => {
+    reads++;
+    return says("");
+  });
+  const assistant = await connect("assistant");
+  assistant.pickUp();
+  await until(() => reads === 1);
+  line.silence();
+  await assistant.seen("session.closed");
+
+  await line.callerSays("Still there?").catch(() => undefined);
+  const again = await fetch(`${line.url("assistant")}/v1/live/sessions`, {
+    method: "POST",
+    body: JSON.stringify({ session: {}, transport: { sdp: "offer" } }),
+  });
+  expect(again.status).toBe(404);
+  await settled();
+  expect(reads).toBe(1);
+});
+
 test("a recited line replaces what the caller was about to say", async () => {
   const thinking = Promise.withResolvers<void>();
   const { line, connect } = await openLine(async (_, history) => {

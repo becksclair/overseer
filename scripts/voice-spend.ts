@@ -158,7 +158,8 @@ export class LimitReached extends Error {}
  * Notes a script's model calls as their answers report what they used. With a limit, `refusal` says
  * why no further call may start once the purpose has spent it, or this run alone without a purpose.
  * Calls made side by side `hold` what each may cost while under way, so that they cannot pass the
- * limit together. A call already under way is not cut off.
+ * limit together. A call already under way is not cut off. What runs on by itself, such as a
+ * rehearsed call, asks `reached` as it goes and stops there.
  */
 export function meterCalls({
   limitUsd,
@@ -184,6 +185,7 @@ export function meterCalls({
     note.settle({ usd: 0, seconds: 0, ...spent, otherUsd: spent.otherUsd + held() });
   };
   const meter = {
+    limitUsd,
     get usd() {
       return spent.openaiUsd + spent.otherUsd;
     },
@@ -213,13 +215,18 @@ export function meterCalls({
         released = Promise.withResolvers();
       };
     },
-    refusal() {
+    /** What is spent against the limit, once that leaves no room. */
+    reached() {
       if (limitUsd === undefined) return;
       const purpose = env.OVERSEER_VOICE_PURPOSE;
       const used = purpose ? spentFor(purpose, path) : meter.usd + held();
       if (used < limitUsd) return;
       const of = purpose ? `for "${purpose}"` : "by this run";
-      return `$${used.toFixed(3)} is spent ${of}, at or over the $${limitUsd.toFixed(2)} limit, so no further call starts`;
+      return `$${used.toFixed(3)} is spent ${of}, at or over the $${limitUsd.toFixed(2)} limit`;
+    },
+    refusal() {
+      const reached = meter.reached();
+      return reached && `${reached}, so no further call starts`;
     },
     allow() {
       const refused = meter.refusal();
