@@ -3,7 +3,7 @@
  * and Brain, with scripted models and a real worker of a made-up plugin.
  */
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, onTestFinished, test } from "bun:test";
 import type {
   OperatorAction,
   OperatorContract,
@@ -14,7 +14,7 @@ import type { CodingWorkerState } from "@overseer/t3-operator";
 import { areNamed } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
-import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { connect, enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
@@ -1740,6 +1740,37 @@ describe("the owner comes first while she writes", () => {
     expect(posts()).toEqual(["The bakery opens at nine."]);
   });
 
+  test.each(["hangs up", "never got a line"])(
+    "a phone caller who has the session ends it, and she writes once the caller %s",
+    async (ending) => {
+      const { work, desk, goOn, posts, items, open, turns } = await writing();
+      const line = async (sessionChannel: "phone_call" | "standard") => {
+        const { epoch, close } = await connect(
+          work.runtime.port!,
+          "mac",
+          { type: "resume", owner: "desktop", sessionChannel },
+          "client-mac",
+        );
+        onTestFinished(close);
+        return epoch;
+      };
+      desk.socket.close();
+      await until(() => !work.runtime.appConnected("mac"));
+      const epoch = await line("phone_call");
+      goOn();
+      await quiet();
+      // Her thread is asked nothing more meanwhile, and the outcome is not recorded without what
+      // the worker found.
+      expect([turns().length, posts(), items(), open().length]).toEqual([1, [], [], 1]);
+      work.follow([writes("The bakery opens at nine.")]);
+      if (ending === "hangs up") await (await work.phoneCall("mac", epoch))();
+      else await line("standard");
+      await until(() => open().length === 0);
+      expect(posts()).toEqual(["The bakery opens at nine."]);
+      expect(lastBlock(turns().at(-1)!.text)).toContain("Look it up. Finished");
+    },
+  );
+
   test("turning it off ends it, and the outcome alerts them as it is", async () => {
     const { work, pocket, goOn, posts, items, open, turns } = await writing();
     await turnOff(work);
@@ -2014,6 +2045,26 @@ describe("one turn, without a daemon", () => {
     await until(() => settled.length > 0);
     expect([posted, settled]).toEqual([[], ["alert"]]);
   });
+
+  test.each([
+    [{ no: "It is not the owner's own conversation" }, ["alert"]],
+    ["wait", []],
+  ] as const)(
+    "is not begun if she may no longer write once she has the thread: %j",
+    async (now, outcome) => {
+      const { ends, mayWrite, turn, turns, settled } = alone();
+      ends();
+      expect(turns()).toBe(1);
+      mayWrite(now);
+      await quiet();
+      expect([turn(), settled]).toEqual([undefined, [...outcome]]);
+      if (outcome.length) return;
+      // Nothing is lost by it.
+      mayWrite("yes");
+      ends();
+      await until(() => turn() !== undefined);
+    },
+  );
 
   const TWO_MINUTES = 2 * 60_000;
 

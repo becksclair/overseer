@@ -95,6 +95,8 @@ export type Scenario = {
   /** What the owner types after the last call. Its grading sees what stood saved by then. */
   typedAfter?: Scenario["typed"];
   private: string;
+  /** Claude refuses the key, so that the usual model answers what is typed (`openLab`). */
+  refusesClaude?: true;
 };
 
 export type ScenarioBuilder = (say: Say) => Scenario;

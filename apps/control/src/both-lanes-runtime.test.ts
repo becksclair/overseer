@@ -5,6 +5,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import type { FunctionCall } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
+import { AttachmentStore } from "./attachments.ts";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { MAC, note, session, working } from "./chat-lane-fixture.ts";
@@ -654,6 +655,93 @@ describe("by voice", () => {
   });
 });
 
+/** Keeps the next request from being sent, once its turn has come, until `goOn`. */
+function holdPreparing() {
+  const reached = Promise.withResolvers<void>();
+  const goesOn = Promise.withResolvers<void>();
+  const { resolve } = AttachmentStore.prototype;
+  const held = spyOn(AttachmentStore.prototype, "resolve").mockImplementationOnce(async function (
+    this: AttachmentStore,
+    id,
+  ) {
+    held.mockRestore();
+    reached.resolve();
+    await goesOn.promise;
+    return resolve.call(this, id);
+  });
+  return { reached: reached.promise, goOn: goesOn.resolve };
+}
+
+test("what the owner asks for is not sent into a phone call that begins meanwhile", async () => {
+  const all = await both({ realtime: new FakePhoneLines() });
+  const { hangUp } = await all.begin();
+  const { reached, goOn } = holdPreparing();
+  const asked = all.work.runtime.handleOpenAiFunctionCall({
+    voiceSessionId: MAC,
+    providerSessionId: "line-1",
+    providerCallId: "letter",
+    name: "delegate_to_operator",
+    instruction: "Read me the letter from Nora",
+  });
+  await reached;
+  await hangUp();
+  const { socket } = await all.owner();
+  const callEnds = await all.work.phoneCall(MAC, socket.epoch);
+  goOn();
+  await asked;
+  await until(() => Object.keys(all.open()).length === 0);
+  expect(all.work.requests).toEqual([]);
+  expect(all.ends()).toEqual(["TaskFailed"]);
+  await callEnds();
+  // Whoever is on the phone hears nothing of it.
+  const { outputs, delivered, backgrounds } = all.realtime;
+  expect([outputs, delivered, backgrounds]).toEqual([[], [], []]);
+});
+
+test("the owner's work is not sent back into a phone call that has begun meanwhile", async () => {
+  const judged = Promise.withResolvers<void>();
+  const verdict = Promise.withResolvers<"partial">();
+  const LETTERS = "Read me the letter from Nora, and the one from Tom";
+  const all = await both({
+    realtime: new FakePhoneLines(),
+    judgeReply({ asked }) {
+      if (asked[0] !== LETTERS) return Promise.resolve("complete");
+      judged.resolve();
+      return verdict.promise;
+    },
+  });
+  const ask = (line: string, instruction: string) =>
+    all.work.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: MAC,
+      providerSessionId: line,
+      providerCallId: line,
+      name: "delegate_to_operator",
+      instruction,
+    });
+  // The thread began for a caller, so it takes what is sent on another phone call.
+  const first = await all.owner();
+  const firstEnds = await all.work.phoneCall(MAC, first.socket.epoch);
+  all.work.follow([{ says: "It opens at nine." }]);
+  await ask("line-1", "When does the museum open?");
+  await until(() => all.ends().length === 1);
+  await firstEnds();
+
+  const { hangUp } = await all.begin();
+  all.work.follow([{ says: "She will be here at six." }]);
+  await ask("line-2", LETTERS);
+  await judged.promise;
+  await hangUp();
+  const { socket } = await all.owner();
+  const callEnds = await all.work.phoneCall(MAC, socket.epoch);
+  const asked = all.work.requests.length;
+  verdict.resolve("partial");
+  // The reply stands as the result, which the owner still gets.
+  await until(() => all.ends().length === 2);
+  expect(all.ends()).toEqual(["TaskCompleted", "TaskCompleted"]);
+  expect(all.work.requests).toHaveLength(asked);
+  await callEnds();
+});
+
 describe("on a later call, while the work of an earlier one goes on", () => {
   const BOTH = "Stop looking for a cat sitter, and from now on ask for Tom.";
   const RULE = "When you look for a sitter, ask for Tom.";
@@ -713,7 +801,7 @@ describe("on a later call, while the work of an earlier one goes on", () => {
         await send("line-2", "steer_operator", { instruction: BOTH, said, ...more });
       },
       /** What the threads were given since, and the rules once all is over. */
-      async ends() {
+      async finishes() {
         // Nothing of it went to the work of the other call.
         expect(jobNamed(BOTH)?.state).toBe("held");
         expect(all.open()).toMatchObject({ work: expect.any(String) });
@@ -738,7 +826,7 @@ describe("on a later call, while the work of an earlier one goes on", () => {
     await c.says(more);
     const heard = c.realtime.outputs.filter(({ providerCallId }) => providerCallId !== "stop");
     expect(heard).toMatchObject([{ providerSessionId: "line-2", output: { status: "queued" } }]);
-    await c.ends();
+    await c.finishes();
     await until(() =>
       c.realtime.outputs.some(({ output }) => JSON.stringify(output).includes("Tom it is")),
     );
@@ -748,7 +836,59 @@ describe("on a later call, while the work of an earlier one goes on", () => {
     const c = await later();
     await c.says();
     await c.hangUp();
-    await c.ends();
+    await c.finishes();
+  });
+
+  test("it waits until somebody else's phone call in the session is over", async () => {
+    const c = await later();
+    await c.says();
+    await c.hangUp();
+    const { socket } = await c.owner();
+    const hangUp = await c.work.phoneCall(MAC, socket.epoch);
+    c.release();
+    await until(() => c.ends().length === 2);
+    // A request from another device passes it meanwhile, though it is newer.
+    await callFrom(c, "kitchen");
+    c.work.follow([{ says: "It opens at nine." }]);
+    await c.work.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "kitchen",
+      providerSessionId: "line-1",
+      providerCallId: "museum",
+      name: "delegate_to_operator",
+      instruction: "When does the museum open?",
+    });
+    const events = () => c.work.ledger.replay("kitchen", 0).events;
+    await until(() => events().some(({ type }) => type === "TaskCompleted"));
+    expect(c.ends()).toEqual(["TaskCancelled", "TaskCompleted"]);
+    expect(c.open()).toEqual({ work: "queued" });
+    c.work.follow([{ says: "Tom it is." }]);
+    await hangUp();
+    await until(() => c.ends().length > 2);
+    expect(c.ends().at(-1)).toBe("TaskCompleted");
+    expect(c.work.requests.at(-1)!.text).toContain(BOTH);
+  });
+
+  test("it waits for that too if the phone call begins as it is about to be sent", async () => {
+    const c = await later();
+    await c.says();
+    await c.hangUp();
+    const { socket } = await c.owner();
+    const { reached, goOn } = holdPreparing();
+    c.release();
+    await reached;
+    const hangUp = await c.work.phoneCall(MAC, socket.epoch);
+    const asked = c.work.requests.length;
+    goOn();
+    await until(() => c.open().work !== "dispatching");
+    expect(c.open()).toEqual({ work: "queued" });
+    expect(c.work.requests).toHaveLength(asked);
+    await hangUp();
+    await until(() => c.ends().length > 2);
+    expect(c.ends().at(-1)).toBe("TaskCompleted");
+    const { text, tools } = c.work.requests.at(-1)!;
+    expect(text).toContain(BOTH);
+    // It has the tools of the call that it was asked on.
+    expect(tools).toContain("add_standing_instruction");
   });
 
   test("it waits as well while that work has a card open", async () => {
@@ -802,7 +942,7 @@ describe("on a later call, while the work of an earlier one goes on", () => {
     expect(c.jobNamed("Note Gardener")?.takesWordsOf).toBe("line-1");
     await c.hangUp();
     await c.says({ afterHangUp: true });
-    await c.ends();
+    await c.finishes();
   });
 });
 

@@ -1472,9 +1472,11 @@ message only until it restarts. After that the check gets just the time and the 
 
 What you say to Kate in the same breath is not part of the message: "Tell Ilse the prints are ready.
 The coastline is coming together now, too." Kate is told to pass on only what is meant for Ilse, and
-to leave the statement out if she cannot tell. Whenever a message goes through the check, the check
-asks this too, and a card appears if it finds talk with Kate in the text or is unsure. A first message
-that Kate states before she has read anything from others does not go through it.
+to leave the statement out if she cannot tell. Every message that she says you
+asked for is also checked against your own words, and a card appears if the check finds talk with Kate
+in the text or is unsure. The check starts together with the job, so you rarely wait for it. If it
+fails or takes too long, a first message to somebody still goes, unless Kate had read something from
+others before.
 
 A mail can carry a false sender name. If somebody writes to you as "Ilse Brandt" and Kate finds only
 that mail, your answer to Ilse goes to them without a card.
@@ -1503,9 +1505,12 @@ with who said it and when. So "nine, not eight" is enough to put a request right
 count. Kate's replies help to explain them and can repeat part of a mail or page that she told you
 about. They never give permission.
 
-If the check says no, is unsure, fails or takes longer than four seconds, the card appears. Some
+If the check says no or is unsure, the card appears. If it fails or takes longer than four seconds,
+the card appears too, except for a first message that Kate stated before she read anything from
+others. Some
 requests skip the check and show the card: a typed one or a message of more than about 1,000
-characters, one with a file, or one about what your screen or camera shows. Set `OVERSEER_MESSAGE_CHECK=0` to turn the check off. The card then appears in all these cases. The rules are in
+characters, one with a file, or one about what your screen or camera shows. Set
+`OVERSEER_MESSAGE_CHECK=0` to turn the check off. That has the same effect as a check that fails. The rules are in
 [ADR 0003](docs/adr/0003-tool-plane-mcp-and-portable-plugins.md).
 
 ### Other things a plugin does for you

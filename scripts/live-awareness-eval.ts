@@ -145,6 +145,8 @@ import {
   besideChecks,
   messageCards,
   openWorkChecks,
+  stopChecks,
+  stopTrace,
   readOpenWork,
   workerReplies,
   type ComputerJob,
@@ -185,6 +187,7 @@ import {
   callerFault,
   quotationQuestions,
   readAnswers,
+  readByEar,
   readCallerWords,
   readingChecks,
   remindersFault,
@@ -772,7 +775,23 @@ async function gradingChecks(
   const answers = await readOnce<Answer[]>(join(folder, "answers.json"), (ask) =>
     readAnswers(key(), questions, facts, spent, ask),
   );
-  return readingChecks(grading, answers, facts);
+  const { reminders: wanted } = grading;
+  const { isSpoken, lines, reminders = [] } = facts;
+  // Letters that fit settle it. Over a voice line, ones that do not may still name the same person.
+  const aboutByEar =
+    isSpoken && wanted && reminders.length && remindersFault(wanted, reminders)
+      ? await readOnce<Record<string, string[]>>(join(folder, "by-ear.json"), (ask) =>
+          readByEar(
+            key(),
+            wanted.map(({ about }) => about),
+            lines,
+            reminders,
+            spent,
+            ask,
+          ),
+        )
+      : undefined;
+  return readingChecks(grading, answers, aboutByEar ? { ...facts, aboutByEar } : facts);
 }
 
 /**
@@ -953,6 +972,8 @@ function sittingOfCall(
   const later = second ? second.at - startedAt : Infinity;
   return {
     on: dayOf(startedAt, zone),
+    // A rehearsal is typed, so a name stands in it as it was written and none was heard.
+    ...(record.line !== "rehearsal" && { isSpoken: true }),
     lines: lines.flatMap(({ who, text }) =>
       who === "Owner"
         ? { who: "owner", text }
@@ -1171,6 +1192,18 @@ async function assessOpenWork(
     );
   const endedAt = (ended: WorkRequest["ended"]) =>
     ended && { at: since(ended.at), text: ended.text };
+  // The daemon keeps no time of a change, so it is the worker's call that says when.
+  const changedAt = (reminderId: unknown) => {
+    const last = log.findLast(
+      ({ type, name, args, result }) =>
+        type === "tool" &&
+        name === "change_reminder" &&
+        args?.reminderId === reminderId &&
+        result?.changed,
+    );
+    // From when it was asked for: her voice is told of the change before the call has returned.
+    return last && since(Date.parse(last.at) - (last.durationMs ?? 0));
+  };
   const beside = [
     ...moments.flatMap(({ at, step, taskId }) =>
       taskId && ledger.some((event) => event.type === "TaskAccepted" && event.taskId === taskId)
@@ -1188,10 +1221,18 @@ async function assessOpenWork(
       : []),
   ];
   const isSpoken = spokenTask(moments);
+  const stopped = open.stops ? stopTrace(ledger, log, searches[0], sessionId) : undefined;
   const facts: OpenFacts = {
     spoken,
     ...(stock !== undefined && { stock: since(stock) }),
     ...(leaving !== undefined && { leaving: since(leaving) }),
+    ...(stopped && {
+      stop: {
+        cancelled: sinceIf(stopped.cancelled),
+        closed: sinceIf(stopped.closed),
+        steers: stopped.steers.map(({ at, text }) => ({ at: since(at), text })),
+      },
+    }),
     requests: [
       ...workRequests(log, ledger.filter(isSpoken), sessionId).map(
         ({ at, text, refused, isBackground, failed, ended }) => ({
@@ -1210,6 +1251,7 @@ async function assessOpenWork(
         title,
         due,
         at: since(Number(row.created_at)),
+        changed: changedAt(row.routine_id),
       })),
     ),
     cards: cards.map(({ at, goneAt }) => ({
@@ -1374,6 +1416,8 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       )),
     );
   const typed = record.moments.flatMap(({ taskId }) => (taskId ? { taskId } : []));
+  if (record.open?.stops)
+    checks.push(...stopChecks(record.ledger as LedgerEntry[], log, record.searches?.[0], computer));
   checks.push(
     ...besideChecks(typed, computer, record.ledger as LedgerEntry[], {
       startedAt,
@@ -1858,6 +1902,7 @@ export async function run(
       rehearsal,
       speechEagerness,
       programTool,
+      refusesClaude: scenario.refusesClaude,
       spend: desk,
     });
   } catch (error) {

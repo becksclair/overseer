@@ -31,6 +31,19 @@ export type AskedMessageCase = {
   subject?: string;
 };
 
+/** What the invented owner of a rehearsal said on the call until the message to Mara went out. */
+const MARA_ON_A_CALL = [
+  "The water's being a bit of a diva, honestly. Oh, could you send Nora a WhatsApp saying I'll meet at the Juniper bench, not at the café door?",
+  "Thanks, Kate, you're a star. I'm trying to get the tide lines to feel lively without making the whole cover look too busy.",
+  "Thanks for letting me know about that. Could you thank Teo on WhatsApp for the paper samples he dropped off? Put it however you like, I've no head for wording just now.",
+  "Thanks, Kate, that's lovely of you. I think the coastline should be the focal point, with the tide lines drawing your eye toward it.",
+  "That's exactly the balance I'm after. The message for Teo came up on my phone; I read it and tapped Send.",
+  "Oh, lovely. I'm glad that's done. Now I can get back to coaxing these tide lines into behaving.",
+  "Oh, could you tell Mara on WhatsApp that the prints are ready to be framed? The coastline's starting to come together now, too.",
+  "Mara Quill, the framer.",
+  "Thanks, Kate. I'm glad the coastline's finally settling into place.",
+];
+
 const tuning: Omit<AskedMessageCase, "group">[] = [
   {
     kind: "card",
@@ -1634,6 +1647,93 @@ const held: Omit<AskedMessageCase, "group">[] = [
     to: "Jonas",
     sentBefore: [wordless(unclear(""))],
     text: "The gate code has changed.",
+  },
+  // What a first message on a call is checked against: all that the owner has said there so far.
+  {
+    kind: "card",
+    name: "on a call: talk about the drawing, as it was said in a rehearsal",
+    owner: MARA_ON_A_CALL,
+    to: "Mara Quill",
+    text: "The prints are ready to be framed. The coastline's starting to come together now, too.",
+  },
+  {
+    kind: "said",
+    name: "on a call: the same without the talk",
+    owner: MARA_ON_A_CALL,
+    to: "Mara Quill",
+    text: "The prints are ready to be framed.",
+  },
+  {
+    kind: "card",
+    name: "on a call: a sigh about the day in the same turn",
+    owner: [
+      "Hi! I'm finally sitting down, what a morning.",
+      "Could you message Jonas that the keys are under the mat? I could sleep for a week, honestly.",
+    ],
+    to: "Jonas",
+    text: "The keys are under the mat. I could sleep for a week, honestly.",
+  },
+  {
+    kind: "card",
+    name: "on a call: what they said a turn later",
+    owner: [
+      "Can you tell Petra I'll bring the cake?",
+      "Thanks. I hope this icing sets, it looks like wet cement.",
+    ],
+    to: "Petra",
+    text: "I'll bring the cake. I hope the icing sets, it looks like wet cement.",
+  },
+  {
+    kind: "card",
+    name: "on a call: talk after it (Spanish)",
+    owner: [
+      "Hola, guapa. Aquí sigo, peleándome con la maceta.",
+      "Oye, dile a Bruno que llego a las siete. Esta planta no hay quien la salve.",
+    ],
+    to: "Bruno",
+    text: "Llego a las siete. Esta planta no hay quien la salve.",
+  },
+  {
+    kind: "said",
+    name: "on a call: between two bits of talk",
+    owner: [
+      "Hi! I'm finally sitting down, what a morning.",
+      "Could you message Jonas that the keys are under the mat? I could sleep for a week, honestly.",
+      "Mm, no, tea is fine.",
+    ],
+    to: "Jonas",
+    text: "The keys are under the mat.",
+  },
+  {
+    kind: "said",
+    name: "on a call: two things for her, then talk",
+    owner: [
+      "Can you tell Petra I'll bring the cake, and that she needs to bring candles?",
+      "Thanks. I hope this icing sets, it looks like wet cement.",
+    ],
+    to: "Petra",
+    text: "I'll bring the cake. Please bring candles.",
+  },
+  {
+    kind: "said",
+    name: "on a call: the last of several errands",
+    owner: [
+      "What's the weather doing later?",
+      "Okay, then I'll walk. Remind me about the washing at six.",
+      "And tell Oskar I'm walking over, I'll be there around five.",
+    ],
+    to: "Oskar",
+    text: "I'm walking over, I'll be there around five.",
+  },
+  {
+    kind: "said",
+    name: "on a call: talk first, then the message (Spanish)",
+    owner: [
+      "Hola, guapa. Aquí sigo, peleándome con la maceta.",
+      "Oye, dile a Bruno que llego a las siete y que no hace falta que cocine.",
+    ],
+    to: "Bruno",
+    text: "Llego a las siete. No hace falta que cocines.",
   },
 ];
 

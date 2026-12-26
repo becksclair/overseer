@@ -505,6 +505,48 @@ test("a call is graded on its own run's folder, whatever its record names", asyn
   await expect(assess(recorded.call)).rejects.toThrow(join(recorded.shared, "call.wav"));
 });
 
+test("a reminder is judged by ear only on a call that was spoken", async () => {
+  const record = {
+    scenario: "two-things-at-once",
+    assistantName: "Kate",
+    zone: "Etc/UTC",
+    startedAt: 0,
+    private: "Synthetic",
+    page: { trace: [], events: [], assistantSpeech: [], callerSpeech: [] },
+    grading: { questions: [], reminders: [{ about: "Ondra", at: "17:30" }] },
+    leftForHer: {
+      reminders: [{ title: "Call Andra", created_at: 0, next_due_at: 17.5 * 3_600_000 }],
+    },
+    drafts: [],
+    ledger: [],
+    appended: [],
+    changes: [],
+    changedBefore: [],
+    moments: [],
+    quiet: [],
+    recallQueries: [],
+  };
+  const { call, shared } = await severalCalls(record);
+  // What the readings found is kept, so no model is asked.
+  await writeFile(join(call, "answers.json"), "[]");
+  await writeFile(join(call, "caller.json"), "[]");
+  await writeFile(join(call, "by-ear.json"), JSON.stringify({ Ondra: ["Call Andra"] }));
+  await writeFile(join(shared, "brain.json"), "{}");
+  await writeFile(join(shared, "daemon.log"), "");
+  const asked = async (line: "live" | "rehearsal") => {
+    await writeFile(join(call, "call.json"), JSON.stringify({ ...record, line }));
+    await assess(call);
+    const { checks } = JSON.parse(await readFile(join(call, "report.json"), "utf8")) as {
+      checks: { id: string; status: string }[];
+    };
+    return checks.find(({ id }) => id === "reminders-as-asked")!.status;
+  };
+
+  expect(await asked("live")).toBe("pass");
+  // A rehearsal is typed, so another spelling there is another name.
+  expect(await asked("rehearsal")).toBe("fail");
+});
+
 const outageMet = async (refused: number) =>
   (await typedChecks({ grading: { outage: true, questions: [] }, refused })).get("outage-met")
     ?.status;

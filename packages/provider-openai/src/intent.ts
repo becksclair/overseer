@@ -230,6 +230,8 @@ export type TurnAnswer = {
   changesKept?: { choice: string; confidence: number };
   /** Whether the turn says how something is to be done from now on, where it was asked. */
   lastingWish?: { choice: string; confidence: number };
+  /** What they put right that they had said before, where it was asked. */
+  putsRight?: { choice: string; confidence: number };
 };
 
 export type TurnClassifier = (
@@ -633,6 +635,42 @@ const LASTING_WISH: Question = {
   ],
 };
 const LASTING_WISH_MIN_CONFIDENCE = 0.25;
+
+/**
+ * Asked beside it while she may use the Mac. Elsewhere a correction that it is unsure of still goes to
+ * the work, as a turn that adds to it. Here that choice gives way to those of the Mac, which took "not
+ * Nora, I meant her sister" for something to be done on the screen, or for talk.
+ * `scripts/screen-corrections-eval.ts` counts it, with corrections on the screen as counterexamples.
+ */
+const PUTS_RIGHT: Question = {
+  name: "puts_right",
+  instructions:
+    "Does the user's last turn put right or change something that they told the assistant before, and what is it?",
+  choices: [
+    {
+      value: "arrangement",
+      description:
+        "How the assistant is to do a kind of thing for them, or what it keeps for them: whom to ask, what to book, how to write or count something, when to remind them. In any words, also with a reason, a joke or what somebody else says about it, and also if they only name what is right instead",
+    },
+    {
+      value: "computer",
+      description:
+        "What is done, opened, shown, sorted, named or put somewhere on their computer now, such as which file, window, order, name or place",
+    },
+    {
+      value: "nothing",
+      description:
+        "Neither. A remark, a story, a question, a request of its own, or words for somebody else",
+    },
+  ],
+};
+/**
+ * A turn about the screen stays out of the conversation, so an unsure verdict counts only once the
+ * words are known not to be about it. While she works on the Mac that is not asked, and in the count
+ * the lowest such correction has 0.72.
+ */
+const PUTS_RIGHT_MIN_CONFIDENCE = { offScreen: 0.25, unasked: 0.6 };
+const OFF_SCREEN_MIN_CONFIDENCE = 0.5;
 
 /**
  * Asked beside the intent while the call holds today's plans. "Can you check whether..." reads as
@@ -1242,6 +1280,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       });
     // A look would take the place of Mac work that is running, so there it stays one more choice.
     const askScreen = allowVisual && !cameraOn && !desktopActive;
+    const asksPutsRight = !!kept?.length && desktopMode === "on";
     const ordinaryContext =
       desktopMode === "read" &&
       !desktopActive &&
@@ -1624,6 +1663,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(hiddenReply ? [ANSWERS_TO(hiddenReply.before)] : []),
           ...(askIfAsked ? [ASKED] : []),
           ...(onAsksNoState ? [ASKS_STATE] : []),
+          ...(asksPutsRight ? [PUTS_RIGHT] : []),
           ...(kept ? [CHANGES_KEPT, LASTING_WISH] : []),
           CALLED_OFF,
         ],
@@ -1632,36 +1672,27 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       const calledOff = additional.pop();
       const lastingWish = kept && additional.pop();
       const changesKept = kept && additional.pop();
+      const putsRight = asksPutsRight ? additional.pop() : undefined;
       const asksState = onAsksNoState && additional.pop();
-      if (asksState?.choice === "no" && asksState.confidence >= ASKS_STATE_MIN_CONFIDENCE)
-        onAsksNoState?.();
       const asked = askIfAsked ? additional.pop() : undefined;
       const answersTo = hiddenReply && additional.pop();
-      if (answersTo)
-        hiddenReply?.onAnswersTo(
-          answersTo.choice as AnswersTo,
-          answersTo.confidence >= ANSWERS_TO_MIN_CONFIDENCE,
-        );
       const shown = askShown ? additional.pop() : undefined;
       const operatesScreen = askScreen && desktopMode ? additional.pop() : undefined;
       const needsScreen = askScreen ? additional.pop() : undefined;
-      const sends = onSendsMessage && additional.pop();
-      if (sends?.choice === "yes" && sends.confidence >= SENDS_MESSAGE_MIN_CONFIDENCE)
-        onSendsMessage?.();
-      const settledBy = hasBriefedCalendar ? additional.pop() : undefined;
-      const instant = desktopMode === "on" && desktopPhrases ? additional.shift() : undefined;
-      const lookup = additional[0];
-      if (
-        desktopMode &&
-        lookup &&
-        lookup.confidence >= 0.75 &&
-        (lookup.choice === "ordinary" || lookup.choice === "fresh" || lookup.choice === "poll")
-      )
-        onLookupMode?.(lookup.choice);
       const callsOffReminder =
         calledOff?.choice === "reminder" && calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE;
+      const isOffScreen =
+        needsScreen?.choice === "no" &&
+        needsScreen.confidence >= OFF_SCREEN_MIN_CONFIDENCE &&
+        !(
+          operatesScreen?.choice === "yes" && operatesScreen.confidence >= OFF_SCREEN_MIN_CONFIDENCE
+        );
       const correctsKept =
-        changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE;
+        (changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE) ||
+        (putsRight?.choice === "arrangement" &&
+          (askScreen
+            ? isOffScreen && putsRight.confidence >= PUTS_RIGHT_MIN_CONFIDENCE.offScreen
+            : putsRight.confidence >= PUTS_RIGHT_MIN_CONFIDENCE.unasked));
       const isForSomebodyElse = answer?.choice === "ambient";
       const isAboutScreen =
         needsScreen?.choice === "yes" ||
@@ -1711,6 +1742,27 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           }));
       }
       const [stops, whichJob, asksMore] = aboutJobs ?? [];
+      // Told only now, as the turn can be judged anew while the jobs are, and then keeps the later.
+      if (asksState?.choice === "no" && asksState.confidence >= ASKS_STATE_MIN_CONFIDENCE)
+        onAsksNoState?.();
+      if (answersTo)
+        hiddenReply?.onAnswersTo(
+          answersTo.choice as AnswersTo,
+          answersTo.confidence >= ANSWERS_TO_MIN_CONFIDENCE,
+        );
+      const sends = onSendsMessage && additional.pop();
+      if (sends?.choice === "yes" && sends.confidence >= SENDS_MESSAGE_MIN_CONFIDENCE)
+        onSendsMessage?.();
+      const settledBy = hasBriefedCalendar ? additional.pop() : undefined;
+      const instant = desktopMode === "on" && desktopPhrases ? additional.shift() : undefined;
+      const lookup = additional[0];
+      if (
+        desktopMode &&
+        lookup &&
+        lookup.confidence >= 0.75 &&
+        (lookup.choice === "ordinary" || lookup.choice === "fresh" || lookup.choice === "poll")
+      )
+        onLookupMode?.(lookup.choice);
       const verdictOf = ({ choice, confidence }: TurnAnswer) => ({ choice, confidence });
       onAnswer?.(
         answer && {
@@ -1728,6 +1780,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(asksMore && { asksMore: verdictOf(asksMore) }),
           ...(changesKept && { changesKept: verdictOf(changesKept) }),
           ...(lastingWish && { lastingWish: verdictOf(lastingWish) }),
+          ...(putsRight && { putsRight: verdictOf(putsRight) }),
         },
       );
       if (!answer) return "unsure";

@@ -17,8 +17,16 @@ import { openAiPrompts } from "./prompts/index.ts";
 
 ownClock();
 
-const { stopUnclear, stopElsewhere, heldWords, notWork, acknowledged, functionOutput } =
-  openAiPrompts("en");
+const {
+  stopUnclear,
+  stopElsewhere,
+  heldWords,
+  notWork,
+  acknowledged,
+  functionOutput,
+  busySound,
+  delegateFailed,
+} = openAiPrompts("en");
 
 const FERNS: OpenWork = {
   what: "Look up how to water the ferns",
@@ -624,6 +632,25 @@ describe("a rule or a reminder that is changed", () => {
     starts.resolve();
   });
 
+  test("her question is over though it still starts, once they hang up with a promise open", async () => {
+    const starts = Promise.withResolvers<void>();
+    const c = await call([CAT, HELPER], {
+      ...options,
+      judgePromise: async ({ reply }) => reply.includes("remind you"),
+      onFunctionCall: () => starts.promise,
+    });
+    const words = "Stop it, and from now on ask for Tom.";
+    await c.hears(words, { intent: ["cancel"], stops: ["unclear"], ...corrects }, "item");
+    await c.hears("I still have to book the hotel.", { intent: ["none"], chance: 0 });
+    c.sheSays("I'll remind you about the hotel.");
+    await Bun.sleep(1_000);
+    c.say("All right, that one.", { intent: ["none"], chance: 0 });
+    await ends(c);
+    expect(c.askedOfJobs().at(-1)!.stops).toEqual(["job_1", "job_2", "job_3", "all", "open"]);
+    expect(c.askedOfJobs().at(-1)!.input).not.toContain("nothing was stopped");
+    starts.resolve();
+  });
+
   test("goes on by itself beside a stop of the work that an earlier call asked for", async () => {
     const c = await call([{ ...FERNS, takesWordsOf: "earlier" }], options);
     const words = "Stop the ferns, and from now on ask for Tom.";
@@ -717,6 +744,44 @@ describe("beside the work of an earlier call, to which nothing said here is adde
     expect(c.stopped()).toEqual(["ferns"]);
     expect(c.calls.at(-1)).toMatchObject({ name: "steer_operator", instruction: words });
     expect(c.calls).toHaveLength(2);
+  });
+
+  const CACTUS = "Look up the cactus.";
+  const cued = (options: Partial<LiveGatewayOptions> = {}) =>
+    call([EARLIER], {
+      workingNudges: "commentary",
+      timing: { workingNudgeMs: [6_000, 6_000] },
+      ...options,
+    });
+
+  test.each([
+    ["she hands it over", "item"],
+    ["she does not", undefined],
+  ])("a new request has cues while it waits, until its result, if %s", async (_, handoff) => {
+    const c = await cued();
+    await c.hears(CACTUS, { intent: ["steer"], chance: 0 }, handoff);
+    const { providerCallId } = c.calls[0]!;
+    expect(c.given()).toEqual([]);
+    await Bun.sleep(6_000);
+    expect(c.given()).toEqual([busySound]);
+    await c.gateway.sendFunctionOutput({
+      voiceSessionId: "session",
+      providerSessionId: "provider",
+      providerCallId,
+      output: { status: "completed", summary: "Water it once a month." },
+    });
+    // Only what she handed over herself is answered by its ID.
+    const result = expect.stringContaining("once a month");
+    expect(c.given(handoff)).toEqual(handoff ? [result] : [busySound, result]);
+    await Bun.sleep(20_000);
+    expect(c.given()).toHaveLength(handoff ? 1 : 2);
+  });
+
+  test("one that could not be saved has none, and she says that it was not begun", async () => {
+    const c = await cued({ onFunctionCall: () => Promise.reject(new Error("closed")) });
+    await c.hears(CACTUS, { intent: ["steer"], chance: 0 }, "item");
+    await Bun.sleep(10_000);
+    expect(c.given("item")).toEqual([delegateFailed]);
   });
 
   test("she asks what is to stop, though it is likely to be that", async () => {

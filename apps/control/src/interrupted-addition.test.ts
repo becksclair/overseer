@@ -94,10 +94,11 @@ async function restarted(
   { openLedger, start, fixture }: Pick<Running, "openLedger" | "start" | "fixture">,
   path: string,
   options?: Partial<OperatorRuntimeOptions>,
+  prepare?: Parameters<Running["start"]>[4],
 ) {
   const sent = fixture.requests.length;
   const ledger = openLedger("brain", path);
-  const { runtime } = await start(ledger, undefined, true, undefined, undefined, options);
+  const { runtime } = await start(ledger, undefined, true, undefined, prepare, options);
   const owner = await connect(runtime.port!, SESSION);
   return {
     ledger,
@@ -904,6 +905,67 @@ test("she hears once of a refused addition, wherever the daemon stops", async ()
     }
   }
   expect(stopped).toBeGreaterThan(0);
+});
+
+/** Runs `then` once an addition is saved, before anything is done with it. */
+const onceAdded = ({ ledger }: Running, then: () => void) => {
+  const claim = ledger.claimDelegationSteer.bind(ledger);
+  ledger.claimDelegationSteer = (steerId) => {
+    then();
+    return claim(steerId);
+  };
+};
+
+describe("an addition while somebody else's phone call has the session", () => {
+  test("stays out of the thread, and the owner is told so", async () => {
+    let isTaken = false;
+    const sent: string[] = [];
+    const running = await runningTask({
+      sendAddition: (text) => sent.push(text),
+      options: { isPhoneCallSession: () => isTaken },
+    });
+    const { ledger, fixture, realtime } = running;
+    try {
+      onceAdded(running, () => (isTaken = true));
+      await running.add();
+      expect(sent).toEqual([]);
+      expect(realtime.outputs.map(({ output }) => output)).toContainEqual({
+        status: "steer_refused",
+      });
+      fixture.resume();
+      await until(() => endings(ledger).length === 1);
+      expect(endings(ledger)).toMatchObject([{ type: "TaskCompleted" }]);
+    } finally {
+      await running.close();
+    }
+  });
+
+  test("stays out of it after a restart too, and the result says so", async () => {
+    const running = await runningTask();
+    let path = "";
+    onceAdded(running, () => (path ||= running.crash()));
+    await running.add();
+    await running.close();
+    const sent: string[] = [];
+    const next = await restarted(running, path, { isPhoneCallSession: () => true }, (manager) => {
+      const bind = manager.bind.bind(manager);
+      manager.bind = async (target) => {
+        const operator = await bind(target);
+        const dispatch = operator.dispatch.bind(operator);
+        operator.dispatch = (action, context) => {
+          if (action.kind === "prompt") sent.push(action.text);
+          return dispatch(action, context);
+        };
+        return operator;
+      };
+    });
+    try {
+      expect((await next.ending()).text).toContain(additionUnconfirmed);
+      expect(sent).toEqual([]);
+    } finally {
+      await next.close();
+    }
+  });
 });
 
 test("a refused addition does not hide from a follow-up that the owner added something after it", async () => {
