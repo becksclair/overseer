@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test";
 import type { FunctionCall } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
@@ -16,7 +17,7 @@ useBrainDaemon();
 
 const HERON = "When you order coffee, order the Heron.";
 const MARLIN = "When you order coffee, order the Marlin.";
-const { nothingKeptBrief } = controlPrompts("en");
+const { keptForWishBrief } = controlPrompts("en");
 const SAYS_SO: Step = { says: "Got it, the Marlin it is. I've swapped it in." };
 const LISTS: Call = ["list_standing_instructions"];
 
@@ -41,7 +42,9 @@ async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
   const voice = new Voice();
   const work = await startTypedWork({ openAiRealtime: voice, ...options });
   const { socket } = await work.owner("mac");
-  await openCall(work.runtime, "mac", socket.epoch, { sessionChannel: "standard" });
+  const startsAnother = () =>
+    openCall(work.runtime, "mac", socket.epoch, { sessionChannel: "standard" });
+  await startsAnother();
   const store = work.ledger.standingInstructions;
   store.change({ action: "add", text: HERON }, "assistant");
   let calls = 0;
@@ -66,6 +69,17 @@ async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
     ...work,
     voice,
     hands,
+    startsAnother,
+    hangsUp: () =>
+      fetch(`http://127.0.0.1:${work.runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "mac", connectionEpoch: socket.epoch }),
+      }),
+    async types(device: string, words: string) {
+      const { socket: typed } = device === "mac" ? { socket } : await work.owner(device);
+      typed.send({ ...task(device, typed.epoch, "typed", words), source: "desktop" });
+    },
     changes,
     rules: () => store.list().map(({ text }) => text),
     /** Hands the words over and waits for what comes of them. Returns what the Brain was given. */
@@ -88,7 +102,7 @@ describe("a wish that should stay, heard on a call", () => {
     expect(await asks(WORDS, [SAYS_SO])).toContain(HEARD_LASTING);
     expect(rules()).toEqual([HERON]);
     expect(voice.given).toEqual([
-      nothingKeptBrief,
+      keptForWishBrief(0),
       expect.stringContaining("completed: Got it, the Marlin it is."),
     ]);
   });
@@ -97,20 +111,22 @@ describe("a wish that should stay, heard on a call", () => {
     const { asks, voice, rules, changes } = await onCall();
     await asks(WORDS, [LISTS, changes, SAYS_SO]);
     expect(rules()).toEqual([MARLIN]);
-    expect(voice.given).not.toContain(nothingKeptBrief);
+    expect(voice.given).not.toContain(keptForWishBrief(0));
+    // There can have been more in the words than that.
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(1));
   });
 
   test("whose change was refused is told to her as not saved", async () => {
     const { asks, voice, rules, changes } = await onCall({ judgeRuleChange: async () => false });
     await asks(WORDS, [LISTS, changes, SAYS_SO]);
     expect(rules()).toEqual([HERON]);
-    expect(voice.given.at(-2)).toBe(nothingKeptBrief);
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(0));
   });
 
   test("is not what other work is", async () => {
     const { asks, voice } = await onCall();
     expect(await asks("Order the Marlin today.", [SAYS_SO], false)).not.toContain(HEARD_LASTING);
-    expect(voice.given).not.toContain(nothingKeptBrief);
+    expect(voice.given).not.toContain(keptForWishBrief(0));
   });
 
   test("is known with an addition to work that is under way", async () => {
@@ -123,6 +139,73 @@ describe("a wish that should stay, heard on a call", () => {
     await Promise.all([asked, added]);
     expect(requests[0]!.text).not.toContain(HEARD_LASTING);
     expect(requests.at(-1)!.text).toContain(HEARD_LASTING);
-    expect(voice.given.at(-2)).toBe(nothingKeptBrief);
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(0));
+  });
+
+  test("is not covered by one thing that was saved, if there was another in the same words", async () => {
+    const { asks, voice, changes } = await onCall();
+    const words = `${WORDS} And my tables should be outside.`;
+    await asks(words, [LISTS, changes, SAYS_SO]);
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(1));
+    expect(voice.given.at(-2)).toContain("nothing is saved for the rest");
+  });
+
+  test("is not taken for saved because a new call is told what was saved before it", async () => {
+    const { asks, hands, keepBusy, voice, requests, rules, changes, startsAnother } =
+      await onCall();
+    let goOn!: () => void;
+    const asked = asks(
+      "Make it the Marlin, not the Heron.",
+      [
+        LISTS,
+        changes,
+        () => {
+          goOn = keepBusy();
+          return LISTS;
+        },
+        SAYS_SO,
+        SAYS_SO,
+      ],
+      false,
+    );
+    await until(() => rules()[0] === MARLIN && requests.length === 3);
+    await hands("steer_operator", "And my tables should be outside from now on.", true);
+    await startsAnother();
+    goOn();
+    await asked;
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(0));
+  });
+
+  test.each([
+    ["on the same device", "mac"],
+    ["on another device", "pad"],
+  ])("comes after what they have typed, %s", async (_, device) => {
+    const { hands, keepBusy, follow, types, ledger, voice, requests, rules, changes } =
+      await onCall();
+    const goOn = keepBusy();
+    follow([SAYS_SO, LISTS, changes, SAYS_SO]);
+    await types(device, "Look up the opening hours of the library");
+    await until(() => requests.length === 1);
+    // Beside work of another device, the voice has none on this one to add it to.
+    await hands(device === "mac" ? "steer_operator" : "delegate_to_operator", WORDS, true);
+    expect(voice.outputs.at(-1)?.output).toEqual({ status: "queued" });
+    expect(rules()).toEqual([HERON]);
+    goOn();
+    await until(() => voice.given.some((given) => given.startsWith("completed: ")));
+    expect(rules()).toEqual([MARLIN]);
+    expect(requests.at(-1)!.text).toContain(HEARD_LASTING);
+    expect(ledger.delegationSteers()).toEqual([]);
+  });
+
+  test("is saved though they hang up before its turn comes", async () => {
+    const { hands, hangsUp, keepBusy, follow, types, requests, rules, changes } = await onCall();
+    const goOn = keepBusy();
+    follow([SAYS_SO, LISTS, changes, SAYS_SO]);
+    await types("mac", "Look up the opening hours of the library");
+    await until(() => requests.length === 1);
+    await hands("steer_operator", WORDS, true);
+    await hangsUp();
+    goOn();
+    await until(() => rules()[0] === MARLIN);
   });
 });

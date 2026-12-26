@@ -159,8 +159,8 @@ async function call(
     hangsUp: () => gateway.closeCall("session", { hungUp: true }),
     resets: () => gateway.forgetConversation("session"),
     /** A rule was saved, and she is given the list of them as it is now. */
-    rulesChange: (options?: { sources: Sources }) =>
-      gateway.updateSessionInstructions("session", "Order the Heron.", options),
+    rulesChange: (drawsOn?: { sources: Sources }) =>
+      gateway.updateSessionInstructions("session", "Order the Heron.", drawsOn),
     /** The line drops. The app comes back for the same call with `reconnects`. */
     drops: (code?: "out_of_credits") => gateway.closeCall("session", { ...(code && { code }) }),
     reconnects: () => connect(true),
@@ -934,32 +934,32 @@ describe("words that nobody could judge", () => {
   });
 });
 
-describe("words that are still with the judge", () => {
-  const answers = (wish: Verdict, intent = TALK) =>
-    Response.json({ answers: [intent, NO, wish, verdict("nothing", 0.9)] });
-  /** Each question to the judge waits until it is settled here. */
-  const withJudge = async () => {
-    const asked: {
-      signal: AbortSignal;
-      settle: ReturnType<typeof Promise.withResolvers<Response>>;
-    }[] = [];
-    const c = await call(TALK, {
-      kept: () => [],
-      classify: createDecisionsClassifier({
-        apiKey: "fixture",
-        fetch: ((_: string, { signal }: RequestInit) => {
-          const settle = Promise.withResolvers<Response>();
-          asked.push({ signal: signal!, settle });
-          return settle.promise;
-        }) as unknown as typeof fetch,
-      }),
-    });
-    c.says(TALK_WORDS);
-    await Bun.sleep(5_000);
-    expect(asked).toHaveLength(1);
-    return { ...c, asked };
-  };
+const answers = (wish: Verdict, intent = TALK) =>
+  Response.json({ answers: [intent, NO, wish, verdict("nothing", 0.9)] });
+/** Each question to the judge waits until it is settled here. */
+const withJudge = async () => {
+  const asked: {
+    signal: AbortSignal;
+    settle: ReturnType<typeof Promise.withResolvers<Response>>;
+  }[] = [];
+  const c = await call(TALK, {
+    kept: () => [],
+    classify: createDecisionsClassifier({
+      apiKey: "fixture",
+      fetch: ((_: string, { signal }: RequestInit) => {
+        const settle = Promise.withResolvers<Response>();
+        asked.push({ signal: signal!, settle });
+        return settle.promise;
+      }) as unknown as typeof fetch,
+    }),
+  });
+  c.says(TALK_WORDS);
+  await Bun.sleep(5_000);
+  expect(asked).toHaveLength(1);
+  return { ...c, asked };
+};
 
+describe("words that are still with the judge", () => {
   test("are not sent to it again after a Reset", async () => {
     const { asked, resets, calls } = await withJudge();
     resets();

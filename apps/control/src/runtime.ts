@@ -1660,6 +1660,24 @@ function noteGiven(task: ActiveTask, ...sources: Sources[]) {
   task.givenSources = joinSources([task.givenSources ?? [], ...sources.map(withoutOwn)]);
 }
 
+/** What a request starts with. `background` reaches only the operator, never the task. */
+type DispatchStart = {
+  background?: LabelledText;
+  /** By the call that asked for it. */
+  handedOver?: FunctionCall;
+  foregroundTools?: {
+    /** Whether the owner who delegated this by voice still holds the conversation. */
+    ownerHolds?: () => boolean;
+    scope: DaemonToolScope;
+    trigger: DaemonToolTrigger;
+    allowVoicePlugins?: boolean;
+    lookup?: DesktopLookup;
+    isCurrent?: () => boolean;
+    /** Takes the task without the operator. False only when nothing was sent. */
+    local?: (task: ActiveTask, binding: OperatorToolBinding) => Promise<boolean>;
+  };
+};
+
 /** Notes what the work got from a call: the owner's words, and since when they were promised it. */
 function noteHandedOver(task: ActiveTask, { promised, said = [] }: Partial<FunctionCall>) {
   for (const { at } of promised ?? []) task.promisedAt = Math.min(task.promisedAt ?? at, at);
@@ -2088,6 +2106,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     probing: boolean;
   };
   let queueHead: QueueHead | undefined;
+  /** By command, what a request on a call that waits its turn starts with then. */
+  const startsLater = new Map<string, () => DispatchStart>();
   let coordinatorReportDelivery = Promise.resolve();
   let deferredCoordinatorCompletion:
     | { event: Extract<OperatorEvent, { kind: "completed" }>; operatorSessionId: string }
@@ -2502,14 +2522,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** What the requests that still go on have done so far, by thing, and when. */
   const doneSoFar = new Map<string, WorkDone & { atMs: number }>();
   /**
-   * The tasks in whose request on a call something was heard that should stay, while they have changed
-   * no standing rule and no reminder for it.
+   * By task in whose request on a call something was heard that should stay, the standing rules and
+   * reminders that it has changed since, by thing.
    */
-  const unkeptWishes = new Set<string>();
+  const keptForWishes = new Map<string, Map<string, WorkDone>>();
+  const noteLasting = (id: string) => {
+    if (!keptForWishes.has(id)) keptForWishes.set(id, new Map());
+  };
   /** What came of the task is told by now, or nobody is left on the call to hear it. */
   const forgetEnded = (id: string) => {
     endedTasks.delete(id);
-    unkeptWishes.delete(id);
+    keptForWishes.delete(id);
   };
   /** By call and card, how the card stood when the call was last given word of it. */
   const cardsNoted = new Map<
@@ -4585,10 +4608,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isPassing: true,
     });
   /** A reply can say that a wish is seen to when nothing has come of it, and she would pass that on. */
-  const noteNothingKept = (call: OnLine, id: string) => {
-    if (!unkeptWishes.has(id)) return;
-    const { nothingKeptBrief } = controlPrompts(sessionLocale(call.voiceSessionId));
-    noteAheadOfResult(call, `nothing-kept:${id}`, nothingKeptBrief);
+  const noteWhatIsKept = (call: OnLine, id: string) => {
+    const kept = keptForWishes.get(id);
+    if (!kept) return;
+    const count = [...kept.values()].filter((done) => done.stillHolds()).length;
+    const { keptForWishBrief } = controlPrompts(sessionLocale(call.voiceSessionId));
+    noteAheadOfResult(call, `kept-for-wish:${id}`, keptForWishBrief(count));
   };
 
   /** What has changed about the cards since a text was written, asked anew each time. */
@@ -5044,7 +5069,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What she is given to say would otherwise count for more than what she knows.
     const noteBeforeResult = () => {
       if (event.type !== "TaskCompleted") return;
-      noteNothingKept(recipient, claimed.taskId);
+      noteWhatIsKept(recipient, claimed.taskId);
       if (
         generation &&
         service.ownerCardsUnknownAt(claimed.sessionId, generation, Date.parse(event.createdAt))
@@ -5793,24 +5818,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const waits = ({ sessionId, needsOwner }: TaskDispatch) =>
       needsOwner && sessionId === command.sessionId;
     if (!isCallersNow && slot.free && !ledger.queuedTaskDispatches().some(waits)) return;
-    return [
-      taskAccepted(command, true),
-      {
-        eventId: `queued:${command.commandId}`,
-        source: "operator",
-        ingestionPolicy: command.ingestionPolicy,
-        taskId: taskId(command),
-        type: "TaskProgress",
-        payload: {
-          message: isCallersNow
-            ? "Waiting for the phone call to end"
-            : heldByApproval() && !isOwnCheck(slot.task)
-              ? "Waiting for its turn. Earlier work needs your approval."
-              : "Waiting for its turn",
-        },
-      },
-    ];
+    return itsTurnLater(command, isCallersNow ? "Waiting for the phone call to end" : undefined);
   };
+
+  const itsTurnLater = (
+    command: Extract<CommandEnvelope, { type: "TaskSteer" }>,
+    message = heldByApproval() && !isOwnCheck(slot.task)
+      ? "Waiting for its turn. Earlier work needs your approval."
+      : "Waiting for its turn",
+  ): EventDraft[] => [
+    taskAccepted(command, true),
+    {
+      eventId: `queued:${command.commandId}`,
+      source: "operator",
+      ingestionPolicy: command.ingestionPolicy,
+      taskId: taskId(command),
+      type: "TaskProgress",
+      payload: { message },
+    },
+  ];
 
   /** The task that holds the operator while its card waits for the owner. */
   const heldByApproval = () => {
@@ -5826,8 +5852,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * because its tools are chosen at the start. A phone call in the same conversation is not its
    * owner.
    */
-  const heldRequest = (task: TaskDispatch) => {
-    if (!task.needsOwner) return {};
+  const heldRequest = (task: TaskDispatch): DispatchStart | undefined => {
+    if (!task.needsOwner) return startsLater.get(task.commandId)?.() ?? {};
     if (
       !ledger.actionSession(task.sessionId)?.deviceId &&
       !service.currentDaemonToolContext(task.sessionId)
@@ -5852,6 +5878,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task.isOwnerSilent === true &&
     task.state === "active" &&
     !task.cancelledBy;
+
+  /**
+   * Whether what is said on this call is added to that work, which is the one that the same call
+   * asked for. An answer to a question that it waits with can come from any call. If it is not
+   * added, it is a request of its own.
+   */
+  const canSteer = (
+    { providerSessionId }: Pick<FunctionCall, "providerSessionId">,
+    task: ActiveTask,
+  ) =>
+    openQuestion(task) !== undefined ||
+    ledger.delegationForTask(task.sessionId, task.taskId)?.providerSessionId === providerSessionId;
 
   /** Whether `task` is the one the operator is working for. */
   const isActive = (task: TaskDispatch) => slot.task?.commandId === task.commandId;
@@ -6714,29 +6752,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
   };
 
-  /** `background` reaches only the operator, never the task. */
   const dispatchPending = async (
     pending: TaskDispatch,
-    {
-      background,
-      handedOver,
-      foregroundTools,
-    }: {
-      background?: LabelledText;
-      /** By the call that asked for it. */
-      handedOver?: FunctionCall;
-      foregroundTools?: {
-        /** Whether the owner who delegated this by voice still holds the conversation. */
-        ownerHolds?: () => boolean;
-        scope: DaemonToolScope;
-        trigger: DaemonToolTrigger;
-        allowVoicePlugins?: boolean;
-        lookup?: DesktopLookup;
-        isCurrent?: () => boolean;
-        /** Takes the task without the operator. False only when nothing was sent. */
-        local?: (task: ActiveTask, binding: OperatorToolBinding) => Promise<boolean>;
-      };
-    } = {},
+    { background, handedOver, foregroundTools }: DispatchStart = {},
   ) => {
     const claim = () => ledger.claimTaskDispatch(pending.commandId);
     const claimed: ActiveTask | null =
@@ -7102,7 +7120,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ? [
                       facts?.text,
                       heard,
-                      unkeptWishes.has(claimed.taskId) && HEARD_LASTING,
+                      keptForWishes.has(claimed.taskId) && HEARD_LASTING,
                       promised &&
                         describePromise(ledger.database, claimed.sessionId, promised, {
                           mayTell: canPeekContext(claimed.sessionId),
@@ -8984,7 +9002,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const noteWorkDone = (done: WorkDone, startedCall?: string) => {
     const key = doneKey(done);
     const { sessionId, commandId, what } = done;
-    if (what.kind !== "thread" && what.did !== "refused") unkeptWishes.delete(done.taskId);
+    // What is told once more to a call that has just started is not done once more.
+    if (!startedCall && what.kind !== "thread" && what.did !== "refused")
+      keptForWishes.get(done.taskId)?.set(key, done);
     const task = ledger.taskDispatchForCommand(commandId);
     // One that has ended can still finish what it was at. No later call needs to hear of that.
     if (!startedCall && task && !task.completedAt)
@@ -11994,7 +12014,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         request: requestOf(task.commandId),
         isPending,
         ...(output.status === "partial" && {
-          beforeTold: () => noteNothingKept(recipient, task.taskId),
+          beforeTold: () => noteWhatIsKept(recipient, task.taskId),
         }),
         changedSince: replies.length
           ? cardsChangedSince(task.sessionId, oldestOf(replies, Date.now()))
@@ -12894,7 +12914,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const waiting: TaskDispatch[] = [];
     const ids = new Set<string>();
     let head: QueueHead | undefined;
-    for (const task of ledger.queuedTaskDispatches()) {
+    const queue = ledger.queuedTaskDispatches();
+    for (const task of queue) {
       const threadGeneration = ledger.operatorGeneration(
         task.sessionId,
         task.lane,
@@ -12921,6 +12942,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       clearTimeout(timer);
       queueRetries.delete(id);
     }
+    for (const id of startsLater.keys())
+      if (!queue.some(({ commandId }) => commandId === id)) startsLater.delete(id);
     queueHead = head;
     return head;
   }
@@ -14977,7 +15000,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /** Her last words. Nobody is on the call to hear that they could not be acted on. */
-  const handleLastWords = async (call: FunctionCall): Promise<void> => {
+  const handleLastWords = async (call: FunctionCall, comesAfter = false): Promise<void> => {
     const providerCall = [
       call.voiceSessionId,
       call.providerSessionId,
@@ -14996,7 +15019,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!connection) return;
     let failure: unknown;
     try {
-      await actOnFunctionCall(call, connection);
+      await actOnFunctionCall(call, connection, comesAfter);
     } catch (error) {
       failure = error;
     }
@@ -15019,11 +15042,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const handleOpenAiFunctionCall = async (request: FunctionCall): Promise<void> => {
     const { task } = slot;
     const asked = task && ledger.delegationForTask(task.sessionId, task.taskId);
-    // Work that the owner typed takes no addition from a call, so a promise comes after it.
-    const call: FunctionCall =
-      request.promised && asked?.providerSessionId !== request.providerSessionId
-        ? { ...request, name: "delegate_to_operator" }
-        : request;
+    // What another call adds, or has promised, is a request of its own and comes after that work.
+    // So does a wish, of which nothing would be left if they do not say again that they want it.
+    const comesAfter =
+      (request.promised !== undefined && asked?.providerSessionId !== request.providerSessionId) ||
+      (request.name === "steer_operator" &&
+        sessionTrustTier(request.voiceSessionId) === "owner" &&
+        task !== undefined &&
+        !canSteer(request, task)) ||
+      (request.name === "delegate_to_operator" && request.isLasting === true);
+    const call: FunctionCall = comesAfter ? { ...request, name: "delegate_to_operator" } : request;
     if (call.name !== "delegate_to_operator")
       return call.afterHangUp
         ? handleLastWords({ ...call, afterHangUp: true })
@@ -15042,8 +15070,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (hungUpCalls.get(call.providerSessionId)?.goesOn === false) isLastWords = true;
       }
       await (isLastWords
-        ? handleLastWords({ ...call, afterHangUp: true })
-        : actOnFunctionCall(call, assertOpenAiCall(call)));
+        ? handleLastWords({ ...call, afterHangUp: true }, comesAfter)
+        : actOnFunctionCall(call, assertOpenAiCall(call), comesAfter));
     } finally {
       requestsOnCalls -= 1;
       drainSoon();
@@ -15095,6 +15123,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const actOnFunctionCall = async (
     call: FunctionCall,
     connection: OpenAiConnection,
+    /** A new request waits for the work that is under way, and does not fail because of it. */
+    comesAfter = false,
   ): Promise<void> => {
     const phoneEntry = phoneTrustSessions.get(call.voiceSessionId);
     const externalPhoneSession = sessionTrustTier(call.voiceSessionId) === "external_phone";
@@ -15308,7 +15338,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       });
       if (committed.duplicate) return;
       noteHandedOver(task, call);
-      if (call.isLasting) unkeptWishes.add(task.taskId);
+      if (call.isLasting) noteLasting(task.taskId);
       await dispatchSteer(committed.steer, true, call.isLasting);
       return;
     }
@@ -15463,7 +15493,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         includeTranscriptTail: !externalPhoneSession,
       },
     };
-    const holder = externalPhoneSession ? undefined : heldByApproval();
+    const isHeld = comesAfter && !slot.free;
+    const holder = externalPhoneSession || isHeld ? undefined : heldByApproval();
     if (holder) {
       const isElsewhere =
         holder.sessionId !== call.voiceSessionId &&
@@ -15477,7 +15508,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (isCaller && !isPassedOn) connection.leaveBy = undefined;
     ledger.commitCommand(
       command,
-      isPassedOn ? () => [taskAccepted(command)] : decide,
+      isPassedOn ? () => [taskAccepted(command)] : isHeld ? () => itsTurnLater(command) : decide,
       service.publish,
       {
         delegationId,
@@ -15488,7 +15519,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         providerCallId: call.providerCallId,
       },
       undefined,
-      { queued: isPassedOn, afterHiddenQuestion: call.afterHiddenQuestion },
+      { queued: isPassedOn || isHeld, afterHiddenQuestion: call.afterHiddenQuestion },
     );
     if (externalPhoneSession)
       succeeds(() =>
@@ -15497,7 +15528,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           isOutbound: !isCaller,
         }),
       );
-    if (call.isLasting) unkeptWishes.add(delegatedTaskId);
+    if (call.isLasting) noteLasting(delegatedTaskId);
     // The caller can have hung up by now, and the session then no longer says that it was theirs.
     if (!externalPhoneSession && isPrivateConversation(voiceSessionId))
       jobAlerts.track(voiceSessionId, delegatedTaskId);
@@ -15522,7 +15553,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // The daemon keeps these cards itself, like the owner's reminders.
           scenes ? { text: scenes, sources: [] } : undefined,
         ].filter((part) => part !== undefined);
-    await dispatchPending(pending, {
+    const start = (): DispatchStart => ({
       handedOver: call,
       background: found.length
         ? {
@@ -15531,7 +15562,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
         : undefined,
       foregroundTools:
-        toolContext && (isCurrentCall() || (call.afterHangUp && ownerHolds()))
+        toolContext && (isCurrentCall() || ((call.afterHangUp || isHeld) && ownerHolds()))
           ? {
               scope: {
                 ...toolContext,
@@ -15546,6 +15577,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             }
           : undefined,
     });
+    if (!isHeld) return dispatchPending(pending, start());
+    startsLater.set(commandId, start);
+    drainSoon();
+    await delivered("queued", () =>
+      options.openAiRealtime!.sendFunctionOutput({
+        voiceSessionId,
+        providerSessionId,
+        providerCallId: call.providerCallId,
+        output: { status: "queued" },
+        restsOn: NOTHING,
+      }),
+    );
   };
 
   const commitVoiceTurn = (
