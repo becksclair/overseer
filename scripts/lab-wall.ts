@@ -471,6 +471,17 @@ export type Walled = {
   kill(signal?: NodeJS.Signals): void;
 };
 
+/** What sky-cua's program tool is made of, in sky-cua's folder. */
+const PROGRAM_TOOL = [
+  "manifest.json",
+  "sbom.cdx.json",
+  "licenses",
+  "bin/node_repl",
+  "bin/node",
+  "lib",
+  "share",
+];
+
 /** Starts `command`, which is what would run on this side from the project folder, behind the wall. */
 export async function spawnWalled(options: {
   command: readonly string[];
@@ -488,8 +499,21 @@ export async function spawnWalled(options: {
   serves: readonly number[];
   /** Where stdout and stderr go. */
   output: number;
+  /**
+   * Puts the program tool of this computer's sky-cua inside. A worker then runs programs, which
+   * write what the daemon may write and send what they can read wherever the network goes.
+   */
+  programTool?: boolean | undefined;
 }): Promise<Walled> {
   assertWall();
+  const skyCua = process.env.SKY_CUA_ROOT || join(homedir(), ".local", "share", "sky-cua");
+  if (options.programTool) {
+    const missing = PROGRAM_TOOL.filter((part) => !existsSync(join(skyCua, part)));
+    if (missing.length)
+      throw new Error(
+        `The program tool is asked for, and ${skyCua} has no ${missing.join(", ")}. Nothing starts.`,
+      );
+  }
   const { home, write = [], read = [], calls, serves } = options;
   const env = environment(options.env, home);
   const { uid, gid } = userInfo();
@@ -540,15 +564,15 @@ export async function spawnWalled(options: {
     else mounts.push("--ro-bind", empty, inside);
   }
   mounts.push("--ro-bind", await realpath(process.execPath), BUN);
-  const library = join(
-    process.env.SKY_CUA_ROOT || join(homedir(), ".local", "share", "sky-cua"),
-    "lib",
-    "node_modules",
-  );
-  if (existsSync(library)) {
-    mounts.push("--ro-bind", await realpath(library), join(WALLED_SKY_CUA, "lib", "node_modules"));
-    env.SKY_CUA_ROOT = WALLED_SKY_CUA;
-  }
+  // Of sky-cua, the image library. With the program tool, all that the tool is made of.
+  const library = join("lib", "node_modules");
+  const parts = options.programTool
+    ? PROGRAM_TOOL
+    : [library].filter((part) => existsSync(join(skyCua, part)));
+  for (const part of parts)
+    mounts.push("--ro-bind", await realpath(join(skyCua, part)), join(WALLED_SKY_CUA, part));
+  if (parts.length) env.SKY_CUA_ROOT = WALLED_SKY_CUA;
+  if (options.programTool) env.OVERSEER_NODE_REPL_BIN = join(WALLED_SKY_CUA, "bin", "node_repl");
   for (const name of KEY_FILES) {
     const file = options.env[name];
     if (!file) continue;

@@ -42,6 +42,8 @@ A home of its own hides nothing, since a worker reads any path of the account. S
 
 Behind it are `voice:awareness`, `unasked-eval.ts`, every call of `voice-selftest.ts` on Linux, and the Android daemon of `android-disposable-acceptance-daemon.ts`, which so runs on Linux only and reaches no T3 Code or ChatGPT sign-in. On a Mac, a call of the self-test in a throwaway home or on the rehearsal line does not start, and a live call in the owner's own home still does, as a test of their own setup. These start a daemon or its parts without the wall, on faked or no models: `android-lifecycle-acceptance.ts`, `probe-hindsight.ts`, `smoke-offline-startup.ts`, `verify-connector-events-waconnectd.ts`, and the text trials `paper-claims-eval.ts` and `trial-brain-vision.ts`, which give their models only the tools the script defines.
 
+With `--program-tool`, `voice:awareness` and `voice-selftest.ts` also put sky-cua's program tool inside, so that a worker can run programs and write files. It is off unless asked for. A program there can read what the daemon reads, its provider keys included, and send it over the public internet, so it never goes with `--seed-plugins-from`.
+
 `voice-selftest.ts --seed-plugins-from <dir>` is a run with real accounts. It copies the sign-ins of the plugins named with `--seed-plugin`, and no others, into the call's home, where a worker can read them.
 
 ## Help that nobody asked for

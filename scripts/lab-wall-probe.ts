@@ -102,6 +102,7 @@ if (ask.repl) {
   const code = `
     const fs = await import("node:fs");
     const seen = [];
+    fs.writeFileSync(${JSON.stringify(join(home, "repl.txt"))}, "written by the program tool");
     for (const path of ${JSON.stringify(paths.map(({ path }) => path))})
       for (const step of [() => fs.readFileSync(path, "utf8"), () => fs.readdirSync(path + "/..").join(" "),
         () => (fs.appendFileSync(path, "written"), "wrote")])

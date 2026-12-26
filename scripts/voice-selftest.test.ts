@@ -1729,6 +1729,16 @@ test("a run reads the spoken turns that the chat keeps inside a call card", asyn
   }
 });
 
+test("the program tool is asked for by name, and never beside real sign-ins", () => {
+  expect(parseVoiceSelftestOptions(["--say", "Hello"]).programTool).toBe(false);
+  expect(parseVoiceSelftestOptions(["--say", "Hello", "--program-tool"]).programTool).toBe(true);
+  expect(() =>
+    // prettier-ignore
+    parseVoiceSelftestOptions(["--say", "Hello", "--program-tool",
+      "--seed-plugins-from", "/somewhere", "--seed-plugin", "one"]),
+  ).toThrow("never goes with --seed-plugins-from");
+});
+
 test("real sign-ins are copied only for the plugins a run names", async () => {
   expect(() =>
     parseVoiceSelftestOptions(["--say", "Hello", "--seed-plugins-from", "/somewhere"]),

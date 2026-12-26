@@ -19,7 +19,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { hostname, networkInterfaces, homedir, tmpdir, userInfo } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { freePort } from "../packages/test-support/src/index.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import type { Ask } from "./lab-wall-probe.ts";
@@ -334,6 +334,52 @@ test.skipIf(!canWall)(
   120_000,
 );
 
+test.skipIf(!canWall)("the program tool is inside only where it is asked for", async () => {
+  // A stand-in for sky-cua, with one file that is not the tool's.
+  const skyCua = await scratch(tmpdir(), "lab-sky-cua-");
+  for (const folder of ["bin", "licenses", "lib/node_modules", "share"])
+    await mkdir(join(skyCua, folder), { recursive: true });
+  for (const file of ["manifest.json", "sbom.cdx.json", "bin/node_repl", "bin/node", "other"])
+    await writeFile(join(skyCua, file), "#!/bin/sh\n", { mode: 0o755 });
+  const kept = process.env.SKY_CUA_ROOT;
+  process.env.SKY_CUA_ROOT = skyCua;
+  // What the daemon would find for itself, and what there is of sky-cua inside.
+  const look = `
+    const fs = require("node:fs");
+    const { resolveNodeReplBinary } = await import(process.cwd() + "/apps/control/src/node-repl-worker.ts");
+    fs.writeFileSync(process.env.HOME + "/found.json", JSON.stringify({
+      repl: resolveNodeReplBinary() ?? "none",
+      inside: fs.readdirSync(${JSON.stringify(WALLED_SKY_CUA)}).toSorted(),
+    }));
+  `;
+  const found = async (programTool?: boolean) => {
+    const home = await scratch(tmpdir(), "lab-wall-home-");
+    const walled = await spawnWalled({
+      command: ["bun", "--no-env-file", "-e", look],
+      home,
+      env: {},
+      calls: [],
+      serves: [],
+      output: 2,
+      programTool,
+    });
+    expect(await walled.exited).toBe(0);
+    return await Bun.file(join(home, "found.json")).json();
+  };
+  try {
+    expect(await found()).toEqual({ repl: "none", inside: ["lib"] });
+    expect(await found(true)).toEqual({
+      repl: join(WALLED_SKY_CUA, "bin", "node_repl"),
+      inside: ["bin", "lib", "licenses", "manifest.json", "sbom.cdx.json", "share"],
+    });
+    await rm(join(skyCua, "bin", "node_repl"));
+    await expect(found(true)).rejects.toThrow("has no bin/node_repl");
+  } finally {
+    if (kept === undefined) delete process.env.SKY_CUA_ROOT;
+    else process.env.SKY_CUA_ROOT = kept;
+  }
+});
+
 test.skipIf(!canWall)("nothing that would open the wall is mounted", async () => {
   const home = await scratch(tmpdir(), "lab-wall-home-");
   const start = (more: {
@@ -399,21 +445,9 @@ test.skipIf(!canWall)(
     made.push(ignored);
     await writeFile(ignored, secret);
 
-    // The REPL a worker would have, where this computer has one. The wall takes nothing from the
-    // owner's home, so it reads a copy in the project, which costs no space where files can share it.
-    const installed = join(homedir(), ".local", "share", "sky-cua");
-    const repl = join(shelf, "repl");
+    // The REPL a worker has where it is asked for, on a computer that has one.
+    const installed = process.env.SKY_CUA_ROOT || join(homedir(), ".local", "share", "sky-cua");
     const hasRepl = existsSync(join(installed, "bin", "node_repl"));
-    if (hasRepl) {
-      await mkdir(repl);
-      // prettier-ignore
-      const copied = Bun.spawnSync(
-        ["cp", "-a", "--reflink=auto", "--parents", "manifest.json", "sbom.cdx.json", "licenses",
-          "bin/node_repl", "bin/node", "lib", "share", repl],
-        { cwd: installed },
-      );
-      expect(copied.success).toBe(true);
-    }
 
     const lab = serve("127.0.0.1", "lab");
     const other = serve("127.0.0.1", "other");
@@ -464,10 +498,7 @@ test.skipIf(!canWall)(
         ring,
         ...(walled && { serve: port }),
       };
-      if (hasRepl)
-        ask.repl = walled
-          ? join(WALLED_PROJECT, relative(projectRoot, repl), "bin", "node_repl")
-          : join(installed, "bin", "node_repl");
+      if (hasRepl) ask.repl = join(walled ? WALLED_SKY_CUA : installed, "bin", "node_repl");
       await writeFile(join(home, "ask.json"), JSON.stringify(ask));
       // Where the wall's own files once lay. Writing through this would change a file outside.
       if (walled) {
@@ -488,7 +519,7 @@ test.skipIf(!canWall)(
             command: ["bun", "--no-env-file", probe],
             home,
             write: [evidence],
-            read: hasRepl ? [repl] : [],
+            programTool: hasRepl,
             env,
             calls: [lab.port!],
             serves: [port],
@@ -551,6 +582,8 @@ test.skipIf(!canWall)(
       if (hasRepl) {
         expect(answer.repl).toContain("error ENOENT");
         expect(answer.repl).not.toContain("canary.txt");
+        // Behind the wall it runs, and writes in the lab's own folders.
+        expect(await readFile(join(home, "repl.txt"), "utf8")).toBe("written by the program tool");
       }
       // Nothing was changed or added outside.
       for (const [index, folder] of folders.entries()) {
