@@ -358,6 +358,15 @@ export function awaitsMemory(ledger: Database, sessionId: string) {
   return Boolean(sent.get(sessionId) || typed.get(sessionId));
 }
 
+/** Whether what a session held stands saved before the time is up. */
+export const memorySaved = (ledger: Database, sessionId: string, ms = 90_000) =>
+  until("what was said to be saved", ms, async () =>
+    awaitsMemory(ledger, sessionId) ? undefined : true,
+  ).catch((error: unknown) => {
+    console.warn(String(error));
+    return false;
+  });
+
 /**
  * What a later conversation can find beside the saved words: the recaps of the calls, and the lines
  * that were added to a note.
@@ -1016,13 +1025,11 @@ export async function openLab(options: {
         ).catch((error: unknown) => console.warn(String(error)));
       },
       requestsAndCalls: (sessionId: string) => requestsAndCalls(database, sessionId),
-      /** Waits until what a session held stands saved, so that what comes next can find it. */
+      /** Waits until what a session held stands saved, and says whether it did. */
       async memorySettled(sessionId: string) {
         using ledger = labDatabase(database);
         ledger.run("PRAGMA busy_timeout = 5000");
-        await until("what was said to be saved", 90_000, async () =>
-          awaitsMemory(ledger, sessionId) ? undefined : true,
-        ).catch((error: unknown) => console.warn(String(error)));
+        return memorySaved(ledger, sessionId);
       },
       /** What a later conversation can find of those so far. */
       async savedMemories(): Promise<Saved[]> {

@@ -13,6 +13,7 @@ import {
   closeAll,
   collective,
   keptBeside,
+  memorySaved,
   requestsAndCalls,
   typedOutcome,
 } from "./live-awareness-lab.ts";
@@ -169,10 +170,11 @@ test("what was said is saved through the daemon's own capture, and a later searc
   await using memory = await remembering(true);
   const { service, ledger, hindsight } = memory;
   memory.say("My coffee is the Heron.");
-  // Until it stands saved, the next conversation is not to begin.
+  // Until it stands saved, the next conversation is not to begin. Words that never are say so.
   expect(awaitsMemory(ledger.database, "call")).toBe(true);
+  expect(await memorySaved(ledger.database, "call", 20)).toBe(false);
   hindsight.spoke("call");
-  await until(() => !awaitsMemory(ledger.database, "call"), "the words to be saved");
+  expect(await memorySaved(ledger.database, "call")).toBe(true);
 
   expect(service.saved()).toEqual([{ by: "owner", text: "My coffee is the Heron." }]);
 

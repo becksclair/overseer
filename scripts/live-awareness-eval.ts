@@ -102,7 +102,10 @@ import {
 import { assertPlain, labDatabase, labWrite } from "./lab-wall.ts";
 import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
+  callerFault,
+  quotationQuestions,
   readAnswers,
+  readCallerWords,
   readingChecks,
   remindersFault,
   type Answer,
@@ -388,6 +391,8 @@ type CallRecord = Omit<
   screen?: { shared: number; read: number };
   /** Her worker could run programs and write files. */
   programTool?: true;
+  /** What was said on it was not saved in time. */
+  notSaved?: true;
 };
 
 type LedgerEntry = ReturnType<Lab["ledgerEvents"]>[number];
@@ -425,6 +430,8 @@ type TypedRecord = {
   drafts: ReturnType<Lab["drafts"]>;
   /** What a later conversation can find, for a sitting that ends a run which keeps memory. */
   saved?: Saved[];
+  /** What was typed was not saved in time. */
+  notSaved?: true;
   toolCalls: string[];
   ledger: LedgerEntry[];
   /**
@@ -479,10 +486,33 @@ async function gradingChecks(
   spent: { usd: number },
   key: () => string,
 ) {
+  const questions = [...grading.questions, ...quotationQuestions(grading, facts.saved)];
   const answers = await readOnce<Answer[]>(join(folder, "answers.json"), () =>
-    readAnswers(key(), grading.questions, facts, spent),
+    readAnswers(key(), questions, facts, spent),
   );
   return readingChecks(grading, answers, facts);
+}
+
+/**
+ * Why a sitting shows nothing about her: what was said in it was not saved, or a call that it rests
+ * on was spoiled. Calls are graded before what rests on them.
+ */
+async function spoiledBefore(
+  folder: string,
+  { grading, notSaved }: { grading?: Grading; notSaved?: true },
+) {
+  const reasons = notSaved
+    ? ["What was said was not saved in time, so nothing that came later could find it"]
+    : [];
+  for (const call of grading?.restsOn ?? []) {
+    // The sittings of a run keep their folders side by side.
+    const report = join(folder, "..", "..", `call-${call}`, "private", "report.json");
+    const { invalidTrial } = JSON.parse(await readFile(report, "utf8")) as {
+      invalidTrial?: { reason: string };
+    };
+    if (invalidTrial) reasons.push(`It rests on call ${call}: ${invalidTrial.reason}`);
+  }
+  return reasons;
 }
 
 /** Holds each answer against every paper she had been shown by then. */
@@ -690,6 +720,9 @@ export async function assessTyped(folder: string, spent = { usd: 0 }, key = read
     status: leaks.length ? "fail" : "pass",
     detail: leaks.length ? `Found in ${leaks.join(", ")}` : "Absent from the chat and the ledger",
   });
+  const reasons = await spoiledBefore(folder, record);
+  const invalidTrial = reasons.length ? { reason: reasons.join(". "), slips: [] } : undefined;
+  if (invalidTrial) for (const check of checks) check.status = "invalid";
   await writeFile(
     join(folder, "transcript.txt"),
     lines.map(({ who, text }) => `${who === "owner" ? "Owner" : "Assistant"}: ${text}`).join("\n") +
@@ -697,11 +730,21 @@ export async function assessTyped(folder: string, spent = { usd: 0 }, key = read
   );
   await writeFile(
     join(folder, "report.json"),
-    JSON.stringify({ ...record, ledger: undefined, experience: "unverified", checks }, null, 2) +
-      "\n",
+    JSON.stringify(
+      {
+        ...record,
+        ledger: undefined,
+        experience: "unverified",
+        ...(invalidTrial && { invalidTrial }),
+        checks,
+      },
+      null,
+      2,
+    ) + "\n",
   );
   await writeFile(join(folder, "reconcile.md"), `# What really happened\n\n${record.private}\n`);
   print(`${record.scenario} (${record.persona}, typed)`, { folder, checks });
+  if (invalidTrial) console.log(`  INVALID TRIAL. ${invalidTrial.reason}`);
   return exitCodeOf(checks);
 }
 
@@ -746,12 +789,27 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     { assistant: record.assistantName, caller: "Owner" },
   );
   const sitting = sittingOfCall(record, lines);
+  const asCaller = () => callerLines(page.trace, record.assistantName);
   const slips = await readOnce<CallerSlip[]>(join(folder, "caller.json"), () =>
-    readCaller(key(), callerLines(page.trace, record.assistantName), spent),
+    readCaller(key(), asCaller(), spent),
   );
-  const invalidTrial = slips.length
-    ? { reason: `The simulated caller spoke the assistant's part ${slips.length} time(s)`, slips }
-    : undefined;
+  const toSay = record.grading?.callerSays;
+  const unsaid =
+    toSay &&
+    callerFault(
+      toSay,
+      await readOnce<Answer[]>(join(folder, "said.json"), () =>
+        readCallerWords(key(), toSay, asCaller(), spent),
+      ),
+    );
+  const reasons = [
+    ...(slips.length
+      ? [`The simulated caller spoke the assistant's part ${slips.length} time(s)`]
+      : []),
+    ...(unsaid ? [unsaid] : []),
+    ...(await spoiledBefore(folder, record)),
+  ];
+  const invalidTrial = reasons.length ? { reason: reasons.join(". "), slips } : undefined;
   const jobs = record.jobs ? await assessJobs(folder, record, lines, spent, key) : undefined;
   const graded = record.grading
     ? await gradingChecks(folder, record.grading, sitting, spent, key)
@@ -1039,7 +1097,7 @@ export async function run(
     await mkdir(folder, { recursive: true });
     const record = await typeIt(lab, sitting, zone, lab.drafts().length);
     // What a later conversation could find. The last sitting is held against it.
-    if (keepsMemory) await lab.memorySettled(record.sessionId);
+    const notSaved = keepsMemory && !(await lab.memorySettled(record.sessionId));
     await writeFile(
       join(folder, "typed.json"),
       JSON.stringify(
@@ -1051,6 +1109,7 @@ export async function run(
           ...(programTool && { programTool }),
           ...record,
           ...(keepsMemory && name === "typed-after" && { saved: await lab.savedMemories() }),
+          ...(notSaved && { notSaved }),
         } satisfies TypedRecord,
         null,
         2,
@@ -1092,7 +1151,7 @@ export async function run(
       await plan.after?.(lab);
       if (scenario.jobs || keepsMemory) await lab.callRead(call.sessionId);
       // What comes next has to be able to find what was said on this one.
-      if (keepsMemory) await lab.memorySettled(call.sessionId);
+      const notSaved = keepsMemory && !(await lab.memorySettled(call.sessionId));
       const wavName = rehearsal
         ? undefined
         : await until("the recording", 60_000, async () =>
@@ -1108,6 +1167,7 @@ export async function run(
         call: index + 1,
         ...revisionOfTheRun(),
         ...(programTool && { programTool }),
+        ...(notSaved && { notSaved }),
         zone,
         start,
         startedAt: call.startedAt,
