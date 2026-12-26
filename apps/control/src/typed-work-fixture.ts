@@ -31,7 +31,7 @@ export type Call = [name: string, args?: Record<string, unknown>];
  */
 export type Step =
   | Call
-  | ((request: string) => Call)
+  | ((request: string) => Call | undefined)
   | { says: string; call?: Call }
   | "answers"
   | "fails";
@@ -58,6 +58,8 @@ export async function startTypedWork(
   chatLane: { isOn: boolean } = { isOn: false },
   /** The desktop app runs on the Mac that it can hand over. */
   ownsMac = false,
+  /** The workers run on the real loop as well, and follow the same scripted model as she does. */
+  hasRealWorkers = false,
 ) {
   const { directory, openLedger, start } = await daemonParts((request) => {
     const client = request.headers.get("x-client-id");
@@ -156,21 +158,28 @@ export async function startTypedWork(
   let losesReceipts = false;
   let runtime: Awaited<ReturnType<typeof start>>["runtime"] | undefined;
   async function startDaemon() {
-    const coordinator = new BrainSubagentCoordinator({
-      brain,
-      store: ledger.subagents,
-      ...workersOf,
-      resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
-      onChanged: (id) => runtime?.workerResultsChanged(id),
-      allowResults: (id) => runtime!.canHoldWorkerResults(id),
-      readUpload: (id, upload) => runtime!.readUpload(id, upload),
-    });
     const manager = new BrainOperatorManager({
       projectId: BRAIN_PROJECT_ID,
       systemPrompt: "Fixture prompt",
       transcripts: ledger.brainTranscripts.transcripts,
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: model.baseUrl,
+    });
+    const coordinator = new BrainSubagentCoordinator({
+      brain: hasRealWorkers ? manager : brain,
+      store: ledger.subagents,
+      ...workersOf,
+      resolveModel: () =>
+        hasRealWorkers
+          ? {
+              instanceId: FIREWORKS_PROVIDER,
+              model: FIREWORKS_BRAIN_MODEL,
+              options: [{ id: "reasoningEffort", value: "low" }],
+            }
+          : { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
+      onChanged: (id) => runtime?.workerResultsChanged(id),
+      allowResults: (id) => runtime!.canHoldWorkerResults(id),
+      readUpload: (id, upload) => runtime!.readUpload(id, upload),
     });
     const operators = new OperatorDrivers(
       new RecordingT3(),
@@ -363,6 +372,7 @@ export async function startTypedWork(
     notes: messenger.calls,
     holdAnswers: messenger.holdAnswers,
     loseAnswers: messenger.loseAnswers,
+    installBrowser: messenger.installBrowser,
     workers,
     /** Scripts what the workers that start from now on do with their tools. */
     helpWith: (does: typeof helper) => void (helper = does),

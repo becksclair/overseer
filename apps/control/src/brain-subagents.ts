@@ -73,6 +73,7 @@ import {
   type ModelAvailability,
   type ResolvedProfile,
 } from "./worker-profiles.ts";
+import { isTaskStopped } from "./stopped-tasks.ts";
 import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
   draftText,
@@ -1515,6 +1516,19 @@ export class BrainSubagentCoordinator {
       });
   }
 
+  /**
+   * Whether a worker may begin nothing more. A message that is on its way is let finish, and its
+   * script goes on for as long.
+   */
+  #isStopped(live: LiveSubagent | undefined): boolean {
+    if (!live) return false;
+    const { activeRun, closing, stoppingRun, taskId, voiceSessionId } = live;
+    if (closing || (activeRun !== undefined && stoppingRun === activeRun)) return true;
+    return (
+      taskId !== undefined && isTaskStopped(this.#options.store.database, voiceSessionId, taskId)
+    );
+  }
+
   /** The subagent turns that run now, to tell them later from those that began since. */
   activeRuns(voiceSessionId: string): ReadonlySet<Promise<void>> {
     const live = [...this.#live.values()].filter((e) => e.voiceSessionId === voiceSessionId);
@@ -2187,6 +2201,7 @@ export class BrainSubagentCoordinator {
           ),
           draftsChanged: () => this.#notifyChanged(sessionId),
           noteUse: this.#notePluginUse(() => liveRef),
+          isStopped: () => this.#isStopped(liveRef),
           files: handed,
         });
         if (isSpawnInvalidated()) {
@@ -2657,6 +2672,7 @@ export class BrainSubagentCoordinator {
           ),
           draftsChanged: () => this.#notifyChanged(sessionId),
           noteUse: this.#notePluginUse(() => liveRef),
+          isStopped: () => this.#isStopped(liveRef),
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),
         });

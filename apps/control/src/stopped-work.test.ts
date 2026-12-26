@@ -1,0 +1,333 @@
+/**
+ * What a job can still do after the owner has stopped it. The daemon, the workers' loop, their
+ * sandbox and the plugin pool are the real ones. Only the model follows a script.
+ */
+import { describe, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
+import { useBrainDaemon } from "./brain-driver-daemon.ts";
+import { command } from "./brain-driver-fixture.ts";
+import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
+import { openCall } from "./phone-runtime-fixture.ts";
+import { openAiCall } from "./runtime-fixture.ts";
+import { isTaskStopped } from "./stopped-tasks.ts";
+import { CARDS, startTypedWork, type Step } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+
+const spawn = (name: string, more: object = {}): Step => [
+  "spawn_agent",
+  { task_name: name, message: name, plugins: ["messenger", "browser"], ...more },
+];
+/** One call after the other. What a call was refused does not keep the script from the next one. */
+const script = (...calls: [tool: string, text: string][]): Step => [
+  "codemode",
+  {
+    code: calls
+      .map(([tool, text]) => {
+        const args = tool.endsWith("send_message") ? { text, proof: "v1" } : { text };
+        return `try { await tools.${tool}(${JSON.stringify(args)}); } catch {}`;
+      })
+      .join("\n"),
+  },
+];
+/** Harmless, for oneself, for others, for a person, and whatever a click on a page can do. */
+const EVERY_KIND: [string, string][] = [
+  ["messenger.remember", "a note"],
+  ["messenger.add_entry", "an entry"],
+  ["messenger.post", "a status"],
+  ["messenger.send_message", "another message"],
+  ["browser.look", "a page"],
+  ["browser.click", "Buy now"],
+];
+
+/** The owner on their Mac, with a phone at hand. What they hand over on a call goes to a worker. */
+async function owner() {
+  const work = await startTypedWork({ helperStopMs: 1 }, undefined, false, true);
+  await work.installBrowser();
+  const cards = { ...CARDS, chatApprovalCards: 1, conversationCards: 1 };
+  const desk = await work.owner("mac", undefined, cards);
+  await openCall(work.runtime, "mac", desk.socket.epoch, { sessionChannel: "standard" });
+  type Said = "cancel_operator_task" | "delegate_to_operator" | "steer_operator";
+  const say = (name: Said, more: object = {}) =>
+    work.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "mac",
+      providerSessionId: "rtc_mac",
+      providerCallId: crypto.randomUUID(),
+      name,
+      ...more,
+    });
+  const jobs = () =>
+    work.ledger.database
+      .query<{ id: string; command: string; state: string }, []>(
+        "SELECT task_id AS id, command_id AS command, state FROM task_dispatches ORDER BY rowid",
+      )
+      .all();
+  const helpers = () => work.ledger.subagents.listForSession("mac");
+  return {
+    ...work,
+    /** A new daemon has another one. */
+    get ledger() {
+      return work.ledger;
+    },
+    desk,
+    say,
+    jobs,
+    /** Hands a job over, and has its worker follow the script. */
+    async delegate(words: string, ...steps: Step[]) {
+      work.follow(steps);
+      await say("delegate_to_operator", { instruction: words });
+      return jobs().at(-1)!;
+    },
+    hangUp: () =>
+      openAiCall(work.runtime, "DELETE", {
+        sessionId: "mac",
+        connectionEpoch: desk.socket.epoch,
+      }),
+    /** Until no script of a worker runs any more. */
+    settled: (count = 1) =>
+      until(
+        () => helpers().length >= count && helpers().every(({ status }) => status !== "running"),
+      ),
+  };
+}
+type Owner = Awaited<ReturnType<typeof owner>>;
+
+/** Every way to stop a job that runs. */
+const WAYS: Record<string, (all: Owner, taskId: string) => unknown> = {
+  "by voice": ({ say }) => say("cancel_operator_task"),
+  "with the button": ({ desk }, taskId) => desk.cancel("button", taskId),
+  "with the last words before they hung up": async ({ say, hangUp }) => {
+    await hangUp();
+    await say("cancel_operator_task", { afterHangUp: true });
+  },
+  "on another device": async ({ owner: device }, taskId) => {
+    const tablet = await device("tablet", undefined, { conversationCards: 1 });
+    tablet.socket.send({
+      type: "conversation.answer",
+      command: {
+        ...command("mac", tablet.socket.epoch, "elsewhere"),
+        source: "desktop",
+        type: "TaskCancel",
+        taskId,
+        payload: {},
+      },
+    });
+  },
+};
+
+describe("a job from a call that the owner stops", () => {
+  test("while its script clicks through a page, clicks no further", async () => {
+    const all = await owner();
+    const release = all.holdAnswers();
+    await all.delegate(
+      "Open the shop",
+      spawn("Shop"),
+      script(["browser.click", "Basket"], ["browser.click", "Buy now"]),
+    );
+    await until(() => all.notes.length > 0);
+    await all.say("cancel_operator_task");
+    release();
+    await all.settled();
+    expect(all.notes).toEqual(["click Basket"]);
+  });
+
+  for (const [way, stop] of Object.entries(WAYS))
+    test(`${way} lets a message that was on its way finish, and nothing begins after it`, async () => {
+      const all = await owner();
+      const release = all.holdAnswers();
+      const job = await all.delegate(
+        "Tell Nora",
+        spawn("Nora"),
+        script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
+      );
+      all.desk.approve(await all.desk.card());
+      await until(() => all.notes.length > 0);
+      await stop(all, job.id);
+      await until(() => all.ledger.taskCancelRequested("mac", job.id));
+      release();
+      await all.settled();
+      expect(all.notes).toEqual(["send_message See you at eight"]);
+      expect(all.jobs()).toMatchObject([{ state: "cancelled" }]);
+      // Full access gives no leave after a stop, so the click does not count as allowed either.
+      const [worker] = all.ledger.subagents.listForSession("mac");
+      const calls = all.ledger.subagents.listEvents(worker!.agentId).map(({ detail }) => detail);
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          tool: "click",
+          error: expect.stringContaining("The request this call belonged to is over."),
+        }),
+      );
+    });
+});
+
+test("a job that is asked for after a stop is another one, and it begins", async () => {
+  const all = await owner();
+  const release = all.holdAnswers();
+  await all.delegate(
+    "Tell Nora",
+    spawn("Nora"),
+    script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
+  );
+  all.desk.approve(await all.desk.card());
+  await until(() => all.notes.length > 0);
+  await all.say("cancel_operator_task");
+  release();
+  await all.settled();
+  await all.delegate("Post that we are open", spawn("Post"), script(["messenger.post", "Open"]));
+  await until(() => all.jobs().at(-1)?.state === "completed");
+  expect(all.notes).toEqual(["send_message See you at eight", "post Open"]);
+});
+
+test("a worker that is stopped alone, after its request has ended, begins nothing more", async () => {
+  const all = await owner();
+  const release = all.holdAnswers();
+  const send = script(["messenger.send_message", "See you at eight"], ...EVERY_KIND);
+  const next: Step = (request) =>
+    request.includes("spawn_agent") ? undefined : (send as [string, Record<string, unknown>]);
+  await all.delegate("Tell Nora", spawn("Nora", { wait: false }), next, next);
+  all.desk.approve(await all.desk.card());
+  await until(() => all.notes.length > 0 && all.jobs()[0]?.state === "completed");
+  const [work] = all.runtime.openWork("mac")!.flatMap(({ job }) => job ?? []);
+  await all.say("cancel_operator_task", { taskId: work!.id });
+  release();
+  await all.settled();
+  expect(all.jobs()).toMatchObject([{ state: "completed" }]);
+  expect(all.notes).toEqual(["send_message See you at eight"]);
+});
+
+test("a stop leaves the worker of another job alone", async () => {
+  const all = await owner();
+  const release = all.holdAnswers();
+  const browse = script(["browser.click", "Basket"], ["browser.click", "Next page"]);
+  // The request ends while its worker goes on, so either can be the next to ask the model.
+  const next: Step = (request) =>
+    request.includes("spawn_agent") ? undefined : (browse as [string, Record<string, unknown>]);
+  await all.delegate("Open the shop", spawn("Shop", { wait: false }), next, next);
+  await until(() => all.notes.length > 0 && all.jobs()[0]?.state === "completed");
+  await all.delegate("Post it", spawn("Post"), script(["messenger.send_message", "Open"]));
+  all.desk.approve(await all.desk.card());
+  await until(() => all.notes.length > 1);
+  await all.say("cancel_operator_task");
+  release();
+  await all.settled(2);
+  expect(all.jobs().map(({ state }) => state)).toEqual(["completed", "cancelled"]);
+  expect(all.notes).toEqual(["click Basket", "send_message Open", "click Next page"]);
+});
+
+test("what the owner adds to a job stops nothing of it", async () => {
+  const all = await owner();
+  const release = all.holdAnswers();
+  await all.delegate(
+    "Open the shop",
+    spawn("Shop"),
+    script(["browser.click", "Basket"], ["browser.click", "Next page"]),
+  );
+  await until(() => all.notes.length > 0);
+  await all.say("steer_operator", { instruction: "Look for tulips there" });
+  release();
+  await all.settled();
+  expect(all.jobs()).toHaveLength(1);
+  expect(all.notes).toEqual(["click Basket", "click Next page"]);
+});
+
+test("a stopped job stays stopped after the daemon was killed, and its worker can be given another", async () => {
+  const all = await owner();
+  const release = all.holdAnswers();
+  const job = await all.delegate(
+    "Tell Nora",
+    spawn("Nora"),
+    script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
+  );
+  all.desk.approve(await all.desk.card());
+  await until(() => all.notes.length > 0);
+  await all.say("cancel_operator_task");
+  const { database } = all.ledger;
+  expect(isTaskStopped(database, "mac", job.id)).toBe(true);
+  const [worker] = all.ledger.subagents.listForSession("mac");
+  // Its script ends with the daemon, which had not saved yet what became of the message.
+  const saved = database.serialize();
+  release();
+  await all.kill(saved);
+  expect(isTaskStopped(all.ledger.database, "mac", job.id)).toBe(true);
+  const desk = await all.owner("mac");
+  await desk.say(
+    "next",
+    "Post that we are open",
+    [],
+    [
+      ["send_input", { target: worker!.agentId, message: "Post it" }],
+      script(["messenger.post", "Open"]),
+    ],
+  );
+  expect(all.notes).toEqual(["send_message See you at eight", "post Open"]);
+});
+
+test("a stop that the operator refused stops nothing", async () => {
+  const all = await owner();
+  const release = all.holdAnswers();
+  const { id } = await all.delegate(
+    "Open the shop",
+    spawn("Shop"),
+    script(["browser.click", "Basket"]),
+  );
+  await until(() => all.notes.length > 0);
+  all.desk.cancel("button", id);
+  await until(() => all.ledger.taskCancelRequested("mac", id));
+  const { database } = all.ledger;
+  database.run("UPDATE task_dispatches SET state = 'active' WHERE task_id = ?", [id]);
+  for (const [state, isStopped] of [
+    ["pending", true],
+    ["dispatching", true],
+    ["indeterminate", true],
+    ["completed", true],
+    ["failed", false],
+  ] as const) {
+    database.run("UPDATE operator_actions SET state = ? WHERE kind = 'abort'", [state]);
+    expect([state, isTaskStopped(database, "mac", id)]).toEqual([state, isStopped]);
+  }
+  release();
+});
+
+test("the stand-in for a worker, which other tests use, makes no call after a stop either", async () => {
+  const called: string[] = [];
+  const goesOn = Promise.withResolvers<void>();
+  const ended = Promise.withResolvers<void>();
+  const stop = { kind: "abort", commandId: "stop" } as const;
+  const brain = makeFakeBrainFactory(async (_agent, _prompt, _turn, tools) => {
+    try {
+      await tools!.invoke("first", {}, { toolCallId: "first" });
+      await goesOn.promise;
+      await tools!.invoke("second", {}, { toolCallId: "second" });
+      return "Done";
+    } finally {
+      ended.resolve();
+    }
+  });
+  const model = { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] };
+  const worker = await brain.createSubagent("ag_1", model, "Fixture prompt");
+  const tools = { tools: [], invoke: async (name: string) => void called.push(name) };
+  await worker.dispatch(
+    { kind: "prompt", text: "Go", commandId: "go", ingestionPolicy: "exclude" },
+    { tools },
+  );
+  await until(() => called.length > 0);
+  await worker.dispatch(stop);
+  goesOn.resolve();
+  await ended.promise;
+  expect(called).toEqual(["first"]);
+});
+
+test("a job goes on after the owner hung up without stopping it", async () => {
+  const all = await owner();
+  const release = all.holdAnswers();
+  await all.delegate(
+    "Open the shop",
+    spawn("Shop"),
+    script(["browser.click", "Basket"], ["browser.click", "Next page"]),
+  );
+  await until(() => all.notes.length > 0);
+  await all.hangUp();
+  release();
+  await all.settled();
+  expect(all.notes).toEqual(["click Basket", "click Next page"]);
+});

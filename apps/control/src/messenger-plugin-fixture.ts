@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import type { Ledger } from "./ledger.ts";
+import type { PluginPermissionTier } from "./plugin-state-store.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
@@ -177,6 +178,16 @@ function startMessenger() {
         },
         async ({ decision, text }) => done(decision, text),
       );
+      // Clicks on the page that is open. Like a browser plugin, it does not say what that can do.
+      server.registerTool(
+        "click",
+        { description: "Click on the page.", inputSchema: { text: z.string() } },
+        async ({ text }) => {
+          const answer = done("click", text);
+          await mayAnswer;
+          return answer;
+        },
+      );
       // Says nothing of what it does, as many plugins do.
       server.registerTool("next", { description: "Turn to the next page." }, async () =>
         done("next"),
@@ -212,33 +223,32 @@ function startMessenger() {
 export async function installMessenger(dir: string, ledger: Ledger) {
   const [pluginsRoot, stateDirectory] = [join(dir, "plugins"), join(dir, "state")];
   const messenger = startMessenger();
-  const plugin = join(pluginsRoot, "messenger");
-  mkdirSync(plugin, { recursive: true });
-  writeFileSync(
-    join(plugin, "plugin.json"),
-    JSON.stringify({
-      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-      name: "messenger",
-      description: "Sends photos.",
-    }),
-  );
-  writeFileSync(
-    join(plugin, "mcp.json"),
-    JSON.stringify({
-      $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-      mcpServers: { messenger: { type: "streamable-http", url: messenger.url } },
-    }),
-  );
-  const id = { plugin: "messenger", server: "messenger" };
-  new PortableMcpGrants(ledger.database).enable(
-    id,
-    (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision,
-  );
-  ledger.plugins.upsertInstallation({
-    plugin: "messenger",
-    enabled: true,
-    permissionTier: "allow_low_risk",
-  });
+  async function install(name: string, description: string, permissionTier: PluginPermissionTier) {
+    const plugin = join(pluginsRoot, name);
+    mkdirSync(plugin, { recursive: true });
+    writeFileSync(
+      join(plugin, "plugin.json"),
+      JSON.stringify({
+        $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        name,
+        description,
+      }),
+    );
+    writeFileSync(
+      join(plugin, "mcp.json"),
+      JSON.stringify({
+        $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+        mcpServers: { [name]: { type: "streamable-http", url: messenger.url } },
+      }),
+    );
+    const id = { plugin: name, server: name };
+    new PortableMcpGrants(ledger.database).enable(
+      id,
+      (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision,
+    );
+    ledger.plugins.upsertInstallation({ plugin: name, enabled: true, permissionTier });
+  }
+  await install("messenger", "Sends photos.", "allow_low_risk");
   const pools: PortableMcpPool[] = [];
   /** What a worker coordinator needs to reach the plugin, also on a copy of the ledger. */
   const workersOn = ({ database, plugins: stateStore }: Ledger) => {
@@ -253,6 +263,8 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     calls: messenger.calls,
     holdAnswers: messenger.holdAnswers,
     loseAnswers: messenger.loseAnswers,
+    /** The same tools once more, as another plugin that the owner gives full access. */
+    installBrowser: () => install("browser", "Uses web pages.", "full_access"),
     workers: workersOn(ledger),
     workersOn,
     async close() {

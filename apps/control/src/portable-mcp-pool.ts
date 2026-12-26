@@ -1173,6 +1173,8 @@ export class PortableMcpPool {
       onDraft?: (key: string, state: "saved" | "requested") => void;
       /** Files an argument may name by reference. Only the server receives their bytes. */
       files?: readonly HandedFile[];
+      /** Whether the job that this call belongs to was stopped, so that it may begin nothing more. */
+      isStopped?: (() => boolean) | undefined;
     } = {},
   ): Promise<PortableMcpCallOutcome> {
     return this.#admitWork(id.plugin, options.signal, () =>
@@ -1496,6 +1498,10 @@ export class PortableMcpPool {
         `MCP tool "${toolName}" is not marked readOnlyHint and cannot run in read-only mode.`,
       );
     }
+
+    // Whatever its permission. Nothing is awaited from here until the call goes out.
+    if (options.isStopped?.())
+      throw new PortableMcpError(notRun("The job it belongs to was stopped first."));
 
     // A reconnect or a slow check of the connection can outlast the owner's instruction.
     if (requestChanged && (isAsked || (requestChanged === "message" && !card.reviewed)))
