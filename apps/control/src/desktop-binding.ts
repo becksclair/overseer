@@ -834,6 +834,8 @@ function desktopProposal(size: number) {
     spent: new Set<string>(),
     menuListed: false,
     blocked: false,
+    /** The owner answered a card in it. The model reads that before anything else happens. */
+    isAnswered: false,
     remaining: size,
     start(
       step: NonNullable<HostStep["desktopBatch"]>,
@@ -917,8 +919,11 @@ export function bindDesktop(
           ...native.tools,
           ...(options.authorize ? [{ ...askToBuyTool, name: ASK_TO_BUY }] : []),
         ];
-  /** The owner's answer can take minutes, so what was seen before it is not what is clicked now. */
-  let mustLookAgain = false;
+  /**
+   * What was seen since the owner last answered a card. That can take minutes, so nothing from
+   * before it can be used any more, in any window.
+   */
+  let seenSinceAnswer: Set<string> | undefined;
   const repetition = watchRepetition((id) => native.isLatest(id));
   let reportingAfterRepeat = false;
   const evidence = desktopEvidence(reading, (id) => native.isLatest(id), copy);
@@ -1459,6 +1464,11 @@ export function bindDesktop(
       });
     };
     if (group) {
+      if (group.isAnswered)
+        return skipped(
+          "PriorStepIncomplete",
+          "The owner answered the question before this step, so it did not run. Read their answer first. Then look at the page and decide anew.",
+        );
       if (kind === "action" && group.blocked)
         return skipped(
           "PriorStepIncomplete",
@@ -1476,10 +1486,10 @@ export function bindDesktop(
         );
       if (name === MENU || name === OBSERVE) group.menuListed = true;
     }
-    if (mustLookAgain && kind === "action" && typeof handle === "string")
+    if (seenSinceAnswer && typeof handle === "string" && !seenSinceAnswer.has(handle))
       return skipped(
         "StaleObservation",
-        "The owner's answer can have taken minutes, so nothing was sent. Observe the window again and compare it with what they answered.",
+        "That is from before the owner's answer, which can have taken minutes, so nothing was sent. Observe the window again and compare it with what they answered.",
       );
     if (oneLook && observed && name !== INSPECT)
       return skipped(
@@ -1527,7 +1537,8 @@ export function bindDesktop(
       },
     };
     if (name === ASK_TO_BUY) {
-      mustLookAgain = true;
+      seenSinceAnswer = new Set();
+      if (group) group.isAnswered = true;
       return desktopObservation({
         data: await askToBuy(options.authorize, args, signal),
         isCurrent: () => !signal.aborted && current() && (!group || proposal === group),
@@ -1623,7 +1634,7 @@ export function bindDesktop(
       files?.recordBrowserInput?.(browser.originHash, checkedAt);
     const shown = "observation" in result ? result.observation : undefined;
     if (shown) {
-      mustLookAgain = false;
+      seenSinceAnswer?.add(shown.id);
       dialogOpen = shown.elements.some(({ role }) => role === "dialog");
     }
     if (result.kind === "action") {

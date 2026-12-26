@@ -201,6 +201,10 @@ const OWN_BECAME: Partial<typeof BECAME> = {
 export const ONE_CLICK =
   "The owner already approved exactly this in this request, for one click, and has added nothing since, so they were not asked again. If you have not made that click yet, that approval still stands for it. If you have, or cannot tell, the order may have gone through.";
 
+/** The same for a helper that did not ask, or for the operator after a helper did. */
+export const NOT_YOUR_CLICK =
+  "The owner already approved exactly this order in this request, but for another job, and has added nothing since, so they were not asked again. That approval is for one click of that job and not for you. The order may have gone through, so find out what came of it.";
+
 /**
  * How far word of a card has got on the call that is up, if there is one that was to have it.
  * "behind" means that the call only knows how the card stood before.
@@ -348,8 +352,8 @@ type Acted = {
   server: string;
   tool: string;
   matches: readonly string[];
-  /** The shop and the total, if it was the last click of a purchase. */
-  purchase?: string;
+  /** The shop and the total, if it was the last click of a purchase, and the helper that asked. */
+  purchase?: { name: string; worker: string | undefined };
   state: "approved" | "declined" | AllowedCallOutcome;
 };
 
@@ -814,7 +818,7 @@ export class PluginApprovals {
           server,
           tool: tool.name,
           matches: own,
-          ...(purchase && { purchase: purchaseName(purchase) }),
+          ...(purchase && { purchase: { name: purchaseName(purchase), worker: purchase.worker } }),
           state,
         };
         acted.add(call);
@@ -850,7 +854,9 @@ export class PluginApprovals {
       const purchases = purchase ? acted.all().filter(({ what }) => what.purchase) : [];
       const last = purchases.findLast(({ what }) => shareOne(what.matches, own));
       if (last && !last.hasOwnerAdded && valid()) {
-        refuse?.(last.what.state === "declined" ? refusals.declined : ONE_CLICK);
+        const isTheirs = last.what.purchase!.worker === purchase!.worker;
+        const approved = isTheirs ? ONE_CLICK : NOT_YOUR_CLICK;
+        refuse?.(last.what.state === "declined" ? refusals.declined : approved);
         return false;
       }
       const same = purchase
@@ -919,7 +925,7 @@ export class PluginApprovals {
             : " The same request already did exactly this once.";
       const bought = purchases.filter(({ what }) => what.state === "approved");
       if (bought.length)
-        candidate.reason += ` You already approved ${bought.map(({ what }) => shownLine(what.purchase!, "a purchase")).join(" and ")} in the same request. If that went through, this is another order.`;
+        candidate.reason += ` You already approved ${bought.map(({ what }) => shownLine(what.purchase!.name, "a purchase")).join(" and ")} in the same request. If that went through, this is another order.`;
       if (acted.isOwnerSilent)
         candidate.reason +=
           " This comes from a check after the last reply. You have not said anything since.";

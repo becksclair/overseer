@@ -640,7 +640,8 @@ export async function createPluginSubagentRuntime(
     async invoke(name, rawArgs, call) {
       if (name === askToBuyTool.name) {
         if (closed || !options.authorize) return NOT_ACTIVE;
-        const answer = await askToBuy(options.authorize, rawArgs, whileAsking(call.signal));
+        const signal = whileAsking(call.signal);
+        const answer = await askToBuy(options.authorize, rawArgs, signal, agentId);
         const approval = sanitizeEventPayload({
           tool: name,
           approved: answer.kind === "approved",

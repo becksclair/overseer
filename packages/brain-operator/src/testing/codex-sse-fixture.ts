@@ -218,6 +218,10 @@ export function startCodexSseFixture() {
     get cancelled() {
       return cancelled;
     },
+    /** Answers a user turn of exactly this text with a call whose arguments are sent as they are. */
+    callRaw(prompt: string, name: string, args: string) {
+      toolCalls.set(prompt, [{ name, args }]);
+    },
     /** Responses streamed through their final event. */
     get completed() {
       return completed;

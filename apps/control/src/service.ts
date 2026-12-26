@@ -7955,7 +7955,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         approve &&
         !lookup &&
         (trigger === "user" || allowVoicePlugins) &&
-        (nodeReplBinding || coding || subagentBinding?.tools.length)
+        (nodeReplBinding || subagentBinding?.tools.length)
           ? askToBuyTool
           : undefined;
       /** What a card says in place of arguments that only have an ID, or that read badly as data. */

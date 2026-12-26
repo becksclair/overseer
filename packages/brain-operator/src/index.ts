@@ -1449,6 +1449,8 @@ class BrainOperator implements OperatorContract {
   /** Deduplicates ignored-override diagnostics within one turn. */
   readonly #loggedIgnoredOverrides = new Set<string>();
   #observation?: ObservationRun;
+  /** What this run's tools leave out of a call before it is recorded. */
+  #withoutSecrets?: ReturnType<typeof secretsLeftOut>;
   // A stopped Pi turn is still journaled. It is not an outstanding instruction for
   // a successor. Only the gateway can supply relevant earlier caller words again.
   readonly #abandonedDesktop = new WeakSet<object>();
@@ -2499,6 +2501,7 @@ class BrainOperator implements OperatorContract {
     this.#agent.state.tools = tools?.definitions ?? [];
     this.#syncRunTools = tools?.syncTools;
     this.#observation = tools?.observation;
+    this.#withoutSecrets = tools?.withoutSecrets;
     this.#observationStarted = false;
     this.#desktopBatchSize = messages.length;
     this.#desktopStart = this.#observation?.binding.desktop
@@ -2638,6 +2641,7 @@ class BrainOperator implements OperatorContract {
     this.#desktopStart = undefined;
     this.#observation?.release();
     this.#observation = undefined;
+    this.#withoutSecrets = undefined;
     this.#agent.onPayload = undefined;
     this.#transcript = undefined;
     this.#attachments = undefined;
@@ -2775,6 +2779,8 @@ class BrainOperator implements OperatorContract {
         }
         if (message.role === "assistant" && this.#deps.model.provider === FOREGROUND_PROVIDER)
           separateFireworksAnswer(message);
+        // Pi records, sends and runs this same object.
+        if (message.role === "assistant") this.#withoutSecrets?.(message);
         if (message.role === "toolResult" && !FROM_ADAPTER.has(message.content)) {
           // Such a result can echo what the model sent, unfenced. Pi sends this same object once
           // this event settles.
@@ -4495,7 +4501,23 @@ function agentTools(
     syncTools,
     onPayload,
     observation,
+    // An observation run takes them out itself, and tells its calls apart by their empty arguments.
+    ...(!observation && { withoutSecrets: secretsLeftOut(binding) }),
     getSkillOverride: binding.getSkillOverride,
+  };
+}
+
+/** Takes out of a model's calls what their tools must not have, or have kept. */
+function secretsLeftOut(binding: OperatorToolBinding) {
+  return ({ content }: AssistantMessage) => {
+    for (const part of content) {
+      if (part.type !== "toolCall") continue;
+      const tool = binding.tools.find(({ name }) => name === part.name);
+      if (!tool?.withoutSecrets) continue;
+      part.arguments = tool.withoutSecrets(part.arguments) as typeof part.arguments;
+      // It quotes what the model sent, which no tool can read.
+      if (part.argumentsError) part.argumentsError = "They are not a valid JSON object.";
+    }
   };
 }
 

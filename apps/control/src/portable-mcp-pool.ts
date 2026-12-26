@@ -404,9 +404,9 @@ export type PortableMcpCallAuthorization = ((invocation: {
   isOwnTool?: boolean;
   /**
    * Overseer's own question before the last click of a purchase. An approval is good for one click,
-   * which Overseer cannot see.
+   * which Overseer cannot see, and only for who asked: `worker` is a helper, or else the operator.
    */
-  purchase?: { shop: string; price: string };
+  purchase?: { shop: string; price: string; worker?: string };
   /**
    * What the plugin's review reads for the card: the saved draft, or whatever else the action is
    * about, without the version of it. For the host to know a later try by, never for a model.

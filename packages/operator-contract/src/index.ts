@@ -404,6 +404,11 @@ export type OperatorToolBinding = {
     inputSchema: z.ZodType;
     /** Check the original arguments against inputSchema before the harness can coerce them. */
     validateRawArguments?: true;
+    /**
+     * The arguments without what must not be kept. The operator applies it as the call arrives, so
+     * that neither its records nor the model's next request nor the tool gets the rest.
+     */
+    withoutSecrets?: (args: unknown) => unknown;
     /** A public lookup may repeat this named subject from the owner's current request. */
     publicSubjectField?: string;
   }[];

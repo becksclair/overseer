@@ -2364,6 +2364,41 @@ describe("brain tools", () => {
     expect(seen).toEqual([{}, {}, { query }, { query: "https://restaurant.example/menu" }]);
   });
 
+  test("what a tool leaves out of its arguments is neither recorded nor sent again nor given to it", async () => {
+    const { operator, transcripts, fixture } = await opened();
+    const seen: unknown[] = [];
+    const tools: OperatorToolBinding = {
+      tools: [
+        {
+          name: "ask",
+          description: "Ask",
+          inputSchema: z.strictObject({ text: z.string() }),
+          validateRawArguments: true,
+          withoutSecrets: (args) =>
+            JSON.parse(JSON.stringify(args).replaceAll("hunter2", "[gone]")),
+        },
+      ],
+      async invoke(_name, args) {
+        seen.push(args);
+        return { kind: "denied", reason: "Unavailable" };
+      },
+    };
+    const events = await subscribe(operator);
+    // The second is no valid JSON, which a refusal would quote.
+    fixture.callRaw("Ask", "ask", '{"text":"it is hunter2"}');
+    fixture.callRaw("Ask again", "ask", '{"text":"it is hunter2"');
+    for (const text of ["Ask", "Ask again"]) {
+      await operator.dispatch(modelPrompt(text, text), { tools });
+      await untilTerminal(events);
+    }
+    expect(seen).toEqual([{ text: "it is [gone]" }]);
+    // Each question went back to the model with its call, and once more in the second run.
+    expect(fixture.requests).toHaveLength(4);
+    expect(fixture.requests[3]!.unspoken).toContain("it is [gone]");
+    expect(fixture.requests[3]!.toolOutputs[1]).toContain("expected string");
+    expect(JSON.stringify([transcripts.commits, fixture.requests])).not.toContain("hunter2");
+  });
+
   test("provenance is independent of model arguments and strict raw validation", async () => {
     const { operator } = await setup();
     const seen: unknown[] = [];
@@ -9797,7 +9832,14 @@ describe("Fireworks foreground Brain", () => {
 
   test("what the owner said about a purchase outlasts the steps around it", async () => {
     const items = [{ name: "Blue notebook", quantity: 2 }];
-    const order = { items, total: 23.4, currency: "EUR" };
+    const order = {
+      items,
+      total: 23.4,
+      currency: "EUR",
+      delivery: "By post on Tuesday",
+      pay_with: "the saved card",
+      commits_to: "A yearly plan that renews on 3 March",
+    };
     const [bought, refused] = ["Paper & Twine", "Ink & Quill"].map((shop, i): Proposal => [
       "private-ask-" + i,
       "desktop_ask_to_buy",
@@ -9824,6 +9866,9 @@ describe("Fireworks foreground Brain", () => {
             items: z.array(z.strictObject({ name: z.string(), quantity: z.number() })),
             total: z.number(),
             currency: z.string(),
+            delivery: z.string(),
+            pay_with: z.string(),
+            commits_to: z.string(),
           }),
           validateRawArguments: true as const,
         },
@@ -9836,6 +9881,8 @@ describe("Fireworks foreground Brain", () => {
       expect(history).toMatch(/"effect":"approved",\s*"asked":\{\s*"shop":"Paper & Twine"/u);
       expect(history).toMatch(/"effect":"not_approved",\s*"asked":\{\s*"shop":"Ink & Quill"/u);
       expect(history).toContain('"name":"Blue notebook"');
+      for (const term of ["on Tuesday", "the saved card", "on 3 March"])
+        expect(history).toContain(term);
     }
   });
 

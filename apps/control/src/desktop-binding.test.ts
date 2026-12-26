@@ -3775,6 +3775,9 @@ const PURCHASE = {
   items: [{ name: "Blue notebook, A5", quantity: 2 }],
   total: 23.4,
   currency: "EUR",
+  delivery: "By post on Tuesday",
+  pay_with: "the saved card",
+  commits_to: "A yearly plan that renews on 3 March",
 };
 const askToBuy: [string, object] = ["desktop_ask_to_buy", PURCHASE];
 const placeOrder = (page: number): [string, object] => [
@@ -3839,6 +3842,36 @@ describe("the last click of a purchase", () => {
     expect(shop).toEqual({ clicks: 1, asked: 1 });
   });
 
+  test("the answer ends the steps that were planned with the question", async () => {
+    for (const answer of [false, true]) {
+      const { batch, shop, step } = checkout(async () => answer);
+      await step(seePage);
+      const [asked, ...queued] = await Promise.all(
+        batch([askToBuy, seePage, placeOrder(1)]).map(async (result) => inspectStep(await result)),
+      );
+      expect(asked!.data).toMatchObject({ kind: answer ? "approved" : "denied" });
+      for (const later of queued)
+        expect(later!.data).toMatchObject({
+          kind: "refused",
+          reason: expect.stringContaining("Read their answer first"),
+        });
+      expect(shop).toEqual({ clicks: 0, asked: 1 });
+    }
+  });
+
+  test("a look at one window does not bring back what was seen of another before the answer", async () => {
+    const { shop, step } = checkout(async () => false);
+    await step(seePage);
+    await step(askToBuy);
+    await step(["desktop_observe", { app: "Notes" }]);
+    for (const old of [placeOrder(1), ["desktop_inspect_elements", { observation: "page-1" }]])
+      expect(await step(old as [string, object])).toMatchObject({
+        kind: "refused",
+        code: "StaleObservation",
+      });
+    expect(shop).toEqual({ clicks: 0, asked: 1 });
+  });
+
   test("the question goes away with the run", async () => {
     const answered = Promise.withResolvers<boolean>();
     let signal: AbortSignal | undefined;
@@ -3869,17 +3902,30 @@ describe("the last click of a purchase", () => {
       {},
       binding,
       false,
-      [seePage, askToBuy, seePage, placeOrder(2), seePage],
+      [
+        seePage,
+        [
+          "desktop_ask_to_buy",
+          { ...PURCHASE, pay_with: "Visa 4242\u00a04242\u00a04242\u00a04242" },
+        ],
+        askToBuy,
+        seePage,
+        placeOrder(2),
+        seePage,
+      ],
       "[observed] The order is placed.",
     );
     expect(events.at(-1)?.kind).toBe("completed");
     expect(shop).toEqual({ clicks: 1, asked: 1 });
     expect(wire[0]).toContain("Right before the click, key or command that buys");
-    expect(wire[2]).toContain("for one click");
+    expect(wire[2]).toContain("Leave out the number of the card");
+    expect(wire[3]).toContain("for one click");
+    expect(JSON.stringify(wire)).not.toContain("4242");
     // The answer itself is only shown to the next step.
-    for (const later of wire.slice(3)) {
+    for (const later of wire.slice(4)) {
       expect(later).toContain('\\"effect\\":\\"approved\\"');
-      expect(later).toContain("Blue notebook, A5");
+      for (const term of [PURCHASE.items[0]!.name, "on Tuesday", "the saved card", "on 3 March"])
+        expect(later).toContain(term);
     }
   });
 });

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import {
   CodingTargetRejected,
   CodingThreadChanged,
@@ -1462,6 +1463,10 @@ test("Control offers coding workers only to the desktop owner's typed task on Br
   await connect("fixture-admin", "desktop");
   expect(laneTools("fixture-admin", "read-only")).toEqual([]);
   expect(laneTools("fixture-admin")).toEqual(["delegate_coding"]);
+  // A coding job never buys, so with nothing else to buy with there is nothing to ask about.
+  expect(offered("fixture-admin", "user").tools.map(({ name }) => name)).not.toContain(
+    PURCHASE_CARD_TOOL,
+  );
   for (const admitted of [false, true]) {
     const admission = Promise.withResolvers<boolean>();
     let active = true;

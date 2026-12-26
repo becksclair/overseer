@@ -1089,12 +1089,13 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
     case "list_windows":
       return { input, effect: step.effect === "refused" ? step.effect : undefined };
     case "ask_to_buy": {
-      const { shop, items, total, currency } = args;
+      // Compared with the page right before the click, so nothing that was approved is left out.
+      const { shop, items, total, currency, delivery, pay_with, commits_to } = args;
       const isApproved = (data as { kind?: unknown } | null)?.kind === "approved";
       return {
         input,
         effect: isApproved ? "approved" : "not_approved",
-        asked: { shop, items, total, currency },
+        asked: { shop, items, total, currency, delivery, pay_with, commits_to },
       };
     }
     case "press_menu_command":
@@ -2716,7 +2717,12 @@ class StepHistory {
       titleRevisits: titleRevisits.length ? titleRevisits.slice(0, depth) : undefined,
       attemptsByInput: attemptsByInput.length ? attemptsByInput.slice(0, depth) : undefined,
     });
-    const render = (depth: number, summarize = true, labelLimit?: number, keepFiles = true) => {
+    const render = (
+      depth: number,
+      summarize = true,
+      labelLimit?: number,
+      keep: "facts" | "purchases" | "nothing" = "facts",
+    ) => {
       const summary = summarize && history(depth);
       const priorSteps = steps.slice(-depth);
       if (labelLimit !== undefined) {
@@ -2732,25 +2738,26 @@ class StepHistory {
       // When the chronology must shrink, keep each still-relevant older file
       // fact once, in order, within the same untrusted-data fence.
       const priorFileFacts =
-        depth < steps.length && keepFiles
+        depth < steps.length && keep !== "nothing"
           ? steps
               .slice(0, steps.length - depth)
               .filter(
                 (step) =>
-                  step.enteredSaveName ||
-                  step.filePanelSubmitted ||
-                  step.alertShown ||
                   // Without it she could not tell what the owner allowed.
                   "asked" in step ||
-                  ("entryType" in step && step.fileName) ||
-                  (step.effect === "unknown" &&
-                    (step.input === "rename_file" || step.input === "move_file")) ||
-                  ("entryCount" in step &&
-                    (step.checkedFileName ||
-                      step.requestedFiles ||
-                      step.requestedFolders ||
-                      step.listedFiles)) ||
-                  ("proofKind" in step && fileChange(step.proofKind)),
+                  (keep === "facts" &&
+                    (step.enteredSaveName ||
+                      step.filePanelSubmitted ||
+                      step.alertShown ||
+                      ("entryType" in step && step.fileName) ||
+                      (step.effect === "unknown" &&
+                        (step.input === "rename_file" || step.input === "move_file")) ||
+                      ("entryCount" in step &&
+                        (step.checkedFileName ||
+                          step.requestedFiles ||
+                          step.requestedFolders ||
+                          step.listedFiles)) ||
+                      ("proofKind" in step && fileChange(step.proofKind)))),
               )
               .map((step) =>
                 step.enteredSaveName
@@ -2785,7 +2792,9 @@ class StepHistory {
     const best = largestFit(1, steps.length - 1, (n) => render(n, summarize), fits);
     if (best) return best;
     const clipped = mostLabels ? partial(1) : "";
-    return clipped || largestFit(1, steps.length - 1, (n) => render(n, false, 0, false), fits);
+    const without = (keep: "purchases" | "nothing") =>
+      largestFit(1, steps.length - 1, (n) => render(n, false, 0, keep), fits);
+    return clipped || without("purchases") || without("nothing");
   }
 }
 
@@ -3834,7 +3843,9 @@ export class ObservationRun {
       const batch = calls.map(({ type, id, name, arguments: args }) => {
         if (desktop) this.#ids.add(id);
         const localId = desktop ? `call_${crypto.randomUUID().replaceAll("-", "")}` : id;
-        return { call: { localId, original: { type, id, name, arguments: args } }, stub: {} };
+        const tool = this.binding.tools.find((entry) => entry.name === name);
+        const kept = (tool?.withoutSecrets?.(args) ?? args) as typeof args;
+        return { call: { localId, original: { type, id, name, arguments: kept } }, stub: {} };
       });
       for (const frame of frames) this.#rememberStep(frame, batch);
       this.#batch = batch;
