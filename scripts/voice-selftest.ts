@@ -2479,12 +2479,9 @@ export async function copySignIns(from: string, into: string, plugins: readonly 
   }
 }
 
-/**
- * What the Brain did in a synthetic call, for comparing models: every stored message with its
- * thinking, each request's tokens and cost, and the timings from the diagnostics log.
- */
-export async function readBrainEvidence(scratch: string, database: string) {
-  const log: { seq: number }[] = [];
+/** What the daemon has logged so far, in order. */
+export async function readDiagnostics<T extends { seq: number }>(scratch: string) {
+  const log: T[] = [];
   for await (const path of new Bun.Glob("diagnostics/diagnostics-*.jsonl").scan(scratch)) {
     for (const line of (await labText(scratch, path)).split("\n")) {
       try {
@@ -2494,6 +2491,15 @@ export async function readBrainEvidence(scratch: string, database: string) {
       }
     }
   }
+  return log.toSorted((a, b) => a.seq - b.seq);
+}
+
+/**
+ * What the Brain did in a synthetic call, for comparing models: every stored message with its
+ * thinking, each request's tokens and cost, and the timings from the diagnostics log.
+ */
+export async function readBrainEvidence(scratch: string, database: string) {
+  const log = await readDiagnostics(scratch);
   const ledger = labDatabase(database);
   // The daemon still writes. A locked ledger must not cost the evidence of a whole call.
   ledger.run("PRAGMA busy_timeout = 5000");
@@ -2509,7 +2515,7 @@ export async function readBrainEvidence(scratch: string, database: string) {
         payload: JSON.parse(payload) as unknown,
       }));
     const usage = ledger.query("SELECT * FROM usage_events ORDER BY id").all();
-    return { messages, usage, log: log.toSorted((a, b) => a.seq - b.seq) };
+    return { messages, usage, log };
   } finally {
     ledger.close();
   }

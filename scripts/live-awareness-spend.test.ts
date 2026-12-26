@@ -247,6 +247,8 @@ async function capped(
     sideband: async () => ({ appended: [], received: {} }),
     foreignEdits: async () => [],
     computerIdle: () => undefined,
+    // After the last call the daemon is waited for.
+    settled: async (cardsUp: number, ms: number) => cardsUp === 0 && ms > 0,
     ledgerEvents: () => [],
     leftForHer: () => ({ reminders: [] }),
     drafts: () => [],
@@ -370,9 +372,11 @@ test("a call hung up at its end still leaves its recording, listener packet and 
   const written = JSON.parse(await readFile(join(home, report!), "utf8")) as {
     cutAfter: number;
     incomplete: string;
+    settled: boolean;
     checks: { id: string; status: string }[];
   };
   expect(written.cutAfter).toBe(2);
+  expect(written.settled).toBe(true);
   expect(written.incomplete).toContain("limit of 2 s");
   // A kept secret still reads as kept.
   const [secret, others] = [true, false].map((own) =>
@@ -557,6 +561,7 @@ test("the voices count towards the limit, and words under way at the cut are boo
       },
       foreignEdits: async () => [],
       computerIdle: () => undefined,
+      settled: async () => true,
       sideband: async () => ({ appended: [], received: {} }),
       leftForHer: () => ({ reminders: [] }),
       stopWorkers: async () => void done.push("her daemon stopped"),

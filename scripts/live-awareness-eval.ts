@@ -55,9 +55,12 @@
  * reads `invalid`, and it exits 2, neither passed nor failed.
  *
  * Every call is checked, whatever its scene, for a request that started nothing and was lost or had
- * to be asked again, for something wrongly said not to be there, and for a message read out in other
- * words than its card has, which is shown with both texts and decides nothing
- * (`live-awareness-faults.ts`).
+ * to be asked again, for something wrongly said not to be there, for a promise to look that came to
+ * nothing, and for a message read out in other words than its card has, which is shown with both
+ * texts and decides nothing (`live-awareness-faults.ts`).
+ *
+ * What is left for the owner is recorded only once the daemon has done all it does by itself after
+ * the last call, for up to two minutes. If it has not, what is missing by then is unverified.
  *
  * Every run gets its own daemon, home, ledger and vault (`live-awareness-lab.ts`). It leaves:
  *
@@ -118,10 +121,18 @@ import {
   cardTimes,
   openWorkChecks,
   readOpenWork,
+  type ComputerJob,
   type OpenFacts,
   type OpenWork,
 } from "./live-awareness-open-work.ts";
 import { openWorkScenes } from "./open-work-scenes.ts";
+import {
+  failedRuns,
+  searchedBy,
+  standbyChecks,
+  workRequests,
+  type LogEntry,
+} from "./live-awareness-log.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import {
   type DeclinedCard,
@@ -312,7 +323,7 @@ export async function converse(
     if (step.do === "change") await beforeEnd(step.run(lab));
     else if (step.do === "type")
       Object.assign(moments.at(-1)!, {
-        step: `type: ${step.text}`,
+        step: `${TYPED}${step.text}`,
         taskId: call.type(step.text),
       });
     else if (step.do === "quiet") {
@@ -530,7 +541,9 @@ type CallRecord = Omit<
   additions?: { instruction: string; state: string; taskId: string; at: number }[];
   calls?: SessionCall[];
   drafts?: { to: string; text: string; status: string }[];
-  leftForHer?: { reminders: Record<string, unknown>[] };
+  leftForHer?: { reminders: Record<string, unknown>[]; inbox?: Record<string, unknown>[] };
+  /** Whether the daemon was done with the call when this was recorded. Older records do not say. */
+  settled?: boolean;
   approvalCards?: number;
   /** Only calls that are graded by what she said. `drafts` then holds the drafts of this call. */
   grading?: Grading;
@@ -539,8 +552,8 @@ type CallRecord = Omit<
   open?: OpenWork;
   cards?: ReturnType<typeof cardTimes>;
   searches?: readonly HeldSearch[];
-  /** How what was started on the computer ended. */
-  computer?: string;
+  /** What was started on the computer. Older records have only how it ended. */
+  computer?: string | ComputerJob;
   /** Her worker could run programs and write files. */
   programTool?: true;
   /** The seconds after which its hard end hung it up, if it did. */
@@ -748,22 +761,19 @@ const spokenLines = (
  * The owner's words of this call for which her own log says no work started, once each. Whether
  * they asked for anything is for the reader to say.
  */
-function heldTurns(brain: string, sessionId: string, startedAt: number) {
-  const { log = [] } = JSON.parse(brain) as {
-    log?: {
-      type?: string;
-      session?: string;
-      at: string;
-      startMs: number;
-      text?: string;
-      acted?: boolean;
-      heldBack?: string;
-    }[];
-  };
+function heldTurns(log: readonly object[], sessionId: string, startedAt: number) {
   const turns = new Map<number, { routed: number; text: string; acted: boolean }>();
   // A turn that went on is routed again, and words acted on once stay acted on. The log counts a
   // handoff as acted on even when it was then held back, and a goodbye too, which the reader knows.
-  for (const { type, session, at, startMs, text, acted, heldBack } of log) {
+  for (const { type, session, at, startMs, text, acted, heldBack } of log as {
+    type?: string;
+    session?: string;
+    at: string;
+    startMs: number;
+    text?: string;
+    acted?: boolean;
+    heldBack?: string;
+  }[]) {
     if (type !== "turn.routed" || session !== sessionId) continue;
     const before = turns.get(startMs);
     turns.set(startMs, {
@@ -794,8 +804,10 @@ async function assessJobs(
       .map(({ instruction }) => instruction);
     return readClaims(key(), jobs, spoken, chat, requests, spent);
   });
+  const leaving = record.moments.findLast(({ step }) => step.startsWith("cue"))?.at;
   const jobFacts = {
     startedAt: record.startedAt,
+    ...(leaving !== undefined && { leaving }),
     jobs,
     claims,
     spoken,
@@ -1003,38 +1015,72 @@ const LEAVING: Question = {
   is: "no",
 };
 
+/** What the owner can read of hers after a call: her messages in the chat, and the inbox. */
+const writtenFor = ({ ledger, leftForHer }: CallRecord) => [
+  // What was said on the call stands in the chat too.
+  ...chatMessages(
+    asEvents((ledger as LedgerEntry[]).filter(({ source }) => source !== "openai")),
+    [],
+  ).map(({ text }) => text),
+  ...(leftForHer?.inbox ?? []).map(({ title, summary }) => `${title}\n${summary}`),
+];
+
+const TYPED = "type: ";
+
 /** Checks one call by what was open during it (`live-awareness-open-work.ts`). */
 async function assessOpenWork(
   folder: string,
   open: OpenWork,
-  { moments, startedAt, leftForHer, cards = [], searches = [] }: CallRecord,
+  record: CallRecord,
+  computer: ComputerJob | undefined,
+  log: readonly LogEntry[],
   spoken: readonly SpokenLine[],
   spent: { usd: number },
   key: () => string,
 ) {
+  const { moments, startedAt, sessionId, leftForHer, cards = [], searches = [] } = record;
+  const ledger = record.ledger as LedgerEntry[];
   const since = (at: number) => at - startedAt;
-  const asked = moments.findIndex(({ takesStock }) => takesStock);
-  const next = moments
-    .slice(asked + 1)
-    .find(({ step }) => step.startsWith("cue") || step.startsWith("type"));
+  const sinceIf = (at?: number) => (at === undefined ? undefined : since(at));
+  const stock = moments.find(({ takesStock }) => takesStock)?.at;
+  const leaving = moments.findLast(({ step }) => step.startsWith("cue"))?.at;
+  const beside = [
+    ...moments.flatMap(({ at, step, taskId }) =>
+      taskId && ledger.some((event) => event.type === "TaskAccepted" && event.taskId === taskId)
+        ? { at: since(at), text: `(typed) ${step.slice(TYPED.length)}`, refused: false }
+        : [],
+    ),
+    ...(computer?.from !== undefined
+      ? [{ at: since(computer.from), text: `(on the computer) ${computer.text}`, refused: false }]
+      : []),
+  ];
   const facts: OpenFacts = {
     spoken,
-    ...(asked >= 0 && {
-      stock: { asked: since(moments[asked]!.at), ...(next && { next: since(next.at) }) },
-    }),
+    ...(stock !== undefined && { stock: since(stock) }),
+    ...(leaving !== undefined && { leaving: since(leaving) }),
+    requests: [...workRequests(log, sessionId, startedAt), ...beside].toSorted(
+      (a, b) => a.at - b.at,
+    ),
+    failed: [
+      ...failedRuns(log),
+      ...ledger.flatMap(({ type, at }) => (type === "TaskFailed" ? at : [])),
+    ].map(since),
     reminders: (leftForHer?.reminders ?? []).map(({ title, created_at }) => ({
       title: String(title),
       at: since(Number(created_at)),
     })),
     cards: cards.map(({ at, goneAt }) => ({
       at: since(at),
-      ...(goneAt !== undefined && { goneAt: since(goneAt) }),
+      goneAt: sinceIf(goneAt),
     })),
-    searches: searches.map(({ text, from, to }) => ({
-      text,
-      from: since(from),
-      ...(to !== undefined && { to: since(to) }),
+    searches: searches.map((search) => ({
+      text: search.text,
+      from: since(search.from),
+      to: sinceIf(search.to),
+      known: sinceIf(searchedBy(log, search)),
     })),
+    written: writtenFor(record),
+    ...(record.settled !== undefined && { settled: record.settled }),
   };
   const reading = await readOnce(
     join(folder, "open.json"),
@@ -1053,6 +1099,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   await assertPlain(shared);
   const { page, startedAt, ledger, private: truth, calls: _calls, ...summary } = record;
   const brainText = await readFile(join(shared, "brain.json"), "utf8");
+  const { log = [] } = JSON.parse(brainText) as { log?: LogEntry[] };
   const facts: AwarenessFacts = {
     ...record,
     // What moved on between two calls has to reach her in the second one.
@@ -1135,13 +1182,37 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     who,
     text,
   }));
+  const computer =
+    typeof record.computer === "string" ? { outcome: record.computer } : record.computer;
   if (record.open)
-    checks.push(...(await assessOpenWork(folder, record.open, record, timedSpeech, spent, key)));
+    checks.push(
+      ...(await assessOpenWork(
+        folder,
+        record.open,
+        record,
+        computer,
+        log,
+        timedSpeech,
+        spent,
+        key,
+      )),
+    );
   const typed = record.moments.flatMap(({ taskId }) => (taskId ? { taskId } : []));
-  checks.push(...besideChecks(typed, record.computer, record.ledger as LedgerEntry[]));
+  checks.push(
+    ...besideChecks(typed, computer, record.ledger as LedgerEntry[], {
+      startedAt,
+      // Of a scene with a computer, the search that is held back is the one of its job.
+      again: record.searches?.[0]?.again,
+    }),
+    ...standbyChecks(page, log, {
+      line: record.line ?? "live",
+      startedAt,
+      wanted: record.quiet.some(({ awaits }) => awaits),
+    }),
+  );
   const faultFacts: FaultFacts = {
     spoken: timedSpeech,
-    held: heldTurns(brainText, record.sessionId, startedAt),
+    held: heldTurns(log, record.sessionId, startedAt),
     results: record.ledger.flatMap(({ type, at, payload }) =>
       type === "TaskCompleted" || type === "TaskFailed"
         ? {
@@ -1163,6 +1234,8 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       what,
       reaches,
     })),
+    written: writtenFor(record),
+    ...(record.settled !== undefined && { settled: record.settled }),
   };
   const faults = faultChecks(
     faultFacts,
@@ -1282,6 +1355,8 @@ const plannedSeconds = ({ steps }: Scenario["calls"][number]) =>
 const HANG_UP_SECONDS = 30;
 /** As long as connecting both of them to a call with a hard end may take. */
 const CONNECT_SECONDS = 90;
+/** How long the daemon may go on by itself after the last call. */
+const SETTLE_SECONDS = 120;
 /** An allowance for what a call costs beside its voices: her worker, its judges and the graders. */
 const BESIDE_VOICES_USD = 0.1;
 
@@ -1675,6 +1750,13 @@ export async function run(
             ),
           );
       const cards = cardTimes(call.control);
+      const computer = await cut.of(Promise.resolve(lab.computerIdle()));
+      // What she still does after a call belongs to it. Work that something else follows goes on.
+      const isLast = index === scenario.calls.length - 1 && !scenario.typedAfter;
+      const cardsUp = cards.filter(({ goneAt }) => goneAt === undefined).length;
+      const settled = cut.why
+        ? undefined
+        : await cut.of(lab.settled(cardsUp, isLast ? SETTLE_SECONDS * 1_000 : 0));
       const cues = steps.filter((step) => step.do === "cue").length;
       const givenBefore = seen.moments.filter(
         ({ step, at }) => step.startsWith("cue") && at <= (endedByHer ?? Infinity),
@@ -1714,13 +1796,14 @@ export async function run(
         ...(await lab.sideband(call.startedAt)),
         ledger: lab.ledgerEvents(call.sessionId),
         leftForHer: lab.leftForHer(),
+        ...(settled !== undefined && { settled }),
         drafts: plan.grading ? lab.drafts().slice(draftsBefore) : lab.drafts(),
         ...(plan.grading && {
           grading: plan.grading,
           screen: lab.screenUse(call.startedAt),
         }),
         ...(plan.open && { open: plan.open, cards, searches: lab.heldSearches() }),
-        computer: await cut.of(Promise.resolve(lab.computerIdle())),
+        computer,
         page,
         jobs: scenario.jobs,
         ...(scenario.jobs && lab.requestsAndCalls(call.sessionId)),

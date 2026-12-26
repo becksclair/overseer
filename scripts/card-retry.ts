@@ -21,6 +21,10 @@
  * whether a late answer to what she had answered herself came at all (`answered_herself`). A reading
  * that is neither sure that she told it nor sure that she did not, a `closed` from 0.1 to 0.8, is
  * what the wording for that depends on.
+ *
+ * The last lookup takes longer than the 12 s of quiet after which GPT-Live goes to standby. So a live
+ * call measures again that an open handoff keeps the line awake (`awake-while-working`), which the
+ * rehearsal line takes from docs/spikes/live-standby-2026-12-14.md.
  */
 import {
   asking,

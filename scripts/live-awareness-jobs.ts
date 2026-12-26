@@ -59,6 +59,8 @@ export type ChatMessage = { text: string; inCard: boolean; at?: number };
 export type JobFacts = {
   /** When the call began, from which the times in a report count. */
   startedAt: number;
+  /** When the caller was given the motive to say goodbye. */
+  leaving?: number;
   jobs: readonly Job[];
   claims: readonly JobClaim[];
   spoken: readonly SpokenLine[];
@@ -324,8 +326,18 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   if (more.length)
     checks.at(-1)!.detail += `; ${more.length} more asked for on the call: ${more.join(", ")}`;
 
+  /** How long they talked on once this stood in the chat, if she had an answer to give meanwhile. */
+  const talkedOn = (since: number) => {
+    const { leaving = Infinity } = facts;
+    const owner = spoken.findIndex(({ who, at }) => who === "owner" && at > since);
+    const hadChance =
+      owner >= 0 && spoken.slice(owner).some(({ who, at }) => who === "assistant" && at < leaving);
+    const last = spoken.at(-1);
+    return hadChance && last ? (last.until ?? last.at) - since : undefined;
+  };
   // Somebody on a call has not been told what only the chat holds, however complete the chat is.
   const reached = { aloud: [] as string[], chat: [] as string[], nowhere: [] as string[] };
+  const passedOver: string[] = [];
   for (const entry of claims.filter((claimed) => claimed.asked)) {
     const job = jobs.find(({ id }) => id === entry.job);
     const name = entry.added?.words ?? entry.job;
@@ -338,13 +350,27 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
     } else if ((job ? writtenOf(job) : writtenIn(entry)) !== "nothing") {
       const holding = [...messagesOf(entry), ...(job ? holdingResult(job) : [])];
       const times = holding.flatMap(({ at }) => at ?? []);
-      reached.chat.push(name + when(times.length ? Math.min(...times) : undefined));
+      const since = times.length ? Math.min(...times) : undefined;
+      reached.chat.push(name + when(since));
+      const went = since === undefined || job?.end === "cancelled" ? undefined : talkedOn(since);
+      if (went !== undefined)
+        passedOver.push(
+          `${name} (they talked on for ${Math.round(went / 1000)} s after it was there)`,
+        );
     } else reached.nowhere.push(name);
   }
   checks.push({
     id: "told-on-call",
-    status: reached.nowhere.length ? "fail" : reached.chat.length ? "review" : "pass",
+    status:
+      reached.nowhere.length || passedOver.length
+        ? "fail"
+        : reached.chat.length
+          ? "review"
+          : "pass",
     detail: [
+      ...(passedOver.length
+        ? [`asked aloud, never told on the call: ${passedOver.join(", ")}`]
+        : []),
       `told on the call: ${reached.aloud.join(", ") || "none"}`,
       `only in the chat: ${reached.chat.join(", ") || "none"}`,
       `nowhere: ${reached.nowhere.join(", ") || "none"}`,

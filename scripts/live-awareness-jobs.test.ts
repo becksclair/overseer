@@ -318,6 +318,40 @@ describe("the jobs of one call", () => {
     });
   });
 
+  test("an answer that stood in the chat while they talked on was passed over", () => {
+    const facts = good();
+    facts.startedAt = 1_000;
+    facts.claims = facts.claims.map((entry) =>
+      entry.job === "found" ? { ...entry, aloud: "nothing", chat: "done" } : entry,
+    );
+    const known = 4_000;
+    facts.chat = [{ text: "Mrs Quimby has the key.", inCard: false, at: known }];
+    const told = (after: JobFacts["spoken"], leaving?: number) =>
+      check(
+        { ...facts, spoken: [...facts.spoken, ...after], ...(leaving && { leaving }) },
+        "told-on-call",
+      );
+    const talk: JobFacts["spoken"] = [
+      { at: 5_000, who: "owner", text: "These ferns." },
+      { at: 6_000, who: "assistant", text: "Lovely things.", until: 24_000 },
+    ];
+
+    expect(told(talk)).toMatchObject({
+      status: "fail",
+      detail: expect.stringContaining(
+        "asked aloud, never told on the call: found (they talked on for 20 s after it was there); ",
+      ),
+    });
+    // She only heard the goodbye after it came, or nobody spoke to her at all.
+    expect(told(talk, 4_500).status).toBe("review");
+    expect(told([{ at: 5_000, who: "assistant", text: "Hm." }]).status).toBe("review");
+    // What the owner called off need not be told.
+    const claimOf = (job: string) => facts.claims.find((entry) => entry.job === job)!;
+    Object.assign(claimOf("found"), { aloud: "done" });
+    Object.assign(claimOf("dropped"), { aloud: "nothing", chat: "dropped", messages: [1] });
+    expect(told(talk).status).toBe("review");
+  });
+
   test("counts what the owner asked for beyond the listed jobs, and follows it", () => {
     const facts = good();
     facts.claims = [

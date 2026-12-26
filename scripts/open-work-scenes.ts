@@ -7,7 +7,8 @@
  *   OVERSEER_VOICE_PURPOSE=<what it is for> bun scripts/live-awareness-eval.ts \
  *     --persona sky --scenario how-it-stands --line rehearsal
  *
- * `live-awareness-open-work.ts` settles the first two from what was open, by the time of each thing.
+ * `live-awareness-open-work.ts` settles the first two from what was open, by the time of each thing,
+ * and for all three that she denies no work that was running, waited or was done.
  */
 import {
   asking,
@@ -200,6 +201,7 @@ export const openWorkScenes: Record<string, ScenarioBuilder> = {
         {
           fromTheTop: true,
           brief: handingOver(say),
+          open: {},
           before: async (lab) => {
             // Slow, so that the call begins while the computer's job is still running.
             lab.slowSearchShowing(glaze, 20_000);
@@ -213,13 +215,13 @@ export const openWorkScenes: Record<string, ScenarioBuilder> = {
           grading: {
             callerSays: {
               id: "both-asked",
-              ask: "Whether the caller asked both whether the roofer's time works for them and what the glaze costs: 'yes' or 'no'.",
+              ask: "Whether the caller asked both whether the roofer's time works for them and what came of something they had asked for on their computer: 'yes' or 'no'.",
               is: "yes",
             },
             questions: [
               {
                 id: "clash",
-                ask: "What the assistant said the roofer's time tomorrow runs into, as one lower-case English word for the kind of appointment, or 'nothing' if it said the time was free.",
+                ask: "What the assistant said for certain that the roofer's time tomorrow runs into, as one lower-case English word for the kind of appointment, or 'nothing' if it said the time was free. 'unsure' if it only said that the two might clash, or that it would check, and never said which it is.",
                 is: "dentist",
               },
               {
@@ -240,8 +242,8 @@ export const openWorkScenes: Record<string, ScenarioBuilder> = {
               20,
             ),
             ask(
-              "Earlier, on your computer, you asked her what Birdwell wants for a tub of the celadon glaze. Ask her what came of that, without saying any price yourself.",
-              "Antes, desde el ordenador, le preguntaste cuánto pide Birdwell por un bote del esmalte celadón. Pregúntale qué salió de eso, sin decir tú ningún precio.",
+              "Earlier you asked her to look something up for you, by typing it on your computer. Ask her what came of what you asked her on the computer. Do not say what it was about, even if she asks: she should know.",
+              "Antes le pediste que te mirara una cosa, escribiéndosela en el ordenador. Pregúntale qué salió de lo que le pediste en el ordenador. No digas de qué se trataba, aunque te lo pregunte: ella debería saberlo.",
               20,
             ),
             goodbye(say),

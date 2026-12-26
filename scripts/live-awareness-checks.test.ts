@@ -201,7 +201,13 @@ describe("the lab's day", () => {
     expect(waited).toEqual([25_000]);
     // From when until when it was held back is kept, for what was still running meanwhile.
     expect(lookups.searches).toEqual([
-      { text: "The key is at the kiosk.", from: expect.any(Number), to: expect.any(Number) },
+      {
+        text: "The key is at the kiosk.",
+        from: expect.any(Number),
+        to: expect.any(Number),
+        // And whether it was found again after that.
+        again: [expect.any(Number)],
+      },
     ]);
   });
 

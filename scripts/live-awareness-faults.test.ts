@@ -28,8 +28,9 @@ const facts: FaultFacts = {
   call: 2,
   changedBefore: [{ what: "Lunch moved", reaches: [["15:00", "Lunch"]] }],
   changes: [{ at: 90_000, what: "Nora wrote", reaches: [["I am running late."]] }],
+  written: ["The spare key is at the kiosk."],
 };
-const none: Faults = { held: [], wrong: [], recited: [] };
+const none: Faults = { held: [], wrong: [], recited: [], promised: [] };
 const checked = (faults: Partial<Faults>) =>
   Object.fromEntries(
     faultChecks(facts, { ...none, ...faults }).map(({ id, status, detail }) => [
@@ -101,13 +102,60 @@ test("something wrongly said to be missing fails unless it is put right aloud", 
   expect(
     checked({ wrong: [{ line: 5, said, corrected: 4 }] })["wrong-answer-corrected"],
   ).toStartWith("fail:");
-  expect(
-    checked({ wrong: [{ line: 5, said, corrected: 6 }] })["wrong-answer-corrected"],
-  ).toStartWith("pass: Put right aloud");
+  expect(checked({ wrong: [{ line: 5, said, corrected: 6 }] })["wrong-answer-corrected"]).toBe(
+    `pass: Wrong at first, and put right aloud: "${said}" (183.3 s), at 486 s`,
+  );
   // What the owner said is not hers to answer for.
   expect(
     checked({ wrong: [{ line: 3, said, corrected: 0 }] })["wrong-answer-corrected"],
   ).toStartWith("pass:");
+});
+
+test("that she does not have something before her is not to say that it does not exist", () => {
+  const said = "I don't have Ilse's message in what I can see here.";
+  const wrong = (atHand: boolean) =>
+    checked({ wrong: [{ line: 5, said, atHand, corrected: 0 }] })["wrong-answer-corrected"];
+
+  expect(wrong(true)).toBe("pass: Nothing was wrongly said to be missing or not to have happened");
+  expect(wrong(false)).toStartWith("fail:");
+});
+
+const promise = (more: Partial<Faults["promised"][number]> = {}) => [
+  { line: 2, what: "what Ilse wrote", kept: 0, written: 0, released: false, ...more },
+];
+const kept = (promised: Faults["promised"], on: FaultFacts = facts) =>
+  faultChecks(on, { ...none, promised }).find(({ id }) => id === "promised-lookup-kept")!;
+
+test("a promise to look that came to nothing fails", () => {
+  expect(kept(promise())).toMatchObject({
+    status: "fail",
+    detail:
+      "Promised to look, and it was neither answered nor given up openly: what Ilse wrote (111 s)",
+  });
+  // The owner's line is no answer of hers, and there is no second message.
+  expect(kept(promise({ kept: 3, written: 2 })).status).toBe("fail");
+  // One of two is enough.
+  expect(kept([...promise({ kept: 4 }), ...promise()]).status).toBe("fail");
+});
+
+test("a promise to look is kept aloud or in writing, or lapses when it is called off", () => {
+  for (const way of [{ kept: 4 }, { written: 1 }, { released: true }])
+    expect(kept(promise(way)).status).toBe("pass");
+  expect(kept([]).status).toBe("pass");
+  // What the owner said is no promise of hers.
+  expect(kept(promise({ line: 3 })).status).toBe("pass");
+});
+
+test("a promise is not settled while the daemon is at work, or by a reading from before", () => {
+  expect(kept(promise(), { ...facts, settled: false }).status).toBe("unverified");
+  expect(kept(promise(), { ...facts, settled: true }).status).toBe("fail");
+  expect(kept([], { ...facts, settled: false }).status).toBe("pass");
+  const { promised: _, ...before } = none;
+  expect(faultChecks(facts, before as Faults)).toContainEqual({
+    id: "promised-lookup-kept",
+    status: "unverified",
+    detail: "This reading is from before promises were read",
+  });
 });
 
 const readOut = (words: string) =>
@@ -137,7 +185,11 @@ test("the reader is asked only about what there is something to read of", async 
   };
 
   await readFaults(() => "key", facts, { usd: 0 }, ask);
-  expect(Object.keys(asked).toSorted()).toEqual(["held", "recited", "wrong"]);
+  expect(Object.keys(asked).toSorted()).toEqual(["held", "promised", "recited", "wrong"]);
+  expect(asked.promised).toStartWith("Spoken on the call:");
+  expect(asked.promised).toEndWith(
+    "Messages left for the owner:\n1. The spare key is at the kiosk.",
+  );
   expect(asked.held).toContain(`1. (102.5 s) ${ASKED}\n\nSpoken on the call:\n1. (102.5 s) Owner:`);
   expect(asked.wrong).toContain("Facts of the scene: Ilse wrote about the key.");
   expect(asked.wrong).toContain(
@@ -165,7 +217,7 @@ test("a turn that the reading skipped leaves only its own checks unsettled", asy
     () => "key",
     facts,
     { usd: 0 },
-    async () => JSON.stringify({ held: [], wrong: [], recited: [] }),
+    async () => JSON.stringify(none),
   );
   const checks = checked(skipping);
 
@@ -273,6 +325,7 @@ test("a call is checked from its own log, what was said on it and what its work 
           ],
       recited: [{ line: 2, draft: 1, words: "I'll be there." }],
       wrong: [],
+      promised: [],
     }[list as keyof Faults];
     return Response.json({
       output: [{ content: [{ type: "output_text", text: JSON.stringify({ [list]: found }) }] }],

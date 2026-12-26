@@ -42,6 +42,7 @@ import {
   spawnWalled,
   type Walled,
 } from "./lab-wall.ts";
+import { waitsOnlyForOwner, type LogEntry } from "./live-awareness-log.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
 import { drawPaper, type Paper } from "./live-awareness-papers.ts";
@@ -53,6 +54,7 @@ import type { SyntheticConnector } from "./synthetic-connector.ts";
 import { syntheticWhatsApp, type SendFault, type SyntheticChat } from "./synthetic-whatsapp.ts";
 import {
   loadSelftestBrainEnv,
+  readDiagnostics,
   selftestEnvironment,
   startPartner,
   until,
@@ -197,7 +199,8 @@ export function whatsappAnswer(
   return { chats: unread.filter((chat) => chat.messages.length) };
 }
 
-export type HeldSearch = { text: string; from: number; to?: number };
+/** `again` is when its message was shown to a search once more. */
+export type HeldSearch = { text: string; from: number; to?: number; again?: number[] };
 
 /**
  * Holds back the first search whose answer shows the awaited message, whoever else searches in the
@@ -218,6 +221,10 @@ export function heldSearch(
     },
     async answer(tool: string, args: Record<string, unknown>) {
       const found = answer(tool, args);
+      if (tool === "search_messages" && "messages" in found)
+        for (const search of searches)
+          if (search.to !== undefined && found.messages?.some(({ text }) => text === search.text))
+            search.again!.push(Date.now());
       const awaited = held;
       if (
         awaited &&
@@ -226,7 +233,7 @@ export function heldSearch(
         found.messages?.some(({ text }) => text === awaited.text)
       ) {
         held = undefined;
-        const search: HeldSearch = { text: awaited.text, from: Date.now() };
+        const search: HeldSearch = { text: awaited.text, from: Date.now(), again: [] };
         searches.push(search);
         await sleep(awaited.ms);
         search.to = Date.now();
@@ -932,7 +939,10 @@ export async function openLab(options: {
       };
     }
 
-    let atComputer: Promise<string> | undefined;
+    /** Work that was started on the computer: how it ended, and when it ran. */
+    let atComputer:
+      | Promise<{ text: string; outcome: string; from: number; to: number }>
+      | undefined;
 
     return {
       home,
@@ -1107,6 +1117,25 @@ export async function openLab(options: {
           () => !unread.get(sessionId) || undefined,
         ).catch((error: unknown) => console.warn(String(error)));
       },
+      /**
+       * Waits until the daemon has done what it does by itself after a call, and says whether it has.
+       * `cardsUp` is how many cards waited for the owner as the call ended.
+       */
+      async settled(cardsUp: number, ms: number) {
+        using ledger = labDatabase(database);
+        ledger.run("PRAGMA busy_timeout = 5000");
+        return until(
+          "the daemon to be done with the call",
+          ms,
+          async () =>
+            waitsOnlyForOwner(
+              ledger,
+              await readDiagnostics<LogEntry & { seq: number }>(home),
+              cardsUp,
+            ) || undefined,
+          1_000,
+        ).catch(() => false);
+      },
       requestsAndCalls: (sessionId: string) => requestsAndCalls(database, sessionId),
       /** Waits until what a session held stands saved, and says whether it did. */
       async memorySettled(sessionId: string) {
@@ -1166,12 +1195,14 @@ export async function openLab(options: {
        */
       async startOnComputer(text: string) {
         const chat = await openChat("computer");
+        const from = Date.now();
         atComputer = chat
           .send({ text })
           .then(({ outcome }) => outcome, String)
+          .then((outcome) => ({ text, outcome, from, to: Date.now() }))
           .finally(() => chat.close());
       },
-      /** How what was started on the computer ended, waited for. */
+      /** What was started on the computer, once it has ended. */
       computerIdle: () => atComputer,
 
       /** Call her from the phone and put the simulated caller on the line. */

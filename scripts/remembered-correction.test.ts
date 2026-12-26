@@ -127,7 +127,7 @@ async function played(how: Played) {
     const { input } = request;
     const [{ content }] = input;
     // Asked of every call, whatever its scene: nothing of the kind happened on these.
-    for (const list of ["wrong", "recited"])
+    for (const list of ["wrong", "recited", "promised"])
       if (list in request.text.format.schema.properties) return answered({ [list]: [] });
     const marked = SITTINGS.find((name) => content.includes(`(${name})`));
     if ("slips" in request.text.format.schema.properties)
@@ -182,6 +182,11 @@ async function played(how: Played) {
     refusedWhatsApp: () => 0,
     foreignEdits: async () => [],
     computerIdle: () => undefined,
+    // Something follows each of its calls, so none waits for the daemon to be done.
+    settled: async (_cardsUp: number, ms: number) => {
+      expect(ms).toBe(0);
+      return true;
+    },
     sideband: async () => ({ appended: [], received: {} }),
     leftForHer: () => ({ reminders: [], inbox: [], openJobs: [] }),
     screenUse: () => ({ shared: 0, read: 0 }),
