@@ -2424,6 +2424,8 @@ describe("a result that the call is about to be given to say", () => {
           states: [],
         });
         expect(late.isPending!()).toBe(true);
+        // She has it in full by then, so a note recalls it in short.
+        expect(late.isKnown!()).toBe(true);
 
         // What is known of it is kept, and once they have heard it, it is followed no more.
         const again = async (states: readonly HeardState[]) => {
