@@ -315,6 +315,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     cameWhileTalking: (about) => `Esto te ha llegado mientras todavía estaban hablando: «${about}»`,
     notHeardYet: (about) =>
       `Por lo que consta en esta llamada, todavía no te han oído decir esto: «${about}»`,
+    maybeNotHeard: (about) => `Quizá no te han oído decir esto: «${about}»`,
     completedAlreadyHeard:
       "Ese trabajo ya ha terminado. Ya ha oído la respuesta completa. No la repitas.",
     completedWrapUpThinking:
