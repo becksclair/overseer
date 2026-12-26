@@ -12588,11 +12588,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * the others pass. So does one whose operator is out of reach, except that a conversation keeps
    * its order, and so do the requests held for the same T3 Code outage.
    */
-  function currentQueueHead(line: Line): QueueHead | undefined {
+  function currentQueueHead(line: Line, queue = ledger.queuedTaskDispatches()) {
     const waiting: TaskDispatch[] = [];
     const ids = new Set<string>();
     let head: QueueHead | undefined;
-    for (const task of ledger.queuedTaskDispatches()) {
+    for (const task of queue) {
       const threadGeneration = ledger.operatorGeneration(
         task.sessionId,
         task.lane,
@@ -12624,8 +12624,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return head;
   }
 
-  const readQueueHead = (line: Line) =>
-    queueLedgerAccess(() => currentQueueHead(line), line.queueHead?.id);
+  const readQueueHead = (line: Line, queue?: () => TaskDispatch[]) =>
+    queueLedgerAccess(() => currentQueueHead(line, queue?.()), line.queueHead?.id);
 
   /** Probe only the head. A different head need never wait for an old probe to finish. */
   async function drainQueue(line: Line, head: QueueHead): Promise<void> {
@@ -12717,9 +12717,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   function drainQueues(): void {
     if (closing) return;
     const heads: [Line, QueueHead][] = [];
+    let read: TaskDispatch[] | undefined;
+    // Within the read of the first free lane, so that a busy ledger delays that one's request.
+    const queue = () => (read ??= ledger.queuedTaskDispatches());
     try {
       for (const line of allLines) {
-        const head = line.slot.free && readQueueHead(line);
+        const head = line.slot.free && readQueueHead(line, queue);
         if (head) heads.push([line, head]);
       }
     } catch (error) {
