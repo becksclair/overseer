@@ -38,7 +38,7 @@ function setup(history: string[] = [], saved: Alert[] = []) {
   const state = {
     allowed: true,
     receiptsArrive: true,
-    idleSeconds: 4,
+    presence: { idleSeconds: 4, isLocked: false, uptimeSeconds: 600 },
     reminders: [vet],
     current: ["reminder:vet"],
     extra: {} as object,
@@ -54,7 +54,7 @@ function setup(history: string[] = [], saved: Alert[] = []) {
     startDesktopAlerts({
       saved: { load: async () => saved, save: (alerts) => void (state.saved = alerts) },
       installationId: "mac",
-      idleSeconds: () => state.idleSeconds,
+      presence: () => state.presence,
       request: async (path, init) => {
         requests.push(path);
         if (init) {
@@ -120,6 +120,21 @@ describe("desktop alerts", () => {
     expect(removed).toEqual(["reminder:vet"]);
     await pass(5_000);
     expect(removed).toHaveLength(1);
+  });
+
+  test("says when nobody can be at the computer, or when it cannot know", async () => {
+    const { state, requests } = setup();
+    state.reminders = [];
+    for (const [presence, query] of [
+      [{ idleSeconds: 2, isLocked: true, uptimeSeconds: 600 }, "&cards=1&locked=1"],
+      // Locked just before the app started, which it is not told.
+      [{ idleSeconds: 30, isLocked: false, uptimeSeconds: 8 }, "&cards=1"],
+      [{ idleSeconds: 2, isLocked: false, uptimeSeconds: 13 }, "&cards=1&idle=2"],
+    ] as const) {
+      state.presence = presence;
+      await pass(5_000);
+      expect(requests.at(-1)).toBe(`/v1/alerts?desktop=mac${query}`);
+    }
   });
 
   test("a receipt that was lost is sent again without another alert", async () => {

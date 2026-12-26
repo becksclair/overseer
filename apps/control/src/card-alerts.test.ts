@@ -161,6 +161,22 @@ describe("a card alerts", () => {
     expect(on()).toEqual(["phone"]);
   });
 
+  test("the phone if they have just locked the Mac, unless a call is up there", async () => {
+    const { raise, settle, finish, showCards, alerts, on, state } = setup();
+    showCards(MAC, 0);
+    alerts.asked(MAC, { showsCards: true, isLocked: true });
+    raise();
+    await Bun.sleep(SEEN);
+    expect(on()).toEqual(["phone"]);
+    settle();
+    finish();
+    expect(on()).toEqual(["phone"]);
+
+    state.calls = ["mac"];
+    finish("water");
+    expect(on()).toEqual([MAC, "phone"]);
+  });
+
   test("the phone if the Mac's app does not run any more", async () => {
     const { raise, showCards, on } = setup();
     showCards(MAC, 0);

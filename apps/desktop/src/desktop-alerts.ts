@@ -107,6 +107,17 @@ export function savedAlerts(file: string) {
   };
 }
 
+export type ComputerPresence = {
+  /** For how long it had no input, in any app. */
+  idleSeconds: number;
+  isLocked: boolean;
+  /**
+   * How long this app has run. It learns of a lock only while it runs, so it does not know of one
+   * from before that.
+   */
+  uptimeSeconds: number;
+};
+
 /**
  * Shows due reminders, results and decisions as notifications of the desktop app, whether or not
  * its window is open, and takes them down once they are handled on any device.
@@ -118,8 +129,8 @@ export function startDesktopAlerts(options: {
     path: string,
     init?: { method: string; headers: Record<string, string>; body: string },
   ): Promise<unknown>;
-  /** For how long nobody has used the computer, so that a card alerts the owner where they are. */
-  idleSeconds(): number;
+  /** Whether somebody is at the computer, so that a card alerts the owner where they are. */
+  presence(): ComputerPresence;
   notifications: AlertNotifications;
   saved: ReturnType<typeof savedAlerts>;
   open(target: AlertTarget): void;
@@ -179,7 +190,11 @@ export function startDesktopAlerts(options: {
 
   async function check() {
     // It shows the cards of every device.
-    const state = `&cards=1&idle=${options.idleSeconds()}`;
+    const { idleSeconds, isLocked, uptimeSeconds } = options.presence();
+    const state = isLocked
+      ? "&cards=1&locked=1"
+      : // The screen may have been locked between older input and the start of the app.
+        `&cards=1${idleSeconds < uptimeSeconds ? `&idle=${idleSeconds}` : ""}`;
     const result = (await options.request(`/v1/alerts${query}${state}`)) as ControlResult;
     if (stopped || !result.available) return;
     const pending = result.body as Pending;

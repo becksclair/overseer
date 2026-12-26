@@ -65,7 +65,12 @@ import {
   permitsDevelopmentNavigation,
 } from "./development-renderer-url.ts";
 import { installCloseToTray, showDesktopWindow } from "./desktop-window-lifecycle.ts";
-import { alertInstallationId, savedAlerts, startDesktopAlerts } from "./desktop-alerts.ts";
+import {
+  alertInstallationId,
+  type ComputerPresence,
+  savedAlerts,
+  startDesktopAlerts,
+} from "./desktop-alerts.ts";
 import { ownedControlTokenPath, startOwnedDaemon, type OwnedDaemon } from "./owned-daemon.ts";
 import { createPickedFiles, type PickedFile } from "./picked-files.ts";
 import { installMacReleaseUpdater } from "./mac-release-updater.ts";
@@ -698,6 +703,12 @@ function windowControls() {
   };
 }
 
+const computerPresence = (): ComputerPresence => ({
+  idleSeconds: powerMonitor.getSystemIdleTime(),
+  isLocked: powerMonitor.getSystemIdleState(60) === "locked",
+  uptimeSeconds: process.uptime(),
+});
+
 /** Alerts come from the main process, because the owner usually keeps the window closed. */
 function installAlerts(window: BrowserWindow) {
   if (!Notification.isSupported()) return;
@@ -710,7 +721,7 @@ function installAlerts(window: BrowserWindow) {
       stop = startDesktopAlerts({
         installationId,
         request: controlHttpRequest,
-        idleSeconds: () => powerMonitor.getSystemIdleTime(),
+        presence: computerPresence,
         saved: savedAlerts(path.join(app.getPath("userData"), "alerts-waiting.json")),
         notifications: {
           create: (options) => new Notification(options),
@@ -1624,11 +1635,7 @@ function createWindow() {
       displayMediaCoordinator.clearActiveSource();
     }
   });
-  window.webContents.ipc.handle("screen-presence", () => ({
-    idleSeconds: powerMonitor.getSystemIdleTime(),
-    isLocked: powerMonitor.getSystemIdleState(60) === "locked",
-    uptimeSeconds: process.uptime(),
-  }));
+  window.webContents.ipc.handle("screen-presence", computerPresence);
   const tellLock = (isLocked: boolean) => window.webContents.send("screen-lock-changed", isLocked);
   const stopMediaForSleep = () => {
     tellLock(true);

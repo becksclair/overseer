@@ -172,7 +172,7 @@ job that the owner cancelled or saw, or about a failure if nothing was said on a
 the phone inbox. `CardAlerts` brings it to the device they are at, as it does with a card: the Mac
 or iPad in use at once, and the companion phone if the item is still unread 20 seconds later, or if
 they are at no other device. If no device has confirmed the notification by then, the next one that
-they use gets it as well. If no phone can be woken, the first device that asks for its alerts gets it.
+they use gets it as well. If no phone can be woken, the first device that asks for its alerts gets it. A Mac says when it is locked, so it does not count as in use from then on.
 
 A restart of the daemon, as with an update, alerts nobody again: a result that a device has confirmed
 stays where it is until it is read. Only one that no device has confirmed takes the same way once

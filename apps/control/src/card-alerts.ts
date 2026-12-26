@@ -54,6 +54,8 @@ export type AlertRequest = {
   showsCards: boolean;
   /** How long the computer has had no input. */
   idleMs?: number | undefined;
+  /** Its screen is locked, however short that is. */
+  isLocked?: boolean;
 };
 
 export type CardAlertTiming = {
@@ -212,10 +214,11 @@ export class CardAlerts {
   }
 
   /** A device asks for its alerts. */
-  asked(recipient: Recipient, { showsCards, idleMs }: AlertRequest): void {
+  asked(recipient: Recipient, { showsCards, idleMs, isLocked }: AlertRequest): void {
     const now = Date.now();
     this.#asked.set(recipient, { at: now, showsCards });
-    if (idleMs !== undefined)
+    if (isLocked) this.#used.delete(recipient);
+    else if (idleMs !== undefined)
       this.#used.set(recipient, Math.max(this.#used.get(recipient) ?? 0, now - idleMs));
     const isInUse = this.#inUse().includes(recipient);
     let items: readonly PhoneInboxItem[] | undefined;

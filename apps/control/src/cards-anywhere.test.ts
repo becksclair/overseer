@@ -1036,9 +1036,13 @@ describe("who sees and answers nothing", () => {
 });
 
 const MAC_APP = "0b0f6f0e-5a55-4d0c-9d0f-2f7a5f4f1c11";
-/** The notifications of the Mac's app, which its owner touched this many seconds ago. */
-async function onMac({ runtime }: Work, idle: number, cards = "1") {
-  const query = new URLSearchParams({ desktop: MAC_APP, idle: String(idle), cards });
+/** The notifications of the Mac's app, which its owner touched this many seconds ago or locked. */
+async function onMac({ runtime }: Work, idle: number | "locked", cards = "1") {
+  const query = new URLSearchParams({
+    desktop: MAC_APP,
+    cards,
+    ...(idle === "locked" ? { locked: "1" } : { idle: String(idle) }),
+  });
   const { current } = await (
     await fetch(`http://127.0.0.1:${runtime.port}/v1/alerts?${query}`)
   ).json();
@@ -1212,12 +1216,13 @@ describe("the owner's phones", () => {
 });
 
 /** Two phones, of which one gets results, and a job typed on the Mac or on that phone. */
-async function finished(where: "mac" | "phone", idle: number, firstWaitMs?: number) {
+async function finished(where: "mac" | "phone", idle: number | "locked", firstWaitMs?: number) {
   const all = await phones({ jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0, firstWaitMs } });
   const { work, canBeWoken, setRoles } = all;
   await setRoles({ outboundCompanionDeviceId: "phone" });
   await canBeWoken("phone");
   await canBeWoken("tablet");
+  if (idle === "locked") await onMac(work, 0);
   await onMac(work, idle);
   const on = await all[where]();
   work.follow([]);
@@ -1314,6 +1319,13 @@ describe("the result of a job alerts the owner", () => {
     }
     await until(() => pushes.length >= rings.phone);
     expect({ mac, phone: pushes.length }).toEqual(rings);
+  });
+
+  test("on the phone at once if they have just locked the Mac", async () => {
+    const { work, phone, pushes } = await finished("mac", "locked");
+    await until(() => pushes.length > 0, "a push to the phone");
+    expect(await phone()).toHaveLength(1);
+    expect(await onMac(work, "locked")).toEqual([]);
   });
 
   test("on no other device after a restart if the Mac shows it, which keeps it", async () => {
