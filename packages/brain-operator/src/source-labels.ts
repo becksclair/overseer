@@ -1,4 +1,9 @@
-import { sourcesSchema, type SourceKind, type Sources } from "@overseer/operator-contract";
+import {
+  fromStored,
+  sourcesSchema,
+  type SourceKind,
+  type Sources,
+} from "@overseer/operator-contract";
 import { COMPUTER_SOURCE } from "./computer-use.ts";
 
 /** What stays out of memory. An earlier version had only this, and no labels. */
@@ -82,7 +87,7 @@ export function resultDetails(source: string, result: object) {
 export function resultSources(source: string, details: unknown): Sources {
   if (KEPT_OUT.has(source)) return "kept-out";
   if (details && typeof details === "object" && "sourceLabels" in details)
-    return sourcesSchema.safeParse(details.sourceLabels).data ?? "kept-out";
+    return fromStored(sourcesSchema.safeParse(details.sourceLabels).data ?? "kept-out");
   const kinds = KINDS[source];
   if (details === EXCLUDE_CAPTURE && !kinds?.length) return "kept-out";
   if (AMBIGUOUS.has(source)) return "unknown";

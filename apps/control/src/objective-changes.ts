@@ -1,5 +1,6 @@
 import {
   areNamed,
+  fromStored,
   isObjectiveOpen,
   isObjectiveResultCorrected,
   joinSources,
@@ -52,12 +53,7 @@ const asStored = (sources: Sources): Sources =>
         label.kind === "outside" ? { name: "someone else", ...label, kind: "memory" } : label,
       )
     : sources;
-const sourcesOf = ({ sources }: ObjectiveStamp): Sources =>
-  areNamed(sources)
-    ? sources.map((label) =>
-        label.kind === "memory" && label.name ? { ...label, kind: "outside" } : label,
-      )
-    : sources;
+const sourcesOf = ({ sources }: ObjectiveStamp): Sources => fromStored(sources);
 
 /** What nobody can tell now stays out of memory for good, as in `recordSources`. */
 const told = (sources: Sources): ObjectiveStamp["sources"] => {

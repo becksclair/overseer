@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
   areNamed,
+  fromStored,
   joinSources,
   sourcesSchema,
   voiceTurnLeg,
@@ -99,6 +100,9 @@ export function markOutsideRecaps(database: Database): void {
         SELECT 1 FROM json_each(sources) AS label
         WHERE json_extract(sources, label.fullkey || '.kind')
           NOT IN (SELECT value FROM json_each(?))
+          -- A memory with a name, as in fromStored.
+          OR (json_extract(sources, label.fullkey || '.kind') = 'memory'
+            AND json_extract(sources, label.fullkey || '.name') IS NOT NULL)
       )
     `)
     .run(JSON.stringify(OWN_KINDS));
@@ -202,7 +206,7 @@ export function hasSourceLabels(database: Database): boolean {
 export function parseSources(labels: string | null): Sources {
   if (labels === null) return "unknown";
   try {
-    return sourcesSchema.parse(JSON.parse(labels));
+    return fromStored(sourcesSchema.parse(JSON.parse(labels)));
   } catch {
     return "kept-out";
   }
