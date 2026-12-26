@@ -1883,6 +1883,8 @@ export type HeardJudge = (
   settledIn?: ReadonlyArray<number | undefined>;
   /** By result, the turns that may have settled it. What is left of the unread ones has not. */
   doubtful?: ReadonlyArray<readonly number[]>;
+  /** By result, whether the user would miss it if they never heard it. */
+  isMissed?: readonly boolean[];
   /** By result, whether she gave a part of it in one of the unread turns. */
   isInPart?: readonly boolean[];
   /** By result, which of the requests it answers. In doubt it is left out. */
@@ -2170,10 +2172,11 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
           isLeaving && !isTold && turn === dialogue.length - 1;
         const leansTo = closed - shareOf(inTurns.filter(isGoodbye));
         const isAnswered = settled !== undefined || !unread[index]!.length;
+        const isMissed = missed !== undefined && missed >= 0.5;
         let verdict: HeardVerdict | undefined;
         if (isAnswered && missed !== undefined) {
           const small = done > nothing ? "done" : "minor";
-          verdict = missed >= 0.5 ? "awaited" : small;
+          verdict = isMissed ? "awaited" : small;
         }
         // Before she has said a word since, what speaks for that is about something else.
         if (verdict && leansTo > OPEN_THRESHOLD && !result.cameAfterHerLastWords)
@@ -2191,6 +2194,7 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
           verdict,
           settledIn: (isTold ? heard : named)[0]?.turn,
           doubtful: doubtful.filter((one) => !isGoodbye(one)).map(({ turn }) => turn),
+          isMissed,
           isInPart: (settled?.part ?? 0) > OPEN_THRESHOLD,
           answersRequest: request && request.share >= CLOSED_THRESHOLD ? request.turn : undefined,
           corrects:
@@ -2215,6 +2219,7 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
         verdicts: each.map(({ verdict }) => verdict),
         settledIn: each.map(({ settledIn }) => settledIn),
         doubtful: each.map(({ doubtful }) => doubtful),
+        isMissed: each.map(({ isMissed }) => isMissed),
         isInPart: each.map(({ isInPart }) => isInPart),
         answersRequest: each.map(({ answersRequest }) => answersRequest),
         corrects: each.map(({ corrects }) => corrects),
