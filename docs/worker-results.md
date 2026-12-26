@@ -139,8 +139,10 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     there to choose from, not to read out.
   - If they end the call with these words, there is no later reply. So all that is surely open is given
     to her to say then, however few notes she has read of it, with one cue. That is also asked in the
-    pause that ends each of their turns while something is open, and changes nothing if they stay. If
-    she has begun her goodbye by then, she is not interrupted, and what is open is left to the chat.
+    pause that ends each of their turns while something is open, and changes nothing if they stay.
+    Thanks and a goodbye sound as if they needed nothing more. So these words either surely settle a
+    result or count for nothing. The cue goes out with the verdict, since her goodbye follows at once.
+    If she has begun it by then, she is not interrupted, and what is open is left to the chat.
   - That something small they asked for was done, such as a reminder set, is owed to them as well. It
     has the same notes and the same cue in her reply. No silence is broken for it alone, and with
     others it comes ahead of them. A courtesy, or something small that nobody asked for, is noted once

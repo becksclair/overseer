@@ -2150,6 +2150,8 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
         among
           .map(({ value, turn }) => ({ turn, share: byName.get(name)?.[value] ?? 0 }))
           .toSorted((one, other) => other.share - one.share);
+      const { kept = 1, leaving = 0 } = byName.get("kept") ?? {};
+      const isLeaving = isReplyDue && leaving >= LEAVING_THRESHOLD;
       const each = results.map((result, index) => {
         const settled = byName.get(`result_${index + 1}`);
         const { missed, done = 0, nothing = 0 } = byName.get(`missed_${index + 1}`) ?? {};
@@ -2161,6 +2163,12 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
         const named = inTurns.filter(({ share }) => share > UNTOLD_THRESHOLD);
         const doubtful = named.length || closed - replaced <= OPEN_THRESHOLD ? named : inTurns;
         const heard = named.filter(({ turn }) => !input.spokenOver?.includes(turn));
+        const isTold = shareOf(heard) + replaced >= CLOSED_THRESHOLD;
+        // Thanks and a goodbye sound as if they needed no word of anything more. So unless it is
+        // settled, these words say nothing of a result that they may not even know of.
+        const isGoodbye = ({ turn }: { turn: number }) =>
+          isLeaving && !isTold && turn === dialogue.length - 1;
+        const leansTo = closed - shareOf(inTurns.filter(isGoodbye));
         const isAnswered = settled !== undefined || !unread[index]!.length;
         let verdict: HeardVerdict | undefined;
         if (isAnswered && missed !== undefined) {
@@ -2168,9 +2176,8 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
           verdict = missed >= 0.5 ? "awaited" : small;
         }
         // Before she has said a word since, what speaks for that is about something else.
-        if (verdict && closed > OPEN_THRESHOLD && !result.cameAfterHerLastWords)
+        if (verdict && leansTo > OPEN_THRESHOLD && !result.cameAfterHerLastWords)
           verdict = "likely_told";
-        const isTold = shareOf(heard) + replaced >= CLOSED_THRESHOLD;
         if (verdict && isTold) verdict = "told";
         const contradicted = byName.get(`corrects_${index + 1}`)
           ? likely(`corrects_${index + 1}`, compared[index]!)
@@ -2183,7 +2190,7 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
         return {
           verdict,
           settledIn: (isTold ? heard : named)[0]?.turn,
-          doubtful: doubtful.map(({ turn }) => turn),
+          doubtful: doubtful.filter((one) => !isGoodbye(one)).map(({ turn }) => turn),
           isInPart: (settled?.part ?? 0) > OPEN_THRESHOLD,
           answersRequest: request && request.share >= CLOSED_THRESHOLD ? request.turn : undefined,
           corrects:
@@ -2203,7 +2210,6 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
           },
         };
       });
-      const { kept = 1, leaving = 0 } = byName.get("kept") ?? {};
       const asked = byName.get("asked")?.asked ?? 1;
       return {
         verdicts: each.map(({ verdict }) => verdict),
@@ -2215,10 +2221,7 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
         mayCorrect: each.map(({ mayCorrect }) => mayCorrect),
         readings: each.map(({ reading }) => reading),
         mayBegin: isSilent && Math.max(kept, asked) < HOLDS_BACK_THRESHOLD,
-        ...(isReplyDue && {
-          mayAdd: kept < HOLDS_BACK_THRESHOLD,
-          isLeaving: leaving >= LEAVING_THRESHOLD,
-        }),
+        ...(isReplyDue && { mayAdd: kept < HOLDS_BACK_THRESHOLD, isLeaving }),
       };
     } catch (error) {
       options.onError?.(error);

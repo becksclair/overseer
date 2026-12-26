@@ -4854,6 +4854,9 @@ export class OpenAiLiveGateway {
               ? [answer]
               : [];
           });
+          // Her goodbye follows at once, so it cannot wait until their turn counts as over.
+          if (judged.isLeaving && turn.text === text && this.mayNoteIn(call, turn))
+            this.addToReply(call, turn);
         });
       },
       Math.max(0, (heardAt + endsAt) / 2 - Date.now()),
@@ -4897,9 +4900,11 @@ export class OpenAiLiveGateway {
     const { toAdd = [], owed = [], startMs, text, cue } = turn;
     const { startMs: repliedAt = -Infinity } = call.replies.at(-1) ?? {};
     if (repliedAt > startMs || !this.mayAddNow(call)) return;
-    const free = cue?.text === text && this.isForHerToAnswer(call, turn) ? cue.answers : [];
+    const read = cue?.text === text ? cue : undefined;
+    const free = read && this.isForHerToAnswer(call, turn) ? read.answers : [];
     const answers = [...toAdd, ...owed.filter((answer) => free.includes(answer))].filter(
-      (answer) => call.unheard.has(answer) && !answer.isLikelyTold,
+      (answer) =>
+        call.unheard.has(answer) && !answer.isLikelyTold && !read?.settled.includes(answer),
     );
     for (const kind of ["thinking", "commentary"] as const) {
       const those = answers.filter((answer) => free.includes(answer) === (kind === "commentary"));
@@ -4910,6 +4915,7 @@ export class OpenAiLiveGateway {
         if (kind === "commentary") answer.isPressed = answer.isRaised = true;
       });
     }
+    turn.toAdd = turn.owed = [];
     call.unheard.report();
   }
 
