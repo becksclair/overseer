@@ -2168,6 +2168,27 @@ describe("sending work back to the operator", () => {
       }
     });
 
+    test("leaves nothing open of what the first part had told", async () => {
+      const { ledger, close } = await stopBeforeAddition(
+        { partialReplyDelayMs: 0 },
+        async ({ openAiRealtime }, operator) => {
+          operatorReply(operator, "early", "Three files");
+          await until(() =>
+            openAiRealtime.outputs.some(({ output }) => (output as any).summary === "Three files"),
+          );
+        },
+      );
+      try {
+        const parts = () =>
+          ledger.database
+            .query<{ parts: string }, []>("SELECT unheard ->> '$.parts' AS parts FROM call_records")
+            .get()!.parts;
+        await until(() => parts() === '{"t3:early:assistant-text":["settled"]}');
+      } finally {
+        await close();
+      }
+    });
+
     test.each([false, true])(
       "does not start the first part again when it fails (after a restart: %p)",
       async (isRestarted) => {
