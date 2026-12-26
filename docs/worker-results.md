@@ -46,10 +46,17 @@ A worker cannot see the owner's screen. A plugin can mark a saved draft as pendi
 showing anyone a message. Only a send request can open the message card. The daemon recognises a saved
 draft when a write returns `awaiting_confirmation` and the fields the connector's message review
 uses to identify it. It numbers those drafts within the live worker. For each one still pending,
-the worker, Brain and voice can distinguish a saved draft from an open send card. Sending or
-cancelling retires that draft's saved status, even with full access or if the outcome is unknown.
-The call receives changes to those facts even without a new report. A separate update announces a
-card opening or being answered, including on another device.
+the worker, Brain and voice can distinguish a saved draft from an open send card. A failed
+review, such as a stale digest or a message too long to display, leaves the draft saved.
+Declining a request to cancel a draft also leaves it saved.
+Once the send or cancellation proceeds, the saved status goes away, even with full access or
+if the outcome is unknown.
+
+Calls, typed chat and turns she takes to write to the owner all get the same version of a report.
+A change in a draft's state changes that version even if the worker has filed nothing new. A
+separate update announces a card opening or being answered, including on another device. After
+a restart the live draft labels are gone. The record of answered cards remains. Neither a change
+of label nor its disappearance makes an already delivered report due again.
 
 When a call needed approval, Overseer's record comes before the worker's account.
 

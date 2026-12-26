@@ -544,7 +544,9 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
     status: record.status,
     loadedSkills: record.loadedSkills,
     ...(result &&
-      (result.outcome !== "unfiled" || result.cards) && { result: workerResultText(result) }),
+      (result.outcome !== "unfiled" || result.cards || result.drafts) && {
+        result: workerResultText(result),
+      }),
     // A follow-up that filed nothing new answered a detail, and this is that answer.
     ...(replaced
       ? result.followUp?.state === "unfiled" &&
@@ -702,7 +704,8 @@ export class BrainSubagentCoordinator {
 
   constructor(options: BrainSubagentCoordinatorOptions) {
     this.#options = options;
-    this.results = new WorkerResultStore(options.store.database);
+    // Build the same version for a tool reply, a writing turn, a chat and a call.
+    this.results = new WorkerResultStore(options.store.database, (id) => this.#pendingDrafts(id));
     this.#feed = new WorkerResultFeed(this.results);
     this.#otherFeed = new WorkerResultFeed(
       this.results.forOtherThread,
@@ -822,6 +825,10 @@ export class BrainSubagentCoordinator {
     );
   }
 
+  #pendingDrafts(agentId: string) {
+    return this.#live.get(agentId)?.pluginRuntime?.pendingDrafts();
+  }
+
   /**
    * What the session's workers have finished, as Kate may see it now. A worker whose plugin was
    * disabled is left out. `undefined` means that the session may hold no results at all.
@@ -936,6 +943,7 @@ export class BrainSubagentCoordinator {
           if (!result || !record || result.outcome === "cancelled") return [];
           const { updatedAt, summary } = record;
           const text = [
+            ...(result.drafts ?? []).map(draftText),
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
             result.uncertain,
             result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
@@ -1019,7 +1027,8 @@ export class BrainSubagentCoordinator {
         ? undefined
         : this.#options.ownerCardNews?.(record.voiceSessionId, record.threadGeneration);
     news?.accepted(callId);
-    const drafts = this.pendingDrafts(record.agentId);
+    // Before the first report there is no result to carry the live state.
+    const drafts = result ? undefined : this.#pendingDrafts(record.agentId);
     return {
       ...summarizeAgent(record, result),
       ...(record.agentType === "plugin" && {
@@ -1066,10 +1075,6 @@ export class BrainSubagentCoordinator {
   awaited(taskId: string): ReadonlySet<string> {
     const agentIds = this.#awaited.get(taskId) ?? new Set();
     return [...agentIds].some((id) => this.#live.get(id)?.activeRun) ? new Set() : agentIds;
-  }
-
-  pendingDrafts(agentId: string) {
-    return this.#live.get(agentId)?.pluginRuntime?.pendingDrafts();
   }
 
   /** Whether a worker has an approval card out that the owner has not answered. */
