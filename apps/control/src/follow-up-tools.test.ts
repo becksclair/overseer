@@ -316,6 +316,16 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       },
     );
 
+    test("a coding job", async () => {
+      const at = await conversation();
+      const job = codingJob("Fix the formatter.");
+      await at.ask(ending, [job], [job]);
+      const { text } = (await at.over()).at(-1)!;
+      expect(text).toContain("already started");
+      expect(at.jobs).toEqual(["Fix the formatter."]);
+      expect(at.approvals()).toEqual([]);
+    });
+
     // Whether another job is the same work in other words is for her to judge, so she has to know.
     test("a coding job without reading that it already runs", async () => {
       const at = await conversation();

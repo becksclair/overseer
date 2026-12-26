@@ -428,6 +428,18 @@ export function createCodingWorkerLane(options: {
       const review = serialQueue();
       let firstAction = true;
       const declined = new RequestRecord<CodingAction>(progress);
+      const started = new RequestRecord<{ task: string; jobId: string }>(progress);
+      /**
+       * The job that an earlier run of this request started for exactly this task. Two agents at the
+       * same work would undo each other's changes, and what it sends would go out twice.
+       */
+      const startedBefore = (args: unknown) => {
+        const { data } = schemas.delegate_coding.safeParse(args);
+        return started.unasked().find(({ task, jobId }) => {
+          const state = row(jobId)?.state;
+          return task === data?.task && state !== "stopped" && state !== "cancelling";
+        });
+      };
       const owned = (jobId: string) => {
         const job = row(jobId);
         return job?.session_id === expected.sessionId &&
@@ -444,6 +456,10 @@ export function createCodingWorkerLane(options: {
             if (name === "coding_status") return await serial(() => run(name, args, call));
             // The owner sees that a job stopped and can have it go on, so this needs no consent.
             if (name === "coding_cancel") return await serial(() => run(name, args, call, true));
+            const same =
+              name === "delegate_coding" &&
+              (await serial(async () => (isCurrentRun() ? startedBefore(args) : undefined)));
+            if (same) return { kind: "result", jobId: same.jobId, status: "already started" };
             const before = declined
               .earlier()
               .findLast(({ what }) => isDeepStrictEqual(what, { tool: name, args }));
@@ -605,6 +621,7 @@ export function createCodingWorkerLane(options: {
                   : "Tool binding is no longer active",
               );
             }
+            started.add({ task: input.data.task, jobId });
             return {
               kind: "result",
               jobId,
