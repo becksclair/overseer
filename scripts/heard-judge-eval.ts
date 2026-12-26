@@ -39,7 +39,7 @@
  *
  * All of this was asked when the judge read every turn again at each reading, and said for each
  * result whether it was closed. Now it names the turn that settles one, and reads each turn once for
- * it (`newTurns`). Nothing has been asked since, and nothing of the `added` part at all. That part
+ * it (`newTurns`). What is `done` was `minor` then. Nothing has been asked since, and nothing of the `added` part at all. That part
  * also counts how often a result was found to prove her wrong. In doubt it is not, so what counts
  * there is UNFOUNDED.
  *

@@ -149,6 +149,8 @@ export type UnheardAnswer = {
   isFresh?: boolean;
   /** On the last reading they still lacked it, for sure or perhaps. */
   wanted?: "surely" | "perhaps" | undefined;
+  /** On the last reading it only confirmed that something small that they asked for was done. */
+  isDone?: boolean;
   /** What she had told them that it proves wrong. */
   corrects?: Correction;
   /** She has read all of it in a note that says so. */

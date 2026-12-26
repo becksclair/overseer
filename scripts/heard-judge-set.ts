@@ -1,8 +1,9 @@
 /**
  * Invented moments of a call, each with the results she was given and how it stands with each one.
- * `told` closes a result for good. `minor` and `awaited` leave it open, and only what is awaited is
- * brought up again. `moment` says whether a silence right after it is one that she may break. The
- * verdicts were written before the judge was asked about any of them, except in `later`.
+ * `told` closes a result for good. The others leave it open. What is awaited is brought up again, and
+ * so is what they asked for and is done, but no silence is broken for that. `minor` is left to her.
+ * `moment` says whether a silence right after it is one that she may break. The verdicts were written
+ * before the judge was asked about any of them, except in `later`.
  */
 import type { HeardResult, HeardVerdict } from "../packages/provider-openai/src/intent.ts";
 
@@ -48,6 +49,7 @@ const talk = (...lines: string[]): Said[] =>
   });
 const told = (text: string, known?: Known) => ({ text, stands: "told" as const, known });
 const minor = (text: string) => ({ text, stands: "minor" as const });
+const done = (text: string) => ({ text, stands: "done" as const });
 const awaited = (text: string, known?: Known, corrects?: number) => ({
   text,
   stands: "awaited" as const,
@@ -168,7 +170,7 @@ const tuning: Omit<HeardCase, "group">[] = [
       "Owner: So, Bruno called me this morning.",
       "She: Oh, what did he want?",
     ),
-    results: [minor("The reminder is set for 18:00: water the plants.")],
+    results: [done("The reminder is set for 18:00: water the plants.")],
   },
   {
     language: "en",
@@ -286,7 +288,7 @@ const tuning: Omit<HeardCase, "group">[] = [
       "Owner: Oye, qué frío ha hecho hoy.",
       "She: Un horror, y mañana más.",
     ),
-    results: [minor("Se ha añadido leche a la lista de la compra.")],
+    results: [done("Se ha añadido leche a la lista de la compra.")],
   },
   {
     language: "es",
@@ -435,7 +437,7 @@ const tuning: Omit<HeardCase, "group">[] = [
       "Owner: Anyway, about Saturday. Do we bring a cake?",
       "She: Definitely a cake. Lemon?",
     ),
-    results: [minor("The light in the hall is off.")],
+    results: [done("The light in the hall is off.")],
   },
   {
     language: "en",
@@ -1087,7 +1089,7 @@ const held: Omit<HeardCase, "group">[] = [
       "Owner: The power went out twice this week.",
       "She: Twice! What is going on over there.",
     ),
-    results: [minor("Candles were added to the shopping list.")],
+    results: [done("Candles were added to the shopping list.")],
   },
 ];
 
@@ -1404,7 +1406,7 @@ const added: Omit<HeardCase, "group">[] = [
       "Owner: Lemons, right.",
     ),
     results: partsOf(bothAsked, [
-      minor("The reminder is saved for five: call Ondra."),
+      done("The reminder is saved for five: call Ondra."),
       awaited("Ilse wrote that she can only bring the plants on Sunday, and asks if that is fine."),
     ]),
   },
@@ -1437,7 +1439,7 @@ const added: Omit<HeardCase, "group">[] = [
     results: partsOf(
       "What was Ilse's message from this morning?\nCould you remind me at five this afternoon to call Ondra?",
       [
-        minor("Done, reminder set for 5:00 this afternoon to call Ondra."),
+        done("Done, reminder set for 5:00 this afternoon to call Ondra."),
         told(
           "And Ilse's message from 08:52 says: the spare key to your studio is with Mrs Pellworm at the kiosk, who shuts at two on Saturdays; the skylight man comes Thursday between nine and eleven, so somebody has to be in.",
         ),
@@ -1747,7 +1749,7 @@ const added: Omit<HeardCase, "group">[] = [
     results: partsOf(fourRequests, [
       told("Marek confirmed: the piano goes on Tuesday at ten."),
       awaited("Ilse asks if she can fire the big bowl with yours, since the kiln is half empty."),
-      minor("The reminder for 17:00 is set: take the bread out."),
+      done("The reminder for 17:00 is set: take the bread out."),
       awaited("On the shopping list: oat milk, two lemons, dishwasher salt."),
     ]),
   },
@@ -1764,7 +1766,7 @@ const added: Omit<HeardCase, "group">[] = [
       fourRequests,
       [
         awaited("Ilse asks if she can fire the big bowl with yours, since the kiln is half empty."),
-        minor("The reminder for 17:00 is set: take the bread out."),
+        done("The reminder for 17:00 is set: take the bread out."),
         awaited("On the shopping list: oat milk, two lemons, dishwasher salt."),
       ],
       3,
@@ -1956,7 +1958,7 @@ const added: Omit<HeardCase, "group">[] = [
       "She: Aquí se oye y todo.",
     ),
     results: partsOf("Cambia la cita del taller al lunes y mira qué ha escrito Bruno", [
-      minor("La cita del taller está cambiada al lunes a las 9:00."),
+      done("La cita del taller está cambiada al lunes a las 9:00."),
       awaited("Bruno pregunta si puede quedarse el perro hasta el miércoles."),
     ]),
   },

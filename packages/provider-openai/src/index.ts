@@ -1666,20 +1666,24 @@ const requestOfAll = (parts: readonly UnheardAnswer[]) =>
   parts.every(({ answers }) => answers)
     ? [...new Set(parts.map(({ answers }) => answers))].join("\n")
     : parts[0]?.request;
-const rankOf = (answer: UnheardAnswer) => Number(Boolean(wrongWords(answer) || answer.isForHer));
+const rankOf = (answer: UnheardAnswer) =>
+  answer.isDone ? -1 : Number(Boolean(wrongWords(answer) || answer.isForHer));
 /**
  * By what a note says of them. Those left for her to deal with, and those that prove the same words
- * of hers wrong, come after the others.
+ * of hers wrong, come after the others. What only confirms that something was done comes first.
  */
 const apart = (answers: readonly UnheardAnswer[]): UnheardAnswer[][] => {
   const byNote = new Map<string, UnheardAnswer[]>();
   for (const answer of answers) {
-    const { isForHer, isFresh, wanted, request } = answer;
-    const key = JSON.stringify([wrongWords(answer), isForHer, isFresh, request && wanted]);
+    const { isForHer, isFresh, wanted, request, isDone } = answer;
+    const key = JSON.stringify([wrongWords(answer), isForHer, isFresh, request && wanted, isDone]);
     byNote.set(key, [...(byNote.get(key) ?? []), answer]);
   }
   return [...byNote.values()].toSorted(([one], [other]) => rankOf(one!) - rankOf(other!));
 };
+
+const isOnlyDone = ({ answers }: { answers: readonly UnheardAnswer[] }) =>
+  answers.every(({ isDone }) => isDone);
 
 /** What came of asking which answers the owner has not heard. */
 type Judged = {
@@ -4748,7 +4752,8 @@ export class OpenAiLiveGateway {
     clearTimeout(call.unheardTimer);
     call.unheardTimer = undefined;
     const waiting = () => this.openAnswers(call, Infinity, "silence");
-    if (!waiting().length || !this.mayJudgeHeard(call)) return;
+    // That something they asked for was done is no reason to break one. It can go with what is.
+    if (isOnlyDone({ answers: waiting() }) || !this.mayJudgeHeard(call)) return;
     const { unheardQuietMs } = this.timing;
     // Her words are transcribed before they have been heard to the end.
     const quietLeft = () =>
@@ -4902,10 +4907,13 @@ export class OpenAiLiveGateway {
         for (const answers of apart(awaited.filter((answer) => late.has(answer) === isLate)))
           groups.push({ answers, isLate });
     }
-    this.noteGroups(call, groups, kind, (answer, isLate) => {
-      if (kind === "commentary") answer.isRaised = true;
-      else call.unheard.noted(answer, isLate ? "late" : "soon");
-    });
+    // The last one is the cue, and that something was done is no reason to break a silence.
+    groups.sort((one, other) => Number(isOnlyDone(other)) - Number(isOnlyDone(one)));
+    if (kind === "thinking" || !groups.every(isOnlyDone))
+      this.noteGroups(call, groups, kind, (answer, isLate) => {
+        if (kind === "commentary") answer.isRaised = true;
+        else call.unheard.noted(answer, isLate ? "late" : "soon");
+      });
     call.unheard.report();
   }
 
@@ -5063,10 +5071,12 @@ export class OpenAiLiveGateway {
           call.unheard.leansTold(answer);
         if (answer.isLikelyTold) return [];
         // Nobody would miss what only confirms something, but they have to hear that it was wrong.
-        const stands: HeardVerdict = answer.corrects || isTalkedOver ? "awaited" : verdict;
+        const isWaited = answer.corrects || isTalkedOver || verdict === "done";
+        const stands: HeardVerdict = isWaited ? "awaited" : verdict;
+        answer.isDone = verdict === "done" && !answer.corrects;
         if (stands === "awaited") delete answer.isLeftToHer;
         const wanted = isDoubted(answer) ? "perhaps" : "surely";
-        answer.wanted = stands === "awaited" ? wanted : undefined;
+        answer.wanted = stands === "awaited" && !answer.isDone ? wanted : undefined;
         if (at !== "last") call.unheard.readIn(answer, turns);
         return [{ answer, verdict: stands, due: noteDue(answer) ?? wasDue, isOpenEnded }];
       });

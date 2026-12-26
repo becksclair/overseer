@@ -132,6 +132,10 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     if the words may be for the camera or, with Computer Use on, for the computer. There is one such
     cue, and no silence is broken for it after that. If several are open, only the last of them is
     the cue, and a line ahead says that they are there to choose from, not to read out.
+  - That something small they asked for was done, such as a reminder set, is owed to them as well. It
+    has the same notes and the same cue in her reply. No silence is broken for it alone, and with
+    others it comes ahead of them. A courtesy, or something small that nobody asked for, is noted once
+    and then left to her.
   - A note that the operator left for her (`notesToHer`) is a part of its own. She reads that it is
     still hers to deal with, not that the owner has not heard it. It is never given to her to say.
   - If a result shows that something she said is wrong, she reads all that she had said in that turn

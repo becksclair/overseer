@@ -109,7 +109,8 @@ async function call(
       const turns = said.map((each, index) => {
         const unread = input.unread![index]!;
         const hers = unread.findLast((turn) => input.dialogue[turn]!.role === "assistant");
-        return each === "awaited" || each === "minor" ? undefined : (hers ?? unread.at(-1));
+        const isOpen = each === "awaited" || each === "done" || each === "minor";
+        return isOpen ? undefined : (hers ?? unread.at(-1));
       });
       return {
         verdicts: said.map((each) => (each === "unclear" ? "awaited" : each)),
@@ -1747,9 +1748,69 @@ test("of several open answers she reads those that still count, oldest first", a
   expect(c.cues()).toEqual([expect.stringContaining(`“${NEWER}”`)]);
 });
 
-test("a confirmation that nobody waits for is noted once and left to her", async () => {
+describe("that something they asked for is done", () => {
+  const DONE = "The reminder is set.";
+
+  test("is owed to them like the rest, but no silence is broken for it", async () => {
+    const c = await call(() => "done", { mayAdd: () => true });
+    await c.result(DONE, 1_000, { request: "Remind me at five" });
+    await longSilence();
+    c.she(25_000, 26_000, "Such a quiet day.");
+    await longSilence();
+    // The judge was asked once, before anybody knew that it is no more than that.
+    expect(c.asked).toHaveLength(1);
+    expect([...c.notes(), ...c.cues()]).toEqual([]);
+    for (const at of [50_000, 54_000, 58_000]) {
+      c.owner(at, at + 1_000, "Nora wrote to me.");
+      await turnEnds();
+    }
+    expect(c.notes()).toHaveLength(2);
+    expect(c.notes().join()).not.toContain("still want to know");
+    expect(c.cues()).toEqual([expect.stringContaining(`“${DONE}”`)]);
+  });
+
+  test.each([
+    ["in a silence", {}],
+    ["in her reply", { mayAdd: () => true }],
+  ])("goes ahead of what they wait for, which is the cue %s", async (where, options) => {
+    const c = await call((text) => (text === DONE ? "done" : "awaited"), options);
+    await c.result(TULIPS, 1_000);
+    await c.result(DONE, 1_200);
+    for (const at of where === "in a silence" ? [2_000] : [2_000, 6_000, 10_000]) {
+      c.owner(at, at + 1_000, "So.");
+      await turnEnds();
+    }
+    if (where === "in a silence") await longSilence();
+    expect(c.notes().at(-1)).toContain(`“${DONE}”`);
+    expect(c.cues()).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
+  });
+
+  test("goes ahead of what they may have heard already as well", async () => {
+    const c = await call((text) => (text === DONE ? "done" : "unclear"));
+    await c.result(TULIPS, 1_000);
+    await c.result(DONE, 1_200);
+    c.she(2_000, 3_000, "Perhaps four.");
+    await longSilence();
+    expect(c.notes()).toEqual([expect.stringContaining(`“${DONE}”`)]);
+    expect(c.contents("commentary").at(-1)).toContain(
+      `may not have heard this from you, or not all of it: “${TULIPS}”`,
+    );
+  });
+
+  test("is something they wait for if it proves her wrong", async () => {
+    const c = await call(() => "done", { corrects: () => 0 });
+    c.she(0, 900, "The reminder is for six.");
+    await turnEnds();
+    await c.result("The reminder is set for five.", 3_000);
+    c.owner(4_000, 5_000, "I see.");
+    await longSilence();
+    expect(c.cues()).toHaveLength(1);
+  });
+});
+
+test("a courtesy that nobody waits for is noted once and left to her", async () => {
   const c = await call(() => "minor");
-  await c.result("The reminder is set.", 1_000);
+  await c.result("Let me know if you want more.", 1_000);
   c.owner(2_000, 3_000, "Nora wrote to me.");
   await turnEnds();
   c.owner(6_000, 7_000, "She is well.");
@@ -1759,7 +1820,7 @@ test("a confirmation that nobody waits for is noted once and left to her", async
   // So no judge is asked in the silence either.
   expect(c.asked.map(({ isSilent }) => isSilent)).toEqual([false, false]);
   // Nothing has shown that they heard it.
-  expect(c.compact()).toContain("Result 1 she may not have heard: The reminder is set.");
+  expect(c.compact()).toContain("Result 1 she may not have heard: Let me know if you want more.");
 });
 
 test("a long sentence goes on in the next note after a pause in it", async () => {
@@ -3411,6 +3472,16 @@ describe("which turn settles a result", () => {
       verdicts: ["told", "awaited"],
       settledIn: [undefined, undefined],
     });
+  });
+
+  test.each([
+    ["awaited", { missed: 0.5, done: 0.5 }],
+    ["done", { missed: 0.4, done: 0.35, nothing: 0.25 }],
+    ["minor", { missed: 0.1, done: 0.4, nothing: 0.5 }],
+  ] as const)("and what is open is %s by what they would miss of it", async (stands, missed) => {
+    const { verdicts, choices } = await settled({ missed_1: missed });
+    expect(choices("missed_1")).toEqual(["missed", "done", "nothing"]);
+    expect(verdicts[0]).toBe(stands);
   });
 
   test("is not asked without a new one, and the result stays open", async () => {
