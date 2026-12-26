@@ -15,6 +15,7 @@ import {
 } from "@overseer/protocol";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
+import { endedSentence } from "./call-episodes.ts";
 import type { BrainSubagentRecord, BrainSubagentStore } from "./brain-subagent-store.ts";
 import { readCleared } from "./call-limits.ts";
 import {
@@ -666,7 +667,9 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
 
     const loops =
       pointer.openLoops.length > 0 ? ` Open loops: ${pointer.openLoops.join("; ")}.` : "";
-    const rawExcerpt = `[${pointer.pointerId} · ${pointer.kind} · ${pointer.state}]${recapOrigin(pointer)} ${pointer.title} — ${pointer.summary}${loops}`;
+    // First, and with room of its own: what follows can be cut and does not know of it.
+    const ended = endedSentence(input.store.endedSince(pointer));
+    const rawExcerpt = `[${pointer.pointerId} · ${pointer.kind} · ${pointer.state}]${recapOrigin(pointer)}${ended} ${pointer.title} — ${pointer.summary}${loops}`;
 
     let excerpt: string;
     let fenceNonce: string | undefined;
@@ -674,14 +677,14 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
       const fenced = fenceUntrustedPointerExcerpt(rawExcerpt, {
         trust: trust as "untrusted_external" | "fenced_phone_caller",
         extraSecrets: input.extraSecrets,
-        maxChars: 340,
+        maxChars: 340 + ended.length,
       });
       excerpt = fenced.fenced;
       fenceNonce = fenced.nonce;
     } else {
       excerpt = scrubOwnerPointerText(rawExcerpt, {
         extraSecrets: input.extraSecrets,
-        maxChars: 360,
+        maxChars: 360 + ended.length,
       });
     }
 
@@ -920,6 +923,7 @@ const turnLines = (turns: readonly (Omit<PeekTurn, "role"> & { role: string })[]
 
 const composeEpisode = (
   pointer: ContextPointer,
+  endedAfterCall: readonly string[],
   slice: PeekEpisodeSlice | undefined,
   focus: string | undefined,
 ): PeekText =>
@@ -931,6 +935,7 @@ const composeEpisode = (
       pointer.parentPointerId && `Parent pointer: ${pointer.parentPointerId}`,
       pointer.providerSessionId && `Provider session: ${pointer.providerSessionId}`,
       pointer.openLoops.length > 0 && `Open loops: ${pointer.openLoops.join("; ")}`,
+      endedSentence(endedAfterCall).trim(),
       slice?.note && `Note: ${slice.note}`,
       {
         title: "Task outcomes:",
@@ -1507,8 +1512,14 @@ export function createSqliteContextPointerResolvers(options: {
         taskParams.push(window.startedAt);
       }
       if (window?.endedAt) {
-        taskClauses.push("created_at <= ?");
-        taskParams.push(window.endedAt);
+        // Work that was taken up in this time is followed to its end.
+        taskClauses.push(`(created_at <= ? OR (event_type <> 'TaskAccepted' AND EXISTS (
+          SELECT 1 FROM session_events accepted INDEXED BY session_events_task_projection
+          WHERE accepted.session_id = session_events.session_id
+            AND accepted.event_type = 'TaskAccepted'
+            AND ${EVENT_TASK("accepted")} = ${EVENT_TASK("session_events")}
+            AND accepted.created_at >= ? AND accepted.created_at <= ?)))`);
+        taskParams.push(window.endedAt, window.startedAt ?? "", window.endedAt);
       }
       const taskRows = options.database
         .query<{ event_type: string; envelope_json: string; created_at: string }, string[]>(
@@ -1946,7 +1957,7 @@ export function createContextPointerToolBinding(
           case "episode":
           case "live_fork": {
             const slice = resolvers?.readEpisode?.(pointer, read);
-            opened = composeEpisode(pointer, slice, focus);
+            opened = composeEpisode(pointer, options.store.endedSince(pointer), slice, focus);
             if (slice?.sources)
               sources = joinSources([
                 sources,
@@ -2117,6 +2128,7 @@ export function createContextPointerToolBinding(
           const trust = judge(match.pointer, helpers.get(match.pointer.pointerId));
           if (trust === "foreign" || trust === "phone-call-only") continue;
           read.push(match.pointer);
+          const endedAfterCall = options.store.endedSince(match.pointer);
           sources.add(
             sourcesOfPointer(
               match.pointer,
@@ -2146,6 +2158,11 @@ export function createContextPointerToolBinding(
               openLoops: match.pointer.openLoops
                 .map((loop) => scrubPointerText(loop, { extraSecrets, maxChars: 140 }))
                 .filter(Boolean),
+              ...(endedAfterCall.length > 0 && {
+                endedAfterCall: endedAfterCall.map((work) =>
+                  scrubPointerText(work, { extraSecrets }),
+                ),
+              }),
               topics: match.pointer.topics
                 .map((topic) => scrubPointerText(topic, { extraSecrets, maxChars: 48 }))
                 .filter(Boolean),
@@ -2165,6 +2182,7 @@ export function createContextPointerToolBinding(
             title: match.pointer.title,
             summary: match.pointer.summary,
             openLoops: match.pointer.openLoops,
+            ...(endedAfterCall.length > 0 && { endedAfterCall }),
             topics: match.pointer.topics,
             lastTouchedAt: match.pointer.lastTouchedAt,
           });

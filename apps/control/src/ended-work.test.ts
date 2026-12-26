@@ -1,0 +1,159 @@
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { CallEpisodeStore, endedSentence, type CallEpisodeSummary } from "./call-episodes.ts";
+import { fastPeekPointers } from "./context-pointer-peek.ts";
+import { renderLivePointerIndex } from "./context-pointers.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
+import { endedSince } from "./ended-work.ts";
+import { Ledger } from "./ledger.ts";
+import { LiveContextBriefingBuilder } from "./live-context-briefing.ts";
+import { linkWork } from "./main-conversation.ts";
+import { append, pointerTools, startSession } from "./main-conversation-fixture.ts";
+
+const MAC = "mac";
+let ledger: Ledger;
+
+beforeEach(() => {
+  setSystemTime(new Date("2026-11-20T14:00:00.000Z"));
+  ledger = new Ledger(":memory:");
+  startSession(ledger, MAC);
+  startSession(ledger, "other");
+});
+afterEach(() => {
+  ledger.close();
+  setSystemTime();
+});
+
+const minutes = (count: number) => setSystemTime(Date.now() + count * 60_000);
+const accept = (taskId: string, title: string) =>
+  append(ledger, MAC, { type: "TaskAccepted", payload: { title }, taskId });
+const complete = (taskId: string, summary: string) =>
+  append(ledger, MAC, { type: "TaskCompleted", payload: { summary }, taskId });
+
+/** The recap of a call that ends now, written from these tasks. */
+function recap(openLoops: string[], tasks: readonly string[]) {
+  const now = new Date().toISOString();
+  const episode: CallEpisodeSummary = {
+    episodeId: "ep_kayak",
+    voiceSessionId: MAC,
+    providerSessionId: "past",
+    startedAt: "2026-11-20T13:50:00.000Z",
+    endedAt: now,
+    registerArc: "friendly",
+    summary: "Bex asked for a kayak.",
+    openLoops,
+    topics: ["kayak"],
+    turnCount: 1,
+    source: "deterministic",
+  };
+  new CallEpisodeStore(ledger.database).save(episode);
+  linkWork(ledger.database, { sessionId: MAC, kind: "episode", refId: episode.episodeId }, tasks);
+  const pointer = ledger.contextPointers.upsertPointer({
+    parentSessionId: MAC,
+    kind: "episode",
+    refId: episode.episodeId,
+    providerSessionId: "past",
+    title: "kayak",
+    summary: episode.summary,
+    topics: episode.topics,
+    openLoops,
+    state: "completed",
+    createdAt: episode.startedAt,
+    completedAt: now,
+  });
+  return { episode, pointer };
+}
+const since = (episode: CallEpisodeSummary, locale?: "en" | "es-ES") =>
+  endedSince(
+    ledger.database,
+    { sessionId: MAC, episodeId: episode.episodeId, endedAt: episode.endedAt },
+    locale,
+  );
+
+test("work that ended after its call is known, with how it ended, and other work is not", () => {
+  accept("map", "Print the map");
+  complete("map", "Printed.");
+  accept("kayak", "Book the kayak");
+  accept("ferry", "Find a ferry");
+  accept("tent", "Air the tent");
+  accept("lamp", "Buy a lamp");
+  const { episode } = recap(["Book the kayak (accepted)"], ["map", "kayak", "ferry", "title:tent"]);
+  expect(since(episode)).toEqual([]);
+
+  minutes(5);
+  append(ledger, MAC, {
+    type: "TaskFailed",
+    payload: { code: "none", message: "No ferry.", retryable: false },
+    taskId: "ferry",
+  });
+  minutes(5);
+  complete("kayak", "The kayak is taken.");
+  complete("lamp", "Bought.");
+  append(ledger, MAC, { type: "TaskCancelled", payload: {}, taskId: "tent" });
+  expect(since(episode)).toEqual([
+    "Find a ferry (failed)",
+    "Book the kayak (completed)",
+    "Air the tent (cancelled)",
+  ]);
+  expect(endedSentence(since(episode, "es-ES"), "es-ES")).toBe(
+    " Terminado después de esa llamada: Find a ferry (fallida); Book the kayak (completada); Air the tent (cancelada).",
+  );
+});
+
+test("a task that is kept out later gives no title, only how it ended", () => {
+  accept("kayak", "Book the kayak");
+  const { episode } = recap([], ["title:kayak"]);
+  minutes(5);
+  complete("kayak", "Done.");
+  recordTaskSources(ledger.database, MAC, "kayak", "kept-out");
+  expect(since(episode)).toEqual(["a task (completed)"]);
+});
+
+test("every place that tells a recap says what ended since", async () => {
+  accept("kayak", "Book the kayak");
+  const { episode, pointer } = recap(["Book the kayak (accepted)"], ["kayak"]);
+  const index = () =>
+    renderLivePointerIndex(ledger.contextPointers.listPointers(MAC), {
+      viewerSessionId: MAC,
+      endedSince: (told) => endedSentence(ledger.contextPointers.endedSince(told)),
+    });
+  const briefing = () =>
+    new LiveContextBriefingBuilder({
+      listRecentEpisodes: () => [episode],
+      recapPointer: () => pointer,
+      endedSince: (told, locale) => since(told, locale === "es-ES" ? locale : "en"),
+    }).prepareOwnerBriefing({ sessionId: MAC });
+  const before = index();
+  expect((await briefing()).greetingHint).toContain(
+    "Unfinished thread from then: Book the kayak (accepted).",
+  );
+
+  minutes(60);
+  complete("kayak", "The kayak is taken on Sunday.");
+  recordTaskSources(ledger.database, MAC, "kayak", []);
+  const ENDED = "Ended after that call: Book the kayak (completed).";
+
+  const { greetingHint, instructionsBlock } = await briefing();
+  expect(greetingHint).toContain(`Open when it ended: Book the kayak (accepted). ${ENDED}`);
+  expect(instructionsBlock).toContain(`Open loops: Book the kayak (accepted). ${ENDED}`);
+
+  expect(index().text).toContain(ENDED);
+  // The end of a task is told by itself, so the line does not count as changed.
+  const hashOf = ({ snapshot }: ReturnType<typeof index>) =>
+    snapshot.entries.get(pointer.pointerId)!.contentHash;
+  expect(hashOf(index())).toBe(hashOf(before));
+
+  const { hits } = fastPeekPointers({
+    store: ledger.contextPointers,
+    parentSessionId: MAC,
+    utterance: "What about the kayak?",
+  });
+  expect(hits.map(({ excerpt }) => excerpt)).toEqual([expect.stringContaining(ENDED)]);
+
+  for (const session of [MAC, "other"]) {
+    const found = JSON.stringify(await pointerTools(ledger, session).search("kayak"));
+    expect(found).toContain('"endedAfterCall":["Book the kayak (completed)"]');
+    const opened = JSON.stringify(await pointerTools(ledger, session).peek(pointer.pointerId));
+    expect(opened).toContain(ENDED);
+    expect(opened).toContain("[completed] The kayak is taken on Sunday.");
+  }
+});

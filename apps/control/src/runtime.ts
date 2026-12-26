@@ -129,6 +129,7 @@ import {
   type CallEpisodeTaskInput,
   type CallEpisodeTurnInput,
   type EpisodeRefinerBrain,
+  endedSentence,
 } from "./call-episodes.ts";
 import {
   fastPeekPointers,
@@ -395,6 +396,7 @@ import {
   reviewBrainTask,
   type NativeReviewPaths,
 } from "./learning/native-review.ts";
+import { endedSince } from "./ended-work.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import {
   PhoneAuthThrottle,
@@ -2520,6 +2522,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...opts,
         isShown: (episode) => ledger.conversation.showsRecap(sessionId, episode),
       }),
+    endedSince: ({ voiceSessionId: sessionId, episodeId, endedAt }, locale) =>
+      endedSince(ledger.database, { sessionId, episodeId, endedAt }, locale),
     recapPointer,
     // It was read a while ago, and may have been removed since.
     isEpisodeShown: (sessionId, episode) =>
@@ -11401,8 +11405,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ledger.operatorGeneration(call.voiceSessionId)!.threadGeneration,
       );
       const recent = ledger.contextPointers.listPointers(call.voiceSessionId);
+      const locale = sessionLocale(call.voiceSessionId);
       const index = renderLivePointerIndex(recent, {
-        locale: sessionLocale(call.voiceSessionId),
+        locale,
+        endedSince: (pointer) =>
+          endedSentence(ledger.contextPointers.endedSince(pointer, locale), locale),
         viewerSessionId: call.voiceSessionId,
       });
       const delta =

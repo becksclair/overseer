@@ -554,10 +554,18 @@ export const describeEpisodeCall = (
     ...(episode.registerArc !== "friendly" ? [formatEpisodeTone(episode.registerArc, locale)] : []),
   ].join(", ");
 
+/** What ended of the work of a call after it, as a sentence that follows its recap. */
+export const endedSentence = (ended: readonly string[], locale: VoiceLocale = "en"): string =>
+  ended.length > 0
+    ? ` ${locale === "es-ES" ? "Terminado después de esa llamada" : "Ended after that call"}: ${ended.join("; ")}.`
+    : "";
+
 export function formatEpisodesForBriefing(
   episodes: readonly CallEpisodeSummary[],
   nowMs = Date.now(),
   locale: VoiceLocale = "en",
+  /** What ended of the work of a call after it. */
+  endedSince?: (episode: CallEpisodeSummary) => readonly string[],
 ): string[] {
   const lines: string[] = [];
   for (const episode of episodes) {
@@ -565,7 +573,8 @@ export function formatEpisodesForBriefing(
     const loopLabel = locale === "es-ES" ? "Hilos abiertos" : "Open loops";
     const loopText =
       episode.openLoops.length > 0 ? ` ${loopLabel}: ${episode.openLoops.join("; ")}.` : "";
-    lines.push(`- ${call}: ${episode.summary}${loopText}`);
+    const ended = endedSentence(endedSince?.(episode) ?? [], locale);
+    lines.push(`- ${call}: ${episode.summary}${loopText}${ended}`);
   }
   return lines;
 }

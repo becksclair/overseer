@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { LateBackground } from "@overseer/operator-contract";
 import { areNamed, asCarried, joinSources, voiceTurnLeg, type Sources } from "@overseer/protocol";
 import { z } from "zod";
+import { endedSentence } from "./call-episodes.ts";
 import { readCleared } from "./call-limits.ts";
 import {
   ContextPointerStore,
@@ -560,8 +561,10 @@ const readLegs = (database: Database, conversationId: string): Leg[] =>
     `)
     .all(conversationId);
 
-const wordsOf = ({ trust, summary }: ContextPointer) =>
-  isUntrustedPointerTrust(trust) ? scrubPointerText(summary) : scrubOwnerPointerText(summary);
+const wordsOf = ({ trust, summary }: ContextPointer, endedAfterCall: readonly string[]) =>
+  (isUntrustedPointerTrust(trust) ? scrubPointerText : scrubOwnerPointerText)(
+    summary + endedSentence(endedAfterCall),
+  );
 
 /** The recaps of the calls in a stretch of time, newest first, with one more than are told. */
 function recapsIn(database: Database, readerId: string, { from, to }: Stretch) {
@@ -583,7 +586,7 @@ function recapsIn(database: Database, readerId: string, { from, to }: Stretch) {
       // What it draws on outside is named beside it and counts as `background` for the thread.
       const isGiven =
         isNamedRecap(pointer) || (pointer.trust === "owner_memory" && areNamed(sources));
-      return { pointer, at, sources, isGiven };
+      return { pointer, at, sources, isGiven, endedAfterCall: store.endedSince(pointer) };
     });
 }
 
@@ -690,8 +693,8 @@ export function readSaidElsewhere(
           ...recaps
             .slice(0, MAX_RECAPS)
             .map(
-              ({ pointer, at, isGiven }) =>
-                `- ${pointer.pointerId}, ${clock.day(at)}, ${clock.time(at)}${isGiven ? `${recapOrigin(pointer)}: ${wordsOf(pointer).replaceAll(/-{3,}/gu, "-")}` : " (open it to read its recap)"}`,
+              ({ pointer, at, isGiven, endedAfterCall }) =>
+                `- ${pointer.pointerId}, ${clock.day(at)}, ${clock.time(at)}${isGiven ? `${recapOrigin(pointer)}: ${wordsOf(pointer, endedAfterCall).replaceAll(/-{3,}/gu, "-")}` : " (open it to read its recap)"}`,
             ),
           ...(recaps.length > MAX_RECAPS
             ? [`- ${recaps.length - MAX_RECAPS} more, which search_pointers finds.`]
