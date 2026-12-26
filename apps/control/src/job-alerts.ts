@@ -103,8 +103,8 @@ type JobAlertsOptions = {
   leftForCall: (sessionId: string, note: string) => string;
   /** What her answer cannot have told, for her to write to the owner. Without it they get it raw. */
   tell?: (work: EndedWork) => void;
-  /** Whether the owner is on any call, where they are not written to. */
-  ownerOnCall?: () => boolean;
+  /** Whether the owner is on a call that cannot be told of this. They are not written to then. */
+  isOutOfReach?: (work: EndedWork) => boolean;
   /** Where an inbox item has its outcome from. Left out if no model may read it. */
   itemSources?: (item: PhoneInboxItem) => Sources | undefined;
   /** Whether a watch has told the owner that the work of an inbox item ended. */
@@ -163,7 +163,10 @@ export class JobAlerts {
     this.changed(sessionId, itemAlert(dedupeKey));
   }
 
-  /** The owner is on a call now, for as long as they like. What waits in the inbox alerts them. */
+  /**
+   * The owner is on a call now, for as long as they like. What waits in the inbox is told there or
+   * alerts them.
+   */
   callStarted(): void {
     const sessions = this.#database
       .query<{ session_id: string }, [string]>(
@@ -369,21 +372,26 @@ export class JobAlerts {
     // The chat does not show what came in after her answer. After a Reset no model may read it.
     if (!later.length || !this.options.tell || this.#isCleared(row)) return settle(save);
     const isReadable = later.every(({ sources }) => sources !== "kept-out");
+    const about = this.#request(row);
+    // Her answer is in the chat already. Why a job stopped or failed she may not have been told.
+    const outcome = [hasFailed && wholeReply(answer, forVoice), ...later.map(({ text }) => text)]
+      .filter(Boolean)
+      .join("\n\n");
+    const stillOpen = waiting.length
+      ? "Another part of it waits for the owner to answer a card."
+      : undefined;
     this.options.tell({
       id: key,
       sessionId,
-      about: this.#request(row),
+      taskId,
+      about,
       status,
-      ...(waiting.length && {
-        stillOpen: "Another part of it waits for the owner to answer a card.",
-      }),
+      outcome,
+      forCall: [`${about}: ${outcome}`, stillOpen].filter(Boolean).join("\n\n"),
+      ...(stillOpen && { stillOpen }),
       ...(later.some((result) => result.said === "partly") && {
         heardBefore: "They may have heard some of this on a call already, but perhaps not all.",
       }),
-      // Her answer is in the chat already. Why a job stopped or failed she may not have been told.
-      outcome: [hasFailed && wholeReply(answer, forVoice), ...later.map(({ text }) => text)]
-        .filter(Boolean)
-        .join("\n\n"),
       ...(isReadable && { sources: joinSources(later.map(({ sources }) => sources)) }),
       isUntold: () => {
         const now = readWorkers();
@@ -429,28 +437,33 @@ export class JobAlerts {
     const isTold = () => this.options.isToldByWatch?.(dedupeKey) === true;
     // That told them only how it ended, so what came of it stays for them to read.
     if (isTold()) return settle("inbox");
-    if (!tell || this.#isCleared(row) || this.options.ownerOnCall?.()) return settle("alert");
+    if (!tell || this.#isCleared(row)) return settle("alert");
 
     const { summary, title, openItems = [] } = item;
     const errand = item.errandId ? store.getErrand(item.errandId) : undefined;
     const sources = this.options.itemSources?.(item);
-    tell({
+    const outcome = [
+      errand && title,
+      summary,
+      ...openItems.filter((open) => !summary.includes(open)).map((open) => `Still open: ${open}`),
+    ]
+      .filter(Boolean)
+      .join("\n");
+    const work: EndedWork = {
       id: key,
       sessionId,
       about: errand?.goal ?? title,
       status: item.job?.status ?? statusOf(errand),
-      outcome: [
-        errand && title,
-        summary,
-        ...openItems.filter((open) => !summary.includes(open)).map((open) => `Still open: ${open}`),
-      ]
-        .filter(Boolean)
-        .join("\n"),
+      outcome,
+      // Nobody recorded what the goal of an errand was written from.
+      forCall: errand ? outcome : `${title}: ${outcome}`,
       ...(sources && sources !== "kept-out" && { sources }),
       isUntold: () =>
         this.#isOpen(row) && store.unreadInboxItem(dedupeKey)?.summary === summary && !isTold(),
       settle,
-    });
+    };
+    if (this.options.isOutOfReach?.(work)) return settle("alert");
+    tell(work);
   }
 
   /** The post is in the inbox. Unless the owner has it in front of them, it alerts them as well. */

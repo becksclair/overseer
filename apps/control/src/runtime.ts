@@ -374,7 +374,7 @@ import {
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
-import { type MayWrite, OwnPosts } from "./own-posts.ts";
+import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
 import { codingEnd, codingThreadOf, isEndToldByWatch } from "./worker-jobs.ts";
 import {
   type ResultItem,
@@ -387,7 +387,7 @@ import {
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
-import { helperNameSources, isVisualTask, openWork } from "./open-work.ts";
+import { helperNameSources, isVisualTask, mayName, openWork } from "./open-work.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { DaemonToolTrigger } from "./daemon-tool-policy.ts";
@@ -2355,6 +2355,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     spoken: ContextSources;
     /** The watch events that this call was given to tell. A new connection of it takes them along. */
     watchNews: Set<string>;
+    /** By its ID, the outcome of work elsewhere that she is to tell there, and whether she has it. */
+    endedWork: Map<string, { outcome: string; isGiven: boolean }>;
     lastKnownRegister?: "friendly" | "flirting" | "task" | "upset";
     endingReason?: string;
     sessionChannel?: SessionChannel;
@@ -5744,6 +5746,86 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const isOwnerOnCall = () => callSessions().some((id) => isOwnersSession(id) && isCallUp(id));
 
+  /** Whether the owner may hear on a call of this session how work ended, perhaps of another one. */
+  const mayKnowEnded = (id: string, work: EndedWork): boolean => {
+    const { sessionId, sources } = work;
+    const isElsewhere = id !== sessionId;
+    if (!mayHearOfWatches(id) || service.onFullLinePhone(id)) return false;
+    if (isElsewhere && !(isOwnersPart(id) && isOwnersPart(sessionId))) return false;
+    if (!sources || !areNamed(sources)) return false;
+    if (!work.taskId) return true;
+    const ended = ledger.taskOutcome(sessionId, work.taskId);
+    const request = ended && ledger.taskDispatchForCommand(ended.commandId);
+    if (!areNamed(recordedSources(ledger.database, sessionId, work.taskId))) return false;
+    return !!request && mayName({ service }, sessionId, request, isElsewhere);
+  };
+  /** The calls that can be told of it, now or once they are up. In standby she says nothing. */
+  const callsFor = (work: EndedWork) =>
+    callSessions().filter(
+      (id) =>
+        isCallUp(id) &&
+        !!options.openAiRealtime?.enqueueIdleNudge &&
+        !(
+          options.openAiRealtime.callStateSnapshot?.(id)?.standby ??
+          openAiConnections.get(id)?.standby
+        ) &&
+        !options.openAiRealtime?.isAnalysisMode?.(id) &&
+        mayKnowEnded(id, work),
+    );
+  /**
+   * Gives a call of the owner how work ended, for her to say in a pause, and follows it until they
+   * have heard it. Returns whether a call has been given it.
+   */
+  function tellCall(work: EndedWork, onGiven: () => void, heard: () => void): boolean {
+    const { id: workId, outcome, forCall, sources = "unknown" } = work;
+    const request = work.taskId && { sessionId: work.sessionId, taskId: work.taskId };
+    const calls = callsFor(work);
+    const knownOn = (id: string) => {
+      const known = openAiConnections.get(id)?.endedWork.get(workId);
+      return known?.outcome === outcome ? known : undefined;
+    };
+    const waiting = calls.flatMap((id) => knownOn(id) ?? []);
+    if (waiting.length) return waiting.some(({ isGiven }) => isGiven);
+    for (const id of calls) {
+      const connection = openAiConnections.get(id);
+      if (connection?.state !== "ready") continue;
+      const known = { outcome, isGiven: false };
+      const isPending = () => work.isUntold() && mayKnowEnded(id, work);
+      const isQueued = nudgeOwner(id, connection, {
+        key: `ended:${workId}`,
+        sources,
+        restsOn: request ? cardWork(request, id) : NOTHING,
+        content: () => (knownOn(id) === known && isPending() ? forCall : ""),
+        onSent() {
+          known.isGiven = true;
+          onGiven();
+          const { providerSessionId } = openAiConnections.get(id) ?? connection;
+          options.openAiRealtime?.followResult?.(
+            { voiceSessionId: id, providerSessionId },
+            {
+              id: `ended:${workId}`,
+              about: forCall,
+              sources,
+              request: request && work.about,
+              states: [],
+              isPending,
+              onHeard: () => {},
+              onTold: heard,
+            },
+          );
+        },
+        // It waits like before, and can be given again.
+        onDropped() {
+          if (knownOn(id) === known) connection.endedWork.delete(workId);
+        },
+      });
+      if (!isQueued) continue;
+      connection.endedWork.set(workId, known);
+      return false;
+    }
+    return false;
+  }
+
   const jobAlerts = new JobAlerts({
     ledger,
     judge: options.judgeJob
@@ -5761,7 +5843,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         : { running: false, waiting: [], finished: [] };
     },
     tell: (work) => ownPosts.offer(work),
-    ownerOnCall: isOwnerOnCall,
+    isOutOfReach: (work) => isOwnerOnCall() && callsFor(work).length === 0,
     itemSources: ({ errandId, dedupeKey, sessionId }) => {
       if (errandId) return from("phone");
       const threadId = codingThreadOf(ledger.database, dedupeKey);
@@ -5824,6 +5906,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       };
     },
     recheck: (sessionId) => jobAlerts.changed(sessionId),
+    tellCall,
     whenFree: () => drainSoon(),
     onAbort: (abortId, commandId) => void idleAborts.set(idleAbortEventId(abortId), commandId),
     stopWaitMs: options.resetWaitMs ?? 5_000,
@@ -9919,6 +10002,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       privateStartup,
                       spoken: recoveringMediaConnection?.spoken ?? new ContextSources(),
                       watchNews: recoveringMediaConnection?.watchNews ?? new Set(),
+                      endedWork: recoveringMediaConnection?.endedWork ?? new Map(),
                       ...(recoveringMediaConnection?.lastKnownRegister
                         ? { lastKnownRegister: recoveringMediaConnection.lastKnownRegister }
                         : {}),
@@ -9988,6 +10072,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               if (!analysisSwap && !recoveringMediaConnection)
                 recallApprovalCards(sessionId, connection);
+              // What ended elsewhere can be told here now.
+              drainSoon();
               // A card can have come up before the call, or on the connection before this one.
               if (analysisSwap !== "enter") service.retellWaitingCards(sessionId);
               for (const { task, event } of creation.typedEndings ?? [])
@@ -12424,10 +12510,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sources,
       onSent,
       onDropped,
+      // Messages, watched things and errands of the phone line come from outside.
+      restsOn = NOTHING,
     }: {
       content: string | (() => string);
       key?: string;
       sources: Sources;
+      restsOn?: Basis;
       onSent?: () => void;
       onDropped?: () => void;
     },
@@ -12439,8 +12528,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sources,
       onSent,
       onDropped,
-      // Messages, watched things and errands of the phone line come from outside.
-      restsOn: NOTHING,
+      restsOn,
       content() {
         if (closing || !ownsSessionSince(ledger.database, voiceSessionId, ownerEventId)) return;
         return typeof content === "string" ? content : content();

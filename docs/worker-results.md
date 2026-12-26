@@ -312,9 +312,12 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **The owner comes first.** A message, a call, a Reset or the switch ends her turn, and so does a
   request from somebody else who is on the line. What she has not posted stays untold.
 - **During a call.** A call in the conversation of the job is told of a worker's result in the
-  background, and what she did not say there follows after the hang-up. A call on another device is not
-  told. If it is over within the two minutes, she writes then. An errand or a coding job that ends
-  during any call of the owner's alerts them as it is, at once.
+  background, and what she did not say there follows after the hang-up. On a call on another device she
+  is given a worker's result, or how a coding job ended, to say in a pause. It counts as told only once
+  the owner has heard it. If they hang up before that, she writes, and knows that she had it to say.
+  If no pause comes within two minutes, it alerts them as it is. So does a coding job, at once, if no
+  call can be told: in standby, on the phone line, or if the outcome or its request may not be known
+  there. An errand that ends during any call of the owner's still alerts them as it is.
 - **It never tries forever.** If her turn fails, takes longer than two minutes or ends without a
   decision, or if three of her messages are refused, the owner gets the outcome as it is, with an
   alert. `own_post.failed` in the diagnostics log has the reason. The same happens if the switch is
