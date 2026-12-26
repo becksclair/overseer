@@ -4,6 +4,7 @@ import type { OperatorContract, OperatorModelSelection } from "@overseer/operato
 import { parseEventEnvelope, type BtwAskResponse, type EventEnvelope } from "@overseer/protocol";
 import { readCleared } from "./call-limits.ts";
 import { isHiddenReply, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import { inSpokenOrder } from "./spoken-order.ts";
 
 export type BtwBrainFactory = Pick<BrainOperatorManager, "createEphemeral" | "discard">;
 
@@ -148,15 +149,20 @@ export function readBtwContextSnapshot(
     .iterate(sessionId, contextStartSequence);
 
   const cleared = readCleared(database, sessionId, currentCallId);
+  const events = function* () {
+    for (const row of rows) {
+      let event: EventEnvelope;
+      try {
+        event = parseEventEnvelope(JSON.parse(row.envelope_json));
+      } catch {
+        continue;
+      }
+      yield event;
+    }
+  };
   const newestFirst: BtwContextMessage[] = [];
   let read = 0;
-  for (const row of rows) {
-    let parsed: EventEnvelope;
-    try {
-      parsed = parseEventEnvelope(JSON.parse(row.envelope_json));
-    } catch {
-      continue;
-    }
+  for (const parsed of inSpokenOrder(database, sessionId, events())) {
     if (parsed.ingestionPolicy === "exclude" || cleared.hides(parsed)) continue;
     if (++read > limit) break;
     if (parsed.type === "UserTurnFinal") {

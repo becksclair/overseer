@@ -2282,8 +2282,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       setLimit(() => clearTurn(ledger.database, voiceSessionId, providerSessionId, turnId));
     },
     turnsSettled: ({ voiceSessionId }) => options.hindsight?.spoke(voiceSessionId),
-    lastWords({ voiceSessionId }, settled) {
-      if (!closing) awaitLastWords(voiceSessionId, settled);
+    lastWords({ voiceSessionId, providerSessionId }, settled) {
+      if (!closing) awaitLastWords(voiceSessionId, providerSessionId, settled);
     },
   });
   const callConnectLatency = new CallConnectLatencyStore();
@@ -3042,16 +3042,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     connection.offer = undefined;
     connection.offerRevision = (connection.offerRevision ?? 0) + 1;
   };
-  /** Calls that ended while it was still open whether their last words belong in the conversation. */
-  const lastWords = new Map<string, Set<Promise<void>>>();
-  const awaitLastWords = (sessionId: string, settled: Promise<void>) => {
-    const outstanding = lastWords.get(sessionId) ?? new Set();
+  /**
+   * Calls that ended while it was still open whether their last words belong in the conversation,
+   * each with the leg that was up. Some words are recorded only then, when another call can be up.
+   */
+  const lastWords = new Map<string, Map<Promise<void>, string>>();
+  const awaitLastWords = (sessionId: string, leg: string, settled: Promise<void>) => {
+    const outstanding = lastWords.get(sessionId) ?? new Map<Promise<void>, string>();
     const done = settled.finally(() => {
       outstanding.delete(done);
       if (outstanding.size === 0) lastWords.delete(sessionId);
       options.hindsight?.spoke(sessionId);
     });
-    outstanding.add(done);
+    outstanding.set(done, leg);
     lastWords.set(sessionId, outstanding);
   };
   /** The call a session is on, for as long as its turns can change or more can follow. */
@@ -4139,6 +4142,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     slot.endTask(task, settle);
   };
 
+  /**
+   * The phone line names a session for each call. If one ever took the session of an app call, the
+   * gate of the caller would hear what is still to come of the owner's words there.
+   */
+  const assertNoAppCall = (sessionId: string) => {
+    const connection = openAiConnections.get(sessionId);
+    if (connection?.sessionChannel !== "standard" || phoneTrustSessions.has(sessionId)) return;
+    if (connection.state !== "closed" || lastWords.has(sessionId))
+      throw new Error("An app call on this session is not over yet");
+  };
+
   const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
     // A session starts and resumes without T3; its thread is created on first use.
     if (session.mode === "resume") {
@@ -4148,6 +4162,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         throw new Error(`Recorded settings and persona snapshot disagree for ${session.sessionId}`);
     }
     if (session.sessionChannel === "phone_call") {
+      assertNoAppCall(session.sessionId);
       const meta: PhoneCallBootstrapMeta = {
         ...(session.nativeCall && { nativeCall: session.nativeCall }),
         ...(session.callerNumber !== undefined ? { callerNumber: session.callerNumber } : {}),
@@ -4855,7 +4870,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         options.onError?.(error);
         briefSettled(sessionId, connection);
       });
-      awaitLastWords(sessionId, recorded);
+      awaitLastWords(sessionId, connection.providerSessionId, recorded);
     } else {
       record();
       options.hindsight?.spoke(sessionId);
@@ -7755,7 +7770,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             };
             // What she said as the calls before dropped may be about to join the history this one gets.
             const words = analysisSwap ? undefined : lastWords.get(sessionId);
-            if (words) await Promise.race([Promise.all(words), Bun.sleep(LAST_WORDS_WAIT_MS)]);
+            if (words)
+              await Promise.race([Promise.all(words.keys()), Bun.sleep(LAST_WORDS_WAIT_MS)]);
             const previous = creatingOpenAiCalls.get(sessionId);
             if (
               (previous?.owner.voiceCallId &&
@@ -7796,6 +7812,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               : sessionChannel === "phone_call" || configuredPhoneCall
                 ? "phone_call"
                 : "standard";
+            if (resolvedSessionChannel === "phone_call") assertNoAppCall(sessionId);
             const callDevice = existingConnection
               ? existingConnection.callDevice
               : voiceCallId
@@ -12863,7 +12880,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const connection = openAiConnections.get(turn.voiceSessionId);
     const label = () => {
       const { sources = "unknown" } = turn;
-      connection?.spoken.add(sources);
+      // Late words of an earlier call are no part of the one that is up.
+      if (connection?.providerSessionIds?.has(turn.providerSessionId))
+        connection.spoken.add(sources);
       recordSources(ledger.database, turn.voiceSessionId, turnId, sources);
       // A recap written before this was known must not go on repeating it.
       if (ledger.conversation.id && !Array.isArray(sources))
@@ -12879,7 +12898,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.hindsight?.spoke(turn.voiceSessionId);
       return;
     }
-    if (!connection || connection.providerSessionId !== turn.providerSessionId) return;
+    const legs = [
+      connection?.providerSessionId,
+      ...(lastWords.get(turn.voiceSessionId)?.values() ?? []),
+    ];
+    if (!connection || !legs.includes(turn.providerSessionId)) return;
     // Without its label the turn is taken for one that may hold a secret, so nobody hears of it
     // before both are saved.
     const event = inOneTransaction(ledger.database, () => {

@@ -1,3 +1,4 @@
+import { inSpokenOrder } from "./spoken-order.ts";
 import { StandingInstructionStore } from "./standing-instructions.ts";
 import { operatorTargetSchema, type OperatorTarget } from "@overseer/operator-contract";
 import { Database } from "bun:sqlite";
@@ -543,6 +544,9 @@ type ContextSnapshotRow = {
   snapshot_json: string;
 };
 type DialogueSnapshotRow = { envelope_json: string };
+type Turn = Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }>;
+const isTurn = (event: EventEnvelope): event is Turn =>
+  event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal";
 type TaskSnapshotRow = {
   task_id: string;
   latest_sequence: number;
@@ -7827,9 +7831,6 @@ export class Ledger {
       capturedThroughSequence,
       TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
       readCleared(this.database, sessionId, isSpoken ? callId : undefined),
-    ).filter(
-      (event): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
-        event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal",
     );
     const eligibleCount = this.database
       .query<{ count: number }, [string, number, number]>(`
@@ -7853,7 +7854,7 @@ export class Ledger {
   /** What the picked turns, newest first, may give to the call that asked, as things stand now. */
   private readTailInside(
     sessionId: string,
-    turns: readonly Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }>[],
+    turns: readonly Turn[],
     { older, callId }: TailPick,
   ): TaskSteerTranscriptTail {
     const hidden = new Set(
@@ -7911,20 +7912,15 @@ export class Ledger {
     );
     const turns = this.database
       .query<{ envelope_json: string }, [string, string]>(`
-        SELECT envelope_json FROM session_events
-        WHERE session_id = ? AND event_id IN (SELECT value FROM json_each(?))
-          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
-        ORDER BY sequence DESC
+        SELECT envelope_json FROM json_each(?2) picked
+        JOIN session_events ON session_id = ?1 AND event_id = picked.value
+        WHERE COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
+        ORDER BY picked.key
       `)
       .all(task.sessionId, JSON.stringify(from.turns))
       .map(({ envelope_json }) => parseEventEnvelope(JSON.parse(envelope_json)))
-      .filter(
-        (
-          event,
-        ): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
-          (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
-          !cleared.hides(event),
-      );
+      .filter(isTurn)
+      .filter((event) => !cleared.hides(event));
     return this.readTailInside(task.sessionId, turns, from);
   }
 
@@ -7970,10 +7966,7 @@ export class Ledger {
       // What is left may still hold what a camera or a screen showed.
       if (later) {
         for (const { eventId, payload } of dialogueRows) {
-          if (
-            "text" in payload &&
-            isHiddenReply(this.database, request.voiceSessionId, eventId, later.callId)
-          ) {
+          if (isHiddenReply(this.database, request.voiceSessionId, eventId, later.callId)) {
             payload.text = REPLY_NOT_SHOWN;
           }
         }
@@ -8153,56 +8146,70 @@ export class Ledger {
     return { session, boundary: row.context_start_sequence };
   }
 
-  /** The newest turns that are part of the conversation after one event and up to another. */
+  /**
+   * The turns that are part of the conversation after one event and up to another, the one said last
+   * first.
+   */
+  private *turnsInside(sessionId: string, after: number, through: number, cleared?: Cleared) {
+    const rows = this.database
+      .query<DialogueSnapshotRow, [string, number, number]>(`
+        SELECT envelope_json FROM session_events
+        WHERE session_id = ? AND sequence > ? AND sequence <= ?
+          AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
+        ORDER BY sequence DESC
+      `)
+      .iterate(sessionId, after, through);
+    const events = function* () {
+      for (const row of rows) yield parseEventEnvelope(JSON.parse(row.envelope_json));
+    };
+    for (const event of inSpokenOrder(this.database, sessionId, events()))
+      if (isTurn(event) && !cleared?.hides(event)) yield event;
+  }
+
+  /** The newest of them. */
   private newestTurnsInside(
     sessionId: string,
     after: number,
     through: number,
     limit: number,
     cleared?: Cleared,
-    types = "'UserTurnFinal', 'AssistantTurnFinal'",
-  ): EventEnvelope[] {
-    const newestFirst: EventEnvelope[] = [];
-    for (const row of this.database
-      .query<DialogueSnapshotRow, [string, number, number]>(`
-        SELECT envelope_json FROM session_events
-        WHERE session_id = ? AND sequence > ? AND sequence <= ? AND event_type IN (${types})
-          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
-        ORDER BY sequence DESC
-      `)
-      .iterate(sessionId, after, through)) {
-      const event = parseEventEnvelope(JSON.parse(row.envelope_json));
-      if (cleared?.hides(event)) continue;
-      if (newestFirst.push(event) >= limit) break;
-    }
+  ): Turn[] {
+    const newestFirst: Turn[] = [];
+    for (const turn of this.turnsInside(sessionId, after, through, cleared))
+      if (newestFirst.push(turn) >= limit) break;
     return newestFirst;
   }
 
-  /** The latest turn of the caller's that is part of the conversation between two events. */
-  private userTurnBetween(sessionId: string, after: number, before: number, cleared?: Cleared) {
-    const user = "'UserTurnFinal'";
-    const [event] = this.newestTurnsInside(sessionId, after, before - 1, 1, cleared, user);
-    return event?.type === "UserTurnFinal" ? event : undefined;
+  /** The latest turn of the caller's before one of the turns up to another event. */
+  private userTurnBefore(
+    turn: number,
+    sessionId: string,
+    after: number,
+    through: number,
+    cleared?: Cleared,
+  ): Turn | undefined {
+    let isBefore = false;
+    for (const event of this.turnsInside(sessionId, after, through, cleared)) {
+      if (isBefore && event.type === "UserTurnFinal") return event;
+      isBefore ||= event.sequence === turn;
+    }
   }
 
   private buildContextSnapshot(
     request: ContextSnapshotRequest,
     boundary: number,
     capturedThroughSequence: number,
-    dialogueEvents: EventEnvelope[],
+    dialogueEvents: Turn[],
     dialogueCount: number,
     taskRows: TaskSnapshotRow[],
     taskCount: number,
     cleared?: Cleared,
   ): ContextSnapshot {
-    const dialogueCandidates = dialogueEvents.filter(
-      (event): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
-        event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal",
-    );
     const dialogue: ContextSnapshot["dialogue"] = [];
     let dialogueBytes = 0;
     const shortened = new Set<ContextSnapshot["dialogue"][number]>();
-    for (const event of dialogueCandidates.slice(0, CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems)) {
+    for (const event of dialogueEvents.slice(0, CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems)) {
       const remaining = CONTEXT_SNAPSHOT_LIMITS.dialogue.maxUtf8Bytes - dialogueBytes;
       if (remaining <= 0) break;
       const text = truncateUtf8(event.payload.text, remaining);
@@ -8221,7 +8228,13 @@ export class Ledger {
     const oldest = dialogue.at(-1);
     const question =
       oldest?.role === "assistant" &&
-      this.userTurnBetween(request.voiceSessionId, boundary, oldest.sequence, cleared);
+      this.userTurnBefore(
+        oldest.sequence,
+        request.voiceSessionId,
+        boundary,
+        capturedThroughSequence,
+        cleared,
+      );
     if (question) {
       const { maxItems, maxUtf8Bytes } = CONTEXT_SNAPSHOT_LIMITS.dialogue;
       const oldestUser = dialogue.findLastIndex(({ role }) => role === "user");
