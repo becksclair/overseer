@@ -1570,7 +1570,13 @@ export class PluginApprovals {
               session,
               (this.#cards.get(session) ?? []).filter((card) => card !== shown),
             );
-            const closed = { threadGeneration, state: result, since: Date.now(), upAt: since };
+            const closed: ClosedCard = {
+              // The conversation can have gone on in another thread while it waited.
+              threadGeneration: shown.threadGeneration,
+              state: result,
+              since: Date.now(),
+              upAt: since,
+            };
             this.#closed.set(session, [...(this.#closed.get(session) ?? []), closed]);
           }
           resolve(result);

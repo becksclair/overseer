@@ -144,7 +144,7 @@ export type PurchaseAnswer =
   | { kind: "denied"; reason: string };
 
 const UNSURE =
-  "If you cannot tell whether the order went through, for example because the page hangs, do not click again, reload or go back into the payment. Say so, and what you saw.";
+  "If you cannot tell whether the order went through, for example because the page hangs, do not click again, reload or go back into the payment: each of these can buy it a second time. The shop's own list of orders may tell, and you can look there yourself without asking. Only read it, and open it so that the payment page stays as it is, for example in another tab. An order that is listed was placed, and the list may say how it stands. One that is missing may still have gone through, because a shop can be slow to list it. You can look again later if you have a way to, but however long it stays missing, that does not show that it failed or that nothing was charged: only the shop or the card's own statement can. Buying again needs a new approval. If the list needs a sign-in that you do not have, say so. Report what you saw and what is still open.";
 const APPROVED = `The owner approved exactly this, for one click. The answer can have taken a while, so look at the page again first. If the shop, the items and the total are still the same, make that click once. If anything differs, do not click and ask again. Afterwards, look for the confirmation. ${UNSURE} This approval is used up with that click. It also ends with this request and if Overseer restarts.`;
 const handed = (
   shown: string,

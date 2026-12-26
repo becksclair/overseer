@@ -606,6 +606,7 @@ describe("what she promised earlier and nobody has begun", () => {
       { name: "delegate_to_operator", instruction: "Check my mail." },
     ]);
     expect(c.calls[0]).not.toHaveProperty("promised");
+    expect(c.calls[0]!.said).toHaveLength(1);
   });
 });
 

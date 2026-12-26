@@ -53,6 +53,7 @@ if (import.meta.main) {
     let given: Answer[] = [];
     const judge = createHeardJudge({
       apiKey,
+      today: () => "Monday, June 8, 2026",
       onUsage: meter.observe,
       onError: (error) => {
         failed++;

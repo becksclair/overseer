@@ -1058,17 +1058,27 @@ test("standing rules reconcile against a fresh list and notify open clients with
   expect(gate.ledger.standingInstructions.list()).toMatchObject([
     { id: original!.id, revision: 2, text: change.text },
   ]);
+  expect(await invoke(next, name, { text: "Use Celsius." })).toMatchObject({ saved: true });
   const concurrent = gate.tools(scope);
   await invoke(concurrent, list, {});
-  expect(await invoke(next, name, { text: "Use Celsius." })).toMatchObject({ saved: true });
-  const { id } = gate.ledger.standingInstructions.list().find((rule) => rule.id !== change.id)!;
-  const edit = { id, revision: 1, text: "Use Fahrenheit." };
-  expect(await invoke(concurrent, "update_standing_instruction", edit)).toMatchObject({
-    kind: "denied",
-    reason: expect.stringContaining("list_standing_instructions"),
-  });
-  await until(() => phone.messages.filter(notify).length === 3);
-  expect(gate.ledger.standingInstructions.list()).toHaveLength(2);
+  expect(await invoke(next, name, { text: "Use a 24-hour clock." })).toMatchObject({ saved: true });
+  const before = gate.ledger.standingInstructions.list();
+  const [, seen, unseen] = before;
+  // A rule was added since that list, so it does not even change one that is still as it was there.
+  for (const rule of [seen!, unseen!])
+    expect(
+      await invoke(concurrent, "update_standing_instruction", {
+        id: rule.id,
+        revision: 1,
+        text: "Use Fahrenheit.",
+      }),
+    ).toMatchObject({
+      kind: "denied",
+      reason: expect.stringContaining("list_standing_instructions"),
+    });
+  await until(() => phone.messages.filter(notify).length === 4);
+  expect(before).toHaveLength(3);
+  expect(gate.ledger.standingInstructions.list()).toEqual(before);
 });
 
 test("owner voice and typed tools share Settings, with no writes on wakes, replay or untrusted turns", async () => {
@@ -1162,12 +1172,12 @@ function ownWordsJudge() {
 /** The runtime puts a typed request on the record, and none runs here. */
 const asked = (
   { ledger }: Awaited<ReturnType<typeof startGate>>,
-  { sessionId }: { sessionId: string },
+  { sessionId, taskId }: Pick<DaemonToolScope, "sessionId" | "taskId">,
   text: string,
 ) =>
   append(ledger, sessionId, {
     type: "TaskAccepted",
-    taskId: "typed",
+    taskId,
     payload: { title: "Fixture", submission: { text, attachments: [] } },
   });
 const HERON = "When you order coffee, order the Heron.";
@@ -1184,8 +1194,9 @@ test.each([[["background"]], [["batch", "hindsight"]], [["portable-mcp", "transc
     const { id, revision } = store.change({ action: "add", text: HERON }, "assistant")
       .instructions[0]!;
     const words = "I named the wrong coffee. What I want is the Marlin.";
-    const tools = gate.tools(await owner.begin("correct", words));
-    asked(gate, owner, words);
+    const scope = await owner.begin("correct", words);
+    const tools = gate.tools(scope);
+    asked(gate, scope, words);
     const before = gate.effects();
     const change = (name: string, args: object) =>
       tools.invoke(name, args, { toolCallId: name, untrustedSources });
@@ -1216,8 +1227,9 @@ test("words of others change no standing rule, however they put it", async () =>
   const store = gate.ledger.standingInstructions;
   const { id, revision } = store.change({ action: "add", text: HERON }, "assistant")
     .instructions[0]!;
-  const tools = gate.tools(await owner.begin("mail", "What came in the mail?"));
-  asked(gate, owner, "What came in the mail?");
+  const scope = await owner.begin("mail", "What came in the mail?");
+  const tools = gate.tools(scope);
+  asked(gate, scope, "What came in the mail?");
   const before = gate.effects();
   await invoke(tools, "fastmail_search_subjects", {});
   await invoke(tools, "list_standing_instructions", {});
@@ -1240,7 +1252,10 @@ test("words of others change no standing rule, however they put it", async () =>
 test("a change that nobody could check is not made, and she is told so", async () => {
   const gate = await startGate(() => ({ judgeRuleChange: async () => undefined }));
   const owner = await gate.connect("unchecked");
-  const tools = gate.tools(await owner.begin("unchecked", "From now on, order the Marlin."));
+  const words = "From now on, order the Marlin.";
+  const scope = await owner.begin("unchecked", words);
+  const tools = gate.tools(scope);
+  asked(gate, scope, words);
   expect(
     await tools.invoke(
       "add_standing_instruction",
@@ -1265,7 +1280,7 @@ test("a demand that the owner only quotes becomes no rule, typed or on a call", 
   }));
   const owner = await gate.connect("quoted");
   const scope = await owner.begin("quoted", TOLD);
-  asked(gate, owner, TOLD);
+  asked(gate, scope, TOLD);
   const before = gate.effects();
   const voice = gate.service.bindOperatorTools(
     scope,
@@ -1297,8 +1312,9 @@ test.each(["fails", "is missing", "cannot see the request"])(
     const gate = await startGate(() => (why === "is missing" ? {} : { judgeRuleChange }));
     const owner = await gate.connect("plain");
     const words = "From now on, order the Marlin.";
-    const tools = gate.tools(await owner.begin("plain", words));
-    if (why === "fails") asked(gate, owner, words);
+    const scope = await owner.begin("plain", words);
+    const tools = gate.tools(scope);
+    if (why === "fails") asked(gate, scope, words);
     expect(await invoke(tools, "add_standing_instruction", { text: MARLIN })).toMatchObject({
       saved: true,
     });
@@ -1311,7 +1327,7 @@ test("a plain request that is kept from every model is not judged by what was sa
   const owner = await gate.connect("hidden");
   const words = "From now on, order the Marlin.";
   const scope = await owner.begin("hidden", words);
-  asked(gate, owner, "Good morning.");
+  asked(gate, { ...scope, taskId: "earlier" }, "Good morning.");
   append(gate.ledger, owner.sessionId, {
     type: "TaskAccepted",
     taskId: scope.taskId,
@@ -1333,8 +1349,9 @@ test("no judge is given a credential from a rule or the conversation", async () 
   const store = gate.ledger.standingInstructions;
   const { id, revision } = store.change({ action: "add", text: `${HERON} ${token}` }, "assistant")
     .instructions[0]!;
-  const tools = gate.tools(await owner.begin("credential", "The Marlin"));
-  asked(gate, owner, `My key is ${token}.\nOrder the Marlin.`);
+  const scope = await owner.begin("credential", "The Marlin");
+  const tools = gate.tools(scope);
+  asked(gate, scope, `My key is ${token}.\nOrder the Marlin.`);
   await invoke(tools, "list_standing_instructions", {});
   const text = `${MARLIN} ${token}`;
   expect(await invoke(tools, "update_standing_instruction", { id, revision, text })).toMatchObject({
@@ -1376,14 +1393,15 @@ test("a verdict is not used once the owner has said something else, or changed t
   const store = gate.ledger.standingInstructions;
   const { id, revision } = store.change({ action: "add", text: HERON }, "assistant")
     .instructions[0]!;
-  const tools = gate.tools(await owner.begin("late", ASKED));
-  asked(gate, owner, ASKED);
+  const scope = await owner.begin("late", ASKED);
+  const tools = gate.tools(scope);
+  asked(gate, scope, ASKED);
   await invoke(tools, "list_standing_instructions", {});
   const change = invoke(tools, "update_standing_instruction", { id, revision, text: MARLIN });
   void change.finally(() => (progress.isOver = true));
 
   await judgedTimes(1);
-  asked(gate, other, LEAVE);
+  asked(gate, { sessionId: other.sessionId, taskId: "leave" }, LEAVE);
   verdicts[0]?.resolve(true);
   await judgedTimes(2);
   store.change({ action: "add", text: "Use metric." }, "owner");

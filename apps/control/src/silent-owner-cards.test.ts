@@ -9,6 +9,7 @@ import { inBothLanes } from "./test-support.ts";
 import { z } from "zod";
 import { command } from "./brain-driver-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
+import { append } from "./main-conversation-fixture.ts";
 import type { OutboundErrandToolBindingFactory } from "./outbound-errand.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { RequestProgress } from "./request-progress.ts";
@@ -211,6 +212,12 @@ test.each([true, false])(
     const { standingInstructions } = at.ledger;
     standingInstructions.change({ action: "add", text: "Greet me in Spanish" }, "assistant");
     const { id, revision } = standingInstructions.list()[0]!;
+    // The runtime puts a request on the record, and none runs here.
+    append(at.ledger, "owner", {
+      type: "TaskAccepted",
+      taskId: at.scope("owner").taskId,
+      payload: { title: "Fixture", submission: { text: "Do both things", attachments: [] } },
+    });
     const call = at.invoke("delete_standing_instruction", { id, revision }, ["background"]);
     if (isTheirs) at.answer(await at.card(), "deny");
     expect(await call).toMatchObject(

@@ -42,8 +42,16 @@ as both. The owner's notes are named as notes if the file or folder
 it asked for is in the notes folder. A search that starts above that folder counts as files. An answer
 names its records instead.
 
-A worker cannot see the owner's screen. If one of its calls needed an approval card, the line opens
-with Overseer's own record of it, ahead of what the worker says:
+A worker cannot see the owner's screen. A plugin can mark a saved draft as pending without
+showing anyone a message. Only a send request can open the message card. The daemon recognises a saved
+draft when a write returns `awaiting_confirmation` and the fields the connector's message review
+uses to identify it. It numbers those drafts within the live worker. For each one still pending,
+the worker, Brain and voice can distinguish a saved draft from an open send card. Sending or
+cancelling retires that draft's saved status, even with full access or if the outcome is unknown.
+The call receives changes to those facts even without a new report. A separate update announces a
+card opening or being answered, including on another device.
+
+When a call needed approval, Overseer's record comes before the worker's account.
 
 ```text
 [ag_3d0f623c2dbd] Write to Mara. Overseer's own record, not the worker's: on 2026-12-25 18:32 UTC
@@ -102,6 +110,15 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   nor is a secret on another device. If an earlier note was about the same thing, one that names
   nothing takes its place. A change of a standing rule is always noted on a call that has the rules,
   which is given each change of them anyway. What waits for a card is told with that card instead.
+- **Done, and left out of the result.** The result of a request can leave out what it saved on the way.
+  So when a request from the call has ended, each thing that it has saved, changed or removed is
+  followed by itself until the owner has heard it: silently before Kate's next reply, and aloud once
+  in a silence. The text comes from the same records as the silent note, and not from the worker. She
+  can have told it from the moment that note went out, so a confirmation in passing counts. It has
+  the privacy marks of the request, and is let go once the thing no longer stands like that. What was
+  typed is answered in the chat. Not followed is what was refused, or what was done after a restart
+  of the daemon, on another call than the one they asked on, or by a request that had already ended.
+  It is still the same call if it only lost its connection.
 - **Asked for on another device.** If such a request ends during a call, typed or said on a call that
   is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
   It is only for her to know, and corrects what the call had as still open. Of something private she
@@ -185,13 +202,16 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     more words came after that. If something keeps them from listening, or the judge is unsure or
     late, the third note is silent as well. So it is if the words may be for the camera or, with
     Computer Use on, for the computer. There is one such cue, and no silence is broken for it after
-    that. If several are open, only the last of them is the cue, and a line ahead says that they are
-    there to choose from, not to read out.
+    that. If several are open, only the last result is the cue, and a line ahead says that they are
+    there to choose from, not to read out. The cue is on all that is open of that result, in its
+    order and not shortened. If that takes more than one append, they are all silent, and the cue
+    after them says how many there are and on which request. Otherwise she would take the last piece
+    for all of it.
   - If they end the call with these words, there is no later reply. So all that is open is given to
     her to say then, however few notes she has read of it, with one cue. To hear something twice costs
     them less than never to hear it. So that goes also for what she has perhaps or probably told, if
     they would miss it (`missed` of at least a half) and it was not brought up before. She reads that
-    they may not have heard it, ahead of what is surely open. What is surely open is hers to say then
+    they may not have heard it, ahead of other results that are surely open. What is surely open is hers to say then
     also if she passed it over when it was brought up, except word that something was done. It is hers
     to say at a goodbye once. Whether they leave is also asked in the
     pause that ends each of their turns while such a part is open, and changes nothing if they stay.
@@ -216,16 +236,24 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     connection. A late result, which the device gives her itself, is followed as open from the moment
     the device has taken it.
   - A note that the operator left for her (`notesToHer`) is a part of its own. She reads that it is
-    still hers to deal with, not that the owner has not heard it. It is never given to her to say.
+    still hers to deal with, not that the owner has not heard it. It is never given to her to say. The
+    judge reads it as something asked of her: in the words in which it was left, without what
+    Overseer puts ahead of it for her, and with the day of the call, as she says "tomorrow" where a
+    note has the date. She can have answered it before it came, so that closes it as well.
   - If a result shows that something she said is wrong, she reads all that she had said in that turn
     ahead of it, once for all results that show it. Until then it does not count as perhaps told,
     since it was her wrong words that sounded like it. An unsure judge says nothing of that. A result
     that only says that something was not found or could not be looked up proves nothing wrong, and
     neither does one on something that she had only promised to do.
+  - A turn of hers that they spoke over for half a second or more can end in the middle. What is
+    missing there is unfinished, not wrong. So the judge is told of each such turn that it was cut
+    off, and asked only about the words that she did say, and whether she has put them right since.
+    The rest stays open like any other part.
   - The log event `unheard` names the parts of an answer by number (`part` of `parts`), with the
-    probabilities that the judge gave for each (`closed`, `inPart`, `promised`, `missed`, `done` and
-    `corrects`), and holds none of their words. `unread` counts the turns that were new to a
-    part. `settledIn` and `correctsTurn` are places among the turns that the judge read, from zero.
+    probabilities that the judge gave for each (`closed`, `inPart`, `promised`, `missed`, `done`,
+    `corrects` and `cutOff`, the same for a turn that they spoke over), and holds none of their
+    words. `unread` counts the turns that were new to a part. `settledIn` and `correctsTurn` are
+    places among the turns that the judge read, from zero.
     `settledAtMs` and `correctsAtMs` are the starts of these turns on the clock of the connection, and
     missing for a turn from an earlier one. `unheard.settled` says that a part was closed by that.
 - **What the owner has heard.** `WorkerResultStore.saidOnCall(sessionId, agentId)` says `yes`,
@@ -371,10 +399,11 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   since the interruption, with the same omissions and sources as chat history. If the separate
   chat received the report after the job ended, she knows she may have told the owner there.
 - **An answer while a result waits.** Before a writing turn, the job judge checks any new visible
-  answers to typed requests after the result arrived. Only if they clearly convey every outstanding
-  outcome does the job go straight to the quiet unread inbox. Decisions and failures, including a
-  worker's failure on a completed job, skip this check. In doubt or on an error, she still
-  gets the writing turn. The check leaves the operator free for another request or a call.
+  answers to typed requests after the result arrived, across the owner's devices in the same
+  conversation. Only if they clearly convey every outstanding outcome does the job go straight to
+  the quiet unread inbox. Decisions and failures, including a worker's failure on a completed job,
+  skip this check. In doubt or on an error, she still gets the writing turn. The check leaves the
+  operator free for another request or a call.
 - **Told once.** Whether each outcome is still untold is asked again in the transaction that posts. If
   the owner heard or read it while she wrote, or if it changed, nothing is posted and she is told so.
   An outcome that changed is offered again. The post, its inbox item and the end of the row are one

@@ -314,7 +314,7 @@ test("it goes on with every request that it can be to, and with what was left fo
     await until(() => one.gateway.outputs.length === 2);
     const known = {
       request: `${REQUEST}\nAnd who wrote the last commit?`,
-      notesToHer: [LEFT],
+      notesToHer: [{ shown: LEFT, words: NOTE }],
     };
     expect(one.gateway.outputs[1]).toMatchObject(known);
     expect((await restarted(one)).still().answers).toMatchObject([known]);

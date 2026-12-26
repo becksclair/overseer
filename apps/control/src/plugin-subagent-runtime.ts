@@ -38,7 +38,7 @@ import {
 import type { SessionChannelContext } from "./session-channel.ts";
 import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
 import type { HandedFile } from "./worker-files.ts";
-import { MESSAGE_ANSWERED } from "./worker-results.ts";
+import { draftText, MESSAGE_ANSWERED, type PendingDraft } from "./worker-results.ts";
 import { askToBuy, askToBuyTool, purchaseRule } from "./purchase.ts";
 
 const CODEMODE_TOOL_NAME = "codemode";
@@ -287,6 +287,7 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   files?: readonly HandedFile[];
   /** Asked as a call to a plugin starts, for who is to hear whether it brought an answer. */
   noteUse?: () => (plugin: string, worked: boolean) => void;
+  draftsChanged?: () => void;
   timeoutMs?: number;
   maxConcurrentWorkers?: number;
   /** Per-run turn budget advertised in the subagent prompt (defaults to `DEFAULT_SUBAGENT_MAX_TURNS`). */
@@ -306,6 +307,7 @@ export type PluginSubagentRuntime = {
   readonly binding: OperatorToolBinding;
   readonly namespaces: readonly string[];
   readonly loadedSkills: () => string[];
+  pendingDrafts(): PendingDraft[];
   /** Returns and clears any skill override activated during single-skill init for turn 1. */
   consumeInitSkillOverride(): SkillModelEffortOverride | undefined;
   /** Restores default execution state when a subagent turn ends, fails, or aborts. */
@@ -340,6 +342,10 @@ export async function createPluginSubagentRuntime(
   let codeStore = plainScratchpad(options.initialScratchpad ?? store.getScratchpad(agentId));
   /** Scripts whose approved message is on its way. */
   const sending = new Set<Promise<unknown>>();
+  // Only a pending draft needs extra context. After a decision the card record speaks for
+  // itself. Even an uncertain send must never turn back into a suggestion to send.
+  const drafts = new Map<string, PendingDraft>();
+  let draftNumber = 0;
   let asking = new AbortController();
   /** Ends a question with its call, or with the worker's turn. */
   const whileAsking = (signal: AbortSignal | undefined) =>
@@ -765,6 +771,7 @@ export async function createPluginSubagentRuntime(
 
         const autoLoadedThisRun: { plugin: string; skill: string; body: string }[] = [];
         const called = new Set<string>();
+        const savedHere = new Set<string>();
         /** A plugin's answer says nothing of the card, and a script can drop what an error says. */
         const ownerApprovals: { tool: string; at: string; answer: string; cameTo?: string }[] = [];
         const started = performance.now();
@@ -824,6 +831,18 @@ export async function createPluginSubagentRuntime(
             }
 
             called.add(pkg.name);
+            let requested: { key: string; number: number } | undefined;
+            function onDraft(key: string, state: "saved" | "requested") {
+              const known = drafts.get(key);
+              if (state === "saved") {
+                if (!known) drafts.set(key, { number: ++draftNumber, state });
+                savedHere.add(key);
+              } else if (known) {
+                requested = { key, number: known.number };
+                drafts.delete(key);
+              } else return;
+              options.draftsChanged?.();
+            }
             const noteUse = options.noteUse?.();
             const mayChange = matched.annotations?.readOnlyHint !== true && { mayChange: true };
             const callStarted = performance.now();
@@ -843,6 +862,10 @@ export async function createPluginSubagentRuntime(
                   let answer: OwnerAnswer | undefined;
                   const approved = await options.authorize!({
                     ...invocation,
+                    onCard() {
+                      if (requested && invocation.message)
+                        drafts.set(requested.key, { number: requested.number, state: "open" });
+                    },
                     isOneOfSeveral: pkg.components.mcpServers.length > 1,
                     ...(asks && {
                       ...(invocation.message && { author: { agentId, sources: drawnOn() } }),
@@ -856,6 +879,7 @@ export async function createPluginSubagentRuntime(
                       answer = given;
                     },
                   });
+                  if (requested) drafts.delete(requested.key);
                   const at = new Date().toISOString();
                   if (answer) {
                     const { outcome, approvalId, to, says, isAsked } = answer;
@@ -881,8 +905,10 @@ export async function createPluginSubagentRuntime(
                         if (card.sendsMessage && state === "done")
                           approval.cameTo = `${MESSAGE_ANSWERED}.`;
                         store.noteOwnerCard(agentId, voiceSessionId, { ...card, state });
+                        if (requested) options.draftsChanged?.();
                       });
                   }
+                  if (requested) options.draftsChanged?.();
                   if (approved && invocation.message) sending.add(execution);
                   if (asks) {
                     const approvalDetail = sanitizeEventPayload({
@@ -939,6 +965,7 @@ export async function createPluginSubagentRuntime(
                   // The sandbox does not say why it stops, and a deadline says more than a cancel.
                   signal: AbortSignal.any([clock.signal, toolCtx.signal]),
                   authorize: wrappedAuthorize,
+                  onDraft,
                   ...(options.files && { files: options.files }),
                 },
               );
@@ -963,6 +990,7 @@ export async function createPluginSubagentRuntime(
             } finally {
               resumeClock?.();
               await cameTo;
+              if (requested && drafts.delete(requested.key)) options.draftsChanged?.();
             }
             noteUse?.(pkg.name, !outcome.isError);
             if (matched.annotations?.readOnlyHint === true)
@@ -1051,6 +1079,10 @@ export async function createPluginSubagentRuntime(
         store.appendEvent(agentId, voiceSessionId, "codemode_run", runDetail);
         note("plugin.codemode_run", { session: voiceSessionId, agentId, ...runDetail });
 
+        const pending = [...savedHere].flatMap((key) => {
+          const draft = drafts.get(key);
+          return draft?.state === "saved" ? [draftText(draft)] : [];
+        });
         return {
           kind: "untrusted",
           source: "portable-mcp",
@@ -1061,6 +1093,11 @@ export async function createPluginSubagentRuntime(
             output: result.output,
             calls: result.calls,
             ...(ownerApprovals.length > 0 && { ownerApprovals }),
+            ...(pending.length
+              ? {
+                  messageApproval: `${pending.join(" ")} Only the send tool can open a card. If the owner has a decision to make, include the exact text and the question in the result.`,
+                }
+              : {}),
             ...(autoLoadedThisRun.length > 0 && { autoLoadedSkills: autoLoadedThisRun }),
             ...(storeWarning && { storeWarning }),
           },
@@ -1076,6 +1113,7 @@ export async function createPluginSubagentRuntime(
     binding,
     namespaces: pendingNamespaces,
     loadedSkills: () => [...loadedSkillKeys],
+    pendingDrafts: () => [...drafts.values()],
     consumeInitSkillOverride() {
       const override = pendingInitSkillOverride;
       pendingInitSkillOverride = undefined;

@@ -290,6 +290,9 @@ describe("a helper with full access at the last page of a shop", () => {
     expect(answers).toMatchObject([
       { kind: "approved", clicks: 1, says: expect.stringContaining("for one click") },
     ]);
+    expect(answers).toMatchObject([
+      { says: expect.stringContaining("The shop's own list of orders may tell") },
+    ]);
     expect(work.workers[0]!.prompt).toContain(purchaseRule);
   });
 
@@ -379,6 +382,10 @@ describe("a helper with full access at the last page of a shop", () => {
     expect(answers[1]).toMatchObject({ kind: "denied" });
     expect(answers[1]!.reason).toContain("the order may have gone through");
     expect(answers[1]!.reason).toContain("do not click again");
+    // It hears where else to look, and what an order that is missing there does not say.
+    expect(answers[1]!.reason).toContain("The shop's own list of orders may tell");
+    expect(answers[1]!.reason).toContain("may still have gone through");
+    expect(answers[1]!.reason).toContain("does not show that it failed");
     expect(answers[1]!.reason).not.toContain("was not bought");
     expect(countCards(desk)).toBe(1);
   });
@@ -507,8 +514,12 @@ describe("she and a helper", () => {
       { kind: "denied", reason: expect.stringContaining("the order may have gone through") },
       { kind: "denied", reason: expect.stringContaining("Say in `changed`") },
     ]);
+    expect(answers[0]).toMatchObject({
+      says: expect.stringContaining("The shop's own list of orders may tell"),
+    });
     // In other words too, it hears what to do if the page hangs.
     expect(answers[2]!.reason).toContain("do not click again, reload");
+    expect(answers[2]!.reason).toContain("The shop's own list of orders may tell");
     // It is not hers any more.
     expect(requests.at(-1)!.text).toContain("not for you");
     expect(shop.orders).toBe(1);
