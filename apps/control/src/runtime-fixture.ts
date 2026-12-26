@@ -28,7 +28,7 @@ import {
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
-import type { HeardState, FactReach } from "@overseer/provider-openai";
+import type { FactReach, HeardState, StillUnheard } from "@overseer/provider-openai";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 
@@ -480,6 +480,11 @@ export class FakeOpenAiRealtime {
     request?: string;
     isPending?: () => boolean;
   }> = [];
+  /** What the device of the call gives her itself. */
+  readonly late: StillUnheard["answers"][number][] = [];
+  followLateResult(_call: object, result: (typeof this.late)[number]) {
+    this.late.push(result);
+  }
   /** By output, what learns whether the owner has heard it. */
   readonly heard: (Heard | undefined)[] = [];
   connected = true;

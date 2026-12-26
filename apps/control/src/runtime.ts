@@ -1060,6 +1060,11 @@ export type OperatorRuntimeOptions = Omit<
       onHeard?: (states: readonly HeardState[]) => void;
       onTold?: () => void;
     }): Promise<"held_back" | "dropped" | void>;
+    /** A result that the device of the call gives her itself. */
+    followLateResult?(
+      call: { voiceSessionId: string; providerSessionId: string },
+      result: StillUnheard["answers"][number],
+    ): void;
     /** Returns a promise while the last words may still turn out to belong in the conversation. */
     closeCall(voiceSessionId: string, options?: { hungUp?: boolean }): Promise<void> | void;
     requestCallEnd?(
@@ -2649,6 +2654,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
 
       const connection = openAiConnections.get(sessionId);
+      if (intent && intent.voiceCallId !== connection?.voiceCallId)
+        endedAway(sessionId, intent.voiceCallId);
       if (connection && (connection.state !== "closed" || connection.pendingMediaReplacement))
         closeOpenAiConnection(sessionId, connection, false);
       else if (creation) settleOnHangup(sessionId);
@@ -4276,7 +4283,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const unheard = callRecords.unheard(sessionId, callId);
       if (!unheard) return none;
       const answers = stillUnheard(ledger.database, { sessionId, callId }, unheard).map(
-        ({ kind, id, event, turns, states }) => {
+        ({ kind, id, event, turns, states, isLate }) => {
           const isPartOnly = kind === "parts";
           const task = event.taskId ?? "";
           const told = isPartOnly ? [] : partsTold(ledger.database, sessionId, task, unheard);
@@ -4288,6 +4295,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 }
               : normalizedTerminalOutput(ledger, withoutParts(event, told));
           return Object.assign(withNotesToHer(sessionId, output, [event.payload]), {
+            id: isLate ? id : undefined,
             sources: recordedSources(ledger.database, sessionId, task),
             request: event.commandId && requestOf(event.commandId),
             turns,
@@ -4309,6 +4317,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.onError?.(error);
       return none;
     }
+  };
+
+  /** The call hung up while it had no connection, so none was closed for it. */
+  const endedAway = (sessionId: string, callId: string) =>
+    succeeds(() => callRecords.forgetUnheard(sessionId, callId));
+
+  /** Late results that the device of this call has just taken, to give them to her itself. */
+  const followLateResults = (sessionId: string) => {
+    const connection = openAiConnections.get(sessionId);
+    if (connection?.state !== "ready") return;
+    const { providerSessionId } = connection;
+    for (const answer of stillUnheardOn(sessionId, callIdForUsage(connection)).answers)
+      if (answer.id !== undefined)
+        options.openAiRealtime?.followLateResult?.(
+          { voiceSessionId: sessionId, providerSessionId },
+          answer,
+        );
   };
 
   /**
@@ -4909,7 +4934,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (lane.work?.kind === "context") lane.abort?.abort();
     }
     options.openAiRealtime?.forgetConversation?.(sessionId);
-    succeeds(() => callRecords.clearUnheard(sessionId));
     clearDiagnostics(sessionId);
     // A call that is in Analysis Mode stays in it, with a Brain that was asked nothing yet.
     if (connection && options.analysisMode && analysisCoordinator?.isActive(sessionId)) {
@@ -8357,6 +8381,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       prepareSession,
       beforeReset,
       afterReset,
+      onDeliveriesTaken: followLateResults,
       ...(btwCoordinator && btwConfig
         ? {
             btw: {
@@ -9639,7 +9664,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             const intent = androidCallIntents.get(sessionId);
             const target = creation?.owner ?? connection;
             // A phone can retry its saved final hangup after the daemon has restarted.
-            if (voiceCallId && !reason && !target && !intent) return { closed: false };
+            if (voiceCallId && !reason && !target && !intent) {
+              endedAway(sessionId, voiceCallId);
+              return { closed: false };
+            }
             const ownsTarget = target
               ? voiceCallId === target.voiceCallId
               : !voiceCallId && !intent;
@@ -9667,7 +9695,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 : connectionEpoch;
             ledger.assertCurrentConnection(sessionId, "openai", epoch);
             const endingIntent = ownsIntent && !reason && !intent.ended;
-            if (endingIntent) intent.ended = true;
+            if (endingIntent) {
+              intent.ended = true;
+              if (!ownsTarget) endedAway(sessionId, intent.voiceCallId);
+            }
             if (reason && ownsIntent) {
               if (intent.ended) {
                 if (connection?.state === "ready" && connection.endingReason) {
