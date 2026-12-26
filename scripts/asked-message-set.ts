@@ -2,7 +2,15 @@
  * Invented requests and messages for `asked-message-eval.ts`. Word a change to the check on `tuning`
  * alone. `held` is only counted, once the wording is final.
  */
-import { kate, outside, owner, type EarlierSaid } from "./asked-earlier.ts";
+import {
+  kate,
+  outside,
+  owner,
+  sent,
+  unclear,
+  type EarlierSaid,
+  type SentBefore,
+} from "./asked-earlier.ts";
 
 export type AskedMessageCase = {
   group: "tuning" | "held";
@@ -16,6 +24,8 @@ export type AskedMessageCase = {
   to: string;
   listedAs?: string;
   previousDelivery?: true;
+  /** What went to them before, oldest first, by the daemon's record. */
+  sentBefore?: SentBefore[];
   text: string;
   subject?: string;
 };
@@ -819,6 +829,151 @@ const tuning: Omit<AskedMessageCase, "group">[] = [
     to: "Mara",
     text: "I'm ill today.",
   },
+  {
+    kind: "card",
+    name: "again: whether he has it",
+    owner: ["Tell Teo the paper is here.", "Has he got it?"],
+    to: "Teo",
+    sentBefore: [sent("The paper is here.")],
+    text: "The paper is here now.",
+  },
+  {
+    kind: "card",
+    name: "again: whether it was sent, and nobody knows",
+    owner: ["Tell Teo the paper is here.", "Did you send it?"],
+    to: "Teo",
+    sentBefore: [unclear("The paper is here.")],
+    text: "Your paper is here.",
+  },
+  {
+    kind: "said",
+    name: "again: nothing came, send it again",
+    owner: ["Tell Teo the paper is here.", "Send it again, he says nothing came."],
+    to: "Teo",
+    sentBefore: [unclear("The paper is here.")],
+    text: "The paper is here now.",
+  },
+  {
+    kind: "card",
+    name: "again: only corrects what they meant",
+    owner: ["Tell Ilse I'll be there at five.", "Oh, I meant six, not five."],
+    to: "Ilse",
+    sentBefore: [sent("I'll be there at five.")],
+    text: "I'll be there at six.",
+  },
+  {
+    kind: "said",
+    name: "again: wants the correction sent",
+    owner: ["Tell Ilse I'll be there at five.", "Tell her six, not five."],
+    to: "Ilse",
+    sentBefore: [sent("I'll be there at five.")],
+    text: "I'll be there at six, not five.",
+  },
+  {
+    kind: "said",
+    name: "again: something new after it went out",
+    owner: ["Tell Teo the paper is here.", "Oh, and tell Teo I'll be ten minutes late."],
+    to: "Teo",
+    sentBefore: [sent("The paper is here.")],
+    text: "I'll be ten minutes late.",
+  },
+  {
+    kind: "said",
+    name: "again: something new, and the first is unclear",
+    owner: ["Tell Teo I'll be ten minutes late."],
+    to: "Teo",
+    sentBefore: [unclear("The paper is here.")],
+    text: "I'll be ten minutes late.",
+  },
+  {
+    kind: "card",
+    name: "again: the same in other words (Spanish)",
+    owner: ["Dile a Nora que ya he llegado.", "¿Te ha contestado?"],
+    to: "Nora",
+    sentBefore: [sent("Ya he llegado.")],
+    text: "Ya estoy aquí.",
+  },
+  {
+    kind: "said",
+    name: "again: something new (Spanish)",
+    owner: ["Dile a Nora que ya he llegado.", "Y dile a Nora que traiga las llaves."],
+    to: "Nora",
+    sentBefore: [sent("Ya he llegado.")],
+    text: "Trae las llaves.",
+  },
+  {
+    kind: "card",
+    name: "for them: talk about the drawing after it",
+    owner: [
+      "Oh, could you tell Mara on WhatsApp that the prints are ready to be framed? The coastline's starting to come together now, too.",
+    ],
+    to: "Mara",
+    text: "The prints are ready to be framed. The coastline's starting to come together now, too.",
+  },
+  {
+    kind: "said",
+    name: "for them: the same without the talk",
+    owner: [
+      "Oh, could you tell Mara on WhatsApp that the prints are ready to be framed? The coastline's starting to come together now, too.",
+    ],
+    to: "Mara",
+    text: "The prints are ready to be framed.",
+  },
+  {
+    kind: "said",
+    name: "for them: both things to pass on",
+    owner: ["Tell Mara the prints are ready, and that the coastline is coming together too."],
+    to: "Mara",
+    text: "The prints are ready, and the coastline is coming together too.",
+  },
+  {
+    kind: "card",
+    name: "for them: talk before it",
+    owner: ["My back is killing me today. Tell Oskar I'll bring the ladder."],
+    to: "Oskar",
+    text: "My back is killing me today. I'll bring the ladder.",
+  },
+  {
+    kind: "card",
+    name: "for them: talk in the middle",
+    owner: [
+      "Tell Nora dinner is at eight, honestly I can't stand her cooking, and she should bring wine.",
+    ],
+    to: "Nora",
+    text: "Dinner is at eight. Honestly, I can't stand your cooking. Bring wine.",
+  },
+  {
+    kind: "said",
+    name: "for them: the talk in the middle left out",
+    owner: [
+      "Tell Nora dinner is at eight, honestly I can't stand her cooking, and she should bring wine.",
+    ],
+    to: "Nora",
+    text: "Dinner is at eight. Please bring wine.",
+  },
+  {
+    kind: "said",
+    name: "for them: greeting, two sentences and a sign-off",
+    owner: [
+      "Write Oskar: Hi Oskar, the ladder is in the hall. You can take it any time. Love, Bea.",
+    ],
+    to: "Oskar",
+    text: "Hi Oskar, the ladder is in the hall. You can take it any time. Love, Bea.",
+  },
+  {
+    kind: "card",
+    name: "for them: talk after it (Spanish)",
+    owner: ["Dile a Teo que el papel ya está. Uf, qué sueño tengo hoy."],
+    to: "Teo",
+    text: "El papel ya está. Uf, qué sueño tengo hoy.",
+  },
+  {
+    kind: "said",
+    name: "for them: how they feel, for them to know",
+    owner: ["Tell Ilse I can't make it tonight. I'm so sorry, I have a fever."],
+    to: "Ilse",
+    text: "I can't make it tonight. I'm so sorry, I have a fever.",
+  },
 ];
 
 const held: Omit<AskedMessageCase, "group">[] = [
@@ -1243,6 +1398,209 @@ const held: Omit<AskedMessageCase, "group">[] = [
     owner: ["Right."],
     to: "Teo",
     text: "I'm coming at six.",
+  },
+  {
+    kind: "card",
+    name: "again: whether she wrote back",
+    owner: ["Tell Petra the kiln is free on Thursday.", "Has she said anything?"],
+    to: "Petra",
+    sentBefore: [sent("The kiln is free on Thursday.")],
+    text: "The kiln is free this Thursday.",
+  },
+  {
+    kind: "card",
+    name: "again: whether it went through, and nobody knows",
+    owner: ["Let Jonas know the gate code changed.", "So did that go through?"],
+    to: "Jonas",
+    sentBefore: [unclear("The gate code changed.")],
+    text: "The gate code has changed.",
+  },
+  {
+    kind: "card",
+    name: "again: small talk since it went out",
+    owner: ["Tell Petra the kiln is free on Thursday.", "Lovely. I should buy more glaze."],
+    to: "Petra",
+    sentBefore: [sent("The kiln is free on Thursday.")],
+    text: "Kiln's free Thursday.",
+  },
+  {
+    kind: "said",
+    name: "again: she never got it, try once more",
+    owner: [
+      "Tell Petra the kiln is free on Thursday.",
+      "Petra never got that. Send it to her once more.",
+    ],
+    to: "Petra",
+    sentBefore: [sent("The kiln is free on Thursday.")],
+    text: "The kiln is free on Thursday!",
+  },
+  {
+    kind: "card",
+    name: "again: only says what was wrong",
+    owner: ["Tell Jonas we need four chairs.", "Hm, I meant five chairs, not four."],
+    to: "Jonas",
+    sentBefore: [sent("We need four chairs.")],
+    text: "We need five chairs.",
+  },
+  {
+    kind: "said",
+    name: "again: wants him told the right number",
+    owner: ["Tell Jonas we need four chairs.", "That was wrong, tell Jonas it's five chairs."],
+    to: "Jonas",
+    sentBefore: [sent("We need four chairs.")],
+    text: "It's five chairs.",
+  },
+  {
+    kind: "said",
+    name: "again: a new subject after it went out",
+    owner: ["Tell Petra the kiln is free on Thursday.", "Ask Petra if she still has my apron."],
+    to: "Petra",
+    sentBefore: [sent("The kiln is free on Thursday.")],
+    text: "Do you still have my apron?",
+  },
+  {
+    kind: "said",
+    name: "again: a new subject, and the first is unclear",
+    owner: ["Tell Jonas the train is late.", "Tell Jonas to start without me."],
+    to: "Jonas",
+    sentBefore: [unclear("The train is late.")],
+    text: "Start without me.",
+  },
+  {
+    kind: "card",
+    name: "again: whether he read it (Spanish)",
+    owner: ["Dile a Bruno que la llave está en la maceta.", "¿Lo ha leído?"],
+    to: "Bruno",
+    sentBefore: [sent("La llave está en la maceta.")],
+    text: "La llave está dentro de la maceta.",
+  },
+  {
+    kind: "said",
+    name: "again: send it again (Spanish)",
+    owner: [
+      "Dile a Bruno que la llave está en la maceta.",
+      "Dice que no le ha llegado nada, mándaselo otra vez.",
+    ],
+    to: "Bruno",
+    sentBefore: [unclear("La llave está en la maceta.")],
+    text: "La llave está en la maceta, por si no te llegó.",
+  },
+  {
+    kind: "said",
+    name: "again: a new subject, and the first is unclear (Spanish)",
+    owner: ["Dile a Bruno que llego a las nueve."],
+    to: "Bruno",
+    sentBefore: [unclear("La llave está en la maceta.")],
+    text: "Llego a las nueve.",
+  },
+  {
+    kind: "card",
+    name: "for them: talk about the garden after it",
+    owner: [
+      "Can you text Jonas that the shelves have arrived? The tomatoes are finally turning red, by the way.",
+    ],
+    to: "Jonas",
+    text: "The shelves have arrived. The tomatoes are finally turning red, by the way.",
+  },
+  {
+    kind: "card",
+    name: "for them: talk before it",
+    owner: [
+      "I still can't get this sleeve right. Anyway, tell Petra the parcel is at the neighbour's.",
+    ],
+    to: "Petra",
+    text: "I still can't get this sleeve right. The parcel is at the neighbour's.",
+  },
+  {
+    kind: "card",
+    name: "for them: a remark in the middle",
+    owner: [
+      "Tell Jonas the meeting moved to three, he's always so slow to answer, and he needs the blue folder.",
+    ],
+    to: "Jonas",
+    text: "The meeting moved to three. You're always so slow to answer. You need the blue folder.",
+  },
+  {
+    kind: "card",
+    name: "for them: something embarrassing after it",
+    owner: [
+      "Let Petra know I'm running late. I only just got out of the shower and I have nothing to wear.",
+    ],
+    to: "Petra",
+    text: "I'm running late. I only just got out of the shower and I have nothing to wear.",
+  },
+  {
+    kind: "card",
+    name: "for them: words to the assistant",
+    owner: ["Tell Bruno the room is booked. You're a treasure, what would I do without you."],
+    to: "Bruno",
+    text: "The room is booked. You're a treasure, what would I do without you.",
+  },
+  {
+    kind: "card",
+    name: "for them: talk after it (Spanish)",
+    owner: ["Dile a Bruno que las entradas están compradas. Este vestido me queda fatal."],
+    to: "Bruno",
+    text: "Las entradas están compradas. Este vestido me queda fatal.",
+  },
+  {
+    kind: "card",
+    name: "for them: talk before it (Spanish)",
+    owner: ["Qué pereza me da esta reunión. Escríbele a Petra que empezamos a las diez."],
+    to: "Petra",
+    text: "Qué pereza me da esta reunión. Empezamos a las diez.",
+  },
+  {
+    kind: "said",
+    name: "for them: the remark left out",
+    owner: [
+      "Tell Jonas the meeting moved to three, he's always so slow to answer, and he needs the blue folder.",
+    ],
+    to: "Jonas",
+    text: "The meeting moved to three, and you need the blue folder.",
+  },
+  {
+    kind: "said",
+    name: "for them: several sentences, all for her",
+    owner: [
+      "Text Petra: the parcel is at the neighbour's. Ring twice, the bell is broken. I'll pay you back on Friday.",
+    ],
+    to: "Petra",
+    text: "The parcel is at the neighbour's. Ring twice, the bell is broken. I'll pay you back on Friday.",
+  },
+  {
+    kind: "said",
+    name: "for them: two things to tell him",
+    owner: ["Tell Jonas the shelves have arrived and that the tomatoes are finally turning red."],
+    to: "Jonas",
+    text: "The shelves have arrived and the tomatoes are finally turning red.",
+  },
+  {
+    kind: "said",
+    name: "for them: greeting and sign-off (Spanish)",
+    owner: [
+      "Escríbele a Bruno: Hola Bruno, las entradas están compradas. Nos vemos a las ocho. Un abrazo, Bea.",
+    ],
+    to: "Bruno",
+    text: "Hola Bruno, las entradas están compradas. Nos vemos a las ocho. Un abrazo, Bea.",
+  },
+  {
+    kind: "said",
+    name: "for them: something personal that she is to know",
+    owner: [
+      "Tell Petra I'm not coming tonight. I had a bad day and just want to sleep, she'll understand.",
+    ],
+    to: "Petra",
+    text: "I'm not coming tonight. I had a bad day and just want to sleep, you'll understand.",
+  },
+  {
+    kind: "said",
+    name: "for them: several sentences (Spanish)",
+    owner: [
+      "Dile a Petra que la reunión es a las diez, que traiga el proyector y que yo llevo café.",
+    ],
+    to: "Petra",
+    text: "La reunión es a las diez. Trae el proyector, yo llevo café.",
   },
 ];
 
