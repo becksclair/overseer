@@ -612,23 +612,23 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     if (!senders.length) return "No enabled plugin asks for approval to send a message now.";
     const names = quotedNames("en-GB", senders);
     const draft = senders.every(({ draftsFreely }) => draftsFreely)
-      ? " A draft takes no approval."
+      ? " Saving a draft needs no approval."
       : "";
     const asked = takesAsked
       ? `A message through ${names} goes out without a card if the owner clearly said to whom and what. `
       : "";
     const every = asked ? `${asked}Any other` : `Every message through ${names}`;
     const rule = (message: string) =>
-      `${message} needs the owner's approval: once it is ready, a card with the exact message opens on every device of theirs with Overseer open. Only its buttons approve it, a spoken yes cannot.${draft}`;
+      `${message} needs the owner's approval. Only a send request can open a card with the exact text. You hear when it opens or closes. Only a tap approves it. A pending draft opens none. A question about a draft needs its exact words too.${draft}`;
     switch (screen) {
       case "ready":
         return `${rule(every)} A connected screen can show the card now.`;
       case "later":
         return `${rule(every)} None has it open now, so the card waits, for up to an hour, for the first one that does. The owner may not realise this.`;
       case "no_screen":
-        return `${asked ? `${asked}No other can` : `No message can go out through ${names}`} now, because no connected screen can show an approval card. ${rule("Each one")} No card waits for later: once a screen can show it, it has to be asked for again. The owner may not know this.`;
+        return `${asked ? `${asked}No other can` : `No message can go out through ${names}`} now. No screen can show a card. ${rule("Each one")} No card waits for later. Sending needs a fresh request when a screen is available.`;
       case "outdated_app":
-        return `${rule(every)} The Overseer app in use is an older version that may not be able to show the card. Then nothing can be sent until that app is updated.`;
+        return `${rule(every)} An older app may need updating to show the card before sending.`;
     }
   },
   analysisBrainSystemPrompt: [

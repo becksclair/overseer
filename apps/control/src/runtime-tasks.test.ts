@@ -1140,7 +1140,8 @@ describe("sending work back to the operator", () => {
       expect(facts()[0]).toContain(
         'through "Fastmail" goes out without a card if the owner clearly said to whom and what. Any other needs the owner\'s approval',
       );
-      expect(facts()[0]).toContain("A draft takes no approval.");
+      expect(facts()[0]).toContain("Saving a draft needs no approval.");
+      expect(facts()[0]).toContain("Only a send request can open a card");
       expect(facts()[0]).toContain("A connected screen can show the card now.");
       expect(whenSending()).toBeUndefined();
 
@@ -1149,7 +1150,8 @@ describe("sending work back to the operator", () => {
       changed();
       await until(() => facts().length === 2);
       expect(facts()[1]).toContain('through "WhatsApp" goes out');
-      expect(facts()[1]).not.toContain("draft");
+      expect(facts()[1]).not.toContain("Saving a draft needs no approval.");
+      expect(facts()[1]).toContain("A pending draft opens none.");
       changed();
       await Bun.sleep(20);
       expect(facts()).toHaveLength(2);
