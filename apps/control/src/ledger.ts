@@ -218,6 +218,12 @@ import {
   migrateSkyPhoneErrands,
   rebuildPhoneInbox,
 } from "./phone-errand-store.ts";
+import {
+  type ContinueRecords,
+  moveOpenWork,
+  whatHoldsThread,
+  writeHistory,
+} from "./continued-thread.ts";
 import { addOperatorLanes, type NextThread, type ThreadOrigin } from "./operator-lanes.ts";
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
@@ -3309,14 +3315,18 @@ export class Ledger {
       const current = this.operatorGeneration(sessionId);
       if (current?.driver !== "brain" || current.threadGeneration !== generation)
         throw new Error("Session changed. Reopen the effort picker.");
-      this.database
-        .query(`
+      this.setEffortInside(sessionId, generation, effort);
+    });
+  }
+
+  private setEffortInside(sessionId: string, generation: number, effort: string): void {
+    this.database
+      .query(`
         INSERT INTO brain_generation_efforts (session_id, thread_generation, effort)
         VALUES (?, ?, ?)
         ON CONFLICT (session_id, thread_generation) DO UPDATE SET effort = excluded.effort
       `)
-        .run(sessionId, generation, effort);
-    });
+      .run(sessionId, generation, effort);
   }
 
   /**
@@ -3504,6 +3514,55 @@ export class Ledger {
       if (!current || current.opencode_session_id === null) return false;
       this.startOverInside(voiceSessionId, current.thread_generation, "unlock");
       return true;
+    });
+  }
+
+  /**
+   * Goes on with another model in a new thread, which begins with the history of the present one and
+   * takes over what it has open. A stop leaves either the old one or all of the new one.
+   */
+  changeBrainModel(
+    {
+      sessionId,
+      threadGeneration: from,
+      lane,
+      effort,
+    }: { sessionId: string; threadGeneration: number; lane: OperatorLane; effort: string },
+    continueRecords: ContinueRecords,
+    bindingOf: (generation: OperatorGeneration) => OperatorBinding,
+  ): OperatorGeneration {
+    return this.transaction(() => {
+      this.assertSessionLifecycleIdleInside(sessionId, "Changing the model");
+      const held = whatHoldsThread(this.database, sessionId, from);
+      if (held) throw new Error(`Changing the model is blocked ${held}`);
+      const old = this.database
+        .query<
+          { driver: OperatorDriverName; start: number | null },
+          [string, number, OperatorLane]
+        >(`
+          SELECT driver, context_start_sequence AS start FROM operator_thread_bindings
+          WHERE voice_session_id = ? AND thread_generation = ? AND lane = ? AND status = 'active'
+        `)
+        .get(sessionId, from, lane);
+      if (old?.driver !== "brain") throw new Error("Session changed. Reopen the model picker.");
+      const now = new Date().toISOString();
+      this.database
+        .query(`
+          UPDATE operator_thread_bindings SET status = 'superseded', updated_at = ?
+          WHERE voice_session_id = ? AND thread_generation = ?
+        `)
+        .run(now, sessionId, from);
+      const begun = this.beginThreadInside(
+        { sessionId, lane, origin: "model", predecessor: from, contextStartSequence: old.start },
+        now,
+      );
+      const moved = { sessionId, from, to: begun.threadGeneration };
+      writeHistory(this.database, moved, continueRecords);
+      moveOpenWork(this.database, { ...moved, contextEpoch: begun.contextEpoch });
+      if (!this.bindOperatorThread(bindingOf(begun)))
+        throw new Error("The new thread could not be recorded");
+      this.setEffortInside(sessionId, begun.threadGeneration, effort);
+      return begun;
     });
   }
 

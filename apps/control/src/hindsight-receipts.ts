@@ -114,7 +114,8 @@ export class HindsightReceipts {
           JOIN operator_thread_bindings binding
             ON binding.voice_session_id = entry.voice_session_id
               AND binding.thread_generation = entry.thread_generation
-          WHERE binding.status = 'active' AND binding.driver = 'brain'
+          -- Also of threads that went on in another one, whose turns can still wait.
+          WHERE binding.driver = 'brain'
           GROUP BY entry.voice_session_id, entry.thread_generation
           ON CONFLICT (session_id, thread_generation) DO UPDATE
             SET sequence = MAX(sequence, excluded.sequence)

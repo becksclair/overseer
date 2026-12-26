@@ -39,6 +39,10 @@ export function generationsSinceReset(
   };
 }
 
+/** Whether a conversation still goes on: no thread of the session has started over since. */
+export const goesOnStill = (database: Database, sessionId: string, generation: number): boolean =>
+  generationsSinceReset(database, sessionId, generation).through === Number.MAX_SAFE_INTEGER;
+
 const hasColumn = (database: Database, table: string, column: string) =>
   database
     .query<{ name: string }, []>(`PRAGMA table_info(${table})`)

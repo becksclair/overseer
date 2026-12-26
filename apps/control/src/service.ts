@@ -2190,6 +2190,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
     );
   }
 
+  /** Gives the thread of another model what is open of the one before, apart from what is stored. */
+  function goOn(sessionId: string, from: number, to: number): void {
+    pluginApprovals.goOn(sessionId, from, to);
+    options.brainSubagents?.goOn(sessionId, from, to);
+    options.desktopAccess?.close(sessionId);
+    const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+    if (socket) attachDesktop(socket);
+    options.workGraph?.markDirty(sessionId);
+  }
+
   function approvalScreen(
     socket: ServerWebSocket<SocketData> | undefined,
     owner: DaemonToolScope,
@@ -5375,7 +5385,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   JSON.parse(await readBoundedRequestBody(request, 8192)),
                 )
               : undefined;
+          const from = ledger.operatorGeneration(sessionId)?.threadGeneration;
           const result = await options.threadModel(sessionId, choice);
+          const to = ledger.operatorGeneration(sessionId)?.threadGeneration;
+          if (choice && from && to && from !== to) goOn(sessionId, from, to);
           if (request.method === "PATCH") notifySettingsChanged([sessionId]);
           return json(result);
         } catch (error) {

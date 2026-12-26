@@ -735,6 +735,10 @@ export class OperatorDrivers implements OperatorManagerContract {
     return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode, options);
   }
 
+  /** What a Brain thread begins with to go on from these records of another one. */
+  readonly continuedRecords: BrainOperatorManager["continuedRecords"] = (records, threadId) =>
+    this.#brain.continuedRecords(records, threadId);
+
   /**
    * The model a new thread of `lane` runs. `model` is what the session asks for; the chat has a
    * setting of its own and ignores it. With the chat lane off, `chat` runs what `work` does.

@@ -480,6 +480,14 @@ export class PluginApprovals {
     return cards.filter((card) => card.threadGeneration === threadGeneration);
   }
 
+  /** The conversation went on in another thread, where what was told in a tool result is missing. */
+  goOn(sessionId: string, from: number, to: number): void {
+    for (const card of this.cards(sessionId, from)) {
+      card.threadGeneration = to;
+      if (card.told?.by) this.#inherited.add(Object.assign(card.told, { isInDoubt: true }));
+    }
+  }
+
   /** The card that waits for the owner now, if it is for a worker of this task. */
   waitingFor(sessionId: string, taskId: string): readonly OwnerCard[] {
     return (this.#cards.get(sessionId) ?? []).filter(

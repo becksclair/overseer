@@ -107,8 +107,8 @@ function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
       };
     },
     /** The thread records a prompt. */
-    record: (commandId: string) =>
-      transcripts.commit(brainThreadId(SESSION, 1), {
+    record: (commandId: string, generation = 1) =>
+      transcripts.commit(brainThreadId(SESSION, generation), {
         kind: "message",
         payload: JSON.stringify({ commandId, message: { role: "user", content: "Hello" } }),
       }),
@@ -182,6 +182,28 @@ test("a prompt that never reached the thread counts as not told after a restart"
   third.news()!.accepted("read");
   at.record("read");
   expect(at.start().news()).toBeUndefined();
+});
+
+test("a thread that takes the place of another one is told only what it does not have", async () => {
+  const at = conversation();
+  const { approvals, approve } = at.start();
+  const send = async (text: string, by: string) => {
+    await approve(message(Promise.resolve("refused"), text));
+    await until(() => approvals.cards(SESSION, 1).every(({ state }) => state === "refused"));
+    approvals.news(SESSION, 1)!.accepted(by);
+  };
+  await send("In a prompt", "prompt");
+  await send("With a tool call", "call");
+  // The prompts of a thread go on in the next one, and its tool calls do not.
+  at.record("prompt");
+  at.record("prompt", 2);
+  approvals.goOn(SESSION, 1, 2);
+  expect(approvals.cards(SESSION, 1)).toEqual([]);
+  const cards = approvals.cards(SESSION, 2);
+  const news = approvals.news(SESSION, 2)!;
+  expect(cards.map(({ told }) => told?.by)).toEqual(["prompt", undefined]);
+  news.accepted("again");
+  expect(approvals.news(SESSION, 2)).toBeUndefined();
 });
 
 test.each<[string, Promise<OwnCallOutcome> | undefined, string]>([

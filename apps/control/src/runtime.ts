@@ -274,6 +274,8 @@ import {
   type SourceLabel,
   type Sources,
   type TaskSteerTranscriptTail,
+  type SessionModel,
+  type SessionModelUpdate,
 } from "@overseer/protocol";
 import type {
   LateBackground,
@@ -308,7 +310,11 @@ import {
   brainEffortOverride,
   driverOf,
   type OperatorDriver,
+  BRAIN_PROJECT_ID,
 } from "./operator-drivers.ts";
+import type { ContinueRecords } from "./continued-thread.ts";
+import { goesOnStill } from "./operator-lanes.ts";
+import { brainThreadId } from "./brain-transcript-store.ts";
 import { BRAIN_FAILURES, isForegroundSelection, LATER_WORDS_MARK } from "@overseer/brain-operator";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
@@ -953,6 +959,8 @@ export type OperatorRuntimeOptions = Omit<
     brainSelection?(model: OperatorModelSelection): OperatorModelSelection;
     /** The models new chats can run, with the daemon's configured one first. */
     brainChoices?(): import("@overseer/protocol").BrainChoice[];
+    /** What a Brain thread begins with to go on from another one. Without it, no model can change. */
+    continuedRecords?: ContinueRecords;
   };
   t3Inspector?: T3ThreadWatcherOptions["inspector"];
   /** Optional plugin root override for loading bundled `skyphone` phone-call-only skills. */
@@ -5322,6 +5330,58 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const creatingThreads = new Map<string, Promise<OperatorContract>>();
 
+  /** Goes on with another model in a new thread, which knows what the present one does. */
+  const changeBrainModel = (
+    sessionId: string,
+    threadGeneration: number,
+    choice: SessionModelUpdate,
+  ): SessionModel => {
+    const { continuedRecords, brainChoices } = options.operators;
+    const offered = brainChoices
+      ?.call(options.operators)
+      .find(({ provider, model }) => provider === choice.instanceId && model === choice.model);
+    if (!offered || !continuedRecords) throw new Error("This model is not available");
+    const efforts = offered.effort?.values.map(String) ?? [];
+    if (!choice.effort || !efforts.includes(choice.effort))
+      throw new Error("Unsupported effort for this Brain model");
+    if (openAiConnections.has(sessionId)) throw new Error("End the call before changing the model");
+    if (
+      choice.expectedThreadGeneration !== threadGeneration ||
+      creatingThreads.has(`${sessionId}:${threadGeneration}`)
+    )
+      throw new Error("Session changed. Reopen the model picker.");
+    const model = {
+      instanceId: offered.provider,
+      model: offered.model,
+      options: [{ id: "reasoningEffort", value: choice.effort }],
+    };
+    const begun = ledger.changeBrainModel(
+      { sessionId, threadGeneration, lane: "work", effort: choice.effort },
+      continuedRecords,
+      (generation) => ({
+        ...generation,
+        opencodeSessionId: brainThreadId(sessionId, generation.threadGeneration),
+        directory: BRAIN_PROJECT_ID,
+        agent: "brain",
+        providerId: model.instanceId,
+        modelId: model.model,
+        variant: JSON.stringify(model.options),
+      }),
+    );
+    const previous = sessionOperators.get(sessionId);
+    sessionOperators.delete(sessionId);
+    if (previous)
+      void options.operators.discard(previous).catch((error) => options.onError?.(error));
+    return {
+      ...modelChoice(model),
+      effort: choice.effort,
+      modelLabel: offered.model_label,
+      threadGeneration: begun.threadGeneration,
+      efforts,
+      adaptive: false,
+    };
+  };
+
   /**
    * The one place a session's thread is created: on the first use of each generation, from the
    * session's own settings, and recorded before anything is sent to it. Concurrent first uses of
@@ -8952,7 +9012,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (choice) {
             if (!editable) throw new Error("Only the session owner can change Brain effort");
             if (choice.instanceId !== current.instanceId || choice.model !== current.model)
-              throw new Error("Start a new chat to change the brain's model");
+              return changeBrainModel(sessionId, generation.threadGeneration, choice);
             if (!choice.effort || !efforts.includes(choice.effort))
               throw new Error("Unsupported effort for this Brain model");
             if (
@@ -10648,7 +10708,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (
             closing ||
             !canPeekContext(id) ||
-            originatingGeneration !== ledger.operatorGeneration(id)?.threadGeneration
+            originatingGeneration === undefined ||
+            !goesOnStill(ledger.database, id, originatingGeneration)
           )
             return;
           ledger.contextPointers.upsertPointer({

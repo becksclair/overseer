@@ -651,6 +651,13 @@ export class BrainSubagentCoordinator {
     this.#notifyChanged(sessionId);
   }
 
+  /** The conversation went on in another thread, and the workers that wait for work belong to it. */
+  goOn(sessionId: string, from: number, to: number): void {
+    for (const live of this.#live.values())
+      if (live.voiceSessionId === sessionId && live.threadGeneration === from)
+        live.threadGeneration = to;
+  }
+
   /** Asked before a worker starts, so Kate hears it at once and not from a worker that failed. */
   async #unavailable(model: OperatorModelSelection): Promise<string | undefined> {
     const reason = await this.#options.unavailable?.(model);
