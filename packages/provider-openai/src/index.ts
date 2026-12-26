@@ -54,6 +54,7 @@ import {
   createScreenJudge,
   isAside,
   type JobsVerdict,
+  isGivenWords,
   settleStop,
   type BackgroundJudge,
   type HangupJudge,
@@ -1037,6 +1038,7 @@ const asHandedOver = (
   { mayBeWork, handedOverAgain }: DialogueTurn,
   intent: TurnIntent,
 ): TurnIntent => (mayBeWork || handedOverAgain ? "unsure" : intent);
+const hasStop = ({ stops }: DialogueTurn) => stops !== undefined && stops !== "nothing";
 const isKept = ({ visual, withheld }: Pick<DialogueTurn, "visual" | "withheld">) =>
   !visual && !withheld;
 const phoneLinesOf = (dialogue: readonly DialogueTurn[]): string[] =>
@@ -1113,6 +1115,8 @@ export type ActiveWork = {
 export { isUnconfirmedJob, type AskedOn, type OpenWorkState } from "./prompts/index.ts";
 /** One thing the owner asked for. `sources` are those of all its words. */
 export type OpenWork = Omit<OpenWorkLine, "seconds" | "step"> & {
+  /** The call whose words are added to it, or null if none is. Not given if any call's are. */
+  takesWordsOf?: string | null;
   /** Given if it can be stopped by itself, on this call or where it was asked for. */
   job?: Job;
   at?: number;
@@ -1478,7 +1482,7 @@ type ActiveCall = {
    * The words that wanted something stopped and did not tell what, and the IDs of what was open
    * then. She was to ask which.
    */
-  unclearStop?: { turn: DialogueTurn; among: ReadonlySet<string> };
+  unclearStop?: { turn: DialogueTurn; among: Set<string>; isStarting?: boolean };
   /** User turns whose words have not been acted on or let go yet. */
   unrouted?: Map<DialogueTurn, UnroutedTurn>;
   /** A delegation whose words have not arrived yet. */
@@ -6582,8 +6586,12 @@ export class OpenAiLiveGateway {
 
   private openJobs(call: ActiveCall): Job[] {
     try {
-      return (this.opts.openWork?.(call.voiceSessionId) ?? []).flatMap(({ job, state }) =>
-        job && state !== "stopping" ? [job] : [],
+      return (this.opts.openWork?.(call.voiceSessionId) ?? []).flatMap(
+        ({ job, state, takesWordsOf }): Job[] => {
+          if (!job || state === "stopping") return [];
+          const isOthers = takesWordsOf !== undefined && takesWordsOf !== call.providerSessionId;
+          return [isOthers ? { ...job, takesNoWords: true } : job];
+        },
       );
     } catch (error) {
       this.opts.onError?.(error);
@@ -6601,19 +6609,20 @@ export class OpenAiLiveGateway {
   ): Pick<TurnIntentRequest, "stoppable"> {
     if (!this.isOwnersCall(call)) return {};
     const jobs = this.openJobs(call);
+    if (unstarted) jobs.push(unstarted);
     // Her question was about what was open then. What has ended since is no longer in it, and with
     // anything new beside it the words could be taken for a stop of that.
     const { unclearStop: asked } = call;
-    if (jobs.some(({ id }) => !asked?.among.has(id))) call.unclearStop = undefined;
+    if (!asked?.isStarting && jobs.some(({ id }) => !asked?.among.has(id)))
+      call.unclearStop = undefined;
     const unclear =
       call.unclearStop && !this.isForgotten(call, call.unclearStop.turn)
         ? call.unclearStop.turn.text
         : undefined;
-    if (unstarted) jobs.push(unstarted);
-    const isKnown = ({ id, isCalls }: Job) =>
+    const isKnown = (job: Job) =>
       activeTask !== undefined
-        ? isCalls
-        : waitingTask?.state === "queued" && waitingTask.taskId === id;
+        ? isGivenWords(job)
+        : waitingTask?.state === "queued" && waitingTask.taskId === job.id;
     if (!jobs.length) return {};
     return {
       stoppable: {
@@ -7635,7 +7644,8 @@ export class OpenAiLiveGateway {
         // A foreground completion cannot give a Mac turn a second authorization vote.
         const running =
           inspection.desktopActive || this.opts.activeTask?.(call.voiceSessionId) !== undefined;
-        if (running || inspection.desktopMode === "on") {
+        // Her stop is dealt with, so only the rest of the words is left, whatever has ended since.
+        if (running || inspection.desktopMode === "on" || hasStop(request.turn)) {
           if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
           if (intent === "none") {
             const note = this.answerYourself(call, request.turn, request);
@@ -7650,17 +7660,8 @@ export class OpenAiLiveGateway {
             return;
           }
           if (!running) {
-            if (intent === "steer") {
-              call.claimed.add(request.turn);
-              return await this.emit(
-                call,
-                request.turn,
-                "delegate_to_operator",
-                delegationId,
-                text,
-                folded,
-              );
-            }
+            if (intent === "steer")
+              return await this.handOver(call, request.turn, delegationId, folded);
             this.recordRoute(request.turn, "no_handoff", "conversation");
             return;
           }
@@ -7728,26 +7729,7 @@ export class OpenAiLiveGateway {
             void this.checkBackground(call, dialogue, { turn: request.turn });
           return;
         }
-        // Work another turn started while this one was judged: wait until it is visible, with
-        // nothing awaited between that check and starting work, so one start never races another.
-        let starting;
-        do await (starting = call.starting);
-        while (starting !== call.starting);
-        if (call.closed) return;
-        this.promoteNonVisualTurn(call, request.turn);
-        if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
-          for (const id of folded) this.fold(call, id);
-          call.work?.folded.push(delegationId);
-          return await this.emit(call, request.turn, "steer_operator", delegationId, text);
-        }
-        return await this.emit(
-          call,
-          request.turn,
-          "delegate_to_operator",
-          delegationId,
-          text,
-          folded,
-        );
+        return await this.handOver(call, request.turn, delegationId, folded);
       }
       // A Reset came while something was awaited above. The next delegation is not for these words.
       if (this.isForgotten(call, request.turn)) return;
@@ -7982,6 +7964,29 @@ export class OpenAiLiveGateway {
     this.emitHangupCall(call, turn, delegationId, reasonOverride);
   }
 
+  /** Adds her words to the work that runs, or starts some. */
+  private async handOver(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    delegationId: string | undefined,
+    folded: string[],
+  ): Promise<void> {
+    call.claimed.add(turn);
+    // Work another turn started while this one was judged: wait until it is visible, with
+    // nothing awaited between that check and starting work, so one start never races another.
+    let starting;
+    do await (starting = call.starting);
+    while (starting !== call.starting);
+    // What a call has not acted on is judged again as it ends. Her stop was, so the rest goes on.
+    if (call.closed && !turn.isHandled) return;
+    this.promoteNonVisualTurn(call, turn);
+    if (this.opts.activeTask?.(call.voiceSessionId) === undefined)
+      return this.emit(call, turn, "delegate_to_operator", delegationId, turn.text, folded);
+    for (const id of folded) this.fold(call, id);
+    if (delegationId !== undefined) call.work?.folded.push(delegationId);
+    return this.emit(call, turn, "steer_operator", delegationId, turn.text);
+  }
+
   /** Start work (or tool-free visual inspection) for a turn the voice model did not delegate. */
   private async recover(call: ActiveCall, request: Request, dialogue: Dialogue): Promise<void> {
     try {
@@ -8012,6 +8017,8 @@ export class OpenAiLiveGateway {
         if (delegationId) for (const id of [delegationId, ...folded]) this.tell(call, id, note);
         return;
       }
+      if (hasStop(request.turn))
+        return await this.handOver(call, request.turn, delegationId, folded);
       if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
         this.recordRoute(request.turn, "active_task", "withheld");
         this.hold(call, request.turn);
@@ -9564,6 +9571,7 @@ export class OpenAiLiveGateway {
       ...(source && afterHiddenQuestion(source)),
       ...(source && unclearAddition(source, name)),
       ...(source?.handedOverAgain && source.lookId !== undefined && { endsLook: source.lookId }),
+      ...(call.closed && { afterHangUp: true }),
     };
     const sink = source && this.causal.get(source)?.sink;
     sink?.({ type: "request", request });
@@ -9586,7 +9594,18 @@ export class OpenAiLiveGateway {
     }
     if (source?.sendsMessage && (name === "delegate_to_operator" || name === "steer_operator"))
       this.tellBlockedSend(call);
-    const sent = (async () => this.opts.onFunctionCall(request))();
+    const asked =
+      source && call.unclearStop?.turn === source && name !== "cancel_operator_task"
+        ? call.unclearStop
+        : undefined;
+    // What the rest of these words starts does not end her question which job is to stop.
+    if (asked) asked.isStarting = true;
+    const sent = (async () => this.opts.onFunctionCall(request))().finally(() => {
+      if (!asked) return;
+      for (const job of this.openJobs(call))
+        if (job.request === source!.text) asked.among.add(job.id);
+      asked.isStarting = false;
+    });
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
     try {
       await sent;

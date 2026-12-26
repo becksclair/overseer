@@ -73,6 +73,8 @@ export type Job = {
   isHeld?: true;
   /** The work that a call talks to: what is said to be added goes there. */
   isCalls?: true;
+  /** Not what is said on this call, as another one asked for it. That is a request of its own. */
+  takesNoWords?: true;
   /** The device that it was asked for on, if that is not the one of the call. */
   askedOn?: AskedOn;
   /** A call can tell of it, and not stop it. */
@@ -485,6 +487,8 @@ const LIKELY_STOP = 0.5;
 const SURE_STOP = 0.6;
 const WHICH_MIN_CONFIDENCE = 0.6;
 const ASKS_MORE_MIN_CONFIDENCE = 0.6;
+/** Whether what is said to be added goes to this job. */
+export const isGivenWords = ({ isCalls, takesNoWords }: Job) => isCalls === true && !takesNoWords;
 const stopChance = (stops: TurnAnswer | undefined) =>
   (stops?.probabilities.job ?? 0) + (stops?.probabilities.unsaid ?? 0);
 function jobsVerdict(
@@ -503,7 +507,7 @@ function jobsVerdict(
         ? jobs.filter((_, index) => which.choice === "all" || which.choice === `job_${index + 1}`)
         : "unclear",
     isLikelyOwn: jobs.some(
-      ({ isCalls }, index) => isCalls === true && which?.choice === `job_${index + 1}`,
+      (job, index) => isGivenWords(job) && which?.choice === `job_${index + 1}`,
     ),
     asksMore: more?.choice === "yes" && more.confidence >= ASKS_MORE_MIN_CONFIDENCE,
     isAboutTalk:
@@ -561,7 +565,7 @@ export function settleStop(
     const stops =
       which === "unclear" || !isSure
         ? []
-        : which.filter(({ isCalls }) => !(isCalls && goesOnAs === "steer"));
+        : which.filter((job) => !(isGivenWords(job) && goesOnAs === "steer"));
     // One and the same sentence can give that work up, or only what is kept about it.
     const isEither = isCorrection && !asksMore;
     return { intent: goesOnAs, stops: stops.length ? stops : isEither ? "unclear" : "nothing" };
@@ -1608,9 +1612,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         // with every turn, the judge took a mere "stop talking" for a stop of the work.
         const again = await judgeJobs(true);
         const before = aboutJobs;
-        if (again.length) aboutJobs = again;
-        // As with any stop that cannot be judged, she asks.
-        if (!aboutJobs?.length && answer?.choice === "cancel")
+        const isTold = again[0] !== undefined;
+        if (isTold) aboutJobs = again;
+        // As with any stop that cannot be judged, she asks. There can be one beside a correction
+        // whatever that is taken for.
+        if (!aboutJobs?.[0])
           stoppable?.onVerdict({
             chance: 1,
             which: "unclear",
@@ -1623,8 +1629,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             isCorrection: true,
             // One of the jobs can be about the same as the reminder, so she asks before it stops.
             // Told of the reminder, the judge can miss a stop beside it, and untold it takes the
-            // reminder for a job, so both count.
-            ...(callsOffReminder && {
+            // reminder for a job, so both count. Untold it also takes a mere correction for a stop.
+            ...((callsOffReminder || !isTold) && {
               which: "unclear",
               chance: (verdict.chance + stopChance(before?.[0] ?? aboutJobs?.[0])) / 2,
             }),
@@ -1758,7 +1764,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       return choice as TurnIntent;
     } catch (error) {
       options.onError?.(error);
-      if (judgedJobs) tellVerdict(await judgedJobs);
+      // Nobody knows whether they change something that is saved, so she asks before a job stops.
+      if (judgedJobs)
+        tellVerdict(await judgedJobs, () => ({ which: "unclear", isCorrection: true }));
       return "unsure";
     }
   };

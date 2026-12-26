@@ -28,14 +28,15 @@ export async function session({
   isOn = true,
   isWithheld = false,
   ownsMac = false,
+  realtime = new FakePhoneRealtime(),
   ...options
 }: {
   isOn?: boolean;
   isWithheld?: boolean;
   ownsMac?: boolean;
+  realtime?: FakePhoneRealtime;
 } & Partial<OperatorRuntimeOptions> = {}) {
   const chatLane = { isOn };
-  const realtime = new FakePhoneRealtime();
   const work = await startTypedWork(
     {
       openAiRealtime: realtime,

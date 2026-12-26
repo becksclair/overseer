@@ -3,13 +3,14 @@
  * On the real daemon runtime with scripted models.
  */
 import { describe, expect, spyOn, test } from "bun:test";
+import type { FunctionCall } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { MAC, note, session, working } from "./chat-lane-fixture.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import { reset } from "./main-conversation-fixture.ts";
-import { openCall, toolDefinition } from "./phone-runtime-fixture.ts";
+import { FakePhoneLines, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall, resetCommand } from "./runtime-fixture.ts";
 import { write } from "./typed-work-fixture.ts";
@@ -645,6 +646,158 @@ describe("by voice", () => {
     await until(() => all.ends().length === 2);
     expect(all.states()).toEqual({ Cat: "cancelled", Ferns: "completed" });
     expect(all.work.notes).toHaveLength(1);
+  });
+});
+
+describe("on a later call, while the work of an earlier one goes on", () => {
+  const BOTH = "Stop looking for a cat sitter, and from now on ask for Tom.";
+  const RULE = "When you look for a sitter, ask for Tom.";
+
+  /** Call 1 has left a job with a helper at it, and the owner has typed another one since. */
+  async function later() {
+    const all = await both({
+      realtime: new FakePhoneLines(),
+      judgeRuleChange: async () => true,
+      lastWordsWaitMs: 1,
+    });
+    const { runtime, ledger } = all.work;
+    const release = all.work.holdWorkers();
+    const send = (line: string, name: "delegate_to_operator" | "steer_operator", more: object) =>
+      runtime.handleOpenAiFunctionCall({
+        voiceSessionId: MAC,
+        providerSessionId: line,
+        providerCallId: `${line}-${name}`,
+        name,
+        ...more,
+      });
+    const { hangUp } = await all.begin();
+    all.work.follow([working("Gardener")]);
+    await send("line-1", "delegate_to_operator", { instruction: "Note Gardener" });
+    await until(() => all.helpers().length === 1);
+    await hangUp();
+    await all.typeWorking("sitter", "Sitter");
+
+    const call = await all.begin();
+    const jobs = () => runtime.openWork(MAC)!.filter(({ job }) => job && !job.by);
+    const jobNamed = (request: string) => jobs().find(({ job }) => job!.request === request);
+    const rules = () => ledger.standingInstructions.list().map(({ text }) => text);
+    const asked = all.work.requests.length;
+    return {
+      ...all,
+      ...call,
+      release,
+      jobNamed,
+      rules,
+      /** Stops the sitter and hands over the same words, as the call does. */
+      async says(more: Pick<FunctionCall, "afterHangUp" | "promised"> = {}) {
+        all.work.follow([
+          { says: "A gardener is found." },
+          ["add_standing_instruction", { text: RULE }],
+          { says: "Tom it is." },
+        ]);
+        const said = [{ providerSessionId: "line-2", role: "user" as const, startMs: 1_000 }];
+        runtime.recordVoiceTurn({ voiceSessionId: MAC, ...said[0]!, text: BOTH, sources: [] });
+        await runtime.handleOpenAiFunctionCall({
+          voiceSessionId: MAC,
+          providerSessionId: "line-2",
+          providerCallId: "stop",
+          name: "cancel_operator_task",
+          taskId: jobNamed("Note Sitter")!.job!.id,
+          ...(more.afterHangUp && { afterHangUp: true }),
+        });
+        await send("line-2", "steer_operator", { instruction: BOTH, said, ...more });
+      },
+      /** What the threads were given since, and the rules once all is over. */
+      async ends() {
+        // Nothing of it went to the work of the other call.
+        expect(jobNamed(BOTH)?.state).toBe("held");
+        expect(all.open()).toMatchObject({ work: expect.any(String) });
+        expect(all.work.requests.slice(asked).some(({ text }) => text.includes(BOTH))).toBe(false);
+        release();
+        await until(() => rules().length > 0 && Object.keys(all.open()).length === 0);
+        expect(rules()).toEqual([RULE]);
+        expect(all.ends()).toEqual(["TaskCancelled", "TaskCompleted", "TaskCompleted"]);
+        expect(ledger.delegationSteers()).toEqual([]);
+      },
+    };
+  }
+
+  test.each([
+    ["a correction beside a stop", {}],
+    [
+      "what she has promised",
+      { promised: [{ at: 1_000, reply: "I'll note that.", isDropped: false }] },
+    ],
+  ])("%s is a request of its own, which comes after that work", async (_, more) => {
+    const c = await later();
+    await c.says(more);
+    const heard = c.realtime.outputs.filter(({ providerCallId }) => providerCallId !== "stop");
+    expect(heard).toMatchObject([{ providerSessionId: "line-2", output: { status: "queued" } }]);
+    await c.ends();
+    await until(() =>
+      c.realtime.outputs.some(({ output }) => JSON.stringify(output).includes("Tom it is")),
+    );
+  });
+
+  test("it keeps its rights though they hang up before its turn comes", async () => {
+    const c = await later();
+    await c.says();
+    await c.hangUp();
+    await c.ends();
+  });
+
+  test("it waits as well while that work has a card open", async () => {
+    const all = await both({ realtime: new FakePhoneLines() });
+    const { runtime } = all.work;
+    const send = (line: string, name: FunctionCall["name"], instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        voiceSessionId: MAC,
+        providerSessionId: line,
+        providerCallId: `${line}-${name}`,
+        name,
+        instruction,
+      });
+    const { hangUp } = await all.begin();
+    all.work.follow([write("See you at eight"), { says: "Sent." }, { says: "Tom it is." }]);
+    await send("line-1", "delegate_to_operator", "Tell Nora about eight");
+    await hangUp();
+    const card = await (await all.owner()).card();
+    await all.begin();
+    await send("line-2", "steer_operator", "From now on ask for Tom.");
+    expect(all.realtime.outputs.at(-1)!.output).toEqual({ status: "queued" });
+    (await all.owner()).approve(card);
+    await until(() => all.ends().length === 2);
+    expect(all.ends()).toEqual(["TaskCompleted", "TaskCompleted"]);
+  });
+
+  test("so is one while a typed request holds the only lane", async () => {
+    const all = await both({ isOn: false });
+    const release = all.work.holdWorkers();
+    await all.typeWorking("sitter", "Sitter");
+    await all.begin();
+    all.work.follow([{ says: "A sitter is found." }, { says: "Tom it is." }]);
+    await all.work.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: MAC,
+      providerSessionId: `rtc_${MAC}`,
+      providerCallId: "wish",
+      name: "steer_operator",
+      instruction: "From now on ask for Tom.",
+    });
+    expect(all.realtime.outputs).toMatchObject([{ output: { status: "queued" } }]);
+    expect(all.ends()).toEqual([]);
+    release();
+    await until(() => all.ends().length === 2);
+    expect(all.ends()).toEqual(["TaskCompleted", "TaskCompleted"]);
+    expect(all.work.requests.at(-1)!.text).toContain("From now on ask for Tom.");
+  });
+
+  test("so is a correction said as they hang up", async () => {
+    const c = await later();
+    // What is said on this one is not added to it.
+    expect(c.jobNamed("Note Gardener")?.takesWordsOf).toBe("line-1");
+    await c.hangUp();
+    await c.says({ afterHangUp: true });
+    await c.ends();
   });
 });
 

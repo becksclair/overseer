@@ -40,6 +40,8 @@ type Running = Request &
     cancelledBy?: unknown;
     /** What it asks them now. */
     question?: string | undefined;
+    /** The call whose words are added to it, or null if none is. */
+    takesWordsOf?: string | null | undefined;
   };
 type Options = {
   ledger: Ledger;
@@ -248,7 +250,8 @@ function workOf(
       work.what,
       running.lane === "work" && !isElsewhere ? { isCalls: true } : {},
     );
-    const { question } = running;
+    const { question, takesWordsOf } = running;
+    if (work.job.isCalls && takesWordsOf !== undefined) work.takesWordsOf = takesWordsOf;
     if (work.what !== undefined && sources && areNamed(sources) && (question || step)) {
       work.sources = sources;
       if (waitsFor) work.question = question;

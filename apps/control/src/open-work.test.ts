@@ -76,6 +76,7 @@ const asRunning = ({ taskId, askedAt }: { taskId: string; askedAt: number }) => 
   state: "running" as const,
   at: askedAt,
   job: { id: taskId, request: REQUEST, isCalls: true as const },
+  takesWordsOf: "rtc_voice_1",
   sources: [],
 });
 

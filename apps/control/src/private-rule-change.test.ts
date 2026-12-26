@@ -5,7 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { enrollPhone, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
 import { createPublicWebVerifyBinding, PUBLIC_WEB_SEARCH_TOOL_NAME } from "./public-web-verify.ts";
 import { type Call, startTypedWork, type Step } from "./typed-work-fixture.ts";
 
@@ -22,23 +22,6 @@ const REFUSED = "They can ask for just this change in a request of its own";
 const SEARCHES: Call = [PUBLIC_WEB_SEARCH_TOOL_NAME, { query: "Tollgate Roasters" }];
 const STANDS: Step = { says: "That is how it stands." };
 
-/** Each connection of a call has an ID of its own, as with the service. */
-class Lines extends FakePhoneRealtime {
-  override async createCall(input: Parameters<FakePhoneRealtime["createCall"]>[0]) {
-    await super.createCall(input);
-    return { answerSdp: "v=0\r\nanswer", providerSessionId: this.#name(input) };
-  }
-
-  override isCallActive(input: Parameters<FakePhoneRealtime["isCallActive"]>[0]) {
-    return this.active.has(input.voiceSessionId) && input.providerSessionId === this.#name(input);
-  }
-
-  #name({ voiceSessionId }: { voiceSessionId: string }) {
-    const lines = this.created.filter((one) => one.voiceSessionId === voiceSessionId);
-    return `line-${lines.length}`;
-  }
-}
-
 /**
  * The rule says Heron, and what the page of the roaster says asks for the Marlin. The judge would
  * allow whatever it is asked about.
@@ -46,7 +29,7 @@ class Lines extends FakePhoneRealtime {
 async function atTheRoaster() {
   const judged: { dialogue: unknown }[] = [];
   const work = await startTypedWork({
-    openAiRealtime: new Lines(),
+    openAiRealtime: new FakePhoneLines(),
     judgeRuleChange: async (input) => {
       judged.push(input);
       return true;
