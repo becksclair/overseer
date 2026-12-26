@@ -181,6 +181,7 @@ async function played(how: Played) {
     toolCalls: () => [],
     refusedWhatsApp: () => 0,
     foreignEdits: async () => [],
+    computerIdle: () => undefined,
     sideband: async () => ({ appended: [], received: {} }),
     leftForHer: () => ({ reminders: [], inbox: [], openJobs: [] }),
     screenUse: () => ({ shared: 0, read: 0 }),

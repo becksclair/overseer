@@ -246,6 +246,7 @@ async function capped(
     },
     sideband: async () => ({ appended: [], received: {} }),
     foreignEdits: async () => [],
+    computerIdle: () => undefined,
     ledgerEvents: () => [],
     leftForHer: () => ({ reminders: [] }),
     drafts: () => [],
@@ -555,6 +556,7 @@ test("the voices count towards the limit, and words under way at the cut are boo
         return call;
       },
       foreignEdits: async () => [],
+      computerIdle: () => undefined,
       sideband: async () => ({ appended: [], received: {} }),
       leftForHer: () => ({ reminders: [] }),
       stopWorkers: async () => void done.push("her daemon stopped"),

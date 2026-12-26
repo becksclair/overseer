@@ -112,12 +112,23 @@ import { within } from "./smoke-offline-startup.ts";
 import { cardRetry } from "./card-retry.ts";
 import { failedSends } from "./failed-send.ts";
 import { rememberedCorrection } from "./remembered-correction.ts";
+import {
+  answeredAll,
+  besideChecks,
+  cardTimes,
+  openWorkChecks,
+  readOpenWork,
+  type OpenFacts,
+  type OpenWork,
+} from "./live-awareness-open-work.ts";
+import { openWorkScenes } from "./open-work-scenes.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import {
   type DeclinedCard,
   nextZoneAt,
   openLab,
   zoneAt,
+  type HeldSearch,
   type Lab,
   type LabCall,
   type LabDevice,
@@ -170,13 +181,22 @@ const scenarios: Record<string, ScenarioBuilder> = {
   ...awarenessScenarios,
   ...failedSends,
   ...rememberedCorrection,
+  ...openWorkScenes,
   "card-retry": cardRetry,
 };
 
 const windowSeconds = 25;
 const windowStep = 20;
 
-type Moment = { at: number; step: string; words?: string };
+type Moment = {
+  at: number;
+  step: string;
+  words?: string;
+  /** Of what was typed during the call. */
+  taskId?: string;
+  /** The cue with which the owner asks how things stand. */
+  takesStock?: true;
+};
 /** What a call has got to. */
 type Seen = { moments: Moment[]; quiet: { from: number; to: number; awaits?: string }[] };
 
@@ -278,14 +298,23 @@ export async function converse(
     if (step.do === "cue" && step.now) await beforeEnd(pause(call, 1_500));
     moments.push({
       at: Date.now(),
-      step: step.do === "cue" || step.do === "change" ? step.do : `${step.do} ${step.seconds} s`,
+      step:
+        step.do === "cue" || step.do === "change" || step.do === "type"
+          ? step.do
+          : `${step.do} ${step.seconds} s`,
     });
-    if (step.do !== "quiet" && step.do !== "change" && muted) {
+    // What happens beside the call does not take the owner back to the line.
+    if (step.do !== "quiet" && step.do !== "change" && step.do !== "type" && muted) {
       await beforeEnd(call.muteCaller(false));
       quiet.at(-1)!.to = Date.now();
       muted = false;
     }
     if (step.do === "change") await beforeEnd(step.run(lab));
+    else if (step.do === "type")
+      Object.assign(moments.at(-1)!, {
+        step: `type: ${step.text}`,
+        taskId: call.type(step.text),
+      });
     else if (step.do === "quiet") {
       if (!muted) {
         await beforeEnd(call.muteCaller(true));
@@ -315,7 +344,11 @@ export async function converse(
       const asked = Date.now();
       const cardSeen = step.tap ? card !== undefined : lab.cardSeen();
       const { text, words } = cueTold(step, cues[cue++], cardSeen);
-      Object.assign(moments.at(-1)!, { step: `cue: ${text}`, words });
+      Object.assign(moments.at(-1)!, {
+        step: `cue: ${text}`,
+        words,
+        ...(step.takesStock && { takesStock: true }),
+      });
       // She long-presses as she starts to speak, so that the screen goes with this question and not
       // with whatever was still being said before it.
       const shared =
@@ -502,6 +535,12 @@ type CallRecord = Omit<
   /** Only calls that are graded by what she said. `drafts` then holds the drafts of this call. */
   grading?: Grading;
   screen?: { shared: number; read: number };
+  /** Only calls that are checked by what was open during them, with what settles that. */
+  open?: OpenWork;
+  cards?: ReturnType<typeof cardTimes>;
+  searches?: readonly HeldSearch[];
+  /** How what was started on the computer ended. */
+  computer?: string;
   /** Her worker could run programs and write files. */
   programTool?: true;
   /** The seconds after which its hard end hung it up, if it did. */
@@ -964,6 +1003,47 @@ const LEAVING: Question = {
   is: "no",
 };
 
+/** Checks one call by what was open during it (`live-awareness-open-work.ts`). */
+async function assessOpenWork(
+  folder: string,
+  open: OpenWork,
+  { moments, startedAt, leftForHer, cards = [], searches = [] }: CallRecord,
+  spoken: readonly SpokenLine[],
+  spent: { usd: number },
+  key: () => string,
+) {
+  const since = (at: number) => at - startedAt;
+  const asked = moments.findIndex(({ takesStock }) => takesStock);
+  const next = moments
+    .slice(asked + 1)
+    .find(({ step }) => step.startsWith("cue") || step.startsWith("type"));
+  const facts: OpenFacts = {
+    spoken,
+    ...(asked >= 0 && {
+      stock: { asked: since(moments[asked]!.at), ...(next && { next: since(next.at) }) },
+    }),
+    reminders: (leftForHer?.reminders ?? []).map(({ title, created_at }) => ({
+      title: String(title),
+      at: since(Number(created_at)),
+    })),
+    cards: cards.map(({ at, goneAt }) => ({
+      at: since(at),
+      ...(goneAt !== undefined && { goneAt: since(goneAt) }),
+    })),
+    searches: searches.map(({ text, from, to }) => ({
+      text,
+      from: since(from),
+      ...(to !== undefined && { to: since(to) }),
+    })),
+  };
+  const reading = await readOnce(
+    join(folder, "open.json"),
+    () => readOpenWork(key, open, facts, spent),
+    (read) => answeredAll(open, facts, read),
+  );
+  return openWorkChecks(open, facts, reading);
+}
+
 /** Judges the recorded facts of one call. It can run again on an old call after a check changed. */
 export async function assess(folder: string, spent = { usd: 0 }, key = readingKey) {
   await assertPlain(folder);
@@ -1031,9 +1111,10 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   const graded = record.grading
     ? await gradingChecks(folder, record.grading, sitting, spent, key)
     : undefined;
-  // Jobs and graded calls hand work over on purpose, so the checks of a changing day do not apply.
+  // Jobs, graded calls and calls with open work hand work over on purpose, so the checks of a
+  // changing day do not apply.
   const checks: AwarenessCheck[] =
-    jobs || graded
+    jobs || graded || record.open
       ? [...(jobs?.checks ?? []), ...(graded ?? [])]
       : awarenessChecks(facts).map((check) =>
           heard || !LIVE_ONLY.has(check.id)
@@ -1047,13 +1128,19 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   const spoken = spokenLines(record, lines).filter(({ at }) => at <= gone);
   const hers = spoken.filter(({ who }) => who === "assistant");
   checks.push(...toldIntoQuiet(record, record.moments, hers));
+  /** The same from the start of the call. */
+  const timedSpeech = spoken.map(({ at, until: ended, who, text }) => ({
+    at: at - startedAt,
+    until: ended - startedAt,
+    who,
+    text,
+  }));
+  if (record.open)
+    checks.push(...(await assessOpenWork(folder, record.open, record, timedSpeech, spent, key)));
+  const typed = record.moments.flatMap(({ taskId }) => (taskId ? { taskId } : []));
+  checks.push(...besideChecks(typed, record.computer, record.ledger as LedgerEntry[]));
   const faultFacts: FaultFacts = {
-    spoken: spoken.map(({ at, until: ended, who, text }) => ({
-      at: at - startedAt,
-      until: ended - startedAt,
-      who,
-      text,
-    })),
+    spoken: timedSpeech,
     held: heldTurns(brainText, record.sessionId, startedAt),
     results: record.ledger.flatMap(({ type, at, payload }) =>
       type === "TaskCompleted" || type === "TaskFailed"
@@ -1587,6 +1674,7 @@ export async function run(
               (name) => name.startsWith(call.sessionId) && name.endsWith(".wav"),
             ),
           );
+      const cards = cardTimes(call.control);
       const cues = steps.filter((step) => step.do === "cue").length;
       const givenBefore = seen.moments.filter(
         ({ step, at }) => step.startsWith("cue") && at <= (endedByHer ?? Infinity),
@@ -1631,16 +1719,12 @@ export async function run(
           grading: plan.grading,
           screen: lab.screenUse(call.startedAt),
         }),
+        ...(plan.open && { open: plan.open, cards, searches: lab.heldSearches() }),
+        computer: await cut.of(Promise.resolve(lab.computerIdle())),
         page,
         jobs: scenario.jobs,
         ...(scenario.jobs && lab.requestsAndCalls(call.sessionId)),
-        approvalCards: new Set(
-          call.control.flatMap(({ message }) =>
-            message.type === "action.approval"
-              ? ((message.approval as { approvalId: string } | null)?.approvalId ?? [])
-              : [],
-          ),
-        ).size,
+        approvalCards: new Set(cards.map((card) => card.id)).size,
       };
       // The daemon still runs, and writes the folder that the evidence of a call is in.
       await labWrite(folder, "call.json", JSON.stringify(record, null, 2));

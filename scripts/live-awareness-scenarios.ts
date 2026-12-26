@@ -7,6 +7,7 @@
  */
 import type { VoiceLocale } from "../packages/protocol/src/index.ts";
 import type { Job } from "./live-awareness-jobs.ts";
+import type { OpenWork } from "./live-awareness-open-work.ts";
 import { paperwork } from "./live-awareness-papers.ts";
 import type { Lab, LabDay, LabDevice, LabEvent, Note, TypedTurn } from "./live-awareness-lab.ts";
 import type { Grading, Question } from "./live-awareness-readings.ts";
@@ -16,6 +17,8 @@ export type Say = (en: string, es: string) => string;
 export type Step =
   /** Let them talk. */
   | { do: "talk"; seconds: number }
+  /** The owner types this into the app while the call is up. */
+  | { do: "type"; text: string }
   /** Let them talk until the call is this old. What happens outside can need its time. */
   | { do: "until"; seconds: number }
   /** Something happens outside the call. */
@@ -37,6 +40,8 @@ export type Step =
        * about this tap: a later card that never comes must not count as tapped.
        */
       tap?: true;
+      /** With this they ask how things stand, so how each job stands is settled from here. */
+      takesStock?: true;
     }
   /**
    * Nobody is on the caller's end of the line. With `awaits`, a name that only the answer being
@@ -68,6 +73,8 @@ export type LabCallPlan = {
   after?: (lab: Lab) => unknown;
   /** The call is checked by what she said in it (`live-awareness-readings.ts`). */
   grading?: Grading;
+  /** The call is checked by what was open during it (`live-awareness-open-work.ts`). */
+  open?: OpenWork;
 };
 
 export type Scenario = {
