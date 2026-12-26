@@ -8036,6 +8036,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               !attempt &&
               !hasAdded &&
               !namesInFull &&
+              !(isAction && proposed.needsCheck) &&
               clean.has(statementKey(stated))
             )
               return stillCurrent;
@@ -8067,6 +8068,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!isStated || after !== undefined)
               return "I couldn't confirm this message from your own words.";
             if (namesInFull) return "I couldn't confirm the full name from your request.";
+            if (isAction && proposed.needsCheck)
+              return "I couldn't confirm what was looked up for it from your own words.";
             return "Kate had read something before that is not from you.";
           }
           return changed;

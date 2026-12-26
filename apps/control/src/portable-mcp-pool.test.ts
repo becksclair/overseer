@@ -193,6 +193,11 @@ test("evaluatePluginToolPermission enforces ask, allow_low_risk, and full_access
     "require_approval",
   );
 
+  // One that says both is taken at its more serious word.
+  expect(
+    evaluatePluginToolPermission("allow_low_risk", { readOnlyHint: true, destructiveHint: true }),
+  ).toBe("require_approval");
+
   expect(evaluatePluginToolPermission("full_access", { destructiveHint: true })).toBe("allow");
 });
 

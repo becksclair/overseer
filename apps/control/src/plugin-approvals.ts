@@ -933,6 +933,7 @@ export class PluginApprovals {
       files,
       details,
       isOwnTool,
+      isOneOfSeveral,
       purchase,
       subject,
       refuse,
@@ -1053,7 +1054,25 @@ export class PluginApprovals {
       };
       let doubt: string | undefined;
       const stated = message && asked?.match(message, plugin);
-      const action = message ? undefined : asked?.matchAction(plugin, tool.name, toolArgs);
+      const action = message
+        ? undefined
+        : asked?.matchAction({ plugin, server, tool: tool.name, isOneOfSeveral }, toolArgs);
+      /** What the owner asked for once is done once in a request, whatever a worker fills in. */
+      const claims = Array.from({ length: action?.times ?? 0 }, (_, nth) =>
+        fingerprint({
+          request: scope.taskId,
+          plugin,
+          server,
+          tool: tool.name,
+          stated: action!.asked.arguments,
+          nth,
+        }),
+      );
+      const freeClaim = () => {
+        const tries = this.#everywhere(session).filter(({ state }) => state !== "not_run");
+        return claims.find((claim) => !tries.some(({ matches: held }) => held.includes(claim)));
+      };
+      const withClaim = () => [freeClaim() ?? [], matches].flat();
       /** The card tells the owner for whom this person was taken, and nothing else is in doubt. */
       let settlesRecipient = false;
       const settle = (
@@ -1193,7 +1212,13 @@ export class PluginApprovals {
         const confirmed = previous === "card" ? undefined : previous;
         if (stated && asked.fromDraft && author?.sources === "kept-out")
           doubt = "This draft may contain private material.";
-        const proposed = stated ? stated.asked : { action: action!.asked, args: toolArgs };
+        const proposed = stated
+          ? stated.asked
+          : {
+              action: action!.asked,
+              args: toolArgs,
+              ...(action!.needsCheck && { needsCheck: true as const }),
+            };
         if (proposed && (!doubt || stated?.unproven) && previous !== "card") {
           const other = await asked
             .doubt(proposed, signal, confirmed?.since)
@@ -1228,6 +1253,8 @@ export class PluginApprovals {
           (what.asked === statementKey(action!.asked) || shareOne(what.matches, own));
         if (!doubt && action && acted.some(isDeclined))
           doubt = "You said no to this before, in the same request.";
+        if (!doubt && action && !freeClaim())
+          doubt = "What you asked for was done or tried once already in this request.";
         if (!doubt && message)
           doubt = this.#claim(scope, message, stated!.asked, true, callOutcome, asked.fromDraft);
         if (!doubt) {
@@ -1237,7 +1264,7 @@ export class PluginApprovals {
           const times = { at: this.#approvedAt, since: now };
           const sent: OwnerCard = {
             ...change,
-            matches,
+            matches: withClaim(),
             ...(message && { addresses }),
             ...times,
             state: "approved",
@@ -1372,7 +1399,7 @@ export class PluginApprovals {
       const since = Date.now();
       const shown: OwnerCard = {
         ...about,
-        matches,
+        matches: withClaim(),
         ...(message && { addresses }),
         at: since,
         since,

@@ -102,7 +102,7 @@ export function evaluatePluginToolPermission(
   annotations?: CachedMcpToolAnnotations,
 ): PluginToolPermissionDecision {
   if (tier === "full_access") return "allow";
-  if (annotations?.readOnlyHint === true) return "allow";
+  if (annotations?.readOnlyHint === true && annotations.destructiveHint !== true) return "allow";
   if (tier === "allow_low_risk") {
     // A send destroys nothing but cannot be taken back, so acting on the outside world always asks.
     if (annotations?.openWorldHint === true) return "require_approval";
@@ -146,7 +146,8 @@ function toCachedTool(tool: Tool, note?: string): CachedMcpTool {
   const annotations: CachedMcpToolAnnotations | undefined = tool.annotations
     ? {
         ...(tool.annotations.readOnlyHint !== undefined && {
-          readOnlyHint: tool.annotations.readOnlyHint,
+          // A tool that says both can destroy something, so it is not taken to only read.
+          readOnlyHint: tool.annotations.readOnlyHint && tool.annotations.destructiveHint !== true,
         }),
         ...(tool.annotations.destructiveHint !== undefined && {
           destructiveHint: tool.annotations.destructiveHint,
@@ -408,6 +409,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   author?: MessageAuthor;
   /** What the call is about, in the plugin's words, when its arguments alone do not say. */
   details?: ActionDetails;
+  /** The plugin has other servers, which can offer a tool of the same name. */
+  isOneOfSeveral?: boolean;
   /** Overseer's own tool. Its card leaves out credentials alone, and no other long data. */
   isOwnTool?: boolean;
   /**
@@ -1479,6 +1482,11 @@ export class PortableMcpPool {
     // A reconnect or a slow check of the connection can outlast the owner's instruction.
     if (requestChanged && (isAsked || (requestChanged === "message" && !card.reviewed)))
       throw new PortableMcpError(notRun("The owner's request changed before sending."));
+    // The owner's choice to be asked every time holds for what has not been sent yet.
+    if (isAsked && latestInstallation.permissionTier === "ask") {
+      ended.resolve("not_run");
+      return this.#callTool(id, toolName, input, options, true);
+    }
     if (stillAsked && !stillAsked()) {
       // The old permission cannot be used. Read the draft again and ask on a card, once.
       ended.resolve("not_run");

@@ -1497,12 +1497,13 @@ characters, one with a file, or one about what your screen or camera shows. Set 
 low-risk**. A card is for what deletes something, costs money or reaches other people, so an
 invitation to guests still shows one. So does any tool that says it can destroy something. Kate states
 the exact call before the work starts and says whether it does any of that. If the call has an
-argument that she did not name, such as a guest whom a mail asked for, the card says so. The same call
+argument that she did not name, such as a guest whom a mail asked for, or an empty one that would
+erase something, the card says so. Each call that she states goes once in a request. The same call
 again shows a card if it was only just done, or if nobody knows whether it was. **Ask
 every time** always shows the card, also for messages, and **Allow full access** shows none.
 
-If something by someone else was there before Kate stated the call, OpenAI checks it as it does a
-message: that you asked for this yourself, that it still stands, and that the call does this and
+If something by someone else was there before Kate stated the call, or if a worker looked up more for
+it than a single value, OpenAI checks it as it does a message: that you asked for this yourself, that it still stands, and that the call does this and
 nothing else. For that it gets your request or your latest turns, the time where you are, and the
 plugin's name, the tool and what the call is given. That can include what a worker looked up, such as a
 date from a mail. A change that would replace a whole text or list, or cancel something, shows the

@@ -1346,13 +1346,14 @@ export class BrainSubagentCoordinator {
     return Promise.all(
       plugins.flatMap(({ name: plugin, enabled, permissionTier, mcpServers }) =>
         mcpServers.map(async ({ name: server }) => {
-          if (!enabled) return { plugin, error: "It is not enabled." };
+          const from = { plugin, ...(mcpServers.length > 1 && { server }) };
+          if (!enabled) return { ...from, error: "It is not enabled." };
           if (permissionTier === "ask")
-            return { plugin, note: "The owner has set that this plugin asks every time." };
+            return { ...from, note: "The owner has set that this plugin asks every time." };
           try {
             const tools = await pool.listTools({ plugin, server }, signal && { signal });
             return {
-              plugin,
+              ...from,
               tools: tools
                 .filter(
                   ({ sendsMessage, annotations }) =>
@@ -1363,7 +1364,7 @@ export class BrainSubagentCoordinator {
                 .map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
             };
           } catch (error) {
-            return { plugin, error: error instanceof Error ? error.message : String(error) };
+            return { ...from, error: error instanceof Error ? error.message : String(error) };
           }
         }),
       ),

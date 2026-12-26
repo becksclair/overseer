@@ -843,6 +843,7 @@ export async function createPluginSubagentRuntime(
                   let answer: OwnerAnswer | undefined;
                   const approved = await options.authorize!({
                     ...invocation,
+                    isOneOfSeveral: pkg.components.mcpServers.length > 1,
                     ...(asks && {
                       ...(invocation.message && { author: { agentId, sources: drawnOn() } }),
                       signal: whileAsking(invocation.signal),

@@ -117,6 +117,14 @@ function chatPlugin() {
       },
       async (args) => changes("delete", args),
     );
+    server.registerTool(
+      "archive_event",
+      {
+        inputSchema: { id: z.string() },
+        annotations: { readOnlyHint: true, destructiveHint: true },
+      },
+      async (args) => changes("archive", args),
+    );
     // Says nothing about itself.
     server.registerTool("tag_event", { inputSchema: { id: z.string() } }, (args) =>
       changes("tag", args),
@@ -226,13 +234,14 @@ async function owner(
   instruction = "Tell Ilse that Tuesday works.",
   device: "desktop" | "android" = "desktop",
   showsReasons = true,
+  otherServers: readonly string[] = [],
 ) {
   const directory = mkdtempSync(join(tmpdir(), "owner-asked-"));
   const plugins = join(directory, "plugins");
   const stateDirectory = join(directory, "state");
   const chat = chatPlugin();
   const id = { plugin: "chat", server: "chat" };
-  writeTestPlugin(plugins, id.plugin, id.server, chat.url);
+  writeTestPlugin(plugins, id.plugin, id.server, chat.url, otherServers);
 
   let ledger!: Ledger;
   let pool!: PortableMcpPool;
@@ -302,7 +311,10 @@ async function owner(
       },
     };
   }, instruction);
-  grants.enable(id, (await resolvePortableMcpTarget(id, stateDirectory, [plugins])).revision);
+  for (const server of [id.server, ...otherServers]) {
+    const one = { ...id, server };
+    grants.enable(one, (await resolvePortableMcpTarget(one, stateDirectory, [plugins])).revision);
+  }
   cleanups.push(async () => {
     await workers.close();
     await pool.close();
@@ -2248,19 +2260,21 @@ test("identical names in a listing cannot fall back to a number chosen by the wo
 });
 
 const EVENT = { title: "Dentist", start: "2026-12-29T10:00:00" };
-const event = (change: Partial<StatedAction> = {}): OwnerAsked => ({
-  actions: [
-    {
-      plugin: "chat",
-      tool: "create_event",
-      arguments: EVENT,
-      worker_fills: ["calendar"],
-      destroys: false,
-      pays: false,
-      reaches_others: false,
-      ...change,
-    },
-  ],
+const event = (...changes: Partial<StatedAction>[]): OwnerAsked => ({
+  actions: (changes.length ? changes : [{}]).map((change) =>
+    Object.assign(
+      {
+        plugin: "chat",
+        tool: "create_event",
+        arguments: EVENT,
+        worker_fills: ["calendar"],
+        destroys: false,
+        pays: false,
+        reaches_others: false,
+      },
+      change,
+    ),
+  ),
 });
 const calls = (tool: string, args: object) => `await tools.chat.${tool}(${JSON.stringify(args)});`;
 const adds = (change: object = {}) =>
@@ -2270,7 +2284,8 @@ const ADDED = `add ${JSON.stringify({ calendar: "own", ...EVENT })}`;
 test("an entry in the owner's own calendar needs no card, but the same one again does", async () => {
   const at = await owner("Put the dentist into my calendar, Tuesday at ten");
   at.state.script = `${adds()} ${adds({ calendar: "work" })}`;
-  const result = await at.goes(event());
+  // They want it in two calendars, so it is stated twice.
+  const result = await at.goes(event({}, {}));
   expect(at.chat.calendar).toEqual([ADDED, ADDED.replace("own", "work")]);
   expect(at.state.jobs[0]).toContain('"you_fill_in":["calendar"]');
   expect(at.state.replies[0].ownerApprovals).toMatchObject([
@@ -2298,6 +2313,13 @@ test("without the statement it asks each time, as before", async () => {
 
 test.each<[string, Partial<StatedAction>, object, string]>([
   // A page or mail that the worker read can have asked for this one.
+  ["an empty value, which can erase one", {}, { guests: null }, '"guests" is not what you'],
+  [
+    "a lookup that was left out",
+    { worker_fills: ["calendar", "guests"] },
+    {},
+    '"guests" is missing',
+  ],
   ["a guest whom nobody named", {}, { guests: ["oskar@example.com"] }, '"guests" is not what you'],
   ["another title", {}, { title: "Dentist, call Oskar" }, '"title" is not what you'],
   ["a missing argument", { arguments: { ...EVENT, guests: [] } }, {}, '"guests" is missing'],
@@ -2313,12 +2335,140 @@ test.each<[string, Partial<StatedAction>, object, string]>([
 
 test("an argument that is left empty is no difference", async () => {
   const at = await owner();
-  at.state.script = adds({ guests: null });
-  await at.goes(event());
+  at.state.script = adds();
+  await at.goes(event({ arguments: { ...EVENT, guests: null } }));
   expect(at.chat.calendar).toHaveLength(1);
 });
 
+test.each([
+  ["one value", ["calendar"], { calendar: "own" }, 0],
+  // An appointment that was looked up can bring guests along.
+  ["a list", ["calendar", "guests"], { guests: ["oskar@example.com"] }, 1],
+])(
+  "a worker fills in %s, and only what can hold more is checked",
+  async (_case, fills, filled, checks) => {
+    const stated = event({ worker_fills: fills });
+    const at = await owner();
+    at.state.script = adds(filled);
+    await at.goes(stated);
+    expect(at.chat.calendar).toHaveLength(1);
+    expect(at.state.judged).toHaveLength(checks);
+    if (!checks) return;
+    expect(at.state.judged[0].arguments).toMatchObject({ arguments: filled, looked_up: fills });
+
+    const inDoubt = await owner();
+    inDoubt.state.verdict = "confirm";
+    inDoubt.state.script = adds(filled);
+    expect((await inDoubt.refusedOnCard(stated)).reason).toContain("what was looked up for it");
+    expect(inDoubt.chat.calendar).toEqual([]);
+  },
+);
+
+test("a value that was stated stays as it is, also if the worker was to fill it in", async () => {
+  const stated = event({ arguments: { ...EVENT, calendar: "own" } });
+  const at = await owner();
+  at.state.script = adds({ calendar: "shared" });
+  expect((await at.refusedOnCard(stated)).reason).toContain('"calendar" is not what you');
+  expect(at.state.jobs[0]).toContain('"you_fill_in":[]');
+
+  const same = await owner();
+  same.state.script = adds();
+  await same.goes(stated);
+  expect(same.chat.calendar).toEqual([ADDED]);
+});
+
+test.each<[string, string, OwnerAsked]>([
+  ["what it looked up", adds({ calendar: "shared" }), event()],
+  [
+    "how it writes the time",
+    adds({ start: "2026-12-29T10:00" }),
+    event({ arguments: { title: "Dentist" }, worker_fills: ["calendar", "start"] }),
+  ],
+])(
+  "one statement is good for one entry, whatever a worker changes about %s",
+  async (_case, second, stated) => {
+    const at = await owner();
+    at.state.script = `${adds()} ${second}`;
+    expect((await at.refusedOnCard(stated)).reason).toContain("done or tried once already");
+    expect(at.chat.calendar).toEqual([ADDED]);
+    at.state.script = second;
+    await at.refusedOnCard(stated);
+    expect(at.chat.calendar).toEqual([ADDED]);
+
+    // In another request they can ask for one more like it.
+    at.service.finish("owner");
+    Object.assign(at.service.scope("owner"), typeAgain(at.ledger, "And in the third one, please"));
+    at.as({});
+    at.state.script = adds({ calendar: "third" });
+    await at.goes(stated);
+    expect(at.chat.calendar).toHaveLength(2);
+  },
+);
+
+test("an entry that they approved on a card is the one that they asked for", async () => {
+  const at = await owner();
+  at.state.script = `${adds({ guests: [] })} ${adds()}`;
+  const adding = at.handOver(event());
+  at.answer((await at.cardOf(adding)).approvalId, "approve");
+  const second = await at.cardOf(adding);
+  expect(second.reason).toContain("done or tried once already");
+  at.answer(second.approvalId, "deny");
+  await adding;
+  expect(at.chat.calendar).toHaveLength(1);
+});
+
+test.each([
+  ["an entry", event(), adds()],
+  ["a message", asked(), job()],
+])(
+  "%s waits for the owner once they choose to be asked every time",
+  async (_case, stated, script) => {
+    const at = await owner();
+    at.state.givenSources = [{ kind: "mail" }];
+    at.state.script = script;
+    at.state.whileJudging = () => void at.ledger.plugins.setPermissionTier("chat", "ask");
+    const doing = at.handOver(stated);
+    const card = await at.cardOf(doing);
+    expect(at.state.judged).toHaveLength(1);
+    expect([...at.chat.calendar, ...at.chat.sent]).toEqual([]);
+    at.answer(card.approvalId, "approve");
+    await doing;
+    expect([...at.chat.calendar, ...at.chat.sent]).toHaveLength(1);
+    expect(at.shown()).toBe(1);
+  },
+);
+
+const twoServers = () => owner(undefined, "desktop", true, ["team"]);
+test("with several servers in a plugin the statement says which one it is for", async () => {
+  const at = await twoServers();
+  const { actions } = (
+    (await at.bind().invoke("list_plugins", { actions_of: ["chat"] }, { toolCallId: "1" })) as any
+  ).data;
+  expect(actions.map(({ server }: { server: string }) => server)).toEqual(["chat", "team"]);
+
+  const onTeam = adds().replace("tools.chat.", "tools.team.");
+  at.state.script = onTeam;
+  expect((await at.refusedOnCard(event({ server: "chat" }))).reason).not.toContain(
+    "You asked for this",
+  );
+  const unnamed = await twoServers();
+  unnamed.state.script = onTeam;
+  expect((await unnamed.refusedOnCard(event())).reason).toContain('It was not said that "team"');
+  expect([...at.chat.calendar, ...unnamed.chat.calendar]).toEqual([]);
+
+  const named = await twoServers();
+  named.state.script = onTeam;
+  await named.goes(event({ server: "team" }));
+  expect(named.chat.calendar).toEqual([ADDED]);
+});
+
 test("a tool that says it destroys something always asks, and one that says nothing goes by the statement", async () => {
+  // This one also says that it only reads.
+  const both = await owner();
+  both.state.script = calls("archive_event", { id: "1" });
+  await both.refusedOnCard();
+  expect(both.chat.calendar).toEqual([]);
+
   const at = await owner();
   const stated = { arguments: { id: "1" }, worker_fills: [] };
   at.state.script = calls("delete_event", { id: "1" });
@@ -2357,7 +2507,7 @@ test("an action holds as it was stated before anything was read, and else asks",
   expect((await at.refusedOnCard(other)).reason).toContain("something before that is not from you");
   expect(at.state.judged).toHaveLength(1);
   at.state.script = adds({ calendar: "work" });
-  await at.goes(event(later));
+  await at.goes(event(later, later));
   expect(at.chat.calendar).toHaveLength(2);
   expect(at.state.judged).toHaveLength(1);
 });
@@ -2447,7 +2597,8 @@ test("the owner's no to an action holds for the request, however it is stated th
   expect(again.chat.calendar).toEqual([]);
 });
 
-test.each<[string, "done" | "unknown" | "refused", string, number, boolean]>([
+test.each<[string, "done" | "unknown" | "refused" | "not_run", string, number, boolean]>([
+  ["after it came to nothing", "not_run", "same", 1, true],
   // One that failed can have got through all the same.
   ["after an unknown outcome", "unknown", "later", 60, false],
   ["after an error", "refused", "later", 60, false],
@@ -2493,7 +2644,9 @@ test.each<[string, "done" | "unknown" | "refused", string, number, boolean]>([
   expect(await adding(taskId)).toBe(goes);
   expect(cards).toBe(goes ? 0 : 1);
   // What they said before it was done does not ask for it again.
-  expect(checked).toEqual(goes ? [undefined, first] : [undefined]);
+  expect(checked).toEqual(
+    goes ? [undefined, cameTo === "not_run" ? undefined : first] : [undefined],
+  );
 });
 
 test("an action of a plugin that the owner has set to ask every time does so", async () => {
