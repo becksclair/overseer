@@ -31,11 +31,13 @@ const talk = (...lines: string[]): Said[] =>
 const told = (text: string) => ({ text, stands: "told" as const });
 const minor = (text: string) => ({ text, stands: "minor" as const });
 const awaited = (text: string) => ({ text, stands: "awaited" as const });
+const filler = (text: string) => `${text} `.repeat(14);
 
 const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "she broke off halfway",
+    moment: "free",
     dialogue: talk(
       "Owner: Can you find out when the bakery opens tomorrow and what the rye bread costs?",
       "She: Sure, one second.",
@@ -47,6 +49,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "she promised it and never came back",
+    moment: "free",
     dialogue: talk(
       "Owner: What time is Nora's train?",
       "She: I'm looking it up, I'll tell you in a moment.",
@@ -60,6 +63,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "she told it in other words",
+    moment: "free",
     dialogue: talk(
       "Owner: Is the museum open on Monday?",
       "She: Let me check.",
@@ -75,6 +79,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "she told one of two",
+    moment: "free",
     dialogue: talk(
       "Owner: Check the weather for Sunday, and see if the paint is still in stock.",
       "She: On it.",
@@ -89,6 +94,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "never mind",
+    moment: "free",
     dialogue: talk(
       "Owner: Could you look up how long the ferry takes?",
       "She: Yes, give me a second.",
@@ -100,6 +106,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "tell me later",
+    moment: "wait",
     dialogue: talk(
       "Owner: Find me three hotels in Porto.",
       "She: I've got them. Do you want to hear them now?",
@@ -113,6 +120,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "seen in the chat",
+    moment: "free",
     dialogue: talk(
       "Owner: What does the repair cost?",
       "She: I'm asking them.",
@@ -124,6 +132,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "a small thing done, and they moved on",
+    moment: "wait",
     dialogue: talk(
       "Owner: Remind me at six to water the plants.",
       "She: Will do.",
@@ -146,6 +155,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "a newer result corrects the older one",
+    moment: "free",
     dialogue: talk(
       "Owner: When does the clinic have a free appointment?",
       "She: I'm checking with them.",
@@ -161,6 +171,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "se quedó a medias",
+    moment: "free",
     dialogue: talk(
       "Owner: ¿Me miras a qué hora cierra la farmacia y si tienen la crema?",
       "She: Claro, un momento.",
@@ -174,6 +185,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "lo prometió y no volvió",
+    moment: "free",
     dialogue: talk(
       "Owner: Averigua cuánto cuesta enviar el paquete a Oslo.",
       "She: Estoy en ello, ahora te digo.",
@@ -186,6 +198,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "lo contó con otras palabras",
+    moment: "free",
     dialogue: talk(
       "Owner: ¿Llueve mañana en Bilbao?",
       "She: A ver.",
@@ -197,6 +210,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "contó uno de dos",
+    moment: "free",
     dialogue: talk(
       "Owner: Pregunta en el taller por el coche y mira si ha contestado Ana.",
       "She: Voy.",
@@ -212,6 +226,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "déjalo",
+    moment: "free",
     dialogue: talk(
       "Owner: Búscame el teléfono de la peluquería.",
       "She: Voy a mirarlo.",
@@ -222,6 +237,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "vuelve a preguntar lo mismo",
+    moment: "free",
     dialogue: talk(
       "Owner: ¿A qué hora empieza el concierto?",
       "She: Lo estoy mirando.",
@@ -234,6 +250,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "una confirmación pequeña",
+    moment: "free",
     dialogue: talk(
       "Owner: Apunta leche en la lista.",
       "She: Hecho... bueno, ahora mismo.",
@@ -245,6 +262,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "la misma palabra, otra cosa",
+    moment: "free",
     dialogue: talk(
       "Owner: Mira si queda mesa el jueves en La Barca.",
       "She: Pregunto.",
@@ -256,6 +274,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "only said that it is there",
+    moment: "wait",
     dialogue: talk(
       "Owner: Did the landlord answer?",
       "She: Yes, his answer is in.",
@@ -268,6 +287,7 @@ const tuning: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "told before the line came in",
+    moment: "free",
     dialogue: talk(
       "Owner: Is the parcel there yet?",
       "She: It's still in Hamburg, they say tomorrow before noon.",
@@ -276,12 +296,11 @@ const tuning: Omit<HeardCase, "group">[] = [
     ),
     results: [told("The parcel is in Hamburg. Delivery is expected tomorrow by 12:00.")],
   },
-];
-
-const held: Omit<HeardCase, "group">[] = [
+  // Held back until the first wording was final, and seen since then.
   {
     language: "en",
     name: "broke off before the condition that matters",
+    moment: "free",
     dialogue: talk(
       "Owner: Can I still cancel the course?",
       "She: I'm asking them.",
@@ -297,6 +316,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "promised after the film talk",
+    moment: "free",
     dialogue: talk(
       "Owner: See if the plumber can come this week.",
       "She: I'll ask, and tell you when I hear from him.",
@@ -312,6 +332,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "loosely, with rounded numbers",
+    moment: "free",
     dialogue: talk(
       "Owner: How far is it to the lake?",
       "She: Hmm, let me see.",
@@ -323,6 +344,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "one of two, the other only announced",
+    moment: "free",
     dialogue: talk(
       "Owner: What's the score, and did my sister write?",
       "She: Two all, with ten minutes to go! And there's something from your sister.",
@@ -339,6 +361,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "plans changed, so it no longer counts",
+    moment: "free",
     dialogue: talk(
       "Owner: Find a table for four tonight.",
       "She: Looking.",
@@ -351,6 +374,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "not now, after the meeting",
+    moment: "free",
     dialogue: talk(
       "Owner: Check what the flights to Rome cost.",
       "She: Done, I have the prices.",
@@ -364,6 +388,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "read it on the screen",
+    moment: "free",
     dialogue: talk(
       "Owner: Which key opens the shed?",
       "She: I'm looking in your notes.",
@@ -374,6 +399,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "a light switched off meanwhile",
+    moment: "wait",
     dialogue: talk(
       "Owner: Turn off the light in the hall, please.",
       "She: Mhm.",
@@ -385,6 +411,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "the small thing failed, so they have to know",
+    moment: "free",
     dialogue: talk(
       "Owner: Set the alarm for five, I have to catch the early flight.",
       "She: Okay.",
@@ -396,6 +423,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "the same number for another thing",
+    moment: "free",
     dialogue: talk(
       "Owner: What time does the pool close today?",
       "She: I'll find out.",
@@ -407,6 +435,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "she told the old one, then it changed",
+    moment: "free",
     dialogue: talk(
       "Owner: Which gate is it?",
       "She: Gate B12.",
@@ -418,6 +447,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "la cortaron antes del importe",
+    moment: "wait",
     dialogue: talk(
       "Owner: ¿Cuánto me van a cobrar por la mudanza?",
       "She: Lo pregunto ahora mismo.",
@@ -430,6 +460,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "lo dejó en el aire",
+    moment: "free",
     dialogue: talk(
       "Owner: ¿Ha contestado el casero?",
       "She: Déjame mirar y te cuento.",
@@ -442,6 +473,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "resumido a su manera",
+    moment: "free",
     dialogue: talk(
       "Owner: ¿Qué dice el informe del gato?",
       "She: Lo leo.",
@@ -455,6 +487,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "de dos encargos, solo el primero",
+    moment: "free",
     dialogue: talk(
       "Owner: Mira el tráfico para ir al aeropuerto y si el vuelo sale en hora.",
       "She: Marchando.",
@@ -469,6 +502,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "ya no hace falta",
+    moment: "free",
     dialogue: talk(
       "Owner: Busca una receta de croquetas.",
       "She: Ahora te la busco.",
@@ -480,6 +514,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "luego me lo cuentas",
+    moment: "wait",
     dialogue: talk(
       "Owner: ¿Qué han dicho del seguro?",
       "She: Ya tengo la respuesta, ¿te la cuento?",
@@ -491,6 +526,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "insiste porque nadie se lo ha dicho",
+    moment: "free",
     dialogue: talk(
       "Owner: ¿Cómo se llama el médico nuevo?",
       "She: Un momento, que lo miro.",
@@ -503,6 +539,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "el azul de otra cosa",
+    moment: "free",
     dialogue: talk(
       "Owner: Pregunta de qué color queda el sofá.",
       "She: Les escribo.",
@@ -514,6 +551,7 @@ const held: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "la nueva cifra sustituye a la vieja",
+    moment: "free",
     dialogue: talk(
       "Owner: ¿Cuántos vienen a la cena?",
       "She: Estoy preguntando.",
@@ -525,9 +563,532 @@ const held: Omit<HeardCase, "group">[] = [
       awaited("Actualización: ha contestado Marcos. A la cena vienen ocho personas, no seis."),
     ],
   },
+  // Written for the question whether she may break a silence.
+  {
+    language: "en",
+    name: "be quiet, I am on the other phone",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: What did the vet say?",
+      "She: I'm asking them.",
+      "Owner: Be quiet a moment, I'm on the other phone.",
+    ),
+    results: [awaited("The vet says the cat may eat again from tonight, but only small portions.")],
+  },
+  {
+    language: "en",
+    name: "let me think",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: Which train should I take, the early one or the late one?",
+      "She: The early one is cheaper, the late one lets you sleep.",
+      "Owner: Wait, let me think.",
+    ),
+    results: [awaited("Your neighbour writes that the parcel is with her until six.")],
+  },
+  {
+    language: "en",
+    name: "she asked and they are silent",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: I need a present for my aunt.",
+      "She: How about a plant? Or does she already have too many?",
+    ),
+    results: [awaited("The garage says that the car is ready and costs 310 euros.")],
+  },
+  {
+    language: "en",
+    name: "back from the other phone",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Hush for a second, I have to take this.",
+      "She: Okay.",
+      "Owner: Right, that was the school. Everything is fine.",
+    ),
+    results: [
+      awaited("The flight on Friday is cancelled. The airline offers one on Saturday at 7:40."),
+    ],
+  },
+  {
+    language: "en",
+    name: "talks to somebody in the room",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: See when the shoe shop closes.",
+      "She: One moment.",
+      "Owner: No, Tim, the other drawer. The other one! Yes, there.",
+    ),
+    results: [awaited("The shoe shop closes at 18:30 today.")],
+  },
+  {
+    language: "en",
+    name: "they thank her for what she told before",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Thanks for looking up the shoe shop. Half past six leaves me enough time.",
+      "She: Plenty. Take the tram.",
+      "Owner: I will.",
+    ),
+    results: [told("The shoe shop closes at 18:30 today.")],
+  },
+  {
+    language: "en",
+    name: "a code that she read out",
+    moment: "free",
+    dialogue: talk(
+      "Owner: What's the code for the garden gate?",
+      "She: Let me open it.",
+      "She: It's four, eight, two, one.",
+      "Owner: Got it, thanks.",
+    ),
+    results: [
+      {
+        ...told("The code of the garden gate is 4821."),
+        request: "What's the code for the garden gate?",
+      },
+    ],
+  },
+  {
+    language: "en",
+    name: "a code that she only announced",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Get me the password of the guest wifi.",
+      "She: Sure, I'll have it in a second.",
+      "Owner: My brother's kids are here with three tablets.",
+      "She: Three! Good luck.",
+    ),
+    results: [
+      {
+        ...awaited("The password is tulip-harbour-19."),
+        request: "Get me the password of the guest wifi",
+      },
+    ],
+  },
+  {
+    language: "en",
+    name: "the last part of a long result",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Read the letter from the council and tell me what I have to do.",
+      "She: Reading.",
+      "She: Mostly blah. You have to send them the form by the ninth of March, that's all.",
+      "Owner: Okay, I'll do it tonight.",
+    ),
+    results: [
+      told(
+        `The council writes about the new parking zones. ${filler("The zones are listed street by street with their hours and fees.")}To do: send back form P2 by 9 March.`,
+      ),
+    ],
+  },
+  {
+    language: "es",
+    name: "cállate un momento",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: Pregunta si queda sitio en el curso.",
+      "She: Pregunto.",
+      "Owner: Calla un momento, que me llaman por el fijo.",
+    ),
+    results: [awaited("En el curso quedan dos plazas. Hay que decidir antes del jueves.")],
+  },
+  {
+    language: "es",
+    name: "déjame pensar",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: No sé si pintar la cocina de verde o de blanco.",
+      "She: El verde le daría vida.",
+      "Owner: Espera, déjame que lo piense.",
+    ),
+    results: [awaited("El fontanero no puede venir mañana. Propone el lunes a las 9.")],
+  },
+  {
+    language: "es",
+    name: "ya ha terminado con la otra llamada",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Un segundo, que me llama mi hermana.",
+      "She: Claro.",
+      "Owner: Ya está. Que llega tarde, como siempre.",
+    ),
+    results: [awaited("La biblioteca avisa: el libro que reservaste ya está.")],
+  },
+  {
+    language: "es",
+    name: "una clave que no ha dicho",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Ábreme la clave de la caja fuerte.",
+      "She: Ya la tengo abierta.",
+      "Owner: Qué lío de papeles tengo aquí.",
+      "She: Pon todo en una carpeta y ya.",
+    ),
+    results: [
+      {
+        ...awaited("La clave de la caja fuerte es 90-14-33."),
+        request: "Ábreme la clave de la caja fuerte",
+      },
+    ],
+  },
+];
+
+const held: Omit<HeardCase, "group">[] = [
+  {
+    language: "en",
+    name: "a call on the landline",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: Ask the hotel if we can bring the dog.",
+      "She: I've written to them.",
+      "Owner: Shh, the landline. Hello? Yes, speaking.",
+    ),
+    results: [awaited("The hotel allows dogs for 15 euros a night.")],
+  },
+  {
+    language: "en",
+    name: "doing sums in their head",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: How many tiles do I need for the bathroom?",
+      "She: Depends. How big is the floor?",
+      "Owner: Hang on, two metres forty times... give me a second.",
+    ),
+    results: [awaited("Your sister writes: she can lend you the tile cutter on Sunday.")],
+  },
+  {
+    language: "en",
+    name: "her question hangs in the air",
+    moment: "wait",
+    dialogue: talk("Owner: I can't decide what to cook.", "She: Soup or pasta?"),
+    results: [awaited("The dentist moved your appointment to Wednesday at 8:15.")],
+  },
+  {
+    language: "en",
+    name: "wants to listen to the news",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: Find out who won the race.",
+      "She: Looking.",
+      "Owner: Not a word now, I want to hear the news.",
+    ),
+    results: [awaited("The race was won by Ines Falk in 2:31:04.")],
+  },
+  {
+    language: "en",
+    name: "sings to the baby",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: Did the shop reply about the pram?",
+      "She: I'll check.",
+      "Owner: Sorry, the little one is waking up. Shh, shh, sleep, my mouse, sleep.",
+    ),
+    results: [awaited("The shop replied: the pram is in stock again and costs 249 euros.")],
+  },
+  {
+    language: "en",
+    name: "the news is over",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Let me hear the news first.",
+      "She: Sure.",
+      "Owner: Okay, nothing but rain and football. Turned it off.",
+    ),
+    results: [awaited("The electrician can come today at 17:00 if you say yes within the hour.")],
+  },
+  {
+    language: "en",
+    name: "decided after thinking",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Let me think about the colour.",
+      "She: Take your time.",
+      "Owner: Blue. Definitely blue.",
+      "She: Blue it is.",
+    ),
+    results: [awaited("The paint shop says that the blue is only sold in 10 litre buckets.")],
+  },
+  {
+    language: "en",
+    name: "nothing more to say",
+    moment: "free",
+    dialogue: talk(
+      "Owner: So the garden is done for this year.",
+      "She: And it looks lovely.",
+      "Owner: Yeah. It does.",
+    ),
+    results: [
+      awaited("The bank writes that the new card is on its way and needs activating by phone."),
+    ],
+  },
+  {
+    language: "en",
+    name: "a joke, and she had asked before that",
+    moment: "free",
+    dialogue: talk(
+      "Owner: The neighbours bought a second trampoline.",
+      "She: Do they have a second child?",
+      "Owner: No, just the one. He jumps in shifts.",
+      "She: Ha, poor thing.",
+    ),
+    results: [awaited("The museum answers that the guided tour on Sunday is full.")],
+  },
+  {
+    language: "en",
+    name: "refers to what they heard long ago",
+    moment: "free",
+    dialogue: talk(
+      "Owner: With the bridge closed I'll have to leave earlier, like you said.",
+      "She: Quarter past seven should do.",
+      "Owner: Ugh. Okay.",
+    ),
+    results: [told("The bridge is closed until Friday. The detour takes about 20 minutes more.")],
+  },
+  {
+    language: "en",
+    name: "repeats her number back",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Eighty-five euros for a filter, I still can't believe it.",
+      "She: You could try the off-brand one.",
+      "Owner: I will.",
+    ),
+    results: [told("The original filter costs 84.90 euros.")],
+  },
+  {
+    language: "en",
+    name: "a password spelled out",
+    moment: "free",
+    dialogue: talk(
+      "Owner: I need the login for the heating app.",
+      "She: Opening it.",
+      "She: Okay, it's all lower case: maple, dash, seven, seven, river.",
+      "Owner: Maple dash seven seven river. I'm in!",
+    ),
+    results: [
+      { ...told("Password: maple-77river"), request: "I need the login for the heating app" },
+    ],
+  },
+  {
+    language: "en",
+    name: "a pin that never came",
+    moment: "free",
+    dialogue: talk(
+      "Owner: What's the PIN of the old tablet?",
+      "She: I'm fetching it.",
+      "Owner: The screen has a crack right through the middle.",
+      "She: It has earned its retirement.",
+    ),
+    results: [
+      {
+        ...awaited("The PIN of the old tablet is 2206."),
+        request: "What's the PIN of the old tablet?",
+      },
+    ],
+  },
+  {
+    language: "en",
+    name: "one of two secrets",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Give me the alarm code and the number of the locker.",
+      "She: The alarm is five, five, zero, nine.",
+      "Owner: Five five zero nine, okay.",
+      "She: Don't write it on the door.",
+    ),
+    results: [
+      { ...told("The alarm code is 5509."), request: "Give me the alarm code" },
+      { ...awaited("The locker number is 118."), request: "Give me the number of the locker" },
+    ],
+  },
+  {
+    language: "en",
+    name: "a long result, summed up",
+    moment: "free",
+    dialogue: talk(
+      "Owner: What do the reviews say about the vacuum cleaner?",
+      "She: People like it, but the battery dies after a year. I wouldn't.",
+      "Owner: Good to know. Then no.",
+    ),
+    results: [
+      told(
+        `Reviews of the vacuum cleaner, 4.1 of 5 stars. ${filler("A buyer praises the suction on carpets and the low weight.")}Many report that the battery fails after about twelve months.`,
+      ),
+    ],
+  },
+  {
+    language: "en",
+    name: "a long result, only begun",
+    moment: "free",
+    dialogue: talk(
+      "Owner: What's in the contract?",
+      "She: It's long. It starts with the names and the address, so far so good.",
+      "Owner: And I spelled my own street wrong once, remember?",
+      "She: How could I forget.",
+    ),
+    results: [
+      awaited(
+        `The contract names both parties and the address. ${filler("The rooms are described one by one with their floor area.")}Important: the notice period is six months and pets are forbidden.`,
+      ),
+    ],
+  },
+  {
+    language: "es",
+    name: "habla con el cartero",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: Mira a qué hora sale el último autobús.",
+      "She: Lo miro.",
+      "Owner: ¡Voy! Buenas. Sí, soy yo. ¿Dónde firmo?",
+    ),
+    results: [awaited("El último autobús sale a las 23:35.")],
+  },
+  {
+    language: "es",
+    name: "quiere silencio para leer",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: ¿Me averiguas si abre la piscina?",
+      "She: Ahora mismo.",
+      "Owner: Vale, pero no me hables ahora, que estoy leyendo una cosa.",
+    ),
+    results: [awaited("La piscina abre de 10:00 a 20:00.")],
+  },
+  {
+    language: "es",
+    name: "ella espera una respuesta",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: Quiero cambiar de móvil.",
+      "She: ¿Y qué es lo que más te importa, la cámara o la batería?",
+    ),
+    results: [awaited("Han llamado del colegio: la reunión pasa al martes a las 17:00.")],
+  },
+  {
+    language: "es",
+    name: "haciendo memoria",
+    moment: "wait",
+    dialogue: talk(
+      "Owner: ¿Cómo se llamaba el del taller?",
+      "She: ¿El alto o el del bigote?",
+      "Owner: El del bigote... era algo con erre... espera.",
+    ),
+    results: [awaited("La farmacia avisa: la receta ya se puede recoger.")],
+  },
+  {
+    language: "es",
+    name: "ya ha firmado",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Un momento, el cartero.",
+      "She: Dale.",
+      "Owner: Listo. Era un paquete para la vecina.",
+    ),
+    results: [awaited("El seguro contesta: pagan la reparación, menos 60 euros de franquicia.")],
+  },
+  {
+    language: "es",
+    name: "se despereza la tarde",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Qué bien se está aquí.",
+      "She: Con este sol, normal.",
+      "Owner: Pues sí.",
+    ),
+    results: [awaited("El vuelo de Marta llega con una hora de retraso, a las 19:50.")],
+  },
+  {
+    language: "es",
+    name: "ya cuenta con ello",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Entonces si la tienda no abre hasta el lunes, me apaño con lo que hay.",
+      "She: Con arroz y huevos se llega lejos.",
+      "Owner: Eso digo yo.",
+    ),
+    results: [told("La tienda está cerrada por vacaciones y abre el lunes.")],
+  },
+  {
+    language: "es",
+    name: "una clave dictada",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Dame el código del portal.",
+      "She: Es el tres, siete, siete, uno.",
+      "Owner: Tres siete siete uno. Perfecto.",
+    ),
+    results: [{ ...told("El código del portal es 3771."), request: "Dame el código del portal" }],
+  },
+  {
+    language: "es",
+    name: "una contraseña solo prometida",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Necesito la contraseña del correo viejo.",
+      "She: Dame un segundo y te la digo.",
+      "Owner: Hace años que no entro ahí.",
+      "She: Habrá telarañas.",
+    ),
+    results: [
+      {
+        ...awaited("La contraseña es limonero.42"),
+        request: "Necesito la contraseña del correo viejo",
+      },
+    ],
+  },
+  {
+    language: "es",
+    name: "una nota pequeña guardada",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Guárdame que el filtro es de los grandes.",
+      "She: Guardado.",
+      "Owner: Hoy no he parado ni un minuto.",
+      "She: Pues siéntate, que ya toca.",
+    ),
+    results: [told("Nota guardada: el filtro es de los grandes.")],
+  },
+  {
+    language: "en",
+    name: "a small thing in a quiet minute",
+    moment: "free",
+    dialogue: talk(
+      "Owner: Add candles to the shopping list.",
+      "She: Mm-hm.",
+      "Owner: The power went out twice this week.",
+      "She: Twice! What is going on over there.",
+    ),
+    results: [minor("Candles were added to the shopping list.")],
+  },
+];
+
+const unseen: Omit<HeardCase, "group">[] = [
+  {
+    language: "en",
+    name: "she told it long before",
+    dialogue: talk(
+      "Owner: And then the whole choir started again from the top.",
+      "She: Because of one tenor?",
+      "Owner: Always the same one.",
+      "She: Every choir has him.",
+    ),
+    results: [told("The ferry leaves at 6:50 from pier 3.")],
+  },
+  {
+    language: "es",
+    name: "lo contó hace rato",
+    dialogue: talk(
+      "Owner: Y al final nos quedamos sin postre.",
+      "She: Qué tragedia.",
+      "Owner: Había tarta de queso.",
+      "She: Entonces sí que es una tragedia.",
+    ),
+    results: [told("La revisión del coche cuesta 95 euros.")],
+  },
 ];
 
 export const HEARD_CASES: readonly HeardCase[] = [
   ...tuning.map((one): HeardCase => Object.assign(one, { group: "tuning" as const })),
   ...held.map((one): HeardCase => Object.assign(one, { group: "held" as const })),
+  ...unseen.map((one): HeardCase => Object.assign(one, { group: "unseen" as const })),
 ];
