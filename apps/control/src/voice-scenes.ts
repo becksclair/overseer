@@ -10,7 +10,9 @@ import type { PortableMcpPool, PortableMcpCallAuthorization } from "./portable-m
 
 const uuid = z.uuid();
 const revision = z.int().positive();
-const target = { plugin: "apparition", server: "apparition" };
+/** The plugin that shows scenes to the owner. It writes nowhere else. */
+export const SCENE_PLUGIN = "apparition";
+const target = { plugin: SCENE_PLUGIN, server: "apparition" };
 const mutation = { id: uuid, revision };
 const offer = z.object({
   ...mutation,

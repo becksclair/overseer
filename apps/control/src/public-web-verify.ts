@@ -1380,10 +1380,10 @@ export const MAX_ADDRESSES = 5_000;
 
 /**
  * The addresses that stand in a text, each as it is opened. People leave out the scheme, and the
- * space before one.
+ * space before one. One that is written with a sign behind it can be meant with or without that.
  */
-function addressesIn(text: string, limit = MAX_ADDRESSES): string[] {
-  const found: string[] = [];
+function wordsWithAddresses(text: string, limit = MAX_ADDRESSES): string[][] {
+  const found: string[][] = [];
   let next = 0;
   for (let looked = 0; looked < limit;) {
     ADDRESS_MARK.lastIndex = next;
@@ -1404,14 +1404,13 @@ function addressesIn(text: string, limit = MAX_ADDRESSES): string[] {
     const bare = word.slice(start, end);
     const written = new Set([word.slice(start), bare, bare.replace(/['’]s$/u, "")]);
     const likely = [...written].filter((one) => scheme >= 0 || HOST.test(one));
-    if (likely.length) looked++;
-    for (const one of likely) {
-      const url = URL.parse(scheme < 0 ? `https://${one}` : one);
-      if (url) found.push(url.href);
-    }
+    if (!likely.length) continue;
+    looked++;
+    found.push(likely.flatMap((one) => URL.parse(scheme < 0 ? `https://${one}` : one)?.href ?? []));
   }
   return found;
 }
+const addressesIn = (text: string, limit?: number) => wordsWithAddresses(text, limit).flat();
 
 /** Every text in what a tool was given or gave back. Some tools send JSON as a text. */
 function* textsIn(value: unknown): Generator<string> {
@@ -1450,6 +1449,8 @@ function isRepeated(address: string, foldedQueries: string[]): boolean {
 /** Behind the `#` stands what a page's own scripts can read, though the request leaves it out. */
 const hashOf = (address: string) => URL.parse(address)?.hash ?? "";
 const pageOf = (address: string) => pageAddress(address) ?? address;
+/** The words alone, because a page writes its own sections with hyphens or without. */
+const lettersOf = (text: string) => foldAddress(text).replace(/[^\p{L}\p{N}]+/gu, "");
 
 /**
  * The addresses that somebody gave in one conversation, so she did not put them together. She may
@@ -1464,9 +1465,14 @@ export class WebAddresses {
   readonly #sections = new Set<string>();
   /** The addresses in what she read of the owner's, letter by letter. */
   readonly #read = new Set<string>();
-  /** The addresses that she gave a tool herself. A tool that repeats one does not give it. */
+  /**
+   * The addresses that she put together and gave a tool, with what stands behind the `#` and without. A tool
+   * that repeats one does not give it, and neither does one that cuts it short.
+   */
   readonly #written = new Set<string>();
   readonly #queries: string[] = [];
+  /** Whether a plugin may have written something since, for which there is no record yet. */
+  hasPluginWritten = false;
 
   #give(address: string) {
     this.#linked.add(pageOf(address));
@@ -1481,8 +1487,9 @@ export class WebAddresses {
     for (const { url } of results) {
       if (isRepeated(url, this.#queries)) continue;
       this.#offered.add(pageOf(url));
-      const section = foldAddress(hashOf(url));
-      if (section && !this.#queries.some((query) => query.includes(section))) this.#give(url);
+      const section = lettersOf(hashOf(url));
+      if (section && !this.#queries.some((query) => lettersOf(query).includes(section)))
+        this.#give(url);
     }
   }
 
@@ -1511,32 +1518,48 @@ export class WebAddresses {
     for (const address of addressesIn(words)) this.#give(address);
   }
 
-  /** She gave this to a tool. */
+  /** She gave this to a tool. What somebody gave her before is not hers. */
   wrote(input: unknown) {
+    const isKnown = (address: string) => this.isRead(address) || this.isGivenLink(address, "");
     for (const text of textsIn(input))
-      for (const address of addressesIn(text))
-        if (!this.#read.has(address)) this.#written.add(pageOf(address));
+      for (const word of wordsWithAddresses(text))
+        if (!word.some(isKnown))
+          for (const address of word)
+            this.#written.add(pageOf(address)).add(pageOf(address) + hashOf(address));
   }
 
   /** She read this in the owner's notes, calendar, mail or messages. */
   read(data: unknown) {
+    const written = [...this.#written];
+    const isHers = (address: string) => {
+      const page = pageOf(address);
+      const start = (page + hashOf(address)).replace(/\/$/u, "");
+      return this.#written.has(page) || written.some((one) => one.startsWith(start));
+    };
     for (const text of textsIn(data))
-      for (const address of addressesIn(text))
-        if (!this.#written.has(pageOf(address))) this.#read.add(address);
+      for (const word of wordsWithAddresses(text))
+        if (!word.some(isHers)) for (const address of word) this.#read.add(address);
   }
 
   isOffered(url: string) {
     return this.#offered.has(pageOf(url));
   }
 
-  /** Whether nobody put the address of this page together. `ownerWords` is what they just said. */
+  /** Whether it stands, letter by letter, in what she read of the owner's. */
+  isRead(url: string) {
+    return this.#read.has(URL.parse(url)?.href ?? "");
+  }
+
+  /**
+   * Whether somebody gave the address of this page, other than by what she read of the owner's.
+   * `ownerWords` is what they just said.
+   */
   isGiven(url: string, ownerWords: string) {
     const address = pageAddress(url);
     return (
       address !== undefined &&
       (this.#offered.has(address) ||
         this.#linked.has(address) ||
-        this.#read.has(URL.parse(url)!.href) ||
         addressesIn(ownerWords).map(pageOf).includes(address))
     );
   }
@@ -1548,7 +1571,6 @@ export class WebAddresses {
       this.isGiven(url, ownerWords) &&
       (!hash ||
         this.#sections.has(pageOf(url) + hash) ||
-        this.#read.has(URL.parse(url)!.href) ||
         [hash, decodeValidPercentEscapes(hash).decoded].some((part) => ownerWords.includes(part)))
     );
   }
@@ -2068,7 +2090,7 @@ export function createPublicWebVerifyBinding(
       {
         name: PUBLIC_WEB_FETCH_TOOL_NAME,
         description: owner
-          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Once this request has read any text that is not the owner's, an address that you put together waits for their approval on a card. Search first: results, and what stands on a page you opened, open without one. Searching for the address itself does not help. Never send private data." +
+          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Once this request has read any text that is not the owner's, an address that you put together waits for their approval on a card. Search first: results, and what stands on a page you opened, open without one, and so do three addresses a request from the owner's notes, calendar or mail. Searching for the address itself does not help. Never send private data." +
             voiceAnswer
           : "Fetch a public HTTPS webpage with zero cookies or authentication and return bounded plain text to verify public facts mid-call. Private networks, local hosts, and personal data in URLs are blocked.",
         inputSchema: fetchSchema,

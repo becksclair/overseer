@@ -6,7 +6,7 @@ import { Ledger } from "./ledger.ts";
 import { startSession } from "./main-conversation-fixture.ts";
 import { helperSource, recordSources } from "./source-labels.ts";
 import { WorkerResultStore } from "./worker-results.ts";
-import { workOnRecord } from "./work-on-record.ts";
+import { haveWorkersWritten, workOnRecord } from "./work-on-record.ts";
 
 const MAC = "mac";
 const TASK = "task-send";
@@ -165,4 +165,28 @@ test("the cards that Overseer keeps itself, with how they ended", () => {
       'The owner approved the message to "Ben" on a card. How that ended is not known, so it may or may not have been done. ' +
       'The owner approved the new reminder "Call the baker" on a card. It was set.',
   );
+});
+
+const haveWritten = (generation = 1) => haveWorkersWritten(ledger.database, MAC, generation);
+
+test("a plugin's call may have written something, unless it only reads or shows a scene", () => {
+  works();
+  call("look");
+  call("present", { plugin: "apparition", mayChange: true });
+  expect(haveWritten()).toBe(false);
+  call("save", { mayChange: true, isError: true });
+  expect(haveWritten()).toBe(true);
+  expect(haveWritten(2)).toBe(false);
+});
+
+test("a coding job may have written something", () => {
+  expect(haveWritten()).toBe(false);
+  ledger.database.run(
+    `INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
+       instance_id, model, state, created_at)
+     VALUES ('job', ?, 1, 'ns', 'project', 'instance', 'model', 'stopped', 1)`,
+    [MAC],
+  );
+  expect(haveWritten()).toBe(true);
+  expect(haveWritten(2)).toBe(false);
 });
