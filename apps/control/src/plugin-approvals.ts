@@ -3,6 +3,7 @@ import {
   SHORT_APPROVAL_SUMMARY,
   type OutgoingMessage,
   type PluginMcpApproval,
+  type VoiceProvider,
 } from "@overseer/protocol";
 import {
   cardHolder,
@@ -1605,6 +1606,8 @@ export class PluginApprovals {
             // Before the call can start, so that a stop from here on cannot lose it.
             const unkept = this.#keep({ ...shown, ...yes }, () => {
               keepAnswer?.();
+              if (stated && settlesRecipient && showsMessageReasons)
+                asked?.approved(stated, plugin);
               const refusal =
                 message &&
                 this.#claim(scope, message, stated?.asked, false, callOutcome, asked?.fromDraft);
@@ -1621,7 +1624,6 @@ export class PluginApprovals {
             this.#pending.delete(session);
           }
           if (result === "approved") {
-            if (stated && settlesRecipient && showsMessageReasons) asked?.approved(stated, plugin);
             this.#upAt.set(shown, since);
             Object.assign(shown, yes);
           } else {
@@ -1759,8 +1761,6 @@ export class PluginApprovals {
     outcome: Promise<AllowedCallOutcome> | undefined,
     fromDraft = false,
   ): string | undefined {
-    const session = this.ledger.actionSession(sessionId);
-    if (!session) return "That conversation is gone.";
     const ofRequest = `request-message:${sessionId}:${taskId}:`;
     const sentTo = recipientKeys(message).map((key) => `${ofRequest}to:${fingerprint(key)}:`);
     // A worker cannot mint another permission by paraphrasing the draft. The marker
@@ -1772,11 +1772,11 @@ export class PluginApprovals {
       ...(asked ? [`${ofRequest}asked:${fingerprint(statementKey(asked))}`] : []),
     ];
     const createdAt = new Date().toISOString();
-    const commandOf = (id: string): DaemonApprovalCommand => ({
+    const commandOf = (id: string, provider: VoiceProvider): DaemonApprovalCommand => ({
       protocolVersion: 1,
       sessionId,
       connectionEpoch,
-      provider: session.provider,
+      provider,
       taskId,
       source: "system",
       ingestionPolicy: "eligible",
@@ -1802,14 +1802,16 @@ export class PluginApprovals {
     try {
       database
         .transaction(() => {
-          if (isOnlyIfNew && (ids.some(isTaken) || (!fromDraft && single.some(isTaken))))
+          const session = this.ledger.actionSession(sessionId);
+          if (!session) refusal = "That conversation is gone.";
+          else if (isOnlyIfNew && (ids.some(isTaken) || (!fromDraft && single.some(isTaken))))
             refusal = "This request has already sent it, tried to, or had your no.";
           else if (isOnlyIfNew && sentTo.some(blocksRecipient))
             refusal = fromDraft
               ? "This request already tried to send them a message."
               : "It is not certain that an earlier message to them came through.";
           else {
-            claimed = ids.filter((id) => !isTaken(id)).map(commandOf);
+            claimed = ids.filter((id) => !isTaken(id)).map((id) => commandOf(id, session.provider));
             for (const command of claimed) this.ledger.reserveDaemonApprovalReceipt(command);
           }
         })

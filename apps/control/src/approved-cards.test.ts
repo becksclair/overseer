@@ -179,15 +179,20 @@ test.each([
   expect(at.start().approvals.cards(SESSION, 1)).toHaveLength(1);
 });
 
-test.each(["card", "claim"] as const)(
-  "a no stands while the %s cannot be written",
+test.each(["card", "claim", "session"] as const)(
+  "a no stands while the ledger fails at the %s",
   async (which) => {
     const at = conversation();
     const { approvals, ask } = at.start();
     const { tap } = await ask(message(never), "deny");
-    breakRecord(at, which);
+    if (which !== "session") breakRecord(at, which);
+    else
+      at.ledger.actionSession = () => {
+        throw new Error("disk I/O error");
+      };
     await tap();
     expect(approvals.currentCard(at.scope)).toBeUndefined();
+    expect(approvals.cards(SESSION, 1)).toEqual([]);
   },
 );
 
