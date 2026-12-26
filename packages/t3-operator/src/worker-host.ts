@@ -168,7 +168,7 @@ export function codingWorkerHost(
     const { thread, items } = await client
       .call<{
         thread?: Record<string, unknown>;
-        items?: { type?: string; text?: string | null }[];
+        items?: { type?: string; runId?: string | null; text?: string | null }[];
       }>(
         "t3_thread_read",
         activity ? { threadId, view: "activity", limit: 20 } : { threadId, limit: 1 },
@@ -263,7 +263,11 @@ export function codingWorkerHost(
       const { thread, items } = await readThread(threadId, true);
       // Items are chronological even when the page is the newest one.
       const latest = items?.findLast(
-        (item) => item.type === "assistant_message" && typeof item.text === "string",
+        (item) =>
+          item.type === "assistant_message" &&
+          isId(item.runId) &&
+          item.runId === thread.latestRunId &&
+          typeof item.text === "string",
       )?.text;
       const status = typeof thread.status === "string" ? thread.status : "unknown";
       return {
