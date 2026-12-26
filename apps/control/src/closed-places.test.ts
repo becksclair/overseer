@@ -95,6 +95,18 @@ describe("what is closed", () => {
     ".config/op/config",
     ".op/config",
     ".password-store/oak.gpg",
+    "Library/Application Support/Bitwarden/data.json",
+    "Library/Application Support/Bitwarden CLI/data.json",
+    "Library/Containers/com.bitwarden.desktop/Data/a.json",
+    ".config/Bitwarden/data.json",
+    ".config/Bitwarden CLI/data.json",
+    "snap/bitwarden/current/.config/Bitwarden/data.json",
+    ".var/app/com.bitwarden.desktop/config/Bitwarden/data.json",
+    "Library/Application Support/sops/age/keys.txt",
+    ".config/sops/age/keys.txt",
+    ".config/containers/auth.json",
+    ".local/share/opencode/auth.json",
+    ".local/share/opencode/mcp-auth.json",
     ".local/share/keyrings/login.keyring",
     ".local/share/kwalletd/kdewallet.kwl",
     ".aws/credentials",
@@ -128,9 +140,12 @@ describe("what is closed", () => {
     ]
       .concat("Google/Chrome Beta", "Google/Chrome Dev", "Google/Chrome Canary")
       .concat("Google/Chrome for Testing", "Microsoft Edge Beta", "Microsoft Edge Dev")
-      .concat("Microsoft Edge Canary")
+      .concat("Microsoft Edge Canary", "Vivaldi", "Vivaldi Snapshot")
+      .concat("com.operasoftware.Opera", "com.operasoftware.OperaDeveloper")
+      .concat("com.operasoftware.OperaGX", "com.operasoftware.OperaNext")
       .map((browser) => `Library/Application Support/${browser}/Default/Cookies`),
     "Library/Application Support/Firefox/Profiles/a.default/logins.json",
+    "Library/Application Support/zen/Profiles/a.default/logins.json",
     "Library/Safari/History.db",
     "Library/Cookies/Cookies.binarycookies",
     "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
@@ -142,15 +157,26 @@ describe("what is closed", () => {
     ".config/microsoft-edge/Default/Cookies",
     ".config/microsoft-edge-dev/Default/Cookies",
     ".config/mozilla/firefox/a.default/logins.json",
+    ".config/opera/Default/Cookies",
+    ".config/vivaldi/Default/Cookies",
+    ".config/vivaldi-snapshot/Default/Cookies",
+    ".config/zen/a.default/logins.json",
+    ".zen/a.default/logins.json",
     ".mozilla/firefox/a.default/logins.json",
     "snap/firefox/common/.mozilla/firefox/a.default/logins.json",
     "snap/chromium/common/chromium/Default/Cookies",
+    "snap/opera/current/.config/opera/Default/Cookies",
+    "snap/vivaldi/current/.config/vivaldi/Default/Cookies",
     ".var/app/org.mozilla.firefox/.mozilla/firefox/a.default/logins.json",
     ".var/app/org.mozilla.firefox/config/mozilla/firefox/a.default/logins.json",
     ".var/app/com.google.Chrome/config/google-chrome/Default/Cookies",
     ".var/app/org.chromium.Chromium/config/chromium/Default/Cookies",
     ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/Default/Cookies",
     ".var/app/com.microsoft.Edge/config/microsoft-edge/Default/Cookies",
+    ".var/app/com.opera.Opera/config/opera/Default/Cookies",
+    ".var/app/com.vivaldi.Vivaldi/config/vivaldi/Default/Cookies",
+    ".var/app/app.zen_browser.zen/.zen/a.default/logins.json",
+    ".var/app/app.zen_browser.zen/config/zen/a.default/logins.json",
   ])("%s", (path) => expectClosed(put(path)));
 
   test("processes and devices", async () => {
@@ -168,43 +194,60 @@ describe("what is closed", () => {
     await expectClosed(put(".config/Overseer/Local Storage/a.log"));
   });
 
-  test("the folder of the ledger in use, wherever it is", async () => {
-    const ledger = put(join(root, "disk/kate/ledger.sqlite"), "");
-    for (const name of [
-      "ledger.sqlite",
-      "ledger.sqlite-wal",
-      "ledger.sqlite.v58-before-main-conversation",
-      "ledger.sqlite.attachments/a",
-      "phone-line-passphrase.key",
-      "plugin-state/oauth/a.json",
-      "added-later.token",
-    ])
+  test("the folder that Overseer makes in a project, with a ledger in use there", async () => {
+    const ledger = put("projects/kate/.overseer/overseer.sqlite", "");
+    for (const name of ["overseer.sqlite", "added-later.json"])
       await expectClosed(put(join(dirname(ledger), name)), { ledger });
-    await expectOpen(put(join(root, "disk/oak.txt")), { ledger });
+    await expectOpen(put("projects/kate/oak.txt"), { ledger });
   });
 
-  test("beside a ledger in a folder for other things, only what belongs to Overseer", async () => {
-    const ledger = put("Documents/ledger.sqlite", "");
+  test.each([
+    "Projects/oak",
+    "Projects/overseer",
+    "Documents",
+    "Documents/Work",
+    "Library/Mobile Documents/com~apple~CloudDocs",
+    ".local/share",
+    "overseer-data",
+    "../../Volumes/Archive",
+    ".",
+  ])("in any other folder only what belongs to Overseer: %s", async (folder) => {
+    const ledger = put(join(home, folder, "ledger.sqlite"), "");
     for (const name of [
       "ledger.sqlite",
       "ledger.sqlite-wal",
+      "ledger.sqlite-shm",
+      "ledger.sqlite-journal",
+      "ledger.sqlite.bak",
       "ledger.sqlite.v58-before-main-conversation",
+      "ledger.sqlite.v58-before-main-conversation.partial/ledger.sqlite",
+      "ledger.sqlite.attachments/a",
       "onepassword.json",
       "1password-sa.token",
+      "1password-sa.token.bak",
+      // The settings accept any of these for the token, also further down.
+      "my-account.token",
+      "sign-ins/my-account.token",
+      ".tmp-op-77-5f1c",
+      "sign-ins/.tmp-op-77-5f1c",
       "phone-line-passphrase.key",
       "phone-line-passphrase.enc",
+      "phone-line-passphrase.key.77.5f1c.tmp",
+      "phone-line-passphrase.enc.77.5f1c.tmp",
       "plugin-state/oauth/a.json",
       "diagnostics/a.log",
     ])
-      await expectClosed(put(join("Documents", name)), { ledger });
-    await expectOpen(put("Documents/ledger of 2025.txt"), { ledger });
-    const above = put("ledger.sqlite", "");
-    await expectOpen(put("Documents/rent.txt"), { ledger: above });
-    const temporary = join(os.tmpdir(), "invented-ledger.sqlite");
-    await expectOpen(join(home, "Documents/rent.txt"), {
-      ledger: temporary,
-      home: "/invented/robin",
-    });
+      await expectClosed(put(join(home, folder, name)), { ledger });
+    for (const name of [
+      "rent.txt",
+      "house/plan.txt",
+      "ledger of 2025.txt",
+      "ledger.sqlite-notes.txt",
+      "onepassword.json.txt",
+      "diagnostics-of-the-car.txt",
+      "my-account.token.txt",
+    ])
+      await expectOpen(put(join(home, folder, name)), { ledger });
   });
 
   test("the files that the settings name, with the copies made while one is written", async () => {
@@ -225,8 +268,17 @@ describe("what is closed", () => {
       GOOGLE_APPLICATION_CREDENTIALS: join(home, "keep/thirteen"),
     };
     for (const path of Object.values(environment)) await expectClosed(put(path), { environment });
-    await expectClosed(put("keep/brain.json.77.tmp"), { environment });
-    await expectOpen(put("keep/one more thing.txt"), { environment });
+    for (const copy of [".77.tmp", ".77.5f1c.tmp", ".tmp", ".bak", ".old", ".orig", "~"])
+      await expectClosed(put(`keep/brain.json${copy}`), { environment });
+    // Neighbours whose names only begin the same way.
+    for (const name of [
+      "one more thing.txt",
+      "one.ts",
+      "one-old/a.txt",
+      "one.d/a.txt",
+      "one-b.txt",
+    ])
+      await expectOpen(put(join("keep", name)), { environment });
     await expectOpen(put("keep/one"));
   });
 
@@ -447,13 +499,13 @@ describe("a search that starts above a closed place", () => {
   });
 
   test("does not go into one that has another path", async () => {
-    // Only the ledger's folder is closed here, and it is not hidden like the others.
-    const ledger = put("projects/kate/data/ledger.sqlite", "");
-    put("projects/kate/data/note.txt");
+    // This folder is not hidden like the others.
+    const ledger = put("projects/kate/ledger.sqlite", "");
+    put("projects/kate/plugin-state/note.txt");
     const { data } = await find({ text: KEY }, { ledger });
     expect(data).toMatchObject({
       found: [],
-      closedToWorkers: { names: ["projects/kate/data/"] },
+      closedToWorkers: { names: ["projects/kate/ledger.sqlite", "projects/kate/plugin-state/"] },
     });
   });
 });

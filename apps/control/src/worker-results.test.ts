@@ -4,7 +4,7 @@ import { OWNER_NAME } from "@overseer/personas";
 import type { Sources } from "@overseer/protocol";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { until } from "@overseer/test-support";
 import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
@@ -786,10 +786,9 @@ describe("reading files", () => {
       { path: ledger },
     );
     await spawn("Look");
-    const reason = expect.stringContaining("closed to workers");
-    expect(replies).toEqual([
-      { kind: "unavailable", reason },
-      { kind: "unavailable", reason },
+    expect(replies).toMatchObject([
+      { kind: "unavailable", reason: expect.stringContaining("closed to workers") },
+      { data: { closedToWorkers: { names: expect.arrayContaining([basename(path)]) } } },
     ]);
   });
 

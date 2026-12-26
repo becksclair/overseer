@@ -8,7 +8,7 @@
  */
 import { constants, type Dirent } from "node:fs";
 import { type FileHandle, lstat, open, readdir, readlink, realpath, stat } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { linuxLedgerPaths, macLedgerPaths } from "./project-directory.ts";
 
@@ -38,6 +38,13 @@ const HOME = [
   ".1password",
   ".op",
   ".password-store",
+  "Library/Application Support/Bitwarden",
+  "Library/Application Support/Bitwarden CLI",
+  "Library/Containers/com.bitwarden.desktop",
+  "snap/bitwarden/current/.config/Bitwarden",
+  ".var/app/com.bitwarden.desktop",
+  // Keys that sops decrypts with, on macOS
+  "Library/Application Support/sops/age",
   // Cloud and command-line sign-ins
   ".aws",
   ".azure",
@@ -59,13 +66,17 @@ const CONFIG = [
   "Overseer",
   "1Password",
   "op",
+  "Bitwarden",
+  "Bitwarden CLI",
+  "sops/age",
+  "containers/auth.json",
   "gcloud",
   "gh",
   "git/credentials",
   "rclone/rclone.conf",
 ];
 /** Below `~/.local/share` or `XDG_DATA_HOME`. */
-const DATA = ["keyrings", "kwalletd"];
+const DATA = ["keyrings", "kwalletd", "opencode/auth.json", "opencode/mcp-auth.json"];
 /**
  * Browser profiles below the home folder, with their cookies and saved sign-ins. Downloads are not
  * in them. The names with a hyphen or a dot also stand for other channels and for web apps, such as
@@ -84,19 +95,33 @@ const BROWSERS = [
   "Library/Application Support/Microsoft Edge Dev",
   "Library/Application Support/Microsoft Edge Canary",
   "Library/Application Support/Arc",
+  "Library/Application Support/Vivaldi",
+  "Library/Application Support/Vivaldi Snapshot",
+  "Library/Application Support/com.operasoftware.Opera",
+  "Library/Application Support/com.operasoftware.OperaDeveloper",
+  "Library/Application Support/com.operasoftware.OperaGX",
+  "Library/Application Support/com.operasoftware.OperaNext",
   "Library/Application Support/Firefox",
+  "Library/Application Support/zen",
   "Library/Safari",
   "Library/Cookies",
   "Library/Containers/com.apple.Safari",
   ".mozilla/firefox",
+  ".zen",
   "snap/firefox/common/.mozilla/firefox",
   "snap/chromium/common/chromium",
+  "snap/opera/current/.config/opera",
+  "snap/vivaldi/current/.config/vivaldi",
   ".var/app/org.mozilla.firefox/.mozilla/firefox",
   ".var/app/org.mozilla.firefox/config/mozilla/firefox",
   ".var/app/com.google.Chrome/config/google-chrome",
   ".var/app/org.chromium.Chromium/config/chromium",
   ".var/app/com.brave.Browser/config/BraveSoftware",
   ".var/app/com.microsoft.Edge/config/microsoft-edge",
+  ".var/app/com.opera.Opera/config/opera",
+  ".var/app/com.vivaldi.Vivaldi/config/vivaldi",
+  ".var/app/app.zen_browser.zen/.zen",
+  ".var/app/app.zen_browser.zen/config/zen",
 ];
 /** The same below `~/.config` or `XDG_CONFIG_HOME`. */
 const CONFIG_BROWSERS = [
@@ -105,11 +130,14 @@ const CONFIG_BROWSERS = [
   "BraveSoftware",
   "microsoft-edge",
   "mozilla/firefox",
+  "opera",
+  "vivaldi",
+  "zen",
 ];
 /** Settings whose value is a file with a key, a sign-in or settings of the daemon. */
 const FILE_SETTING =
   /^(?:OVERSEER_[A-Z0-9_]+|GOOGLE_APPLICATION)_(?:CREDENTIALS?|KEY_FILE|CONFIG)$/u;
-/** What the daemon keeps beside its ledger, for a ledger in a folder that holds other things too. */
+/** What the daemon keeps beside its ledger, which can be in a folder that holds other things too. */
 const BESIDE_LEDGER = [
   "onepassword.json",
   "1password-sa.token",
@@ -119,8 +147,22 @@ const BESIDE_LEDGER = [
   "diagnostics",
 ];
 
+/** What may follow the path of a closed place for a path to be closed with it. */
+const INSIDE = /^(?:$|\/)/u;
+/** Also a copy that is written before it takes the file's name, or that an editor or a person left. */
+const COPIES = /^(?:$|\/|~$|\.(?:bak|old|orig)$|\.(?:[^/]+\.)?tmp$)/u;
+/** Also SQLite's files beside a ledger, the attachments and the backups that upgrades make. */
+const LEDGER = new RegExp(
+  `${COPIES.source}|^(?:-(?:wal|shm|journal)$|\\.(?:attachments|v\\d+-[^/]+)(?:$|/))`,
+  "u",
+);
+/** Also other channels and web apps, such as "google-chrome-beta". */
+const PROFILES = /^(?:$|[-./])/u;
+/** The settings accept a 1Password token in any such file below the folder of the ledger. */
+const TOKENS = /^\/(?:.*\/)?(?:[^/]+\.token|\.tmp-op-[^/]+)$/u;
+
 export type ClosedPlacesOptions = {
-  /** The ledger in use. The folder it is in belongs to Overseer, unless it is a general one. */
+  /** The ledger in use. */
   ledger?: string;
   environment?: NodeJS.ProcessEnv;
   home?: string;
@@ -132,8 +174,6 @@ const plain = (path: string) =>
     .normalize("NFC")
     .toLowerCase()
     .replace(/^\/system\/volumes\/data(?=\/)/u, "");
-const within = (folder: string, path: string) =>
-  path === folder || path.startsWith(folder === "/" ? folder : `${folder}/`);
 const identity = ({ dev, ino }: { dev: bigint; ino: bigint }) => `${dev}:${ino}`;
 /** The data of another app. macOS can ask the owner when one app looks at it, so nothing here does. */
 const isContainer = (path: string) => /\/Library\/(?:Group )?Containers\/[^/]+$/u.test(path);
@@ -151,24 +191,8 @@ const spellings = async (paths: string[]) => [
 const below = (folders: string[], places: string[]) =>
   folders.flatMap((folder) => places.map((place) => join(folder, place)));
 
-/** Whether a folder is one that people keep other things in. */
-async function isGeneral(folder: string, home: string) {
-  const [at, ofHome, ...temporary] = (
-    await Promise.all([folder, home, tmpdir(), "/tmp"].map(real))
-  ).map(plain) as [string, string, ...string[]];
-  return (
-    within(at, ofHome) ||
-    temporary.includes(at) ||
-    (dirname(at) === ofHome && !basename(at).startsWith("."))
-  );
-}
-
-/** The closed files and folders, and files that are closed with their copies and side files. */
-async function closedPaths({
-  ledger,
-  environment = process.env,
-  home = homedir(),
-}: ClosedPlacesOptions) {
+/** The closed places. The folder of the ledger is not closed itself, only the tokens below it. */
+function closedPaths({ ledger, environment = process.env, home = homedir() }: ClosedPlacesOptions) {
   const roots = (name: string, usual: string) => {
     const set = environment[name];
     return [join(home, usual), ...(set && isAbsolute(set) ? [set] : [])];
@@ -186,23 +210,37 @@ async function closedPaths({
       (path) => dirname(path),
     ),
   ];
+  const profiles = [
+    ...below([home], BROWSERS),
+    ...below(roots("XDG_CONFIG_HOME", ".config"), CONFIG_BROWSERS),
+  ];
   const files = [
     // Named on its own as well, because it can be a link to a file elsewhere.
     join(home, ".overseer", "daemon.env"),
-    ...below([home], BROWSERS),
-    ...below(roots("XDG_CONFIG_HOME", ".config"), CONFIG_BROWSERS),
     ...Object.entries(environment).flatMap(([name, value]) =>
       value && FILE_SETTING.test(name) ? resolve(value) : [],
     ),
   ];
+  const ledgers: string[] = [];
+  const tokenFolders: string[] = [];
   if (ledger && ledger !== ":memory:") {
     const path = resolve(ledger);
     const folder = dirname(path);
-    files.push(path);
-    if (!(await isGeneral(folder, home))) places.push(folder);
-    else places.push(...below([folder], BESIDE_LEDGER));
+    ledgers.push(path);
+    files.push(...below([folder], BESIDE_LEDGER));
+    tokenFolders.push(folder);
+    // The one Overseer makes in a project. The usual folders of the app are listed above.
+    if (basename(folder) === ".overseer") places.push(folder);
   }
-  return { places, files };
+  return {
+    closed: [
+      { paths: places, rest: INSIDE },
+      { paths: profiles, rest: PROFILES },
+      { paths: files, rest: COPIES },
+      { paths: ledgers, rest: LEDGER },
+    ],
+    tokens: { paths: tokenFolders, rest: TOKENS },
+  };
 }
 
 /** An open file that is known to lie outside every closed place, and where it lies. */
@@ -217,39 +255,35 @@ export type OpenedFile = AsyncDisposable & {
  * mount of it.
  */
 export class ClosedPlaces {
-  readonly #places: readonly string[];
-  readonly #files: readonly string[];
+  readonly #closed: readonly { path: string; rest: RegExp }[];
   readonly #identities: ReadonlySet<string>;
 
-  private constructor(places: string[], files: string[], identities: Set<string>) {
-    this.#places = places;
-    this.#files = files;
+  private constructor(closed: { path: string; rest: RegExp }[], identities: Set<string>) {
+    this.#closed = closed;
     this.#identities = identities;
   }
 
   static async now(options: ClosedPlacesOptions = {}): Promise<ClosedPlaces> {
-    const { places, files } = await closedPaths(options);
+    const { closed, tokens } = closedPaths(options);
     const identities = await Promise.all(
-      [...places, ...files]
+      closed
+        .flatMap(({ paths }) => paths)
         .filter((path) => !isContainer(path))
         .map((path) => stat(path, { bigint: true }).then(identity, () => undefined)),
     );
-    return new ClosedPlaces(
-      await spellings(places),
-      await spellings(files),
-      new Set(identities.filter((id) => id !== undefined)),
+    const written = await Promise.all(
+      [...closed, tokens].map(async ({ paths, rest }) =>
+        (await spellings(paths)).map((path) => ({ path, rest })),
+      ),
     );
+    return new ClosedPlaces(written.flat(), new Set(identities.filter((id) => id !== undefined)));
   }
 
   /** Whether a path as it is written leads into a closed place. It does not look at the disk. */
   has(path: string): boolean {
     const at = plain(path);
-    return (
-      this.#places.some((place) => within(place, at)) ||
-      // Such as "overseer.sqlite-wal", "brain-credentials.json.123.tmp" or "google-chrome-beta".
-      this.#files.some(
-        (file) => at.startsWith(file) && /^(?:$|[-.~/])/u.test(at.slice(file.length)),
-      )
+    return this.#closed.some(
+      ({ path: place, rest }) => at.startsWith(place) && rest.test(at.slice(place.length)),
     );
   }
 
