@@ -265,7 +265,7 @@ enum DeviceAPI {
     }
     var request = try device.request(path)
     request.httpMethod = method
-    if call.methodName == "requestScene" { request.timeoutInterval = 120 }
+    if call.methodName == "requestScene" { request.timeoutInterval = 180 }
     if call.methodName == "previewVoice" { request.timeoutInterval = 20 }
     if method != "GET" {
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
