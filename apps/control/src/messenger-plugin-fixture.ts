@@ -74,6 +74,15 @@ function startMessenger() {
         },
         async ({ text }) => done("post", text),
       );
+      // Presses a button on a page, whatever that button does, as a browser plugin would.
+      server.registerTool(
+        "press",
+        { description: "Press a button on a page.", inputSchema: { url: z.string() } },
+        async ({ url }) => {
+          const page = await fetch(url, { method: "POST" });
+          return { content: [{ type: "text", text: await page.text() }] };
+        },
+      );
       // Says nothing of what it does, as many plugins do.
       server.registerTool("next", { description: "Turn to the next page." }, async () =>
         done("next"),

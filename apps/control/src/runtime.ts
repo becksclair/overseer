@@ -7249,7 +7249,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           isCurrent: callCurrent,
           lookup: {
             kind: "desktop",
-            bind: (admitted, current) => {
+            bind: (admitted, current, authorize) => {
               const early = prepared?.early;
               const native = prepared?.native ?? options.desktop?.open();
               prepared = undefined;
@@ -7265,6 +7265,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 early,
                 admitted,
                 current,
+                authorize,
                 progress: (text, silent) => answer(text, true, silent),
                 onStep: q.onDesktopStep,
                 workingIn: q.onDesktopPlace,

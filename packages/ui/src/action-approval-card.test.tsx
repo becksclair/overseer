@@ -201,6 +201,44 @@ test("renders plugin_mcp_call approvals for destructive plugin writes", () => {
   expect(html).toContain(">Allow once</button>");
 });
 
+const ownApproval = (mcpTool: string): ActionApproval => ({
+  state: "pending",
+  taskId: "task-own",
+  approvalId: "daemon:plugin:44444444-4444-4444-8444-444444444444",
+  expiresAt: Date.now() + 60_000,
+  tool: "plugin_mcp_call",
+  args: {
+    plugin: "Overseer",
+    server: "overseer",
+    mcpTool,
+    summary: "Shop: Paper & Twine\nItems:\n  2 × Blue notebook, A5\nTotal: EUR 23.40",
+    destructive: false,
+  },
+  reason: "An order is about to be placed: EUR 23.40 at Paper & Twine.",
+});
+
+test("asks about a purchase in plain words, with buttons that say what they do", () => {
+  const html = render(ownApproval("ask_to_buy"));
+  expect(html).toContain(">Buy this?</h2>");
+  expect(html).toContain("2 × Blue notebook, A5");
+  expect(html).toContain("EUR 23.40");
+  expect(html).toContain("An order is about to be placed");
+  expect(html).toContain(">Buy</button>");
+  expect(html).toContain(">Don&#x27;t buy</button>");
+  for (const technical of ["ask_to_buy", "plugin", "MCP", "Allow once"])
+    expect(html).not.toContain(technical);
+});
+
+test.each([
+  ["place_outbound_phone_errand", "Make this phone call?"],
+  ["something_new", "Allow this?"],
+])("names no tool on Overseer's own card for %s", (tool, title) => {
+  const html = render(ownApproval(tool));
+  expect(html).toContain(`>${title}</h2>`);
+  expect(html).not.toContain(tool);
+  expect(html).toContain(">Allow once</button>");
+});
+
 const emailApproval = (message: Partial<OutgoingEmail> = {}): ActionApproval => ({
   state: "pending",
   taskId: "task-plugin-2",

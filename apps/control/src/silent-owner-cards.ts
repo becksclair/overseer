@@ -7,8 +7,8 @@
  * binding it reports an error, which fails the tests that bind it.
  */
 import { currentModelToolName } from "@overseer/operator-contract";
+import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import type { ActionDetails } from "./action-review.ts";
-import { forCard } from "./approval-display.ts";
 import {
   CLOSE_AGENT_TOOL_NAME,
   LIST_AGENTS_TOOL_NAME,
@@ -88,6 +88,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [PUBLIC_WEB_FETCH_TOOL_NAME, "card"],
   [NODE_REPL_JS_TOOL_NAME, "destroys"],
 
+  [PURCHASE_CARD_TOOL, "own_card"],
   ["draft_message", "own_card"],
   ["delegate_coding", "own_card"],
   ["coding_steer", "own_card"],
@@ -177,24 +178,6 @@ export class UnjudgedToolError extends Error {
 
 export const NEEDS_OWNERS_WORDS =
   "Nothing was done. Only the owner's own words can ask for this, and they have said nothing since the last reply.";
-
-/**
- * Says what a call is about in place of the arguments that `covers` names, or nothing if one of the
- * lines is unknown.
- */
-export function aboutCall(
-  covers: string[],
-  lines: Record<string, unknown>,
-): ActionDetails | undefined {
-  if (Object.values(lines).some((value) => typeof value !== "string")) return;
-  const card = forCard(lines, true);
-  if (!card) return;
-  const details = Object.entries(card.shown).map(([label, value]) => ({
-    label,
-    value: `${value}`,
-  }));
-  return { details: [...details, ...card.hidden], covers };
-}
 
 /** Shows the owner a card for a tool of Overseer's own. Returns why it must not run, if so. */
 export async function refusedOnCard(

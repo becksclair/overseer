@@ -88,7 +88,9 @@ export type PluginApprovalChange = {
   plugin: string;
   tool: string;
   sendsMessage: boolean;
-  /** Whom the message is for, in the plugin's words. */
+  /** It asks before the last click of a purchase, which the operator makes itself. */
+  isPurchase?: true;
+  /** Whom the message is for, in the plugin's words, or the shop and the total of a purchase. */
   to?: string;
   state: "waiting" | PluginApprovalOutcome | AllowedCallOutcome;
   /** The owner approved a card for the same thing before this one, and this became of it. */
@@ -137,6 +139,8 @@ const BECAME: Record<Acted["state"], string> = {
 /** After the run was cut off, nobody reports what the plugin answered. */
 const ANSWERED = "The plugin answered it without an error.";
 const UNTRACKED = "Overseer has no record of how it ended.";
+const CLICKED =
+  "That approval was for one click and is used up. Overseer cannot see whether the click was made or the order went through, so look for the order before anything else, and never click again for it.";
 
 /** The same for a tool of Overseer's own, which no plugin or worker answers for. */
 const OWN_BECAME: Partial<typeof BECAME> = {
@@ -146,26 +150,36 @@ const OWN_BECAME: Partial<typeof BECAME> = {
   unknown: "How it ended is not known, so it may or may not have been done.",
 };
 
+/** Why the same purchase is not asked about twice. */
+export const ONE_CLICK =
+  "The owner already approved exactly this in this request, for one click, and has added nothing since, so they were not asked again. If you have not made that click yet, that approval still stands for it. If you have, or cannot tell, the order may have gone through.";
+
 const askedOn = ({
   plugin,
   tool,
   sendsMessage,
+  isPurchase,
   to,
-}: Pick<OwnerCard, "plugin" | "tool" | "sendsMessage" | "to">) =>
-  sendsMessage
-    ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
-    : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+}: Pick<OwnerCard, "plugin" | "tool" | "sendsMessage" | "isPurchase" | "to">) =>
+  isPurchase
+    ? `one click for a purchase${to ? `, ${quotedLabel(to)}` : ""}`
+    : sendsMessage
+      ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
+      : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+
+const purchaseName = ({ shop, price }: { shop: string; price: string }) => `${price} at ${shop}`;
 
 /** What the card for a call asks, in the words the operator hears it in. */
 export const callAsks = (
-  { plugin, tool, message }: Parameters<PortableMcpCallAuthorization>[0],
+  { plugin, tool, message, purchase }: Parameters<PortableMcpCallAuthorization>[0],
   isNamed: boolean,
 ) =>
   askedOn({
     plugin,
     tool: tool.name,
     sendsMessage: Boolean(message),
-    to: isNamed && message ? recipients(message) : undefined,
+    ...(purchase && { isPurchase: true }),
+    to: isNamed ? (message ? recipients(message) : purchase && purchaseName(purchase)) : undefined,
   });
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
@@ -180,7 +194,9 @@ export function ownerCardBrief(card: OwnerCard, isCutOff: boolean): string {
     : "";
   const became =
     card.isUntracked && state === "approved"
-      ? UNTRACKED
+      ? card.isPurchase
+        ? CLICKED
+        : UNTRACKED
       : ((card.isOwnTool && OWN_BECAME[state]) ??
         (state === "done" && isCutOff ? ANSWERED : BECAME[state]));
   return `At ${time} the owner approved ${what}. ${became}${unseen}`;
@@ -207,6 +223,8 @@ type Acted = {
   server: string;
   tool: string;
   matches: readonly unknown[];
+  /** The shop and the total, if it was the last click of a purchase. */
+  purchase?: string;
   state: "approved" | "declined" | AllowedCallOutcome;
 };
 
@@ -521,6 +539,7 @@ export class PluginApprovals {
       files,
       details,
       isOwnTool,
+      purchase,
       subject,
       refuse,
       answered,
@@ -540,12 +559,19 @@ export class PluginApprovals {
         withMessage || decision !== "allow" || tool.annotations?.readOnlyHint === true;
       const valid = () =>
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
-      const to = message && recipients(message);
+      const to = message ? recipients(message) : purchase && purchaseName(purchase);
       const matches = matchesOf(subject, message, toolArgs);
       const own = [...matches, { args: toolArgs }];
       const record = (state: "approved" | "declined") => {
         if (tool.annotations?.readOnlyHint === true) return;
-        const call: Acted = { plugin, server, tool: tool.name, matches: own, state };
+        const call: Acted = {
+          plugin,
+          server,
+          tool: tool.name,
+          matches: own,
+          ...(purchase && { purchase: purchaseName(purchase) }),
+          state,
+        };
         acted.add(call);
         if (state === "approved") void callOutcome?.then((cameTo) => (call.state = cameTo));
       };
@@ -575,9 +601,15 @@ export class PluginApprovals {
         });
         return approved;
       };
-      const same = madeEarlier({ plugin, server, tool }).findLast(({ what }) =>
-        shareOne(what.matches, own),
-      );
+      const purchases = purchase ? acted.all().filter(({ what }) => what.purchase) : [];
+      const last = purchases.findLast(({ what }) => shareOne(what.matches, own));
+      if (last && !last.hasOwnerAdded && valid()) {
+        refuse?.(last.what.state === "declined" ? refusals.declined : ONE_CLICK);
+        return false;
+      }
+      const same = purchase
+        ? undefined
+        : madeEarlier({ plugin, server, tool }).findLast(({ what }) => shareOne(what.matches, own));
       if (same?.repeat === "unasked" && valid()) {
         const { state } = same.what;
         refuse?.(
@@ -626,19 +658,26 @@ export class PluginApprovals {
           destructive,
           ...display,
         },
-        reason: tainted
-          ? destructive
-            ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" after untrusted content was read in this turn (permission tier: ${permissionTier}).`
-            : `Plugin "${safePlugin}" wants to run "${safeTool}" after untrusted content was read in this turn (permission tier: ${permissionTier}).`
-          : destructive
-            ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
-            : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
+        reason: purchase
+          ? `An order is about to be placed: ${shownLine(purchaseName(purchase), "a purchase")}. If you approve, the last button is clicked once. If you do not, nothing is bought.`
+          : isOwnTool
+            ? `${tainted ? "This request has read text that is not yours, so this" : "This"} needs your approval.${destructive ? " It can change or remove something for good." : ""}`
+            : tainted
+              ? destructive
+                ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" after untrusted content was read in this turn (permission tier: ${permissionTier}).`
+                : `Plugin "${safePlugin}" wants to run "${safeTool}" after untrusted content was read in this turn (permission tier: ${permissionTier}).`
+              : destructive
+                ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
+                : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
       };
       if (same)
         candidate.reason +=
           same.what.state === "declined"
             ? " You declined exactly this before, in the same request."
             : " The same request already did exactly this once.";
+      const bought = purchases.filter(({ what }) => what.state === "approved");
+      if (bought.length)
+        candidate.reason += ` You already approved ${bought.map(({ what }) => shownLine(what.purchase!, "a purchase")).join(" and ")} in the same request. If that went through, this is another order.`;
       if (acted.isOwnerSilent)
         candidate.reason +=
           " This comes from a check after the last reply. You have not said anything since.";
@@ -655,6 +694,7 @@ export class PluginApprovals {
         plugin: safePlugin,
         tool: safeTool,
         sendsMessage: withMessage,
+        ...(purchase && { isPurchase: true as const }),
         ...(to && { to }),
       };
       const others = this.cards(session, threadGeneration);

@@ -1088,6 +1088,15 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
     case "list_menu_commands":
     case "list_windows":
       return { input, effect: step.effect === "refused" ? step.effect : undefined };
+    case "ask_to_buy": {
+      const { shop, items, total, currency } = args;
+      const isApproved = (data as { kind?: unknown } | null)?.kind === "approved";
+      return {
+        input,
+        effect: isApproved ? "approved" : "not_approved",
+        asked: { shop, items, total, currency },
+      };
+    }
     case "press_menu_command":
       return { ...step, target: "menu" };
     case "type_text":
@@ -2731,6 +2740,8 @@ class StepHistory {
                   step.enteredSaveName ||
                   step.filePanelSubmitted ||
                   step.alertShown ||
+                  // Without it she could not tell what the owner allowed.
+                  "asked" in step ||
                   ("entryType" in step && step.fileName) ||
                   (step.effect === "unknown" &&
                     (step.input === "rename_file" || step.input === "move_file")) ||

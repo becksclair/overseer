@@ -234,7 +234,7 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
     const turn = chat.say("ask", "What about the boiler?", [], [read, open(CARRIES_WORDS)]);
     const card = await chat.card();
     expect(JSON.stringify(card)).toContain(CARRIES_WORDS);
-    expect(JSON.stringify(card)).toContain("after untrusted content was read");
+    expect(JSON.stringify(card)).toContain("has read text that is not yours");
     expect(opened).not.toContain(CARRIES_WORDS);
     chat.approve(card, "deny");
     expect((await turn).at(-1)!.text).toContain("This request has read text that is not the owner");

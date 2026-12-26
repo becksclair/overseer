@@ -3,6 +3,7 @@ import {
   actionApprovalControlMessageSchema,
   isDaemonApprovalId,
   type CodingApproval,
+  ownCardTitle,
 } from "./index.ts";
 
 const APPROVAL_UUID = "00000000-0000-4000-8000-000000000001";
@@ -147,4 +148,10 @@ test("coding permissions are pending only and strict about names, IDs, target an
     expiresAt: baseCoding.expiresAt,
   };
   expect(actionApprovalControlMessageSchema.safeParse(envelope(watch)).success).toBe(false);
+});
+
+test("only Overseer's own tools get its plain titles", () => {
+  expect(ownCardTitle({ plugin: "Overseer", mcpTool: "ask_to_buy" })).toBe("Buy this?");
+  expect(ownCardTitle({ plugin: "overseer", mcpTool: "ask_to_buy" })).toBeUndefined();
+  expect(ownCardTitle({ plugin: "shop-connector", mcpTool: "ask_to_buy" })).toBeUndefined();
 });

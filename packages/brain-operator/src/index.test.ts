@@ -2,6 +2,7 @@ import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { chmod, readFile, stat, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { until } from "@overseer/test-support";
+import { z } from "zod";
 import { freshTestDirectory } from "./testing/test-directory.ts";
 import { holdCredentialRead } from "./testing/credential-reads.ts";
 import { startCompletionsFixture } from "./testing/completions-fixture.ts";
@@ -8675,12 +8676,17 @@ describe("Fireworks foreground Brain", () => {
     return history as string;
   }
 
-  async function laterFileHistory(steps: [Proposal, unknown][], text = "Save East.png in Output.") {
+  async function laterFileHistory(
+    steps: [Proposal, unknown][],
+    text = "Save East.png in Output.",
+    alsoOffered: OperatorToolBinding["tools"] = [],
+  ) {
     const h = await jointEvidence(
       [...steps.map(([call]) => [call]), [list("apps")]],
       [...steps.map(([, result]) => result), windows("Other")],
       { maxTurns: Math.max(DEFAULT_BRAIN_MAX_TURNS, steps.length + 5) },
     );
+    h.tools.tools = [...h.tools.tools, ...alsoOffered];
     const events = await subscribe(h.operator);
     await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
@@ -9786,6 +9792,50 @@ describe("Fireworks foreground Brain", () => {
     for (const history of [previous(), final]) {
       expect(history).toContain('"fileName":"Report.pdf"');
       expect(history).toMatch(/"input":"rename_file",\s*"effect":"unknown"/u);
+    }
+  });
+
+  test("what the owner said about a purchase outlasts the steps around it", async () => {
+    const items = [{ name: "Blue notebook", quantity: 2 }];
+    const order = { items, total: 23.4, currency: "EUR" };
+    const [bought, refused] = ["Paper & Twine", "Ink & Quill"].map((shop, i): Proposal => [
+      "private-ask-" + i,
+      "desktop_ask_to_buy",
+      JSON.stringify({ shop, ...order }),
+    ]);
+    const filler: [Proposal, unknown][] = Array.from({ length: 40 }, (_, i) => [
+      enterName("item" + i),
+      typed("verified"),
+    ]);
+    const { previous, final } = await laterFileHistory(
+      [
+        [bought!, { kind: "approved", clicks: 1, says: "Look again first." }],
+        [refused!, { kind: "denied", reason: "They said no." }],
+        ...filler,
+        [list("large"), { ...windows("Other"), padding: "q".repeat(398000 + 952000) }],
+      ],
+      undefined,
+      [
+        {
+          name: "desktop_ask_to_buy",
+          description: "Ask",
+          inputSchema: z.strictObject({
+            shop: z.string(),
+            items: z.array(z.strictObject({ name: z.string(), quantity: z.number() })),
+            total: z.number(),
+            currency: z.string(),
+          }),
+          validateRawArguments: true as const,
+        },
+      ],
+    );
+    expect(previous()).toContain("omittedStepCount");
+    // The summary has it as well, and is what goes first when there is less room.
+    expect(previous()).toMatch(/"priorFileFacts":\[\{\s*"input":"ask_to_buy"/u);
+    for (const history of [previous(), final]) {
+      expect(history).toMatch(/"effect":"approved",\s*"asked":\{\s*"shop":"Paper & Twine"/u);
+      expect(history).toMatch(/"effect":"not_approved",\s*"asked":\{\s*"shop":"Ink & Quill"/u);
+      expect(history).toContain('"name":"Blue notebook"');
     }
   });
 

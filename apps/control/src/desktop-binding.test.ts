@@ -17,6 +17,7 @@ import { bindDesktop } from "./desktop-binding.ts";
 import { desktopFileTools } from "./desktop-files-tools.ts";
 import type { DesktopFilesResult } from "./desktop-files.ts";
 import { parseSkyDesktopCall, skyDesktopTools } from "./sky-desktop-tools.ts";
+import type { PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import type { SkyCause } from "./sky-desktop-native.ts";
 import type {
   SkyDesktop,
@@ -297,6 +298,7 @@ function proposalFixture(
   readFiles?: () => DesktopFilesResult,
   mode: "read" | "on" = readOnly ? "read" : "on",
   written?: WrittenFiles,
+  authorize?: PortableMcpCallAuthorization,
 ) {
   const access = new DesktopAccess({
     preview: { start() {}, stop() {}, latest: () => undefined },
@@ -342,6 +344,7 @@ function proposalFixture(
       blockedInput: (input) => state.blocked.push(input),
       workingIn: (place) => state.places.push(place),
       written,
+      authorize,
     },
   );
   function batch(steps: [string, object][]) {
@@ -3764,5 +3767,119 @@ describe("files written during a request", () => {
     await step("desktop_observe", {});
     await step("desktop_click", { observation: "o", x: 1, y: 1 });
     expect(log).not.toContain("settle");
+  });
+});
+
+const PURCHASE = {
+  shop: "Paper & Twine",
+  items: [{ name: "Blue notebook, A5", quantity: 2 }],
+  total: 23.4,
+  currency: "EUR",
+};
+const askToBuy: [string, object] = ["desktop_ask_to_buy", PURCHASE];
+const placeOrder = (page: number): [string, object] => [
+  "desktop_click",
+  { observation: `page-${page}`, element: 1 },
+];
+const seePage: [string, object] = ["desktop_observe", { app: "Browser" }];
+
+/** A checkout page in a browser window. It counts how often its Buy button was clicked. */
+function checkout(answer: PortableMcpCallAuthorization = async () => true, readOnly = false) {
+  const shop = { clicks: 0, asked: 0 };
+  let page = 0;
+  const p = proposalFixture(
+    async (name) => {
+      const isClick = name === "desktop_click";
+      if (isClick) shop.clicks++;
+      p.state.latest = `page-${++page}`;
+      const observation = {
+        id: p.state.latest,
+        window: { ...draft, app: "Browser", title: isClick ? "Thank you" : "Checkout" },
+        width: 10,
+        height: 10,
+        elements: [{ index: 1, role: "button", label: isClick ? "Home" : "Place order" }],
+        omitted: 0,
+        accessibility: "complete",
+        png: new Uint8Array(pixels),
+      } as never;
+      return isClick
+        ? {
+            kind: "action",
+            action: "desktop_click",
+            completed: true,
+            effect: "changed",
+            observation,
+          }
+        : { kind: "observation", observation };
+    },
+    readOnly,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    async (call) => {
+      shop.asked++;
+      return answer(call);
+    },
+  );
+  const step = async (call: [string, object]) =>
+    (await inspectStep(await p.batch([call])[0]))!.data as Record<string, unknown>;
+  return { ...p, shop, step };
+}
+
+describe("the last click of a purchase", () => {
+  test("waits for the owner, and for a new look at the page after they answered", async () => {
+    const { shop, step } = checkout();
+    await step(seePage);
+    expect(await step(askToBuy)).toMatchObject({ kind: "approved", clicks: 1 });
+    expect(await step(placeOrder(1))).toMatchObject({ kind: "refused", code: "StaleObservation" });
+    expect(shop).toEqual({ clicks: 0, asked: 1 });
+    await step(seePage);
+    expect(await step(placeOrder(2))).toMatchObject({ kind: "action" });
+    expect(shop).toEqual({ clicks: 1, asked: 1 });
+  });
+
+  test("the question goes away with the run", async () => {
+    const answered = Promise.withResolvers<boolean>();
+    let signal: AbortSignal | undefined;
+    const { access, step } = checkout((call) => {
+      ({ signal } = call);
+      signal!.addEventListener("abort", () => answered.resolve(false), { once: true });
+      return answered.promise;
+    });
+    await step(seePage);
+    const asking = step(askToBuy).catch(() => undefined);
+    await until(() => signal !== undefined, "the question");
+    access.set(owner, false);
+    expect(await answered.promise).toBe(false);
+    await asking;
+  });
+
+  test("a question about the screen cannot ask to buy", () => {
+    for (const readOnly of [false, true])
+      expect(
+        checkout(undefined, readOnly).binding.tools.some(({ name }) => name === askToBuy[0]),
+      ).toBe(!readOnly);
+  });
+
+  test("the Brain knows of the rule, and later still knows what was approved", async () => {
+    const { binding, shop } = checkout();
+    const { events, wire } = await setup(
+      "",
+      {},
+      binding,
+      false,
+      [seePage, askToBuy, seePage, placeOrder(2), seePage],
+      "[observed] The order is placed.",
+    );
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(shop).toEqual({ clicks: 1, asked: 1 });
+    expect(wire[0]).toContain("Right before the click, key or command that buys");
+    expect(wire[2]).toContain("for one click");
+    // The answer itself is only shown to the next step.
+    for (const later of wire.slice(3)) {
+      expect(later).toContain('\\"effect\\":\\"approved\\"');
+      expect(later).toContain("Blue notebook, A5");
+    }
   });
 });

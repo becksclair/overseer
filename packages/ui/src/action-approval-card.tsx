@@ -1,9 +1,11 @@
-import type {
-  ActionApproval,
-  CodingApproval,
-  OutgoingChat,
-  OutgoingEmail,
-  OutgoingMessage,
+import {
+  type ActionApproval,
+  type CodingApproval,
+  type OutgoingChat,
+  type OutgoingEmail,
+  type OutgoingMessage,
+  ownCardTitle,
+  PURCHASE_CARD_TOOL,
 } from "@overseer/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -519,6 +521,18 @@ export function ActionApprovalCard({
   }
 
   if (approval.tool === "plugin_mcp_call") {
+    const ownTitle = ownCardTitle(approval.args);
+    if (ownTitle)
+      return (
+        <section className="action-approval-card action-approval-card--whole" aria-label={ownTitle}>
+          <h2 aria-live="polite">{ownTitle}</h2>
+          <CallDetails summary={approval.args.summary} />
+          <p>{approval.reason}</p>
+          {approval.args.mcpTool === PURCHASE_CARD_TOOL
+            ? actionsWith({ deny: "Don't buy", approve: "Buy" })
+            : actions}
+        </section>
+      );
     const heading = approval.args.destructive
       ? "Confirm destructive plugin action"
       : "Confirm plugin action";

@@ -2634,7 +2634,10 @@ describe("brain driver", () => {
           expect(final?.hostLabel).toBe(scenario === "act" ? "verified" : "observed");
           expect(png.every((b) => b === 0)).toBe(true);
           expect(disposed).toBe(true);
-          expect(fixture.requests[0]?.tools).toBe(scenario === "read" ? 3 : skyDesktopTools.length);
+          expect(fixture.requests[0]?.tools).toBe(
+            // Whoever can click can also ask before a purchase.
+            scenario === "read" ? 3 : skyDesktopTools.length + 1,
+          );
         }
         const lookups = ["desktop_look", ...(withFile ? ["desktop_list_folder"] : [])];
         // A correction of a finished move has file tools only and makes its own checks.

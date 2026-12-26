@@ -228,12 +228,21 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   leftToVoice:
     "The rest was left to you alone, because it rests on a calendar that only you hold on this call. There is nothing to check first: what you were told of that calendar, and as of when, is all that this call can see of it. Answer from it now, in your own voice. If it is no longer shared, or leaves something open, say openly what you cannot see.",
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
-  approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier, onlyHere }, toSay) =>
+  approvalCardBrief: (
+    { plugin, tool, sendsMessage, isPurchase, to, state, earlier, onlyHere },
+    toSay,
+  ) =>
     withQuotedTitle(to ?? "", (quoted) => {
-      const subject = sendsMessage
-        ? `the message ${to ? `to ${quoted} ` : ""}through ${quotedLabel(plugin)}`
-        : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
-      const undone = sendsMessage ? "It has not been sent." : "It has not run.";
+      const subject = isPurchase
+        ? `the last click of a purchase${to ? `, ${quoted}` : ""}`
+        : sendsMessage
+          ? `the message ${to ? `to ${quoted} ` : ""}through ${quotedLabel(plugin)}`
+          : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+      const undone = isPurchase
+        ? "Nothing has been ordered for it."
+        : sendsMessage
+          ? "It has not been sent."
+          : "It has not run.";
       const unseen = `If they say that they tapped ${sendsMessage ? "Send" : "it"}, it is this same tap and not another try: the card showed them nothing of this.`;
       const say = toSay
         ? `${toSay === "new card" ? " A new card for it came up since and is not answered yet." : " No card waits for them now."} Unless they have heard it from you, it is of use to them now, with what could be done, in your own words.`

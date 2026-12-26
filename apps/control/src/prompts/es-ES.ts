@@ -100,12 +100,21 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "Lo demás se te ha dejado solo a ti, porque depende de un calendario que en esta llamada solo tienes tú. No hay nada que comprobar antes: lo que te han dicho de ese calendario, y de cuándo es, es todo lo que esta llamada puede ver de él. Responde ahora a partir de ahí, con tu propia voz. Si ya no se comparte o deja algo sin resolver, di abiertamente lo que no puedes ver.",
   watchedUpdateBrief: (source, kind, detail) =>
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
-  approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier, onlyHere }, toSay) =>
+  approvalCardBrief: (
+    { plugin, tool, sendsMessage, isPurchase, to, state, earlier, onlyHere },
+    toSay,
+  ) =>
     withQuotedTitle(to ?? "", (quoted) => {
-      const subject = sendsMessage
-        ? `el mensaje ${to ? `para ${quoted} ` : ""}por ${quotedLabel(plugin)}`
-        : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
-      const undone = sendsMessage ? "No se ha enviado." : "No se ha ejecutado.";
+      const subject = isPurchase
+        ? `el último clic de una compra${to ? `, ${quoted}` : ""}`
+        : sendsMessage
+          ? `el mensaje ${to ? `para ${quoted} ` : ""}por ${quotedLabel(plugin)}`
+          : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
+      const undone = isPurchase
+        ? "No se ha pedido nada con ella."
+        : sendsMessage
+          ? "No se ha enviado."
+          : "No se ha ejecutado.";
       const unseen = `Si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, es esta misma vez y no otro intento: la tarjeta no le mostró nada de esto.`;
       const say = toSay
         ? `${toSay === "new card" ? " Después ha salido otra tarjeta, aún sin responder." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, ahora le sirve saberlo, con lo que se podría hacer, en tus propias palabras.`

@@ -280,6 +280,12 @@ async function wellFormed({ service, bind, progress }: At) {
   return {
     open_link: { url: "https://example.test/confirm" },
     remove_watch_rule: { ruleId: rule.id },
+    ask_to_buy: {
+      shop: "Paper & Twine",
+      items: [{ name: "Notebook", quantity: 1 }],
+      total: 9.5,
+      currency: "EUR",
+    },
     draft_message: {
       recipient: { name: "Amparo", address: "amparo@example.invalid" },
       subject: "The frame",

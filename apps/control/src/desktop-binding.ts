@@ -18,6 +18,8 @@ import type {
   SkyDesktopResult,
   SkyDesktopWindow,
 } from "./sky-desktop.ts";
+import type { PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
+import { askToBuy, askToBuyTool, purchaseRule } from "./purchase.ts";
 import type { WrittenFiles } from "./written-files.ts";
 
 type DesktopFileNoticeMap = Record<
@@ -170,6 +172,7 @@ const PRESS_MENU = "desktop_press_menu_command";
 /** Lookups after which a question is probably about something that is not there. */
 const MANY_LOOKS = 5;
 const SAVE_SETTLE_MS = 1000;
+const ASK_TO_BUY = `desktop_${askToBuyTool.name}`;
 const isRead = (name: string) =>
   [LIST, LOOK, OBSERVE, INSPECT, MENU].includes(name) || isDesktopFileRead(name);
 
@@ -890,6 +893,8 @@ export function bindDesktop(
     stopped?: (message: string) => void;
     /** What reached the disk during this request, whatever the windows show. */
     written?: WrittenFiles;
+    /** Puts up the card before the last click of a purchase. */
+    authorize?: PortableMcpCallAuthorization | undefined;
   },
 ): OperatorToolBinding {
   const copy = forLocale(DESKTOP_BINDING_COPY, options.locale);
@@ -907,9 +912,13 @@ export function bindDesktop(
       )
     : correcting
       ? (files?.tools ?? []).filter(({ name }) => name !== "desktop_claim_revealed_file")
-      : files
-        ? [...files.tools, ...native.tools]
-        : native.tools;
+      : [
+          ...(files?.tools ?? []),
+          ...native.tools,
+          ...(options.authorize ? [{ ...askToBuyTool, name: ASK_TO_BUY }] : []),
+        ];
+  /** The owner's answer can take minutes, so what was seen before it is not what is clicked now. */
+  let mustLookAgain = false;
   const repetition = watchRepetition((id) => native.isLatest(id));
   let reportingAfterRepeat = false;
   const evidence = desktopEvidence(reading, (id) => native.isLatest(id), copy);
@@ -1278,6 +1287,8 @@ export function bindDesktop(
               description: [
                 tool.description,
                 oneLook ? readInstructions : reading ? questionInstructions : desktopInstructions,
+                tools.some((entry) => entry.name === ASK_TO_BUY) &&
+                  `${purchaseRule} That is ${ASK_TO_BUY}.`,
                 files && fileInstructions,
                 files && !reading && exportInstructions,
                 written && writtenInstructions,
@@ -1465,6 +1476,11 @@ export function bindDesktop(
         );
       if (name === MENU || name === OBSERVE) group.menuListed = true;
     }
+    if (mustLookAgain && kind === "action" && typeof handle === "string")
+      return skipped(
+        "StaleObservation",
+        "The owner's answer can have taken minutes, so nothing was sent. Observe the window again and compare it with what they answered.",
+      );
     if (oneLook && observed && name !== INSPECT)
       return skipped(
         "ReadLimit",
@@ -1510,6 +1526,13 @@ export function bindDesktop(
         },
       },
     };
+    if (name === ASK_TO_BUY) {
+      mustLookAgain = true;
+      return desktopObservation({
+        data: await askToBuy(options.authorize, args, signal),
+        isCurrent: () => !signal.aborted && current() && (!group || proposal === group),
+      });
+    }
     options.onStep?.(kind === "action" ? "action" : "read");
     if (service) {
       const grant: DesktopFileGrant = {
@@ -1599,7 +1622,10 @@ export function bindDesktop(
     )
       files?.recordBrowserInput?.(browser.originHash, checkedAt);
     const shown = "observation" in result ? result.observation : undefined;
-    if (shown) dialogOpen = shown.elements.some(({ role }) => role === "dialog");
+    if (shown) {
+      mustLookAgain = false;
+      dialogOpen = shown.elements.some(({ role }) => role === "dialog");
+    }
     if (result.kind === "action") {
       // An app closes its save sheet, or the whole window, or answers the shortcut, a moment
       // before the file is there.
