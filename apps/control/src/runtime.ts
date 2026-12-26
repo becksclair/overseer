@@ -8710,6 +8710,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       voiceScenes,
       hasPendingCallUsage(sessionId, logicalCallId) {
+        if (options.episodeRefiner && briefsDue.has(callKey(sessionId, logicalCallId))) return true;
         if (isRefining(sessionId, logicalCallId)) return true;
         const belongs = (task: TaskDispatch) =>
           task.sessionId === sessionId && taskUsageCall(task)?.logicalCallId === logicalCallId;
