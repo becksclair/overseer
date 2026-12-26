@@ -1030,8 +1030,10 @@ function utf8Bytes(value: string): number {
 
 type TaskEnd = Extract<EventEnvelope, { type: "TaskCompleted" | "TaskFailed" | "TaskCancelled" }>;
 
-const isTaskEnd = (event: EventEnvelope): event is TaskEnd =>
-  event.type === "TaskCompleted" || event.type === "TaskFailed" || event.type === "TaskCancelled";
+const isTaskEnd = (event: EventEnvelope | undefined): event is TaskEnd =>
+  event?.type === "TaskCompleted" ||
+  event?.type === "TaskFailed" ||
+  event?.type === "TaskCancelled";
 
 /**
  * How a task ended, as a later call is given it. `reason` is why, if that call may hear it. Of work
@@ -8397,16 +8399,6 @@ export class Ledger {
         allTasksTerminal: taskState.outstanding === 0,
       };
     });
-  }
-
-  private eventAt(sessionId: string, sequence: number): EventEnvelope {
-    const row = this.database
-      .query<EventJsonRow, [string, number]>(
-        "SELECT envelope_json FROM session_events WHERE session_id = ? AND sequence = ?",
-      )
-      .get(sessionId, sequence);
-    if (!row) throw new Error(`Unknown event ${sequence} of session ${sessionId}`);
-    return parseEventEnvelope(JSON.parse(row.envelope_json));
   }
 
   /**

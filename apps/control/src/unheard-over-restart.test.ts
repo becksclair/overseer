@@ -364,6 +364,42 @@ test("nor is it told again if it ends after the restart", async () => {
   }
 });
 
+test.each(["down", "back"])(
+  "the rest is news to a call on which they have spoken since, also if the line was %s",
+  async (line) => {
+    try {
+      const one = await calling();
+      await toldPart(one);
+      hears(one, "settled");
+      const speakAndFinish = async (providerSessionId: string) => {
+        one.runtime.recordVoiceTurn({
+          voiceSessionId: "voice-1",
+          providerSessionId,
+          role: "user",
+          text: "One moment.",
+          startMs: 9_000,
+        });
+        operatorReply(one.operator, "rest", BRANCH);
+        operatorFinish(one.operator, "ended");
+        await until(() => candidate(one) !== null);
+      };
+      const epoch = await one.control("resume", one.id);
+      const recovery = { reason: "media-recovery" } as const;
+      expect((await one.call("DELETE", epoch, one.id, recovery)).ok).toBeTrue();
+      if (line === "down") await speakAndFinish("rtc_voice_1");
+      one.gateway.providerSessionId = "rtc_voice_2";
+      expect((await one.call("POST", epoch, one.id)).ok).toBeTrue();
+      if (line === "back") await speakAndFinish("rtc_voice_2");
+      const news = one.gateway.watched.filter(({ key }) => key.startsWith("earlier-work:"));
+      expect(news).toHaveLength(1);
+      expect(news[0]!.brief).toContain(JSON.stringify(BRANCH));
+      expect(candidate(one)).toEqual({ state: "presented" });
+    } finally {
+      await cleanUp();
+    }
+  },
+);
+
 test("so does one that ends after an ordinary reconnect", async () => {
   try {
     const one = await calling();
