@@ -110,7 +110,7 @@ import {
 } from "./voice-selftest.ts";
 import { openAttachmentsTool } from "../packages/operator-contract/src/index.ts";
 import { projectOpenAiKey } from "./project-env.ts";
-import { createReader, RehearsalLine, rehearsalUsd } from "./voice-rehearsal.ts";
+import { createReader, RehearsalLine, rehearsalUsd, type Reader } from "./voice-rehearsal.ts";
 import { liveUsd, meterCalls, noteCall, type CallLine } from "./voice-spend.ts";
 import { afterOpening, fits, saidOn, takeFrom, type CallTake, type Turn } from "./voice-takes.ts";
 import { conversation, format } from "./voice-transcript.ts";
@@ -814,7 +814,10 @@ async function keptTakes(personaId: PersonaId, id: string): Promise<CallTake[]> 
   return JSON.parse(text) as CallTake[];
 }
 
-async function run(
+/** What a run stands on. A test of what a run pays stands it on nothing. */
+const STAGE = { openLab, openLine: (read: Reader) => RehearsalLine.open(read), noteCall };
+
+export async function run(
   id: string,
   build: ScenarioBuilder,
   {
@@ -823,15 +826,17 @@ async function run(
     line,
     fresh,
     speechEagerness,
-    limit,
+    meter,
   }: {
     personaId: PersonaId;
     root: string;
     line: CallLine;
     fresh: boolean;
     speechEagerness: OpenAiSpeechEagerness | undefined;
-    limit: ReturnType<typeof meterCalls>;
+    /** Where the judges are noted, on either line, and what holds them to a limit. */
+    meter: ReturnType<typeof meterCalls>;
   },
+  stage = STAGE,
 ) {
   const language = languages[personaId];
   const scenario = build(sayIn(language));
@@ -857,36 +862,38 @@ async function run(
     console.log(`${id}: call ${index + 1} has changed since its take, so it plays from the top`);
   });
   const planned = scenario.calls.reduce((sum, plan) => sum + plannedSeconds(plan), 0);
-  const note = noteCall({
-    line,
-    usd: line === "live" ? liveUsd(2, planned) : rehearsalUsd(planned),
-  });
+  const reserved = line === "live" ? liveUsd(2, planned) : rehearsalUsd(planned);
+  const note = stage.noteCall({ line, usd: reserved });
   const apiKey = projectOpenAiKey();
   if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
   const reader = line === "rehearsal" ? createReader(apiKey) : undefined;
-  const rehearsal = reader && (await RehearsalLine.open(reader.read));
+  const rehearsal = reader && (await stage.openLine(reader.read));
   const cost = (seconds: number) => (reader ? reader.spent.usd : liveUsd(2, seconds));
-  const lab = await openLab({
-    root,
-    evidence: shared,
-    personaId,
-    zone,
-    day: scenario.day,
-    rehearsal,
-    speechEagerness,
-  }).catch(async (error: unknown) => {
-    await rehearsal?.close();
-    note.settle({ usd: 0, seconds: 0 });
-    throw error;
-  });
+  const lab = await stage
+    .openLab({
+      root,
+      evidence: shared,
+      personaId,
+      zone,
+      day: scenario.day,
+      rehearsal,
+      speechEagerness,
+    })
+    .catch(async (error: unknown) => {
+      await rehearsal?.close();
+      note.settle({ usd: 0, seconds: 0 });
+      throw error;
+    });
   const calls: string[] = [];
   let typed: string | undefined;
   const taken: CallTake[] = [];
   let seconds = 0;
   let closed = false;
+  // Set once a run that got through has said what its voices cost.
+  let voicesNoted = false;
   // Her own model's calls, which neither voice's price covers.
   const extras = paidExtras();
-  const settle = () => note.settle({ usd: cost(seconds), seconds, ...extras.spent });
+  const settle = (usd = cost(seconds)) => note.settle({ usd, seconds, ...extras.spent });
   /** Her calls are read from the lab's ledger first, which goes with the lab. */
   const closeLab = async () => {
     closed = true;
@@ -1019,19 +1026,22 @@ async function run(
     await writeFile(join(shared, "brain.json"), JSON.stringify(brain, null, 2));
     // The log is complete only after the daemon has stopped.
     await closeLab();
-    // A live run that failed on the way keeps its estimate: how long it was billed is unknown.
     settle();
-    // What follows asks models too. The records are written, so `--recheck` can grade them later.
-    limit.allow();
+    voicesNoted = true;
+    // What follows asks models too, noted as the judges' and not the voices'. The records are
+    // written, so `--recheck` can grade them later.
+    meter.allow();
     const reports = [];
-    if (typed) reports.push(await assessTyped(typed, reader?.spent));
-    for (const folder of calls) reports.push(await assess(folder, reader?.spent));
+    if (typed) reports.push(await assessTyped(typed, meter.openai));
+    for (const folder of calls) reports.push(await assess(folder, meter.openai));
     return reports;
   } finally {
     if (!closed) await closeLab();
     await rehearsal?.close();
-    // By now the readers of the records have added what they cost.
+    // A rehearsal's voices are counted as they answer, also in a run that broke off. How long a
+    // broken-off live run was billed is unknown: it keeps the estimate, and her own model's calls.
     if (reader) settle();
+    else if (!voicesNoted) settle(reserved);
     console.log(
       `  ${line}: ${Math.round(seconds)} s on the line, $${cost(seconds).toFixed(3)} for both voices`,
     );
@@ -1096,7 +1106,7 @@ if (import.meta.main) {
           line,
           fresh,
           speechEagerness,
-          limit: meter,
+          meter,
         })),
       );
     }
