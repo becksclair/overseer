@@ -220,5 +220,5 @@ export async function refusedOnCard(
   });
   return isApproved
     ? undefined
-    : `Nothing was done. The owner has said nothing since the last reply, so this needs their approval. ${reason}`;
+    : `Nothing was done. The owner had said nothing since the last reply, so this needed their approval. ${reason}`;
 }

@@ -475,8 +475,12 @@ type ActiveTask = TaskDispatch & {
   hasLastWord?: boolean;
   /** It was sent back like that, so what the reply asked the owner is still open. */
   isOwnerSilent?: boolean;
+  /** The tool calls that Overseer's own check of its reply has made, and whether each has ended. */
+  checkCalls?: { name: string; hasEnded: boolean }[];
   /** What its workers were doing when it was sent back for the rest. */
   earlierRuns?: ReadonlySet<Promise<void>>;
+  /** When that was. */
+  checkedSince?: number;
   /** The latest step the operator described, and when it began. */
   step?: { text: string; at: number };
   /** The operator's reply so far. */
@@ -4963,16 +4967,39 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * What the operator has not heard yet: what its workers have finished and, for the owner, how it
    * stands with the cards on their screen, which it cannot see.
    */
+  /** Overseer's own checks that made way, for the threads on other devices, which know of none. */
+  const stoppedChecks: {
+    sessionId: string;
+    threadGeneration: number;
+    taskId: string;
+    text: () => string;
+    /** The sessions that have heard of it. */
+    told: Set<string>;
+  }[] = [];
+  const untoldChecks = (sessionId: string) =>
+    stoppedChecks.filter(
+      ({ sessionId: other, threadGeneration, told }) =>
+        other !== sessionId &&
+        !told.has(sessionId) &&
+        ledger.operatorGeneration(other)?.threadGeneration === threadGeneration &&
+        canPeekContext(other) &&
+        canPeekContext(sessionId),
+    );
+
   const newsForOperator = (sessionId: string, forOwner: boolean) => {
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!generation) return;
     const results = options.brainSubagents?.nextResults(sessionId, generation);
     const cards = forOwner ? service.ownerCardNews(sessionId, generation) : undefined;
-    if (!results && !cards) return;
+    const checks = forOwner ? untoldChecks(sessionId) : [];
+    if (!results && !cards && !checks.length) return;
+    const kept =
+      [...checks.map(({ text }) => text()), cards?.text].filter(Boolean).join("\n") || undefined;
     return {
-      text: [cards?.text, results?.text].filter(Boolean).join("\n"),
-      kept: cards?.text,
+      text: [kept, results?.text].filter(Boolean).join("\n"),
+      kept,
       sources: joinSources([
+        ...checks.map((check) => recordedSources(ledger.database, check.sessionId, check.taskId)),
         ...(cards?.taskIds ?? []).map((id) => recordedSources(ledger.database, sessionId, id)),
         ...(results ? [results.sources] : []),
       ]),
@@ -4980,6 +5007,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       accepted(by: string) {
         cards?.accepted(by);
         results?.accepted();
+        for (const { told } of checks) told.add(sessionId);
       },
     };
   };
@@ -5430,6 +5458,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!task.openToolCalls && !task.isJustSentBack)
         releaseWorkerResults(task.sessionId, task.taskId);
       task.isJustSentBack = false;
+      const checkCall = isOwnCheck(task) ? { name, hasEnded: false } : undefined;
+      if (checkCall) (task.checkCalls ??= []).push(checkCall);
       task.openToolCalls = (task.openToolCalls ?? 0) + 1;
       // Behind a card or a phone errand the answer can be minutes away. She then rather hears of a
       // result twice than says that there is none yet. A wait for workers holds back nothing.
@@ -5449,6 +5479,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         clearTimeout(timer);
         if (isSlow) task.slowToolCalls! -= 1;
         task.openToolCalls -= 1;
+        if (checkCall) checkCall.hasEnded = true;
       }
     },
   });
@@ -9376,6 +9407,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     while (slot.state === "sending" && isActive(task)) await slot.afterSends();
     if (!operator || !isOwnCheck(task) || !canStillSend(task, operator)) return;
     task.replyText ??= postedReplies(task);
+    noteStoppedCheck(task);
     completeTask(
       task,
       {
@@ -9391,6 +9423,31 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     await interrupt(operator, task.commandId, {
       kind: "abort",
       commandId: `${task.commandId}:rest:abort`,
+      madeWay: true,
+    });
+  }
+
+  function noteStoppedCheck(task: ActiveTask) {
+    const { sessionId, checkCalls = [], checkedSince = 0 } = task;
+    const calls = checkCalls.map(
+      ({ name, hasEnded }) => `${name} (${hasEnded ? "had ended" : "was cut off"})`,
+    );
+    const { threadGeneration } = ledger.operatorGeneration(sessionId)!;
+    const at = new Date().toISOString();
+    stoppedChecks.push({
+      sessionId,
+      threadGeneration,
+      taskId: task.taskId,
+      told: new Set(),
+      text: () =>
+        [
+          `At ${at} the owner wrote something new while Overseer, by itself, had you check your last reply to them on another device. That check was stopped for it, and the reply stands. A card that was still open was withdrawn, so the owner did not decline it.`,
+          calls.length > 0 &&
+            `Tool calls of that check, whose results are not shown here: ${calls.join(", ")}.`,
+          service.approvedSince(sessionId, threadGeneration, task.taskId, checkedSince),
+        ]
+          .filter(Boolean)
+          .join("\n"),
     });
   }
 
@@ -9621,6 +9678,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
       if (kind === "rest") {
         task.earlierRuns = options.brainSubagents?.activeRuns(task.sessionId);
+        task.checkedSince = Date.now();
       }
       // This starts a turn too, so a Cancel waits for its answer, then interrupts the thread.
       if (kind === "rest" || task.hasLastWord || task.pendingReplyChecks) task.isOwnerSilent = true;

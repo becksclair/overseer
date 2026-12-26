@@ -8551,6 +8551,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     ownerCardNews: (sessionId: string, threadGeneration: number) =>
       pluginApprovals.news(sessionId, threadGeneration),
+    approvedSince: (sessionId: string, threadGeneration: number, taskId: string, since: number) =>
+      pluginApprovals.approvedSince(sessionId, threadGeneration, taskId, since),
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),

@@ -1399,8 +1399,8 @@ class BrainOperator implements OperatorContract {
   #piRun = false;
   /** Aborts dispatched so far; prompts dispatched before the latest one are not admitted. */
   #aborts = 0;
-  /** The owner cancelled the latest request while it ran, and no prompt has said so yet. */
-  #cancelledByOwner = false;
+  /** Why the latest request was cut off while it ran, if no prompt has said so yet. */
+  #cutOff: CutOff | undefined;
   /** Set once close has settled the run and published its terminal event. */
   #ended = false;
   /** Whether the current run produced any assistant text. */
@@ -1524,7 +1524,7 @@ class BrainOperator implements OperatorContract {
     }
     this.#runs = restored?.runs ?? 0;
     this.#run = restored?.run ?? [];
-    this.#cancelledByOwner = restored?.cancelledByOwner ?? false;
+    this.#cutOff = restored?.cutOff;
     if (restored) {
       this.#drawnOn = restored.drawnOn;
       this.#told = restored.told;
@@ -2237,14 +2237,14 @@ class BrainOperator implements OperatorContract {
           effectiveTrustTier === "external_phone"
             ? undefined
             : (action.deviceContext ?? this.#deps.localClock?.());
-        const cancelled =
-          effectiveTrustTier === "owner" && this.#cancelledByOwner ? CANCELLED_BY_OWNER : undefined;
+        const cutOff =
+          effectiveTrustTier === "owner" && this.#cutOff ? CUT_OFF_NOTES[this.#cutOff] : undefined;
         const message = userMessage(
           promptText,
           deviceContext,
           effectiveTrustTier === "external_phone" ? undefined : hostBackground,
           joined(action.hostNote, pointerCue),
-          cancelled,
+          cutOff,
         );
         if (late)
           this.#withoutLate.set(
@@ -2254,7 +2254,7 @@ class BrainOperator implements OperatorContract {
               deviceContext,
               joined(action.background, late.kept, listed),
               action.hostNote,
-              cancelled,
+              cutOff,
             ),
           );
         const tail =
@@ -2310,7 +2310,7 @@ class BrainOperator implements OperatorContract {
           if (pointerCue) this.#deps.pointerIndex?.reset();
           return { kind: "rejected", commandId, reason: "the brain could not record the turn" };
         }
-        this.#cancelledByOwner = false;
+        this.#cutOff = undefined;
         this.#commands.set(message, commandId);
         this.#requests.set(message, request);
         if (isOwnText) this.#ownText.add(message);
@@ -2358,19 +2358,22 @@ class BrainOperator implements OperatorContract {
               threadId: this.target.threadId,
             };
         // A desktop run is also stopped when its grant or connection ends, and it leaves its own note.
-        const byOwner =
-          this.#piRun && this.#desktopStart === undefined && action.stopThread === true;
+        const isOwnersRun = this.#piRun && this.#desktopStart === undefined;
+        const byOwner = isOwnersRun && action.stopThread === true;
+        const madeWay = isOwnersRun && action.madeWay === true;
         try {
           // Recorded first, with any cancellation it reports, so both survive a restart together.
           this.#record("abort", {
             commandId,
             ...(cancelled && { event: cancelled }),
             ...(byOwner && { byOwner }),
+            ...(madeWay && { madeWay }),
           });
         } catch {
           return { kind: "rejected", commandId, reason: "the brain could not record the abort" };
         }
-        if (byOwner) this.#cancelledByOwner = true;
+        if (byOwner) this.#cutOff = "byOwner";
+        else if (madeWay) this.#cutOff = "madeWay";
         this.#aborts++;
         this.#dropLate([
           ...this.#queued.flatMap(({ messages }) => messages),
@@ -3660,7 +3663,7 @@ class BrainOperator implements OperatorContract {
     this.#agent.state.messages = restored.messages;
     this.#runs = restored.runs;
     this.#run = restored.run;
-    this.#cancelledByOwner = restored.cancelledByOwner;
+    this.#cutOff = restored.cutOff;
     this.#drawnOn = restored.drawnOn;
     this.#told = restored.told;
     this.#lastCompactedMs = restored.lastCompactedMs;
@@ -4551,8 +4554,13 @@ function attachmentInput(nonce: string, files: OperatorAttachment[], limit: numb
  * An aborted turn leaves only tool calls that were cut off, which reads like work that failed and
  * still has to be done.
  */
-const CANCELLED_BY_OWNER =
-  "[System update: the owner cancelled the request before this one while it was under way, so they already know that it was stopped. Its unfinished calls were cut off for that reason, not because they failed. That request is closed unless the owner asks for it again.]";
+const CUT_OFF_NOTES = {
+  byOwner:
+    "[System update: the owner cancelled the request before this one while it was under way, so they already know that it was stopped. Its unfinished calls were cut off for that reason, not because they failed. That request is closed unless the owner asks for it again.]",
+  madeWay:
+    "[System update: Overseer had started the last check of your reply by itself. The owner has now written something new, so that check was stopped, and your reply before it stands. Its unfinished calls were cut off for that reason, not because they failed. A card that was still open was withdrawn, so the owner did not decline it. What the calls above report as done is done.]",
+};
+type CutOff = keyof typeof CUT_OFF_NOTES;
 
 const joined = (...parts: (string | undefined)[]) =>
   parts.filter(Boolean).join("\n\n") || undefined;
@@ -4747,7 +4755,7 @@ function spoken(message: AgentMessage): AgentMessage | undefined {
       content: [
         { type: "text", text: userText(message) },
         ...(typeof message.content === "string" ? [] : message.content.slice(1)).filter(
-          (part) => part.type === "text" && part.text === CANCELLED_BY_OWNER,
+          (part) => part.type === "text" && part.text === CUT_OFF_NOTES.byOwner,
         ),
       ],
       timestamp,
@@ -4924,7 +4932,7 @@ function restore(
       ? (promptSources.get(commandId) ?? (onRecord ? [] : "unknown"))
       : "kept-out";
   const removedSources: string[] = [];
-  let cancelledByOwner = false;
+  let cutOff: CutOff | undefined;
   let runs = 0;
   let run: OperatorEvent[] = [];
   /** Record number of the latest run while it has no terminal event, and what it took up. */
@@ -5050,7 +5058,7 @@ function restore(
             ? sourcesSchema.safeParse(payload.sources).data
             : [];
         if (sources) promptSources.set(commandId, sources);
-        cancelledByOwner = false;
+        cutOff = undefined;
         // An idle thread's admission also starts its run.
         if (typeof payload.run === "number")
           startRun(index + 1, payload.run, [commandId], payload as Reading);
@@ -5064,7 +5072,8 @@ function restore(
       }
       case "abort":
         aborts.push(payload.commandId as string);
-        if (payload.byOwner) cancelledByOwner = true;
+        if (payload.byOwner) cutOff = "byOwner";
+        else if (payload.madeWay) cutOff = "madeWay";
         // An abort clears everything still waiting; the run it stops reports its own end.
         for (const id of admitted.keys()) consumed.add(id);
         if (payload.event) {
@@ -5187,7 +5196,7 @@ function restore(
     removedSources,
     drawnOn,
     sourcesOf,
-    cancelledByOwner,
+    cutOff,
     runs,
     run,
     open: closing ? open : 0,

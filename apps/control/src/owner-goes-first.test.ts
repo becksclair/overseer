@@ -24,6 +24,9 @@ const CARDS = {
 };
 const ASKS = { says: "Here is the message for Ana. Say the word and it goes." };
 const CHECK = "An automatic check of your reply";
+/** How her thread hears of it, and how the thread of another device does. */
+const STOPPED_HERE = "started the last check of your reply by itself";
+const STOPPED_ELSEWHERE = "while Overseer, by itself, had you check your last reply";
 const LIST: Call = ["list_reminders"];
 /** She waits for the worker that she started last. */
 const WAITS: Step = (request) => [
@@ -147,6 +150,8 @@ describe("a message of the owner while the check waits at a card", () => {
     expect(check).toContain(CHECK);
     expect(yes).toContain("Yes, send it");
     expect(yes).toContain(ASKS.says);
+    expect(yes!.split(answers === from ? STOPPED_HERE : STOPPED_ELSEWHERE)).toHaveLength(2);
+    if (answers !== from) expect(yes).toContain("spawn_agent (was cut off).");
   });
 
   test("does not say that it waits for an approval", async () => {
@@ -263,6 +268,26 @@ test.each([
   expect(await at.ends("next")).toBe("completed");
   expect(at.received).toEqual([FILE]);
   expect(at.onPhone.shown().decided).toMatchObject([{ outcome: "approved" }]);
+});
+
+test("another device hears once what the check had done", async () => {
+  const at = await conversation();
+  at.letSend();
+  const answer = at.holdAnswers();
+  at.ask([LIST, at.sends]);
+  at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
+  await until(() => at.received.length === 1);
+  at.write("next", "Did it go out?", "pocket");
+  expect(await at.ends("next")).toBe("completed");
+  expect(at.latest()).toContain("list_reminders (had ended), spawn_agent (was cut off).");
+  expect(at.latest()).toMatch(
+    /the owner approved the .{0,40}attach.{0,5}\. The call is under way\./u,
+  );
+  answer();
+  at.write("later", "What is the weather like?", "pocket");
+  expect(await at.ends("later")).toBe("completed");
+  expect(at.latest()).not.toContain(STOPPED_ELSEWHERE);
+  expect(at.received).toEqual([FILE]);
 });
 
 describe("the owner stops it themself", () => {

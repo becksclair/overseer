@@ -344,6 +344,14 @@ export class PluginApprovals {
     };
   }
 
+  /** What the owner approved for a task since then, and what has become of it. */
+  approvedSince(sessionId: string, threadGeneration: number, taskId: string, since: number) {
+    const cards = this.cards(sessionId, threadGeneration).filter(
+      (card) => card.taskId === taskId && card.at >= since && card.state !== "waiting",
+    );
+    return ownerCardsBrief(cards);
+  }
+
   /**
    * Whether the operator could not know how it stands with these cards when it wrote something at
    * `writtenAt`. What was done it learns from its worker.
