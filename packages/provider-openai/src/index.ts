@@ -4573,10 +4573,10 @@ export class OpenAiLiveGateway {
 
   /**
    * Gives her answers again, with what there is to know about them: in full unless she has it, and
-   * a long one that she has in short. Each has a note of its own, with what was asked for, as far as that is
-   * known. Every append says what it is, because a silent text without that reads like background,
-   * and marks what can hold the words of others. What proves her wrong comes after what she had
-   * said. `answers` are some that go `apart` from others. Returns those that were sent.
+   * a long one that she has in short. Each has a note of its own, with what was asked for, as far as
+   * that is known. Every append says what it is, because a silent text without that reads like
+   * background, and marks what can hold the words of others. What proves her wrong comes after what
+   * she had said. `answers` are some that go `apart` from others. Returns those that were sent.
    */
   private noteAnswers(
     call: ActiveCall,
@@ -4981,8 +4981,9 @@ export class OpenAiLiveGateway {
       this.noteGroups(call, groups, kind, (answer) => {
         call.unheard.noted(answer, "soon");
         // One cue is enough, in a reply and in a silence.
-        if (kind === "commentary") answer.isPressed = answer.isRaised = true;
-        if (kind === "commentary" && read?.isLeaving) answer.wasLast = true;
+        if (kind !== "commentary") return;
+        answer.isPressed = answer.isRaised = true;
+        if (read?.isLeaving) answer.wasLast = true;
       });
     }
     turn.toAdd = toAdd.filter(isSettled);

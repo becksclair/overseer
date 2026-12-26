@@ -97,6 +97,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   like an answer: silently before Kate's next reply, and aloud once in a silence. It comes under its
   `about`, and between markers as text from outside. It is not followed if the owner called the
   request off, or if a worker found nothing or failed at what another one of the request has found.
+  While Kate still has the result where it came, a note recalls it in short. After a compaction a
+  note has all of it until it is sent again.
   That goes only for one that looked something up. If it had a card or called a tool that can change
   something, the owner hears that it failed, and one that is unsure can contradict the other.
 - **Which request it is to.** One run can take on several requests, and nothing says which of them a
@@ -112,11 +114,14 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     nothing that nobody has said. If it finds the part told and cannot name a turn, all of these
     turns stay in doubt. That she said she would do it or look for it does not say that it is done or
     what came of it. The judge has an answer of its own for that, which closes nothing.
+  - A turn that had ended when the result came closes it only if the judge is sure of that. She could
+    have told it there from what she knew, but mostly she had promised to look. So neither a doubt
+    about such a turn nor a likely "told" that rests on it counts for anything.
   - A turn is offered again if the reading failed, came too late or was unsure of it. So are the
     words that they were only finishing, and on a new connection every turn that it still shows. A
     doubt about a turn lasts until a later reading clears it. While there is one, she reads once that
-    they may have heard it, and no cue follows until they leave. A turn of hers that they spoke over leaves such a
-    doubt and does not close the part. That is kept with the turn, so it holds on a new connection
+    they may have heard it, and no cue follows until they leave. A turn of hers that they spoke over
+    leaves such a doubt and does not close the part. That is kept with the turn, so it holds on a new connection
     too. Less than half a second over hers does not count, since it is a sound of listening or the
     edge of a turn.
   - If she gave only some of a part, that stays known and the judge reads it with later turns. The
@@ -145,12 +150,22 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     her to say then, however few notes she has read of it, with one cue. To hear something twice costs
     them less than never to hear it. So that goes also for what she has perhaps or probably told, if
     they would miss it (`missed` of at least a half) and it was not brought up before. She reads that
-    they may not have heard it, ahead of what is surely open. Whether they leave is also asked in the
+    they may not have heard it, ahead of what is surely open. What is surely open is hers to say then
+    also if she passed it over when it was brought up, except word that something was done. It is hers
+    to say at a goodbye once. Whether they leave is also asked in the
     pause that ends each of their turns while such a part is open, and changes nothing if they stay.
     Thanks and a goodbye sound as if they needed nothing more. So these words either surely settle a
     result or count for nothing. The cue goes out with the verdict, since her goodbye follows at once,
     or as soon as their voice has stopped if the verdict was faster. If she has begun her goodbye by
     then, she is not interrupted, and what is open is left to the chat.
+  - While other work runs, she gets a cue after a pause: a sound first, and later how the work stands.
+    If a part is open then, the judge reads whether they still lack it and would mind hearing it. If
+    they would not, the part takes the place of that cue, once. If she passes it over and it is still
+    surely open, she reads of it again right before each later cue on the work, which says that it
+    need not wait for that. Where they want quiet the cues are as they would be without it.
+  - A long result reaches her in several appends, and only the last one makes her speak. One that
+    answers several requests comes silently as a whole, and what makes her speak names the requests.
+    So no answer passes for all of it.
   - That something small they asked for was done, such as a reminder set, is owed to them as well. It
     has the same notes and the same cue in her reply. No silence is broken for it alone, and with
     others it comes ahead of them. A courtesy, or something small that nobody asked for, is noted once
