@@ -352,10 +352,15 @@ async function waitingCall(options: Parameters<typeof harness>[0] = {}) {
 const atStep = (text: string) => ({ step: { text, at: Date.now() } });
 
 /** A call that lost its network, and the same call connected again. */
-async function reconnecting() {
-  const live = harness({ isMediaReconnect: true });
+async function reconnecting(options: Parameters<typeof harness>[0] = {}) {
+  const live = harness({ isMediaReconnect: true, ...options });
   await live.start();
-  const note = (input: { key: string; brief: string; toSay?: () => string | undefined }) =>
+  const note = (input: {
+    key: string;
+    brief: string;
+    bare?: boolean;
+    toSay?: () => string | undefined;
+  }) =>
     live.gateway.noteWatch({
       voiceSessionId: "voice-1",
       providerSessionId: "live_1",
@@ -376,6 +381,42 @@ async function reconnecting() {
   };
   return { live, note, reconnect };
 }
+/** A call on which Live takes what she is given, and on which she speaks. */
+async function speaking(options?: Parameters<typeof harness>[0]) {
+  const call = await reconnecting(options);
+  const { live } = call;
+  let at = 10_000;
+  const talk = (role: "input" | "output", start: number, end: number) =>
+    live.push({
+      type: `session.${role}_transcript.delta`,
+      delta: "Well, let me see.",
+      start_ms: start,
+      end_ms: end,
+    });
+  return {
+    ...call,
+    takes() {
+      for (const { event_id } of live.appends("thinking"))
+        live.push({ type: "session.thinking.appended", client_event_id: event_id });
+    },
+    begins: () => talk("output", (at += 2_000), at + 1_000),
+    /** They speak over the end of what she says. */
+    cutsIn: () => talk("input", at + 500, at + 1_500),
+    /** They say something while she speaks, and are done before she is. */
+    async talksOver() {
+      talk("input", at + 200, at + 600);
+      await Bun.sleep(20);
+      talk("output", at + 1_000, at + 1_400);
+      await Bun.sleep(20);
+      talk("output", at + 1_400, at + 1_800);
+    },
+    async speaks() {
+      this.begins();
+      await Bun.sleep(1_000);
+    },
+  };
+}
+
 const warning = { key: "card:1", brief: "Not sent.", toSay: () => "Not sent. Tell them." };
 
 test("each caller turn starts with its first words when Live announces no voice", async () => {
@@ -1718,6 +1759,184 @@ describe("OpenAiLiveGateway", () => {
     await pastTurnGap();
     expect(after("commentary")).toBeEmpty();
     live.gateway.closeCall("voice-1");
+  });
+
+  describe("what she was given before a reconnect", () => {
+    const lights = { key: "watch:lights", brief: "The porch light is on." };
+    const parcel = { key: "watch:parcel", brief: "The parcel is at the depot." };
+
+    test("goes to the new connection whole, as something she already had", async () => {
+      const call = await speaking();
+      call.note(lights);
+      call.note({ ...parcel, bare: false });
+      // Its second line must not pass for an update of its own.
+      call.note({ key: "watch:shop", brief: "Milk.\n- 1 minute ago: The door is open." });
+      call.takes();
+      await Bun.sleep(1_000);
+      await call.speaks();
+      await Bun.sleep(4 * 60_000);
+      call.note({ key: "watch:tide", brief: "The tide turned." });
+
+      const after = await call.reconnect();
+      const [had, fresh, ...rest] = after("thinking") as string[];
+      expect(rest).toEqual([]);
+      expect(had).toStartWith("You were already given these updates on this call, before it");
+      expect(had).toContain(
+        "\n- 4 minutes ago: The porch light is on.\n- 4 minutes ago: The parcel is at the depot.\n- 4 minutes ago: Milk. - 1 minute ago: The door is open.\n",
+      );
+      expect(had).not.toContain("tide");
+      expect(fresh).toBe("The tide turned.");
+
+      // Lost again before she could say a word. She has been given it on this call all the same.
+      const again = await call.reconnect();
+      const [stillHad, stillFresh] = again("thinking") as string[];
+      expect(stillHad).toContain("- 4 minutes ago: The porch light is on.");
+      expect(stillFresh).toBe("The tide turned.");
+
+      // What replaces one of them is news again.
+      call.live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        bare: true,
+        ...lights,
+        brief: "The porch light is off.",
+      });
+      expect(again("thinking").at(-1)).toBe("The porch light is off.");
+      call.live.gateway.closeCall("voice-1");
+    });
+
+    test.each([
+      ["the line drops in the middle of her sentence", "drop"],
+      ["they spoke over her", "overlap"],
+      ["they spoke over her and were done first", "within"],
+      ["she was speaking already when it came", "late"],
+      ["Live never took it", "refused"],
+      ["she has not spoken since", "silence"],
+      ["nobody knows whether they heard what she was to say of it", "unheard"],
+    ] as const)("is new to the next one if %s", async (_, why) => {
+      const call = await speaking();
+      const isLate = why === "late";
+      if (isLate) call.begins();
+      call.note(why === "unheard" ? { ...lights, toSay: () => "Tell them of the light." } : lights);
+      if (why !== "refused") call.takes();
+      await Bun.sleep(isLate ? 0 : 1_000);
+      if (why === "drop") call.begins();
+      else if (why === "overlap") {
+        call.begins();
+        call.cutsIn();
+        await Bun.sleep(1_000);
+      } else if (why === "within") {
+        call.begins();
+        await call.talksOver();
+        await Bun.sleep(1_000);
+      } else if (isLate) await Bun.sleep(1_000);
+      else if (why !== "silence") await call.speaks();
+
+      const after = await call.reconnect();
+      expect(after("thinking")).toEqual(["The porch light is on."]);
+      call.live.gateway.closeCall("voice-1");
+    });
+
+    test("is not repeated on a connection that has it", async () => {
+      const call = await speaking();
+      call.note(lights);
+      call.takes();
+      await Bun.sleep(1_000);
+      await call.speaks();
+      call.note(parcel);
+      expect(call.live.appends("thinking").map(({ content }) => content)).toEqual([
+        "The porch light is on.",
+        "The parcel is at the depot.",
+      ]);
+      call.live.gateway.closeCall("voice-1");
+    });
+
+    test("does not take the place of what she still has to say", async () => {
+      const call = await speaking();
+      // They may be about to speak, so she cannot say it yet.
+      call.live.push({ type: "session.input_audio.speech_started" });
+      call.note({ ...lights, toSay: () => "Tell them of the light." });
+      call.takes();
+      await Bun.sleep(1_000);
+      await call.speaks();
+      expect(call.live.appends("commentary")).toEqual([]);
+
+      const after = await call.reconnect();
+      await Bun.sleep(1_000);
+      expect(after("thinking")).toEqual(["The porch light is on."]);
+      expect(after("commentary")).toEqual(["Tell them of the light."]);
+      call.live.gateway.closeCall("voice-1");
+    });
+
+    test("goes as it did before if the frame around it leaves no room", async () => {
+      const call = await speaking();
+      const long = { key: "watch:long", brief: `The list: ${"walnut ".repeat(210)}and one fig.` };
+      call.note(long);
+      call.note(lights);
+      call.takes();
+      await Bun.sleep(1_000);
+      await call.speaks();
+      const after = await call.reconnect();
+      expect(after("thinking")).toEqual([
+        expect.stringMatching(/^You were already given .*The porch light is on\./su),
+        long.brief,
+      ]);
+      call.live.gateway.closeCall("voice-1");
+    });
+
+    test("is sent again if it did not go out, before anything newer", async () => {
+      const call = await speaking();
+      call.note(lights);
+      call.takes();
+      await Bun.sleep(1_000);
+      await call.speaks();
+      call.note(parcel);
+
+      const { sent } = call.live;
+      const push = sent.push;
+      sent.push = (...frames) => {
+        if (!frames.some((frame) => frame.type === "session.thinking.append"))
+          return push.apply(sent, frames);
+        sent.push = push;
+        throw new Error("The line broke");
+      };
+      const after = await call.reconnect();
+      expect(after("thinking")).toEqual([]);
+      await Bun.sleep(2_000);
+      expect(after("thinking")).toEqual([
+        expect.stringMatching(/^You were already given .*The porch light is on\./su),
+        "The parcel is at the depot.",
+      ]);
+      call.live.gateway.closeCall("voice-1");
+    });
+
+    test("is complete, however much there is of it", async () => {
+      const call = await speaking({ isMediaReconnect: true, language: "es-ES" });
+      const facts = Array.from({ length: 6 }, (_, index) => ({
+        key: `watch:${index}`,
+        brief: `${index}: ${"señal ".repeat(80 + index)}fin ${index}`,
+      }));
+      for (const fact of facts) call.note(fact);
+      call.takes();
+      await Bun.sleep(1_000);
+      await call.speaks();
+
+      const after = await call.reconnect();
+      const blocks = after("thinking") as string[];
+      expect(blocks.length).toBeGreaterThan(1);
+      expect(blocks.length).toBeLessThan(facts.length);
+      for (const block of blocks) {
+        expect(block).toStartWith("Estas novedades ya las recibiste en esta llamada");
+        expect(block).toEndWith("\nupdates>>>");
+        expect(new TextEncoder().encode(block).length).toBeLessThanOrEqual(1_600);
+      }
+      const told = "- hace 2 segundos: ";
+      const lines = blocks.flatMap((block) => block.split("\n"));
+      expect(
+        lines.flatMap((line) => (line.startsWith(told) ? [line.slice(told.length)] : [])),
+      ).toEqual(facts.map(({ brief }) => brief));
+      call.live.gateway.closeCall("voice-1");
+    });
   });
 
   test("what is noted while a call has no connection reaches the next one", async () => {

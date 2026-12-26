@@ -911,6 +911,8 @@ type WatchFact = {
   append?: string;
   /** When Live first took it, on whichever connection of the call. */
   givenAt?: number;
+  /** She has since finished a turn that nobody spoke over, so she had it in mind on this call. */
+  isTakenIn?: boolean;
   /** She was given it to say. "heard" once a judge found it in what she said. */
   said?: "unsure" | "heard";
 };
@@ -8046,6 +8048,8 @@ export class OpenAiLiveGateway {
     if (isOver(call.open.user) || isOver(call.lastUserTurn)) return;
     const cued = call.work?.cued;
     if (cued?.isGiven && cued.at < turn.startedAt) cued.isTakenIn = true;
+    for (const fact of call.watchFacts.values())
+      if (fact.givenAt !== undefined && fact.givenAt < turn.startedAt) fact.isTakenIn = true;
   }
 
   /** What came of the owner's own request, unlike news from outside, goes with a Reset. */
@@ -9390,12 +9394,49 @@ export class OpenAiLiveGateway {
     call.idleNudges = call.idleNudges.filter((nudge) => nudge.key !== key);
   }
 
+  /**
+   * What she had on an earlier connection of this call goes to a new one together, as what it is
+   * and not as news. One that she may never have told, or that one append cannot carry whole, is
+   * left to go like any other. Returns false if not all of it went out.
+   */
+  private restateTakenIn(call: ActiveCall): boolean {
+    const { reconnectUpdates } = openAiPrompts(call.locale);
+    const write = (facts: readonly WatchFact[]) =>
+      reconnectUpdates(
+        facts.map(({ brief, givenAt }) => ({
+          // On a line of its own, so that none can pass for another.
+          text: brief.replace(/\s+/gu, " "),
+          seconds: secondsSince(givenAt!),
+        })),
+      );
+    const fits = (facts: readonly WatchFact[]) => byteLength(write(facts)) <= MAX_APPEND_CHARS;
+    const known = [...call.watchFacts].filter(
+      ([key, fact]) =>
+        call.watchPending.has(key) &&
+        fact.isTakenIn &&
+        !fact.toSay &&
+        fact.said !== "unsure" &&
+        fits([fact]),
+    );
+    while (known.length) {
+      let count = 1;
+      while (count < known.length && fits(known.slice(0, count + 1).map(([, fact]) => fact)))
+        count += 1;
+      const part = known.splice(0, count);
+      const facts = part.map(([, fact]) => fact);
+      const sources = joinSources(facts.map((fact) => fact.sources));
+      if (!this.append(call, "thinking", undefined, write(facts), sources)) return false;
+      for (const [key] of part) call.watchPending.delete(key);
+    }
+    return true;
+  }
+
   private flushWatch(call: ActiveCall): void {
     clearTimeout(call.watchTimer);
     call.watchTimer = undefined;
     if (call.closed || call.analysis || call.privateExit || call.watchPending.size === 0) return;
     const ackDue = call.ackDueUntil !== undefined && Date.now() < call.ackDueUntil;
-    if (!ackDue) {
+    if (!ackDue && this.restateTakenIn(call)) {
       const prompts = openAiPrompts(call.locale);
       for (const key of call.watchPending) {
         const fact = call.watchFacts.get(key);

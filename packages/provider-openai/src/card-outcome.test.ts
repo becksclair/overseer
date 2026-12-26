@@ -35,13 +35,17 @@ async function call(sources: Sources = []) {
     socketFactory: async () => (setTimeout(() => socket.onopen?.(), 0), socket),
   });
   open.push(gateway);
-  await gateway.createCall({
-    voiceSessionId: "session",
-    sdp: "v=0\r\n",
-    callDevice: { kind: "desktop" },
-    persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
-  });
-  await Bun.sleep(10);
+  const connect = async (isMediaReconnect: boolean) => {
+    await gateway.createCall({
+      voiceSessionId: "session",
+      sdp: "v=0\r\n",
+      isMediaReconnect,
+      callDevice: { kind: "desktop" },
+      persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
+    });
+    await Bun.sleep(10);
+  };
+  await connect(false);
   let isOutdated = false;
   const startedAt = Date.now();
   const now = () => Date.now() - startedAt;
@@ -89,6 +93,7 @@ async function call(sources: Sources = []) {
     reach: () => gateway.reachOf("session", "approval-card:1"),
     hearsIt: () => void (verdict = "told"),
     drops: () => gateway.closeCall("session"),
+    reconnects: () => connect(true),
     /** Live takes what she was given silently. */
     takes() {
       for (const { type, event_id } of socket.sent)
@@ -208,4 +213,9 @@ test("word of a card counts as given once Live took it, and as heard once she wa
   expect(c.reach()).toMatchObject({ state: "given", said: "heard" });
   await c.drops();
   expect(c.reach()).toMatchObject({ state: "given", said: "heard" });
+  // They have heard it, so the next connection gets it as something she had.
+  await c.reconnects();
+  expect(c.given("thinking").at(-1)).toMatch(
+    /^You were already given .* ago: The message did not/su,
+  );
 });
