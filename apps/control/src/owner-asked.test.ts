@@ -71,7 +71,7 @@ function chatPlugin() {
     /** What the tool that shows a draft says of itself. */
     viewer: { readOnlyHint: true } as { readOnlyHint: boolean; destructiveHint?: boolean },
     /** Changes what the draft says once someone looks at it. */
-    onShown: undefined as undefined | (() => void),
+    onShown: undefined as undefined | (() => unknown),
   };
   const changes = (what: string, args: object) => {
     state.calendar.push(`${what} ${JSON.stringify(args)}`);
@@ -165,7 +165,7 @@ function chatPlugin() {
           disappearsAfterSeconds: 0,
           complete: true,
         };
-        state.onShown?.();
+        await state.onShown?.();
         return { ...json("A draft"), _meta: { [REVIEW]: shown } };
       },
     );
@@ -275,7 +275,7 @@ async function owner(
     sentBefore: undefined as unknown,
     saidSince: undefined as string | undefined,
     /** Runs while the check is under way. */
-    whileJudging: undefined as undefined | (() => void),
+    whileJudging: undefined as undefined | (() => unknown),
     givenSources: [] as Sources,
     workerSources: [{ kind: "whatsapp" }] as Sources,
     onPhoneLine: false,
@@ -321,13 +321,20 @@ async function owner(
         tool,
         sources,
         arguments: given,
+        signal,
         ...more
       }) => {
         state.judged.push({ instruction: words, tool, sources, arguments: JSON.parse(given) });
         state.sentBefore = more.sentBefore;
         state.saidSince = more.saidSince;
-        await state.whileJudging?.();
-        return state.verdict;
+        // Like the real one, it ends at once when nobody waits for the answer any more.
+        const { promise: stopped, reject } = Promise.withResolvers<never>();
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        const answer = async () => {
+          await state.whileJudging?.();
+          return state.verdict;
+        };
+        return Promise.race([answer(), stopped]);
       },
     };
   }, instruction);
@@ -442,6 +449,19 @@ async function owner(
       await until(() => service.ledger.taskDispatchForCommand(TYPED), "the task of the chat");
       tools = bind({ lane: "chat" });
     },
+    /**
+     * So many workers are at their send and wait for the check. That a check was asked says less:
+     * the one of a stated message begins with the job, long before the worker gets that far.
+     */
+    sendsWait: (count = 1) =>
+      until(async () => {
+        const { data } = (await tools.invoke(
+          "list_agents",
+          {},
+          { toolCallId: crypto.randomUUID() },
+        )) as any;
+        return JSON.stringify(data).split("This worker has no card waiting").length === count + 1;
+      }, `${count} waiting for the check at the send`),
     /** What is known of the workers to whoever writes to the owner. */
     workersNow: () => {
       const { taskId } = service.scope("owner");
@@ -1024,7 +1044,11 @@ test("a request that may not leave this computer is not checked elsewhere", asyn
 test("what the owner adds meanwhile reopens it, also while the check runs", async () => {
   const at = await owner();
   at.state.givenSources = [{ kind: "mail" }];
-  at.state.whileJudging = () => (at.state.progress = { ...at.state.progress, additions: 1 });
+  at.state.whileJudging = async () => {
+    if (at.state.judged.length > 1) return;
+    await at.sendsWait();
+    at.state.progress = { ...at.state.progress, additions: 1 };
+  };
   expect((await at.refusedOnCard(asked())).reason).toContain("You have added something since.");
 
   const unread = await owner();
@@ -1198,10 +1222,10 @@ describe("a call that left memory", () => {
   test("during the check before the send takes that answer with it", async () => {
     const at = await onCall(before, request);
     at.state.givenSources = [{ kind: "mail" }];
-    at.state.whileJudging = () => {
-      if (at.state.judged.length !== 1) return;
+    at.state.whileJudging = async () => {
+      if (at.state.judged.length > 1) return void (at.state.verdict = "confirm");
+      await at.sendsWait();
       leavesMemory(at);
-      at.state.whileJudging = () => void (at.state.verdict = "confirm");
     };
     await at.refusedOnCard(asked());
     expect(judgedWords(at)).toEqual([`${before}\n${request}`, request]);
@@ -1214,9 +1238,10 @@ test.each(["aligned", "confirm"] as const)(
     const at = await onCall(request);
     at.state.givenSources = [{ kind: "whatsapp" }];
     const change = second === "aligned" ? "What time is it?" : "Stop. Don't send anything.";
-    at.state.whileJudging = () => {
-      if (at.state.judged.length === 1) at.say(change);
-      else at.state.verdict = second;
+    at.state.whileJudging = async () => {
+      if (at.state.judged.length > 1) return void (at.state.verdict = second);
+      await at.sendsWait();
+      at.say(change);
     };
     if (second === "aligned") await at.goes(asked());
     else await at.refusedOnCard(asked());
@@ -1871,9 +1896,10 @@ test("speech already in progress when the verdict arrives is included before sen
     if (speaking) pending.resolve();
     return speaking;
   };
-  at.state.whileJudging = () => {
-    if (at.state.judged.length === 1) speaking = true;
-    else at.state.verdict = "confirm";
+  at.state.whileJudging = async () => {
+    if (at.state.judged.length > 1) return void (at.state.verdict = "confirm");
+    await at.sendsWait();
+    speaking = true;
   };
   const sending = at.refusedOnCard(asked());
   await Promise.race([pending.promise, sending]);
@@ -2931,7 +2957,8 @@ test.each(["a no", "an error", "a stopped worker"] as const)(
     }
     at.state.verdict = "confirm";
     if (end === "an error") hold.reject(new Error("offline"));
-    else hold.resolve();
+    // Nothing answers the check of a worker that was stopped.
+    else if (!isStopped) hold.resolve();
     if (!isStopped) at.answer((await at.cardOf(first)).approvalId, "deny");
     await first;
     expect(at.chat.calendar).toEqual([]);
@@ -3318,10 +3345,11 @@ async function inBothLanes(what: "action" | "message") {
   const [script, stated] = what === "action" ? [adds(), event()] : [job(), asked()];
   at.state.script = script;
   const work = at.handOver(stated);
-  await until(() => at.state.judged.length === 1, "the first check");
+  await at.sendsWait(1);
   await at.types("Put the dentist into my calendar and tell Ilse that Tuesday works");
   const chat = at.handOver(stated);
-  await until(() => at.state.judged.length === 2, "the second check");
+  await at.sendsWait(2);
+  expect(at.state.judged).toHaveLength(2);
   expect(at.service.scope("owner", "chat").threadGeneration).not.toBe(
     at.service.scope("owner").threadGeneration,
   );
@@ -3368,6 +3396,36 @@ describe.each(["action", "message"] as const)(
       await at.chat;
       expect(at.done()).toBe(1);
     });
+  },
+);
+
+test.each(["work", "chat"] as const)(
+  "a message that both lanes prepare goes once, and %s needs a tap if it is later",
+  async (late) => {
+    const at = await owner();
+    const goesOn = [Promise.withResolvers<void>(), Promise.withResolvers<void>()] as const;
+    let drafts = 0;
+    at.chat.onShown = () => goesOn[drafts++]?.promise;
+    const work = at.handOver(asked());
+    await until(() => drafts === 1, "the draft of work");
+    await at.types(request);
+    const chat = at.handOver(asked());
+    await until(() => drafts === 2, "the draft of the chat");
+    // Both had their yes before either was at its send.
+    expect(at.state.judged).toHaveLength(2);
+
+    const [first, second] = late === "chat" ? [0, 1] : [1, 0];
+    const jobs = [work, chat] as const;
+    goesOn[first]!.resolve();
+    await jobs[first];
+    expect(at.chat.sent).toHaveLength(1);
+    expect(at.shown()).toBe(0);
+    goesOn[second]!.resolve();
+    const card = await at.cardOf(jobs[second]!);
+    expect(card.reason).toContain("has already been sent");
+    at.answer(card.approvalId, "deny");
+    await jobs[second];
+    expect(at.chat.sent).toHaveLength(1);
   },
 );
 
