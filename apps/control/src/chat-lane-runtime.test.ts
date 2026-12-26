@@ -223,11 +223,18 @@ describe("helpers", () => {
 
     release();
     await until(() => helpers().every(({ status }) => status === "completed"));
-    // Each thread is told of both once. The second time it only stands where it was told.
+    // Each thread learns of both once. Only writing turns can repeat an open report.
     for (const ask of [typed, onCall])
       for (const words of ["Is it done?", "Really?"]) {
         const text = await ask(words, "Yes.");
-        for (const name of ["Ferns", "Cat"]) expect(count(text, `] ${name}. Finished`)).toBe(1);
+        const messages = (JSON.parse(text) as unknown[]).map((message) => JSON.stringify(message));
+        for (const name of ["Ferns", "Cat"]) {
+          const status = `] ${name}. Finished`;
+          const reports = messages.filter((message) => message.includes(status));
+          expect(reports.length).toBeGreaterThan(0);
+          for (const report of reports) expect(count(report, status)).toBe(1);
+          for (const repeat of reports.slice(1)) expect(repeat).toContain("BEGIN ENDED WORK");
+        }
       }
     expect(ledger.subagents.sessionsAtWork()).toEqual([]);
   });
