@@ -9,7 +9,7 @@ import { until } from "@overseer/test-support";
 import { enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
-import { askToBuy, askToBuyTool, codingTask, purchaseRule } from "./purchase.ts";
+import { askToBuy, askToBuyTool, CLICK_HANDED, codingTask, purchaseRule } from "./purchase.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { type Call, type Card, codingLane, startTypedWork } from "./typed-work-fixture.ts";
 
@@ -77,7 +77,7 @@ describe("what she asks", () => {
     ["EUR", 0, "EUR 0.00"],
   ])("shows %s in its own digits", async (currency, total, shown) => {
     const { asked } = await put({ ...ORDER, currency, total });
-    expect(asked[0]!.purchase).toEqual({ shop: ORDER.shop, price: shown });
+    expect(asked[0]!.purchase).toMatchObject({ shop: ORDER.shop, price: shown });
   });
 
   test("leaves the number of a card off the screen", async () => {
@@ -102,6 +102,28 @@ describe("what she asks", () => {
       "between 2026-12-27 and 2026-12-29 at 10.30",
     ])
       expect((await put({ ...ORDER, pay_with })).asked).toHaveLength(1);
+  });
+
+  test("shows what a page wrote for its characters as those characters", async () => {
+    const { asked } = await put({
+      ...ORDER,
+      shop: "Paper &amp; Twine",
+      items: [{ name: "Notebook &quot;A5&quot;", quantity: 1 }],
+      delivery: "O&#39;Neill &#x26; Sons",
+      pay_with: "Visa &lt;saved&gt;",
+    });
+    expect(asked[0]!.details!.details.map(({ value }) => value)).toEqual([
+      "Paper & Twine",
+      '1 × Notebook "A5"',
+      "EUR 23.40",
+      "O'Neill & Sons",
+      "Visa <saved>",
+    ]);
+    expect(asked[0]!.purchase!.shop).toBe("Paper & Twine");
+    // Written like that, the number of a card stays off the screen too.
+    const hidden = await put({ ...ORDER, pay_with: "&#52;242 4242 4242 4242" });
+    expect(hidden.asked).toEqual([]);
+    expect(hidden.result).toMatchObject({ reason: expect.stringContaining("number") });
   });
 
   test("keeps nothing of a card number, wherever it stands", () => {
@@ -436,6 +458,334 @@ describe("a helper with full access at the last page of a shop", () => {
     expect(shop.orders).toBe(0);
   });
 });
+
+/** The same order as another reader of the page words it, who takes it for a new question. */
+const REWORDED = {
+  shop: "Paper &amp; Twine (https://paper-and-twine.example)",
+  items: [
+    { name: "A5 notebook, blue — €9.95 each", quantity: 2 },
+    { name: "Delivery (the shop's charge)", quantity: 1 },
+  ],
+  delivery: "Standard, on Tuesday",
+  pay_with: "the card on file",
+  changed: "This is the first question.",
+};
+const WITH_SITE = { ...ORDER, shop: "Paper & Twine, paper-and-twine.example" };
+const approvals = (text: string) => text.match(/daemon:plugin:[\w-]+/gu)!;
+const approvalIn = (text: string) => approvals(text).at(-1)!;
+const helperIn = (text: string) => text.match(/\bag_\w+/gu)!.at(-1)!;
+const spawn = (more: object = {}): Call => ["spawn_agent", { ...HELPER[1], ...more }];
+const handing = (request: string) => spawn({ purchase_approval: approvalIn(request) });
+const waiting = (request: string): Call => ["wait_agent", { targets: [helperIn(request)] }];
+const ASKS: Call = [PURCHASE_CARD_TOOL, WITH_SITE];
+const RED = { ...WITH_SITE, items: [{ name: "Red notebook, A5", quantity: 2 }] };
+
+describe("she and a helper", () => {
+  test("need one card if she hands the click over, and get one click for it", async () => {
+    const { shop, work, mac, answers, askWith, buys } = await shopping();
+    work.helpWith(async (tools) => {
+      const bought = await buys(tools, REWORDED);
+      // The same in its own words, whatever it says of it, and once more with another address.
+      await askWith(tools, REWORDED);
+      await askWith(tools, {
+        ...REWORDED,
+        delivery: "To the office" as string,
+        changed: undefined,
+      });
+      return bought;
+    });
+    const desk = await mac();
+    const said = desk.say("buy", "Order two blue notebooks", [], [ASKS, handing, ASKS, "answers"]);
+    desk.approve(await desk.card());
+    const requests = await said;
+    expect(work.workers[0]!.task).toContain(CLICK_HANDED);
+    expect(answers).toMatchObject([
+      {
+        kind: "approved",
+        clicks: 1,
+        says: expect.stringContaining("Delivery: By post on Tuesday"),
+      },
+      { kind: "denied", reason: expect.stringContaining("the order may have gone through") },
+      { kind: "denied", reason: expect.stringContaining("say in `changed`") },
+    ]);
+    // In other words too, it hears what to do if the page hangs.
+    expect(answers[2]!.reason).toContain("do not click again, reload");
+    // It is not hers any more.
+    expect(requests.at(-1)!.text).toContain("not for you");
+    expect(shop.orders).toBe(1);
+    expect(countCards(desk)).toBe(1);
+  });
+
+  test("show no second card if she forgets to, and can still hand it over", async () => {
+    const { shop, work, mac, answers, buys } = await shopping();
+    work.helpWith((tools) => buys(tools, REWORDED));
+    const desk = await mac();
+    const said = desk.say(
+      "buy",
+      "Order two blue notebooks",
+      [],
+      [
+        ASKS,
+        spawn(),
+        (request) => [
+          "send_input",
+          {
+            target: helperIn(request),
+            message: "Now make the click",
+            purchase_approval: approvalIn(request),
+          },
+        ],
+        "answers",
+      ],
+    );
+    desk.approve(await desk.card());
+    await said;
+    expect(answers).toMatchObject([
+      { kind: "denied", reason: expect.stringContaining("it can hand the approval over") },
+      { kind: "approved" },
+    ]);
+    expect(answers[0]!.reason).toContain("Do not make that click, reload");
+    expect(shop.orders).toBe(1);
+    expect(countCards(desk)).toBe(1);
+  });
+
+  test("can still ask about another order that costs the same, once they know of the first", async () => {
+    const { shop, work, mac, answers, askWith, buys } = await shopping();
+    work.helpWith(async (tools) => {
+      await askWith(tools, { ...RED, changed: "This is the first question." });
+      return buys(tools, { ...RED, changed: "These are red. The blue ones are another order." });
+    });
+    const desk = await mac();
+    const said = desk.say("buy", "Order two of each", [], [ASKS, spawn(), "answers"]);
+    const first = await desk.card();
+    desk.approve(first);
+    const second = await desk.card(first);
+    expect(shownOn(desk, second).args.summary).toContain("Red notebook");
+    expect(answers).toMatchObject([
+      { kind: "denied", reason: expect.stringContaining("2 × Blue notebook, A5") },
+    ]);
+    desk.approve(second);
+    await said;
+    expect(shop.orders).toBe(1);
+    expect(countCards(desk)).toBe(2);
+  });
+
+  test("each get the click of their own order if two cost the same", async () => {
+    const { shop, work, mac, answers, buys } = await shopping();
+    work.helpWith((tools, given) => buys(tools, given.startsWith("Red") ? RED : REWORDED));
+    const desk = await mac();
+    const said = desk.say(
+      "buy",
+      "Order two of each",
+      [],
+      [
+        ASKS,
+        [PURCHASE_CARD_TOOL, { ...RED, changed: "These are the red ones" }],
+        (request) => spawn({ message: "Blue", purchase_approval: approvals(request)[0] }),
+        (request) =>
+          spawn({
+            message: "Red",
+            purchase_approval: approvals(request).find((id) => id !== approvals(request)[0]),
+          }),
+        "answers",
+      ],
+    );
+    const first = await desk.card();
+    desk.approve(first);
+    desk.approve(await desk.card(first));
+    await said;
+    expect(answers.map(({ says }) => says?.match(/Items: .*/u)?.[0])).toEqual([
+      "Items: 2 × Blue notebook, A5",
+      "Items: 2 × Red notebook, A5",
+    ]);
+    expect(shop.orders).toBe(2);
+    expect(countCards(desk)).toBe(2);
+  });
+
+  test("ask again if the total is another one by the time of the click", async () => {
+    const { shop, work, mac, buys } = await shopping();
+    work.helpWith((tools) => buys(tools, { ...REWORDED, total: 27.9 }));
+    const desk = await mac();
+    const said = desk.say("buy", "Order two blue notebooks", [], [ASKS, handing, "answers"]);
+    const first = await desk.card();
+    desk.approve(first);
+    const second = await desk.card(first);
+    expect(shownOn(desk, second).args.summary).toContain("EUR 27.90");
+    desk.approve(second, "deny");
+    await said;
+    expect(shop.orders).toBe(0);
+  });
+
+  test.each([
+    ["gives the click back", true],
+    ["keeps the click", false],
+  ])("need one card if the helper asked and %s", async (_, givesBack) => {
+    const { work, mac, answers, askWith } = await shopping();
+    work.helpWith(async (tools) => {
+      const { says } = await askWith(tools, WITH_SITE);
+      const report = {
+        outcome: "answered",
+        decision: "Not clicked",
+        reference: "The last page",
+        ...(givesBack && { purchase_approval: approvalIn(says!) }),
+      };
+      const wrong = { ...report, purchase_approval: "daemon:plugin:other" };
+      expect(await tools.invoke("report_result", wrong, { toolCallId: "wrong" })).toMatchObject({
+        reason: expect.stringContaining("no approval of a purchase"),
+      });
+      expect(await tools.invoke("report_result", report, { toolCallId: "report" })).toEqual({
+        filed: true,
+      });
+      await askWith(tools, WITH_SITE);
+      return "Not clicked";
+    });
+    const desk = await mac();
+    const said = desk.say(
+      "buy",
+      "Order two blue notebooks",
+      [],
+      [spawn(), [PURCHASE_CARD_TOOL, { ...ORDER, ...REWORDED }], "answers"],
+    );
+    desk.approve(await desk.card());
+    const { text } = (await said).at(-1)!;
+    expect(text.includes("handed over to you")).toBe(givesBack);
+    expect(text.includes("not for you")).toBe(!givesBack);
+    expect(answers[1]!.reason!.includes("not for you")).toBe(givesBack);
+    expect(countCards(desk)).toBe(1);
+  });
+
+  test.each([
+    ["approve", "not for you"],
+    ["deny", "chose not to go ahead"],
+  ] as const)("get the answer to one card if both ask at once: %s", async (answer, hears) => {
+    const { shop, work, mac, answers, buys } = await shopping();
+    const asks = Promise.withResolvers<void>();
+    work.helpWith((tools) => {
+      const bought = buys(tools, REWORDED);
+      asks.resolve();
+      return bought;
+    });
+    const desk = await mac();
+    // Her own question goes up while the helper has yet to start.
+    const start = work.holdWorkers();
+    const said = desk.say(
+      "buy",
+      "Order two blue notebooks",
+      [],
+      [spawn({ wait: false }), ASKS, waiting, "answers"],
+    );
+    const card = await desk.card();
+    start();
+    await asks.promise;
+    expect(answers).toEqual([]);
+    desk.approve(card, answer);
+    await said;
+    expect(answers).toMatchObject([{ kind: "denied", reason: expect.stringContaining(hears) }]);
+    expect(shop.orders).toBe(0);
+    expect(countCards(desk)).toBe(1);
+  });
+
+  test("get no second card if the one they both wait for expires", async () => {
+    const { work, mac, answers, buys } = await shopping();
+    const asks = Promise.withResolvers<void>();
+    work.helpWith((tools) => {
+      const bought = buys(tools, REWORDED);
+      asks.resolve();
+      return bought;
+    });
+    const desk = await mac();
+    const start = work.holdWorkers();
+    const said = desk.say(
+      "buy",
+      "Order two",
+      [],
+      [spawn({ wait: false }), ASKS, waiting, "answers"],
+    );
+    await desk.card();
+    start();
+    await asks.promise;
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await said;
+    expect(answers).toMatchObject([{ kind: "denied" }]);
+    expect(countCards(desk)).toBe(1);
+  });
+
+  test("get one click between them, however often it is handed over", async () => {
+    const { shop, work, mac, answers, buys } = await shopping();
+    work.helpWith((tools) => buys(tools, REWORDED));
+    const desk = await mac();
+    const said = desk.say(
+      "buy",
+      "Order two blue notebooks",
+      [],
+      [
+        ASKS,
+        handing,
+        (request) => [
+          "send_input",
+          {
+            target: helperIn(request),
+            message: "Again",
+            purchase_approval: approvalIn(request),
+          },
+        ],
+        handing,
+        "answers",
+      ],
+    );
+    desk.approve(await desk.card());
+    const requests = await said;
+    expect(answers.map(({ kind }) => kind)).toEqual(["approved", "denied"]);
+    expect(requests.at(-1)!.text).toContain("another job's by now");
+    expect(shop.orders).toBe(1);
+    expect(countCards(desk)).toBe(1);
+  });
+
+  test("get nothing at all if the approval she hands over is not one", async () => {
+    const { work, mac } = await shopping();
+    const told: string[] = [];
+    work.helpWith(async (_, given) => (told.push(given), "Ready"));
+    const desk = await mac();
+    const requests = await desk.say(
+      "buy",
+      "Order two blue notebooks",
+      [],
+      [
+        spawn({ message: "Open the shop" }),
+        (request) => [
+          "send_input",
+          { target: helperIn(request), message: "Click", purchase_approval: "daemon:plugin:other" },
+        ],
+        "answers",
+      ],
+    );
+    expect(requests.at(-1)!.text).toContain("Not delivered. This request has no approval");
+    expect(told).toEqual(["Open the shop"]);
+  });
+
+  test("cannot hand over what was approved in another request, or to one that buys nothing", async () => {
+    const { shop, work, mac, answers, buys } = await shopping();
+    work.helpWith((tools) => buys(tools));
+    let desk = await mac();
+    const said = desk.say("first", "Order two blue notebooks", [], [ASKS, "answers"]);
+    desk.approve(await desk.card());
+    const purchase_approval = approvalIn((await said).at(-1)!.text);
+    const later = async (id: string, given: object) => {
+      const requests = await desk.say(id, "And now?", [], [spawn(given), "answers"]);
+      return requests.at(-1)!.text;
+    };
+    expect(await later("second", { purchase_approval })).toContain("no approval of a purchase");
+    await work.restart();
+    desk = await mac();
+    expect(await later("third", { purchase_approval })).toContain("no approval of a purchase");
+    expect(
+      await later("fourth", { purchase_approval, agent_type: "general", plugins: [] }),
+    ).toContain("Only a plugin worker");
+    expect(answers).toEqual([]);
+    expect(shop.orders).toBe(0);
+  });
+});
+
 const countCards = (on: { socket: { messages: Record<string, unknown>[] } }) =>
   new Set(
     on.socket.messages
@@ -495,7 +845,7 @@ describe("Kate herself", () => {
   test("sends a coding job nothing when a purchase is approved, also after a restart", async () => {
     const jobs: string[] = [];
     const { work, mac } = await shopping((ledger) => ({ codingWorkers: codingLane(ledger, jobs) }));
-    const waiting = () =>
+    const pending = () =>
       work.ledger.database
         .query("SELECT send_id, send_text, delivery_unknown FROM coding_worker_jobs")
         .all();
@@ -509,20 +859,20 @@ describe("Kate herself", () => {
     // The job is there, open, and could be sent more.
     expect(jobs).toEqual(["Compare the prices"]);
     const nothing = [{ send_id: null, send_text: null, delivery_unknown: 0 }];
-    expect(waiting()).toEqual(nothing);
+    expect(pending()).toEqual(nothing);
 
     const buys = desk.say("buy", "Order two blue notebooks", [], [[PURCHASE_CARD_TOOL, ORDER]]);
     desk.approve(await desk.card());
     expect((await buys)[1]!.text).toContain("for one click");
     expect(jobs).toHaveLength(1);
-    expect(waiting()).toEqual(nothing);
+    expect(pending()).toEqual(nothing);
 
     await work.restart();
     await codingLane(work.ledger, jobs).start();
     const again = await mac();
     await again.say("later", "How is it going?", [], ["answers"]);
     expect(jobs).toHaveLength(1);
-    expect(waiting()).toEqual(nothing);
+    expect(pending()).toEqual(nothing);
   });
 
   test("is not asked twice about an order that the owner declined", async () => {

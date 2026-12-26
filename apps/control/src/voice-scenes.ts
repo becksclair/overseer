@@ -113,9 +113,10 @@ export function authorizeSceneTools(
     }
     return approve(call);
   };
-  const { followUpLimit, forThisRun } = approve;
+  const { followUpLimit, forThisRun, handOver } = approve;
   return Object.assign(authorize, {
     followUpLimit,
+    handOver,
     forThisRun:
       forThisRun && (() => authorizeSceneTools(forThisRun(), phone, steer, taskId, attempted)),
   });

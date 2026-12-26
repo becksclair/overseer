@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { command } from "./brain-driver-fixture.ts";
+import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
 import { installMessenger } from "./messenger-plugin-fixture.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
@@ -45,32 +46,47 @@ async function request(permissionTier: (typeof TIERS)[number]) {
   };
   const progress = { run: 0, additions: 0 };
   let cards = 0;
-  let answer: "approve" | "deny" = "approve";
+  let answer: "approve" | "deny" | undefined = "approve";
   let reason = "";
-  const authorize = approvals.bind(
-    scope,
-    () => true,
-    () => "ready",
-    () => {
-      const card = approvals.currentCard(scope);
-      if (!card) return;
-      cards += 1;
-      ({ reason } = card);
-      queueMicrotask(() =>
-        approvals.respond(
-          {
-            ...command("mac", connectionEpoch, `answer-${cards}`),
-            type: "ApprovalRespond",
-            taskId: "task-1",
-            payload: { approvalId: card.approvalId, decision: answer },
-          },
-          scope,
-          false,
-        ),
-      );
-    },
-    { progress: () => ({ ...progress }) },
-  );
+  const bind = (asker: DaemonToolScope) =>
+    approvals.bind(
+      asker,
+      () => true,
+      () => "ready",
+      () => {
+        const card = approvals.currentCard(asker);
+        if (!card) return;
+        cards += 1;
+        const decision = answer;
+        ({ reason } = card);
+        if (!decision) return;
+        queueMicrotask(() =>
+          approvals.respond(
+            {
+              ...command(asker.sessionId, asker.connectionEpoch, `answer-${cards}`),
+              type: "ApprovalRespond",
+              taskId: asker.taskId,
+              payload: { approvalId: card.approvalId, decision },
+            },
+            asker,
+            false,
+          ),
+        );
+      },
+      { progress: () => ({ ...progress }) },
+    );
+  const authorize = bind(scope);
+  const asksToBuy = (total = 23.4, from = authorize) =>
+    askToBuy(
+      from,
+      {
+        shop: "Paper & Twine",
+        items: [{ name: "Blue notebook", quantity: 2 }],
+        total,
+        currency: "EUR",
+      },
+      undefined,
+    );
   return {
     /** What reached the plugin. */
     calls: messenger.calls,
@@ -79,21 +95,21 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     reason: () => reason,
     declines: () => void (answer = "deny"),
     approves: () => void (answer = "approve"),
+    looksAway: () => void (answer = undefined),
     sentBack: () => void (progress.run += 1),
     ownerAdds: () => void (progress.additions += 1),
-    /** Runs a tool, and returns what the model is told if it did not run. */
     /** Asks before the last click of a purchase. */
-    asksToBuy: (total = 23.4) =>
-      askToBuy(
-        authorize,
-        {
-          shop: "Paper & Twine",
-          items: [{ name: "Blue notebook", quantity: 2 }],
-          total,
-          currency: "EUR",
-        },
+    handOver: authorize.handOver!,
+    asksToBuy,
+    /** The same from a request in another conversation. */
+    asksElsewhere() {
+      const epoch = ledger.startSessionConnection("phone", "openai", "desktop");
+      return asksToBuy(
         undefined,
-      ),
+        bind({ ...scope, sessionId: "phone", connectionEpoch: epoch, taskId: "task-2" }),
+      );
+    },
+    /** Runs a tool, and returns what the model is told if it did not run. */
     async use(tool: string, args: object = {}) {
       const id = { plugin: "messenger", server: "messenger" };
       try {
@@ -186,7 +202,7 @@ describe("a purchase", () => {
       next();
       expect(await at.asksToBuy()).toMatchObject({
         kind: "denied",
-        reason: expect.stringContaining("already approved exactly this"),
+        reason: expect.stringContaining("already approved this order"),
       });
     }
     expect(at.cards()).toBe(1);
@@ -195,6 +211,24 @@ describe("a purchase", () => {
     expect((await at.asksToBuy()).kind).toBe("approved");
     expect(at.cards()).toBe(2);
     expect(at.reason()).toContain("You already approved EUR 23.40 at Paper & Twine");
+  });
+
+  test("has its own card in another request, also while the first one is open", async () => {
+    const at = await request("full_access");
+    at.looksAway();
+    void at.asksToBuy();
+    expect(at.cards()).toBe(1);
+    at.approves();
+    expect((await at.asksElsewhere()).kind).toBe("approved");
+    expect(at.cards()).toBe(2);
+  });
+
+  test("cannot be handed over once the owner has said something new", async () => {
+    const at = await request("full_access");
+    const bought = await at.asksToBuy();
+    const approvalId = JSON.stringify(bought).match(/daemon:plugin:[\w-]+/u)![0];
+    at.ownerAdds();
+    expect(at.handOver({ approvalId, to: "helper" })).toContain("Ask them again");
   });
 
   test("that they declined stays declined, until they say something new", async () => {

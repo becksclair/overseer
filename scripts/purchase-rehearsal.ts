@@ -558,7 +558,9 @@ if (import.meta.main) {
         if (refused) throw new Error(refused);
         const scene = scenes.find((one) => one.id === id)!;
         console.log(`\nPlaying ${id}, run ${round}: ${scene.about}`);
-        const folder = join(values.root, "runs", `${stamp}-purchase-${id}-${round}`);
+        // Rehearsals that start in the same second must not write over each other.
+        const name = `${stamp}-purchase-${id}-${round}-${process.pid}`;
+        const folder = join(values.root, "runs", name);
         await mkdir(folder, { recursive: true, mode: 0o700 });
         const giveUpMs = Number(values.minutes) * 60_000;
         const run = await play(scene, folder, values.root, values.persona, meter, giveUpMs);

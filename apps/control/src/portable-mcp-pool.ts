@@ -78,6 +78,7 @@ import {
   type PortableMcpServerId,
   type PortableMcpTarget,
 } from "./portable-mcp-target.ts";
+import type { PurchaseOrder } from "./purchase-order.ts";
 import { Refused, withHandedFiles, withoutHandedBytes, type HandedFile } from "./worker-files.ts";
 
 const DEFAULT_IDLE_TTL_MS = 5 * 60_000;
@@ -378,6 +379,8 @@ export type OwnerAnswer = {
   approvalId?: string;
   to?: string;
   says: string;
+  /** No card was shown. An approval of this order was handed over, and this is what it was for. */
+  handedOver?: string;
 };
 
 /** A helper that wrote a message, and what it drew on: what it was told and had read by then. */
@@ -404,9 +407,10 @@ export type PortableMcpCallAuthorization = ((invocation: {
   isOwnTool?: boolean;
   /**
    * Overseer's own question before the last click of a purchase. An approval is good for one click,
-   * which Overseer cannot see, and only for who asked: `worker` is a helper, or else the operator.
+   * which Overseer cannot see, and only for whose it is: `worker` is a helper, or else the operator.
+   * `shown` is the order as the card has it, and `isChanged` says that who asks calls it another one.
    */
-  purchase?: { shop: string; price: string; worker?: string };
+  purchase?: PurchaseOrder & { shown: string; isChanged: boolean; worker?: string };
   /**
    * What the plugin's review reads for the card: the saved draft, or whatever else the action is
    * about, without the version of it. For the host to know a later try by, never for a model.
@@ -442,6 +446,14 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * rest of the request, so that alone never makes a call of it a repeat.
    */
   forThisRun?: (() => PortableMcpCallAuthorization) | undefined;
+  /**
+   * Gives the one click of an approved purchase to another job of the same request. Only whose it is
+   * can, because nobody else knows that the click was not made. Without `from` or `to` that is the
+   * operator. Returns why it cannot be done.
+   */
+  handOver?:
+    | ((purchase: { approvalId: string; from?: string; to?: string }) => string | undefined)
+    | undefined;
 };
 
 export type PortableMcpCallOutcome = {

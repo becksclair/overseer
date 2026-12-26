@@ -986,7 +986,7 @@ function pinnedNodeFetch(
   });
 }
 
-function decodeHtmlEntities(text: string): string {
+export function decodeHtmlEntities(text: string): string {
   return text
     .replace(/&#x([0-9a-f]{1,6});/giu, (_, hex: string) => {
       const code = Number.parseInt(hex, 16);

@@ -1,7 +1,12 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { joinSources, type Sources, type VoiceLocale } from "@overseer/protocol";
+import {
+  joinSources,
+  PURCHASE_CARD_TOOL,
+  type Sources,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import { z } from "zod";
 import {
   AmbientSlots,
@@ -17,6 +22,7 @@ import type {
 import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { RUNS_NOW } from "./ended-work.ts";
 import { quotedLabel } from "./prompts/en.ts";
+import { HAND_OVER_FIELD } from "./purchase-order.ts";
 import { helperWorkSources, parseSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 
 export const REPORT_RESULT_TOOL_NAME = "report_result" as const;
@@ -61,6 +67,14 @@ export const workerReportSchema = z
       .optional()
       .describe("What is still open and could change the answer. Leave it out if nothing is."),
     source: workerSourceSchema.optional().describe("The material you actually worked from."),
+    [HAND_OVER_FIELD]: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe(
+        `Only to give back the click of an approved purchase that you have not made: the ID of that approval, from ${PURCHASE_CARD_TOOL}.`,
+      ),
   })
   .refine(({ outcome, reference }) => outcome !== "answered" || reference, {
     message: "An answer needs the records that decide it",
