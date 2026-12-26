@@ -228,12 +228,15 @@ function onCallBrief(
   }
 }
 
-/** For the operator, which cannot see the cards and hears of a tap only from the owner. */
-export function ownerCardBrief(card: OwnerCard): string {
-  const { at, plugin, tool, sendsMessage, to, state } = card;
-  const what = sendsMessage
+const askedOn = ({ plugin, tool, sendsMessage, to }: OwnerCard) =>
+  sendsMessage
     ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
     : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+
+/** For the operator, which cannot see the cards and hears of a tap only from the owner. */
+export function ownerCardBrief(card: OwnerCard): string {
+  const { at, state } = card;
+  const what = askedOn(card);
   const time = new Date(at).toISOString();
   if (state === "waiting")
     return `Since ${time} a card with ${what} has waited for the owner on their devices. They have not answered it: Overseer knows at once when they do, so a tap they speak of was on another card.`;
@@ -524,8 +527,14 @@ export class PluginApprovals {
     const states = cards.map(({ state }) => state);
     return {
       text: cards
-        .filter(({ state, approvalId }) => state === "waiting" || !toldBeside?.has(approvalId))
-        .map((card) => `${ownerCardBrief(card)}${onCallBrief(this.onCall?.(card), card)}`)
+        .map((card) => {
+          const onCall = onCallBrief(this.onCall?.(card), card);
+          if (card.state === "waiting" || !toldBeside?.has(card.approvalId))
+            return `${ownerCardBrief(card)}${onCall}`;
+          // The text beside this does not know the call.
+          return onCall && `About ${askedOn(card)}, which is told beside this:${onCall}`;
+        })
+        .filter(Boolean)
         .join("\n"),
       taskIds: cards.map(({ taskId }) => taskId),
       accepted: (by) => {

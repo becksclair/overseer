@@ -319,7 +319,7 @@ async function mailbox(
       });
     },
     cards: (generation: number) => approvals.cards(sessionId, generation),
-    news: () => approvals.news(sessionId, 1),
+    news: (toldBeside?: ReadonlySet<string>) => approvals.news(sessionId, 1, toldBeside),
     unknownAt: (writtenAt: number) => approvals.unknownAt(sessionId, 1, writtenAt),
     cardSince: (approvalId: string) => approvals.cardSince({ sessionId, approvalId }),
     binding: { sessionId, threadGeneration: 1, isCurrent: () => true, authorizePluginCall },
@@ -1175,6 +1175,15 @@ test.each([
     mail.answer(card.approvalId, "approve");
     await sending;
     expect(mail.news()?.text).toEndWith("the owner has heard it or no longer needs it.");
+
+    // What became of it is told beside this, but not what the call knows of it.
+    const beside = new Set([card.approvalId]);
+    const known = mail.news(beside)!.text;
+    expect(known).toMatch(/^About the .*, which is told beside this: The voice assistant/u);
+    expect(known).toEndWith("the owner has heard it or no longer needs it.");
+    expect(known).not.toContain("approved");
+    mail.state.onCall = () => undefined;
+    expect(mail.news(beside)?.text).toBe("");
   },
 );
 
