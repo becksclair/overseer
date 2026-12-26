@@ -93,10 +93,21 @@ const SWEEP_MS = 30_000;
 
 class LaneClosed extends Error {}
 class StaleInstruction extends Error {}
+/** An instruction for a job that has not gone out yet, and may still wait for consent. */
+type WaitingSteer = {
+  jobId: string;
+  /** The requests of the job were stopped before this was written, so that is no reason to drop it. */
+  isAfterStop: boolean;
+  /** Aborted by a stop of the job that came after it. */
+  stopped: AbortController;
+};
 const rethrowClosed = (error: unknown): undefined => {
   if (error instanceof LaneClosed) throw error;
 };
 const denied = (reason: string) => ({ kind: "denied", reason }) as const;
+const stoppedSince = denied(
+  "This job was stopped after that instruction was written, so it was not sent. A new one makes the job go on, which is for the owner to want",
+);
 
 // Preserve existing job identities when the owner leaves effort at the provider default.
 const jobNamespace = ({ namespace, reasoningEffort }: CodingWorkerBinding) =>
@@ -177,6 +188,7 @@ export function createCodingWorkerLane(options: {
 
   let offered: CodingWorkerBinding | undefined;
   let disposed = false;
+  const waitingSteers = new Set<WaitingSteer>();
   /** Every host call goes through this, so nothing touches the ledger once the lane is closed. */
   const settle = <T>(call: Promise<T>): Promise<T> =>
     call.finally(() => {
@@ -219,6 +231,16 @@ export function createCodingWorkerLane(options: {
   };
   const isCurrent = (job: JobRow) =>
     ledger.isCurrentGeneration(job.session_id, job.thread_generation);
+  const isStoppedNow = (job: JobRow | undefined) =>
+    !!job?.thread_id && isStoppedWithRequest(database, { ...job, thread_id: job.thread_id });
+  /** Whether its job was stopped after it was written. The sweep may not have come to that yet. */
+  const isDropped = ({ jobId, isAfterStop, stopped }: WaitingSteer) =>
+    stopped.signal.aborted || (!isAfterStop && isStoppedNow(row(jobId)));
+  /** Drops what was written for the job before this stop, so that it cannot revive the job. */
+  function dropWaiting(jobId: string, isStopOfRequest: boolean) {
+    for (const steer of waitingSteers)
+      if (steer.jobId === jobId && !(isStopOfRequest && steer.isAfterStop)) steer.stopped.abort();
+  }
 
   /** A rejected project needs manual resolution. An unavailable T3 can recover. */
   async function binding(): Promise<CodingWorkerBinding | "rejected" | undefined> {
@@ -331,6 +353,9 @@ export function createCodingWorkerLane(options: {
                 // An earlier stop is not about this.
                 stop_id: null,
               });
+              // It works again, so the next stop is a new one for what still waits, too.
+              for (const steer of waitingSteers)
+                if (steer.jobId === job.job_id) steer.isAfterStop = false;
             });
         }),
       );
@@ -456,8 +481,11 @@ export function createCodingWorkerLane(options: {
       return;
     }
     if (offered && !boundTo(job, offered)) return unreachable(job);
-    const isStopped = isStoppedWithRequest(database, { ...job, thread_id: job.thread_id! });
-    if (isStopped) await interruptForRequest(job);
+    const isStopped = isStoppedNow(job);
+    if (isStopped) {
+      dropWaiting(job.job_id, true);
+      await interruptForRequest(job);
+    }
     // T3 knows the run of an instruction as soon as it has it, so one that is settled has ended.
     else if ((await deliver(job)) !== "sent") return;
     await settleEnd(job.job_id, isStopped);
@@ -561,10 +589,16 @@ export function createCodingWorkerLane(options: {
         async invoke(name, args, call) {
           // Calls that were made together were made from what the request had read before.
           const sources = call.untrustedSources?.filter((source) => source !== "batch");
+          const steer = name === "coding_steer" ? waitingSteer(args) : undefined;
+          if (steer) waitingSteers.add(steer);
           try {
             if (name === "coding_status") return await serial(() => run(name, args, call));
             // The owner sees that a job stopped and can have it go on, so this needs no consent.
-            if (name === "coding_cancel") return await serial(() => run(name, args, call, true));
+            if (name === "coding_cancel") {
+              const { data } = schemas.coding_cancel.safeParse(args);
+              if (data && isCurrentRun() && owned(data.jobId)) dropWaiting(data.jobId, false);
+              return await serial(() => run(name, args, call, true));
+            }
             const same =
               name === "delegate_coding" &&
               (await serial(async () => (isCurrentRun() ? startedBefore(args) : undefined)));
@@ -580,7 +614,7 @@ export function createCodingWorkerLane(options: {
             const { isOwnerSilent } = declined;
             if (!sources?.length && !wasDeclined && !isOwnerSilent) {
               firstAction = false;
-              return await serial(() => run(name, args, call));
+              return await serial(() => run(name, args, call, false, steer));
             }
             const action = mutation.safeParse({ tool: name, args });
             if (!consent || !action.success || !available.some((tool) => tool.name === name))
@@ -611,9 +645,13 @@ export function createCodingWorkerLane(options: {
                 mayClassify,
                 wasDeclined,
                 isOwnerSilent,
-                signal: call.signal,
+                // A stop of the job takes the card for it away, too.
+                signal: steer
+                  ? AbortSignal.any([steer.stopped.signal, ...(call.signal ? [call.signal] : [])])
+                  : call.signal,
               });
               if (given === "declined") declined.add(action.data);
+              else if (steer && isDropped(steer)) return stoppedSince;
               if (given !== "approved" && given !== "asked") {
                 const why =
                   isOwnerSilent &&
@@ -627,19 +665,34 @@ export function createCodingWorkerLane(options: {
                 return denied(why ? `${why}, and ${answer}` : "Coding action was not authorized");
               }
               // Use the parsed snapshot that was shown, never a caller's mutable argument object.
-              return await serial(() => run(name, action.data.args, call, given === "approved"));
+              return await serial(() =>
+                run(name, action.data.args, call, given === "approved", steer),
+              );
             });
           } catch (error) {
             if (error instanceof LaneClosed) return denied("Coding workers have shut down");
             throw error;
+          } finally {
+            if (steer) waitingSteers.delete(steer);
           }
         },
       };
+      function waitingSteer(args: unknown): WaitingSteer | undefined {
+        const { data } = schemas.coding_steer.safeParse(args);
+        const job = data && owned(data.jobId);
+        if (job)
+          return {
+            jobId: job.job_id,
+            isAfterStop: isStoppedNow(job),
+            stopped: new AbortController(),
+          };
+      }
       async function run(
         name: string,
         args: unknown,
         { toolCallId, signal, untrustedSources }: Parameters<OperatorToolBinding["invoke"]>[2],
         isApproved = false,
+        steer?: WaitingSteer,
       ) {
         const active = () => !disposed && !signal?.aborted && isCurrentRun();
         const mayAct = () => active() && (isApproved || mayActAlone());
@@ -782,7 +835,8 @@ export function createCodingWorkerLane(options: {
           case "coding_steer": {
             const input = schemas.coding_steer.safeParse(args);
             let job = input.success && owned(input.data.jobId);
-            if (!input.success || !job || !maySteer(job)) return denied("No such coding job");
+            if (!input.success || !job || !steer || !maySteer(job))
+              return denied("No such coding job");
             // An unconfirmed task may never have arrived, and a follow-up alone is no task.
             if (job.state !== "open" || job.stop_id !== null || job.delivery_unknown) {
               // An interrupt that is still under way must not take this along.
@@ -805,8 +859,9 @@ export function createCodingWorkerLane(options: {
               text: input.data.message,
               taskId: expected.taskId,
               dispatchId: expected.dispatchId,
-              authorized: mayAct,
+              authorized: () => mayAct() && !isDropped(steer),
             });
+            if (delivered === "stale" && isDropped(steer)) return stoppedSince;
             if (delivered === "refused" || delivered === "stale" || delivered === "unknown")
               return denied("The coding worker did not receive it");
             return { kind: "result", status: delivered };

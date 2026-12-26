@@ -2346,6 +2346,155 @@ describe("a job that was stopped", () => {
   });
 });
 
+/** Request 1 has started a job, and request 2 waits for consent to write to it. */
+const waitingSteer = async (local: ReturnType<typeof fixture>, isAlreadyStopped = false) => {
+  const request = runningRequest(local);
+  const { lane, tools, jobId } = await startedFor(local);
+  if (isAlreadyStopped) {
+    request.stop();
+    await lane.afterStop();
+  }
+  const asked = Promise.withResolvers<AbortSignal>();
+  const consent = Promise.withResolvers<"asked" | "approved">();
+  const steer = lane
+    .bind(
+      otherRequest(local),
+      () => true,
+      async (_, __, { signal }) => {
+        asked.resolve(signal!);
+        return consent.promise;
+      },
+    )!
+    .invoke("coding_steer", goOn(jobId), { ...call("waiting"), untrustedSources: ["gmail"] });
+  const signal = await asked.promise;
+  const { invoke } = tools(local.scope());
+  return {
+    lane,
+    tools,
+    jobId,
+    signal,
+    stops: {
+      "its request": async () => {
+        request.stop();
+        await lane.afterStop();
+      },
+      "its request, before that has reached it": async () => request.stop(),
+      "a Cancel of the job": () => invoke("coding_cancel", { jobId }, call("cancel")),
+    },
+    /** The owner has the job go on with something else. */
+    goOn: async () => {
+      await tools(otherRequest(local)).invoke("coding_steer", goOn(jobId), call("go-on"));
+      Object.assign(local.state, { run: 2, running: true });
+    },
+    answer(given: "asked" | "approved") {
+      consent.resolve(given);
+      return steer;
+    },
+  };
+};
+const isSent = (local: ReturnType<typeof fixture>) =>
+  local.calls.some(([name, , , id]) => name === "send" && String(id).endsWith(":waiting"));
+
+describe("an instruction that waits for consent", () => {
+  const dropped = { kind: "denied", reason: expect.stringContaining("was stopped after") };
+
+  for (const given of ["asked", "approved"] as const)
+    test.each([
+      "its request",
+      "its request, before that has reached it",
+      "a Cancel of the job",
+    ] as const)(`and then is ${given} does not revive a job stopped with %s`, async (what) => {
+      using local = fixture();
+      const { stops, answer } = await waitingSteer(local);
+      await stops[what]();
+      expect(await answer(given)).toMatchObject(dropped);
+      expect(isSent(local)).toBe(false);
+    });
+
+  test.each(["its request", "a Cancel of the job"] as const)(
+    "is given up at a stop with %s, and stays so when the job goes on",
+    async (what) => {
+      using local = fixture();
+      const { stops, signal, goOn: resume, answer } = await waitingSteer(local);
+      expect(signal.aborted).toBe(false);
+      await stops[what]();
+      expect(signal.aborted).toBe(true);
+      await resume();
+      expect(await answer("asked")).toMatchObject(dropped);
+      expect(isSent(local)).toBe(false);
+      expect(local.outstanding()).toBe(true);
+    },
+  );
+
+  test("still takes the job up again if it was written after the stop", async () => {
+    using local = fixture();
+    const { lane, answer } = await waitingSteer(local, true);
+    await lane.start();
+    expect(await answer("asked")).toMatchObject({ status: "sent" });
+    expect(isSent(local)).toBe(true);
+  });
+
+  test("is given up at the stop of a request that has had the job go on since", async () => {
+    using local = fixture();
+    const { lane, tools, jobId, answer } = await waitingSteer(local, true);
+    const next = runningRequest(local, 3);
+    const third = { ...local.scope(), taskId: "task-3", dispatchId: "dispatch-3" };
+    await tools(third).invoke("coding_steer", goOn(jobId), call("go-on"));
+    Object.assign(local.state, { run: 2, running: true });
+    next.stop();
+    await lane.afterStop();
+    expect(local.outstanding()).toBe(false);
+    expect(await answer("asked")).toMatchObject(dropped);
+    expect(isSent(local)).toBe(false);
+  });
+
+  test("is not given up at a stop of another job", async () => {
+    using local = fixture();
+    const { tools, signal, answer } = await waitingSteer(local);
+    const { invoke } = tools(local.scope());
+    const other = await invoke("delegate_coding", { task: "Lint it" }, call("other"));
+    await invoke("coding_cancel", { jobId: (other as Started).jobId }, call("cancel"));
+    expect(signal.aborted).toBe(false);
+    expect(await answer("asked")).toMatchObject({ status: "sent" });
+  });
+
+  test("is not sent if the stop comes while it is on its way out", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const { tools, jobId } = await startedFor(local);
+    local.during.preflight = () => {
+      delete local.during.preflight;
+      request.stop();
+    };
+    const { invoke } = tools(otherRequest(local));
+    expect(await invoke("coding_steer", goOn(jobId), call("waiting"))).toMatchObject(dropped);
+    expect(isSent(local)).toBe(false);
+  });
+
+  test("is written after a stop that T3 has not carried out yet", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const { lane, jobId } = await startedFor(local);
+    local.fail.interrupt = "unreachable";
+    request.stop();
+    await lane.afterStop();
+    expect(local.outstanding()).toBe(true);
+    const steer = lane
+      .bind(
+        otherRequest(local),
+        () => true,
+        async () => {
+          delete local.fail.interrupt;
+          await lane.start();
+          expect(local.outstanding()).toBe(false);
+          return "asked";
+        },
+      )!
+      .invoke("coding_steer", goOn(jobId), { ...call("waiting"), untrustedSources: ["gmail"] });
+    expect(await steer).toMatchObject({ status: "sent" });
+  });
+});
+
 describe("the end of a job is saved once for the owner", () => {
   test.each([
     { status: "completed", as: "finished" },
