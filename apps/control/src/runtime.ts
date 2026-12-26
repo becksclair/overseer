@@ -3807,7 +3807,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const materializeExpiredTerminal = (event: EventEnvelope, originEventSequence?: number) => {
     if (!event.taskId) return;
-    // The note has all of it, and no call is given the rest any more.
+    // No call is given the rest any more. The note holds what was left for the voice, and the ledger
+    // the whole result.
     toldEarlier.delete(event.taskId);
     showResultNote(event);
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
