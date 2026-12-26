@@ -245,6 +245,11 @@ function callerMessage(
   const who = number
     ? `The call came from ${number}, but nobody checked who it was.`
     : "It is not known who it was, and the number is not known either.";
+  const lead = wasRunning
+    ? "This belongs to a call that was already reported."
+    : before
+      ? "The caller asked for more."
+      : "Somebody called.";
   const became = wasRunning ? HELP_STOPPED : (help ? WORK_BESIDE_HELP[help] : WORK)[work];
   const quote = isDialogue
     ? words
@@ -259,7 +264,7 @@ function callerMessage(
     payload: {
       turnId,
       text: [
-        `${before ? "The caller asked for more." : "Somebody called."} ${who} It was ${callClock(createdAt, timeZone)}. ${became} ${quote}`,
+        `${lead} ${who} It was ${callClock(createdAt, timeZone)}. ${became} ${quote}`,
         ...(words ? [quoted(words)] : []),
       ].join("\n\n"),
       displayed: true,

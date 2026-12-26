@@ -613,7 +613,8 @@ describe("a caller who asks something else while the operator is at their first 
       const messages = await line.chat();
       expect(messages).toHaveLength(2);
       const stopped = messages.find((text) => text !== first)!;
-      expect(stopped).toStartWith("Somebody called.");
+      // Nobody takes it for another caller.
+      expect(stopped).toStartWith("This belongs to a call that was already reported.");
       expect(stopped).toContain("That work stopped before it was finished");
       expect(stopped.split("\n\n").at(-1)).toBe(CALLER.map((said) => `> ${said}`).join("\n"));
     },
