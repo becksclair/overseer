@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { link, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import {
   FIREWORKS_BRAIN_MODEL,
@@ -16,7 +16,10 @@ import {
   fixtureOllamaCredentials,
   startCompletionsFixture,
 } from "@overseer/brain-operator/testing/completions";
-import { fixtureAnthropicCredentials } from "@overseer/brain-operator/testing/anthropic";
+import {
+  FIXTURE_ANTHROPIC_KEY,
+  fixtureAnthropicCredentials,
+} from "@overseer/brain-operator/testing/anthropic";
 import {
   OPENAI_LIVE_CALL_RULES,
   OPERATOR_RUNTIME_CONTRACT,
@@ -41,6 +44,8 @@ import {
   brainForegroundPrompt,
   brainFromEnvironment,
   brainSpeedLookup,
+  chatLaneFromEnvironment,
+  chatModelFromEnvironment,
   DEFAULT_BRAIN_MODEL,
   driverOf,
   anthropicBrainKeyFromEnvironment,
@@ -124,6 +129,13 @@ async function brain() {
     { load: () => [], commit: () => {} },
   )!;
 }
+
+/** A selection of a Claude model at an effort. */
+const claudeChat = (model: string, effort: string) => ({
+  instanceId: "anthropic",
+  model,
+  options: [{ id: "reasoningEffort", value: effort }],
+});
 
 describe("operator drivers", () => {
   test("a partial Fireworks selection cannot switch to an unrelated credential or endpoint", () => {
@@ -223,6 +235,94 @@ describe("operator drivers", () => {
         model: model!,
         options: [{ id: "reasoningEffort", value: "high" }],
       });
+      await drivers.close();
+    }
+  });
+  test("the chat has a model and effort of its own, Sonnet at medium unless set", () => {
+    expect(chatModelFromEnvironment({})).toEqual(claudeChat("claude-sonnet-5-6", "medium"));
+    expect(
+      chatModelFromEnvironment({
+        OVERSEER_CHAT_MODEL: "claude-opus-5-6",
+        OVERSEER_CHAT_EFFORT: "high",
+        OVERSEER_BRAIN_MODEL: "gpt-6.1-terra",
+      }),
+    ).toEqual(claudeChat("claude-opus-5-6", "high"));
+  });
+  test("the chat lane is off until switched on, and what keeps it off stops nothing", async () => {
+    const file = await fixtureAnthropicCredentials();
+    const none = join(dirname(file), "none.json");
+    const on = { OVERSEER_CHAT_LANE: "1", OVERSEER_ANTHROPIC_CREDENTIALS: file };
+    try {
+      expect(await chatLaneFromEnvironment(on)).toEqual({
+        model: claudeChat("claude-sonnet-5-6", "medium"),
+      });
+      // Not switched on, so there is nothing to say about it, whatever else is set.
+      for (const off of [{}, { ...on, OVERSEER_CHAT_LANE: "" }, { OVERSEER_CHAT_MODEL: "x" }])
+        expect(await chatLaneFromEnvironment(off)).toEqual({});
+      for (const [broken, problem] of [
+        [{ OVERSEER_CHAT_MODEL: "gpt-6.1-terra" }, "OVERSEER_CHAT_MODEL"],
+        [{ OVERSEER_CHAT_EFFORT: "minimal" }, "OVERSEER_CHAT_EFFORT"],
+        [{ OVERSEER_ANTHROPIC_CREDENTIALS: undefined }, "credential-missing"],
+        [{ OVERSEER_ANTHROPIC_CREDENTIALS: "anthropic.json" }, "credential-missing"],
+        [{ OVERSEER_ANTHROPIC_CREDENTIALS: none }, "credential-missing"],
+        // Another provider's key file is never read as this one.
+        [{ OVERSEER_BRAIN_CREDENTIALS: file }, "OVERSEER_ANTHROPIC_CREDENTIALS is not usable"],
+        [{ ANTHROPIC_BASE_URL: "http://127.0.0.1:1" }, "ANTHROPIC_BASE_URL is set"],
+      ] as const) {
+        const lane = await chatLaneFromEnvironment({ ...on, ...broken });
+        expect(lane.model).toBeUndefined();
+        expect(lane.problem).toContain(problem);
+        expect(lane.problem).not.toContain(FIXTURE_ANTHROPIC_KEY);
+      }
+      await chmod(file, 0o644);
+      expect((await chatLaneFromEnvironment(on)).problem).toContain("credential-invalid");
+      // None of it is read by the Brain, so calls and their work start as without it.
+      await brainFromEnvironment(
+        { ...on, OVERSEER_CHAT_MODEL: "gpt-6.1-terra" },
+        NO_TRANSCRIPTS,
+      ).manager.close();
+    } finally {
+      await rm(dirname(file), { recursive: true, force: true });
+    }
+  });
+  test("with the chat lane off, a chat thread runs what the work does", async () => {
+    const drivers = new OperatorDrivers(
+      fakeT3().manager,
+      brainFromEnvironment({}, NO_TRANSCRIPTS),
+      () => "brain",
+    );
+    try {
+      expect(drivers.isChatLaneOn).toBe(false);
+      expect(drivers.brainSelection(T3_MODEL, "chat")).toEqual(drivers.brainSelection(T3_MODEL));
+    } finally {
+      await drivers.close();
+    }
+  });
+  test("only a chat thread runs the chat's model, and without its key it says so", async () => {
+    const configured = brainFromEnvironment(
+      { OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials() },
+      NO_TRANSCRIPTS,
+    );
+    // The lane is on, and by the time of the request there is no key.
+    const chat = chatModelFromEnvironment({ OVERSEER_CHAT_EFFORT: "low" });
+    const drivers = new OperatorDrivers(fakeT3().manager, { ...configured, chat }, () => "brain");
+    try {
+      expect(drivers.isChatLaneOn).toBe(true);
+      expect(drivers.brainSelection(T3_MODEL, "chat")).toEqual(chat);
+      expect(drivers.brainSelection(T3_MODEL)).toMatchObject({
+        instanceId: "openai-codex",
+        model: DEFAULT_BRAIN_MODEL,
+      });
+      const work = await drivers.create("voice-work", 1, T3_MODEL, "full-access");
+      expect(work.target.model.instanceId).toBe("openai-codex");
+      const operator = await drivers.create("voice-chat", 1, T3_MODEL, "full-access", {
+        lane: "chat",
+      });
+      expect(operator.target.model).toEqual(chat);
+      expect(
+        await operator.dispatch({ kind: "prompt", text: "hi", commandId: "c1" }),
+      ).toMatchObject({ kind: "rejected", unavailable: "credential-missing" });
+    } finally {
       await drivers.close();
     }
   });

@@ -161,6 +161,65 @@ export function claudeRequestEffort(messages: readonly unknown[]): unknown {
 
 const DECLINED = "Anthropic declined to answer (refusal)";
 
+/**
+ * Why Claude could not answer, in words that the owner can act on. These, and no words of
+ * Anthropic's, are what the owner is given.
+ */
+export const CLAUDE_FAILURES = {
+  claudeNoKey: "Claude could not answer: there is no usable Anthropic key",
+  claudeKey: "Claude could not answer: Anthropic refused the key",
+  claudeBilling: "Claude could not answer: Anthropic reports a billing problem with the account",
+  claudeSpendLimit: "Claude could not answer: the Anthropic account reached its spend limit",
+  claudeRateLimit: "Claude could not answer: Anthropic's rate limit was reached",
+  claudeModel: "Claude could not answer: the Anthropic account cannot use this model",
+  claudeBusy: "Claude could not answer: Anthropic is overloaded",
+  claudeRejected:
+    "Claude could not answer: Anthropic refused the request. A spend limit or a lack of credit can be the reason",
+  claudeDeclined: "Claude declined to answer",
+} as const;
+
+/** `error.details.error_code` of the answers that say a spend limit was reached. */
+const SPEND_LIMITS = new Set<unknown>([
+  "contract_spend_limit_reached",
+  "enforced_spend_limit_reached",
+  "linked_organization_spend_limit_reached",
+]);
+
+/** What a refused request says about its cause: its status and Anthropic's own codes. */
+function refusalCause(status: number, body: string): string | undefined {
+  let error: { type?: unknown; details?: { error_code?: unknown } | null } | null | undefined;
+  try {
+    error = (JSON.parse(body) as { error?: typeof error } | null)?.error;
+  } catch {
+    // Not Anthropic's error body; the status still counts.
+  }
+  if (SPEND_LIMITS.has(error?.details?.error_code)) return CLAUDE_FAILURES.claudeSpendLimit;
+  if (status === 402 || error?.type === "billing_error") return CLAUDE_FAILURES.claudeBilling;
+  if (status === 401 || status === 403) return CLAUDE_FAILURES.claudeKey;
+  if (status === 404) return CLAUDE_FAILURES.claudeModel;
+  if (status === 429) return CLAUDE_FAILURES.claudeRateLimit;
+  if (OVERLOADED.has(status)) return CLAUDE_FAILURES.claudeBusy;
+  if (status === 400) return CLAUDE_FAILURES.claudeRejected;
+}
+
+/** The same for an answer that had begun, by the type of the error in its stream. */
+const STREAM_CAUSES: Record<string, string> = {
+  authentication_error: CLAUDE_FAILURES.claudeKey,
+  billing_error: CLAUDE_FAILURES.claudeBilling,
+  overloaded_error: CLAUDE_FAILURES.claudeBusy,
+  permission_error: CLAUDE_FAILURES.claudeKey,
+  rate_limit_error: CLAUDE_FAILURES.claudeRateLimit,
+};
+
+/** The reason for the owner, if an error that left this route has a known one. */
+export function claudeFailure(errorMessage: string | undefined): string | undefined {
+  if (errorMessage === DECLINED) return CLAUDE_FAILURES.claudeDeclined;
+  const stream = Object.entries(STREAM_CAUSES).find(
+    ([type]) => errorMessage === `Anthropic stream failed (${type})`,
+  );
+  return stream?.[1] ?? Object.values(CLAUDE_FAILURES).find((why) => errorMessage?.includes(why));
+}
+
 /** Every way Anthropic ends an answer that this route knows; any other fails it, unrepeated. */
 const STOP_REASONS = new Set<unknown>([
   "end_turn",
@@ -434,20 +493,19 @@ export function claudeBrainRoute(
   };
 }
 
-/** An error body can echo the request, so only its status and whether the prompt was too long pass. */
+/**
+ * An error body can echo the request, so none of its words pass: only the status, whether the
+ * prompt was too long, and which of our own reasons applies.
+ */
 async function withoutErrorBody(response: Response): Promise<Response> {
+  const body = await response.text().catch(() => "");
   const tooLong =
-    response.status === 413 ||
-    (response.status === 400 && isContextOverflowError(await response.text().catch(() => "")));
-  if (!response.bodyUsed) await response.body?.cancel();
+    response.status === 413 || (response.status === 400 && isContextOverflowError(body));
+  const message = tooLong
+    ? "Anthropic context_length_exceeded"
+    : (refusalCause(response.status, body) ?? "Anthropic request failed");
   return Response.json(
-    {
-      type: "error",
-      error: {
-        type: "api_error",
-        message: tooLong ? "Anthropic context_length_exceeded" : "Anthropic request failed",
-      },
-    },
+    { type: "error", error: { type: "api_error", message } },
     { status: response.status },
   );
 }

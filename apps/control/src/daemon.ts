@@ -128,6 +128,7 @@ import {
   anthropicBrainKeyFromEnvironment,
   anthropicFromEnvironment,
   brainFromEnvironment,
+  chatLaneFromEnvironment,
   fireworksKeyFromEnvironment,
   fireworksServiceTierFromEnvironment,
   OperatorDrivers,
@@ -383,6 +384,13 @@ async function startDaemon(
     allowFireworksPluginRoute,
   );
   anthropicBrainKeyFromEnvironment(process.env);
+  const chatLane = await chatLaneFromEnvironment(process.env);
+  if (chatLane.problem)
+    console.error("Chat configuration", `The chat lane is off: ${chatLane.problem}`);
+  else if (chatLane.model) {
+    const { model, options } = chatLane.model;
+    console.log(`The chat lane is on: ${model} at ${options![0]!.value} effort`);
+  }
   const openAiApiKey = required("OPENAI_API_KEY");
   const brainBaseUrl = process.env.OVERSEER_BRAIN_BASE_URL;
   if (brainBaseUrl) {
@@ -1026,7 +1034,7 @@ async function startDaemon(
   });
   const operators = new OperatorDrivers(
     t3Operators,
-    brain,
+    { ...brain, chat: chatLane.model },
     (voiceSessionId, threadGeneration) =>
       ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
     (id, generation) => {

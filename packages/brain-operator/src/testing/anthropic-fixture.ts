@@ -38,6 +38,8 @@ export type MessagesRequest = {
   /** Each message with text, as `role: text`. */
   dialogue: string[];
   lastUserText: string;
+  /** The content of the last user message as sent, with its images. */
+  lastUserContent: unknown;
   /** The effort marker at the end of the conversation, which a foreground Brain request carries. */
   effort: unknown;
 };
@@ -78,7 +80,8 @@ export function startAnthropicFixture() {
         messages?: Message[];
       };
       const messages = body.messages ?? [];
-      const lastUserText = text(messages.findLast((m) => m.role === "user"));
+      const lastUser = messages.findLast((m) => m.role === "user");
+      const lastUserText = text(lastUser);
       requests.push({
         search: url.search,
         model: body.model,
@@ -98,6 +101,7 @@ export function startAnthropicFixture() {
         roles: messages.map((m) => String(m.role)),
         dialogue: messages.flatMap((m) => (text(m) ? [`${m.role}: ${text(m)}`] : [])),
         lastUserText,
+        lastUserContent: lastUser?.content,
         effort: (messages.at(-1) as { output_config?: { effort?: unknown } } | undefined)
           ?.output_config?.effort,
       });

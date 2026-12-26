@@ -135,7 +135,9 @@ export {
   isForegroundSelection,
 } from "./fireworks.ts";
 import {
+  CLAUDE_FAILURES,
   claudeBrainRoute,
+  claudeFailure,
   isClaudeBrainModel,
   isClaudeBrainSelection,
 } from "./anthropic-foreground.ts";
@@ -920,6 +922,12 @@ export class BrainOperatorManager implements OperatorManagerContract {
     this.#availability = reason ? { status: "unavailable", reason } : { status: "available" };
     return reason;
   }
+}
+
+/** Why the Claude route could not send with this key file, for a check before any request. */
+export function claudeKeyProblem(keyFile: string | undefined, excluded: string[]) {
+  const route = claudeBrainRoute(keyFile, excluded, undefined, CLAUDE_BRAIN_MODELS[0]);
+  return checkProviderAuth(route.models, ANTHROPIC_PROVIDER);
 }
 
 /** Why `providerId` cannot send now, if it cannot: its credential is missing, invalid or unreachable. */
@@ -1755,7 +1763,6 @@ class BrainOperator implements OperatorContract {
             );
             if (
               asked?.role !== "user" ||
-              !deps.computerRoute ||
               estimateMessagesTokens(context.messages) + tokens > available
             ) {
               throw new Error(ATTACHMENT_OVERFLOW);
@@ -1776,21 +1783,24 @@ class BrainOperator implements OperatorContract {
               },
               {
                 ...streamOptions,
-                fetch: deps.computerRoute.fetchFor({
-                  image: images.length > 0,
-                  admit: () => !options?.signal?.aborted,
-                  validate(body) {
-                    const messages = body.messages as { role: string; content: unknown }[];
-                    const owner = messages.findLast(({ role }) => role === "user");
-                    const sent = Array.isArray(owner?.content)
-                      ? owner.content.filter((part) => part.type === "image_url")
-                      : [];
-                    if (
-                      sent.length !== images.length ||
-                      sent.some((part, i) => part.image_url?.url !== images[i])
-                    )
-                      throw new Error("Unexpected attachment image");
-                  },
+                // The Fireworks route checks each image on the request itself.
+                ...(deps.computerRoute && {
+                  fetch: deps.computerRoute.fetchFor({
+                    image: images.length > 0,
+                    admit: () => !options?.signal?.aborted,
+                    validate(body) {
+                      const messages = body.messages as { role: string; content: unknown }[];
+                      const owner = messages.findLast(({ role }) => role === "user");
+                      const sent = Array.isArray(owner?.content)
+                        ? owner.content.filter((part) => part.type === "image_url")
+                        : [];
+                      if (
+                        sent.length !== images.length ||
+                        sent.some((part, i) => part.image_url?.url !== images[i])
+                      )
+                        throw new Error("Unexpected attachment image");
+                    },
+                  }),
                 }),
               },
             );
@@ -2101,7 +2111,10 @@ class BrainOperator implements OperatorContract {
         // Every prompt is admitted against a usable credential, including steers and queued ones.
         const unavailable = await this.#deps.checkAuth();
         if (unavailable) {
-          return { kind: "rejected", commandId, reason: "no usable brain credential", unavailable };
+          const reason = this.#isClaude
+            ? CLAUDE_FAILURES.claudeNoKey
+            : "no usable brain credential";
+          return { kind: "rejected", commandId, reason, unavailable };
         }
         // A run that lost a record settles first: until Pi is idle its outcome is still forming.
         if (this.#storageLost && this.#running) {
@@ -2140,11 +2153,11 @@ class BrainOperator implements OperatorContract {
         }
         let attachments: Batch["attachments"];
         if (action.attachments?.length) {
-          if (!this.#deps.computerRoute) {
+          if (!this.#takesFiles) {
             return {
               kind: "rejected",
               commandId,
-              reason: "Attachments need a Fireworks Brain model.",
+              reason: "Attachments need a Fireworks or Claude Brain model.",
             };
           }
           if (
@@ -2437,8 +2450,10 @@ class BrainOperator implements OperatorContract {
       },
       invoke: async (name, args, call) => {
         if (name !== openAttachmentsTool.name) return binding.invoke(name, args, call);
-        if (!this.#deps.computerRoute)
-          return denied("Only a Fireworks Brain model can look inside files. Nothing was opened.");
+        if (!this.#takesFiles)
+          return denied(
+            "Only a Fireworks or Claude Brain model can look inside files. Nothing was opened.",
+          );
         const closed = uploads.files.some(({ mime }) => isRecording(mime));
         try {
           const readable = (await uploads.open()).filter(({ mime }) => !isRecording(mime));
@@ -2702,7 +2717,9 @@ class BrainOperator implements OperatorContract {
       if (!unavailable && this.#start(next)) return;
       // Each accepted batch gets its own outcome; later ones check the credential again.
       const message = unavailable
-        ? `brain unavailable (${unavailable})`
+        ? this.#isClaude
+          ? CLAUDE_FAILURES.claudeNoKey
+          : `brain unavailable (${unavailable})`
         : "brain transcript failed";
       // No model ever gets them, so a later prompt brings what they were told.
       this.#dropLate(next.messages);
@@ -2963,7 +2980,7 @@ class BrainOperator implements OperatorContract {
             message:
               this.#attachments && last.errorMessage === ATTACHMENT_OVERFLOW
                 ? ATTACHMENT_OVERFLOW
-                : BRAIN_FAILURES.provider,
+                : (this.#isClaude && claudeFailure(last.errorMessage)) || BRAIN_FAILURES.provider,
           };
         } else if (!this.#hasReply) {
           this.#terminal = {
@@ -3267,6 +3284,15 @@ class BrainOperator implements OperatorContract {
     } catch (error) {
       return { error };
     }
+  }
+
+  get #isClaude(): boolean {
+    return this.#deps.model.provider === ANTHROPIC_PROVIDER;
+  }
+
+  /** Whether this thread's model can be given the owner's files. */
+  get #takesFiles(): boolean {
+    return !!this.#deps.computerRoute || this.#isClaude;
   }
 
   /** Whether this thread can open a result of its own again by its pointer. */
@@ -4689,6 +4715,7 @@ export const BRAIN_FAILURES = {
   turns: "turn_limit: maximum turns reached",
   noReply: "The brain finished without a reply",
   interrupted: "The brain run was interrupted before it answered",
+  ...CLAUDE_FAILURES,
 } as const;
 const INTERRUPTED = BRAIN_FAILURES.interrupted;
 const isStoppedByCut = (event?: OperatorEvent) =>

@@ -1639,6 +1639,9 @@ function promptAction(
   };
 }
 
+const isBrainFailure = (message: string) =>
+  Object.values(BRAIN_FAILURES).some((failure) => failure === message);
+
 /**
  * Why the work failed, in words that can be said aloud: the provider's own reason when the
  * operator reported one ("Claude API is overloaded"), otherwise a plain description.
@@ -6720,7 +6723,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         payload: unreached
           ? {
               code: "operator_unavailable",
-              message: "The operator is unavailable, so the task was not sent",
+              // A provider that names its reason, such as a missing key, has it told.
+              message:
+                result.kind === "rejected" && isBrainFailure(result.reason)
+                  ? spokenFailureReason(result.reason, sessionLocale(claimed.sessionId))
+                  : "The operator is unavailable, so the task was not sent",
               retryable: true,
             }
           : { code: "operator_rejected", message: safeFailure(result), retryable: false },
