@@ -29,6 +29,8 @@ const NEXT = "What is the capital of Peru";
 
 useBrainDaemon();
 
+/** A message of its own. The next request also names a job that ended without an answer. */
+const asMessage = (text: string) => `"text":"${text}"`;
 const count = (text: string, part: string) => text.split(part).length - 1;
 
 /**
@@ -97,7 +99,8 @@ function check(ledger: Ledger) {
     )
     .all()
     .map(({ payload }) => payload);
-  const admitted = (prompt: string) => admissions.filter((one) => one.includes(prompt)).length;
+  const admitted = (prompt: string) =>
+    admissions.filter((one) => one.includes(asMessage(prompt))).length;
   const retries = admissions.filter((one) => /"commandId":"[^"]*:retry"/.test(one)).length;
 
   // Nothing runs twice, and nothing that was withdrawn is tried again.
@@ -146,7 +149,8 @@ function checkSources(
   const records = JSON.stringify(transcript);
   // By the label of what was read. The word alone can also stand in what a turn is told. The records
   // hold JSON inside JSON.
-  const hasReadCalendar = records.replaceAll("\\", "").includes('"kind":"calendar"');
+  const plain = records.replaceAll("\\", "");
+  const hasReadCalendar = plain.includes('"kind":"calendar"');
   // The label also outlives the text that was withdrawn. A notice of the daemon's own adds none.
   if (replies.length) {
     const sources = recordedSources(ledger.database, SESSION, ended!.taskId!);
@@ -159,7 +163,9 @@ function checkSources(
   const [kept, said] = [by("assistant"), by("user")];
   for (const texts of [kept, said]) expect(new Set(texts).size).toBe(texts.length);
   // Memory has everything the owner said that the Brain took up, and nothing that the daemon wrote.
-  const admitted = [FIRST, ADDITION, SECOND, NEXT].filter((text) => records.includes(text));
+  const admitted = [FIRST, ADDITION, SECOND, NEXT].filter((text) =>
+    plain.includes(asMessage(text)),
+  );
   expect(admitted).toEqual(expect.arrayContaining(said));
   if (!ledger.taskCancelRequested(SESSION, taskIdOf(ledger)))
     expect(said.toSorted()).toEqual(admitted.toSorted());
