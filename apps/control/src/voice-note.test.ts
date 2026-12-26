@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { controlPrompts } from "./prompts/index.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -298,6 +298,41 @@ describe("what the operator leaves for the voice", () => {
       first.ledger.close();
     }
   });
+});
+
+test("a note that nobody was given is saved together with the owner's cancel", async () => {
+  const run = await task();
+  const append = run.ledger.appendTaskEvent.bind(run.ledger);
+  /** What the chat would show if the daemon stopped right after the cancel was saved. */
+  let atCancel: string[] | undefined;
+  spyOn(run.ledger, "appendTaskEvent").mockImplementation((...given) => {
+    const saved = append(...given);
+    if (saved.type === "TaskCancelled") atCancel = run.chat();
+    return saved;
+  });
+  try {
+    operatorReply(run.operator, "first", mixed);
+    await until(() => run.recorded().length === 1);
+    const { taskId } = run.ledger
+      .replay("voice-1", 0)
+      .events.find(({ type }) => type === "TaskAccepted")!;
+    run.inbox.socket.send(
+      JSON.stringify({
+        ...taskCommand("voice-1", run.session.connectionEpoch, "cancel"),
+        type: "TaskCancel",
+        taskId,
+        payload: {},
+      }),
+    );
+    await until(() => run.types().includes("TaskCancelled"));
+    expect(atCancel).toEqual(["Nora wrote about lunch.", open]);
+    // It is shown once, and the open chat gets it without a reload.
+    expect(run.chat()).toEqual(atCancel!);
+    while (!JSON.stringify(await run.inbox.next()).includes(JSON.stringify(open))) continue;
+    expect(run.given()).not.toContain(note);
+  } finally {
+    await run.close();
+  }
 });
 
 test("a note in the answer to what the owner typed is not taken for a question of a call", async () => {

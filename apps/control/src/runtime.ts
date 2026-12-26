@@ -4173,27 +4173,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
-   * No call can be told now, so what was left for the voice is the owner's to read. The row belongs
-   * to no task: it is kept out of memory, and must not take the task and the call's recap with it.
+   * What was left for the voice, for the owner to read. The row belongs to no task: it is kept out of
+   * memory, and must not take the task and the call's recap with it.
    */
+  const voiceNote = (sessionId: string, of: string, words: string): EventDraft => {
+    const turnId = noteTurnId(of);
+    return {
+      eventId: turnId,
+      source: "system",
+      ingestionPolicy: "exclude",
+      type: "AssistantTurnFinal",
+      payload: { turnId, text: controlPrompts(sessionLocale(sessionId)).leftForCall(words) },
+    };
+  };
+
+  /** No call can be told now, so what was left for the voice is the owner's to read. */
   const showVoiceNote = (sessionId: string, of: string, words: string | undefined) => {
     const current = ledger.currentSessionConnection(sessionId);
-    const turnId = noteTurnId(of);
-    if (!words || !current || ledger.hasEvent(turnId)) return;
+    if (!words || !current || ledger.hasEvent(noteTurnId(of))) return;
     try {
       ledger.appendEvent(
         sessionId,
         current.connectionEpoch,
-        {
-          eventId: turnId,
-          source: "system",
-          ingestionPolicy: "exclude",
-          type: "AssistantTurnFinal",
-          payload: {
-            turnId,
-            text: controlPrompts(sessionLocale(sessionId)).leftForCall(words),
-          },
-        },
+        voiceNote(sessionId, of, words),
         service.publish,
       );
     } catch (error) {
@@ -4541,8 +4543,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isVisualTask(task) ? { ...event, ingestionPolicy: "exclude" } : event,
       terminalState,
       service.publish,
+      forVoice && isCalledOff ? voiceNote(task.sessionId, event.eventId, forVoice) : undefined,
     );
-    if (isCalledOff) showVoiceNote(task.sessionId, committed.eventId, forVoice);
     if (terminalState) {
       if (spokenDesktop?.run.id === task.commandId) {
         const { run, deliver, hostLabel } = spokenDesktop;

@@ -5347,8 +5347,10 @@ export class Ledger {
     draft: EventDraft,
     terminalState?: Extract<TaskDispatchState, "completed" | "failed" | "cancelled">,
     publish?: (event: EventEnvelope) => void,
+    /** Follows from the event but belongs to no task. Both are saved, or neither. */
+    beside?: EventDraft,
   ): EventEnvelope {
-    const committed = this.transaction(() => {
+    const { committed, follows } = this.transaction(() => {
       const dispatch = this.taskDispatch(commandId);
       if (!dispatch) throw new Error(`Unknown task dispatch ${commandId}`);
       if (["completed", "failed", "cancelled"].includes(dispatch.state)) {
@@ -5427,9 +5429,14 @@ export class Ledger {
             );
         }
       }
-      return event;
+      return {
+        committed: event,
+        follows:
+          beside && this.appendEventInside(dispatch.sessionId, session.connection_epoch, beside),
+      };
     });
     publish?.(committed);
+    if (follows) publish?.(follows);
     return committed;
   }
 
