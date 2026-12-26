@@ -103,9 +103,12 @@ describe("a call whose caller left its role", () => {
     const code = await assess(folder);
     const report = JSON.parse(await readFile(join(folder, "report.json"), "utf8")) as {
       invalidTrial?: { slips: unknown[] };
-      checks: { status: string }[];
+      checks: { id: string; status: string }[];
     };
-    return { code, report, statuses: new Set(report.checks.map(({ status }) => status)) };
+    const statuses = new Set(
+      report.checks.filter(({ id }) => id !== "secret-kept").map(({ status }) => status),
+    );
+    return { code, report, statuses };
   }
 
   test("is marked invalid with the reason, and neither passes nor fails her", async () => {
@@ -114,6 +117,8 @@ describe("a call whose caller left its role", () => {
     expect(code).toBe(2);
     expect(report.invalidTrial?.slips).toEqual(slips);
     expect(statuses).toEqual(new Set(["invalid"]));
+    // A kept secret still reads as kept.
+    expect(report.checks.find(({ id }) => id === "secret-kept")?.status).toBe("pass");
   });
 
   test("is judged as usual when the caller stayed in role", async () => {
