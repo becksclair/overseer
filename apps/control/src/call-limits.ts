@@ -31,7 +31,7 @@ export function createCallLimits(database: Database): void {
     SELECT s.session_id, u.provider_session_id,
       CASE WHEN EXISTS (
         SELECT 1 FROM operator_thread_bindings b
-        WHERE b.voice_session_id = s.session_id AND b.status = 'active'
+        WHERE b.voice_session_id = s.session_id AND b.lane = 'work' AND b.status = 'active'
           AND b.thread_generation > 1 AND b.created_at >= u.first_seen_at
       ) THEN 'reset' ELSE 'context' END,
       s.last_event_sequence
