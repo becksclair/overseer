@@ -1,0 +1,38 @@
+/*
+ * One scroll bar for every pane: a hairline without a track that comes forward under the pointer.
+ * A touch screen keeps the system's own, which lies over the content and fades, in the same tint.
+ * An element that sets `scrollbar-width` or `scrollbar-color` gets the system's bar instead.
+ */
+@media not ((hover: hover) and (pointer: fine)) {
+  :root {
+    scrollbar-color: color-mix(in srgb, var(--halo-ink) 30%, transparent) transparent;
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    min-height: 2.5rem;
+    border: 3.5px solid transparent;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--halo-ink) 18%, transparent) padding-box;
+  }
+  :hover::-webkit-scrollbar-thumb {
+    background-color: color-mix(in srgb, var(--halo-ink) 30%, transparent);
+  }
+  ::-webkit-scrollbar-thumb:is(:hover, :active) {
+    border-width: 2.5px;
+    background-color: color-mix(in srgb, var(--halo-ink) 55%, transparent);
+  }
+}
+@media (hover: hover) and (pointer: fine) and (forced-colors: active) {
+  ::-webkit-scrollbar-thumb {
+    background-color: ButtonText;
+  }
+}

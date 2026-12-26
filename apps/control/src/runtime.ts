@@ -232,7 +232,6 @@ import {
   DEFAULT_TRUST_TIER,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   REDACTED_PASSPHRASE_MARKER,
-  withOperatorOption,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type CallConnectLatencySample,
   type CallConnectSurface,
@@ -289,7 +288,7 @@ import {
 } from "@overseer/operator-contract/display";
 import {
   brainCapabilitiesFor,
-  brainEffortOverride,
+  brainEffortFor,
   driverOf,
   type OperatorDriver,
 } from "./operator-drivers.ts";
@@ -329,13 +328,13 @@ import {
   callOf,
   ambientSources,
   holdsOutsideText,
-  withoutOwn,
   lentSources,
   clearTurn,
   recordedSources,
   recordSources,
   snapshotSources,
   tellsOutsideRecap,
+  withoutOwn,
   hiddenReplies,
   isHiddenTask,
   untitledTasks,
@@ -486,6 +485,8 @@ const isEnding = (
 type ActiveTask = TaskDispatch & {
   /** Whether Kate answers it herself. Settled by its first prompt, so a later call changes nothing. */
   isChat?: boolean;
+  /** The effort of its first prompt, so a change in Settings waits for the next task. */
+  effort?: OperatorDispatchContext["effort"];
   /** Only a locally owned, fresh typed request can teach a procedure. */
   learningOwner?: DaemonToolScope;
   /** The owner's Cancel. Until it is saved as the end of the task, nothing more is sent for it. */
@@ -1232,13 +1233,11 @@ function bindingFromOperator(
   };
 }
 
-function operatorModel(settings: VoiceSettings, effort?: string): OperatorModelSelection {
+function operatorModel(settings: VoiceSettings): OperatorModelSelection {
   return {
     instanceId: settings.operator.provider_instance_id,
     model: settings.operator.model,
-    options: effort
-      ? withOperatorOption(settings.operator, "reasoningEffort", effort).options
-      : settings.operator.options,
+    options: settings.operator.options,
   };
 }
 
@@ -1446,12 +1445,9 @@ function noteGiven(task: ActiveTask, ...sources: Sources[]) {
   task.givenSources = joinSources([task.givenSources ?? [], ...sources.map(withoutOwn)]);
 }
 
-/**
- * The same for what is added to a prompt. Only a part that counts as outside text matters. One that
- * does not say what it draws on can hold anyone's words.
- */
-function noteAdded(task: ActiveTask, { text, untrusted, sources }: Partial<LateBackground> = {}) {
-  if (text && untrusted?.length !== 0) noteGiven(task, sources?.length ? sources : "unknown");
+/** The same for what is added to a prompt. Only a part that counts as outside text matters. */
+function noteAdded(task: ActiveTask, added: LateBackground | undefined) {
+  if (added?.text && added.untrusted?.length !== 0) noteGiven(task, added.sources);
 }
 
 function promptAction(
@@ -1719,7 +1715,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   let recoveredSteers: DurableDelegationSteer[];
   const effortChoices = new TaskEffortChoices(ledger.database);
   try {
-    ledger.prepareBrainEfforts();
     createCallerRequests(ledger.database);
     // A choice settles before its task is sent, so a task whose choice a previous process was still
     // making was never sent: it ends as unsent (or waits again, if she held it), never in doubt.
@@ -4925,7 +4920,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const operator = await options.operators.create(
         sessionId,
         generation.threadGeneration,
-        callModel ?? operatorModel(settings, ledger.brainEffort(sessionId)),
+        callModel ?? operatorModel(settings),
         settings.operator.runtime_mode,
         trustTier !== "owner" || callModel
           ? { ...(trustTier !== "owner" && { trustTier }), ...(callModel && { exact: true }) }
@@ -5173,11 +5168,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const canStillSend = (task: TaskDispatch, operator: OperatorContract) =>
     slot.maySend(task) && canStillReach(task, operator);
 
-  /** The effort the task's stored choice gives a prompt to `operator`, if any. */
+  /**
+   * The effort that Settings has now, for the owner's own conversation. The conversation goes on in
+   * the same session when only the effort changes, so the one its thread began with can be old. It
+   * does not apply while the session still runs another model than the one that Settings has.
+   */
+  const settingsEffort = (sessionId: string, model: OperatorModelSelection) => {
+    if (
+      !ledger.conversation.has(sessionId) ||
+      isPhoneCallSessionId(sessionId) ||
+      sessionTrustTier(sessionId) !== "owner"
+    )
+      return undefined;
+    const saved = operatorModel(ledger.defaultSettings().settings);
+    const chosen = modelChoice(options.operators.brainSelection?.(saved) ?? saved);
+    if (chosen.instanceId !== model.instanceId || chosen.model !== model.model) return undefined;
+    return brainEffortFor(model, chosen.effort);
+  };
+
+  /** The effort for a prompt to `operator`: the one picked for the task, or that of Settings. */
   const taskEffort = (task: TaskDispatch, operator: OperatorContract) =>
     driverOf(operator.target) === "brain" && !options.businessCalls?.model(task.sessionId)
       ? (storedEffort(effortChoices.lookup(task.commandId), operator.target.model) ??
-        brainEffortOverride(operator.target.model, ledger.brainEffort(task.sessionId)))
+        settingsEffort(task.sessionId, operator.target.model))
       : undefined;
 
   /**
@@ -5189,7 +5202,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     operator: OperatorContract,
     trustTier: ReturnType<typeof sessionTrustTier>,
   ): OperatorDispatchContext => {
-    const effort = taskEffort(task, operator);
+    if (!("effort" in task)) task.effort = taskEffort(task, operator);
+    const { effort } = task;
     const usageCall = taskUsageCall(task);
     const callId = liveCallId(task.sessionId);
     task.isChat ??= driverOf(operator.target) === "brain" && isOwnerChat(task);
@@ -5221,11 +5235,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (
       !config ||
       driverOf(operator.target) !== "brain" ||
-      ledger.brainEffort(claimed.sessionId) ||
       options.businessCalls?.model(claimed.sessionId)
     )
       return true;
-    const candidates = applicableCandidates(config.selection, operator.target.model);
+    const { model } = operator.target;
+    const effort = settingsEffort(claimed.sessionId, model);
+    const candidates = applicableCandidates(
+      config.selection,
+      effort ? { ...model, options: [{ id: "reasoningEffort", value: effort }] } : model,
+    );
     if (!candidates) return true;
     const stillWanted = () =>
       !closing &&
@@ -8281,27 +8299,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             : unboundBrainModel(sessionId);
           if (!selected) throw new Error("Brain model selection is unavailable");
           const current = modelChoice(selected);
+          if (choice) throw new Error("Change the effort in Settings");
           const capability = brainCapabilitiesFor(current.instanceId, current.model);
           const efforts = capability.effort?.values.map(String) ?? [];
-          const editable =
-            sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId);
-          if (choice) {
-            if (!editable) throw new Error("Only the session owner can change Brain effort");
-            if (choice.instanceId !== current.instanceId || choice.model !== current.model)
-              throw new Error("Start a new chat to change the brain's model");
-            if (!choice.effort || !efforts.includes(choice.effort))
-              throw new Error("Unsupported effort for this Brain model");
-            if (
-              choice.expectedThreadGeneration !== generation.threadGeneration ||
-              creatingThreads.has(`${sessionId}:${generation.threadGeneration}`)
-            )
-              throw new Error("Session changed. Reopen the effort picker.");
-            ledger.setBrainEffort(sessionId, generation.threadGeneration, choice.effort);
-          }
-          const override = brainEffortOverride(selected, ledger.brainEffort(sessionId), capability);
           // With no explicit option Pi starts at off, which maps to none on supported models.
           const effort =
-            override ??
+            settingsEffort(sessionId, selected) ??
             (current.effort && current.effort !== "off"
               ? current.effort
               : efforts.includes("none")
@@ -8312,17 +8315,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             effort,
             modelLabel: capability.model_label,
             threadGeneration: generation.threadGeneration,
-            efforts: editable ? efforts : [],
-            adaptive:
-              !override &&
-              !!options.taskEffort &&
-              editable &&
-              ledger.currentSessionConnection(sessionId)?.owner === "desktop" &&
-              !!applicableCandidates(options.taskEffort.selection, selected),
           };
         }
-        if (choice?.expectedThreadGeneration !== undefined)
-          throw new Error("Session changed. Reopen the effort picker.");
         if (!binding && !choice) {
           const selected = operatorModel(ledger.sessionSettings(sessionId).desired);
           return modelChoice(options.operators.brainSelection?.(selected) ?? selected);

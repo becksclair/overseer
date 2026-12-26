@@ -12,9 +12,11 @@ import type { Ledger, TaskDispatch } from "./ledger.ts";
 
 export const codingApprovalPrefix = "daemon:coding:";
 
+/** What can need the owner's consent. Stopping a job never does. */
+type Asked = Exclude<CodingApproval["tool"], "coding_cancel">;
 export type CodingAction = {
-  [K in CodingApproval["tool"]]: Pick<Extract<CodingApproval, { tool: K }>, "tool" | "args">;
-}[CodingApproval["tool"]];
+  [K in Asked]: Pick<Extract<CodingApproval, { tool: K }>, "tool" | "args">;
+}[Asked];
 
 /**
  * What the owner answered on its card, or that their own words already ask for exactly it. Nothing
@@ -26,8 +28,6 @@ export type CodingConsent = (
   context: {
     sources: readonly string[];
     mayClassify: boolean;
-    /** Its request already started a job, and nobody asked for another one. */
-    isSecondJob?: boolean;
     /** They declined exactly this for the same request, and have said something since. */
     wasDeclined?: boolean;
     /** It comes from a follow-up of Overseer's own, and they have said nothing since the reply. */
@@ -39,7 +39,6 @@ export type CodingConsent = (
 // Never forward dynamic plugin names, project IDs, args, or a worker's response to Decisions.
 const knownSources = new Set([
   "background",
-  "batch",
   "coding-worker",
   "daemon",
   "fastmail",
@@ -125,9 +124,7 @@ export class CodingApprovals {
     const instruction = dispatch.instruction.trim();
     if (!instruction) return false;
     const { tool, args } = action;
-    const exactText =
-      tool === "coding_cancel" ||
-      (tool === "delegate_coding" ? args.task : args.message) === instruction;
+    const exactText = (tool === "delegate_coding" ? args.task : args.message) === instruction;
     const exactJob = tool === "delegate_coding" || instruction.includes(args.jobId);
     if (!exactText || !exactJob) return false;
     const verdict = await this.judge({
@@ -138,7 +135,7 @@ export class CodingApprovals {
       arguments: JSON.stringify({
         access: "full-access",
         destination: "owner-configured coding project",
-        ...(tool !== "coding_cancel" && { textEqualsOwnerInstruction: exactText }),
+        textEqualsOwnerInstruction: exactText,
         ...(tool !== "delegate_coding" && { ownerNamedExactJob: exactJob }),
       }),
     }).catch(() => undefined);
@@ -156,7 +153,7 @@ export class CodingApprovals {
     return async (
       action,
       { projectId, instanceId, model, reasoningEffort },
-      { sources, mayClassify, isSecondJob, wasDeclined, isOwnerSilent, signal: callSignal },
+      { sources, mayClassify, wasDeclined, isOwnerSilent, signal: callSignal },
     ) => {
       const session = scope.sessionId;
       const signal = callSignal
@@ -181,12 +178,8 @@ export class CodingApprovals {
         expiresAt: Date.now() + cardLifetime(scope, APPROVAL_LIFETIME_MS),
         target: { projectId, instanceId, model, reasoningEffort },
         reason: [
-          isSecondJob
-            ? "This request already started a coding job. Confirm that you want this one as well."
-            : sources.length === 1 && sources[0] === "batch"
-              ? "Kate proposed several actions together. Review this one separately."
-              : sources.length > 0 &&
-                "Kate saw outside content. Confirm this exact action before it goes to T3.",
+          sources.length > 0 &&
+            "Kate saw outside content. Confirm this exact action before it goes to T3.",
           wasDeclined && "You declined exactly this before, in the same request.",
           isOwnerSilent &&
             "This comes from a check after the last reply. You have not said anything since.",

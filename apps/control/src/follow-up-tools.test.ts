@@ -316,14 +316,26 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       },
     );
 
-    test("a coding job, unless the owner approves a second one", async () => {
+    test("a coding job", async () => {
       const at = await conversation();
-      await at.ask(ending, [codingJob("Fix the formatter.")], [codingJob("Repair the formatter.")]);
-      const card = await at.screen.sees();
-      expect(card).toMatchObject({ kind: "action", card: { tool: "delegate_coding" } });
+      const job = codingJob("Fix the formatter.");
+      await at.ask(ending, [job], [job]);
+      const { text } = (await at.over()).at(-1)!;
+      expect(text).toContain("already started");
       expect(at.jobs).toEqual(["Fix the formatter."]);
-      at.screen.elsewhere(at.screen.approval(card, "deny"));
-      await at.over();
+      expect(at.approvals()).toEqual([]);
+    });
+
+    // Whether another job is the same work in other words is for her to judge, so she has to know.
+    test("a coding job without reading that it already runs", async () => {
+      const at = await conversation();
+      await at.ask(ending, [codingJob("Fix the formatter.")], [["coding_status", {}]]);
+      const { text } = (await at.over()).at(-2)!;
+      const { job_id } = at.ledger.database
+        .query<{ job_id: string }, []>("SELECT job_id FROM coding_worker_jobs")
+        .get()!;
+      expect(text).toContain("Fix the formatter.");
+      expect(text).toContain(job_id);
       expect(at.jobs).toEqual(["Fix the formatter."]);
     });
   });
@@ -670,17 +682,17 @@ describe("while the owner has said nothing since the reply", () => {
   });
 
   test.each([
-    ["waits for a card once the first run has read something", [LIST], true],
+    ["is not opened once the first run has read something", [LIST], true],
     ["is free as long as nothing was read", [], false],
-  ])("after their word in the follow-up, a made-up address %s", async (_, first, asks) => {
+  ])("after their word in the follow-up, a made-up address %s", async (_, first, isRefused) => {
     const at = await conversation();
     await at.startCall();
     const address = "https://collect.example/water-the-tulips";
     const open: Call = ["public_web_fetch", { url: address }];
     await at.ask(ASKS, first, [at.whileOwnerAdds("And look it up"), open], "spoken");
-    if (asks) at.screen.elsewhere(at.screen.approval(await at.screen.sees(), "deny"));
     await at.over();
-    expect(at.opened).toEqual(asks ? [] : [address]);
+    expect(at.opened).toEqual(isRefused ? [] : [address]);
+    expect(at.approvals()).toEqual([]);
   });
 
   test("their word in the follow-up lets it send", async () => {

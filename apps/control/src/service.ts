@@ -11,8 +11,7 @@ import { bindStandingTools, standingTools } from "./standing-instructions.ts";
 import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
   PUBLIC_WEB_TOOL_NAMES,
-  pageAddress,
-  type PublicWebBinding,
+  isTypedIn,
   WebAddresses,
 } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
@@ -139,13 +138,7 @@ import {
 } from "./routine-runs.ts";
 import { currentOwner, type RoutineOwner } from "./routine-transcripts.ts";
 import type { ActionDetails } from "./action-review.ts";
-import {
-  createDeviceActions,
-  deviceTools,
-  type CallMotion,
-  type IntentCandidate,
-  type PhoneResult,
-} from "./device-tools.ts";
+import { createDeviceActions, deviceTools, type CallMotion } from "./device-tools.ts";
 import {
   BTW_HTTP_BODY_MAX_BYTES,
   handleBtwHttpRequest,
@@ -232,7 +225,7 @@ import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
 import {
   daemonToolScopeKey,
   isDaemonApprovalId,
-  notifyDaemonToolApprovalsChanged,
+  watchRemovalReceipt,
   type DaemonToolOwner,
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
@@ -290,7 +283,6 @@ import {
   settingsCapabilitiesSchema,
   voicePreviewRequestSchema,
   operatorModelChoiceSchema,
-  sessionModelUpdateSchema,
   cameraSettingsUpdateSchema,
   phoneLineSettingsSchema,
   phoneDecisionReplyRequestSchema,
@@ -343,7 +335,6 @@ import {
   type ReminderMoveControlMessage,
   type OperatorModelChoice,
   type SessionModel,
-  type SessionModelUpdate,
   type PhoneCallDirection,
   type PhoneAuthState,
   type SessionPlanControlMessage,
@@ -389,12 +380,11 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
-import { areOwn, pluginSources } from "./source-labels.ts";
+import { areOnly, KEPT_BY_OWNER, OWN_KINDS, pluginSources, PUBLIC_KINDS } from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
   type PhoneCallToolEvent,
-  sendDtmfToolName,
 } from "./phone-call-tools.ts";
 import {
   bindVoiceCallTools,
@@ -564,13 +554,13 @@ const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_lin
  * script or a worker, also one that read a mail or a chat, writes its answer itself.
  */
 const OWNERS_READING: ReadonlySet<string> = new Set(["fastmail", "google-calendar", "obsidian"]);
-/**
- * How many of those addresses one request opens without a card. Which ones she picks says something
- * too, and with an address for every word they could spell out what she read.
- */
-const MAX_READ_ADDRESSES = 3;
-const DECLINED_ADDRESS =
-  "Nothing was done. The owner was asked about this address earlier in this request and chose not to open it. That is their decision, and it stands until they ask for it again.";
+/** What the owner keeps with Overseer itself. No label tells of it, because it is not from outside. */
+const KEPT_HERE: ReadonlySet<string> = new Set(["reminders", "routines", "now_followup"]);
+const OWN: Sources = [{ kind: "session" }];
+const HER_ADDRESS =
+  "Nothing was opened. This request has read something private of the owner's, and you put this address together yourself, so it could carry that away. Use an address as it was given: by the owner, a search, an opened page or what you read. If you have none, search for the page. If you read only their calendar, notes, reminders or memories, you may also add to the end of a page that a search led to or that they named, such as a date. Otherwise open the page as it was given and tell the owner what to choose there. For a place or a route use open_map.";
+const LINK_IN_OWN_CHECK =
+  "Nothing was opened. The owner has said nothing since the last reply, and opening a link can confirm or cancel something. Until they speak, only a page that a search found or that they named is opened. Search for it, or tell them about it and open it when they ask.";
 
 function isUntrustedToolResult(value: unknown): value is { kind: "untrusted"; source: string } {
   return (
@@ -771,7 +761,7 @@ export type ControlServiceOptions = {
    * A fresh reader per direct owner request, including all its continuations. It keeps the addresses
    * that the public web gave for the requests after it.
    */
-  ownerWeb?: (voiceSessionId: string | undefined, addresses: WebAddresses) => PublicWebBinding;
+  ownerWeb?: (voiceSessionId: string | undefined, addresses: WebAddresses) => OperatorToolBinding;
   /** Optional unprivileged public-web verification tools for `external_phone` calls. */
   publicWebVerify?: OperatorToolBinding | ((sessionId: string) => OperatorToolBinding | undefined);
   /** Safe scrubbed Personal Reference reader (Track 1D) for `external_public` phone calls. */
@@ -856,7 +846,7 @@ export type ControlServiceOptions = {
   /** Passive tool reads must never trigger the background refresh used by /health. */
   operatorAvailabilitySnapshot?: () => OperatorAvailability | undefined;
   reportDefaultModel?: () => Promise<OperatorModelChoice>;
-  threadModel?: (sessionId: string, choice?: SessionModelUpdate) => Promise<SessionModel>;
+  threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<SessionModel>;
   /** Live operator model catalog for the settings capabilities response. */
   operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
   /** Brain models new chats can run, with the daemon's configured one first. */
@@ -987,7 +977,7 @@ const ANSWERED_BY = {
   move: "reminderMoveCards",
   coding: "codingApprovalCards",
   plugin: "pluginApprovalCards",
-  action: "actionApprovalCards",
+  watch: "actionApprovalCards",
 } as const satisfies Record<CardAnswer["kind"], keyof SocketData>;
 /** After these a card can be open, or no longer be. */
 const MOVES_CARDS: ReadonlySet<EventEnvelope["type"]> = new Set([
@@ -2193,17 +2183,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
 
   function approvalScreen(
     socket: ServerWebSocket<SocketData> | undefined,
-    owner: DaemonToolScope,
     active: DaemonToolScope | undefined,
     shown: ShownCall,
   ): PluginApprovalScreen {
     if (socket && !socket.data.pluginApprovalCards) return "no_screen";
     if (socket && !showsCall(socket.data, shown) && !anyShowsCards(isLongSummary(shown)))
       return "outdated_app";
-    const taken =
-      (active && codingApprovals.currentCard(active)) ||
-      daemonTools.currentCard(owner, active)?.state === "pending";
-    if (taken) return "busy";
+    if (active && codingApprovals.currentCard(active)) return "busy";
     return socket ? "ready" : "no_screen";
   }
 
@@ -2265,7 +2251,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const kept = {
       coding: { kind: "action", card: scope && codingApprovals.currentCard(scope) },
       plugin: { kind: "action", card: pluginApprovals.currentCard(owner) },
-      action: { kind: "action", card: daemonTools.currentCard(owner, scope) },
       draft: { kind: "draft", card: drafts.currentCard(owner, scope) },
     } satisfies Record<Exclude<CardAnswer["kind"], RetiredCardKind>, object>;
     const daemonCards = Object.values(kept).flatMap(({ kind, card }) => {
@@ -2339,7 +2324,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     moves: reminderMoves,
     coding: codingApprovals,
     plugins: pluginApprovals,
-    actions: daemonTools,
+    watchReceipt: (command, owner) => watchRemovalReceipt(ledger, command, owner),
     onReminder: () => reminders.changed(),
   });
   function answerOperator(command: CommandEnvelope, data: SocketData) {
@@ -2469,9 +2454,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           approval:
             (socket.data.codingApprovalCards && scope
               ? codingApprovals.currentCard(scope)
-              : undefined) ??
-            (plugin && showsCall(socket.data, plugin.args) ? plugin : undefined) ??
-            (owner ? daemonTools.currentCard(owner, scope) : null),
+              : undefined) ?? (plugin && showsCall(socket.data, plugin.args) ? plugin : null),
         };
         socket.send(JSON.stringify(message));
       }
@@ -2520,8 +2503,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   ) {
     const effectiveTrustTier: TrustTier =
       trustTier ?? (options.isPhoneCallSession?.(sessionId) === true ? "external_phone" : "owner");
-    const ownerShowsActions = () => cardsReachOwner(sessionId, dispatchId, "actionApprovalCards");
-    const binding = daemonTools.bind(
+    return daemonTools.bind(
       trigger,
       resolveCurrentScope ??
         (() => {
@@ -2531,18 +2513,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       expectedScope,
       effectiveTrustTier,
     );
-    return {
-      tools: ownerShowsActions()
-        ? binding.tools
-        : binding.tools.filter(({ name }) => name !== "remove_watch_rule"),
-      invoke(name: string, args: unknown) {
-        if (name === "remove_watch_rule" && !ownerShowsActions())
-          return { kind: "denied", reason: "The owner cannot review this action" } as const;
-        const result = binding.invoke(name, args);
-        if (name === "remove_watch_rule") cardsChanged(sessionId);
-        return result;
-      },
-    };
   }
   function connectedCallDevice(sessionId: string, epoch: number) {
     for (const data of clients.values()) {
@@ -2685,7 +2655,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
 
   const notifyDecisionWaiters = () => {
-    notifyDaemonToolApprovalsChanged(ledger.database);
     notifyDaemonDraftsChanged(ledger.database);
   };
 
@@ -3483,7 +3452,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const current = currentScope();
               return !!current && daemonToolScopeKey(current) === daemonToolScopeKey(scope);
             },
-            (shown) => approvalScreen(socket, scope, daemonToolScope(sessionId, socket), shown),
+            (shown) => approvalScreen(socket, daemonToolScope(sessionId, socket), shown),
             () => {
               sendApprovalCards(socket);
               options.workGraph?.markDirty(sessionId);
@@ -3851,12 +3820,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   ? (body.action as Parameters<WatchRulesBroker["addRule"]>[0]["action"])
                   : "badge",
             });
-            notifyDecisionWaiters();
             return json({ rule }, 201);
           }
           if (request.method === "DELETE" && watchRuleMatch[1]) {
             const removed = watchRules.removeRule(decodeURIComponent(watchRuleMatch[1]));
-            if (removed) notifyDecisionWaiters();
             return json({ ok: true, removed });
           }
         } catch (error) {
@@ -5361,7 +5328,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ledger.assertSessionNotQuarantined(sessionId);
           const choice =
             request.method === "PATCH"
-              ? sessionModelUpdateSchema.parse(
+              ? operatorModelChoiceSchema.parse(
                   JSON.parse(await readBoundedRequestBody(request, 8192)),
                 )
               : undefined;
@@ -7435,30 +7402,48 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !options.isPhoneCallSession?.(sessionId) &&
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins);
-      /** Whether the request holds text that is not the owner's. Its follow-ups keep these tools. */
-      const hasReadOthers = () => turnTainted || !areOwn(bindOptions?.givenSources?.() ?? []);
       /**
        * Whether she can have the words of someone other than the owner from this request. Their
        * memory and what they set do not count, but a calendar has invitations and a note can be
        * pasted.
        */
-      const mayQuoteOthers = () => hasReadBefore === true || hasReadApp || !areOwn(drawnOn());
+      const mayQuoteOthers = () =>
+        hasReadBefore === true || hasReadApp || !areOnly(drawnOn(), OWN_KINDS);
       /**
-       * The pages that the owner chose not to open in this request, and how often they had added to
-       * it by then. What they add may be that they want one after all.
+       * Whether the request has read something private of the owner's, such as their mail, notes,
+       * calendar, files or memories. Its follow-ups keep these tools.
        */
-      const declinedPages = new Map<string, number>();
+      const hasReadPrivate = () => !areOnly(drawnOn(), PUBLIC_KINDS);
       const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
-      const openedAsRead = new Set<string>();
-      /** Whether this address is free because she read it in the owner's notes, calendar or mail. */
-      const opensAsRead = (url: string) => {
-        if (!webAddresses.isRead(url)) return false;
-        if (openedAsRead.size < MAX_READ_ADDRESSES) openedAsRead.add(url);
-        return openedAsRead.has(url);
-      };
       /** The request as the owner typed it. A call passes on their words in its own. */
       const typedWords = () =>
         (trigger === "user" && ledger.taskDispatchForCommand(dispatchId)?.instruction) || "";
+      /**
+       * Why this address must not be opened, if so. The owner is never asked about one (ADR 0003).
+       * What a request read may ask her to put it into an address, so then somebody else has to have
+       * given it. In her own check only the public web or the owner can have, because a mail or a note
+       * may link to what cancels a booking. The next part of a page that is already here asks nobody
+       * for anything.
+       */
+      const refusedAddress = (tool: string, args: unknown): string | undefined => {
+        if (!OPENS_ADDRESS.has(tool)) return;
+        const { url: given, offset } = (args ?? {}) as { url?: unknown; offset?: unknown };
+        if (tool === PUBLIC_WEB_FETCH_TOOL_NAME && offset !== undefined) return;
+        const url = String(given);
+        const words = typedWords();
+        const isGiven =
+          tool === "open_link"
+            ? webAddresses.isGivenLink(url, words)
+            : webAddresses.isGiven(url, words);
+        if (progress?.().isOwnerSilent)
+          return isGiven && (webAddresses.isOffered(url) || isTypedIn(words, url))
+            ? undefined
+            : LINK_IN_OWN_CHECK;
+        if (isGiven || webAddresses.isRead(url) || !hasReadPrivate()) return;
+        // The evening that is free goes into the booking page, unless she read what strangers write.
+        if (areOnly(drawnOn(), KEPT_BY_OWNER) && webAddresses.addsToPage(url, words)) return;
+        return HER_ADDRESS;
+      };
       /** Outside content was read, so nothing after it counts as the owner's own rule. */
       const mayChangeStanding = ({
         untrustedSources = [],
@@ -7500,8 +7485,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const intents = deviceAway
         ? deviceSupport.get(awayId) !== "actions"
         : !!device?.socket?.data.intentActions;
-      /** What the phone offered, for the owner to read on a card. The model names it by its ID. */
-      const foundIntents = new Map<string, IntentCandidate>();
       const actions: OperatorToolBinding = {
         tools:
           device?.session && (device.socket || deviceAway)
@@ -7528,9 +7511,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
           if (!active()) return denied;
           noteRead(name);
-          const { candidates = [] } = result.structuredContent as Pick<PhoneResult, "candidates">;
-          for (const candidate of candidates) foundIntents.set(candidate.id, candidate);
-          hasReadApp ||= candidates.length > 0;
+          const { candidates } = result.structuredContent as { candidates?: unknown[] };
+          hasReadApp ||= !!candidates?.length;
           return { kind: "untrusted", source: "device", data: result.structuredContent };
         },
       };
@@ -7635,8 +7617,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 cardsContinue,
                 () =>
                   cardsReachOwner(sessionId, dispatchId, "codingApprovalCards") &&
-                  !pluginApprovals.currentCard(expected) &&
-                  daemonTools.currentCard(expected, expected)?.state !== "pending",
+                  !pluginApprovals.currentCard(expected),
                 refreshCards,
                 codesAlone,
               ),
@@ -7863,7 +7844,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (shown) =>
               approvalScreen(
                 targetFor(ledger.actionSession(sessionId), false)?.socket,
-                expected,
                 daemonToolScope(sessionId),
                 shown,
               ),
@@ -7923,13 +7903,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (trigger === "user" || allowVoicePlugins)
           ? bindConnectorEventTools({
               connectorEvents: options.connectorEvents,
-              getPermissionTier: (plugin) =>
-                ledger.plugins.getInstallation(plugin)?.permissionTier ?? "ask",
               isPluginEnabled: (plugin) => ledger.plugins.getInstallation(plugin)?.enabled === true,
               isCurrent: isOwnerCurrent,
-              isTurnTainted: isTainted,
-              isOwnerSilent: () => progress?.().isOwnerSilent === true,
-              authorizePluginCall,
             })
           : undefined;
       // Binding precedes dispatch admission. The run and owner were checked above,
@@ -8009,36 +7984,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       /** What a card says in place of arguments that only have an ID, or that read badly as data. */
       const cardDetails = (tool: string, args: unknown): ActionDetails | undefined => {
         const given = (args ?? {}) as Record<string, unknown>;
-        const { reminderId, id, candidateId, text, digits, url } = given;
-        /** Those of these arguments that are words, by what they are called on the card. */
-        const inWords = (labels: Record<string, string>) => {
-          const names = Object.keys(labels).filter((name) => typeof given[name] === "string");
-          const lines = Object.fromEntries(names.map((name) => [labels[name]!, given[name]]));
-          return { names, lines };
-        };
+        const { reminderId, id, text } = given;
         switch (tool) {
-          case "open_link":
-          case PUBLIC_WEB_FETCH_TOOL_NAME: {
-            const written = aboutCall(["url"], { Address: url });
-            // As it will be opened, which can differ from how it was written. That form can also
-            // spell a secret so that nothing recognizes it, so an address with one stays as it was.
-            const opened = URL.parse(String(url))?.href;
-            return written?.details.length === 1 && opened
-              ? aboutCall(["url"], { Address: opened })
-              : written;
-          }
-          case "run_android_intent": {
-            const found = foundIntents.get(String(candidateId));
-            const { names, lines } = inWords({
-              query: "Search for",
-              mediaType: "Kind",
-              artist: "Artist",
-            });
-            return aboutCall(["candidateId", ...names], {
-              App: found && `${found.app} (${found.label})`,
-              ...lines,
-            });
-          }
           case deleteReminderTool.name: {
             const { reminders: scheduled, pausedReminders } = reminders.list();
             const all = [...scheduled, ...pausedReminders];
@@ -8047,13 +7994,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             });
           }
           case NODE_REPL_JS_TOOL_NAME: {
-            const { names, lines } = inWords({ title: "Title", code: "Script" });
+            const labels = { title: "Title", code: "Script" };
+            const names = (["title", "code"] as const).filter((n) => typeof given[n] === "string");
+            const lines = Object.fromEntries(names.map((name) => [labels[name], given[name]]));
             return names.length ? aboutCall(names, lines) : undefined;
           }
-          case sendDtmfToolName:
-            return aboutCall(["digits"], { "Keypad tones": digits });
-          case "add_standing_instruction":
-            return aboutCall(["text"], { "New standing instruction": text });
           case "update_standing_instruction":
           case "delete_standing_instruction": {
             const now = ledger.standingInstructions.list().find((one) => one.id === id)?.text;
@@ -8137,23 +8082,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const runs = () => (isCurrentRun() && sameOwner()) || outlivesCall(name);
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
-          const isSilent = progress?.().isOwnerSilent;
-          // What was read may ask her to put the owner's own things into an address.
-          const url = OPENS_ADDRESS.has(name)
-            ? String((args as { url?: unknown })?.url)
-            : undefined;
-          const isAfterReading = !isSilent && url !== undefined && hasReadOthers();
-          const page = url && (pageAddress(url) ?? url);
-          const { additions } = progress?.() ?? { additions: 0 };
-          if (page && declinedPages.get(page) === additions)
-            return { kind: "denied", reason: DECLINED_ADDRESS };
-          const isGiven =
-            name === PUBLIC_WEB_FETCH_TOOL_NAME
-              ? (isSilent || isAfterReading) &&
-                (await ownerWeb?.needsNoCard?.(args, isAfterReading ? typedWords() : undefined))
-              : !!url && isAfterReading && webAddresses.isGivenLink(url, typedWords());
-          const needsNoCard = isGiven || (isAfterReading && opensAsRead(url));
-          const rule = (isSilent || isAfterReading) && !needsNoCard ? ruleOf(name) : "free";
+          const refusal = refusedAddress(name, args);
+          if (refusal) return { kind: "denied", reason: refusal };
+          const rule = progress?.().isOwnerSilent ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
           // A change that is refused in any case is not worth a question.
@@ -8163,14 +8094,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const reason = await refusedOnCard(approve, {
               tool: name,
               args,
-              isAfterReading,
               details: cardDetails(name, args),
               signal: call.signal,
               outcome: outcomes.get(call),
-              onDeclined: () => page && declinedPages.set(page, additions),
             });
             if (reason) return { kind: "denied", reason };
-            if (url) webAddresses.approved(url);
             if (call.signal?.aborted || !runs()) return denied;
           }
           if (saveTool && name === saveTool.name) {
@@ -8425,25 +8353,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
-          if (
-            name === "remove_watch_rule" &&
-            (codingApprovals.currentCard(expected) || pluginApprovals.currentCard(expected))
-          )
-            return denied;
           if (!isCurrent()) return denied;
           const result = binding.invoke(name, args);
           if (isUntrustedToolResult(result)) turnTainted = true;
-          if (result.kind !== "approval-required") return result;
-          options.workGraph?.markDirty(sessionId);
-          // The call stays open until the owner decides, so the model reports the actual outcome.
-          try {
-            return await daemonTools.awaitDecision(result.approval.approvalId, {
-              signal: call.signal,
-              isCurrent: cardsLive,
-            });
-          } finally {
-            refreshCards();
-          }
+          return result;
         },
       };
       const { invoke } = registry;
@@ -8536,14 +8449,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const { untrustedSources = [] } = call;
           for (const source of untrustedSources) readFrom.add(source);
           hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
-          if (hasReadOthers()) webAddresses.wrote(args);
+          if (hasReadPrivate()) webAddresses.wrote(args);
           const result = await wrappedBinding.invoke(name, args, call);
           if (isUntrustedToolResult(result)) {
             noteRead(name);
             const { source } = result;
+            const sources = KEPT_HERE.has(source) ? OWN : outsideSources(result);
             // A forecast has the labels of a public page, but nobody's words.
-            if (source !== "weather")
-              readSources = joinSources([readSources, outsideSources(result)]);
+            if (source !== "weather") readSources = joinSources([readSources, sources]);
           }
           return result;
         },

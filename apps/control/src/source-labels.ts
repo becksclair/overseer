@@ -69,19 +69,29 @@ export const lentSources = (sources: Sources): Sources =>
       ])
     : sources;
 
-const OWN_KINDS: readonly SourceKind[] = ["memory", "session"];
+/** The owner's own: their memory and their other sessions. */
+export const OWN_KINDS: ReadonlySet<SourceKind> = new Set(["memory", "session"]);
+/** Nothing private of the owner's, such as public pages and the places around them. */
+export const PUBLIC_KINDS: ReadonlySet<SourceKind> = new Set(["web", "location"]);
+/** What the owner keeps for themselves, beside what is public. */
+export const KEPT_BY_OWNER: ReadonlySet<SourceKind> = new Set([
+  ...PUBLIC_KINDS,
+  ...OWN_KINDS,
+  "calendar",
+  "notes",
+]);
 /**
  * Whether its labels say that it can hold the words of someone other than the owner. Their memory
  * and their other sessions are the owner's own. What someone else wrote there has `outside` too.
  */
 export const holdsOutsideText = (sources: Sources): boolean =>
-  areNamed(sources) && sources.some(({ kind }) => !OWN_KINDS.includes(kind));
+  areNamed(sources) && sources.some(({ kind }) => !OWN_KINDS.has(kind));
 /** The rest of its labels, when the owner's memory and their other sessions do not matter. */
 export const withoutOwn = (sources: Sources): Sources =>
-  areNamed(sources) ? sources.filter(({ kind }) => !OWN_KINDS.includes(kind)) : sources;
-/** Whether they say where everything comes from, and all of it is the owner's own. */
-export const areOwn = (sources: Sources): boolean =>
-  areNamed(sources) && !holdsOutsideText(sources);
+  areNamed(sources) ? sources.filter(({ kind }) => !OWN_KINDS.has(kind)) : sources;
+/** Whether they say where everything comes from, and all of it is of these kinds. */
+export const areOnly = (sources: Sources, kinds: ReadonlySet<SourceKind>): boolean =>
+  areNamed(sources) && sources.every(({ kind }) => kinds.has(kind));
 /**
  * The labels of a text whose trust says that it is outside text. Whoever is given the text gets only
  * these, so they say it too.
@@ -111,7 +121,7 @@ export function markOutsideRecaps(database: Database): void {
             AND json_extract(sources, label.fullkey || '.name') IS NOT NULL)
       )
     `)
-    .run(JSON.stringify(OWN_KINDS));
+    .run(JSON.stringify([...OWN_KINDS]));
 }
 
 /** What a briefing about these items draws on. Memories, recaps and reports bring what they were made from. */

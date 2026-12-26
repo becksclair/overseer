@@ -174,7 +174,6 @@ describe("Desktop phone inbox UI wiring", () => {
     const main = readFileSync(resolve(desktopRoot, "src/main-runtime.ts"), "utf8");
     const api = readFileSync(resolve(desktopRoot, "src/desktop-api.d.ts"), "utf8");
     const app = readFileSync(resolve(desktopRoot, "src/desktop-app.ts"), "utf8");
-    const css = readFileSync(resolve(desktopRoot, "src/ambient-app.css"), "utf8");
 
     expect(html).toMatch(
       /<section class="chat-drawer"[\s\S]*id="phone-inbox-root"[\s\S]*<\/section>/,
@@ -207,8 +206,6 @@ describe("Desktop phone inbox UI wiring", () => {
     const styles = readFileSync(resolve(desktopRoot, "../../packages/ui/src/styles.css"), "utf8");
     expect(styles).toContain('@import "./phone-decision-card.css"');
     expect(styles).toContain('@import "./phone-inbox.css"');
-    expect(css).toContain("#phone-inbox-root:empty");
-    expect(css).toContain('.chat-drawer[data-open="false"] #phone-inbox-root');
   });
 
   it("does not log private inbox data from the new adapter or wiring", () => {

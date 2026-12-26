@@ -17,6 +17,8 @@ import {
 import { linkWork } from "./main-conversation.ts";
 import {
   ambientSources,
+  areOnly,
+  PUBLIC_KINDS,
   clearTurn,
   hiddenReplies,
   isHiddenReply,
@@ -24,6 +26,7 @@ import {
   recordedSources,
   recordSources,
   untitledTasks,
+  withoutOwn,
 } from "./source-labels.ts";
 
 const cleanups: Array<() => void> = [];
@@ -481,3 +484,24 @@ test("what a call is told of its own accord brings the labels of what it was mad
   expect(ambientSources(database, "today", "results", [mail, { key: "helper-2" }])).toBe("unknown");
   expect(told("calendar", "event")).toEqual([{ kind: "calendar" }]);
 });
+
+test.each([
+  ["nothing", [], true, []],
+  ["public pages and places", [{ kind: "web" }, { kind: "location" }], true, undefined],
+  ["a page and a note", [{ kind: "web" }, { kind: "notes" }], false, undefined],
+  ["a memory", [{ kind: "memory" }], false, []],
+  [
+    "another session with a mail",
+    [{ kind: "session" }, { kind: "mail" }],
+    false,
+    [{ kind: "mail" }],
+  ],
+  ["nobody knows what", "unknown", false, undefined],
+  ["what must not be kept", "kept-out", false, undefined],
+] satisfies [string, Sources, boolean, Sources | undefined][])(
+  "whether a text is public, and what is not the owner's own in it: %s",
+  (_, sources, isPublic, rest) => {
+    expect(areOnly(sources, PUBLIC_KINDS)).toBe(isPublic);
+    expect(withoutOwn(sources)).toEqual(rest ?? sources);
+  },
+);

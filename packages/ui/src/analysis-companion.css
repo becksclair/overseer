@@ -534,8 +534,6 @@ main[inert] .voice-stage #analysis-mode-banner {
   margin-top: 15px;
   overflow: hidden auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--halo-line) transparent;
 }
 .ac-turn {
   position: relative;
@@ -631,7 +629,6 @@ main[inert] .voice-stage #analysis-mode-banner {
   border-top: 1px solid var(--halo-line);
   padding: 11px 3px 0;
   overflow: hidden auto;
-  scrollbar-width: thin;
 }
 .ac-rail__pins button {
   display: flex;
@@ -749,8 +746,6 @@ main[inert] .voice-stage #analysis-mode-banner {
   background:
     linear-gradient(#10232c85 1px, transparent 1px) 0 -1px / 22px 22px,
     linear-gradient(90deg, #10232c85 1px, transparent 1px) 10px 0 / 22px 22px;
-  scrollbar-width: thin;
-  scrollbar-color: var(--halo-line) transparent;
 }
 .ac-empty {
   display: grid;
@@ -1068,8 +1063,6 @@ main[inert] .voice-stage #analysis-mode-banner {
   padding: 6px 17px 20px;
   overflow: hidden auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--halo-line) transparent;
 }
 .ac-shell .ac-stamp {
   display: flex;

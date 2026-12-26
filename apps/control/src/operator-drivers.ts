@@ -223,18 +223,13 @@ export function brainCapabilitiesFor(providerId: string, modelId: string): Brain
   };
 }
 
-/** An unused generation may change providers before its first task. Apply the same catalog
- * fallback in previews and on every send, including sends on a cached, already-bound thread. */
-export function brainEffortOverride(
-  selection: OperatorModelSelection,
-  override: string | undefined,
-  capabilities?: BrainCapabilities,
-) {
-  if (!override) return undefined;
-  const { effort } = capabilities ?? brainCapabilitiesFor(selection.instanceId, selection.model);
+/** `wanted` as the model can run it, or the model's own default where it does not offer that. */
+export function brainEffortFor(selection: OperatorModelSelection, wanted: string | undefined) {
+  if (!wanted) return undefined;
+  const { effort } = brainCapabilitiesFor(selection.instanceId, selection.model);
   if (!effort) return undefined;
   return runEffortSchema.parse(
-    resolveBrainEffort([{ id: effort.id, value: override }], effort).value,
+    resolveBrainEffort([{ id: effort.id, value: wanted }], effort).value,
   );
 }
 

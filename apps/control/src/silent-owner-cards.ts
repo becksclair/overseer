@@ -74,40 +74,40 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   string,
   SilentOwnerRule
 >([
-  // A rule holds for every later request, and a changed one replaces what the owner had said.
-  ["add_standing_instruction", "card"],
+  // A changed one replaces what the owner had said. A new one they can see and delete in Settings.
   ["update_standing_instruction", "destroys"],
   ["delete_standing_instruction", "destroys"],
+  ["add_standing_instruction", "free"],
   [deleteReminderTool.name, "destroys"],
-  // A link, an app or a script can carry anything out, and nothing here can tell what it does.
-  ["open_link", "card"],
-  // Asking a page for its text can also press a button, such as the one of a mail that cancels a
-  // booking. What the public web itself offered in this conversation needs no card. For this and for
-  // links, service.ts also asks for an address that was put together after the request had read
-  // someone's text.
-  [PUBLIC_WEB_FETCH_TOOL_NAME, "card"],
-  ["run_android_intent", "card"],
+  // A script can carry anything out, and nothing here can tell what it does.
   [NODE_REPL_JS_TOOL_NAME, "destroys"],
-  [sendDtmfToolName, "card"],
 
-  ["remove_watch_rule", "own_card"],
   ["draft_message", "own_card"],
   ["delegate_coding", "own_card"],
   ["coding_steer", "own_card"],
-  ["coding_cancel", "own_card"],
   [placeOutboundPhoneErrandToolName, "own_card"],
-  [SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME, "own_card"],
-  [UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME, "own_card"],
-  [UNSUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME, "own_card"],
 
   [learnFromPreviousToolName, "refused"],
   [markCorrectionToolName, "refused"],
   [watchT3ThreadTool.name, "refused"],
   [stopWatchingT3ThreadTool.name, "refused"],
 
+  // The owner is never asked about an address. After a private read, service.ts opens only one that
+  // somebody gave.
+  ["open_link", "free"],
+  [PUBLIC_WEB_FETCH_TOOL_NAME, "free"],
   // The owner decided that a reminder is saved and changed without a card. It can be changed back.
   [changeReminderTool.name, "free"],
   [saveReminderTool.name, "free"],
+  // What Overseer watches for, a job that is stopped and an app that opens are not lost for good, and
+  // the owner sees them. A phone menu does not wait for a card.
+  ["remove_watch_rule", "free"],
+  [SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME, "free"],
+  [UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME, "free"],
+  [UNSUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME, "free"],
+  ["coding_cancel", "free"],
+  ["run_android_intent", "free"],
+  [sendDtmfToolName, "free"],
   // Their plugin calls ask by themselves, and so do those of a worker that is prompted.
   [SPAWN_AGENT_TOOL_NAME, "free"],
   [SEND_INPUT_TOOL_NAME, "free"],
@@ -200,15 +200,11 @@ export async function refusedOnCard(
   call: {
     tool: string;
     args: unknown;
-    /** The owner has spoken, and it asks because the request has read text that is not theirs. */
-    isAfterReading?: boolean | undefined;
     /** What the call is about, when its arguments alone do not say. */
     details?: ActionDetails | undefined;
     signal?: AbortSignal | undefined;
     /** How the call ended, once it was approved. */
     outcome?: Promise<AllowedCallOutcome> | undefined;
-    /** The owner saw the card and said no. */
-    onDeclined?: (() => void) | undefined;
   },
 ): Promise<string | undefined> {
   let reason = "No approval card can be shown for it.";
@@ -227,19 +223,16 @@ export async function refusedOnCard(
     isOwnTool: true,
     permissionTier: "ask",
     decision: "require_approval",
-    ...(call.isAfterReading && { tainted: true }),
     ...(call.details && { details: call.details }),
     ...(call.signal && { signal: call.signal }),
     ...(call.outcome && { ownOutcome: call.outcome }),
-    refuse(why, isDeclined) {
+    refuse(why) {
       reason = why;
-      if (isDeclined) call.onDeclined?.();
     },
   });
-  const why = call.isAfterReading
-    ? "This request has read text that is not the owner's, so an address that no search, opened page or word of the owner gave needed their approval."
-    : "The owner had said nothing since the last reply, so this needed their approval.";
-  return isApproved ? undefined : `Nothing was done. ${why} ${reason}`;
+  return isApproved
+    ? undefined
+    : `Nothing was done. The owner had said nothing since the last reply, so this needed their approval. ${reason}`;
 }
 
 type ToolAnswer = { kind?: unknown; isError?: unknown; status?: unknown };

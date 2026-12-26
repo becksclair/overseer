@@ -38,6 +38,7 @@ import {
 import { refuseCancels, startBoundSession, t3Ledger } from "./test-support.ts";
 import { AcknowledgementFailed } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
+import { codingLane } from "./typed-work-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import { callOf, recordedSources, recordSources } from "./source-labels.ts";
 import { BRAIN_PROJECT_ID, brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
@@ -741,10 +742,16 @@ describe("sending work back to the operator", () => {
       brainSubagents.bind = (params) => bind((bound = params));
       const { runtime, voiceCall, close, inbox, openAiRealtime, session, types } = await voiceTask(
         operator,
-        { ledger, brainSubagents, isPhoneCallSession: () => phoneCall },
+        {
+          ledger,
+          brainSubagents,
+          codingWorkers: codingLane(ledger, []),
+          isPhoneCallSession: () => phoneCall,
+        },
         undefined,
         {
           actionApprovalCards: 1,
+          codingApprovalCards: 1,
           pluginApprovalCards: 1,
           ...(canShow && { messageApprovalCards: 1 }),
         },
@@ -958,21 +965,20 @@ describe("sending work back to the operator", () => {
           );
           expect(await asking).toBe(approves);
           if (!approves) {
-            const rule = runtime.watchRules.addRule({ name: "Synthetic watch", action: "badge" });
             const before = foreground;
             inbox.socket.send(
-              JSON.stringify(ownerTask("voice-1", session.connectionEpoch, "newer", "Remove it")),
+              JSON.stringify(ownerTask("voice-1", session.connectionEpoch, "newer", "Fix it")),
             );
             await until(() => foreground !== before);
-            const removing = foreground!.invoke(
-              "remove_watch_rule",
-              { ruleId: rule.id },
-              { toolCallId: "remove" },
+            const coding = foreground!.invoke(
+              "delegate_coding",
+              { task: "Fix the formatter" },
+              { toolCallId: "job", untrustedSources: ["gmail"] },
             );
-            expect((await card()).tool).toBe("remove_watch_rule");
+            expect((await card()).tool).toBe("delegate_coding");
             expect(await authorizePluginCall!(email)).toBeFalse();
             expect(refusal).toContain("already waiting");
-            void removing;
+            void coding;
             return;
           }
           expect(openAiRealtime.watched.at(-1)?.brief).toContain("The owner approved the card");

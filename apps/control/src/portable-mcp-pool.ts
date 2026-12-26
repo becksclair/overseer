@@ -381,7 +381,6 @@ export type PortableMcpCallAuthorization = ((invocation: {
   decision: PluginToolPermissionDecision;
   /** Only a follow-up needs approval for it. The owner's settings alone would not ask. */
   isCardForFollowUp?: boolean;
-  tainted?: boolean;
   /** The exact message this call would send, for the owner to read before approving. */
   message?: OutgoingMessage;
   /** Its attached files that the card can show. They are never part of what a model reads. */
@@ -395,11 +394,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * about, without the version of it. For the host to know a later try by, never for a model.
    */
   subject?: readonly unknown[];
-  /**
-   * Says why the answer is no, so the model can report it instead of guessing, and whether the owner
-   * gave it.
-   */
-  refuse?: (reason: string, isDeclined?: boolean) => void;
+  /** Says why the answer is no, so the model can report it instead of guessing. */
+  refuse?: (reason: string) => void;
   /** Says how it went with the owner. A call that needs no answer from them has nothing to say. */
   answered?: (answer: OwnerAnswer) => void;
   /** Says that no card was shown, because this is exactly what the owner had asked for. */

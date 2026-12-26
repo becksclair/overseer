@@ -288,6 +288,26 @@ test("when the model goes offline the owner can still inspect and stop an existi
   expect(local.outstanding()).toBe(false);
 });
 
+test("a stop after outside text waits for T3 like any other stop", async () => {
+  using local = fixture();
+  const lane = await local.lane();
+  const tools = lane.bind(local.scope(), () => true)!;
+  const { jobId } = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("task"),
+  )) as Started;
+  local.state.binding = undefined;
+  const stop = { ...call("stop"), untrustedSources: ["gmail"] };
+  expect(await tools.invoke("coding_cancel", { jobId }, stop)).toEqual({
+    kind: "result",
+    status: "stopping",
+  });
+  local.state.binding = workerBinding;
+  await lane.start();
+  expect(local.outstanding()).toBe(false);
+});
+
 test("a job runs under its own ids and only its session generation can reach it", async () => {
   using local = fixture();
   const lane = await local.lane();
@@ -388,7 +408,7 @@ test("coding work that the owner declined gets no other card until they say some
   using local = fixture();
   const progress = { run: 0, additions: 0 };
   const shown: boolean[] = [];
-  let answer: "declined" | "approved" | undefined = "declined";
+  let answer: "declined" | "approved" = "declined";
   const tools = (await local.lane()).bind(
     local.scope(),
     () => true,
@@ -415,14 +435,10 @@ test("coding work that the owner declined gets no other card until they say some
   expect(shown).toEqual([false, true]);
   expect(local.names()).toContain("launch");
 
-  // No card could be shown for a second job, so nothing says that they refused it.
-  progress.run += 1;
-  answer = undefined;
-  expect(await ask("call-4")).toMatchObject({
-    reason: expect.stringMatching(
-      /second one needs the owner's approval, and they were not asked/u,
-    ),
-  });
+  // Another job of the same request needs no card.
+  const other = tools.invoke("delegate_coding", { task: "Lint it" }, call("call-4"));
+  expect(await other).toMatchObject({ kind: "result" });
+  expect(shown).toEqual([false, true]);
 });
 
 test("only the stock job replays its unconfirmed send after a restart with the same binding", async () => {

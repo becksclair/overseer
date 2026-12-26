@@ -3200,64 +3200,6 @@ export class Ledger {
     });
   }
 
-  /**
-   * Run after legacy retirement, before dispatch recovery. The row is also the migration
-   * receipt, so later choices (including low) win forever. Preserve both the original settings
-   * snapshot and any thread's creation options, even for an already-used successor.
-   */
-  prepareBrainEfforts(): void {
-    this.transaction(() => {
-      this.database.exec(`
-        CREATE TABLE IF NOT EXISTS brain_generation_efforts (
-          session_id TEXT NOT NULL,
-          thread_generation INTEGER NOT NULL,
-          effort TEXT NOT NULL,
-          PRIMARY KEY (session_id, thread_generation),
-          FOREIGN KEY (session_id, thread_generation)
-            REFERENCES operator_thread_bindings (voice_session_id, thread_generation) ON DELETE CASCADE
-        ) STRICT;
-        INSERT INTO brain_generation_efforts (session_id, thread_generation, effort)
-        SELECT b.voice_session_id, b.thread_generation, 'high'
-        FROM operator_thread_bindings b
-        JOIN operator_thread_bindings legacy ON legacy.voice_session_id = b.voice_session_id
-          AND legacy.thread_generation = b.thread_generation - 1
-          AND legacy.driver = 't3' AND legacy.status = 'superseded'
-        WHERE b.driver = 'brain' AND b.status = 'active'
-          AND NOT EXISTS (SELECT 1 FROM deletion_operation_sessions s
-            JOIN deletion_operations o USING (deletion_operation_id)
-            WHERE s.session_id = b.voice_session_id AND o.state <> 'finalized')
-        ON CONFLICT (session_id, thread_generation) DO NOTHING;
-      `);
-    });
-  }
-
-  brainEffort(sessionId: string): string | undefined {
-    return this.database
-      .query<{ effort: string }, [string]>(`
-        SELECT e.effort FROM brain_generation_efforts e
-        JOIN operator_thread_bindings b ON b.voice_session_id = e.session_id
-          AND b.thread_generation = e.thread_generation
-        WHERE e.session_id = ? AND b.status = 'active' AND b.driver = 'brain'
-      `)
-      .get(sessionId)?.effort;
-  }
-
-  setBrainEffort(sessionId: string, generation: number, effort: string): void {
-    this.transaction(() => {
-      this.assertSessionLifecycleIdleInside(sessionId, "Changing effort");
-      const current = this.operatorGeneration(sessionId);
-      if (current?.driver !== "brain" || current.threadGeneration !== generation)
-        throw new Error("Session changed. Reopen the effort picker.");
-      this.database
-        .query(`
-        INSERT INTO brain_generation_efforts (session_id, thread_generation, effort)
-        VALUES (?, ?, ?)
-        ON CONFLICT (session_id, thread_generation) DO UPDATE SET effort = excluded.effort
-      `)
-        .run(sessionId, generation, effort);
-    });
-  }
-
   /** The session's current generation, whether or not its thread exists yet. */
   operatorGeneration(voiceSessionId: string): OperatorGeneration | undefined {
     const row = this.database

@@ -4191,7 +4191,11 @@ class OutsideText {
     this.current = request === undefined ? new Set() : this.of(request);
   }
 
-  /** What the owner adds to a running request is part of it, also if it goes on by itself later. */
+  /**
+   * What the owner adds to a running request is part of it, also if it goes on by itself later. A
+   * restart does not restore this. It needs none, because an addition names the request it goes on
+   * with.
+   */
   join(request: string) {
     for (const name of this.of(request)) this.current.add(name);
     this.#requests.set(request, this.current);
