@@ -165,8 +165,10 @@ if its window has the focus, nothing covers the chat, the screen is not locked, 
 the last minute, or on a call input or a word from the owner in the last five. When the app starts or
 its window gets the focus, it asks the computer for both, because neither needs anybody to be there.
 Input from before the app started does not count, because the screen may have been locked since. The
-app can also start behind the lock screen, as after an update. So the Mac app asks macOS at the start
-whether the screen is locked, and takes that as true until it is unlocked. If no app reports it, a judge compares the result with what was said
+app can also start behind the lock screen, as after an update. So the Mac app asks macOS after the
+start whether the screen is locked, and again each time it needs to know, until macOS says no or the
+owner unlocks it. It may have missed the unlock, and a Mac that slept without a lock screen counts as
+locked and reports none. Without an answer within five seconds the screen counts as not locked. If no app reports it, a judge compares the result with what was said
 on the call. A question is settled once they answer it on the call. If they only heard it, it still
 alerts them. The judge also says whether the result asks the owner something. It is not asked about a
 job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in

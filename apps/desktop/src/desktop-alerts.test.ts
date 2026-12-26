@@ -54,7 +54,7 @@ function setup(history: string[] = [], saved: Alert[] = []) {
     startDesktopAlerts({
       saved: { load: async () => saved, save: (alerts) => void (state.saved = alerts) },
       installationId: "mac",
-      presence: () => state.presence,
+      presence: async () => state.presence,
       request: async (path, init) => {
         requests.push(path);
         if (init) {
