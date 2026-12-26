@@ -2,17 +2,19 @@
  * What the voice promised on a call that lost its line, when the owner has asked for the same since.
  * With the real gateway, daemon runtime and ledger, and scripted models.
  */
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   createDecisionsClassifier,
   createPromiseJudge,
   createRuleChangeJudge,
   OpenAiLiveGateway,
 } from "@overseer/provider-openai";
+import type { StandingInstruction } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { enrollPhone, onCleanup, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { withoutCredentialsIn } from "./kept-for-owner.ts";
+import type { Ledger } from "./ledger.ts";
 import { append, excludeTask } from "./main-conversation-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, startTypedWork } from "./typed-work-fixture.ts";
@@ -45,12 +47,15 @@ async function droppedCall({
   judge = async () => true,
   said = HOTEL,
   reply = PROMISE,
+  before,
   ...options
 }: {
   judge?: () => Promise<boolean>;
   said?: string;
   reply?: string;
-} & Pick<OperatorRuntimeOptions, "judgeRuleChange"> = {}) {
+  /** Happens before anything is said. */
+  before?: (ledger: Ledger) => void;
+} & Pick<OperatorRuntimeOptions, "judgeRuleChange" | "isSessionExcludedFromHindsight"> = {}) {
   /** Names of the questions and the whole text that went out to a judge. */
   const judged: { names: string[]; text: string }[] = [];
   const decisions = {
@@ -111,6 +116,7 @@ async function droppedCall({
     });
   const connects = async () => expect((await call("POST", { sdp: "v=0\r\n" })).status).toBe(200);
   await connects();
+  before?.(work.ledger);
   const say = (role: "input" | "output", delta: string, start_ms: number) =>
     receive(
       JSON.stringify({
@@ -131,7 +137,7 @@ async function droppedCall({
   expect((await call("DELETE", { reason: "media-recovery" })).status).toBe(200);
   const waits = timers.mock.calls.filter(([, ms]) => ms === 60_000 || ms === LATE_MS);
   timers.mockRestore();
-  const before = judged.length;
+  const judgedBefore = judged.length;
   return {
     ...work,
     mac,
@@ -151,7 +157,7 @@ async function droppedCall({
     /** Whatever the gateway handed over so far was taken or turned down. */
     settled: () => Promise.all(handedOver),
     /** What went to a judge since the line dropped. */
-    judgedSince: () => judged.slice(before),
+    judgedSince: () => judged.slice(judgedBefore),
     reminders: () => work.ledger.reminders.scheduled().map(({ title }) => title),
     accepted: () =>
       work.ledger.replay(MAC, 0).events.filter(({ type }) => type === "TaskAccepted").length,
@@ -262,6 +268,7 @@ test("what is told of a promise has no credential in it", async () => {
   expect(on.requests[0]!.text).toContain(told.slice(1, -1));
 });
 
+const CORRECTION = "I named the wrong coffee. What I want is the Marlin, not the Heron.";
 const ofCoffee = (name: string) => `When you order coffee, order the ${name}.`;
 
 test.each(["add", "update"] as const)(
@@ -336,7 +343,7 @@ test.each([
   "a correction that is kept late, after the owner changed %s in Settings, leaves the %s",
   async (changed, coffee, judgeRuleChange) => {
     const on = await droppedCall({
-      said: "I named the wrong coffee. What I want is the Marlin, not the Heron.",
+      said: CORRECTION,
       reply: "I'll change that to the Marlin.",
       judgeRuleChange,
     });
@@ -367,6 +374,107 @@ test.each([
     expect(store.list()[0]).toMatchObject({ text: ofCoffee(coffee) });
   },
 );
+
+/**
+ * No model may read this call. The owner corrects a rule on it, the line drops, and then they set
+ * that rule to the Finch in Settings.
+ */
+async function correctedInPrivate(how: "withheld" | "excluded") {
+  const judged: string[] = [];
+  const on = await droppedCall({
+    said: CORRECTION,
+    reply: "I'll change that to the Marlin.",
+    judgeRuleChange: async (input) => void judged.push(JSON.stringify(input.dialogue)),
+    // Outside the main conversation, only that check knows of it.
+    ...(how === "excluded" && { isSessionExcludedFromHindsight: (id: string) => id === MAC }),
+    before: ({ conversation }) =>
+      how === "excluded" ? conversation.leave(MAC) : conversation.withhold(MAC),
+  });
+  const store = on.ledger.standingInstructions;
+  store.change({ action: "add", text: ofCoffee("Heron") }, "assistant");
+  store.change({ ...store.list()[0]!, action: "update", text: ofCoffee("Finch") }, "owner");
+  const [{ id, revision, updatedAt }] = store.list() as [StandingInstruction];
+  await until(() => Date.now() > Date.parse(updatedAt));
+  return {
+    ...on,
+    judged,
+    rule: () => store.list()[0]!.text,
+    /** What the Brain does with the next request. */
+    triesMarlin: (...before: Call[]) =>
+      on.follow([
+        ...before,
+        ["list_standing_instructions"],
+        ["update_standing_instruction", { id, revision, text: ofCoffee("Marlin") }],
+        { says: "That is how it stands." },
+      ]),
+  };
+}
+
+describe.each(["withheld", "excluded"] as const)("on a call that is %s", (how) => {
+  test("a correction that is kept late does not go over a later change in Settings", async () => {
+    const on = await correctedInPrivate(how);
+    on.triesMarlin();
+    on.giveUp();
+    await until(() => on.done(MAC) === 1);
+    expect(on.rule()).toBe(ofCoffee("Finch"));
+    expect(on.requests.at(-1)!.text).toContain("by hand in Settings");
+    expect(on.judged).toEqual([]);
+  });
+
+  test("nor does it as an addition to work asked for since", async () => {
+    const on = await correctedInPrivate(how);
+    // Its first call is not started, because it has not read the addition yet.
+    on.triesMarlin(["list_standing_instructions"]);
+    await on.comesBack();
+    const finish = on.keepBusy();
+    const call = { voiceSessionId: MAC, providerSessionId: "live-2" };
+    const working = on.runtime.handleOpenAiFunctionCall({
+      ...call,
+      name: "delegate_to_operator",
+      providerCallId: "ferns",
+      instruction: "Water the ferns.",
+    });
+    await until(() => on.requests.length === 1);
+    await on.runtime.handleOpenAiFunctionCall({
+      ...call,
+      name: "steer_operator",
+      providerCallId: "coffee",
+      instruction: CORRECTION,
+      promised: [{ reply: "I'll change that.", at: Date.now() - 60_000, isDropped: true }],
+    });
+    finish();
+    await working;
+    await until(() => on.done(MAC) === 1);
+    expect(on.rule()).toBe(ofCoffee("Finch"));
+    expect(on.requests.at(-1)!.text).toContain("by hand in Settings");
+    expect(on.judged).toEqual([]);
+  });
+
+  test("what the owner asks for after that change is saved", async () => {
+    const on = await correctedInPrivate(how);
+    on.triesMarlin();
+    on.typeHere("Make it the Marlin after all.");
+    await until(() => on.done(MAC) === 1);
+    expect(on.rule()).toBe(ofCoffee("Marlin"));
+  });
+});
+
+test("with something else said since, the judge learns of the change but not of the call", async () => {
+  const on = await correctedInPrivate("withheld");
+  on.follow([{ says: "Morning." }]);
+  on.type("Good morning.");
+  await until(() => on.done(PHONE) === 1);
+  on.triesMarlin();
+  on.giveUp();
+  await until(() => on.done(MAC) === 1);
+  expect(on.judged).toHaveLength(1);
+  expect(JSON.parse(on.judged[0]!)).toEqual([
+    { role: "settings", action: "update" },
+    { role: "user", text: "Good morning." },
+    { role: "assistant", text: "Morning." },
+  ]);
+  expect(on.rule()).toBe(ofCoffee("Finch"));
+});
 
 /** The minute is over and the promise is being judged as the call comes back on a new connection. */
 async function backWhileJudged() {

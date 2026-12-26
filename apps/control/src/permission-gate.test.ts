@@ -985,7 +985,7 @@ test("one request can change multiple standing rules without accepting unseen Se
   const desktop = await gate.connect("rule-batch");
   const tools = gate.tools(await desktop.begin("rules-batch"));
   const store = gate.ledger.standingInstructions;
-  const seed = store.change({ action: "add", text: "Use metric." }, "owner").instructions[0]!;
+  const seed = store.change({ action: "add", text: "Use metric." }, "assistant").instructions[0]!;
   const add = (text: string) => invoke(tools, "add_standing_instruction", { text });
   await invoke(tools, "list_standing_instructions", {});
   expect(await add("Keep updates short.")).toMatchObject({ saved: true });
@@ -1059,11 +1059,8 @@ test("standing rules reconcile against a fresh list and notify open clients with
   const concurrent = gate.tools(scope);
   await invoke(concurrent, list, {});
   expect(await invoke(next, name, { text: "Use Celsius." })).toMatchObject({ saved: true });
-  const edit = {
-    id: change.id,
-    revision: 2,
-    text: "Give quick updates in one sentence, using Fahrenheit.",
-  };
+  const { id } = gate.ledger.standingInstructions.list().find((rule) => rule.id !== change.id)!;
+  const edit = { id, revision: 1, text: "Use Fahrenheit." };
   expect(await invoke(concurrent, "update_standing_instruction", edit)).toMatchObject({
     kind: "denied",
     reason: expect.stringContaining("list_standing_instructions"),

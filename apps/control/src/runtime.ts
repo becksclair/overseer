@@ -557,6 +557,8 @@ type ActiveTask = TaskDispatch & {
   };
   /** What the text that came with it draws on, such as a file or a sign. It read none of it. */
   givenSources?: Sources;
+  /** When the owner said the oldest words in it that the voice had promised to see to. */
+  promisedAt?: number;
   /** How many of its tool calls are under way. */
   openToolCalls?: number;
   /** How many of them have been under way for so long that no answer is about to come. */
@@ -1640,6 +1642,11 @@ const afterHidden = (tail: TaskSteerTranscriptTail | undefined) =>
  */
 function noteGiven(task: ActiveTask, ...sources: Sources[]) {
   task.givenSources = joinSources([task.givenSources ?? [], ...sources.map(withoutOwn)]);
+}
+
+/** Notes since when the owner has waited for what the voice had promised them. */
+function notePromised(task: ActiveTask, promised: FunctionCall["promised"]) {
+  for (const { at } of promised ?? []) task.promisedAt = Math.min(task.promisedAt ?? at, at);
 }
 
 /** The same for what is added to a prompt. Only a part that counts as outside text matters. */
@@ -6656,6 +6663,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!claimed) return;
     // A Cancel that could not be saved as its end still means that it is never sent.
     claimed.cancelledBy = ledger.cancelRequestOf(claimed.sessionId, claimed.taskId);
+    notePromised(claimed, promised);
     slot.claim(claimed);
     options.workGraph?.markDirty(claimed.sessionId);
     const callWeather =
@@ -6925,6 +6933,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         isOwnerSilent: claimed.isOwnerSilent === true,
                       }),
                       givenSources: () => claimed.givenSources ?? [],
+                      promisedAt: () => claimed.promisedAt,
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
@@ -15029,6 +15038,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const task = slot.task;
       if (!task || task.state !== "active" || task.sessionId !== call.voiceSessionId)
         throw new Error("No matching active task to steer");
+      notePromised(task, call.promised);
       // What she says while the operator waits on a question is her answer to it.
       const waiting = externalPhoneSession ? undefined : openQuestion(task);
       // After the hang-up nobody can ask again, so the work gets them with what is known of them.

@@ -177,7 +177,7 @@ test("the owner's word lets it run", async () => {
 test("deleting a standing instruction needs a card that says which", async () => {
   await using at = await owner("desktop");
   const { standingInstructions } = at.ledger;
-  standingInstructions.change({ action: "add", text: "Greet me in Spanish" }, "owner");
+  standingInstructions.change({ action: "add", text: "Greet me in Spanish" }, "assistant");
   const { id, revision } = standingInstructions.list()[0]!;
   const call = at.invoke("delete_standing_instruction", { id, revision });
   const card = await at.card();
@@ -208,7 +208,7 @@ test.each([true, false])(
   async (isTheirs) => {
     await using at = await owner("desktop", false, { judgeRuleChange: async () => isTheirs });
     const { standingInstructions } = at.ledger;
-    standingInstructions.change({ action: "add", text: "Greet me in Spanish" }, "owner");
+    standingInstructions.change({ action: "add", text: "Greet me in Spanish" }, "assistant");
     const { id, revision } = standingInstructions.list()[0]!;
     const call = at.invoke("delete_standing_instruction", { id, revision }, ["background"]);
     if (isTheirs) at.answer(await at.card(), "deny");
