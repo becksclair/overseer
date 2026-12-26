@@ -104,6 +104,7 @@ import type {
   PreCallRawHit,
   PreCallResearchSources,
 } from "./precall-research.ts";
+import { TWO_PART_PUBLIC_SUFFIXES } from "./public-suffixes.ts";
 import { checkExfiltrationRisk, PUBLIC_WEB_SEARCH_TOOL_NAME } from "./public-web-verify.ts";
 
 export const placeOutboundPhoneErrandToolName = "place_outbound_phone_errand" as const;
@@ -882,28 +883,6 @@ const TRUSTED_PHONE_NUMBER_SOURCES: ReadonlySet<OutboundResearchSourceId> = new 
 const TRUSTED_ORDER_DETAILS_SOURCES: ReadonlySet<OutboundResearchSourceId> = new Set([
   "hindsight",
   "obsidian",
-]);
-
-const TWO_PART_PUBLIC_SUFFIXES = new Set([
-  "co.uk",
-  "org.uk",
-  "ac.uk",
-  "gov.uk",
-  "com.es",
-  "nom.es",
-  "org.es",
-  "gob.es",
-  "com.au",
-  "net.au",
-  "org.au",
-  "co.nz",
-  "co.jp",
-  "com.br",
-  "com.mx",
-  "com.ar",
-  "com.co",
-  "co.za",
-  "co.in",
 ]);
 
 function extractIndependentWebDomain(rawUrl: string | undefined): string | undefined {
