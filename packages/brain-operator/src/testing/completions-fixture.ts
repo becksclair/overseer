@@ -107,12 +107,15 @@ export function startCompletionsFixture() {
       });
       // Recorded first, so a refused or redirected request still shows what it asked for.
       const response = inspect?.(messages, body.tools ?? []);
+      const { promise: released } = held ?? {};
+      // A held answer waits, with nothing sent, until it is released or the fixture stops. So does
+      // a refusal, or what the test does meanwhile would race with what follows it.
+      if (response || redirectTo || failure) await released;
       if (response) return response;
       if (redirectTo) return Response.redirect(redirectTo, 307);
       if (failure) return new Response(failure.body, { status: failure.status });
       started.shift()?.();
-      // A held answer waits, with nothing sent, until it is released or the fixture stops.
-      if (held) await held.promise;
+      await released;
       const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
       const { usage, finishReason, toolCall, toolCallId = "call_fixture" } = ending;
       const call = toolCall && {
