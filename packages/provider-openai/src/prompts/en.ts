@@ -228,6 +228,8 @@ export type OpenAiLivePrompts = {
   readonly contextSnapshotHeader: string;
   readonly waitingState: Readonly<Record<WaitingStatus, string>>;
   readonly offerUnclear: string;
+  /** A stop that may have been the answer to something private. */
+  readonly cancelUnclear: string;
   readonly acknowledged: Readonly<Record<AcknowledgedStatus, string>>;
   readonly notWork: string;
   /** Goes with `notWork`. `leftOut` did not fit. */
@@ -565,6 +567,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   },
   offerUnclear:
     "She hasn't given a clear yes to holding the request for later. Nothing was set aside. Ask once for clarification.",
+  cancelUnclear:
+    "Her words can mean that the work she asked for should stop, but they can also be the answer to something else you said to her before. Nobody can tell which, so nothing was stopped and the work stands as it was. If she may have meant the work, ask her whether she wants it stopped.",
   acknowledged: {
     steered: "Her addition was passed on to the running work.",
     steer_refused:
@@ -694,7 +698,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     answerRefused:
       "Her answer did not get through. Tell her so in a few words and ask the question again.",
     answerUnclear:
-      "The running work still waits for her answer to its question. You had just asked her something else, so nobody can tell which of the two she meant, and her words were not passed on. Ask her the work's question again.",
+      "The running work still waits for her answer to its question. Her words can also be the answer to something else you said to her before, so nobody can tell which of the two she meant, and they were not passed on. Ask her the work's question again.",
     retrying:
       "The first try at this did not finish, so it is being tried again. There is no result yet. Say so only if she asks how it is going.",
     finishing:

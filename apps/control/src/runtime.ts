@@ -1050,6 +1050,8 @@ export type OperatorRuntimeOptions = Omit<
     forgetConversation?(voiceSessionId: string): void;
     waitForTurnEligibility?(call: CallIdentity, signal: AbortSignal): Promise<void>;
     setOwnerBriefingCoverage?(call: CallIdentity, areas: readonly OwnerBriefingArea[]): void;
+    /** Whether words that say nothing else may answer what the voice said in private. */
+    isAfterHiddenReply?(voiceSessionId: string): boolean;
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
       volatile?: boolean;
@@ -9207,6 +9209,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       decide,
       holdTask,
+      isAfterHiddenReply: (sessionId) =>
+        sessionTrustTier(sessionId) === "owner" &&
+        options.openAiRealtime?.isAfterHiddenReply?.(sessionId) === true,
       onSession: (session) => {
         // A request may be waiting for this owner.
         drainSoon();
@@ -13321,6 +13326,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       /** She said something here that stays with the call. */
       isNotShown?: boolean;
       afterHiddenQuestion?: true;
+      hiddenBefore?: { role: "user" | "assistant"; startMs: number };
       sources?: Sources;
     },
     optionsOverride?: {
@@ -13387,7 +13393,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         payload: {
           turnId,
           text,
-          ...(turn.afterHiddenQuestion && { afterHiddenQuestion: true }),
+          ...(turn.afterHiddenQuestion && {
+            afterHiddenQuestion: true,
+            ...(turn.hiddenBefore && {
+              hiddenBefore: voiceTurnId(
+                turn.providerSessionId,
+                turn.hiddenBefore.role,
+                turn.hiddenBefore.startMs,
+              ),
+            }),
+          }),
         },
       });
       // An excluded turn is never read again, unless it turns out not to be about the screen.
@@ -13410,6 +13425,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     visual?: boolean;
     analysis?: boolean;
     afterHiddenQuestion?: true;
+    hiddenBefore?: { role: "user" | "assistant"; startMs: number };
     sources?: Sources;
   }): Promise<void> => {
     if (turn.analysis) return Promise.resolve();
@@ -14222,6 +14238,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       analysis?: boolean;
       isNotShown?: boolean;
       afterHiddenQuestion?: true;
+      hiddenBefore?: { role: "user" | "assistant"; startMs: number };
       sources?: Sources;
     }) {
       const connection = openAiConnections.get(turn.voiceSessionId);

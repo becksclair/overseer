@@ -703,7 +703,13 @@ describe("SQLite ledger", () => {
       operatorBinding("session-1", "opencode-hidden-question"),
     );
     let turns = 0;
-    const said = (role: "user" | "assistant", text: string, afterHiddenQuestion?: true) =>
+    /** `hiddenBefore` is the number of the turn that came first after what she said in private. */
+    const said = (
+      role: "user" | "assistant",
+      text: string,
+      afterHiddenQuestion?: true,
+      hiddenBefore?: number,
+    ) =>
       ledger.appendEvent("session-1", epoch, {
         eventId: `turn-${(turns += 1)}`,
         source: "openai",
@@ -713,6 +719,7 @@ describe("SQLite ledger", () => {
           turnId: `turn-${turns}`,
           text,
           ...(afterHiddenQuestion && { afterHiddenQuestion }),
+          ...(hiddenBefore && { hiddenBefore: `turn-${hiddenBefore}` }),
         },
       });
     const commit = (id: string, options = {}) => {
@@ -742,7 +749,7 @@ describe("SQLite ledger", () => {
 
     said("assistant", "Shall I send Nora that you are coming on Friday?");
     said("user", "Hm, one moment.", true);
-    said("user", "Yes, please.", true);
+    said("user", "Yes, please.", true, 2);
     const asked = [OPEN, LINE, "user: Hm, one moment.", "user: Yes, please."];
     const first = commit("first", { afterHiddenQuestion: true });
     expect(lines(first.transcriptTail)).toEqual(asked);
@@ -771,6 +778,20 @@ describe("SQLite ledger", () => {
     expect(items).toHaveLength(12);
     expect(items.at(-2)!.text).toBe(HIDDEN_QUESTION);
     expect(metrics.truncatedItems).toBe(4);
+
+    // Said before all that fits, it is left out like the rest from then, and never put later. A
+    // place that nobody knows leaves it with the words.
+    said("user", "And one more.", true, 2);
+    said("user", "And the last.", true, 99);
+    const late = lines(commit("late").transcriptTail);
+    expect(late.slice(-5)).toEqual([
+      LINE,
+      "user: And that too.",
+      "user: And one more.",
+      LINE,
+      "user: And the last.",
+    ]);
+    expect(late.filter((line) => line === LINE)).toHaveLength(2);
     ledger.close();
   });
 

@@ -34,8 +34,11 @@ async function conversation(persona?: string) {
       ...SETTINGS,
       persona_id: persona,
     });
+  let isAfterHiddenReply = false;
   const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
-    openAiRealtime: new FakePhoneRealtime(),
+    openAiRealtime: Object.assign(new FakePhoneRealtime(), {
+      isAfterHiddenReply: (sessionId: string) => sessionId === SESSION && isAfterHiddenReply,
+    }),
   });
   const type = persona ? "resume" : "start";
   const owner = await connect(runtime.port!, SESSION, { type, owner: "desktop" });
@@ -72,6 +75,8 @@ async function conversation(persona?: string) {
         sources: [],
         ...of,
       }),
+    /** The voice says something private, or asks something that everybody is shown. */
+    saysInPrivate: (is: boolean) => (isAfterHiddenReply = is),
     types(words: string) {
       owner.send(task(SESSION, owner.epoch, `typed-${asked}`, words));
       return told(words);
@@ -120,6 +125,42 @@ test("the operator learns that a yes may be to a question it is not shown", asyn
   expect(places).not.toContain(-1);
   expect(places).toEqual(places.toSorted((a, b) => a - b));
   expect(await talk.says("Book the ferry")).not.toContain(AFTER_HIDDEN_QUESTION);
+});
+
+test("the operator is shown where the voice said something private, however long ago", async () => {
+  await using talk = await conversation();
+  talk.turn("user", "Do you like the colour?", 300, { afterHiddenQuestion: true });
+  talk.turn("assistant", "I do. Shall I delete the old shopping list?", 400);
+  talk.turn("user", "Yes, please.", 500, {
+    afterHiddenQuestion: true,
+    hiddenBefore: { role: "user", startMs: 300 },
+  });
+  // Known by now to be to what the voice asked last.
+  expect(await talk.says("Yes, please.")).not.toContain(AFTER_HIDDEN_QUESTION);
+  const sent = talk.fixture.requests.at(-1)!.userBlocks.join();
+  expect(sent.split(HIDDEN_QUESTION)).toHaveLength(2);
+  expect(sent.indexOf(HIDDEN_QUESTION)).toBeLessThan(sent.indexOf("Do you like the colour?"));
+});
+
+test("a yes typed during the call comes with what was said there, if part of it was private", async () => {
+  await using talk = await conversation();
+  talk.turn("assistant", "Shall I send Nora that you are coming on Friday?", 100);
+  talk.turn("user", "What does that say?", 200, { visual: true });
+  const typed = async (words: string) => {
+    const known = await talk.types(words);
+    const { userBlocks } = talk.fixture.requests.findLast(
+      ({ lastUserText }) => lastUserText === words,
+    )!;
+    return { known, said: userBlocks.join() };
+  };
+  const plain = await typed("Book the ferry");
+  expect(plain.known).not.toContain(AFTER_HIDDEN_QUESTION);
+  expect(plain.said).not.toContain("Shall I send Nora");
+  talk.saysInPrivate(true);
+  const { known, said } = await typed("Yes, please");
+  expect(known).toEndWith(AFTER_HIDDEN_QUESTION);
+  expect(said).toContain("Shall I send Nora");
+  expect(said).not.toContain("What does that say?");
 });
 
 test.each(["kate-public", "marta-public"])(

@@ -121,6 +121,12 @@ export type TurnIntentRequest = {
   /** Something stops messages from going out now. Called when this turn asks for one to be sent. */
   onSendsMessage?: () => void;
   /**
+   * The assistant has said something that is not in `dialogue`, right before the words in `before` or
+   * else the last turn. `onAnswersTo` is called if that turn is known to be about something else: its
+   * own words say what, or the assistant has asked it since.
+   */
+  hiddenReply?: { before?: string; onAnswersTo: (what: "itself" | "asked_since") => void };
+  /**
    * Analysis Mode, the assistant's private diagnostic mode. `available` lets the turn ask to enter
    * it. `active` judges a turn spoken inside it, and `recall` a turn right after it that may ask
    * for the findings it kept.
@@ -144,6 +150,8 @@ export type TurnAnswer = {
   operatesScreen?: { choice: string; confidence: number };
   /** Which of several things on show the turn is about, where it was asked. */
   shown?: { choice: string; confidence: number };
+  /** What shows what the turn is about, where some of what was said before is private. */
+  answersTo?: { choice: string; confidence: number };
   /** What the turn calls off, if anything. */
   calledOff?: { choice: string; confidence: number };
 };
@@ -174,6 +182,36 @@ const SENDS_MESSAGE: Question = {
   ],
 };
 const SENDS_MESSAGE_MIN_CONFIDENCE = 0.75;
+
+/**
+ * Asked beside the intent when the assistant has said something that the judge is not shown. A bare
+ * yes or no can be the answer to that, and must not count as one to anything else. `before` is what
+ * was said next.
+ */
+const ANSWERS_TO = (before?: string): Question => ({
+  name: "answers_to",
+  instructions: `The assistant has said something private to the user that you are not shown, and it may have been a question. It came right before ${
+    before === undefined ? "the user's last turn" : JSON.stringify(before)
+  }. What shows what the user's last turn is about?`,
+  choices: [
+    {
+      value: "itself",
+      description:
+        "The turn itself. Its own words name what is asked for, agreed to, refused or stopped, or it tells the assistant to stop talking or working",
+    },
+    {
+      value: "asked_since",
+      description:
+        "Something you are shown that the assistant asked, offered or put to the user for a decision after the private words, and that the turn answers",
+    },
+    {
+      value: "unknown",
+      description:
+        "Neither. The turn only agrees, refuses, thanks, points back or picks something, and may answer the private words. Also when what it could answer was said before them",
+    },
+  ],
+});
+const ANSWERS_TO_MIN_CONFIDENCE = 0.75;
 
 /**
  * Asked beside the intent. Calling off a reminder sounds like calling off the work that runs, so as
@@ -649,6 +687,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       desktopPhrases,
       onDesktopPhrase,
       onSendsMessage,
+      hiddenReply,
       onLookupMode,
       signal,
       onAnswer,
@@ -1108,11 +1147,18 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(askScreen ? [NEEDS_SCREEN] : []),
           ...(askScreen && desktopMode ? [OPERATES_SCREEN] : []),
           ...(askShown ? [SHOWN(askShown)] : []),
+          ...(hiddenReply ? [ANSWERS_TO(hiddenReply.before)] : []),
           CALLED_OFF,
         ],
         signal,
       );
       const calledOff = additional.pop();
+      const answersTo = hiddenReply && additional.pop();
+      if (
+        (answersTo?.choice === "itself" || answersTo?.choice === "asked_since") &&
+        answersTo.confidence >= ANSWERS_TO_MIN_CONFIDENCE
+      )
+        hiddenReply?.onAnswersTo(answersTo.choice);
       const shown = askShown ? additional.pop() : undefined;
       const operatesScreen = askScreen && desktopMode ? additional.pop() : undefined;
       const needsScreen = askScreen ? additional.pop() : undefined;
@@ -1137,6 +1183,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(needsScreen && { needsScreen: verdictOf(needsScreen) }),
           ...(operatesScreen && { operatesScreen: verdictOf(operatesScreen) }),
           ...(shown && { shown: verdictOf(shown) }),
+          ...(answersTo && { answersTo: verdictOf(answersTo) }),
           ...(calledOff && { calledOff: verdictOf(calledOff) }),
         },
       );

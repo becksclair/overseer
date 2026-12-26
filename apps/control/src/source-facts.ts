@@ -126,9 +126,9 @@ export const HEARD =
   "The owner said this on a call and speech recognition wrote it down, so a name in it is spelled by its sound. A spelling that they typed, or that a contact, chat or note has, is how it is written. Whoever later reads what you save or send can tell that a name was only heard if the text says so.";
 /** For what is added to a request that already said the rest. */
 export const HEARD_TOO = "This was said on the call too.";
-/** Goes with words that may answer a question which stays with the voice. */
+/** Goes with words that may answer something which stays with the voice. */
 export const AFTER_HIDDEN_QUESTION =
-  "Right before the owner said this, the voice assistant had asked them something private that is not passed on, so these words can be the answer to that. They are no consent to anything that was proposed or is still open. If something needs the owner's consent, ask them for it again and name what it is for.";
+  "On the call, the voice assistant had said something private to the owner before this. It is not passed on, and it may have been a question. If these words name what they are about, they mean that. If they only agree or refuse, they can be the answer to what was private, so they are no consent to anything that was proposed or is still open. If something needs the owner's consent then, ask them for it again and name what it is for.";
 /** The same where others may be listening. It does not say where the owner keeps names. */
 export const HEARD_IN_PUBLIC =
   "This was said on a call and speech recognition wrote it down, so a name in it is spelled by its sound. Whoever later reads what you save can tell that a name was only heard if the text says so.";

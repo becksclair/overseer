@@ -263,6 +263,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   },
   offerUnclear:
     "No ha dado un sí claro a guardar la petición para más tarde. No se ha reservado nada. Pide una aclaración una vez.",
+  cancelUnclear:
+    "Sus palabras pueden significar que quiere parar el trabajo que pidió, pero también pueden responder a otra cosa que le dijiste antes. Nadie puede saber cuál de las dos, así que no se ha parado nada y el trabajo sigue como estaba. Si puede que se refiriera al trabajo, pregúntale si quiere que se pare.",
   acknowledged: {
     steered: "Su añadido se ha pasado al trabajo en curso.",
     steer_refused:
@@ -396,7 +398,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     answerRefused:
       "Su respuesta no ha llegado. Díselo en pocas palabras y vuelve a hacerle la pregunta.",
     answerUnclear:
-      "El trabajo en curso sigue esperando que ella responda a su pregunta. Acababas de preguntarle otra cosa, así que nadie puede saber a cuál de las dos respondía, y sus palabras no se han pasado. Vuelve a hacerle la pregunta del trabajo.",
+      "El trabajo en curso sigue esperando que ella responda a su pregunta. Sus palabras también pueden responder a otra cosa que le dijiste antes, así que nadie puede saber a cuál de las dos respondía, y no se han pasado. Vuelve a hacerle la pregunta del trabajo.",
     retrying:
       "El primer intento no terminó, así que se está reintentando. Todavía no hay resultado. Dilo solo si pregunta cómo va.",
     finishing:

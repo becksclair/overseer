@@ -795,6 +795,8 @@ export type ControlServiceOptions = {
   decide?: CommandHandler;
   /** The events that hold a request the owner typed for its turn, or undefined to run it now. */
   holdTask?: (command: CommandEnvelope) => readonly EventDraft[] | undefined;
+  /** Whether a call is up in which the voice said something that nobody else is shown. */
+  isAfterHiddenReply?: (sessionId: string) => boolean;
   /** The owner had this conversation open in front of them, up to this event. */
   onSeen?: (sessionId: string, throughSequence: number) => void;
   /** Shows the owner files in this conversation, on the device they use for it. */
@@ -6962,7 +6964,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             publish,
             undefined,
             data.clientId,
-            held && { queued: true, needsOwner: true },
+            {
+              ...(held && { queued: true, needsOwner: true }),
+              afterHiddenQuestion: options.isAfterHiddenReply?.(command.sessionId),
+            },
           );
           socket.send(
             JSON.stringify({

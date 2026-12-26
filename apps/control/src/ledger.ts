@@ -2975,13 +2975,15 @@ export class Ledger {
 
   /** Whether an event with this id is already recorded (event ids are globally unique). */
   hasEvent(eventId: string): boolean {
-    return (
-      this.database
-        .query<{ found: number }, [string]>(
-          "SELECT 1 AS found FROM session_events WHERE event_id = ?",
-        )
-        .get(eventId) !== null
-    );
+    return this.sequenceOf(eventId) !== undefined;
+  }
+
+  private sequenceOf(eventId: string): number | undefined {
+    return this.database
+      .query<{ sequence: number }, [string]>(
+        "SELECT sequence FROM session_events WHERE event_id = ?",
+      )
+      .get(eventId)?.sequence;
   }
 
   /** Update a recorded event's ingestion policy once async routing settles visual vs non-visual. */
@@ -4685,7 +4687,9 @@ export class Ledger {
       }
       const transcriptTail = transcriptTailOf
         ? this.storedTail(transcriptTailOf)?.stored
-        : command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
+        : command.type === "TaskSteer" &&
+            // What was typed says nothing of the call, and here it may only make sense with it.
+            (command.payload.includeTranscriptTail === true || afterHiddenQuestion)
           ? this.pickTaskSteerTranscriptTailInside(
               command.sessionId,
               commandSession.last_event_sequence,
@@ -7938,18 +7942,24 @@ export class Ledger {
     const hidden = new Set(
       turns.filter(({ eventId }) => isHiddenReply(this.database, sessionId, eventId, callId)),
     );
-    const isAfterHidden = (event: Turn | undefined) =>
-      event?.type === "UserTurnFinal" && event.payload.afterHiddenQuestion === true;
-    // Without the line, words that answer such a question read like the answer to the one before.
-    const lines = turns.flatMap((event, index) => {
+    // Without the line, words that answer such a question read like the answer to the one before. It
+    // stands where the reply was, once for all their turns since.
+    const isAfterHidden = new Set(
+      turns.flatMap((event) => {
+        if (event.type !== "UserTurnFinal" || !event.payload.afterHiddenQuestion) return [];
+        const { hiddenBefore } = event.payload;
+        const next = hiddenBefore === undefined ? undefined : this.sequenceOf(hiddenBefore);
+        return (next !== undefined && turns.findLast(({ sequence }) => sequence >= next)) || event;
+      }),
+    );
+    const lines = turns.flatMap((event) => {
       const isUser = event.type === "UserTurnFinal";
       const line = {
         event: hidden.has(event) ? undefined : event,
         role: isUser ? ("user" as const) : ("assistant" as const),
         text: hidden.has(event) ? REPLY_NOT_SHOWN : event.payload.text,
       };
-      // Asked once, however many of their turns follow it.
-      return isAfterHidden(event) && !isAfterHidden(turns[index + 1])
+      return isAfterHidden.has(event)
         ? [line, { event: undefined, role: "assistant" as const, text: HIDDEN_QUESTION }]
         : [line];
     });
