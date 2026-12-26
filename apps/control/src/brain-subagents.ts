@@ -73,6 +73,7 @@ import {
 } from "./worker-profiles.ts";
 import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
+  draftText,
   forLaterReader,
   WORKER_REPORT_RULE,
   WorkerResultFeed,
@@ -456,6 +457,8 @@ type LiveSubagent = {
   operator: OperatorContract;
   pluginRuntime?: PluginSubagentRuntime;
   currentAuthorize?: PortableMcpCallAuthorization;
+  /** The checks that may open a card, including those now on screen. */
+  checking: number;
   /** Its calls that are waiting for the owner to answer an approval card. */
   awaitingApproval: Set<Parameters<PortableMcpCallAuthorization>[0]>;
   activeRun?: Promise<void>;
@@ -598,13 +601,16 @@ function authorizeWorker(
     if (!delegate) return invocation.decision === "allow";
     if (!worker || invocation.decision === "allow") return delegate(invocation);
     const onCard = () => {
+      invocation.onCard?.();
       worker.awaitingApproval.add(invocation);
       onWaiting();
     };
+    worker.checking++;
     try {
       return await delegate({ ...invocation, onCard });
     } finally {
-      worker.awaitingApproval.delete(invocation);
+      worker.checking--;
+      if (worker.awaitingApproval.delete(invocation)) onWaiting();
     }
   };
   return Object.assign(authorize, {
@@ -1013,13 +1019,17 @@ export class BrainSubagentCoordinator {
         ? undefined
         : this.#options.ownerCardNews?.(record.voiceSessionId, record.threadGeneration);
     news?.accepted(callId);
+    const drafts = this.pendingDrafts(record.agentId);
     return {
       ...summarizeAgent(record, result),
       ...(record.agentType === "plugin" && {
         // In words, because a worker's own text can call a draft "awaiting approval".
         approvalCard: this.#live.get(record.agentId)?.awaitingApproval.size
           ? "This worker has an approval card waiting for the owner's answer. It is on their screen whenever they are in the app. On a call the voice assistant is given it as well and learns of their answer at once, so an answer to another question need not bring it up again."
-          : "This worker has no card waiting for the owner. Saving a draft does not show it to them.",
+          : this.#live.get(record.agentId)?.checking
+            ? "This worker has no card waiting for the owner."
+            : null,
+        ...(drafts?.length && { messageDrafts: drafts.map(draftText) }),
       }),
       ...(news && { ownerCards: news.text }),
       ...(isOthers && { belongsTo: "Your other thread of this session, which started it." }),
@@ -1056,6 +1066,10 @@ export class BrainSubagentCoordinator {
   awaited(taskId: string): ReadonlySet<string> {
     const agentIds = this.#awaited.get(taskId) ?? new Set();
     return [...agentIds].some((id) => this.#live.get(id)?.activeRun) ? new Set() : agentIds;
+  }
+
+  pendingDrafts(agentId: string) {
+    return this.#live.get(agentId)?.pluginRuntime?.pendingDrafts();
   }
 
   /** Whether a worker has an approval card out that the owner has not answered. */
@@ -1557,9 +1571,12 @@ export class BrainSubagentCoordinator {
     const { sessionId, threadGeneration, otherGeneration, isCurrent, ephemeralReplay } = params;
     const sessionContext = sessionContextOf(params);
     const takesAsked = params.authorizePluginCall?.takesAsked === true;
-    const sending = takesAsked
-      ? " For each message to send, put the recipient and the owner's exact text for that person in owner_asked.messages beside message as soon as both are clear. Keep their wording even when you could polish it, and keep out what they only said to you. If you also have a message to compose, leave only that one out. If several people fit, ask which one. A recent message from one of them does not settle it. Once the owner clarifies, include both parts in owner_asked on that job. Leave it out if you shape the text or they want to see it first. Ask the worker to send. Overseer decides whether to show a card. The same field takes what they asked a plugin to do for themselves alone, such as an entry in their calendar."
-      : " Ask the worker to send the message. A send tool that requires approval opens a card with the exact message and waits for the owner's answer.";
+    const sending =
+      " A saved draft, even one marked pending, shows the owner nothing in Overseer. Only the send call can open the message card. For a message the owner wants sent, ask the worker to send it. On a connector with approval, that call puts your own wording on a card and waits for a tap before sending. If the owner only wants a draft, saving it is enough." +
+      (takesAsked
+        ? " For each message to send, put the recipient and the owner's exact text for that person in owner_asked.messages beside message as soon as both are clear. Keep their wording even when you could polish it, and keep out what they only said to you. If you also have a message to compose, leave only that one out. If several people fit, ask which one. A recent message from one of them does not settle it. Once the owner clarifies, include both parts in owner_asked on that job. Leave it out if you shape the text or they want to see it first. The same field takes what they asked a plugin to do for themselves alone, such as an entry in their calendar."
+        : "") +
+      " With full access or a tool without approval it can go out at once, so if they want to review it first, get the exact words back for them instead.";
     const profiles = this.#filesResults(sessionId, sessionContext)
       ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker can find and read the files and notes on this computer. Tell it what to look for and where, if you know, instead of pasting it in. It has no calendar, mail or web, and it changes nothing. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
       : "";
@@ -1576,7 +1593,6 @@ export class BrainSubagentCoordinator {
         description:
           "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input." +
           sending +
-          " Saving a draft shows the owner nothing. Full access sends at once." +
           profiles,
         inputSchema: takesAsked ? spawnAskedArgsSchema : spawnAgentArgsSchema,
         validateRawArguments: true as const,
@@ -1584,7 +1600,7 @@ export class BrainSubagentCoordinator {
       {
         name: SEND_INPUT_TOOL_NAME,
         description:
-          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context. The card that asks the owner to approve a message shows it as it was when the worker went to send it. Interrupting the worker takes that card away, and a changed message gets a new one only when the worker goes to send it again. With full access there is no card, and it goes out at once." +
+          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context. The card that asks the owner to approve a message shows it as it was when the worker went to send it. Interrupting the worker takes that card away, and a changed message gets a new one only when the worker goes to send it again." +
           sending,
         inputSchema: takesAsked ? sendAskedInputArgsSchema : sendInputArgsSchema,
         validateRawArguments: true as const,
@@ -1675,7 +1691,7 @@ export class BrainSubagentCoordinator {
               ...(actions && { actions }),
               // Read right before a worker is briefed, and "let me see it first" is easily taken
               // for "only draft it", which shows the owner nothing.
-              showingAMessageToTheOwner: `Saving a draft shows the owner nothing.${sending} Without a tool that supports approval, or with full_access, it can go out at once, so if they asked to check it, have the worker return the text and read it to them.`,
+              showingAMessageToTheOwner: sending.trim(),
             },
           };
         }
@@ -2070,6 +2086,7 @@ export class BrainSubagentCoordinator {
             authorizePluginCall,
             () => this.#notifyChanged(sessionId),
           ),
+          draftsChanged: () => this.#notifyChanged(sessionId),
           noteUse: this.#notePluginUse(() => liveRef),
           files: handed,
         });
@@ -2114,6 +2131,7 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
+        checking: 0,
         awaitingApproval: new Set(),
         files: mayRead,
         turnLock: Promise.resolve(),
@@ -2536,6 +2554,7 @@ export class BrainSubagentCoordinator {
             authorizePluginCall,
             () => this.#notifyChanged(sessionId),
           ),
+          draftsChanged: () => this.#notifyChanged(sessionId),
           noteUse: this.#notePluginUse(() => liveRef),
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),
@@ -2574,6 +2593,7 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
+        checking: 0,
         awaitingApproval: new Set(),
         files,
         turnLock: Promise.resolve(),

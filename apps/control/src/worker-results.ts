@@ -106,7 +106,10 @@ type WorkerUse = z.infer<typeof workerUsesSchema>[number];
 
 /** What a finished run says. Only code sets `failed` and `cancelled`. */
 export type WorkerOutcome = WorkerReport["outcome"] | "unfiled" | "failed" | "cancelled";
+export type PendingDraft = { number: number; state: "saved" | "open" };
 export type WorkerResult = {
+  /** Live facts for a call, kept out of a worker's own report. */
+  drafts?: readonly PendingDraft[];
   handle: string;
   taskName: string;
   plugins: readonly string[];
@@ -929,6 +932,10 @@ export const MESSAGE_ANSWERED =
 
 const words = {
   en: {
+    draft: ({ number, state }: PendingDraft) =>
+      state === "saved"
+        ? `Draft ${number} is saved. No send card is open for it.`
+        : `The send card for draft ${number} is open.`,
     card: (card: WorkerCard) => {
       const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
       const what = sendsMessage
@@ -1018,6 +1025,10 @@ const words = {
         .join("; ")}.`,
   },
   "es-ES": {
+    draft: ({ number, state }: PendingDraft) =>
+      state === "saved"
+        ? `El borrador ${number} está guardado. No hay ninguna tarjeta de envío abierta para él.`
+        : `La tarjeta de envío del borrador ${number} está abierta.`,
     card: (card: WorkerCard) => {
       const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
       const what = sendsMessage
@@ -1109,6 +1120,8 @@ const words = {
   },
 } satisfies Record<VoiceLocale, unknown>;
 
+export const draftText = words.en.draft;
+
 /** What became of a card, in the words that the result of its worker has for it. */
 export const workerCardText = (card: WorkerCard): string => words.en.card(card);
 
@@ -1120,6 +1133,7 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   const { outcome, decision, reference, uncertain, source, supersededBy } = result;
   // Ahead of the worker's account, which can only infer what the owner saw.
   const body = (result.cards ?? []).map(w.card);
+  if (!result.isHidden && result.drafts) body.push(...result.drafts.map(w.draft));
   if (result.interim)
     body.push(outcome === "answered" ? w.stillOpen(result.interim) : w.interim(result.interim));
   if (result.isHidden) body.push(`${w[outcome].trim()} ${REPLY_NOT_SHOWN}`);
@@ -1281,15 +1295,16 @@ export function workerResultState(
     locale?: VoiceLocale;
     isCurrent?: () => boolean;
     onTheirWay?: ReadonlySet<string>;
+    drafts?: (agentId: string) => readonly PendingDraft[] | undefined;
     told?: readonly ResultItem[];
   } = {},
 ): AmbientState & { items: readonly ResultItem[] } {
   const { locale = "en", isCurrent, onTheirWay, told = [] } = options;
-  const items = (results ?? []).flatMap((result) =>
-    onTheirWay?.has(result.handle)
-      ? told.filter(({ key }) => key === result.handle)
-      : [workerResultItem(result, locale)],
-  );
+  const items = (results ?? []).flatMap((result) => {
+    if (onTheirWay?.has(result.handle)) return told.filter(({ key }) => key === result.handle);
+    const drafts = !result.isHidden && options.drafts?.(result.handle);
+    return [workerResultItem(drafts && drafts.length ? { ...result, drafts } : result, locale)];
+  });
   return {
     source: "results",
     outcome: results === undefined ? "cleared" : items.length ? "fresh" : "empty",

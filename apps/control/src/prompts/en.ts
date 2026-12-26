@@ -85,6 +85,8 @@ export interface ControlPrompts {
    * because of it.
    */
   readonly workDoneBrief: (done: DoneThing) => string;
+  /** What was done, once the request has ended, as something that they are to hear. */
+  readonly doneFact: (done: Exclude<DoneThing, { did: "refused" }>) => string;
   /** Takes the place of such a brief if what became of the thing since is private. */
   readonly doneNoLongerHolds: string;
   /** What the message on a waiting card says. Each part is on one line, behind its label. */
@@ -538,6 +540,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         ? `Refused for certain, while the request that it belongs to was still going on: ${done.text === undefined ? "a new standing rule, which is not saved" : `a change to the standing rule ${name}, which stays as it is`}. That is how it stands, even if the result of that request says otherwise. If it is saved after all, you are told here.`
         : `Already done for certain, while the request that it belongs to was still going on: ${doneInWords(done, name)}. This says nothing of what else that request is about. Its result can name this again: if they have it from you by then, it is not news to them.`,
     ),
+  doneFact: (done) =>
+    withQuotedNames(["", nameOfDone(done)], (_, name) => `Done: ${doneInWords(done, name)}.`),
   doneNoLongerHolds:
     "One of the things that you were told on this call as already done has been changed or removed since. What became of it belongs to something private, so you are not told which one it is or how it stands. Before you say how any of them stands, have it looked up, or say that it may have changed.",
   approvalCardText: ({ plugin, to }, message) =>
@@ -612,23 +616,23 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     if (!senders.length) return "No enabled plugin asks for approval to send a message now.";
     const names = quotedNames("en-GB", senders);
     const draft = senders.every(({ draftsFreely }) => draftsFreely)
-      ? " A draft takes no approval."
+      ? " Saving a draft needs no approval."
       : "";
     const asked = takesAsked
       ? `A message through ${names} goes out without a card if the owner clearly said to whom and what. `
       : "";
     const every = asked ? `${asked}Any other` : `Every message through ${names}`;
     const rule = (message: string) =>
-      `${message} needs the owner's approval: once it is ready, a card with the exact message opens on every device of theirs with Overseer open. Only its buttons approve it, a spoken yes cannot.${draft}`;
+      `${message} needs the owner's approval. Only a send request can open a card with the exact text. You hear when it opens or closes. Only a tap approves it. A pending draft opens none. A question about a draft needs its exact words too.${draft}`;
     switch (screen) {
       case "ready":
         return `${rule(every)} A connected screen can show the card now.`;
       case "later":
         return `${rule(every)} None has it open now, so the card waits, for up to an hour, for the first one that does. The owner may not realise this.`;
       case "no_screen":
-        return `${asked ? `${asked}No other can` : `No message can go out through ${names}`} now, because no connected screen can show an approval card. ${rule("Each one")} No card waits for later: once a screen can show it, it has to be asked for again. The owner may not know this.`;
+        return `${asked ? `${asked}No other can` : `No message can go out through ${names}`} now. No screen can show a card. ${rule("Each one")} No card waits for later. Sending needs a fresh request when a screen is available.`;
       case "outdated_app":
-        return `${rule(every)} The Overseer app in use is an older version that may not be able to show the card. Then nothing can be sent until that app is updated.`;
+        return `${rule(every)} An older app may need updating to show the card before sending.`;
     }
   },
   analysisBrainSystemPrompt: [

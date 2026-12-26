@@ -414,6 +414,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       `Este resultado ha llegado en ${parts} partes, y las notas silenciosas justo anteriores son su comienzo, no contexto aparte. Última parte: ${text}`,
     partsBefore: (parts, requests) =>
       `Ha llegado un resultado sobre una o varias de sus peticiones (${each(requests)}). Son ${parts} partes, y son las notas silenciosas justo anteriores. Ninguna es contexto aparte.`,
+    piecesBefore: (notes, requests) =>
+      `Lo que quizá todavía le falte${requests.length ? ` sobre ${requests.length > 1 ? `una o varias de sus peticiones (${each(requests)})` : each(requests)}` : ""} está en las ${notes} notas silenciosas justo anteriores, en su orden. Van juntas, y ninguna es contexto aparte.`,
     cameWhileTalking: (about) => `Esto te ha llegado mientras todavía estaban hablando: «${about}»`,
     notHeardYet: (about) =>
       `Por lo que consta en esta llamada, todavía no te han oído decir esto: «${about}»`,

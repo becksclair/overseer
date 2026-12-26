@@ -238,6 +238,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         ? `Se ha rechazado con seguridad, mientras seguía en marcha la petición a la que pertenece: ${done.text === undefined ? "una instrucción permanente nueva, que no está guardada" : `un cambio de la instrucción permanente ${name}, que sigue como estaba`}. Así están las cosas aunque el resultado de esa petición diga lo contrario. Si al final se guarda, se te dirá aquí.`
         : `Ya está hecho con seguridad, mientras seguía en marcha la petición a la que pertenece: ${doneInWords(done, name)}. Esto no dice nada del resto de esa petición. Su resultado puede volver a nombrarlo: si para entonces ya se lo has contado, no es una novedad.`,
     ),
+  doneFact: (done) =>
+    withQuotedNames(["", nameOfDone(done)], (_, name) => `Hecho: ${doneInWords(done, name)}.`),
   doneNoLongerHolds:
     "Una de las cosas que en esta llamada te han dado por hechas se ha cambiado o quitado después. Lo que ha sido de ella forma parte de algo privado, así que no se te dice cuál es ni cómo está. Antes de decir cómo está cualquiera de ellas, haz que se compruebe o di que puede haber cambiado.",
   endingBrief: ({
@@ -343,23 +345,23 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       return "Ahora ningún plugin activo pide aprobación para enviar un mensaje.";
     const names = quotedNames("es-ES", senders);
     const draft = senders.every(({ draftsFreely }) => draftsFreely)
-      ? " Un borrador no la requiere."
+      ? " Guardar un borrador no requiere aprobación."
       : "";
     const asked = takesAsked
       ? `Un mensaje por ${names} sale sin tarjeta si ha dejado claro a quién y qué. `
       : "";
     const every = asked ? `${asked}Cualquier otro` : `Cada mensaje por ${names}`;
     const rule = (message: string) =>
-      `${message} requiere su aprobación: cuando está listo se abre una tarjeta con el texto exacto en todos sus dispositivos con Overseer abierto. Solo se aprueba con sus botones, no de viva voz.${draft}`;
+      `${message} requiere su aprobación. Solo al pedir el envío se abre la tarjeta con el texto. Se te avisa al abrirse y cerrarse. Solo se aprueba con un toque. Un borrador no la abre. Una pregunta sobre el borrador necesita también el texto exacto.${draft}`;
     switch (screen) {
       case "ready":
         return `${rule(every)} Ahora hay una pantalla conectada que puede mostrar la tarjeta.`;
       case "later":
         return `${rule(every)} Ahora no lo tiene abierto en ninguno: la tarjeta espera, hasta una hora, al primero en que lo abra. Quizá no lo sepa.`;
       case "no_screen":
-        return `${asked ? `${asked}Ahora no puede ningún otro` : `Ahora no puede salir ningún mensaje por ${names}`}, porque ninguna pantalla conectada puede mostrar una tarjeta. ${rule("Cada uno")} Ninguna tarjeta queda esperando: con Overseer abierto en una que pueda, hay que volver a pedirlo. Quizá no lo sepa.`;
+        return `${asked ? `${asked}Ningún otro puede salir` : `Ningún mensaje puede salir por ${names}`} ahora. Ninguna pantalla puede mostrar la tarjeta. ${rule("Cada uno")} Al tener pantalla habrá que pedir el envío de nuevo.`;
       case "outdated_app":
-        return `${rule(every)} La app de Overseer que usa es una versión antigua que quizá no pueda mostrar la tarjeta. En ese caso no se puede enviar nada hasta que actualice la app.`;
+        return `${rule(every)} Puede que tenga que actualizar la app para ver la tarjeta y enviar el mensaje.`;
     }
   },
   analysisBrainSystemPrompt: [

@@ -20,6 +20,7 @@ import { protectText } from "./diagnostic-note.ts";
 import {
   canSendMessage,
   describeSendReviews,
+  draftSubject,
   hintsWithoutSending,
   MessageReviewError,
   outgoingMessage,
@@ -1164,6 +1165,8 @@ export class PortableMcpPool {
       readOnlyOnly?: boolean;
       /** Return an embedded file. Off by default so its bytes never reach a model. */
       includeFile?: boolean;
+      /** A connector identified a pending draft, or its send/cancel tool took it up. */
+      onDraft?: (key: string, state: "saved" | "requested") => void;
       /** Files an argument may name by reference. Only the server receives their bytes. */
       files?: readonly HandedFile[];
     } = {},
@@ -1305,6 +1308,10 @@ export class PortableMcpPool {
       );
     }
 
+    if (options.onDraft && canSendMessage(rawTool["_meta"])) {
+      const subject = draftSubject(rawTool["_meta"], args.sent);
+      if (subject) options.onDraft(fingerprint([id.plugin, id.server, ...subject]), "requested");
+    }
     const otherHints = hintsWithoutSending(rawTool["_meta"], args.sent);
     const tool = otherHints
       ? { ...cachedTool, annotations: { ...cachedTool.annotations, ...otherHints } }
@@ -1533,6 +1540,26 @@ export class PortableMcpPool {
           : describeSendReviews([...conn.rawTools.values()]).get(rawTool.name);
       const text = unseen ? `${unseen}\n\n${said}` : said;
       const data = result.structuredContent !== undefined ? result.structuredContent : text;
+      // A write alone (archive, label, etc.) says nothing about a draft. The connector must
+      // return a pending status and the same fields its message review takes.
+      const saved = result.structuredContent;
+      if (
+        options.onDraft &&
+        !result.isError &&
+        !tool.sendsMessage &&
+        !tool.annotations?.readOnlyHint &&
+        saved &&
+        typeof saved === "object" &&
+        "status" in saved &&
+        saved.status === "awaiting_confirmation"
+      ) {
+        for (const send of conn.rawTools.values()) {
+          const subject = draftSubject(send["_meta"], saved);
+          if (!subject) continue;
+          options.onDraft(fingerprint([id.plugin, id.server, ...subject]), "saved");
+          break;
+        }
+      }
       const file = options.includeFile ? extractToolFile(result.content) : undefined;
       return {
         trust: "untrusted",

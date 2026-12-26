@@ -793,11 +793,11 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
         "wait_agent",
         { targets: [waiting.agentId] },
         { toolCallId: "wait" },
-      )) as { data: { agents: { status: string; approvalCard: string }[] } })();
+      )) as { data: { agents: { status: string; approvalCard: string | null }[] } })();
     mail.answer(card.approvalId, "approve");
     const [agent] = (await timers.through(settled)).data.agents;
     expect(agent!.status).not.toBe("running");
-    expect(agent!.approvalCard).toStartWith("This worker has no card");
+    expect(agent!.approvalCard).toBeNull();
     expect(mail.state.sent).toEqual(["v1"]);
   } finally {
     await coordinator.close();
@@ -1533,6 +1533,20 @@ describe("what a text cannot say of a card that was open when it was written", (
     const waits = { sameOne: false, newOne: false };
     expect(mail.changedSince(whileItWaits, 2)).toEqual({ now: ["declined"], waits });
     expect(mail.changedSince(whileTheNextWaits, 2)).toEqual({ now: ["done"], waits });
+    expect(mail.changedSince(whileItWaits)).toBeUndefined();
+  });
+
+  test("is still known if the conversation goes on in another thread while the card waits", async () => {
+    await using mail = await mailbox();
+    const sending = mail.run(send);
+    const card = await mail.card();
+    const whileItWaits = await now();
+
+    mail.goOn(1, 2);
+    mail.answer(card.approvalId, "deny");
+    await sending;
+    const waits = { sameOne: false, newOne: false };
+    expect(mail.changedSince(whileItWaits, 2)).toEqual({ now: ["declined"], waits });
     expect(mail.changedSince(whileItWaits)).toBeUndefined();
   });
 
