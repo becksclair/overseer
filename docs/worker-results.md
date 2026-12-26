@@ -172,8 +172,11 @@ job that the owner cancelled or saw, or about a failure if nothing was said on a
 the phone inbox. `CardAlerts` brings it to the device they are at, as it does with a card: the Mac
 or iPad in use at once, and the companion phone if the item is still unread 20 seconds later, or if
 they are at no other device. If no device has confirmed the notification by then, the next one that
-they use gets it as well. If no phone can be woken, the first device that asks for its alerts gets it. After a restart of the daemon what is unread goes to the phone at once, and a device that already
-shows it keeps it. "Delivered" is recorded for
+they use gets it as well. If no phone can be woken, the first device that asks for its alerts gets it.
+
+A restart of the daemon, as with an update, alerts nobody again: a result that a device has confirmed
+stays where it is until it is read. Only one that no device has confirmed takes the same way once
+more, ten seconds after the start, when the devices have said whether the owner is at them. "Delivered" is recorded for
 each device, and only when it confirms that it posted the notification. If the judge fails, the owner is alerted.
 
 What the owner asks as they hang up is still judged and acted on, also if the provider ends the call

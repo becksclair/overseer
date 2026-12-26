@@ -12,6 +12,8 @@ import type { Ledger } from "./ledger.ts";
 const SEEN_WAIT_MS = 3_000;
 /** How long the first device that alerts them has it alone. */
 const FIRST_WAIT_MS = 20_000;
+/** After a restart the devices first get to say whether the owner is at them. */
+const START_WAIT_MS = 10_000;
 /** A device that the owner touched this lately is the one they are at. */
 const IN_USE_MS = 60_000;
 /** An app that asks for its alerts does so every few seconds while it runs. */
@@ -54,7 +56,11 @@ export type AlertRequest = {
   idleMs?: number | undefined;
 };
 
-export type CardAlertTiming = { seenWaitMs?: number; firstWaitMs?: number };
+export type CardAlertTiming = {
+  seenWaitMs?: number;
+  firstWaitMs?: number;
+  startDelayMs?: number;
+};
 
 /**
  * Alerts the owner to a card that waits, or to the result of a job, on the one device they are at.
@@ -96,14 +102,27 @@ export class CardAlerts {
     } & CardAlertTiming,
   ) {}
 
-  /** What an earlier run of the daemon alerted to may be over. */
+  /**
+   * What an earlier run of the daemon alerted to may be over. A result that a device has shown stays
+   * where it is. One that none has shown takes its way again, because it may have reached nobody.
+   */
   start(): void {
     for (const item of this.#items()) {
+      const { state, sessionId, dedupeKey } = item;
+      if (state !== "unread" || !sessionId) continue;
       const cardId = alertedCard(item);
-      if (cardId === undefined || item.state !== "unread" || !item.sessionId) continue;
-      this.changed(item.sessionId);
+      if (cardId === undefined) {
+        if (this.options.shownBy(item).length) continue;
+        const alert = newAlert({ dedupeKey, sessionId });
+        this.#alerts.set(dedupeKey, alert);
+        this.#arm(alert, this.options.startDelayMs ?? START_WAIT_MS);
+        continue;
+      }
+      this.changed(sessionId);
       if (!this.#alerts.has(cardId)) this.#settle(item, "acted");
     }
+    // A question that no device has reported may not have reached the phones.
+    this.options.onChange();
   }
 
   /** The cards that wait in a session, or a call there, may have changed. */
@@ -219,11 +238,7 @@ export class CardAlerts {
     const cardId = alertedCard(item);
     if (cardId === undefined && !item.job) return true;
     const alert = this.#alerts.get(cardId ?? item.dedupeKey);
-    if (alert) return alert.on.has(recipient) && this.#mayAlert(recipient, alert);
-    if (cardId !== undefined) return false;
-    // A result from an earlier run of the daemon, which may not have come to the phones yet.
-    const phones = this.options.resultPhones();
-    return !phones.length || phones.includes(recipient);
+    return !!alert?.on.has(recipient) && this.#mayAlert(recipient, alert);
   }
 
   close(): void {

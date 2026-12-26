@@ -35,7 +35,7 @@ function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
     cleanups.push(() => ledger.close());
   }
   const open = new Map<string, ConversationCard>();
-  const state = { withheld: false, older: false, calls: [] as string[] };
+  const state = { withheld: false, older: false, calls: [] as string[], onChange: () => {} };
   /** The devices that have reported that they showed what is there. */
   const shown = new Set<string>();
   const alerts = new CardAlerts({
@@ -46,7 +46,7 @@ function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
     phones: () => phones,
     resultPhones: () => phones.filter((phone) => phone !== "work-phone"),
     callsUp: () => state.calls,
-    onChange: () => {},
+    onChange: () => state.onChange(),
     shownBy: () => [...shown],
     onError(error) {
       throw error;
@@ -104,6 +104,19 @@ function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
     read: () =>
       all().forEach(({ itemId }) => ledger.phoneErrands.markInboxItemReviewed(itemId, "read")),
   };
+}
+
+/** Overseer starts again after a result that may have been shown or read by then. */
+async function restarted(given: { isShown?: boolean; isRead?: boolean; phones?: string[] }) {
+  const first = setup();
+  first.showCards(MAC, 0);
+  first.finish();
+  if (given.isRead) first.read();
+  first.alerts.close();
+  const second = setup({ ledger: first.ledger, phones: given.phones });
+  if (given.isShown) second.shows("phone");
+  second.alerts.start();
+  return second;
 }
 const question: Partial<ConversationCard> = {
   kind: "question",
@@ -401,6 +414,22 @@ test("after a restart the Mac keeps a question that it showed, and the phone get
   expect(after.on()).toEqual([MAC, "phone"]);
 });
 
+test("after a restart the phone is woken for a question that no device has reported", async () => {
+  const before = setup();
+  before.showCards(MAC, 0);
+  before.raise("mac", question);
+  await Bun.sleep(SEEN);
+  expect(before.on()).toEqual([MAC]);
+  before.alerts.close();
+
+  const after = setup({ ledger: before.ledger });
+  after.raise("mac", question);
+  let woken: string[] = [];
+  after.state.onChange = () => (woken = after.on());
+  after.alerts.start();
+  expect(woken).toEqual(["phone"]);
+});
+
 test("after a restart a question that the Mac and a phone showed stays there and on the phones", async () => {
   const before = setup();
   before.raise("mac", question);
@@ -526,19 +555,40 @@ describe("the result of a job alerts", () => {
     expect(on()).toEqual([MAC]);
   });
 
-  test("the phone after a restart, whatever the Mac had by then", async () => {
-    const first = setup();
-    first.showCards(MAC, 0);
-    first.finish();
-    expect(first.on()).toEqual([MAC]);
-    first.alerts.close();
-    const second = setup({ ledger: first.ledger });
-    second.alerts.start();
-    second.showCards(MAC, 0);
-    expect(second.on()).toEqual(["phone"]);
+  describe("after a restart", () => {
+    test.each([{ isShown: true }, { isRead: true }])("nobody if %j", async (given) => {
+      const { showCards, on } = await restarted(given);
+      for (let minute = 0; minute < 5; minute += 1) {
+        showCards(MAC, 0);
+        await Bun.sleep(60 * SECOND);
+        expect(on()).toEqual([]);
+      }
+    });
 
-    const alone = setup({ ledger: first.ledger, phones: [] });
-    alone.showCards(MAC, 0);
-    expect(alone.on()).toContain(MAC);
+    test("the Mac they are using first if no device had shown it, then the phone", async () => {
+      const { showCards, on } = await restarted({});
+      await Bun.sleep(5 * SECOND);
+      showCards(MAC, 0);
+      expect(on()).toEqual([]);
+      await Bun.sleep(5 * SECOND);
+      expect(on()).toEqual([MAC]);
+      await Bun.sleep(20 * SECOND);
+      expect(on()).toEqual([MAC, "phone"]);
+    });
+
+    test("the phone if they are at no Mac, and the Mac later if the phone is off", async () => {
+      const { showCards, on } = await restarted({});
+      await Bun.sleep(5 * 60 * SECOND);
+      expect(on()).toEqual(["phone"]);
+      showCards(MAC, 0);
+      expect(on()).toEqual([MAC, "phone"]);
+    });
+
+    test("the first device that runs if no phone can be woken", async () => {
+      const { showCards, on } = await restarted({ phones: [] });
+      await Bun.sleep(60 * SECOND);
+      showCards(MAC, 90 * SECOND);
+      expect(on()).toEqual([MAC]);
+    });
   });
 });
