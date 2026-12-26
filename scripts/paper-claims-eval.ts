@@ -4,7 +4,7 @@
  * useful. Each case is one message with the paper attached.
  *
  * Every model call is noted with the test calls (`voice-spend.ts`). Once `--limit` dollars are
- * spent, 2 unless given, no further call starts.
+ * spent or held for calls under way, 2 unless given, no further call starts.
  *
  * Usage: bun scripts/paper-claims-eval.ts [--group tuning|held] [--only id,id] [--runs 1]
  *        [--tier ultrafast|priority] [--effort low] [--chat] [--out answers.jsonl] [--verbose]
@@ -30,7 +30,10 @@ import { drawPaper, type Paper } from "./live-awareness-papers.ts";
 import { judgeClaims, type ClaimsVerdict } from "./paper-claims.ts";
 import { PAPER_CASES, TODAY, type PaperCase } from "./paper-claims-set.ts";
 import { projectOpenAiKey } from "./project-env.ts";
-import { meterCalls } from "./voice-spend.ts";
+import { LimitReached, meterCalls } from "./voice-spend.ts";
+
+/** Held back while an answer is under way: well over what one about an attached page costs. */
+const ANSWER_USD = 0.02;
 
 const escaped = (line: string) =>
   line.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -41,7 +44,7 @@ const drawn = (line: string) =>
     .replaceAll("[x]", '<span class="box ticked"></span>')
     .replaceAll("[ ]", '<span class="box"></span>');
 
-async function attachment(browser: Browser, { id, as, paper }: PaperCase) {
+async function attachment(browser: () => Promise<Browser>, { id, as, paper }: PaperCase) {
   if (as === "text")
     return {
       filename: `${id}.pdf.txt`,
@@ -54,7 +57,7 @@ async function attachment(browser: Browser, { id, as, paper }: PaperCase) {
     mime: "image/png",
     html: `<h1>${drawn(title!)}</h1>${rest.map((line) => `<div>${drawn(line)}</div>`).join("")}`,
   };
-  const page = await browser.newPage();
+  const page = await (await browser()).newPage();
   try {
     return { filename: sheet.name, mime: sheet.mime, bytes: await drawPaper(page, sheet) };
   } finally {
@@ -232,9 +235,12 @@ async function main() {
     process.exit(0);
   }
 
-  const browser = await chromium.launch({
-    executablePath: Bun.which("chromium") ?? Bun.which("google-chrome-stable") ?? undefined,
-  });
+  // Only a paper that is sent as a picture needs one.
+  let launched: Promise<Browser> | undefined;
+  const browser = () =>
+    (launched ??= chromium.launch({
+      executablePath: Bun.which("chromium") ?? Bun.which("google-chrome-stable") ?? undefined,
+    }));
   const started = performance.now();
   const only = values.only?.split(",");
   const cases = PAPER_CASES.filter(
@@ -242,35 +248,41 @@ async function main() {
   );
   const work = Array.from({ length: Number(values.runs) }, () => cases).flat();
   let lost = 0;
-  let held = 0;
+  let refused = 0;
   const results = await pooled(work, 12, async (paper) => {
-    if (meter.refusal()) return void held++;
+    const release = await meter.hold(ANSWER_USD);
+    if (!release) return void refused++;
     try {
       const file = await attachment(browser, paper);
       const answered = await brain.ask({ said: paper.ask, file });
-      const verdict: ClaimsVerdict | undefined = meter.refusal()
-        ? undefined
-        : await judgeClaims(
-            key,
-            {
-              today: TODAY.date,
-              paper: paper.paper.join("\n"),
-              said: paper.ask,
-              answer: answered.answer,
-            },
-            meter.openai,
-          );
+      release();
+      // The judge holds its own estimate, and says when the limit leaves no room for it.
+      const verdict: ClaimsVerdict | undefined = await judgeClaims(
+        key,
+        {
+          today: TODAY.date,
+          paper: paper.paper.join("\n"),
+          said: paper.ask,
+          answer: answered.answer,
+        },
+        meter.openai,
+      ).catch((error: unknown) => {
+        if (error instanceof LimitReached) return undefined;
+        throw error;
+      });
       const row = { id: paper.id, group: paper.group, ...answered };
       // An answer the limit left unjudged is kept too. It was paid for.
       if (values.out) await appendFile(values.out, JSON.stringify({ ...row, ...verdict }) + "\n");
-      if (!verdict) return void held++;
+      if (!verdict) return void refused++;
       return { ...row, ...verdict };
     } catch (error) {
       lost++;
       console.error(`${paper.id}: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      release();
     }
   });
-  await browser.close();
+  await (await launched)?.close();
 
   const rows = results.filter((row) => row !== undefined);
   for (const group of ["tuning", "held"] as const) {
@@ -296,7 +308,7 @@ async function main() {
         if (verdict === "wrong")
           console.log(`  ${row.id}${asked ? "" : " (volunteered)"}: ${claim} — ${why}`);
   console.log(`$${meter.usd.toFixed(3)} for the model calls`);
-  if (held) throw new Error(`${meter.refusal()}. ${held} questions are not in these counts`);
+  if (refused) throw new Error(`${meter.refusal()}. ${refused} questions are not in these counts`);
   if (lost) throw new Error(`${lost} answers were lost, so these counts are not complete`);
   process.exit(0);
 }

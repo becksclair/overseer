@@ -1,9 +1,10 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { liveUsd, meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
+import { askModel } from "./voice-rehearsal.ts";
+import { LimitReached, liveUsd, meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
 
 const directories: string[] = [];
 afterEach(() => {
@@ -84,6 +85,22 @@ test("a script's model calls are one line, noted as each answers", () => {
   expect(meter.refusal()).toBeUndefined();
 });
 
+test("reported usage is priced, or taken at what the provider says it cost", () => {
+  const meter = meterCalls({ path: record(), env: {} });
+  // What a classifier or the Brain hands its `onUsage`, passed on its own.
+  const { observe } = meter;
+  observe({ provider: "openai", model: "gpt-6-luna", inputTokens: 1_000_000, outputTokens: 0 });
+  observe({
+    provider: "fireworks",
+    model: "any",
+    inputTokens: 1,
+    outputTokens: 1,
+    reportedCostUsd: 0.2,
+  });
+  expect(meter.openai.usd).toBeGreaterThan(0);
+  expect(meter.usd - meter.openai.usd).toBeCloseTo(0.2);
+});
+
 test("a limit is for everything run for one purpose, and no call starts once it is spent", () => {
   const path = record();
   const env = { OVERSEER_VOICE_PURPOSE: "baseline" };
@@ -102,6 +119,52 @@ test("a limit is for everything run for one purpose, and no call starts once it 
   alone.add("openai", 0.1);
   expect(alone.refusal()).toContain("by this run");
   expect(() => meterCalls({ limitUsd: Number("two"), path })).toThrow("dollars");
+});
+
+test("calls started side by side hold their cost back, and cannot pass the limit together", async () => {
+  const path = record();
+  const env = { OVERSEER_VOICE_PURPOSE: "side by side" };
+  const meter = meterCalls({ limitUsd: 0.03, path, env });
+  const first = await meter.hold(0.02);
+  const second = await meter.hold(0.02);
+  let third: unknown = "waiting";
+  const waiting = meter.hold(0.02).then((release) => (third = release));
+  // What a run that dies now would leave behind, and what another script finds taken.
+  expect(spendByDay({ path })[0]!.usd).toBeCloseTo(0.04);
+  expect(meterCalls({ limitUsd: 0.03, path, env }).refusal()).toContain("$0.040");
+  expect(third).toBe("waiting");
+
+  // The first answers for a fraction of what was held for it, which makes room.
+  meter.add("openai", 0.001);
+  first!();
+  await waiting;
+  expect(third).toBeInstanceOf(Function);
+
+  meter.add("openai", 0.03);
+  second!();
+  (third as () => void)();
+  expect(await meter.hold(0.02)).toBeUndefined();
+  expect(spendByDay({ path })[0]!.usd).toBeCloseTo(0.031);
+});
+
+test("judges asked side by side start only while the limit has room", async () => {
+  const meter = meterCalls({ limitUsd: 0.000_001, path: record(), env: {} });
+  const network = spyOn(globalThis, "fetch").mockImplementation((async () =>
+    Response.json({
+      output: [{ content: [{ type: "output_text", text: "read" }] }],
+      usage: { input_tokens: 1_000, output_tokens: 100 },
+    })) as unknown as typeof fetch);
+  try {
+    const read = () =>
+      askModel("test", "gpt-6-luna", { instructions: "Read", input: [], format: {} }, meter.openai);
+    const readings = await Promise.allSettled([read(), read(), read()]);
+
+    expect(network).toHaveBeenCalledTimes(1);
+    expect(readings.map(({ status }) => status)).toEqual(["fulfilled", "rejected", "rejected"]);
+    expect((readings[1] as PromiseRejectedResult).reason).toBeInstanceOf(LimitReached);
+  } finally {
+    network.mockRestore();
+  }
 });
 
 test("the awareness eval starts no conversation once its purpose has spent the limit", async () => {

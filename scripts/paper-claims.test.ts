@@ -134,3 +134,62 @@ test("the judge is told the owner's day, which need not be the day in UTC", asyn
     else process.env.OPENAI_API_KEY = key;
   }
 });
+
+test("the probe's workers cannot start past the limit together", async () => {
+  const home = await freshTestDirectory("paper-claims-spend-");
+  const asked = join(home, "asked");
+  const keyFile = join(home, "fireworks.key");
+  await writeFile(keyFile, "fw_test\n", { mode: 0o600 });
+  // Her model answers from the repo's loopback fixture, which counts, and nothing else is reached.
+  const fixture = join(
+    import.meta.dir,
+    "../packages/brain-operator/src/testing/completions-fixture.ts",
+  );
+  await writeFile(
+    join(home, "offline.ts"),
+    `import { appendFileSync } from "node:fs";
+import { startCompletionsFixture } from ${JSON.stringify(fixture)};
+const fixture = startCompletionsFixture();
+const real = globalThis.fetch;
+globalThis.fetch = (async (input, init) => {
+  const url = String(input instanceof Request ? input.url : input);
+  if (url.startsWith(fixture.baseUrl)) return real(input, init);
+  if (!url.startsWith("https://api.fireworks.ai/")) throw new Error("Not expected: " + url);
+  appendFileSync(${JSON.stringify(asked)}, "x");
+  return real(fixture.baseUrl + "/chat/completions", init);
+}) as typeof fetch;
+`,
+  );
+  // One paper that needs no browser, asked twelve times, with room for hardly anything.
+  const probe = Bun.spawn(
+    [
+      "bun",
+      "--no-env-file",
+      "--preload",
+      join(home, "offline.ts"),
+      "paper-claims-eval.ts",
+      "--only",
+      "gym-notice",
+      "--runs",
+      "12",
+      "--limit",
+      "0.000001",
+    ],
+    {
+      cwd: import.meta.dir,
+      env: {
+        PATH: process.env.PATH!,
+        HOME: home,
+        OPENAI_API_KEY: "test",
+        OVERSEER_FIREWORKS_KEY_FILE: keyFile,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const [code, said] = await Promise.all([probe.exited, new Response(probe.stderr).text()]);
+
+  expect(said).toContain("12 questions are not in these counts");
+  expect(await readFile(asked, "utf8")).toBe("x");
+  expect(code).not.toBe(0);
+});
