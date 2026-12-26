@@ -70,6 +70,8 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "send_input",
   "spawn_agent",
   "wait_agent",
+  // Coding threads, which hold nothing of the owner's to look up.
+  "list_t3_threads",
   // They act.
   "add_standing_instruction",
   "apparition_host",
@@ -96,12 +98,14 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "send_dtmf",
   "send_walking_directions_to_phone",
   "session_plan_update",
+  "stop_watching_t3_thread",
   "show_in_conversation",
   "subscribe_connector_event",
   "unsubscribe_connector_event",
   "update_connector_event_subscription",
   "update_standing_instruction",
   "walk_to_place",
+  "watch_t3_thread",
 ]);
 
 /** The place that a tool of Overseer's own searches, if any. */

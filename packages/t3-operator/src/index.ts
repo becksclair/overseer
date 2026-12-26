@@ -36,7 +36,8 @@ export class CodingTargetRejected extends Error {}
 export type T3MovedTo = { environmentId: string; label: string; threadId: string };
 
 export interface T3ReadOnlyInspector {
-  listThreads(input?: { limit?: number; projectId?: string }): Promise<{
+  /** The newest first. `titleContains` is a search that T3 does itself. */
+  listThreads(input?: { limit?: number; projectId?: string; titleContains?: string }): Promise<{
     threads: Array<{
       threadId: string;
       projectId?: string;
@@ -49,6 +50,8 @@ export interface T3ReadOnlyInspector {
       movedTo?: T3MovedTo;
       updatedAt?: string;
     }>;
+    /** Where the rest begins, if there is more. */
+    nextCursor?: number | null;
   }>;
   readThreadActivity(
     threadId: string,
@@ -226,6 +229,7 @@ export class T3OperatorManager {
         this.#client.call("t3_thread_list", {
           limit: Math.min(50, Math.max(1, input.limit ?? 20)),
           ...(input.projectId ? { projectId: input.projectId } : { allProjects: true }),
+          ...(input.titleContains && { titleContains: input.titleContains }),
         }),
       readThreadActivity: (threadId, limit = 20) =>
         this.#client.call("t3_thread_read", {

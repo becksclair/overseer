@@ -75,14 +75,15 @@ export class T3WatchStore {
       }));
   }
 
-  /** Keeps a new watch, or what the owner changed about one. What was seen stays. */
-  save({ threadId, label, once, addedAt }: Omit<StoredT3Watch, "state">): void {
+  /** Keeps a new watch, or what the owner changed about one. What was seen of that one stays. */
+  save({ threadId, label, once, addedAt, state }: StoredT3Watch): void {
     this.database
       .query(`
-        INSERT INTO t3_watches (thread_id, label, once, added_at) VALUES (?, ?, ?, ?)
+        INSERT INTO t3_watches (thread_id, label, once, added_at, state_json)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT DO UPDATE SET label = excluded.label, once = excluded.once
       `)
-      .run(threadId, label ?? null, Number(once), addedAt);
+      .run(threadId, label ?? null, Number(once), addedAt, state ?? null);
   }
 
   /** A watch that ended meanwhile does not come back. */

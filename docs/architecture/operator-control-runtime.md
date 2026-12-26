@@ -229,6 +229,10 @@ Interim assistant text, arbitrary permission metadata, SDK envelopes, hidden rea
 
 A watch ends when its thread has moved to another machine, was archived or is gone, and the owner is told so. One that was made for the next result also ends with the next run. While T3 or the machine of a thread cannot be reached, the watch stays: the failure is reported once, and the list says since when. A run that ends and is followed by another one between two looks is not told.
 
+The owner starts and stops a watch by asking for it, typed on any device or on a call. `list_t3_threads`, `watch_t3_thread` and `stop_watching_t3_thread` are offered as the reminder changes are: not to callers, on the phone line, to a public persona or in work that no word of the owner started. They only read in T3 Code. The list has the 50 newest threads of T3 Code on the daemon's computer and says if there are more, and T3 itself searches the titles.
+
+`watch_t3_thread` looks at the thread first. It starts no watch if nothing runs there, or if the thread moved, was archived, is gone or cannot be reached, and its result says which. What the thread waits for at that moment is in the result and is not told again. A new watch ends with the next run, unless the owner wants it to go on. The end of a job from `delegate_coding` is told nowhere else, so a watch on its thread tells nothing twice.
+
 ## Retrying a watch event
 
 Admin clients send `POST /v1/watch-events`. Give each occurrence its own nonblank `eventId`, unique across sources in the same ledger. Save the original JSON until the daemon responds. After a timeout, disconnect or `503`, back off and resend the same body, including the original `observedAt` if supplied. If you omitted the timestamp, keep omitting it. Without a stable ID the daemon treats each attempt as a new event.

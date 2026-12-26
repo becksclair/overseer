@@ -43,6 +43,18 @@ export interface T3WatchEvent {
   observedAt: string;
 }
 
+/** What a look at a thread found when the owner asked to have it watched. */
+export type T3WatchStart = {
+  /** Missing if there is no watch: nothing is left to wait for, or nobody could look. */
+  watch?: T3WatchEntry;
+  /** What the thread was like. Missing if T3 did not say. */
+  seen?: T3WatchEntry;
+  /** Tells that it has moved, was archived or is gone. */
+  end?: T3WatchEvent;
+  /** What it waits for the owner for by now. That is not told again. */
+  requests: T3WatchEvent[];
+};
+
 export interface T3ThreadWatcherOptions {
   inspector: T3ReadOnlyInspector;
   /** Keeps the watches over a restart. */
@@ -68,6 +80,7 @@ const TERMINAL_FAILURE_STATUSES = new Set([
 /** After this many looks, a question that cannot be read is told without its text. */
 const UNREADABLE_LOOKS = 3;
 
+const REQUESTS: ReadonlySet<T3WatchEventKind> = new Set(["waiting_approval", "waiting_question"]);
 const RUN_ENDS: ReadonlySet<T3WatchEventKind> = new Set(["completed", "failed", "stopped"]);
 /** After these there is nothing left here to watch. */
 const WATCH_ENDS: ReadonlySet<T3WatchEventKind> = new Set(["moved", "archived", "deleted"]);
@@ -171,6 +184,44 @@ export class T3ThreadWatcher {
     return { ...entry };
   }
 
+  /**
+   * Looks at a thread and starts to watch it, unless nothing is left there to wait for. A new watch
+   * ends with the next run that ends, unless `once` is false.
+   */
+  async begin(
+    threadId: string,
+    { once, isWanted = () => true }: { once?: boolean; isWanted?: () => boolean } = {},
+  ): Promise<T3WatchStart> {
+    // On its own, a look tells nobody and finds all that is open.
+    const { inspector, onError, now } = this;
+    const probe = new T3ThreadWatcher({ inspector, now, ...(onError && { onError }) });
+    const { threadId: id } = probe.watch(threadId);
+    const entry = probe.watches.get(id)!;
+    const found = await probe.pollOnce();
+    // What T3 only counts is told at the second look.
+    if (probe.pending.get(entry)?.unlisted) found.push(...(await probe.pollOnce()));
+
+    const existing = this.watches.get(id);
+    const requests = found.filter(({ kind }) => REQUESTS.has(kind));
+    const end = found.find(({ kind }) => WATCH_ENDS.has(kind));
+    if (end) return { seen: { ...entry }, end, requests };
+    if (entry.unreachableSince || !entry.lastStatus)
+      return { ...(existing && { watch: { ...existing } }), requests };
+    const seen = { ...entry };
+    entry.once = once ?? existing?.once ?? true;
+    if ((entry.once && !entry.lastBusy) || !isWanted()) return { seen, requests };
+
+    for (const { eventId } of requests) this.emittedKeys.add(eventId);
+    if (existing) return { watch: this.watch(id, undefined, entry), seen, requests };
+    const pending = probe.pending.get(entry);
+    if (pending) this.pending.set(entry, pending);
+    const state = this.stateOf(entry);
+    this.store?.save({ ...entry, state });
+    this.stored.set(entry, state);
+    this.watches.set(id, entry);
+    return { watch: { ...entry }, seen, requests };
+  }
+
   unwatch(threadId: string): boolean {
     const id = threadId.trim();
     this.store?.remove(id);
@@ -198,9 +249,15 @@ export class T3ThreadWatcher {
     return this.events.slice(-Math.max(1, limit));
   }
 
-  async listAvailableThreads(limit = 20) {
-    const result = await this.inspector.listThreads({ limit });
-    return (result.threads ?? []).filter((t) => !t.archived && !t.movedTo);
+  async listAvailableThreads(limit = 20, titleContains?: string) {
+    const { threads = [], nextCursor } = await this.inspector.listThreads({
+      limit,
+      ...(titleContains && { titleContains }),
+    });
+    return {
+      threads: threads.filter((t) => !t.archived && !t.movedTo),
+      hasMore: nextCursor != null,
+    };
   }
 
   start(intervalMs = 5_000): void {
@@ -503,9 +560,16 @@ export class T3ThreadWatcher {
       return;
     }
     if (!this.store) return;
+    const state = this.stateOf(entry);
+    if (this.stored.get(entry) === state) return;
+    this.store.saveState(entry.threadId, state);
+    this.stored.set(entry, state);
+  }
+
+  private stateOf(entry: T3WatchEntry): string {
     const { title, lastStatus, lastBusy, lastRunId } = entry;
     const pending = this.pending.get(entry);
-    const state = JSON.stringify({
+    return JSON.stringify({
       title,
       lastStatus,
       lastBusy,
@@ -519,9 +583,6 @@ export class T3ThreadWatcher {
       }),
       told: openRequests(pending).filter((eventId) => this.emittedKeys.has(eventId)),
     });
-    if (this.stored.get(entry) === state) return;
-    this.store.saveState(entry.threadId, state);
-    this.stored.set(entry, state);
   }
 
   private restore(entry: T3WatchEntry, stored: string): void {

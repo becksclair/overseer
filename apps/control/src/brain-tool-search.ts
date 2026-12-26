@@ -70,7 +70,7 @@ const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [
   {
     name: "coding",
     description:
-      "Coding workers and T3 coding threads: inspect git repositories, branches, codebases, and files, run shell commands, start coding jobs, inspect status, send follow-ups, and cancel work.",
+      "Coding workers and T3 coding threads: inspect git repositories, branches, codebases, and files, run shell commands, start coding jobs, inspect status, send follow-ups, cancel work, and watch T3 threads.",
   },
   {
     name: "daemon",
@@ -134,6 +134,7 @@ type WrapOptions = {
 function categoryForTool(name: string): string {
   const n = name.toLowerCase();
   if (n.includes("weather")) return "weather";
+  if (n.includes("t3_thread")) return "coding";
   if (n.includes("watch") || n.includes("connector_event")) return "watch_rules";
   if (
     n === "js_reset" ||
