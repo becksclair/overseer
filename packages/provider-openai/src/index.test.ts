@@ -599,6 +599,34 @@ const blocked = async () => {
   return { live, note, told, ask };
 };
 
+/** What she reads of updates after a compaction, given these before it. */
+const restatedUpdates = async (
+  updates: ReadonlyArray<{ brief: string; bare?: boolean }>,
+  language: "en" | "es-ES" = "en",
+) => {
+  const live = harness({ language });
+  await live.start();
+  for (const [index, update] of updates.entries())
+    live.gateway.noteWatch({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      key: `update:${index}`,
+      ...update,
+    });
+  for (const usage_ratio of [0.92, 0.31])
+    live.push({ type: "session.usage.updated", context_window: { usage_ratio } });
+  const appends = live.appends("instructions").map(({ content }) => content as string);
+  for (const content of appends) expect(Buffer.byteLength(content)).toBeLessThanOrEqual(1_600);
+  live.gateway.closeAll();
+  return appends;
+};
+
+const aCard = (name: string) => ({
+  brief: `${name}: ${"the card is under way. ".repeat(15)}End of ${name}.`,
+  bare: true,
+});
+const someNews = (name: string) => ({ brief: `${name}: ${"the parcel moves on. ".repeat(15)}` });
+
 describe("OpenAiLiveGateway", () => {
   test.each(["watch", "phone", "desktop"] as const)(
     "goodbye words never close a %s call without a hangup verdict",
@@ -1488,12 +1516,15 @@ describe("OpenAiLiveGateway", () => {
     live.state.activeTask = "t".repeat(500);
     usage(0.95);
     usage(0.3);
-    const reseed = live.appends("instructions")[1]?.content as string;
+    const [, reseed, updates] = live
+      .appends("instructions")
+      .map(({ content }) => content as string) as [string, string, string];
     expect(reseed).toContain("replacing any earlier state block");
     expect(reseed).toContain("Work in progress: ");
     expect(reseed.length).toBeLessThanOrEqual(1_600);
     expect(reseed.endsWith("state>>>")).toBe(true);
-    expect(reseed.match(/Latest watch update/gu)).toHaveLength(2);
+    expect(updates.length).toBeLessThanOrEqual(1_600);
+    expect(updates.match(/w{600}$/gmu)).toHaveLength(2);
   });
 
   test("a newer watch update replaces the older one and waits for a pending acknowledgement", async () => {
@@ -1691,22 +1722,45 @@ describe("OpenAiLiveGateway", () => {
     live.gateway.closeCall("voice-1");
   });
 
-  test("a card's state survives a compaction, and the cut is marked", async () => {
-    const live = harness();
-    await live.start();
-    live.gateway.noteWatch({
-      voiceSessionId: "voice-1",
-      providerSessionId: "live_1",
-      key: "reminder-card:1",
-      brief: `Waiting for an answer: ${"a card to water the plants ".repeat(12)}`,
-      bare: true,
-    });
-    for (const usage_ratio of [0.92, 0.31])
-      live.push({ type: "session.usage.updated", context_window: { usage_ratio } });
-    const restated = live.appends("instructions").at(-1)!.content as string;
-    expect(restated).toContain("Latest watch update: Waiting for an answer");
-    expect(restated).toMatch(/… \S[^\n]*\nstate>>>$/u);
+  test("what became of earlier cards is restated whole after a compaction, warning included", async () => {
+    const repeat =
+      " They approved an earlier card for the same, and nobody knows whether that went through, so this one can be a repeat.";
+    const cards = [
+      `The owner approved it and the plugin has answered: the message to "Ada" through "mail". What it said is in the task's result. ${"A card takes one tap and then closes. ".repeat(4)}`,
+      `Nobody knows whether it was sent, although the owner approved it: the message to "Teo" through "mail". ${"No answer came back from the plugin. ".repeat(4)}It is not tried again by itself: it could happen twice.`,
+      `Waiting for an answer: an approval card with the message to "Teo" through "mail", in full, is open.${repeat}`,
+    ];
+    const [state, updates, ...more] = await restatedUpdates(
+      cards.map((brief) => ({ brief, bare: true })),
+    );
+    expect(more).toEqual([]);
+    expect(state).toEndWith("No work is in progress.\nstate>>>");
+    const at = cards.map((card) => updates!.indexOf(card.trim()));
+    expect(at).not.toContain(-1);
+    expect(at).toEqual(at.toSorted((a, b) => a - b));
+    expect(updates).not.toMatch(/cut short|left out/u);
   });
+
+  for (const language of ["en", "es-ES"] as const)
+    test(`updates that do not fit one append are cut or counted, the oldest first (${language})`, async () => {
+      const names = Array.from({ length: 9 }, (_, index) => `Card ${index + 1}`);
+      const updates = [...names.map(aCard), someNews("News 1"), someNews("News 2")];
+      const text = (await restatedUpdates(updates, language))[1]!;
+      const [cut, leftOut] =
+        language === "en" ? ["cut short", /(\d+) more/u] : ["cortado", /(\d+) más/u];
+      const lines = text.split("\n").filter((line) => line.startsWith("- "));
+      const whole = lines.filter((line) => !line.includes(cut));
+      // The latest cards are whole, others have at least their start, and the rest is counted. A
+      // later update from outside does not take the place of what became of a card.
+      expect(whole.map((line) => /End of (Card \d)/u.exec(line)?.[1])).toEqual([
+        "Card 7",
+        "Card 8",
+        "Card 9",
+      ]);
+      expect(lines.length).toBeGreaterThan(whole.length);
+      expect(text).not.toContain("News");
+      expect(Number(leftOut.exec(text)?.[1])).toBe(updates.length - lines.length);
+    });
 
   test("a rule Overseer enforces is told as one, once she stops speaking", async () => {
     const live = harness();

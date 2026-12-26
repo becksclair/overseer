@@ -193,8 +193,8 @@ const MAX_WATCH_KEY_CHARS = 256;
 /** Watched things whose latest update is kept for the call. */
 const MAX_WATCH_FACTS = 16;
 /**
- * Results kept to restate after a compaction. The re-seed must fit one append (MAX_APPEND_CHARS),
- * so its header, work line, results and two watch lines are each clipped to fit together.
+ * Results kept to restate after a compaction. They must fit one append (MAX_APPEND_CHARS) with its
+ * header and work line, so each is clipped. Updates go in one of their own.
  */
 const MAX_RESULTS_KEPT = 2;
 
@@ -3140,14 +3140,11 @@ export class OpenAiLiveGateway {
                     : undefined,
                 ),
           ...results.map((result, index) => prompts.compactionResultTold(index, result)),
-          ...[...call.watchFacts.values()]
-            .filter(({ standing }) => !standing)
-            .slice(-2)
-            .map(({ brief }) => prompts.compactionWatchUpdate(clip(brief, 150, prompts.cutShort))),
         ]);
       const spoken = state(call.results.map((result) => withSpokenCodes(result, call.locale)));
       return byteLength(spoken) <= MAX_APPEND_CHARS ? spoken : state(call.results);
     });
+    call.background.push(() => this.restatedUpdates(call));
     this.flushBackground(call);
     // The camera/screen-video note may be gone too. The next frame or capability sync says it again.
     if (call.camera === "on") call.camera = undefined;
@@ -3157,6 +3154,36 @@ export class OpenAiLiveGateway {
       providerSessionId: call.providerSessionId,
       ...compaction,
     });
+  }
+
+  /**
+   * The updates she was given, for after a compaction: whole, as far as one append can carry them.
+   * An earlier card can still matter for what she says of a later one. What does not fit is given by
+   * its start or, if that does not fit either, counted, so that she knows that there is more. What
+   * Overseer itself states, such as what came of a card, goes ahead of news from outside, and what is
+   * newer ahead of what is older.
+   */
+  private restatedUpdates(call: ActiveCall): string {
+    const prompts = openAiPrompts(call.locale);
+    const facts = [...call.watchFacts.values()].filter(({ standing }) => !standing);
+    if (!facts.length) return "";
+    const kept = new Map<WatchFact, string>();
+    const write = () =>
+      prompts.compactionUpdates(
+        facts.flatMap((fact) => kept.get(fact) ?? []),
+        facts.length - kept.size,
+      );
+    const newestFirst = facts.toReversed();
+    for (const fact of [
+      ...newestFirst.filter(({ bare }) => bare),
+      ...newestFirst.filter(({ bare }) => !bare),
+    ])
+      for (const brief of [fact.brief, clip(fact.brief, 150, prompts.cutShort)]) {
+        kept.set(fact, brief);
+        if (byteLength(write()) <= MAX_APPEND_CHARS) break;
+        kept.delete(fact);
+      }
+    return write();
   }
 
   private setStandby(call: ActiveCall, standby: boolean, eventId: unknown): void {
@@ -6999,6 +7026,11 @@ export class OpenAiLiveGateway {
       const next = call.background[0]!;
       const content =
         typeof next === "function" ? next() : typeof next === "string" ? next : next.content;
+      // By now there can be nothing left to restate.
+      if (!content) {
+        call.background.shift();
+        continue;
+      }
       const redactDiagnostic =
         typeof next === "object" && next !== null && next.redactDiagnostic === true;
       // A restatement holds what she was told before, and updates that may still wait to be told.
