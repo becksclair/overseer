@@ -62,6 +62,8 @@ type Call = {
  * The calls are listed often, and once a result was handed over nothing about it changes.
  */
 const handedOver = new WeakMap<Database, Map<string, Map<string, GivenAnswer | null>>>();
+/** So many starts of the daemon may write a brief that a stop cut short. */
+const BRIEF_STARTS = 2;
 /** What the ledger does not hold about the calls of a session. */
 type Now = { liveCallId?: string; writing: (callId: string) => boolean; canWrite: boolean };
 
@@ -173,6 +175,10 @@ export class CallRecords {
     const columns = database.query<{ name: string }, []>("PRAGMA table_info(call_records)").all();
     if (!columns.some(({ name }) => name === "told"))
       database.exec("ALTER TABLE call_records ADD COLUMN told TEXT");
+    // How many more starts of the daemon may write the brief. Every call of the owner's gets them as
+    // it opens, so a kill leaves them too. Null or zero once there is a brief, or none to come.
+    if (!columns.some(({ name }) => name === "brief_due"))
+      database.exec("ALTER TABLE call_records ADD COLUMN brief_due INTEGER");
   }
 
   /**
@@ -182,10 +188,11 @@ export class CallRecords {
   open(sessionId: string, callId: string, startedAt: string, isPrivate: boolean) {
     this.#database
       .query(`
-        INSERT INTO call_records (voice_session_id, call_id, started_at, private, told)
-        VALUES (?, ?, ?, ?, '{}')
+        INSERT INTO call_records (voice_session_id, call_id, started_at, private, told, brief_due)
+        VALUES (?, ?, ?, ?, '{}', ${BRIEF_STARTS})
         ON CONFLICT DO UPDATE SET
           ended_at = NULL, brief = NULL, private = max(private, excluded.private),
+          brief_due = excluded.brief_due,
           told = (SELECT json_group_object(key, json('true')) FROM json_each(call_records.told)
                   WHERE value)
       `)
@@ -199,6 +206,33 @@ export class CallRecords {
         WHERE voice_session_id = ? AND call_id = ?
       `)
       .run(endedAt, Number(isPrivate), sessionId, callId);
+  }
+
+  /** The calls whose brief a stop of the daemon cut short, oldest first. */
+  briefsDue(): { sessionId: string; callId: string }[] {
+    return this.#database
+      .query<{ sessionId: string; callId: string }, []>(`
+        SELECT voice_session_id AS sessionId, call_id AS callId FROM call_records
+        WHERE brief_due > 0 AND brief IS NULL AND private = 0 ORDER BY started_at
+      `)
+      .all();
+  }
+
+  /** This start tries to write it. */
+  briefTried(sessionId: string, callId: string) {
+    this.#database
+      .query(`
+        UPDATE call_records SET brief_due = brief_due - 1
+        WHERE voice_session_id = ? AND call_id = ?
+      `)
+      .run(sessionId, callId);
+  }
+
+  /** It was written, or it will not be unless the owner asks for it. */
+  briefSettled(sessionId: string, callId: string) {
+    this.#database
+      .query("UPDATE call_records SET brief_due = 0 WHERE voice_session_id = ? AND call_id = ?")
+      .run(sessionId, callId);
   }
 
   /**

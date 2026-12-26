@@ -1593,6 +1593,8 @@ const newTalk = (): QuietTalk => ({
   completedCallIds: new Set(),
 });
 
+const callKey = (sessionId: string, callId: string) => JSON.stringify([sessionId, callId]);
+
 export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) {
   const ownsLedger = rawOptions.ledger === undefined;
   const ledger = rawOptions.ledger ?? new Ledger(rawOptions.ledgerPath ?? ":memory:");
@@ -2041,6 +2043,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     /** Advances whenever an offer ends, so an offer told late does not reopen over a newer turn. */
     offerRevision?: number;
   };
+  /** What a recap and a brief are written from, beside what was said. */
+  type EndedCall = Pick<
+    OpenAiConnection,
+    | "providerSessionId"
+    | "providerSessionIds"
+    | "voiceCallId"
+    | "desktopAttemptId"
+    | "startedAtIso"
+    | "closedAtMs"
+    | "closedThroughSequence"
+    | "callDevice"
+    | "forkParent"
+    | "privateStartup"
+    | "episodeSaved"
+  > & {
+    /** The recap that an earlier daemon had saved of it, which this one replaces. */
+    episodeId?: string;
+  };
   const openAiConnections = new Map<string, OpenAiConnection>();
   /** News of what she watches reaches a call that is up, or that waits for new media. */
   const takesNews = (connection: OpenAiConnection | undefined): connection is OpenAiConnection =>
@@ -2052,8 +2072,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     providerSessionIds,
   }: Pick<OpenAiConnection, "voiceCallId" | "desktopAttemptId" | "providerSessionIds">) =>
     voiceCallId ?? desktopAttemptId ?? providerSessionIds?.values().next().value;
-  const callIdForUsage = (connection: OpenAiConnection) =>
-    knownCallId(connection) ?? connection.providerSessionId;
+  const callIdForUsage = (
+    call: Parameters<typeof knownCallId>[0] & Pick<OpenAiConnection, "providerSessionId">,
+  ) => knownCallId(call) ?? call.providerSessionId;
 
   /**
    * Whether a new connection goes on with the call of one whose media is being replaced. It has to
@@ -2084,6 +2105,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         connection.startedAtIso ?? new Date().toISOString(),
         !mayBriefSession(sessionId) || connection.sessionChannel === "phone_call",
       );
+      const key = callKey(sessionId, callIdForUsage(connection));
+      if (cutShort.delete(key)) briefsDue.delete(key);
       publishCall(sessionId, callIdForUsage(connection));
     } catch (error) {
       options.onError?.(error);
@@ -2183,7 +2206,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.episodeRefiner !== undefined &&
       mayBriefSession(sessionId),
     writing: (callId: string) =>
-      briefsDue.has(JSON.stringify([sessionId, callId])) || isRefining(sessionId, callId),
+      briefsDue.has(callKey(sessionId, callId)) || isRefining(sessionId, callId),
   });
   const sessionCall = (sessionId: string, callId: string) =>
     callRecords.get(sessionId, callId, callState(sessionId));
@@ -2223,13 +2246,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     } catch (error) {
       options.onError?.(error);
     }
-    if (briefDue) briefsDue.add(JSON.stringify([sessionId, callId]));
+    if (briefDue) briefsDue.add(callKey(sessionId, callId));
+    else noBriefToCome(sessionId, callId);
     publishCall(sessionId, callId);
   };
+  /** Unless the daemon stops first or the call goes on, no brief comes by itself any more. */
+  const noBriefToCome = (sessionId: string, callId: string) => {
+    if (closing || liveCallId(sessionId) === callId || callState(sessionId).writing(callId)) return;
+    try {
+      callRecords.briefSettled(sessionId, callId);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
   /** The call's last words are in. From here only a pending request keeps its brief "writing". */
-  const briefSettled = (sessionId: string, connection: OpenAiConnection) => {
-    const callId = callIdForUsage(connection);
-    if (briefsDue.delete(JSON.stringify([sessionId, callId]))) publishCall(sessionId, callId);
+  const briefSettled = (sessionId: string, call: EndedCall) => {
+    const callId = callIdForUsage(call);
+    const wasDue = briefsDue.delete(callKey(sessionId, callId));
+    noBriefToCome(sessionId, callId);
+    if (wasDue) publishCall(sessionId, callId);
   };
 
   const usageForLeg = (voiceSessionId: string, providerSessionId: string) => {
@@ -2392,6 +2427,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const callRecords = new CallRecords(ledger.database);
   /** Calls that ended while their last words, and so the request for a brief, are still to come. */
   const briefsDue = new Set<string>();
+  /** Calls that a stop of the daemon cut short, or their brief, until it is known that they are over. */
+  const cutShort = new Map<string, { sessionId: string; callId: string }>();
+  let cutShortTimer: ReturnType<typeof setTimeout> | undefined;
   const forkRegistry =
     options.liveForksEnabled && options.openAiRealtime?.recordCallsEnabled
       ? new LiveForkRegistry(ledger)
@@ -2416,6 +2454,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return [];
     }
   };
+  const recapPointer = ({
+    voiceSessionId,
+    episodeId,
+  }: Pick<CallEpisodeSummary, "voiceSessionId" | "episodeId">) =>
+    ledger.contextPointers.getByRef(voiceSessionId, "episode", episodeId) ??
+    ledger.contextPointers.getByRef(voiceSessionId, "live_fork", episodeId);
   const conversationReader = new ConversationReader({
     database: ledger.database,
     conversationId: () => ledger.conversation.id,
@@ -2450,9 +2494,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...opts,
         isShown: (episode) => ledger.conversation.showsRecap(sessionId, episode),
       }),
-    recapPointer: ({ voiceSessionId, episodeId }) =>
-      ledger.contextPointers.getByRef(voiceSessionId, "episode", episodeId) ??
-      ledger.contextPointers.getByRef(voiceSessionId, "live_fork", episodeId),
+    recapPointer,
     // It was read a while ago, and may have been removed since.
     isEpisodeShown: (sessionId, episode) =>
       callEpisodes.has(episode.episodeId) && ledger.conversation.showsRecap(sessionId, episode),
@@ -2490,7 +2532,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Saves a recap with the tasks and turns it was written from. They decide who else may read it. */
   const saveIndexedEpisode = (
     episode: CallEpisodeSummary,
-    connection: OpenAiConnection,
+    call: EndedCall,
     sources: readonly string[],
   ) =>
     inOneTransaction(ledger.database, () => {
@@ -2507,8 +2549,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       try {
         ledger.contextPointers.upsertPointer({
           parentSessionId: episode.voiceSessionId,
-          kind: connection.forkParent ? "live_fork" : "episode",
-          ...(connection.forkParent && { parentPointerId: connection.forkParent }),
+          kind: call.forkParent ? "live_fork" : "episode",
+          ...(call.forkParent && { parentPointerId: call.forkParent }),
           refId: episode.episodeId,
           providerSessionId: episode.providerSessionId,
           title: episode.topics.join(", ") || episode.endedAt,
@@ -2516,7 +2558,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           topics: episode.topics,
           openLoops: episode.openLoops,
           state: "completed",
-          trust: connection.privateStartup ? "untrusted_external" : "owner_memory",
+          trust: call.privateStartup ? "untrusted_external" : "owner_memory",
           createdAt: episode.startedAt,
           completedAt: episode.endedAt,
         });
@@ -2699,12 +2741,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     pendingEpisodeRefines.set(job, usageCall);
     void job.finally(() => {
       pendingEpisodeRefines.delete(job);
+      noBriefToCome(usageCall.voiceSessionId, usageCall.logicalCallId);
       publishCall(usageCall.voiceSessionId, usageCall.logicalCallId);
     });
   };
   const recordClosedCallEpisode = (
     sessionId: string,
-    connection: OpenAiConnection,
+    connection: EndedCall,
     endingRegister: "friendly" | "flirting" | "task" | "upset" | undefined,
   ) => {
     try {
@@ -2715,7 +2758,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   const saveClosedCallEpisode = (
     sessionId: string,
-    connection: OpenAiConnection,
+    connection: EndedCall,
     endingRegister: "friendly" | "flirting" | "task" | "upset" | undefined,
   ) => {
     if (
@@ -2746,6 +2789,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
     const toldFrom = startedAt ?? conversation.turns[0]?.createdAt ?? endedAt;
     const baseline = buildDeterministicCallEpisode({
+      episodeId: connection.episodeId,
       voiceSessionId: sessionId,
       providerSessionId: connection.providerSessionId,
       // A recap that covers what was cleared is told to nobody. This one begins after the Reset.
@@ -2808,6 +2852,64 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       })
       .catch(() => undefined);
     trackRefine(job, usageCall);
+  };
+  /** The device may come back to a call that was up as the daemon stopped, as to any other. */
+  const awaitCutShort = () => {
+    clearTimeout(cutShortTimer);
+    if (!cutShort.size || closing) return;
+    cutShortTimer = setTimeout(() => finishCutShort(), CALL_RECOVERY_MS);
+    cutShortTimer.unref?.();
+  };
+  /** The calls whose recap and brief the daemon before this one still had to write. */
+  const recoverCutShort = () => {
+    if (options.liveContextEnabled === false || !options.episodeRefiner) return;
+    for (const call of callRecords.briefsDue()) {
+      const { sessionId, callId } = call;
+      const key = callKey(sessionId, callId);
+      cutShort.set(key, call);
+      if (sessionCall(sessionId, callId)?.brief.state === "missing") briefsDue.add(key);
+    }
+    awaitCutShort();
+  };
+  /** Writes what was cut short, except of the call that goes on now. */
+  const finishCutShort = (goesOn?: { sessionId: string; callId: string | undefined }) => {
+    for (const [key, { sessionId, callId }] of cutShort) {
+      if (goesOn?.sessionId === sessionId && goesOn.callId === callId) continue;
+      // Until its new connection is up, nobody knows whether a call goes on.
+      if (!goesOn && creatingOpenAiCalls.has(sessionId)) continue;
+      cutShort.delete(key);
+      try {
+        const call = sessionCall(sessionId, callId);
+        if (!call?.endedAt) continue;
+        const providerSessionId = call.legs.at(-1)!;
+        const saved = callEpisodes.ofLeg(providerSessionId);
+        const pointer = saved && recapPointer(saved);
+        const ended: EndedCall = {
+          voiceCallId: callId,
+          providerSessionId,
+          providerSessionIds: new Set(call.legs),
+          startedAtIso: call.startedAt,
+          closedAtMs: Date.parse(call.endedAt),
+          episodeId: saved?.episodeId,
+          forkParent: pointer?.parentPointerId ?? undefined,
+          // Nothing but the saved recap says whether it was told of anything from outside.
+          privateStartup: pointer?.trust !== "owner_memory",
+        };
+        callRecords.briefTried(sessionId, callId);
+        if (saved?.source !== "synthesized") {
+          recordClosedCallEpisode(sessionId, ended, saved?.registerArc);
+          continue;
+        }
+        // Her own recap was done, so only the card is missing.
+        briefsDue.delete(key);
+        retryCallBrief(sessionId, callId);
+        briefSettled(sessionId, ended);
+      } catch (error) {
+        options.onError?.(error);
+        if (briefsDue.delete(key)) publishCall(sessionId, callId);
+      }
+    }
+    awaitCutShort();
   };
   /**
    * Saves what was written about these legs, unless the call recovered since and has more to tell.
@@ -7876,6 +7978,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     ? callIdForUsage(recoveringMediaConnection)
                     : knownCallId({ voiceCallId, desktopAttemptId }),
             };
+            // Whatever was cut short is over by now, and this call is told of it.
+            if (!analysisSwap) finishCutShort({ sessionId, callId: later.callId });
             const settings = ledger.sessionSettings(sessionId);
             const persona = ledger.personaSnapshot(sessionId);
             const drained = Promise.withResolvers<void>();
@@ -10718,6 +10822,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       deliverTerminalCallback(terminal).catch((error: unknown) => options.onError?.(error));
   }
   jobAlerts.start();
+  recoverCutShort();
   service.resumeCardAlerts();
   // A question outlives a restart, also on the devices that did not ask it.
   if (slot.task) service.cardsMoved(slot.task.sessionId);
@@ -14066,6 +14171,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     async close() {
       closing = true;
       jobAlerts.close();
+      clearTimeout(cutShortTimer);
       episodeRefinerAbort.abort();
       await Promise.allSettled(pendingEpisodeRefines.keys());
       rehearsal.close();

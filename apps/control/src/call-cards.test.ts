@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, describe, expect, jest, onTestFinished, setSystemTime, test } from "bun:test";
 import type { OperatorContract } from "@overseer/operator-contract";
 import {
   conversationPageSchema,
@@ -243,6 +243,9 @@ const talk = (host: Daemon) => {
   host.say("assistant", "The nine o'clock one leaves you the afternoon.");
 };
 const PRICE = "The crossing costs forty pounds.";
+/** As after a brief that could not be written: only the owner can ask for it again. */
+const nothingOwed = ({ database }: Ledger) =>
+  database.exec("UPDATE call_records SET brief_due = 0");
 const stop = async (host: Daemon) => {
   await host.runtime.close();
   host.ledger.close();
@@ -1055,6 +1058,7 @@ describe("call cards", () => {
     await owner.call("POST", { desktopAttemptId });
     talk(host);
     await host.runtime.close();
+    nothingOwed(ledger);
 
     const next = await daemon(ledger);
     const late = Promise.withResolvers<void>();
@@ -1149,6 +1153,7 @@ describe("call cards", () => {
       await host.runtime.close();
       // A kill leaves no end behind.
       if (how === "killed") ledger.database.exec("UPDATE call_records SET ended_at = NULL");
+      nothingOwed(ledger);
 
       const next = await daemon(ledger);
       try {
@@ -1174,6 +1179,287 @@ describe("call cards", () => {
       }
     },
   );
+});
+
+const RECOVERY_MS = 60_000;
+/** Stops the daemon at some point of a call and starts another one on the same ledger. */
+async function stopped(when: "judging" | "writing" | "waiting for last words" | "still up") {
+  const ledger = new Ledger(":memory:");
+  const attempt = { desktopAttemptId: crypto.randomUUID() };
+  const host = await daemon(ledger);
+  const gate = Promise.withResolvers<void>();
+  const owner = await host.connect();
+  await owner.call("POST", attempt);
+  talk(host);
+  const price = giveAnswer(ledger, owner.epoch, "live_1", PRICE);
+  host.say("assistant", "Forty pounds for the crossing.");
+  if (when === "judging") host.opensAfter(gate.promise);
+  if (when === "writing") host.replyWith(async () => (await gate.promise, written()));
+  if (when === "waiting for last words") host.lastWordsAfter(gate.promise);
+  if (when !== "still up") await owner.call("DELETE", attempt);
+  if (when === "writing") await until(() => host.requests.length === 1);
+  const closed = host.runtime.close();
+  if (when !== "waiting for last words") gate.resolve();
+  await closed;
+  const recaps = () =>
+    ledger.database
+      .query<{ summary: string }, []>("SELECT summary FROM call_episode_summaries")
+      .all()
+      .map(({ summary }) => summary);
+  const start = async () => {
+    const next = await daemon(ledger);
+    next.told("forty");
+    onTestFinished(() => next.runtime.close());
+    return next;
+  };
+  return { ledger, attempt, price, recaps, start };
+}
+
+describe("a daemon that stopped before a brief was written", () => {
+  test.each(["judging", "writing", "waiting for last words", "still up"] as const)(
+    "has it written by the next one (%s)",
+    async (when) => {
+      const { price, recaps, start } = await stopped(when);
+      using timers = stoppedClock();
+      const next = await start();
+      const owner = await next.connect("resume");
+      expect(owner.card()!.brief).toEqual({ state: "writing" });
+      expect(next.requests).toEqual([]);
+      jest.advanceTimersByTime(RECOVERY_MS);
+      await timers.until(() => owner.card()!.brief.state === "ready");
+      expect(owner.card()).toMatchObject({
+        brief: { state: "ready", text: BRIEF },
+        answers: [price],
+      });
+      expect(next.requests).toHaveLength(1);
+      expect(recaps()).toEqual([RECAP]);
+    },
+  );
+
+  test("tells the next call what was said, without waiting", async () => {
+    const { recaps, start } = await stopped("still up");
+    const next = await start();
+    const owner = await next.connect("resume");
+    await owner.call("POST", { desktopAttemptId: crypto.randomUUID() });
+    expect(next.instructions[0]).toContain("Which ferry should I take to Port Ellen?");
+    await until(() => owner.cards().some(({ brief }) => brief.state === "ready"));
+    expect(recaps()).toEqual([RECAP]);
+  });
+
+  test("leaves a call alone that goes on", async () => {
+    const { attempt, recaps, start } = await stopped("still up");
+    using timers = stoppedClock();
+    const next = await start();
+    const owner = await next.connect("resume");
+    await timers.through(owner.call("POST", attempt));
+    jest.advanceTimersByTime(RECOVERY_MS);
+    await timers.pass(5);
+    expect(next.requests).toEqual([]);
+    expect(recaps()).toEqual([]);
+    next.say("user", "Book the ferry then.");
+    next.say("assistant", "Booked for nine.");
+    await timers.through(owner.call("DELETE", attempt));
+    await timers.until(() => owner.card()!.brief.state === "ready");
+    expect(next.requests).toHaveLength(1);
+    expect(recaps()).toEqual([RECAP]);
+  });
+
+  test("has two starts try it at most, and only the owner's tap after that", async () => {
+    const { start } = await stopped("still up");
+    for (const isTried of [true, true, false]) {
+      using timers = stoppedClock();
+      const next = await start();
+      const gate = Promise.withResolvers<void>();
+      next.replyWith(async () => (await gate.promise, written()));
+      const owner = await next.connect("resume");
+      expect(owner.card()!.brief.state).toBe(isTried ? "writing" : "missing");
+      jest.advanceTimersByTime(RECOVERY_MS);
+      if (isTried) await timers.until(() => next.requests.length === 1);
+      else await timers.pass(5);
+      expect(next.requests).toHaveLength(isTried ? 1 : 0);
+      const closed = next.runtime.close();
+      gate.resolve();
+      await closed;
+    }
+  });
+
+  test("does not count a start that stopped before it tried", async () => {
+    const { start } = await stopped("still up");
+    for (let n = 0; n < 3; n++) await (await start()).runtime.close();
+    expect((await (await start()).connect("resume")).card()!.brief.state).toBe("writing");
+  });
+
+  test("has a brief that failed tried again by no start", async () => {
+    const { start } = await stopped("still up");
+    {
+      using timers = stoppedClock();
+      const next = await start();
+      next.replyWith(async () => "nothing of use");
+      const owner = await next.connect("resume");
+      jest.advanceTimersByTime(RECOVERY_MS);
+      await timers.until(() => owner.card()!.brief.state === "missing");
+      await next.runtime.close();
+    }
+    expect((await (await start()).connect("resume")).card()!.brief.state).toBe("missing");
+  });
+
+  test("has nothing written about a call that was kept out of memory", async () => {
+    const { ledger, recaps, start } = await stopped("still up");
+    new CallRecords(ledger.database).exclude(SESSION);
+    using timers = stoppedClock();
+    const next = await start();
+    const owner = await next.connect("resume");
+    jest.advanceTimersByTime(RECOVERY_MS);
+    await timers.pass(5);
+    expect(owner.card()!.brief).toEqual({ state: "none" });
+    expect(next.requests).toEqual([]);
+    expect(recaps()).toEqual([]);
+  });
+
+  test("writes only the card if her own recap was done, and keeps that recap", async () => {
+    const { ledger, recaps, start } = await stopped("writing");
+    const done = "They took the ferry at nine and argued about the hotel.";
+    ledger.database.exec(`
+      UPDATE call_episode_summaries
+      SET source = 'synthesized', register_arc = 'upset', summary = '${done}'
+    `);
+    using timers = stoppedClock();
+    const next = await start();
+    const owner = await next.connect("resume");
+    jest.advanceTimersByTime(RECOVERY_MS);
+    await timers.until(() => owner.card()!.brief.state === "ready");
+    expect(next.requests).toHaveLength(1);
+    expect(recaps()).toEqual([done]);
+  });
+
+  test.each(["owner_memory", "untrusted_external"] as const)(
+    "keeps what the saved recap says of the call (%s)",
+    async (trust) => {
+      const { ledger, recaps, start } = await stopped("writing");
+      const saved = () =>
+        ledger.database
+          .query(`
+            SELECT e.episode_id, e.register_arc, p.trust, p.kind
+            FROM call_episode_summaries e JOIN context_pointers p ON p.ref_id = e.episode_id
+          `)
+          .all();
+      ledger.database.exec("UPDATE call_episode_summaries SET register_arc = 'upset'");
+      ledger.database.query("UPDATE context_pointers SET trust = ?").run(trust);
+      const before = saved();
+      expect(before).toEqual([expect.objectContaining({ register_arc: "upset", trust })]);
+      using timers = stoppedClock();
+      const next = await start();
+      const owner = await next.connect("resume");
+      jest.advanceTimersByTime(RECOVERY_MS);
+      await timers.until(() => owner.card()!.brief.state === "ready");
+      expect(recaps()).toEqual([RECAP]);
+      expect(saved()).toEqual(before);
+    },
+  );
+
+  test("takes a recap for outside text if no recap says what the call was told", async () => {
+    const { ledger, start } = await stopped("still up");
+    using timers = stoppedClock();
+    const next = await start();
+    const owner = await next.connect("resume");
+    jest.advanceTimersByTime(RECOVERY_MS);
+    await timers.until(() => owner.card()!.brief.state === "ready");
+    expect(ledger.database.query("SELECT trust FROM context_pointers").all()).toEqual([
+      { trust: "untrusted_external" },
+    ]);
+  });
+});
+
+describe("a ledger of another release", () => {
+  const RECORDS = `
+    CREATE TABLE call_records (
+      voice_session_id TEXT NOT NULL,
+      call_id TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      ended_at TEXT,
+      private INTEGER NOT NULL DEFAULT 0 CHECK (private IN (0, 1)),
+      brief TEXT,
+      PRIMARY KEY (voice_session_id, call_id)
+    ) STRICT;
+    INSERT INTO call_records (voice_session_id, call_id, started_at, ended_at, private, brief)
+    SELECT voice_session_id, call_id, started_at, ended_at, private, brief FROM newer;
+  `;
+  /** How the calls were kept, by the last release that kept them so. */
+  const EARLIER = {
+    "v15.24.2": "",
+    "v15.30.2": RECORDS,
+    "v16.2.4": `${RECORDS} ALTER TABLE call_records ADD COLUMN told TEXT;`,
+  };
+
+  test.each(Object.entries(EARLIER))("is taken over from %s", async (_release, earlier) => {
+    const { ledger, start } = await stopped("still up");
+    ledger.database.exec(
+      `ALTER TABLE call_records RENAME TO newer; ${earlier} DROP TABLE newer;
+       DELETE FROM call_episode_summaries;`,
+    );
+
+    using timers = stoppedClock();
+    const next = await start();
+    const device = await next.connect("resume");
+    jest.advanceTimersByTime(RECOVERY_MS);
+    await timers.pass(5);
+    // Nobody knows which of these the release before had given up on, so only the owner asks. A
+    // call without any record may even have been kept out of memory.
+    expect(device.card()!.brief.state).toBe(earlier ? "missing" : "none");
+    expect(next.requests).toEqual([]);
+
+    const later = { desktopAttemptId: crypto.randomUUID() };
+    await timers.through(device.call("POST", later));
+    talk(next);
+    await timers.through(device.call("DELETE", later));
+    await timers.until(() => device.cards().some(({ brief }) => brief.state === "ready"));
+    expect(new CallRecords(ledger.database).briefsDue()).toEqual([]);
+  });
+
+  test("still serves v16.2.4 after a rollback", async () => {
+    const { ledger, attempt, start } = await stopped("still up");
+    const { database } = ledger;
+    const [callId, startedAt] = [attempt.desktopAttemptId, new Date().toISOString()];
+
+    // What that release does to the table, in its own words.
+    const columns = database.query<{ name: string }, []>("PRAGMA table_info(call_records)").all();
+    expect(columns.some(({ name }) => name === "told")).toBe(true);
+    const open = database.query(`
+      INSERT INTO call_records (voice_session_id, call_id, started_at, private, told)
+      VALUES (?, ?, ?, ?, '{}')
+      ON CONFLICT DO UPDATE SET
+        ended_at = NULL, brief = NULL, private = max(private, excluded.private),
+        told = (SELECT json_group_object(key, json('true')) FROM json_each(call_records.told)
+                WHERE value)
+    `);
+    const end = database.query(`
+      UPDATE call_records SET ended_at = ?, private = max(private, ?)
+      WHERE voice_session_id = ? AND call_id = ?
+    `);
+    const saveBrief = database.query(`
+      UPDATE call_records SET brief = ?, told = json_patch(?, told)
+      WHERE voice_session_id = ? AND call_id = ? AND private = 0
+    `);
+    const adopt = database.query(`
+      INSERT OR IGNORE INTO call_records (voice_session_id, call_id, started_at, ended_at)
+      VALUES (?, ?, ?, ?)
+    `);
+    for (const id of [callId, "a later call"]) {
+      open.run(SESSION, id, startedAt, 0);
+      end.run(startedAt, 0, SESSION, id);
+      saveBrief.run(BRIEF, "{}", SESSION, id);
+    }
+    adopt.run(SESSION, "an old call", startedAt, startedAt);
+
+    // And after the next update, nothing of that release is written again.
+    using timers = stoppedClock();
+    const next = await start();
+    const device = await next.connect("resume");
+    jest.advanceTimersByTime(RECOVERY_MS);
+    await timers.pass(5);
+    expect(next.requests).toEqual([]);
+    expect(device.card()!.brief).toEqual({ state: "ready", text: BRIEF });
+  });
 });
 
 test("calls from before the cards show the recap she wrote, and never the quoted baseline", async () => {
