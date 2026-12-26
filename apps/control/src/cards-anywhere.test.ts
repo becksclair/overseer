@@ -488,30 +488,30 @@ const phoneAgain = async (work: Work) => {
 describe("every kind of card that can open", () => {
   type Kind = CardAnswer["kind"];
   // A kind without an entry fails the type check. One that no other device shows needs a reason.
-  const OPENED_BY: Record<Exclude<Kind, RetiredCardKind>, (file: string, rule: string) => Call> = {
+  const OPENED_BY: Record<Exclude<Kind, RetiredCardKind>, (file: string) => Call> = {
     plugin: (file) => send("Ana", `overseer-file:${file}`),
     coding: () => ["delegate_coding", { task: "Fix the formatter." }],
-    action: (_, ruleId) => ["remove_watch_rule", { ruleId }],
     draft: () => [
       "draft_message",
       { recipient: { name: "Ana", address: "ana@example.test" }, subject: "Hi", body: "At six?" },
     ],
   };
-  const NEVER_OPENED: Record<RetiredCardKind, (reminderId: string) => Call> = {
+  const NEVER_OPENED: Record<RetiredCardKind, (reminderId: string, ruleId: string) => Call> = {
     create: () => [
       "create_reminder",
       { title: "Tulips", dueAt: "2099-01-03T18:00:00+01:00", timezone: "Europe/Madrid" },
     ],
     pause: (reminderId) => ["pause_reminder", { reminderId }],
     move: (reminderId) => ["move_reminder", { reminderId, dueAt: "2099-02-03T18:00:00+01:00" }],
+    watch: (_, ruleId) => ["remove_watch_rule", { ruleId }],
   };
 
   test.each(Object.entries(OPENED_BY))("shows on another device: %s", async (kind, call) => {
-    const { work, watchRules, mac, phone } = await devices();
+    const { work, mac, phone } = await devices();
     const desk = await mac();
     const pocket = await phone();
     const file = await desk.upload("menu.txt", "Menu");
-    work.follow([call(file, watchRules.addRule({ name: "Parcels", action: "badge" }).id)]);
+    work.follow([call(file)]);
     const input = task("mac", desk.socket.epoch, "first", "Do it");
     input.payload.attachmentIds.push(file);
     desk.socket.send(input);
@@ -524,7 +524,7 @@ describe("every kind of card that can open", () => {
   });
 
   test.each(Object.entries(NEVER_OPENED))("is not this one: %s", async (_, call) => {
-    const { work, mac } = await devices();
+    const { work, watchRules, mac } = await devices();
     const desk = await mac();
     const { reminder } = work.ledger.reminders.create(
       {
@@ -535,7 +535,7 @@ describe("every kind of card that can open", () => {
       },
       Date.now(),
     );
-    work.follow([call(reminder.id)]);
+    work.follow([call(reminder.id, watchRules.addRule({ name: "Parcels", action: "badge" }).id)]);
     desk.socket.send(task("mac", desk.socket.epoch, "change", "Change the tulips"));
     const opened = () => /"state":"pending"/u.test(JSON.stringify(desk.socket.messages));
     await until(() => outcomes(work.ledger, "mac").length > 0 || opened());
@@ -589,28 +589,21 @@ describe("work whose card waits", () => {
     expect(await speak("spoken again")).toMatchObject({ isElsewhere: true });
   });
 
-  test.each(["a message", "a watch rule"])(
-    "ends at once when its part becomes a phone call, for %s",
-    async (what) => {
-      const { work, sentDrafts, watchRules, mac, phone } = await devices();
-      const desk = await mac();
-      const pocket = await phone();
-      const rule = watchRules.addRule({ name: "Parcels", action: "badge" });
-      const isRule = what === "a watch rule";
-      work.follow([isRule ? ["remove_watch_rule", { ruleId: rule.id }] : draft]);
-      const words = "Tidy up";
-      pocket.socket.send({
-        ...task("pocket", pocket.socket.epoch, "tidy", words),
-        source: "android",
-      });
-      await desk.sees();
-      await work.phoneCall("pocket", pocket.socket.epoch);
-      await desk.noneOpen();
-      await until(() => work.state("tidy") !== "active");
-      expect(sentDrafts).toEqual([]);
-      expect(watchRules.findRule(rule.id)).toBeDefined();
-    },
-  );
+  test("ends at once when its part becomes a phone call", async () => {
+    const { work, sentDrafts, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    work.follow([draft]);
+    pocket.socket.send({
+      ...task("pocket", pocket.socket.epoch, "tidy", "Tidy up"),
+      source: "android",
+    });
+    await desk.sees();
+    await work.phoneCall("pocket", pocket.socket.epoch);
+    await desk.noneOpen();
+    await until(() => work.state("tidy") !== "active");
+    expect(sentDrafts).toEqual([]);
+  });
 });
 
 /** What came with the owner's latest words. */

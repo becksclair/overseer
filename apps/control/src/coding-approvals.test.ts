@@ -216,7 +216,6 @@ test("classifies only eligible calls and releases only the owner's exact task", 
   for (const [tool, args] of [
     ["delegate_coding", { ...proposal, extra: true }],
     ["coding_steer", { jobId: crypto.randomUUID(), message: instruction }],
-    ["coding_cancel", { jobId: crypto.randomUUID() }],
   ] as const)
     expect(await f.tools.invoke(tool, args, tainted)).toMatchObject({ kind: "denied" });
   await f.tools.invoke("coding_status", {}, tainted);
@@ -248,10 +247,10 @@ test("classifies only eligible calls and releases only the owner's exact task", 
   expect(requests).toHaveLength(1);
 });
 
-test("parallel coding calls get distinct cards in order, without preventing a status read", async () => {
+test("parallel coding calls after outside text get distinct cards in order, without preventing a status read", async () => {
   await using f = await fixture();
   const start = (task: string) =>
-    f.tools.invoke("delegate_coding", { task }, { toolCallId: task, untrustedSources: ["batch"] });
+    f.tools.invoke("delegate_coding", { task }, { toolCallId: task, untrustedSources: ["gmail"] });
   const one = start("First");
   const two = start("Second");
   const first = await f.card();
@@ -266,11 +265,41 @@ test("parallel coding calls get distinct cards in order, without preventing a st
   expect(second.args).toEqual({ task: "Second" });
   expect(second.approvalId).not.toBe(first.approvalId);
   expect(second.expiresAt).toBe(Date.now() + 120_000);
-  expect(second.reason).not.toContain("outside content");
   await f.decide(second.approvalId, "second");
   expect(await two).toMatchObject({ status: "started" });
   expect(f.effects).toEqual(["launch", "Second"]);
 });
+
+test("several jobs of one request start without a card, together and one after another", async () => {
+  await using f = await fixture({ cards: false });
+  const start = (task: string, untrustedSources?: string[]) =>
+    f.tools.invoke("delegate_coding", { task }, { toolCallId: task, untrustedSources });
+  const started = { kind: "result", status: "started" };
+  expect(await Promise.all([start("First", ["batch"]), start("Second", ["batch"])])).toMatchObject([
+    started,
+    started,
+  ]);
+  expect(await start("Third")).toMatchObject(started);
+  expect(f.effects).toEqual(["launch", "First", "launch", "Second", "launch", "Third"]);
+});
+
+test.each([false, true])(
+  "a job stops without a card after outside text, also in Kate's own check (%s)",
+  async (isOwnCheck) => {
+    const progress = { run: 0, additions: 0, isOwnerSilent: false };
+    await using f = await fixture({ cards: false, progress });
+    const { jobId } = (await f.tools.invoke(
+      "delegate_coding",
+      { task: instruction },
+      { toolCallId: "start" },
+    )) as { jobId: string };
+    progress.isOwnerSilent = isOwnCheck;
+    const stop = () => f.tools.invoke("coding_cancel", { jobId }, tainted);
+    expect(await stop()).toMatchObject({ status: "stopped" });
+    expect(await stop()).toMatchObject({ status: "stopped" });
+    expect(f.effects).toEqual(["launch", instruction, "stop"]);
+  },
+);
 
 test("a clean job spends automatic approval before a worker result and repeated task", async () => {
   let calls = 0;
@@ -316,25 +345,6 @@ test.each([
   }
   expect(await job).toMatchObject({ kind: "denied", reason: expect.stringContaining(said) });
   expect(f.effects).toEqual([]);
-});
-
-test("a stale stop decision cannot change the outstanding job or queue a later interrupt", async () => {
-  await using f = await fixture();
-  const { jobId } = (await f.tools.invoke(
-    "delegate_coding",
-    { task: instruction },
-    { toolCallId: "start" },
-  )) as { jobId: string };
-  const stop = f.tools.invoke("coding_cancel", { jobId }, tainted);
-  const card = await f.card();
-  expect(card.tool).toBe("coding_cancel");
-  f.binding.reasoningEffort = "high";
-  await f.decide(card.approvalId);
-  expect(await stop).toMatchObject({ kind: "denied" });
-  expect(f.effects).toEqual(["launch", instruction]);
-  expect(f.ledger.database.query("select state from coding_worker_jobs").get()).toEqual({
-    state: "open",
-  });
 });
 
 test("a changed instruction needs a card without a paid check and one decision covers only the shown action", async () => {
@@ -471,15 +481,6 @@ test("missing and unavailable judges require native consent for each coding muta
     expect(f.effects).toEqual(["launch", instruction]);
     await f.decide(second.approvalId, "steer");
     expect(await steer).toMatchObject({ status: "sent" });
-    const cancel = f.tools.invoke("coding_cancel", { jobId }, tainted);
-    const third = await f.card();
-    expect(third).toMatchObject({ tool: "coding_cancel", args: { jobId } });
     expect(f.effects).toEqual(["launch", instruction, followup.message]);
-    await f.decide(third.approvalId, "cancel");
-    expect(await cancel).toMatchObject({ status: "stopped" });
-    expect(await f.tools.invoke("coding_cancel", { jobId }, tainted)).toMatchObject({
-      status: "stopped",
-    });
-    expect(f.effects).toEqual(["launch", instruction, followup.message, "stop"]);
   }
 });

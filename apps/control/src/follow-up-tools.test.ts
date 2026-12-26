@@ -316,14 +316,16 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       },
     );
 
-    test("a coding job, unless the owner approves a second one", async () => {
+    // Whether another job is the same work in other words is for her to judge, so she has to know.
+    test("a coding job without reading that it already runs", async () => {
       const at = await conversation();
-      await at.ask(ending, [codingJob("Fix the formatter.")], [codingJob("Repair the formatter.")]);
-      const card = await at.screen.sees();
-      expect(card).toMatchObject({ kind: "action", card: { tool: "delegate_coding" } });
-      expect(at.jobs).toEqual(["Fix the formatter."]);
-      at.screen.elsewhere(at.screen.approval(card, "deny"));
-      await at.over();
+      await at.ask(ending, [codingJob("Fix the formatter.")], [["coding_status", {}]]);
+      const { text } = (await at.over()).at(-2)!;
+      const { job_id } = at.ledger.database
+        .query<{ job_id: string }, []>("SELECT job_id FROM coding_worker_jobs")
+        .get()!;
+      expect(text).toContain("Fix the formatter.");
+      expect(text).toContain(job_id);
       expect(at.jobs).toEqual(["Fix the formatter."]);
     });
   });

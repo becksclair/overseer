@@ -136,13 +136,7 @@ import {
 } from "./routine-runs.ts";
 import { currentOwner, type RoutineOwner } from "./routine-transcripts.ts";
 import type { ActionDetails } from "./action-review.ts";
-import {
-  createDeviceActions,
-  deviceTools,
-  type CallMotion,
-  type IntentCandidate,
-  type PhoneResult,
-} from "./device-tools.ts";
+import { createDeviceActions, deviceTools, type CallMotion } from "./device-tools.ts";
 import {
   BTW_HTTP_BODY_MAX_BYTES,
   handleBtwHttpRequest,
@@ -228,7 +222,7 @@ import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
 import {
   daemonToolScopeKey,
   isDaemonApprovalId,
-  notifyDaemonToolApprovalsChanged,
+  watchRemovalReceipt,
   type DaemonToolOwner,
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
@@ -390,7 +384,6 @@ import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
   type PhoneCallToolEvent,
-  sendDtmfToolName,
 } from "./phone-call-tools.ts";
 import {
   bindVoiceCallTools,
@@ -972,7 +965,7 @@ const ANSWERED_BY = {
   move: "reminderMoveCards",
   coding: "codingApprovalCards",
   plugin: "pluginApprovalCards",
-  action: "actionApprovalCards",
+  watch: "actionApprovalCards",
 } as const satisfies Record<CardAnswer["kind"], keyof SocketData>;
 /** After these a card can be open, or no longer be. */
 const MOVES_CARDS: ReadonlySet<EventEnvelope["type"]> = new Set([
@@ -2178,17 +2171,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
 
   function approvalScreen(
     socket: ServerWebSocket<SocketData> | undefined,
-    owner: DaemonToolScope,
     active: DaemonToolScope | undefined,
     shown: ShownCall,
   ): PluginApprovalScreen {
     if (socket && !socket.data.pluginApprovalCards) return "no_screen";
     if (socket && !showsCall(socket.data, shown) && !anyShowsCards(isLongSummary(shown)))
       return "outdated_app";
-    const taken =
-      (active && codingApprovals.currentCard(active)) ||
-      daemonTools.currentCard(owner, active)?.state === "pending";
-    if (taken) return "busy";
+    if (active && codingApprovals.currentCard(active)) return "busy";
     return socket ? "ready" : "no_screen";
   }
 
@@ -2250,7 +2239,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const kept = {
       coding: { kind: "action", card: scope && codingApprovals.currentCard(scope) },
       plugin: { kind: "action", card: pluginApprovals.currentCard(owner) },
-      action: { kind: "action", card: daemonTools.currentCard(owner, scope) },
       draft: { kind: "draft", card: drafts.currentCard(owner, scope) },
     } satisfies Record<Exclude<CardAnswer["kind"], RetiredCardKind>, object>;
     const daemonCards = Object.values(kept).flatMap(({ kind, card }) => {
@@ -2324,7 +2312,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     moves: reminderMoves,
     coding: codingApprovals,
     plugins: pluginApprovals,
-    actions: daemonTools,
+    watchReceipt: (command, owner) => watchRemovalReceipt(ledger, command, owner),
     onReminder: () => reminders.changed(),
   });
   function answerOperator(command: CommandEnvelope, data: SocketData) {
@@ -2454,9 +2442,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           approval:
             (socket.data.codingApprovalCards && scope
               ? codingApprovals.currentCard(scope)
-              : undefined) ??
-            (plugin && showsCall(socket.data, plugin.args) ? plugin : undefined) ??
-            (owner ? daemonTools.currentCard(owner, scope) : null),
+              : undefined) ?? (plugin && showsCall(socket.data, plugin.args) ? plugin : null),
         };
         socket.send(JSON.stringify(message));
       }
@@ -2505,8 +2491,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   ) {
     const effectiveTrustTier: TrustTier =
       trustTier ?? (options.isPhoneCallSession?.(sessionId) === true ? "external_phone" : "owner");
-    const ownerShowsActions = () => cardsReachOwner(sessionId, dispatchId, "actionApprovalCards");
-    const binding = daemonTools.bind(
+    return daemonTools.bind(
       trigger,
       resolveCurrentScope ??
         (() => {
@@ -2516,18 +2501,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       expectedScope,
       effectiveTrustTier,
     );
-    return {
-      tools: ownerShowsActions()
-        ? binding.tools
-        : binding.tools.filter(({ name }) => name !== "remove_watch_rule"),
-      invoke(name: string, args: unknown) {
-        if (name === "remove_watch_rule" && !ownerShowsActions())
-          return { kind: "denied", reason: "The owner cannot review this action" } as const;
-        const result = binding.invoke(name, args);
-        if (name === "remove_watch_rule") cardsChanged(sessionId);
-        return result;
-      },
-    };
   }
   function connectedCallDevice(sessionId: string, epoch: number) {
     for (const data of clients.values()) {
@@ -2670,7 +2643,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
 
   const notifyDecisionWaiters = () => {
-    notifyDaemonToolApprovalsChanged(ledger.database);
     notifyDaemonDraftsChanged(ledger.database);
   };
 
@@ -3468,7 +3440,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const current = currentScope();
               return !!current && daemonToolScopeKey(current) === daemonToolScopeKey(scope);
             },
-            (shown) => approvalScreen(socket, scope, daemonToolScope(sessionId, socket), shown),
+            (shown) => approvalScreen(socket, daemonToolScope(sessionId, socket), shown),
             () => {
               sendApprovalCards(socket);
               options.workGraph?.markDirty(sessionId);
@@ -3836,12 +3808,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   ? (body.action as Parameters<WatchRulesBroker["addRule"]>[0]["action"])
                   : "badge",
             });
-            notifyDecisionWaiters();
             return json({ rule }, 201);
           }
           if (request.method === "DELETE" && watchRuleMatch[1]) {
             const removed = watchRules.removeRule(decodeURIComponent(watchRuleMatch[1]));
-            if (removed) notifyDecisionWaiters();
             return json({ ok: true, removed });
           }
         } catch (error) {
@@ -7471,8 +7441,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const intents = deviceAway
         ? deviceSupport.get(awayId) !== "actions"
         : !!device?.socket?.data.intentActions;
-      /** What the phone offered, for the owner to read on a card. The model names it by its ID. */
-      const foundIntents = new Map<string, IntentCandidate>();
       const actions: OperatorToolBinding = {
         tools:
           device?.session && (device.socket || deviceAway)
@@ -7499,8 +7467,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
           if (!active()) return denied;
           noteRead(name);
-          const { candidates = [] } = result.structuredContent as Pick<PhoneResult, "candidates">;
-          for (const candidate of candidates) foundIntents.set(candidate.id, candidate);
           return { kind: "untrusted", source: "device", data: result.structuredContent };
         },
       };
@@ -7605,8 +7571,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 cardsContinue,
                 () =>
                   cardsReachOwner(sessionId, dispatchId, "codingApprovalCards") &&
-                  !pluginApprovals.currentCard(expected) &&
-                  daemonTools.currentCard(expected, expected)?.state !== "pending",
+                  !pluginApprovals.currentCard(expected),
                 refreshCards,
                 codesAlone,
               ),
@@ -7791,7 +7756,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (shown) =>
               approvalScreen(
                 targetFor(ledger.actionSession(sessionId), false)?.socket,
-                expected,
                 daemonToolScope(sessionId),
                 shown,
               ),
@@ -7850,13 +7814,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (trigger === "user" || allowVoicePlugins)
           ? bindConnectorEventTools({
               connectorEvents: options.connectorEvents,
-              getPermissionTier: (plugin) =>
-                ledger.plugins.getInstallation(plugin)?.permissionTier ?? "ask",
               isPluginEnabled: (plugin) => ledger.plugins.getInstallation(plugin)?.enabled === true,
               isCurrent: isOwnerCurrent,
-              isTurnTainted: isTainted,
-              isOwnerSilent: () => progress?.().isOwnerSilent === true,
-              authorizePluginCall,
             })
           : undefined;
       // Binding precedes dispatch admission. The run and owner were checked above,
@@ -7936,13 +7895,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       /** What a card says in place of arguments that only have an ID, or that read badly as data. */
       const cardDetails = (tool: string, args: unknown): ActionDetails | undefined => {
         const given = (args ?? {}) as Record<string, unknown>;
-        const { reminderId, id, candidateId, text, digits, url } = given;
-        /** Those of these arguments that are words, by what they are called on the card. */
-        const inWords = (labels: Record<string, string>) => {
-          const names = Object.keys(labels).filter((name) => typeof given[name] === "string");
-          const lines = Object.fromEntries(names.map((name) => [labels[name]!, given[name]]));
-          return { names, lines };
-        };
+        const { reminderId, id, text, url } = given;
         switch (tool) {
           case "open_link":
           case PUBLIC_WEB_FETCH_TOOL_NAME: {
@@ -7954,18 +7907,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ? aboutCall(["url"], { Address: opened })
               : written;
           }
-          case "run_android_intent": {
-            const found = foundIntents.get(String(candidateId));
-            const { names, lines } = inWords({
-              query: "Search for",
-              mediaType: "Kind",
-              artist: "Artist",
-            });
-            return aboutCall(["candidateId", ...names], {
-              App: found && `${found.app} (${found.label})`,
-              ...lines,
-            });
-          }
           case deleteReminderTool.name: {
             const { reminders: scheduled, pausedReminders } = reminders.list();
             const all = [...scheduled, ...pausedReminders];
@@ -7974,13 +7915,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             });
           }
           case NODE_REPL_JS_TOOL_NAME: {
-            const { names, lines } = inWords({ title: "Title", code: "Script" });
+            const labels = { title: "Title", code: "Script" };
+            const names = (["title", "code"] as const).filter((n) => typeof given[n] === "string");
+            const lines = Object.fromEntries(names.map((name) => [labels[name], given[name]]));
             return names.length ? aboutCall(names, lines) : undefined;
           }
-          case sendDtmfToolName:
-            return aboutCall(["digits"], { "Keypad tones": digits });
-          case "add_standing_instruction":
-            return aboutCall(["text"], { "New standing instruction": text });
           case "update_standing_instruction":
           case "delete_standing_instruction": {
             const now = ledger.standingInstructions.list().find((one) => one.id === id)?.text;
@@ -8353,25 +8292,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
-          if (
-            name === "remove_watch_rule" &&
-            (codingApprovals.currentCard(expected) || pluginApprovals.currentCard(expected))
-          )
-            return denied;
           if (!isCurrent()) return denied;
           const result = binding.invoke(name, args);
           if (isUntrustedToolResult(result)) turnTainted = true;
-          if (result.kind !== "approval-required") return result;
-          options.workGraph?.markDirty(sessionId);
-          // The call stays open until the owner decides, so the model reports the actual outcome.
-          try {
-            return await daemonTools.awaitDecision(result.approval.approvalId, {
-              signal: call.signal,
-              isCurrent: cardsLive,
-            });
-          } finally {
-            refreshCards();
-          }
+          return result;
         },
       };
       const { invoke } = registry;

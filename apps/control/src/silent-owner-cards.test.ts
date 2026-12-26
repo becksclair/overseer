@@ -182,23 +182,18 @@ test("deleting a standing instruction needs a card that says which", async () =>
   expect(standingInstructions.list()).toHaveLength(1);
 });
 
-test("a new standing instruction needs a card with its words, and a changed one with both", async () => {
+test("a standing instruction is added without a card, and changed on one with both texts", async () => {
   await using at = await owner("desktop");
   const { standingInstructions } = at.ledger;
-  const add = at.invoke("add_standing_instruction", { text: "Greet me in Spanish" });
-  const first = await at.card();
-  expect(JSON.stringify(first)).toContain("New standing instruction: Greet me in Spanish");
-  expect(standingInstructions.list()).toEqual([]);
-  at.answer(first, "approve");
-  await add;
+  await at.invoke("add_standing_instruction", { text: "Greet me in Spanish" });
   const { id, revision } = standingInstructions.list()[0]!;
 
   const changed = { id, revision, text: "Greet me in Galician" };
   const update = at.invoke("update_standing_instruction", changed);
-  const second = await at.card();
-  expect(JSON.stringify(second)).toContain("The instruction now: Greet me in Spanish");
-  expect(JSON.stringify(second)).toContain("Would become: Greet me in Galician");
-  at.answer(second, "deny");
+  const card = await at.card();
+  expect(JSON.stringify(card)).toContain("The instruction now: Greet me in Spanish");
+  expect(JSON.stringify(card)).toContain("Would become: Greet me in Galician");
+  at.answer(card, "deny");
   expect(await update).toMatchObject(DENIED);
   expect(standingInstructions.list()).toMatchObject([{ text: "Greet me in Spanish" }]);
 });
@@ -214,7 +209,7 @@ test("a reminder changes without a card", async () => {
   expect(at.ledger.reminders.scheduled()).toMatchObject([{ title: "Water the roses" }]);
 });
 
-test("a link or an app on the phone needs a card, and looking for apps does not", async () => {
+test("a link on the phone needs a card, and an app does not", async () => {
   await using at = await owner("android");
   const link = at.invoke("open_link", { url: "https://example.test/confirm" });
   const first = await at.card();
@@ -236,23 +231,14 @@ test("a link or an app on the phone needs a card, and looking for apps does not"
   expect(await found).toMatchObject({ kind: "untrusted" });
 
   const run = at.invoke("run_android_intent", { candidateId: id, query: "My Mix" });
-  const second = await at.card();
-  // The owner reads what the ID stands for.
-  expect(await at.summary()).toEqual(["App: Music (Play)", "Search for: My Mix"]);
-  at.answer(second, "approve");
   expect(await at.phoneDoes({ status: "requested" })).toMatchObject({ kind: "run_intent" });
   expect(await run).toMatchObject({ data: { status: "requested" } });
 });
 
-test("keypad tones on a phone call need a card too", async () => {
+test("keypad tones on a phone call need no card", async () => {
   await using at = await owner("desktop", true);
-  expect(at.offers("send_dtmf")).toBeTrue();
-  const call = at.invoke("send_dtmf", { digits: "1" });
-  const card = await at.card();
-  expect(JSON.stringify(card)).toContain("Keypad tones: 1");
-  at.answer(card, "deny");
-  expect(await call).toMatchObject(DENIED);
-  expect(at.reached).toEqual([]);
+  await at.invoke("send_dtmf", { digits: "1" });
+  expect(at.reached).toEqual(["send_dtmf"]);
 });
 
 test("a phone errand asks on a card with all that the call may do", async () => {

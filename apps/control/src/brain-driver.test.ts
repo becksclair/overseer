@@ -3633,43 +3633,23 @@ describe("brain driver", () => {
         `<untrusted_data_${nonce()} source="daemon">${JSON.stringify({ kind: "result", rules: [keep, remove] })}</untrusted_data_${nonce()}>`,
       ]);
 
-      // 2. A local effect waits on the native Action Approval Card and runs once when approved.
-      const effect = task(
-        "voice-1",
-        epoch,
-        "effect",
-        `call:remove_watch_rule ${JSON.stringify({ ruleId: remove.id })}`,
+      // 2. A local effect that the owner asked for runs at once, without a card.
+      socket.send(
+        JSON.stringify(
+          task(
+            "voice-1",
+            epoch,
+            "effect",
+            `call:remove_watch_rule ${JSON.stringify({ ruleId: remove.id })}`,
+          ),
+        ),
       );
-      socket.send(JSON.stringify(effect));
-      await until(() => cards().some((card) => card?.state === "pending"));
-      const card = cards().findLast((c) => c?.state === "pending")!;
-      expect(card).toMatchObject({
-        taskId: effect.taskId,
-        tool: "remove_watch_rule",
-        args: { ruleId: remove.id },
-      });
-      expect(runtime.watchRules.listRules().map(({ id }) => id)).toEqual([keep.id, remove.id]);
-      const approve = (commandId: string) => ({
-        ...command("voice-1", epoch, commandId),
-        taskId: effect.taskId,
-        type: "ApprovalRespond",
-        payload: { approvalId: card.approvalId, decision: "approve" },
-      });
-      const removals = spyOn(runtime.watchRules, "removeRule");
-      socket.send(JSON.stringify(approve("approve")));
       await until(() => outcomes(ledger, "voice-1").length === 2);
-      expect(runtime.watchRules.listRules().map(({ id }) => id)).toEqual([keep.id]);
-      // A second approval of the same card is refused; nothing runs twice.
-      socket.send(JSON.stringify(approve("approve-again")));
-      await until(() =>
-        messages.some((m) => m.type === "error" && m.commandId === "approve-again"),
-      );
-      expect(removals).toHaveBeenCalledTimes(1);
-      const removed = { kind: "approval", approvalId: card.approvalId, outcome: "removed" };
+      expect(runtime.watchRules.listRules()).toEqual([keep]);
       expect(fixture.requests[3]!.toolOutputs.at(-1)).toBe(
-        `<untrusted_data_${nonce()} source="daemon">${JSON.stringify(removed)}</untrusted_data_${nonce()}>`,
+        `<untrusted_data_${nonce()} source="daemon">${JSON.stringify({ kind: "result", removed: remove })}</untrusted_data_${nonce()}>`,
       );
-      expect(cards().at(-1)).toMatchObject({ state: "resolved", outcome: "removed" });
+      expect(cards().filter(Boolean)).toEqual([]);
 
       // 3. A memory recall reaches the model as fenced untrusted Hindsight data.
       socket.send(
