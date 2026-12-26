@@ -415,6 +415,15 @@ export async function openLab(options: {
   const closers: (() => unknown)[] = [];
   let walled: Walled | undefined;
   const close = () => closeAll(closers, walled);
+  /** Ends her daemon, and with it every model call it would still make. What it wrote stays. */
+  const stopWorkers = async () => {
+    if (!walled) return;
+    walled.kill("SIGTERM");
+    await Promise.race([walled.exited, Bun.sleep(8_000)]);
+    if (walled.exitCode === null) walled.kill("SIGKILL");
+    // By now the folders hold only plain files and folders.
+    await walled.exited;
+  };
   /** Noted before it happens, so that nothing can seem to arrive ahead of its cause. */
   const changed = (
     source: string,
@@ -537,11 +546,7 @@ export async function openLab(options: {
     });
     walled = daemon;
     closers.push(async () => {
-      daemon.kill("SIGTERM");
-      await Promise.race([daemon.exited, Bun.sleep(8_000)]);
-      if (daemon.exitCode === null) daemon.kill("SIGKILL");
-      // By now the folders hold only plain files and folders.
-      await daemon.exited;
+      await stopWorkers();
       // Synthetic throughout, and the log already leaves out the credentials of its environment.
       await cp(join(home, "diagnostics"), join(evidence, "diagnostics"), { recursive: true });
     });
@@ -742,6 +747,7 @@ export async function openLab(options: {
       changes,
       recallQueries: memory.queries,
       close,
+      stopWorkers,
       drafts: whatsapp.drafts,
       /** WhatsApp stops answering, or answers again. */
       reachWhatsApp: whatsapp.reach,

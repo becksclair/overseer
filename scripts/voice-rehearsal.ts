@@ -119,8 +119,9 @@ export async function askModel(
 /** The words come from a text model. Its cost is added up as the calls are made. */
 export function createReader(apiKey: string, model = REHEARSAL_MODEL) {
   const spent = { usd: 0 };
-  const ask = (instructions: string, history: readonly Message[]) =>
-    askModel(
+  const underWay = new Set<Promise<unknown>>();
+  const ask = (instructions: string, history: readonly Message[]) => {
+    const asked = askModel(
       apiKey,
       model,
       {
@@ -130,13 +131,22 @@ export function createReader(apiKey: string, model = REHEARSAL_MODEL) {
       },
       spent,
     );
+    underWay.add(asked);
+    const over = () => void underWay.delete(asked);
+    void asked.then(over, over);
+    return asked;
+  };
   const read: Reader = async (...turn) => {
     // Now and then a reply has no message in it. That is no reason to lose the call.
     const text = (await ask(...turn)) || (await ask(...turn));
     if (!text) throw new Error("The rehearsal model returned no words");
     return JSON.parse(text) as Reply;
   };
-  return { read, spent };
+  /** Resolves once every call under way has said what it cost. */
+  const idle = async () => {
+    while (underWay.size) await Promise.allSettled(underWay);
+  };
+  return { read, spent, idle };
 }
 
 /** Its timings and turns come from the line, so nothing about them counts as measured. */
@@ -384,6 +394,7 @@ export class RehearsalLine {
   private readonly server: Bun.Server<Session>;
   /** While the caller's end is silent, nothing said there reaches her. */
   callerMuted = false;
+  private silenced = false;
   /** Rejects when a side can no longer answer. The rest of the call would only be silence. */
   readonly failure: Promise<never>;
   readonly failed: (error: unknown) => void;
@@ -465,7 +476,8 @@ export class RehearsalLine {
         : new Response(null, { status: 426 });
     }
     const role = /^\/(assistant|caller)\/v1\/live\/sessions$/u.exec(pathname)?.[1] as Role;
-    if (!role || request.method !== "POST") return new Response(null, { status: 404 });
+    if (!role || request.method !== "POST" || this.silenced)
+      return new Response(null, { status: 404 });
     const body = (await request.json()) as SessionRequest;
     const session = new Session(this, role, body);
     this.sessions.set(session.id, session);
@@ -553,8 +565,14 @@ export class RehearsalLine {
     }
   }
 
-  async close() {
+  /** Ends every session and takes no new one, so that no more words are asked of a model. */
+  silence() {
+    this.silenced = true;
     for (const session of this.sessions.values()) session.close();
+  }
+
+  async close() {
+    this.silence();
     await this.server.stop(true);
     await this.stop();
   }

@@ -158,7 +158,8 @@ export class LimitReached extends Error {}
  * Notes a script's model calls as their answers report what they used. With a limit, `refusal` says
  * why no further call may start once the purpose has spent it, or this run alone without a purpose.
  * Calls made side by side `hold` what each may cost while under way, so that they cannot pass the
- * limit together. A call already under way is not cut off.
+ * limit together. A call already under way is not cut off. What runs on by itself, such as a
+ * rehearsed call, asks `reached` as it goes and stops there.
  */
 export function meterCalls({
   limitUsd,
@@ -183,7 +184,12 @@ export function meterCalls({
     note ??= noteCall({ harness, line: "text", usd: 0 }, { path, env });
     note.settle({ usd: 0, seconds: 0, ...spent, otherUsd: spent.otherUsd + held() });
   };
+  const isSpent = (usd: number) => {
+    const purpose = env.OVERSEER_VOICE_PURPOSE;
+    return `$${usd.toFixed(3)} is spent ${purpose ? `for "${purpose}"` : "by this run"}`;
+  };
   const meter = {
+    limitUsd,
     get usd() {
       return spent.openaiUsd + spent.otherUsd;
     },
@@ -219,19 +225,22 @@ export function meterCalls({
       const purpose = env.OVERSEER_VOICE_PURPOSE;
       return limitUsd - (purpose ? spentFor(purpose, path) : meter.usd + held());
     },
+    /** What is spent against the limit, once that leaves no room. */
+    reached() {
+      if (limitUsd === undefined) return;
+      const left = meter.left();
+      if (left <= 0)
+        return `${isSpent(limitUsd - left)}, at or over the $${limitUsd.toFixed(2)} limit`;
+    },
     /** Why no call starts, one that can cost up to `needs` included. */
     refusal(needs = 0) {
       if (limitUsd === undefined) return;
+      const reached = meter.reached();
+      if (reached) return `${reached}, so no further call starts`;
       const left = meter.left();
       // A sum of floats can miss the limit by a hair, which is no money.
-      if (left > 0 && needs <= left + 1e-9) return;
-      const purpose = env.OVERSEER_VOICE_PURPOSE;
-      const of = purpose ? `for "${purpose}"` : "by this run";
-      const why =
-        left <= 0
-          ? `at or over the $${limitUsd.toFixed(2)} limit, so no further call starts`
-          : `and this call can cost $${needs.toFixed(2)}, which passes the $${limitUsd.toFixed(2)} limit, so it does not start`;
-      return `$${(limitUsd - left).toFixed(3)} is spent ${of}, ${why}`;
+      if (needs <= left + 1e-9) return;
+      return `${isSpent(limitUsd - left)}, and this call can cost $${needs.toFixed(2)}, which passes the $${limitUsd.toFixed(2)} limit, so it does not start`;
     },
     allow(needs?: number) {
       const refused = meter.refusal(needs);
