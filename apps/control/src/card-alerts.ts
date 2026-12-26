@@ -273,14 +273,24 @@ export class CardAlerts {
     const { ledger } = this.options;
     if (ledger.sessionDeviceId(sessionId) === (deviceId ?? null)) return true;
     const { database } = ledger;
-    // Reset lifts withholding for new work. It does not release an earlier inbox copy.
+    const workers = key.lastIndexOf(":workers");
+    const taskId = key.startsWith("job:")
+      ? key.slice("job:".length, workers < 0 ? key.lastIndexOf(":") : workers)
+      : null;
+    // Reset lifts withholding for new work. A result can reach the inbox after Reset
+    // even though the request and its words belong to the earlier conversation.
     const limited = database
       .query(`
         SELECT 1 FROM conversation_legs leg JOIN phone_inbox_items i USING (session_id)
-        WHERE leg.session_id = ? AND i.dedupe_key = ?
-          AND (leg.withheld OR i.created_at <= leg.cleared_at)
+        WHERE leg.session_id = ?1 AND i.dedupe_key = ?2
+          AND (leg.withheld OR i.created_at <= leg.cleared_at OR (
+            ?3 IS NOT NULL AND leg.cleared_at <> '' AND EXISTS (
+              SELECT 1 FROM task_dispatches task
+              WHERE task.session_id = ?1 AND task.task_id = ?3 AND task.created_at <= leg.cleared_at
+            )
+          ))
       `)
-      .get(sessionId, key);
+      .get(sessionId, key, taskId);
     if (!limited) return true;
     if (key.startsWith("post:"))
       return isFreeOfSecrets(database, sessionId, { eventId: key.slice("post:".length) });
@@ -288,9 +298,7 @@ export class CardAlerts {
       const sources = codingResultSources(database, sessionId, key);
       return !!sources && areNamed(sources);
     }
-    if (!key.startsWith("job:")) return true;
-    const workers = key.lastIndexOf(":workers");
-    const taskId = key.slice("job:".length, workers < 0 ? key.lastIndexOf(":") : workers);
+    if (taskId === null) return true;
     // A worker's words need their own label. The request alone says nothing about them.
     return (
       isFreeOfSecrets(database, sessionId, { eventId: taskId }) &&

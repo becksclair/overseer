@@ -351,7 +351,8 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **Data stays data.** The outcomes are outside background, fenced and one JSON line each. The message
   has the sources of what she was given. The notification says only that a job is finished, failed or
   needs a decision, as before. The inbox copy follows the same limits as the conversation on
-  other devices. A call checks the sources again at the pause when it can say the result.
+  other devices. A Reset does not release the results of an earlier request, even if they reach
+  the inbox afterward. A call checks the sources again at the pause when it can say the result.
 - **The switch** is one row in `own_writing`, read and changed through `GET` and
   `PUT /v1/settings/own-writing`. A change made on another device in the meantime is refused with the
   current value.
