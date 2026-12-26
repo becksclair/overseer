@@ -133,8 +133,8 @@ type Entry = {
   /** Scrubbed, with who said it. */
   text: string;
   /**
-   * How a request ended that has no answer, or that later words are missing. It stays when the text
-   * is shortened.
+   * How a request ended that has no answer, or that later words are missing. When both are too long,
+   * it keeps at least half of the room.
    */
   note: string;
   /** Whether the words themselves are in it, and not only a note in their place. */
@@ -549,10 +549,22 @@ export function beginning(text: string, limit: number, at: string, more: SaysMor
   const start = new TextDecoder().decode(Buffer.from(text).subarray(0, limit), { stream: true });
   return { text: `${start}…`, more: more(text.length - start.length, handleOf(at, at)) };
 }
+/** Without a record of what was done, a note is only a few fixed sentences. They are never cut. */
+const SHORT_NOTE_BYTES = 600;
 /** A message that is too long keeps its beginning, and says what is missing and how to read it. */
 function shorten(entry: Entry, limit: number, says: SaysMore) {
-  const { text, more } = beginning(entry.text, limit, entry.at, says);
-  return more ? { ...entry, text: `${text} (${more})` } : entry;
+  const cut = (whole: string, room: number) => {
+    const { text, more } = beginning(whole, room, entry.at, says);
+    return more ? `${text} (${more})` : text;
+  };
+  const size = bytes(entry.note);
+  if (size <= SHORT_NOTE_BYTES) return { ...entry, text: cut(entry.text, limit) };
+  const room = Math.max(SHORT_NOTE_BYTES, limit / 2, limit - bytes(entry.text));
+  return {
+    ...entry,
+    text: cut(entry.text, Math.max(limit / 2, limit - size)),
+    note: size > room ? `${cut(entry.note, room)})` : entry.note,
+  };
 }
 /** The thread has the whole message, so its beginning tells which one is meant. */
 const REMINDER_BYTES = 300;
@@ -786,12 +798,18 @@ export function readSaidElsewhere(
     for (const sequence of watched.open) open.delete(sequence);
     const settled = [...open];
     if (gaps.length === 0 && settled.length === 0 && watched.told.length === 0) continue;
-    const unsettled = gaps.flatMap(
-      (gap) =>
-        sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), gap).open,
+    const inGaps = gaps.map((gap) =>
+      sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), gap),
     );
+    const unsettled = inGaps.flatMap((sorted) => sorted.open);
     const spans = [...gaps];
-    said[sessionId] = { spans, open: unsettled, ...(settled.length > 0 && { settled }) };
+    const endsNow: Record<string, string> = {};
+    said[sessionId] = {
+      spans,
+      open: unsettled,
+      ends: endsNow,
+      ...(settled.length > 0 && { settled }),
+    };
     if (settled.length > 0 || gaps.some(([from, to]) => to - from > IDLE_EVENTS)) isIdle = false;
 
     const read = (turns: SharedTurn[]) => {
@@ -799,6 +817,18 @@ export function readSaidElsewhere(
       // The thread that had the request is told of its end by `failed-requests.ts`.
       return isOwn ? entries : withEnds(database, entries, turns);
     };
+    const readOne = (sequence: number, withTyped = true) => {
+      const { turns } = readSharedTurns(database, sessionId, {
+        sequences: [sequence],
+        spoken: withTyped ? undefined : true,
+      });
+      const [entry] = read(turns);
+      // The answer to a request is a message of its own, so only another end of it is news.
+      return entry && (entry.note || turns[0]!.event.type !== "TaskAccepted") ? entry : undefined;
+    };
+    // Whole, and also of what is left out below, or only the shortening would look like news.
+    for (const sequence of inGaps.flatMap((sorted) => sorted.told))
+      if (unsettled.includes(sequence)) endsNow[sequence] = hashOf(readOne(sequence)?.note ?? "");
     for (const gap of gaps)
       newest.add(
         read(newest.read(leg, gap, isOwn || undefined)).map((entry) =>
@@ -811,25 +841,22 @@ export function readSaidElsewhere(
     if (isOwn)
       for (const sequence of toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: true }))
         if (!again.has(sequence)) again.set(sequence, true);
-    for (const [sequence, withTyped] of again)
-      for (const turn of readSharedTurns(database, sessionId, {
-        sequences: [sequence],
-        spoken: withTyped ? undefined : true,
-      }).turns) {
-        const [entry] = read([turn]);
-        // The answer to a request is a message of its own, so only another end of it is news.
-        if (!entry || (!entry.note && turn.event.type === "TaskAccepted")) continue;
-        if (ends?.[sequence] === hashOf(entry.note)) continue;
-        // Should the prompt that told it before be cut, this one still says that it is open.
-        if (watched.open.includes(sequence)) unsettled.push(sequence);
-        late.push(
-          isOwn && !entry.isSpoken
-            ? shorten({ ...entry, place: "Typed in this thread" }, REMINDER_BYTES, moreHere)
-            : entry,
-        );
-        // The prompt that covered it before may never have arrived, and then it is not told twice.
-        spans.push([sequence - 1, sequence]);
+    for (const [sequence, withTyped] of again) {
+      const entry = readOne(sequence, withTyped);
+      if (!entry || ends?.[sequence] === hashOf(entry.note)) continue;
+      // Should the prompt that told it before be cut, this one still says that it is open.
+      if (watched.open.includes(sequence)) {
+        unsettled.push(sequence);
+        endsNow[sequence] = hashOf(entry.note);
       }
+      late.push(
+        isOwn && !entry.isSpoken
+          ? shorten({ ...entry, place: "Typed in this thread" }, REMINDER_BYTES, moreHere)
+          : entry,
+      );
+      // The prompt that covered it before may never have arrived, and then it is not told twice.
+      spans.push([sequence - 1, sequence]);
+    }
   }
 
   const { omitted } = newest;
@@ -838,10 +865,6 @@ export function readSaidElsewhere(
     ...newest.entries,
     ...late.map((entry) => shorten(entry, limit, moreByPeek)),
   ].toSorted(byTime);
-  for (const { sessionId, sequence, note } of entries) {
-    const mark = said[sessionId]!;
-    if (note && mark.open!.includes(sequence)) (mark.ends ??= {})[sequence] = hashOf(note);
-  }
   if (entries.length === 0) {
     if (isIdle) return;
     return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [] };
