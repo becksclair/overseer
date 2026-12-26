@@ -516,7 +516,7 @@ export class BrainSubagentCoordinator {
   readonly #options: BrainSubagentCoordinatorOptions;
   readonly #live = new Map<string, LiveSubagent>();
   /** By request, the workers that its latest tool calls waited for. */
-  readonly #awaited = new Map<string, ReadonlySet<string>>();
+  readonly #awaited = new Map<string, Set<string>>();
   readonly #reservedSpawnsBySession = new Map<string, number>();
   readonly #sessionCloseEpoch = new Map<string, number>();
   readonly #pluginCloseEpoch = new Map<string, number>();
@@ -782,6 +782,13 @@ export class BrainSubagentCoordinator {
   #waitsFor(taskId: string | undefined, agentIds: readonly string[]) {
     if (taskId)
       this.#awaited.set(taskId, new Set([...(this.#awaited.get(taskId) ?? []), ...agentIds]));
+  }
+
+  /** The tool call is back. It brought nothing of a worker that is still at work. */
+  #waited(taskId: string | undefined, agentIds: readonly string[]) {
+    const awaited = taskId && this.#awaited.get(taskId);
+    if (!awaited) return;
+    for (const id of agentIds) if (this.#live.get(id)?.activeRun) awaited.delete(id);
   }
 
   /**
@@ -1774,6 +1781,7 @@ export class BrainSubagentCoordinator {
       this.#waitsFor(taskId, [agentId]);
       const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
       await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
+      this.#waited(taskId, [agentId]);
       const record = this.#options.store.get(agentId);
       if (!record)
         return { kind: "denied" as const, reason: "Subagent record is no longer present." };
@@ -1949,6 +1957,7 @@ export class BrainSubagentCoordinator {
     this.#waitsFor(taskId, [live.agentId]);
     const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
     await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
+    this.#waited(taskId, [live.agentId]);
     const record = this.#options.store.get(live.agentId);
     if (!record)
       return { kind: "denied" as const, reason: "Subagent record is no longer present." };
@@ -2233,6 +2242,7 @@ export class BrainSubagentCoordinator {
         }
       }
     }
+    this.#waited(taskId, validIds);
 
     const records = validIds
       .map((id) => this.#options.store.get(id))
