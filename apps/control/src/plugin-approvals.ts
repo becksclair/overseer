@@ -523,7 +523,7 @@ export class PluginApprovals {
       const settle = (outcome: PluginApprovalOutcome) => {
         const approved = outcome === "approved";
         if (outcome === "approved" || outcome === "declined") record(outcome);
-        if (outcome !== "approved") refuse?.(refusals[outcome]);
+        if (outcome !== "approved") refuse?.(refusals[outcome], outcome === "declined");
         if (decision === "require_approval")
           answered?.({
             outcome,

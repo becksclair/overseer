@@ -401,7 +401,9 @@ test("a link on a page that no search led to needs a card, and with their word n
   expect(await refused).toMatchObject(DENIED);
   expect(at.opened).toHaveLength(1);
 
+  // They add to the request.
   at.progress.isOwnerSilent = false;
+  at.progress.additions += 1;
   await at.read(cancel);
   expect(at.opened).toHaveLength(2);
 });

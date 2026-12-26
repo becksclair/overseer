@@ -254,6 +254,7 @@ import {
   type Sources,
 } from "@overseer/protocol";
 import type {
+  LateBackground,
   OperatorAction,
   OperatorAttachment,
   OperatorAssetSource,
@@ -496,6 +497,8 @@ type ActiveTask = TaskDispatch & {
     names: ReadonlySet<string>;
     rights: () => RequestRights;
   };
+  /** It was given text that is not the owner's before it read anything, such as a file or a sign. */
+  holdsOthersText?: boolean;
   /** How many of its tool calls are under way. */
   openToolCalls?: number;
   /** How many of them have been under way for so long that no answer is about to come. */
@@ -1385,6 +1388,11 @@ const watchSources = ({ source }: Pick<WatchEventRecord, "source">) =>
 
 /** What was found for a request, and where. Without sources, memory must not keep what uses it. */
 type LabelledText = { text: string; sources: Sources };
+
+/** Notes whether what is added to a prompt can hold the words of someone other than the owner. */
+function noteOthersText(task: ActiveTask, added: LateBackground | undefined) {
+  if (added?.text && added.untrusted?.length !== 0) task.holdsOthersText = true;
+}
 
 function promptAction(
   dispatch: TaskDispatch,
@@ -3897,7 +3905,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return undefined;
     }
   };
-  const deviceContext = (sessionId: string, operator: OperatorContract) => {
+  const deviceContext = (task: ActiveTask, operator: OperatorContract) => {
+    const { sessionId } = task;
     const voice = currentVoice(sessionId);
     const device =
       voice?.callDevice &&
@@ -3916,6 +3925,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
     // Only the Brain. A coding thread has no use for what is in the room.
     const scene = driver === "brain" ? options.camera?.recentLog(sessionId) : undefined;
+    if (scene) task.holdsOthersText = true;
     // Its events stay in the call, since work she hands over is written to disk.
     const slots = voice?.ambient?.slots;
     let calendar: string | undefined;
@@ -3945,8 +3955,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isDesktopChat =
       trigger !== "read-only" && latestSessionOwner(ledger.database, sessionId) === "desktop";
     const isAway = !service.currentDaemonToolContext(sessionId);
-    // They answer only while the desktop app is connected, which can have left since its request.
-    const tools = isAway ? withoutSources(bound) : bound;
+    // On the desktop they answer only while its app is connected, which can have left since the
+    // request. What was typed on a phone outlives its connection.
+    const tools = isAway && isDesktopChat ? withoutSources(bound) : bound;
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!generation) return;
     const known = lastTools.get(sessionId);
@@ -5611,7 +5622,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             claimed.transcriptTail
               ? { ...claimed, transcriptTail: ledger.transcriptTailNow(claimed.commandId) }
               : claimed,
-            currentTrustTier === "owner" ? deviceContext(claimed.sessionId, operator) : undefined,
+            currentTrustTier === "owner" ? deviceContext(claimed, operator) : undefined,
             preparedAttachments,
             currentTrustTier === "owner" ? background : undefined,
             driverOf(operator.target) === "brain",
@@ -5658,6 +5669,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               !claimed.cancelledBy &&
               !claimed.foregroundToolsClosed &&
               sessionTrustTier(claimed.sessionId) === currentTrustTier;
+            // Sources without names can be anyone's.
+            if (
+              attachments!.length > 0 ||
+              (background &&
+                (!areNamed(background.sources) || holdsOutsideText(background.sources)))
+            )
+              claimed.holdsOthersText = true;
             let bound: ReadonlySet<string> = new Set();
             let rights: (() => RequestRights) | undefined;
             const tools =
@@ -5686,6 +5704,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         additions: claimed.additionCount ?? 0,
                         isOwnerSilent: claimed.isOwnerSilent === true,
                       }),
+                      holdsOthersText: () => claimed.holdsOthersText === true,
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
@@ -5800,11 +5819,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   background: (told) => {
                     const results = readNews && resultsForOperator(claimed.sessionId);
                     const failed = readFailed?.(told, results?.agentIds);
-                    return joinLate(
+                    const late = joinLate(
                       readSaid?.(told, failed),
                       failed,
                       readNews?.(results, failed?.tasksWithCards),
                     );
+                    noteOthersText(claimed, late);
+                    return late;
                   },
                 }),
                 ...(currentTrustTier === "owner" &&
@@ -6366,7 +6387,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...taskContext(task, operator, followupTrustTier),
             ...(followupTrustTier === "owner" &&
               driverOf(operator.target) === "brain" && {
-                background: () => (news = newsForOperator(task.sessionId, true)),
+                background: () => {
+                  news = newsForOperator(task.sessionId, true);
+                  noteOthersText(task, news);
+                  return news;
+                },
               }),
             ...(tools && (isSteer ? { voiceSteerTools: tools } : { tools })),
             ...(tools &&
@@ -6513,7 +6538,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             text: claimed.instruction,
             ...(steerOwner
               ? {
-                  deviceContext: [deviceContext(claimed.sessionId, operator), heard]
+                  deviceContext: [deviceContext(currentTask, operator), heard]
                     .filter(Boolean)
                     .join("\n\n"),
                 }
@@ -10248,7 +10273,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         commandId,
         text: SEND_BACK[kind].prompt(task),
         isHostText: true,
-        ...(isForOwner ? { deviceContext: deviceContext(task.sessionId, operator) } : {}),
+        ...(isForOwner ? { deviceContext: deviceContext(task, operator) } : {}),
         ingestionPolicy: task.ingestionPolicy,
         delivery: "queue",
       });

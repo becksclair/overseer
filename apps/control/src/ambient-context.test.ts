@@ -76,6 +76,17 @@ const phone = (lunch: string, review = true) =>
     ...(review ? [event("review", "16:00 – 17:00 · Review", "review@16")] : []),
   ]);
 
+/** The lunch in the main calendar, which knows that the owner declined it. */
+const declinedLunch = (at: string, mark = " (declined)") =>
+  agenda("calendar", [
+    {
+      ...event("lunch", `${at}: Lunch${mark}`, `lunch@${at}${mark}`),
+      ...(mark && { fact: `lunch@${at}` }),
+    },
+  ]);
+/** The same lunch on the phone, which does not. */
+const plainLunch = (at: string) => phone(at, false);
+
 describe("private call context slots", () => {
   test("each source goes out alone and an unchanged refresh sends nothing", () => {
     const { slots, flush, take } = call();
@@ -267,6 +278,57 @@ describe("private call context slots", () => {
     slots.update(state("groceries", { eggs: "Eggs" }, { freshUntilMs: 0, observedAtMs: 50 }));
     flush();
     expect(take()).toContain("Eggs");
+  });
+
+  describe("an event that only one of two calendars knows to be declined", () => {
+    test("is told, moved and cancelled once", () => {
+      const { slots, flush, take } = call();
+      slots.update(declinedLunch("14:00"));
+      slots.update(plainLunch("14:00"));
+      flush();
+      expect(take()).toEndWith("- 14:00: Lunch (declined)");
+      expect(slots.knowledge().complete).toEqual(["calendar", "deviceCalendar"]);
+
+      slots.update(declinedLunch("15:00"));
+      slots.update(plainLunch("15:00"));
+      flush();
+      const moved = take();
+      expect(moved).toContain("15:00: Lunch (declined) (was: 14:00: Lunch (declined))");
+      expect(moved).not.toContain("Device calendar");
+
+      slots.update(agenda("deviceCalendar", []));
+      flush();
+      expect(take()).toBe("");
+      slots.update(agenda("calendar", []));
+      flush();
+      expect(take().match(/Cancelled or taken off the calendar/gu)).toHaveLength(1);
+    });
+
+    test("is told again with that by the one that knows it", () => {
+      const { slots, flush, take } = call();
+      slots.update(plainLunch("14:00"));
+      flush();
+      expect(take()).not.toContain("declined");
+      slots.update(declinedLunch("14:00"));
+      flush();
+      expect(take()).toContain("14:00: Lunch (declined)");
+    });
+
+    test("is told when the answer changes, either way", () => {
+      const { slots, flush, take } = call();
+      slots.update(declinedLunch("14:00", ""));
+      slots.update(plainLunch("14:00"));
+      flush();
+      take();
+      for (const mark of [" (declined)", ""]) {
+        slots.update(declinedLunch("14:00", mark));
+        slots.update(plainLunch("14:00"));
+        flush();
+        const told = take();
+        expect(told).toContain(`Changed to: 14:00: Lunch${mark} (was`);
+        expect(told).not.toContain("Device calendar");
+      }
+    });
   });
 
   test("a meeting in two calendars is told, moved and cancelled once", () => {

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import type { VoiceLocale } from "@overseer/protocol";
 import { configureObsidianRead } from "./obsidian-read.ts";
+import { calendarCoverage } from "./personal-read-fixture.ts";
 import {
   configurePersonalReferenceRead,
   PERSONAL_REFERENCE_NOTE_PATH,
@@ -257,6 +258,21 @@ describe("a repeated recall", () => {
   });
 });
 
+/** An event of one hour in the owner's calendar. */
+const invitation = (
+  title: string,
+  responseStatus: "accepted" | "declined" | null,
+  availability: "busy" | "free",
+) => ({
+  title,
+  responseStatus,
+  availability,
+  status: "confirmed" as const,
+  allDay: false,
+  start: "2026-12-19T11:00:00+01:00",
+  endExclusive: "2026-12-19T12:00:00+01:00",
+});
+
 describe("owner Live startup briefing", () => {
   test("only private Kate and Marta receive the whole owner card", async () => {
     let reads = 0;
@@ -442,12 +458,15 @@ profile>>>`,
               observedAt: "2026-12-19T08:45:00.000Z",
               timeZone: "Europe/Madrid",
               coverage: "unknown" as const,
+              ...calendarCoverage,
               hasMore: false,
               truncated: false,
               events: [
                 {
                   title: "Brave Architecture Sync",
                   status: "confirmed" as const,
+                  availability: "busy" as const,
+                  responseStatus: null,
                   allDay: false,
                   start: "2026-12-19T10:30:00+01:00",
                   endExclusive: "2026-12-19T11:15:00+01:00",
@@ -864,12 +883,15 @@ profile>>>`,
                 observedAt: "2026-12-19T08:45:00Z",
                 timeZone: "Europe/Madrid",
                 coverage: "unknown" as const,
+                ...calendarCoverage,
                 hasMore: false,
                 truncated: false,
                 events: [
                   {
                     title: "Live meeting",
                     status: "confirmed" as const,
+                    availability: "busy" as const,
+                    responseStatus: null,
                     allDay: false,
                     start: "2026-12-19T11:00:00+01:00",
                     endExclusive: "2026-12-19T12:00:00+01:00",
@@ -926,6 +948,75 @@ profile>>>`,
     });
     expect(sent.map(({ source }) => source).toSorted()).toEqual(["now", "threads"]);
     expect(sent.every(({ trust }) => trust === "untrusted")).toBe(true);
+  });
+
+  test.each([
+    ["en", "invitation declined", "marked as free"],
+    ["es-ES", "invitación rechazada", "marcado como libre"],
+  ] as const)(
+    "an event that was declined or is marked as free says so (%s)",
+    async (locale, declined, free) => {
+      const builder = new LiveContextBriefingBuilder({
+        now: () => Date.parse("2026-12-19T08:45:00.000Z"),
+        googleCalendarRead: {
+          bind: () => ({
+            tools: [],
+            invoke: async () => ({
+              kind: "untrusted" as const,
+              source: "google-calendar" as const,
+              data: {
+                observedAt: "2026-12-19T08:45:00Z",
+                timeZone: "Europe/Madrid",
+                coverage: "unknown" as const,
+                ...calendarCoverage,
+                hasMore: false,
+                truncated: false,
+                events: [
+                  invitation("Glaze the bowls", "accepted", "busy"),
+                  invitation("Kiln inspection", "declined", "busy"),
+                  invitation("Pottery fair", null, "free"),
+                  invitation("Clay delivery", "declined", "free"),
+                ],
+              },
+            }),
+          }),
+        },
+      });
+      const { instructionsBlock } = await builder.prepareOwnerBriefing({
+        sessionId: "s-marks",
+        timeZone: "Europe/Madrid",
+        locale,
+      });
+      const lines = instructionsBlock!.split("\n");
+      const said = (title: string) => lines.find((line) => line.includes(title))!.split(title)[1];
+      expect(said("Glaze the bowls")).toBe("");
+      expect(said("Kiln inspection")).toBe(` (${declined})`);
+      expect(said("Pottery fair")).toBe(` (${free})`);
+      expect(said("Clay delivery")).toBe(` (${declined}; ${free})`);
+    },
+  );
+
+  test("an event with a mark that the phone also shows is written once and known from both", () => {
+    const state = {
+      outcome: "fresh" as const,
+      trust: "untrusted" as const,
+      observedAtMs: 0,
+    };
+    const lunch = { key: "lunch", fact: "lunch@14" };
+    const briefing = new LiveContextBriefingBuilder({}).compose({ sessionId: "marked" }, [
+      {
+        ...state,
+        source: "calendar",
+        items: [{ ...lunch, text: "14:00: Lunch (marked as free)", version: "lunch@14, free" }],
+      },
+      {
+        ...state,
+        source: "deviceCalendar",
+        items: [{ ...lunch, text: "14:00 – 15:00 · Lunch", version: "lunch@14" }],
+      },
+    ]);
+    expect(briefing.instructionsBlock!.match(/Lunch.*/gu)).toEqual(["Lunch (marked as free)"]);
+    expect(briefing.coveredAreas).toEqual(["calendar"]);
   });
 
   test("computes coveredAreas, included items, and hasUntrustedExternal strictly from surviving lines, sends the rest later, and separates workGraph from t3_threads", async () => {
@@ -1191,6 +1282,8 @@ describe("what a read may change", () => {
   const event = (title: string, from: string, to: string) => ({
     title,
     status: "confirmed" as const,
+    availability: "busy" as const,
+    responseStatus: null,
     allDay: false,
     start: `${day}T${from}:00Z`,
     endExclusive: `${day}T${to}:00Z`,
@@ -1210,6 +1303,7 @@ describe("what a read may change", () => {
             observedAt: `${day}T09:00:00Z`,
             timeZone: "UTC",
             coverage: "unknown" as const,
+            ...calendarCoverage,
             hasMore,
             truncated: false,
             events,

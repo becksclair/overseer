@@ -325,7 +325,7 @@ async function startDaemon(
   if (fastmailRead)
     console.log("The desktop Brain can search subjects in the selected Fastmail mailbox");
   if (googleCalendarRead)
-    console.log("The desktop Brain can list upcoming events in the selected Google calendar");
+    console.log("Typed chat can list upcoming events in the selected Google calendar");
   if (googleContactsRead)
     console.log("The desktop Brain can look up names within the selected Google contact group");
   if (googleDriveRead)
@@ -1681,7 +1681,7 @@ async function startDaemon(
         },
       };
     },
-    ownerWeb: (sessionId) => {
+    ownerWeb: (sessionId, addresses) => {
       if (sessionId && memoryProfile !== "production" && phoneToolsFixture?.publicWeb)
         return createFixturePublicWebVerifyBinding(
           phoneToolsFixture,
@@ -1691,6 +1691,7 @@ async function startDaemon(
       const providerSessionId = sessionId && voice?.activeOpenAiProviderSessionId(sessionId);
       return createPublicWebVerifyBinding({
         ownerResearch: true,
+        addresses,
         voiceRequest: !!sessionId,
         openAiApiKey,
         onUsage: onAuxiliaryUsage,
