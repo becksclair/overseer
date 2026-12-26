@@ -3,6 +3,7 @@ import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ContextSnapshot, OpenAiSpeechEagerness } from "@overseer/protocol";
 import {
+  APPEND_TOKENS,
   AcknowledgementFailed,
   HeldByApproval,
   createAnswerPicker,
@@ -2862,6 +2863,73 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("thinking").at(-1)?.content).toContain("wait silently");
     expect(live.appends("commentary").at(-1)?.content).toBe(summary);
   });
+
+  for (const language of ["en", "es-ES"] as const) {
+    for (const sessionChannel of ["standard", "phone_call"] as const) {
+      test.each([false, true])(
+        `a completed result in ${language} on ${sessionChannel} (earlier parts told: %s) fits with its silent context`,
+        async (earlierPartsTold) => {
+          const prompts = openAiPrompts(language).functionOutput;
+          const live = harness({ language, sessionChannel });
+          await live.start();
+          const send = async (summary: string, notesToHer?: string[]) => {
+            const start = live.sent.length;
+            await live.gateway.sendFunctionOutput({
+              voiceSessionId: "voice-1",
+              providerSessionId: "live_1",
+              providerCallId: "local",
+              output: { status: "completed", summary, earlierPartsTold },
+              ...(notesToHer && { notesToHer }),
+            });
+            const frames = live.sent.slice(start);
+            for (const frame of frames)
+              expect(Buffer.byteLength(frame.content)).toBeLessThanOrEqual(APPEND_TOKENS);
+            return frames.map(({ type, content }) => [type, content]);
+          };
+
+          const wrap = earlierPartsTold ? [] : [prompts.completedWrapUpThinking];
+          const chat = sessionChannel === "standard" ? [prompts.completedInChat] : [];
+          const silent = (withChat: boolean) => {
+            const notes = withChat ? [...wrap, ...chat] : wrap;
+            return notes.length ? [["session.thinking.append", notes.join(" ")]] : [];
+          };
+          const aloud = (result: string) => [
+            "session.commentary.append",
+            earlierPartsTold ? prompts.completedRest(result) : result,
+          ];
+          const summary = "Está en tu móvil.";
+          const privateNote = "Check your calendar.";
+          expect(await send(summary)).toEqual([...silent(true), aloud(summary)]);
+          expect(await send(privateNote, [privateNote])).toEqual([
+            ...silent(false),
+            aloud(privateNote),
+          ]);
+          const both = summary + "\n\n" + privateNote;
+          expect(await send(both, [privateNote])).toEqual([...silent(true), aloud(both)]);
+          expect(await send("")).toEqual(
+            earlierPartsTold
+              ? [["session.thinking.append", prompts.completedAlreadyHeard]]
+              : [aloud(prompts.completedDefault)],
+          );
+
+          const long = "𐐷".repeat(APPEND_TOKENS);
+          const parts = await send(long);
+          const context = silent(true);
+          expect(parts.slice(0, context.length)).toEqual(context);
+          const body = parts.slice(context.length);
+          const prefix = prompts.lastPart(body.length, "");
+          expect(body.at(-1)?.[0]).toBe("session.commentary.append");
+          expect(body.at(-1)?.[1].startsWith(prefix)).toBe(true);
+          expect(
+            body
+              .map(([, text]) => text)
+              .join("")
+              .replace(prefix, ""),
+          ).toBe(earlierPartsTold ? prompts.completedRest(long) : long);
+        },
+      );
+    }
+  }
 
   test("a result the socket fails to send is reported as not delivered", async () => {
     const live = harness();

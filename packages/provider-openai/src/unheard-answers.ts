@@ -337,7 +337,7 @@ export function requestsIn(request: string | undefined, room: number): string[] 
 }
 
 /** What was written for the owner, and the notes in between that were left for her. */
-function withoutNotes(about: string, notes: readonly string[] = []) {
+export function withoutNotes(about: string, notes: readonly string[] = []) {
   let rest = `\n\n${about}\n\n`;
   const found = notes.filter((note) => {
     const at = note ? rest.indexOf(`\n\n${note}\n\n`) : -1;
