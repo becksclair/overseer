@@ -1402,7 +1402,7 @@ class BrainOperator implements OperatorContract {
   #aborts = 0;
   /** Why the latest request was cut off while it ran, if no prompt has said so yet. */
   #cutOff: CutOff | undefined;
-  /** What the owner had approved in it, if the daemon that knows has ended since. */
+  /** What the owner had approved in it, from a daemon that kept that nowhere else. */
   #approvedBeforeRestart: string | undefined;
   /** Set once close has settled the run and published its terminal event. */
   #ended = false;
@@ -2382,7 +2382,7 @@ class BrainOperator implements OperatorContract {
             commandId,
             ...(cancelled && { event: cancelled }),
             ...(byOwner && { byOwner }),
-            ...(madeWay && { madeWay, approved: action.approved }),
+            ...(madeWay && { madeWay }),
           });
         } catch {
           return { kind: "rejected", commandId, reason: "the brain could not record the abort" };

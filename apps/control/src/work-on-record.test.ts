@@ -1,6 +1,7 @@
 /** What the daemon has on record as done in a request that ended without an answer. */
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import type { Sources } from "@overseer/protocol";
+import { ApprovedCardStore } from "./approved-cards.ts";
 import type { WorkerCard } from "./brain-subagent-store.ts";
 import { Ledger } from "./ledger.ts";
 import { startSession } from "./main-conversation-fixture.ts";
@@ -101,6 +102,35 @@ test("nothing is said if nothing is on record, or only a card that was not appro
   card("declined");
   call("search");
   expect(read(true)).toEqual({ text: "", sources: [], hasCards: false });
+});
+
+test("a card for a tool of Overseer's own is there for other devices, and its worker's only once", () => {
+  const approved = {
+    approvalId: "own",
+    sessionId: MAC,
+    threadGeneration: ledger.operatorGeneration(MAC)?.threadGeneration ?? 1,
+    taskId: TASK,
+    plugin: "phone",
+    tool: "send_text",
+    sendsMessage: true,
+    to: "Ada",
+    at: Date.now(),
+    since: Date.now(),
+    state: "done",
+    matches: [],
+  } as const;
+  const store = new ApprovedCardStore(ledger.database);
+  store.add({ ...approved, isOwnTool: true });
+  store.add({ ...approved, approvalId: "worker" });
+  expect(read()).toEqual({ text: "", sources: [], hasCards: false });
+  const { text, hasCards } = read(true);
+  expect(text).toBe(
+    'At 2026-11-20T14:00:00.000Z the owner approved the message to "Ada" through "phone". It ended without an error.',
+  );
+  expect(hasCards).toBe(false);
+
+  recordSources(ledger.database, MAC, TASK, "unknown");
+  expect(read(true).text).toContain('approved the message through "phone".');
 });
 
 test("a call that needed no card is there if it may have changed something", () => {

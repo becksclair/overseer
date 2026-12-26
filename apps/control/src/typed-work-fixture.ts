@@ -59,8 +59,9 @@ export async function startTypedWork(
   writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
   const model = startCompletionsFixture();
   onCleanup(() => model.stop());
-  const ledger = openLedger("brain");
+  let ledger = openLedger("brain");
   const messenger = await installMessenger(directory, ledger);
+  let workersOf = messenger.workers;
   const extra = typeof runtimeOptions === "function" ? runtimeOptions(ledger) : runtimeOptions;
 
   /** What a worker waits for before it sends. */
@@ -105,7 +106,7 @@ export async function startTypedWork(
     const coordinator = new BrainSubagentCoordinator({
       brain,
       store: ledger.subagents,
-      ...messenger.workers,
+      ...workersOf,
       resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
       allowResults: (id) => runtime!.canHoldWorkerResults(id),
       readUpload: (id, upload) => runtime!.readUpload(id, upload),
@@ -258,7 +259,9 @@ export async function startTypedWork(
     ]);
   return {
     owner,
-    ledger,
+    get ledger() {
+      return ledger;
+    },
     get runtime() {
       return runtime!;
     },
@@ -301,6 +304,17 @@ export async function startTypedWork(
     async restart(whileDown?: () => void) {
       await runtime!.close();
       whileDown?.();
+      await startDaemon();
+    },
+    /** Goes on as after a kill: a new daemon has the ledger only as it stood then. */
+    async kill(copy: Uint8Array = ledger.database.serialize()) {
+      const path = join(directory, `killed-${crypto.randomUUID()}.sqlite`);
+      writeFileSync(path, copy);
+      await runtime!.close();
+      ledger.close();
+      ledger = openLedger("brain", path);
+      workersOf = messenger.workersOn(ledger);
+      ledger.subagents.abandonUnsettled();
       await startDaemon();
     },
   };

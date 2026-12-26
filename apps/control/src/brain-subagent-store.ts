@@ -513,11 +513,27 @@ export class BrainSubagentStore {
   /**
    * Startup sweep: a turn that was `running` when the daemon stopped can't still be running, so it
    * becomes `interrupted` (with an event saying so) and can be resumed by `send_input`. Idle and
-   * completed subagents keep their state and survive the restart.
+   * completed subagents keep their state and survive the restart. A call that the owner approved and
+   * that was under way then has an unknown outcome.
    */
   abandonUnsettled(now = new Date().toISOString()): number {
     const database = this.#ready();
     return database.transaction(() => {
+      const open = database
+        .query<{ agent_id: string; voice_session_id: string; detail_json: string }, []>(
+          `SELECT agent_id, voice_session_id, detail_json FROM brain_subagent_events e
+           WHERE event_type = 'owner_card' AND detail_json ->> 'state' = 'approved'
+             AND NOT EXISTS (SELECT 1 FROM brain_subagent_events later
+               WHERE later.agent_id = e.agent_id AND later.seq > e.seq
+                 AND later.event_type = 'owner_card'
+                 AND later.detail_json ->> 'id' = e.detail_json ->> 'id')`,
+        )
+        .all();
+      for (const { agent_id, voice_session_id, detail_json } of open)
+        this.noteOwnerCard(agent_id, voice_session_id, {
+          ...(JSON.parse(detail_json) as WorkerCard),
+          state: "unknown",
+        });
       const swept = database
         .query<{ agent_id: string; voice_session_id: string }, []>(
           `SELECT agent_id, voice_session_id FROM brain_subagents WHERE status = 'running'`,

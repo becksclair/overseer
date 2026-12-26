@@ -7,6 +7,7 @@ import {
   MAX_SUBAGENT_SCRATCHPAD_BYTES,
   migrateBrainSubagents,
   sweepInterruptedOnStartup,
+  type WorkerCard,
 } from "./brain-subagent-store.ts";
 import { Ledger } from "./ledger.ts";
 
@@ -310,6 +311,48 @@ test("the startup sweep interrupts only running subagents and records why", () =
     ["interrupted", { reason: "daemon_restart" }],
   ]);
   expect(store.listEvents("ag_idle")).toEqual([]);
+});
+
+const card = (id: string, state: WorkerCard["state"]): WorkerCard => ({
+  id,
+  plugin: "messenger",
+  tool: "send",
+  sendsMessage: true,
+  to: "Nora",
+  at: "2026-12-17T00:00:00.000Z",
+  state,
+});
+
+test("the startup sweep leaves no approved call under way, whatever became of its worker", () => {
+  using ctx = withSession();
+  const store = ctx.ledger.subagents;
+  for (const agentId of ["ag_run", "ag_cancelled"]) {
+    store.create({
+      agentId,
+      voiceSessionId: ctx.sessionId,
+      threadGeneration: 1,
+      agentType: "plugin",
+      taskName: agentId,
+      plugins: ["messenger"],
+      model: MODEL,
+    });
+    for (const noted of [
+      card("sent", "approved"),
+      card("declined", "declined"),
+      card("open", "approved"),
+      card("sent", "done"),
+    ])
+      store.noteOwnerCard(agentId, ctx.sessionId, noted);
+  }
+  store.updateStatus("ag_run", "running");
+  store.updateStatus("ag_cancelled", "cancelled");
+
+  store.abandonUnsettled();
+  store.abandonUnsettled();
+  for (const agentId of ["ag_run", "ag_cancelled"]) {
+    const cards = store.listEvents(agentId).filter(({ eventType }) => eventType === "owner_card");
+    expect(cards.slice(4).map(({ detail }) => detail)).toEqual([card("open", "unknown")]);
+  }
 });
 
 test("a scratchpad persists, refuses oversize writes whole, and never keeps a secret", () => {

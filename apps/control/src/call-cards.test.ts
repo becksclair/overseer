@@ -2103,6 +2103,39 @@ describe("after a Reset of another session", () => {
     }
   });
 
+  test("a brief that the owner asked for before the call was over stays on its card", async () => {
+    const { host, other } = await twoCalls();
+    try {
+      host.say("user", "Is gravel any good for the path?", OTHER);
+      host.say("assistant", "It is the best you can take.", OTHER);
+      using timers = stoppedClock();
+      await timers.through(other.call("DELETE", { reason: "media-recovery" }));
+      jest.advanceTimersByTime(60_000);
+      await timers.until(() => Boolean(other.card()?.endedAt));
+      const asked = { state: "ready", text: "You settled on gravel." } as const;
+      host.replyWith(async () => ({ summary: "They chose gravel.", ownerBrief: asked.text }));
+      const { callId } = other.card()!;
+      other.send({ type: "session.call.brief", sessionId: OTHER, callId });
+      await timers.until(() => other.card()!.brief.state === "ready");
+      expect(other.card()!.brief).toEqual(asked);
+
+      jest.advanceTimersByTime(1);
+      reset(host.ledger, SESSION);
+      jest.advanceTimersByTime(1);
+      await timers.through(other.call("DELETE"));
+      // The call is finished once it has a recap, which says no more than that.
+      const recaps = host.ledger.database.query<{ summary: string }, [string]>(
+        "SELECT summary FROM call_episode_summaries WHERE voice_session_id = ?",
+      );
+      await timers.until(() => recaps.all(OTHER).length > 0);
+      expect(recaps.all(OTHER)).toEqual([{ summary: NOTE }]);
+      const device = await timers.through(host.connect("resume", OTHER));
+      expect(device.card()!.brief).toEqual(asked);
+    } finally {
+      await stop(host);
+    }
+  });
+
   /** The daemon stops while the other call is up, which was told of the ferry. */
   const cutOff = async (before?: (host: Daemon) => void) => {
     const ledger = new Ledger(":memory:");

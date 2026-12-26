@@ -138,7 +138,14 @@ type Entry = {
   isSpoken: boolean;
   /** Without those of the owner's own words, which draw on nothing. */
   sources: Sources;
+  ended?: ToldEnd;
 };
+
+/**
+ * A request whose end is told with what it had done: the cards of Overseer's own tools and, with
+ * `hasCards`, those of its workers.
+ */
+export type ToldEnd = { taskId: string; hasCards: boolean };
 
 const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 type Said = Pick<Entry, "sessionId" | "sequence" | "at">;
@@ -351,9 +358,10 @@ function withEnd(
       ORDER BY sequence DESC LIMIT 1
     `)
     .get(entry.sessionId, taskId!)!;
-  const { text, sources } = tell(database, entry, failure);
+  const { text, sources, ended } = tell(database, entry, failure);
   return {
     ...entry,
+    ...(ended && { ended }),
     note: ` (${text})${entry.note.slice(state.length)}`,
     sources: lentSources(sources),
   };
@@ -364,12 +372,16 @@ function fullEnd(
   database: Database,
   { sessionId }: Entry,
   failure: Failure,
-): { text: string; sources: Sources } {
-  const { text, sources } = endOf(database, sessionId, failure, true);
+): { text: string; sources: Sources; ended?: ToldEnd } {
+  const { text, sources, hasCards } = endOf(database, sessionId, failure, true);
   const how = wasSent(failure)
     ? failure.code !== null && "This request failed."
     : "This request failed and never reached you.";
-  return { text: [how, text].filter(Boolean).join(" "), sources };
+  return {
+    text: [how, text].filter(Boolean).join(" "),
+    sources,
+    ended: { taskId: failure.taskId, hasCards },
+  };
 }
 
 export const isShared = (database: Database) =>
@@ -760,7 +772,11 @@ const heardSigned = (signed: readonly number[]): Heard => ({
   open: [...signed],
 });
 /** For a prompt that has such a sign and tells nothing of what was said elsewhere. */
-export const signedOnly = (sessionId: string, signed: readonly number[]): LateBackground => ({
+export const signedOnly = (
+  sessionId: string,
+  signed: readonly number[],
+): LateBackground & { ended: readonly ToldEnd[] } => ({
+  ended: [],
   text: "",
   sources: [],
   told: { said: { [sessionId]: heardSigned(signed) } } satisfies SaidMark,
@@ -771,7 +787,7 @@ export const signedOnly = (sessionId: string, signed: readonly number[]): LateBa
  * What was said outside this thread since it was last told, for the prompt that is about to be
  * admitted: the messages of the other legs, and what was spoken in its own. Everything is read in
  * one step without waiting, and what is lent is recorded, so nothing of it may be kept for later.
- * Undefined if there is nothing to tell.
+ * Undefined if there is nothing to tell. `ended` are the requests whose end it tells.
  */
 export function readSaidElsewhere(
   database: Database,
@@ -786,7 +802,7 @@ export function readSaidElsewhere(
     withSeconds,
   }: SaidReader,
   told: readonly unknown[],
-): LateBackground | undefined {
+): (LateBackground & { ended: readonly ToldEnd[] }) | undefined {
   const conversationId = conversationOf(database, readerId);
   if (conversationId === undefined) return;
   const heard = readMarks(told);
@@ -871,7 +887,7 @@ export function readSaidElsewhere(
   ].toSorted(byTime);
   if (entries.length === 0) {
     if (isIdle) return;
-    return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [] };
+    return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [], ended: [] };
   }
 
   const times = { from: entries[0]!.at, to: entries.at(-1)!.at };
@@ -924,6 +940,7 @@ export function readSaidElsewhere(
         ? (["transcript"] as const)
         : []),
     ],
+    ended: entries.flatMap(({ ended }) => ended ?? []),
   };
 }
 
@@ -1065,6 +1082,65 @@ export function readTypedElsewhere(
 }
 
 /**
+ * What one prompt told a thread of the owner's other devices: the state of each card that they had
+ * approved there, and the tasks whose check was stopped. It stands beside a `SaidMark`.
+ */
+const heardElsewhereSchema = z.object({
+  cards: z.record(z.string(), z.string()),
+  checks: z.array(z.string()),
+});
+export type HeardElsewhere = z.infer<typeof heardElsewhereSchema>;
+
+/** The latest that a thread was told of each. */
+export function readHeardElsewhere(marks: readonly unknown[]): HeardElsewhere {
+  const heard: HeardElsewhere = { cards: {}, checks: [] };
+  for (const mark of marks) {
+    const { cards, checks = [] } = heardElsewhereSchema.safeParse(mark).data ?? {};
+    Object.assign(heard.cards, cards);
+    heard.checks.push(...checks);
+  }
+  return heard;
+}
+
+/**
+ * Which approvals on the owner's other devices one prompt lists, of these from the oldest on: each
+ * one whose outcome nobody knows and, beside those, the newest of the others that fit. `left` says
+ * what is not listed.
+ */
+export function listApprovals<
+  Card extends { sessionId: string; taskId: string; at: number; text: string; isKnown: boolean },
+>(database: Database, cards: readonly Card[]): { listed: readonly Card[]; left?: string } {
+  let room = SAID_BYTES;
+  for (const { text, isKnown } of cards) if (!isKnown) room -= bytes(text);
+  // Once one does not fit, no older one does.
+  const left = new Set(
+    cards.toReversed().filter(({ text, isKnown }) => isKnown && (room -= bytes(text)) < 0),
+  );
+  if (left.size === 0) return { listed: cards };
+  const approved = [...left].map(({ sessionId, taskId, at }) => ({
+    sessionId,
+    taskId,
+    at: new Date(at).toISOString(),
+  }));
+  const [from, to] = [approved.at(-1)!.at, approved[0]!.at];
+  // What was written about one is from before it was approved, beginning with the request.
+  const { askedAt } = database
+    .query<{ askedAt: string }, [string]>(`
+      SELECT min(coalesce((
+        SELECT max(e.created_at) FROM session_events e INDEXED BY session_events_task_projection
+        WHERE e.session_id = card.value ->> '$.sessionId' AND e.event_type = 'TaskAccepted'
+          AND ${EVENT_TASK("e")} = card.value ->> '$.taskId'
+          AND e.created_at <= card.value ->> '$.at'
+      ), card.value ->> '$.at')) AS askedAt FROM json_each(?) card
+    `)
+    .get(JSON.stringify(approved))!;
+  return {
+    listed: cards.filter((card) => !left.has(card)),
+    left: `Older approvals that are not listed here: ${left.size}, from ${from} to ${to}, all with a known outcome. You are not told of them again. With ${handleOf(askedAt, to)}, peek_context opens what was written and said on the owner's other devices from the first of these requests on.`,
+  };
+}
+
+/**
  * Which requests the thread of a session was sent after a time and still has word for word. One that
  * was admitted can still have been cleared while it waited for its run, so only the message itself
  * counts, or its place in the record of a recovery. A compaction can have taken what was sent before
@@ -1149,12 +1225,12 @@ export function readTypedSince(database: Database, readerId: string, since: stri
 export function joinLate(...parts: (LateBackground | undefined)[]): LateBackground | undefined {
   const found = parts.filter((part) => part !== undefined);
   if (found.length < 2) return found[0];
-  const told = found.flatMap((part) => part.told ?? []);
+  // Each reader notes what it told under a name of its own.
+  const told = found.flatMap((part) => (part.told === undefined ? [] : [part.told as object]));
   const kept = found.flatMap((part) => part.kept || []).join("\n\n");
   return {
     text: found.flatMap(({ text }) => text || []).join("\n\n"),
     sources: joinSources(found.map(({ sources }) => sources)),
-    // Each reader finds its own in it.
     ...(told.length > 0 && { told: Object.assign({}, ...told) as unknown }),
     ...(kept && { kept }),
     untrusted: [...new Set(found.flatMap(({ untrusted = ["background"] }) => untrusted))],

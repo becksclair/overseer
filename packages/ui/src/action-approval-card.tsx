@@ -269,6 +269,14 @@ function CallDetails({ summary }: { summary: string }) {
   );
 }
 
+function MayArriveTwice({ check }: { check: string }) {
+  return (
+    <p className="action-approval-card__scope">
+      An earlier try to send this may have worked. Check {check} first, or it could arrive twice.
+    </p>
+  );
+}
+
 function HiddenCharacters({ kind }: { kind: string }) {
   return (
     <p className="action-approval-card__scope">
@@ -281,11 +289,7 @@ function HiddenCharacters({ kind }: { kind: string }) {
 function EmailDetails({ message, loadFile }: { message: OutgoingEmail; loadFile?: LoadFile }) {
   return (
     <>
-      {message.mayAlreadyBeSent && (
-        <p className="action-approval-card__scope">
-          An earlier try to send this may have worked. Check Sent first, or it could arrive twice.
-        </p>
-      )}
+      {message.mayAlreadyBeSent && <MayArriveTwice check="Sent" />}
       {message.hiddenCharacters && <HiddenCharacters kind="email" />}
       <dl>
         <People label="From" people={message.from} />
@@ -342,6 +346,7 @@ function ChatDetails({ message, loadFile }: { message: OutgoingChat; loadFile?: 
   const { kind, name, number } = message.recipient;
   return (
     <>
+      {message.mayAlreadyBeSent && <MayArriveTwice check="the chat" />}
       {message.hiddenCharacters && <HiddenCharacters kind="message" />}
       <dl>
         <dt>{kind === "group" ? "Group" : "To"}</dt>

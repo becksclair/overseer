@@ -1,8 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { areNamed, joinSources, type Sources } from "@overseer/protocol";
+import { ownCardsOf } from "./approved-cards.ts";
 import type { WorkerCard } from "./brain-subagent-store.ts";
 import { scrubPointerText } from "./context-pointers.ts";
 import { EVENT_TASK, tableExists } from "./main-conversation.ts";
+import { ownerCardBrief } from "./plugin-approvals.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import { helperWorkSources, recordedSources } from "./source-labels.ts";
 import { workerCardText } from "./worker-results.ts";
@@ -211,10 +213,11 @@ function countSame(calls: readonly string[]): string {
 }
 
 /**
- * What a request had done when it ended. `isElsewhere` adds the operator's own tool calls, which the
- * thread that made them still has. The cards of the workers in `toldOf` are left out, because their
+ * What a request had done when it ended. `isElsewhere` adds the operator's own tool calls and what
+ * came of the owner's cards for them, which the thread that made them still has. The cards of the workers in `toldOf` are left out, because their
  * results are told beside this and state them. What names somebody or something stays out if nobody
- * recorded where it came from, or without `allowOutside` if it came from outside.
+ * recorded where it came from, or without `allowOutside` if it came from outside. `hasCards` says
+ * whether the owner approved something for a worker.
  */
 export function workOnRecord(
   database: Database,
@@ -233,7 +236,13 @@ export function workOnRecord(
   const drawn = recordedSources(database, sessionId, taskId);
   const mayName: MayName = (sources) => areNamed(sources) && (allowOutside || sources.length === 0);
   const workers = doneByWorkers(database, sessionId, taskId, drawn, { toldOf, mayName });
-  const kept = doneByOverseer(database, sessionId, taskId, mayName(drawn));
+  const isNamed = mayName(drawn);
+  const kept = [
+    ...doneByOverseer(database, sessionId, taskId, isNamed),
+    ...(isElsewhere ? ownCardsOf(database, sessionId, taskId) : []).map((card) =>
+      ownerCardBrief(isNamed ? card : { ...card, to: undefined }),
+    ),
+  ];
   const own = isElsewhere ? ownCalls(database, sessionId, taskId) : [];
   const text = [
     ...workers.cards,
@@ -244,7 +253,7 @@ export function workOnRecord(
   ];
   return {
     text: text.filter(Boolean).join(" "),
-    sources: joinSources([...workers.sources, kept.length > 0 && mayName(drawn) ? drawn : []]),
+    sources: joinSources([...workers.sources, kept.length > 0 && isNamed ? drawn : []]),
     hasCards: workers.hasCards,
   };
 }

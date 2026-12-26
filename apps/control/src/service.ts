@@ -367,7 +367,7 @@ import {
   type RetiredCardKind,
 } from "./card-answers.ts";
 import { createConversationFeed } from "./conversation-feed.ts";
-import { answeredCard, type CardListener, OwnerCards } from "./owner-cards.ts";
+import { answeredCard, type CardListener, OwnerCards, withoutRepeats } from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
 import { readableConversation } from "./main-conversation.ts";
@@ -457,6 +457,7 @@ type SocketData = {
   chatApprovalCards?: boolean;
   /** It shows a summary of any length. Others refuse a card whose summary is not short. */
   longApprovalCards?: boolean;
+  chatRepeatWarnings?: boolean;
   /** 1 shows pictures and plays audio, 2 also plays video. */
   approvalFilePreviews?: number;
   draftCards?: boolean;
@@ -2197,7 +2198,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   /** The connection of a device that shows them, while it is the current one of its session. */
   function cardListener(socket: ServerWebSocket<SocketData>): CardListener | undefined {
-    const { sessionId, epoch, conversationCards, longApprovalCards } = socket.data;
+    const { sessionId, epoch, conversationCards, longApprovalCards, chatRepeatWarnings } =
+      socket.data;
     if (
       !conversationCards ||
       !sessionId ||
@@ -2211,6 +2213,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       sessionId,
       connection: socket,
       showsLongCards: longApprovalCards === true,
+      showsRepeats: chatRepeatWarnings === true,
       send: (message) => void socket.send(message),
     };
   }
@@ -2433,7 +2436,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (actionApprovalCards) {
         const card =
           socket.data.pluginApprovalCards && owner ? pluginApprovals.currentCard(owner) : undefined;
-        const plugin = card && withKnownPreviews(card, socket.data.approvalFilePreviews);
+        const plugin =
+          card &&
+          withKnownPreviews(
+            socket.data.chatRepeatWarnings ? card : withoutRepeats(card),
+            socket.data.approvalFilePreviews,
+          );
         const message: ActionApprovalControlMessage = {
           type: "action.approval",
           sessionId,
@@ -5883,6 +5891,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.messageApprovalCards =
               data.pluginApprovalCards && value.messageApprovalCards === 1;
             data.chatApprovalCards = data.pluginApprovalCards && value.chatApprovalCards === 1;
+            data.chatRepeatWarnings = value.chatRepeatWarnings === 1;
             data.longApprovalCards = data.pluginApprovalCards && value.longApprovalCards === 1;
             data.approvalFilePreviews = [1, 2].find(
               (version) => version === value.approvalFilePreviews,
@@ -8580,10 +8589,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ownerCardNews: (sessionId: string, threadGeneration: number, toldOf?: ReadonlySet<string>) =>
       pluginApprovals.news(sessionId, threadGeneration, toldOf),
     /** What the owner had approved for a task whose work was cut off is told with its outcome. */
-    cutOff: (sessionId: string, taskId: string, since: number) =>
-      pluginApprovals.cutOff(sessionId, taskId, since),
-    approvedSince: (...of: Parameters<typeof pluginApprovals.approvedSince>) =>
-      pluginApprovals.approvedSince(...of),
+    cutOff: (work: Parameters<PluginApprovals["cutOff"]>[0]) => pluginApprovals.cutOff(work),
+    ownerCardsElsewhere: (sessionId: string) => pluginApprovals.elsewhere(sessionId),
+    cardOutcomesSince: (...asked: Parameters<PluginApprovals["outcomesSince"]>) =>
+      pluginApprovals.outcomesSince(...asked),
+    cardToldOnCall: (...told: Parameters<PluginApprovals["toldOnCall"]>) =>
+      pluginApprovals.toldOnCall(...told),
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
