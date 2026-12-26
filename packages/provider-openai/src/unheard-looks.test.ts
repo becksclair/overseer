@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
 import { type LiveTurn, OpenAiLiveGateway, type VisualQuestion } from "./index.ts";
+import { UnheardLooks } from "./unheard-looks.ts";
 
 ownClock();
 
@@ -190,6 +191,31 @@ async function call(
 const turnEnds = () => Bun.sleep(4_000);
 const longSilence = () => Bun.sleep(20_000);
 
+/** They talk over the answer, and she reads that they may have missed it. */
+const noted = async (kind: Kind) => {
+  const c = await call(kind);
+  c.talk(5_000, 7_000, [[5_600, 7_500, "Nora wrote about lunch."]]);
+  await turnEnds();
+  c.owner(30_000, 31_000, "What a day.");
+  await turnEnds();
+  expect(c.notes()).toHaveLength(1);
+  /** What the app gets of her turn: nothing of one that may be about a Mac. */
+  const published = (words: string) => c.turns.filter(({ text }) => text === words);
+  return {
+    ...c,
+    async isKeptBack(words: string) {
+      await turnEnds();
+      if (isMac(kind)) expect(published(words)).toEqual([]);
+      else expect(published(words)).toMatchObject([{ visual: true, sources: "kept-out" }]);
+    },
+    async isPublished(words: string) {
+      await turnEnds();
+      expect(published(words)).toHaveLength(1);
+      expect(published(words)[0]!.visual).toBeFalsy();
+    },
+  };
+};
+
 describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
   test("is noted once at their next words if she never said it", async () => {
     const c = await call(kind);
@@ -349,6 +375,61 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     expect(c.notes()).toHaveLength(1);
   });
 
+  describe("after the note", () => {
+    const REPEATED = "And it is 4711 Rosenweg.";
+
+    test("what she adds to her reply stays for this call alone", async () => {
+      const c = await noted(kind);
+      c.she(35_500, 37_000, "Those are the worst.");
+      await c.isKeptBack("Those are the worst.");
+      c.she(39_000, 41_000, REPEATED);
+      await c.isKeptBack(REPEATED);
+    });
+
+    test("so does her next reply, and the one after that is published", async () => {
+      const c = await noted(kind);
+      c.she(35_500, 37_000, "Those are the worst.");
+      await turnEnds();
+      // However often she pauses, it is one reply.
+      c.she(38_500, 40_000, "Truly.");
+      await turnEnds();
+      c.owner(41_000, 42_000, "They are.");
+      await turnEnds();
+      c.she(43_000, 45_000, REPEATED);
+      await c.isKeptBack(REPEATED);
+      c.owner(50_000, 51_000, "When is the dentist?");
+      await turnEnds();
+      c.she(52_000, 53_000, "At half past nine.");
+      await c.isPublished("At half past nine.");
+      expect(JSON.stringify(c.judged)).not.toContain("4711");
+    });
+
+    test("a clear does not publish what she still knows", async () => {
+      const c = await noted(kind);
+      c.gateway.clearVisualSnapshot({ voiceSessionId: SESSION });
+      c.she(35_500, 37_000, REPEATED);
+      await c.isKeptBack(REPEATED);
+    });
+
+    test("what she says after a long silence is published", async () => {
+      const c = await noted(kind);
+      c.she(200_000, 201_000, "The dentist is at half past nine.");
+      await c.isPublished("The dentist is at half past nine.");
+    });
+
+    test("so it is if she had said nothing since the look", async () => {
+      const c = await call(kind);
+      c.owner(30_000, 31_000, "What a day.");
+      await turnEnds();
+      expect(c.notes()).toHaveLength(1);
+      c.she(200_000, 201_000, "The dentist is at half past nine.");
+      await turnEnds();
+      const said = c.turns.find(({ text }) => text.includes("dentist"));
+      expect(said).toBeDefined();
+      expect(said!.visual).toBeFalsy();
+    });
+  });
+
   test("stays for this call alone when she repeats it after the note", async () => {
     const c = await call(kind);
     c.talk(5_000, 7_000, [[5_600, 7_500, "Nora wrote about lunch."]]);
@@ -505,6 +586,13 @@ test.each([
   },
 );
 
+test("a missed look at a room does not publish what she may repeat of the Mac", () => {
+  const looks = new UnheardLooks();
+  looks.noted("mac");
+  looks.noted("look");
+  expect(looks.begins("assistant")).toBe("mac");
+});
+
 describe("what a look at the computer screen saw, once she has answered the question herself", () => {
   const HERS = "It says 4711 Rosenweg, as far as I know.";
 
@@ -548,6 +636,25 @@ describe("what a look at the computer screen saw, once she has answered the ques
     }
     expect(c.answer(1, "A phone number.")).toBeDefined();
     await turnEnds();
+    expect(JSON.stringify(c.judged)).not.toContain("4711");
+    expect(c.said()).toContainEqual(expect.stringContaining("A phone number."));
+  });
+
+  test("is judged without what she repeats in her second reply after a note", async () => {
+    const c = await call("capture");
+    c.talk(5_000, 7_000, [[5_600, 7_500, "Nora wrote about lunch."]]);
+    await turnEnds();
+    c.owner(30_000, 31_000, "What a day.");
+    await turnEnds();
+    expect(c.notes()).toHaveLength(1);
+    c.she(35_500, 37_000, "Those are the worst.");
+    await turnEnds();
+    c.asksAgain(41_000, 41_900, "And the line below?");
+    await turnEnds();
+    c.she(46_000, 48_000, "It says 4711 Rosenweg.");
+    await turnEnds();
+    c.answer(1, "A phone number.");
+    await longSilence();
     expect(JSON.stringify(c.judged)).not.toContain("4711");
     expect(c.said()).toContainEqual(expect.stringContaining("A phone number."));
   });

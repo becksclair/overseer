@@ -3872,6 +3872,8 @@ export class OpenAiLiveGateway {
       if (role === "user" && call.visualArm && Date.now() <= call.visualArm.armedUntil) {
         turn.armedCapture = call.visualArm;
       }
+      const repeats = call.looks.begins(role);
+      if (repeats) this.expectFromLook(call, repeats === "mac");
       if (role === "assistant" && call.expectVisualAssistantTurn) {
         turn.visualAnswer = call.expectVisualAssistantTurn;
         call.expectVisualAssistantTurn = undefined;
@@ -4162,7 +4164,9 @@ export class OpenAiLiveGateway {
     for (const look of call.looks.missedBefore(turn)) {
       if (!note(lookMissed(clip(look.question, 300, "")))) continue;
       call.looks.letGo(look);
-      this.expectFromLook(call, look.kind === "mac");
+      // What was expected of her next turn is expected of the next replies instead.
+      call.looks.noted(call.expectVisualAssistantTurn === "desktop" ? "mac" : look.kind);
+      call.expectVisualAssistantTurn = undefined;
     }
   }
 
@@ -5062,7 +5066,8 @@ export class OpenAiLiveGateway {
   ): void {
     setTimeout(() => {
       if (call.closed) return;
-      const toBegin = call.expectVisualAssistantTurn !== undefined && Date.now() < beginsBy;
+      const isExpected = call.expectVisualAssistantTurn ?? call.looks.unreplied();
+      const toBegin = isExpected !== undefined && Date.now() < beginsBy;
       if (call.open.assistant || toBegin) this.releaseAfterAnswer(call, delegationId, beginsBy);
       else this.tell(call, delegationId, openAiPrompts(call.locale).desktopRetired);
     }, this.timing.assistantTurnGapMs);
@@ -6954,6 +6959,7 @@ export class OpenAiLiveGateway {
     call.desktopRequest = undefined;
     if (
       call.expectVisualAssistantTurn === "desktop" ||
+      call.looks.unreplied() === "mac" ||
       call.open.assistant?.visualAnswer === "desktop"
     ) {
       // Appended instructions can cut short speech already submitted to Live.

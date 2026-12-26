@@ -20,6 +20,13 @@ const PAUSE_MS = 1_000;
  */
 const PIECE_MS = 200;
 
+/** How many times she may answer them until what she says no longer counts as from the look. */
+const REPLIES = 2;
+/** After a silence as long as this, what she says has something else for a cause. */
+const SILENCE_MS = 60_000;
+
+const isHers = ({ role }: Pick<Utterance, "role">) => role === "assistant";
+
 type Stretch = { role: Utterance["role"]; startMs: number; endMs: number };
 /**
  * What each side said without a longer pause, in order. A pause in which the other side began to
@@ -70,6 +77,8 @@ export class UnheardLooks {
   #lastMs = 0;
   /** What was still open on an earlier connection. This one knows no more of it. */
   readonly #left = new Set<LookKind>();
+  /** She has read that they may have missed something, and can still come back to it. */
+  #repeating?: { kind: LookKind; replies: number; isReplying: boolean };
 
   sent(id: string, look: Omit<Look, "atMs">): void {
     this.#looks.set(id, { ...look, atMs: this.#lastMs });
@@ -82,6 +91,7 @@ export class UnheardLooks {
 
   heard(said: Utterance): void {
     if (this.#looks.size) this.#heard.push(said);
+    if (said.startMs - this.#lastMs > SILENCE_MS) this.#repeating = undefined;
     this.#lastMs = Math.max(this.#lastMs, said.endMs || 0);
   }
 
@@ -97,7 +107,6 @@ export class UnheardLooks {
 
   /** She had said nothing since by `untilMs`, or they may not have heard it. */
   #isMissed({ atMs }: Look, untilMs = Infinity): boolean {
-    const isHers = ({ role }: Utterance) => role === "assistant";
     const said = stretches(this.#heard.filter((one) => !isHers(one) || one.startMs >= atMs));
     const theirs = said.filter((one) => !isHers(one));
     const [first, ...later] = said.filter(isHers);
@@ -117,6 +126,36 @@ export class UnheardLooks {
     if (!this.#looks.size) this.#heard = [];
   }
 
+  /** She has read that they may have missed one of this kind. The Mac is kept back from more. */
+  noted(kind: LookKind): void {
+    const isMac = kind === "mac" || this.#repeating?.kind === "mac";
+    this.#repeating = { kind: isMac ? "mac" : "look", replies: 0, isReplying: false };
+  }
+
+  /**
+   * Whose turn begins now, and the kind of look that she may repeat in it. All that she says until
+   * they speak again is one reply. Which of her words are from the look is not known here, so this
+   * errs in both directions: a reply about something else is kept back too, and an answer that she
+   * repeats later than that is not.
+   */
+  begins(role: Utterance["role"]): LookKind | undefined {
+    const now = this.#repeating;
+    if (!now) return;
+    if (role === "user") {
+      now.isReplying = false;
+      return;
+    }
+    if (!now.isReplying) now.replies += 1;
+    now.isReplying = true;
+    if (now.replies > REPLIES) this.#repeating = undefined;
+    return this.#repeating?.kind;
+  }
+
+  /** What she has read of and not replied to yet. */
+  unreplied(): LookKind | undefined {
+    return this.#repeating?.replies ? undefined : this.#repeating?.kind;
+  }
+
   /** The connection goes while this is still being looked into. */
   leave(kind: LookKind): void {
     this.#left.add(kind);
@@ -133,7 +172,8 @@ export class UnheardLooks {
 
   /**
    * All of them, or those that did not come from a capture of `generation` or a later one. What an
-   * earlier connection left open goes either way, since nothing says which capture that was.
+   * earlier connection left open goes either way, since nothing says which capture that was. She
+   * still knows what she has read, so what she may repeat stays kept back.
    */
   clear(generation = Infinity): void {
     this.#left.clear();
