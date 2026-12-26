@@ -365,6 +365,7 @@ describe("what stands around an answer", () => {
         ...open.flatMap((wording) => [same, ...asked].map((of) => of(wording(facts)))),
         prompts.leftToHer(facts),
         prompts.maybeLeftToHer(facts),
+        prompts.unanswered(facts),
       ]
         .flatMap((note) => ["", ...ages].map((older) => older + note))
         .flatMap((note) => [same, ...late].map((of) => prompts.fromOutside(of(note))));
@@ -3576,6 +3577,21 @@ describe("what may no longer hold", () => {
       expect(said.at(-1)).toBe(c.notes().at(-1)!);
     });
 
+    test("is said as well of one that the device gives her itself", async () => {
+      const c = await call(() => "awaited");
+      const { answer } = lateAnswer(WAITING);
+      c.gateway.followLateResult(
+        { voiceSessionId: "session", providerSessionId: "provider" },
+        { ...answer, changedSince: () => APPROVED },
+      );
+      await exchange(c, 4, "I see.");
+      expect(c.asked.at(-1)!.results).toMatchObject([{ text: WAITING, changedSince: APPROVED }]);
+      const said = c.contents("thinking");
+      expect(ahead(said)).toHaveLength(1);
+      expect(said.at(-2)).toBe(ahead(said)[0]!);
+      expect(said.at(-1)).toContain(WAITING);
+    });
+
     test("is said once of a result in several parts", async () => {
       const c = await call(() => "awaited");
       await c.result(`${TULIPS}\n\n${WAITING}`, 1_000, { changedSince: () => APPROVED });
@@ -3771,7 +3787,10 @@ describe("a question that she took on herself", () => {
     expect(about(c)).toHaveLength(1);
   });
 
-  test("is hers to answer as they leave", async () => {
+  test.each([
+    ["at once", 0],
+    ["after she has read of it and they went on", 3],
+  ])("is hers to answer as they leave, %s", async (_, between) => {
     const BYE = "Thanks. Bye!";
     const c = await call(() => "awaited", {
       ...asksIn(STIFF),
@@ -3779,8 +3798,26 @@ describe("a question that she took on herself", () => {
       mayBegin: () => false,
     });
     await asksHer(c, 0);
-    await exchange(c, 10, BYE);
+    for (let turn = 0; turn < between; turn++) await exchange(c, 10 + turn * 6, "So.", "I see.");
+    expect(about(c)).toHaveLength(between ? 1 : 0);
+    await exchange(c, 40, BYE);
+    expect(about(c)).toHaveLength(1);
     expect(about(c, "commentary")).toEqual([expect.stringContaining(`“${STIFF}”`)]);
+  });
+
+  test("goes before the sound for other work, also if the judge is slow", async () => {
+    const { classify } = asksIn(STIFF);
+    const c = await call(
+      (_, { isSilent }) => (isSilent ? Bun.sleep(3_000).then(() => "awaited" as const) : "awaited"),
+      {
+        classify: async (input) =>
+          input.dialogue.at(-1)!.text === STIFF ? classify!(input) : "delegate",
+      },
+    );
+    await exchange(c, 0, STIFF, LOST);
+    await exchange(c, 4, "And which paper did Teo want?", "I'll find out.");
+    await Bun.sleep(12_500);
+    expect(c.contents("commentary")).toEqual([expect.stringContaining(`“${STIFF}”`)]);
   });
 
   test("is work's to answer once some was started for it", async () => {

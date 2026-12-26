@@ -75,6 +75,8 @@ const TURNS_BETWEEN_NOTES = 12;
 export function noteDue(answer: UnheardAnswer): "soon" | "late" | undefined {
   const { sources, notes = 0, lateNotes = 0, sinceNote = 0, isLeftToHer, isLost } = answer;
   if (isLeftToHer) return;
+  // What they asked her is among her own memories of the call, so she reads of it once.
+  if (answer.isAsked) return notes ? undefined : "soon";
   if (notes < maxNotes(answer)) return "soon";
   if (sources === "kept-out") return;
   if (isLost) return "soon";
@@ -750,7 +752,7 @@ export class UnheardAnswers {
         answer.atMs !== undefined &&
         answer.atMs < ms &&
         (answer.turns ?? 0) <= visible &&
-        !(answer.isAsked && (answer.isRaised || (at === "turn" && answer.notes))) &&
+        !(answer.isAsked && answer.isRaised) &&
         (at === "turn" ||
           ((at === "wait" || !answer.isRaised) &&
             !answer.isLeftToHer &&
