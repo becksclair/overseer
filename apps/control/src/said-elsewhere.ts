@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { LateBackground, OperatorLane } from "@overseer/operator-contract";
 import { areNamed, asCarried, joinSources, voiceTurnLeg, type Sources } from "@overseer/protocol";
-import type { RuleChangeLine } from "@overseer/provider-openai";
+import type { KeptPromise, RuleChangeLine } from "@overseer/provider-openai";
 import { z } from "zod";
 import { endedSentence } from "./call-episodes.ts";
 import type { EndedWork } from "./ended-work.ts";
@@ -1408,8 +1408,12 @@ export function readTypedSince(database: Database, readerId: string, since: stri
 /** When the owner said or wrote something in a conversation since a time, shown to a model or not. */
 function ownersWordsSince(database: Database, conversationId: string, since: string) {
   return database
-    .query<{ sessionId: string; sequence: number; at: string }, [string, string]>(`
-      SELECT e.session_id AS sessionId, e.sequence, e.created_at AS at
+    .query<
+      { sessionId: string; sequence: number; at: string; isShared: number },
+      [string, string]
+    >(`
+      SELECT e.session_id AS sessionId, e.sequence, e.created_at AS at,
+        ${isShared(database)} AS isShared
       FROM session_events e INDEXED BY session_events_history
       CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
       WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at >= ?
@@ -1419,6 +1423,39 @@ function ownersWordsSince(database: Database, conversationId: string, since: str
         AND e.sequence > leg.cleared_through_sequence
     `)
     .all(since, conversationId);
+}
+
+/**
+ * For words that the voice took for talk and promised to see to. The owner may have asked for the
+ * same since. `mayTell`: the thread is told what was said elsewhere, except what is kept from it.
+ */
+export function describePromise(
+  database: Database,
+  readerId: string,
+  promised: readonly KeptPromise[],
+  { mayTell, timeZone }: { mayTell: boolean; timeZone: string | undefined },
+): string {
+  const clock = clockIn(timeZone);
+  const time = (at: number) => clock.time(new Date(at).toISOString());
+  const since = new Date(Math.min(...promised.map(({ at }) => at))).toISOString();
+  const conversationId = conversationOf(database, readerId);
+  const isMoreHidden =
+    conversationId !== undefined &&
+    ownersWordsSince(database, conversationId, since).some(
+      (words) => words.sessionId !== readerId && !(mayTell && words.isShared),
+    );
+  return [
+    "The voice assistant told the owner on the call that this gets done, but nothing was started for it then. The owner has not asked for it again here.",
+    ...promised.map(
+      ({ reply, at, isDropped }) =>
+        `At ${time(at)} it answered: ${JSON.stringify(reply)}${isDropped ? " After that the line dropped." : ""}`,
+    ),
+    `It is ${time(Date.now())} now. What the owner has asked for since, and how that stands, is in this thread and in what was said elsewhere.`,
+    ...(isMoreHidden
+      ? ["They have also said or asked for something on another device that is not shown to you."]
+      : []),
+    "Work that is already done or under way must not be done again, so do only what is still left of this, if anything.",
+  ].join(" ");
 }
 
 /**

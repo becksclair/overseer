@@ -1036,50 +1036,94 @@ describe("what she promises to words that were taken for talk", () => {
     ]);
   });
 
-  test.each([undefined, "out_of_credits"] as const)(
-    "is kept once if the call ends for good after the line dropped, %s",
-    async (code) => {
-      let work: OpenWork[] = [];
-      let isDown = false;
+  test.each([
+    ["the owner hangs up", 30_000, undefined],
+    ["the owner hangs up, and the credits are gone", 30_000, "out_of_credits"],
+    ["nobody came back in time", 61_000, undefined],
+    ["nobody came back in time, and the credits are gone", 61_000, "out_of_credits"],
+  ] as const)("is done once after the line dropped, as soon as %s", async (_, ms, code) => {
+    let work: OpenWork[] = [];
+    let isDown = false;
+    const c = await promised({
+      openWork: () => work,
+      judgePromise: async () => {
+        if (isDown) throw new Error("No credits");
+        return true;
+      },
+    });
+    await Bun.sleep(1_000);
+    c.says("Good, thanks.");
+    await Bun.sleep(8_000);
+    // Then the judge has none either, and the same words elsewhere are for the work to weigh.
+    isDown = code !== undefined;
+    work = [{ what: CORRECTION, state: "running", askedOn: { kind: "phone" }, sources: [] }];
+    c.drops(code);
+    // The app closes what is left before it tries again.
+    c.drops();
+    const asked = c.questions.length;
+    await Bun.sleep(ms);
+    expect(c.calls).toHaveLength(ms > 60_000 ? 1 : 0);
+    c.hangsUp();
+    c.hangsUp();
+    await Bun.sleep(100_000);
+    expect(c.calls).toEqual([
+      expect.objectContaining({
+        name: "delegate_to_operator",
+        instruction: `${CORRECTION}\nGood, thanks.`,
+        afterHangUp: true,
+        promised: [{ reply: PROMISE, at: expect.any(Number), isDropped: true }],
+      }),
+    ]);
+    expect(c.questions).toHaveLength(asked);
+  });
+
+  /** As before, nobody starts what was only said when the line dropped. */
+  test("is all that a lost call leaves to do, and no turn is judged after it", async () => {
+    const c = await call(verdict("delegate", 0.9), promises());
+    c.says(CORRECTION);
+    c.sheSays("Mm-hm.");
+    c.drops();
+    await Bun.sleep(1_000);
+    const asked = c.questions.length;
+    await Bun.sleep(130_000);
+    expect(c.questions).toHaveLength(asked);
+    expect(c.calls).toEqual([]);
+  });
+
+  test.each([true, false])(
+    "waits for a connection that is still being made when the time is up, which fails: %p",
+    async (fails) => {
+      let answer: ReturnType<typeof Promise.withResolvers<Response>> | undefined;
       const c = await promised({
-        openWork: () => work,
-        judgePromise: async () => {
-          if (isDown) throw new Error("No credits");
-          return true;
-        },
+        fetch: (async () =>
+          answer
+            ? answer.promise
+            : Response.json({
+                session: { id: "provider" },
+                transport: { sdp: "v=0\r\n" },
+              })) as unknown as typeof fetch,
       });
       await Bun.sleep(1_000);
       c.says("Good, thanks.");
-      await Bun.sleep(8_000);
-      // Then the judge has none either, and other work does not take her word back.
-      isDown = code !== undefined;
-      work = [{ what: LETTER, state: "running", sources: [] }];
-      c.drops(code);
-      await Bun.sleep(30_000);
-      // The app closes what is left before it tries again, and then has a minute for that.
       c.drops();
-      await Bun.sleep(60_000);
+      await Bun.sleep(55_000);
+      answer = Promise.withResolvers();
+      const connecting = Promise.resolve(c.reconnects()).catch(() => {});
+      await Bun.sleep(6_000);
       expect(c.calls).toEqual([]);
-      c.hangsUp();
+      answer.resolve(
+        fails
+          ? new Response("", { status: 500 })
+          : Response.json({ session: { id: "next" }, transport: { sdp: "v=0\r\n" } }),
+      );
+      await connecting;
+      await Bun.sleep(100_000);
+      expect(c.calls).toHaveLength(fails ? 1 : 0);
       c.hangsUp();
       await Bun.sleep(100);
-      expect(c.calls).toMatchObject([
-        { instruction: `${CORRECTION}\nGood, thanks.`, afterHangUp: true },
-      ]);
+      expect(c.calls).toHaveLength(1);
     },
   );
-
-  test("is done if the same words were at work when it was read, also once that is over", async () => {
-    let work: OpenWork[] = [
-      { what: CORRECTION, state: "running", askedOn: { kind: "phone" }, sources: [] },
-    ];
-    const c = await promised({ openWork: () => work });
-    await Bun.sleep(20_000);
-    work = [];
-    c.hangsUp();
-    await Bun.sleep(100);
-    expect(c.calls).toEqual([]);
-  });
 
   test("is read without the words of work that the call may not have", async () => {
     const judged: Judged[] = [];
@@ -1091,21 +1135,6 @@ describe("what she promises to words that were taken for talk", () => {
     await Bun.sleep(20_000);
     expect(judged).toEqual([{ said: CORRECTION, reply: PROMISE, askedEarlier: [] }]);
     expect(c.errors).toEqual([]);
-  });
-
-  test("starts nothing for words that other work has by then", async () => {
-    let work: string | undefined;
-    const c = await promised({
-      activeTask: () => work,
-      judgePromise: async () => {
-        work = CORRECTION;
-        return true;
-      },
-    });
-    await Bun.sleep(20_000);
-    c.hangsUp();
-    await Bun.sleep(100);
-    expect(c.calls).toEqual([]);
   });
 
   /** On a Mac nobody may read her answer before the words are known not to be about the screen. */

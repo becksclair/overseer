@@ -1249,7 +1249,7 @@ export class AmbientSlots implements AmbientContext {
       if (vouched.has(value) || unread(state, item)) continue;
       if (heldFacts.has(value) || heldKeys.has(item.key)) continue;
       const change = { line, gone: value, quotes: [item] };
-      if (this.#since.has(value) || this.#gone.has(value)) {
+      if (this.#gone.has(value)) {
         follow([change]);
         continue;
       }

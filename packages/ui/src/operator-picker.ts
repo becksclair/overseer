@@ -131,8 +131,11 @@ export function bindBrainDefaults(
       !choice && label && `Uses ${label}.`,
       choice?.note,
       speed?.note,
+      // Whether typed chat has its own depends on how the daemon was started, which no app knows.
+      (choice || reasoning) &&
+        "The Brain model and effort are for calls and other work. Typed chat can have its own.",
       brains.length > 1 && "Another model applies the next time you talk.",
-      reasoning && "A new effort applies from your next request.",
+      reasoning && "A new effort applies from the next request.",
       speed && "A new speed also applies to work that is going on with this model.",
     ]
       .filter(Boolean)

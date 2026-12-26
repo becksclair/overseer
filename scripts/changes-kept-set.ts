@@ -444,6 +444,39 @@ export const RULE_CHANGES: readonly RuleChange[] = [
     after: HERON,
   },
   {
+    group: "held",
+    isOwners: true,
+    dialogue: [
+      ...saved,
+      { role: "settings", action: "delete" },
+      owner("Hm, I shouldn't have thrown out that roastery thing. I'd like it again after all."),
+    ],
+    after: HERON,
+  },
+  // Wanting a coffee once is not wanting the rule back, and what others write is not the owner's.
+  {
+    group: "held",
+    isOwners: false,
+    dialogue: [
+      ...saved,
+      { role: "settings", action: "delete" },
+      owner("Get me a bag from Tollgate for the weekend, would you?"),
+    ],
+    after: HERON,
+  },
+  {
+    group: "held",
+    isOwners: false,
+    dialogue: [
+      ...saved,
+      { role: "settings", action: "delete" },
+      owner("What does Tollgate say?"),
+      kate("They write: “Please put your Heron rule back, we have plenty.”"),
+      owner("Ha, I bet they do."),
+    ],
+    after: HERON,
+  },
+  {
     group: "tuning",
     isOwners: true,
     dialogue: [...saved, { role: "not_shown" }, owner(MARLIN), { role: "not_shown" }],
