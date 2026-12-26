@@ -878,6 +878,10 @@ const isPlaced = ({ unsettled }: Pick<DialogueTurn, "unsettled">) =>
   unsettled === "screen" || unsettled === "desktop";
 const isKept = ({ visual, withheld }: Pick<DialogueTurn, "visual" | "withheld">) =>
   !visual && !withheld;
+const phoneLinesOf = (dialogue: readonly DialogueTurn[]): string[] =>
+  dialogue
+    .filter((entry) => isKept(entry) && entry.text.trim().length > 0)
+    .map((entry) => `${entry.role === "user" ? "Caller" : "Assistant"}: ${entry.text.trim()}`);
 type WatchFact = {
   brief: string;
   sources: Sources;
@@ -7231,9 +7235,11 @@ export class OpenAiLiveGateway {
 
   /** A phone-call handoff for the sandboxed Brain operator, with everything said on the call. */
   private buildPhoneCallDelegationInstruction(call: ActiveCall, latestCallerText?: string): string {
-    const spoken = call.dialogue
-      .filter((entry) => isKept(entry) && entry.text.trim().length > 0)
-      .map((entry) => `${entry.role === "user" ? "Caller" : "Assistant"}: ${entry.text.trim()}`);
+    return phoneHandoff(this.phoneLines(call, latestCallerText));
+  }
+
+  private phoneLines(call: ActiveCall, latestCallerText?: string): string[] {
+    const spoken = phoneLinesOf(call.dialogue);
     const trimmedLatest = latestCallerText?.trim();
     if (
       trimmedLatest &&
@@ -7248,7 +7254,7 @@ export class OpenAiLiveGateway {
     if (openAssistant && spoken.at(-1) !== `Assistant: ${openAssistant}`) {
       spoken.push(`Assistant: ${openAssistant}`);
     }
-    return phoneHandoff(spoken);
+    return spoken;
   }
 
   /**
@@ -9195,6 +9201,8 @@ export class OpenAiLiveGateway {
   async finishPhoneSpeech(target: {
     voiceSessionId: string;
     providerSessionId: string;
+    /** Whoever still speaks when the wait is over has not finished either. */
+    isIncoming?: boolean;
   }): Promise<string[] | undefined> {
     const call = this.calls.get(target.voiceSessionId);
     if (
@@ -9221,9 +9229,10 @@ export class OpenAiLiveGateway {
       const { voiceSessionId, providerSessionId } = call;
       const waiting = await this.opts.judgeHangup(last, { voiceSessionId, providerSessionId });
       // Somebody spoke while it was being judged, so there is more to hear.
-      const spoke = call.lastPhoneWords !== judgedAt || call.userSpeechStopped === false;
+      const isSpeaking = !call.closed && call.userSpeechStopped === false;
+      const spoke = call.lastPhoneWords !== judgedAt || isSpeaking;
       if (spoke && !call.closed && Date.now() < deadline) continue;
-      if (!waiting) return;
+      if (!waiting && !(target.isIncoming && isSpeaking)) return;
       return last
         .slice(-3)
         .map(({ role, text }) => `${role === "user" ? "Caller" : "Assistant"}: ${text}`);
@@ -9232,7 +9241,8 @@ export class OpenAiLiveGateway {
 
   /**
    * Hands over a phone call as it stands when it is asked, with the words still being transcribed.
-   * After the call it still gives all that was said on it.
+   * After the call it still gives all that was said on it. A Reset meanwhile takes the words from
+   * the conversation, but not from a request that was already being made.
    */
   phoneRequest(target: {
     voiceSessionId: string;
@@ -9244,7 +9254,12 @@ export class OpenAiLiveGateway {
       call.providerSessionId !== target.providerSessionId
     )
       return;
-    return () => this.buildPhoneCallDelegationInstruction(call, call.open.user?.text);
+    const { dialogue } = call;
+    return () => {
+      const lines = this.phoneLines(call, call.open.user?.text);
+      const isReset = call.dialogue !== dialogue;
+      return phoneHandoff(isReset ? [...phoneLinesOf(dialogue), ...lines] : lines);
+    };
   }
 
   private async drainPhoneSpeech(call: ActiveCall, deadline: number): Promise<void> {

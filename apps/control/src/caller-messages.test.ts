@@ -827,6 +827,21 @@ describe("a call that its assistant wants to end while other work runs", () => {
     },
   );
 
+  test("leaves its message if the operator is free by the time the caller has hung up", async () => {
+    const line = await busyLine(async () => true);
+    line.goodbye([...LEAVES, ADDED], undefined, async () => {
+      await line.caller.hangUp();
+      line.free();
+      await until(() => line.state("own") === "completed");
+    });
+    await line.caller.ask(...LEAVES);
+    const messages = await line.chat();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toEndWith(`> ${ADDED}`);
+    // Without the call it could neither ask nor answer them.
+    expect(line.requests).toHaveLength(1);
+  });
+
   test("brings only what is new after an earlier message", async () => {
     let isOver = false;
     const line = await busyLine(async () => isOver);
@@ -885,6 +900,16 @@ describe("a call that its assistant wants to end while other work runs", () => {
     await line.caller.ended(2);
     expect(line.ended).toEqual([]);
     expect(line.requests.at(-1)!.text).toContain("Is the owner in on Friday?");
+
+    // That was help, so a goodbye much later leaves them time to say more again.
+    const free = line.keepBusy();
+    line.mac.socket.send(task("mac", line.mac.socket.epoch, "later", "Any more news?"));
+    await until(() => line.requests.at(-1)!.text.includes("Any more news?"));
+    line.goodbye([...LEAVES, ASKED], [ASKED]);
+    await line.caller.ask("Assistant: Goodbye again.");
+    expect(line.ended).toEqual([]);
+    expect(line.caller.heard()).toContain("In about 3 minutes, your goodbye ends the call");
+    free();
   });
 
   test("leaves its message if the daemon stops during the goodbye", async () => {

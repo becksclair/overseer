@@ -944,6 +944,7 @@ export type OperatorRuntimeOptions = Omit<
     finishPhoneSpeech?(input: {
       voiceSessionId: string;
       providerSessionId: string;
+      isIncoming?: boolean;
     }): Promise<string[] | undefined>;
     phoneRequest?(input: {
       voiceSessionId: string;
@@ -13032,7 +13033,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!dialogue || !(await options.judgeCallEnd?.(dialogue, usage))) return goesOn;
     // Her goodbye plays out first, and whoever called may answer it. They may still want something.
     const target = { voiceSessionId, providerSessionId };
-    const unanswered = await options.openAiRealtime?.finishPhoneSpeech?.(target);
+    const unanswered = await options.openAiRealtime?.finishPhoneSpeech?.({
+      ...target,
+      isIncoming: true,
+    });
     if (unanswered?.length) {
       // By now the operator may be free to help them.
       if (slot.free) return goesOn;
@@ -13402,7 +13406,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         service.isWithheldTask(holder.sessionId, holder.taskId);
       throw new HeldByApproval(holder.taskId, isElsewhere);
     }
-    const isPassedOn = goodbye?.hasEnded || (isCaller && !slot.free);
+    // Once the line is gone, a free operator would answer nobody, and without the tools of the call.
+    const isPassedOn =
+      goodbye?.hasEnded || (isCaller && (!slot.free || (goodbye && !isCurrentCall())));
+    // The operator helps them now, so a later goodbye gives them its own time.
+    if (isCaller && !isPassedOn) connection.leaveBy = undefined;
     ledger.commitCommand(
       command,
       isPassedOn ? () => [taskAccepted(command)] : decide,
@@ -13434,7 +13442,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // If the model was wrong about the wish to hang up, the owner still has what the caller said.
     const became = goodbye?.hasEnded ? "call_ended" : "untouched";
     const heard = goodbye?.leaveBy ? stillOnLine(goodbye.leaveBy - Date.now()) : undefined;
-    if (isPassedOn && endPassedOn(pending, "Other work holds the operator", became, heard)) return;
+    const why = slot.free ? "The caller has hung up" : "Other work holds the operator";
+    if (isPassedOn && endPassedOn(pending, why, became, heard)) return;
     // The background goes only to the operator: the task stays her words, which the turn and
     // reply judges and the task title read.
     const scenes = connection.scenes?.context();
