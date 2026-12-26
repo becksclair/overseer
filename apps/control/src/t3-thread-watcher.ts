@@ -258,7 +258,8 @@ export class T3ThreadWatcher {
               thread.status === "error" ||
               thread.status === "rolled_back")
           ) {
-            const errorItem = (read.items ?? []).find(
+            // Items are chronological, so the last error is the one that ended the run.
+            const errorItem = (read.items ?? []).findLast(
               (item) =>
                 item.type === "error" &&
                 (item.runId == null || runId === "none" || item.runId === runId),

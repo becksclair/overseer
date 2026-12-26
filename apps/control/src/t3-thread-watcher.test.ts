@@ -371,8 +371,8 @@ describe("T3ThreadWatcher (Phase 2)", () => {
         readThreadActivity: async (threadId) => ({
           thread: { threadId, title: "failed thread", status, latestRunId: "run-2" },
           items: [
-            { itemId: "new", type: "error", runId: "run-2", text: "Terminal failure" },
             { itemId: "old", type: "error", runId: "run-2", text: "Earlier retry" },
+            { itemId: "new", type: "error", runId: "run-2", text: "Terminal failure" },
           ],
         }),
         listPendingQuestions: async () => ({ requestIds: [] }),
