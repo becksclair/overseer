@@ -564,6 +564,7 @@ async function startDaemon(
       ledger,
       host: t3Operators.codingWorkerHost(codingTarget),
       onError: (error) => console.error("Coding worker lane", errorMessage(error)),
+      onEnded: (sessionId) => voice?.codingJobEnded(sessionId),
     });
   if (codingWorkers) void codingWorkers.start();
   else releaseCodingWorkers(ledger);
@@ -1085,6 +1086,7 @@ async function startDaemon(
         | "canHoldWorkerResults"
         | "ownerCardNews"
         | "workerResultsChanged"
+        | "codingJobEnded"
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;

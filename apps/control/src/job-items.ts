@@ -13,9 +13,15 @@ export function saveJobItem(
     dedupeKey,
     title,
     text,
+    priority = "high",
     ...job
   }: Pick<PhoneInboxItem, "dedupeKey" | "title"> &
-    NonNullable<PhoneInboxItem["job"]> & { sessionId: string; text: string },
+    NonNullable<PhoneInboxItem["job"]> & {
+      sessionId: string;
+      text: string;
+      /** Only a high one alerts a device. */
+      priority?: "high" | "normal";
+    },
 ): PhoneInboxItem {
   const itemId = crypto.randomUUID();
   const now = Date.now();
@@ -23,7 +29,7 @@ export function saveJobItem(
   return store.upsertInboxItem({
     itemId,
     kind: "job_result",
-    priority: "high",
+    priority,
     state: "unread",
     sessionId,
     title: shorten(title, 160, "…"),

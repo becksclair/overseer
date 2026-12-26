@@ -14,7 +14,13 @@ export type CodingWorkerTarget = {
 export type CodingWorkerBinding = CodingWorkerTarget & { namespace: string; canSend: boolean };
 
 /** Running until T3 reports a settled thread with no active run. */
-export type CodingWorkerState = { status: string; running: boolean; latest?: string };
+export type CodingWorkerState = {
+  status: string;
+  running: boolean;
+  latest?: string;
+  /** The last run of the thread, if it had one. */
+  runId?: string;
+};
 
 export interface CodingWorkerHost {
   /** The current connection and target, provided T3 still permits the requested mode. */
@@ -264,7 +270,13 @@ export function codingWorkerHost(
         status,
         running:
           (status !== "idle" && !TERMINAL_STATUSES.has(status)) || thread.activeRunId !== null,
-        ...(latest ? { latest: latest.slice(0, MAX_LATEST_CHARS) } : {}),
+        ...(latest && {
+          latest:
+            latest.length > MAX_LATEST_CHARS
+              ? `${latest.slice(0, MAX_LATEST_CHARS)}…\n\nThis is only the beginning. The rest is in T3 Code.`
+              : latest,
+        }),
+        ...(isId(thread.latestRunId) && { runId: thread.latestRunId }),
       };
     },
     async interrupt(threadId, clientRequestId) {

@@ -384,6 +384,7 @@ test("send and stop recheck the current thread and keep their own request ids", 
     status: "running",
     running: true,
     latest: "Latest reply",
+    runId: "run-1",
   });
   await host.interrupt(threadId, "cancel-id");
   expect(calls).toEqual([

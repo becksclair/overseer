@@ -305,6 +305,8 @@ describe("Callback recovery through the control runtime", () => {
     // Helper to build a REAL production ControlRuntime + ControlService + Ledger + NowFollowupWrite instance.
     async function bootProductionStack() {
       const ledger = new Ledger(dbPath, { ...DEFAULT_VOICE_SETTINGS, persona_id: "sky" });
+      // The outcomes are then posted as they are.
+      ledger.setOwnWriting(ledger.ownWriting().revision, false);
       const currentPhone = ledger.phoneLineSettings();
       ledger.setPhoneLineSettings(currentPhone.revision, {
         ...currentPhone,

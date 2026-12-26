@@ -36,6 +36,8 @@ Each file is JSON Lines, one event per line, named
 - **Brain runs.** The request, the offered tools, every model request with its
   start, first output, HTTP status, finish, usage and error, the final text,
   withheld reports, and the error behind a generic failure message.
+- **Her own messages.** When a turn that tells of ended work starts, is stopped or
+  writes, and why one failed (`own_post.*`).
 - **Tool calls.** Name, arguments, textual result, refusal code and reason, the
   Mac service's own message, and duration. This covers window lists and element
   text, and the results of every other tool, such as mail or calendar reads.

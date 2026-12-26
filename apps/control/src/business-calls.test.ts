@@ -395,6 +395,8 @@ test.each(["rejected", "not answered"])(
   "a dial that was %s decides nothing for the next call",
   async (how) => {
     const t = await boot();
+    // Only the next call asks a model, and not she, to tell the owner of this one.
+    t.ledger.setOwnWriting(1, false);
     t.ledger.startSessionConnection(OWNER, "openai", "desktop");
     if (how === "rejected") t.state.rejected = "line refused";
     const { errandId } = (await t.dial()) as { errandId: string };

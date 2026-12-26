@@ -7,6 +7,7 @@ import {
   type OperatorToolBinding,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
+import type { CodingWorkerState } from "@overseer/t3-operator";
 import { until } from "@overseer/test-support";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -87,7 +88,7 @@ export async function startTypedWork(
     );
     const media = {
       ...call.media,
-      data_base64: (given.includes("original") ? original : (photo ?? original))![0],
+      data_base64: (given.includes("original") ? original : (photo ?? original))?.[0],
     };
     const tool = { Note: "remember", Post: "post" }[given.split(" ", 1)[0]!];
     const code = tool
@@ -116,6 +117,7 @@ export async function startTypedWork(
       ...workersOf,
       resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
       allowResults: (id) => runtime!.canHoldWorkerResults(id),
+      onChanged: (id) => runtime?.workerResultsChanged(id),
       readUpload: (id, upload) => runtime!.readUpload(id, upload),
     });
     const manager = new BrainOperatorManager({
@@ -339,9 +341,15 @@ export const write = (text: string): Call => [
 ];
 
 /** Coding workers that only note in `jobs` what they were asked to do. */
-export function codingLane(ledger: Ledger, jobs: string[]) {
+export function codingLane(
+  ledger: Ledger,
+  jobs: string[],
+  read = async (): Promise<CodingWorkerState> => ({ status: "idle", running: false }),
+  onEnded?: (sessionId: string) => void,
+) {
   const lane = createCodingWorkerLane({
     ledger,
+    ...(onEnded && { onEnded }),
     host: {
       binding: async () => ({
         instanceId: "claudeAgent",
@@ -356,7 +364,7 @@ export function codingLane(ledger: Ledger, jobs: string[]) {
         jobs.push(text);
       },
       interrupt: async () => {},
-      read: async () => ({ status: "idle", running: false }),
+      read,
     },
   });
   onCleanup(() => lane[Symbol.dispose]());
