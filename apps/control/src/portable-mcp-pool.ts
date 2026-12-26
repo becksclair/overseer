@@ -396,6 +396,11 @@ export type PortableMcpCallAuthorization = ((invocation: {
         arguments: Record<string, unknown>;
       }) => "ask" | "used" | undefined)
     | undefined;
+  /**
+   * The same for a worker that starts now. It works for this run also once Overseer asks for the
+   * rest of the request, so that alone never makes a call of it a repeat.
+   */
+  forThisRun?: (() => PortableMcpCallAuthorization) | undefined;
 };
 
 export type PortableMcpCallOutcome = {

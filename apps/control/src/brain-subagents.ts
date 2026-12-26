@@ -480,6 +480,10 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
   };
 }
 
+/** What a worker may do is settled by the run that starts or prompts it. */
+const forWorker = (authorize: PortableMcpCallAuthorization | undefined) =>
+  authorize?.forThisRun?.() ?? authorize;
+
 /** Passes a worker's calls to the turn it works for, and counts the ones waiting for the owner. */
 function authorizeWorker(
   live: () => LiveSubagent | undefined,
@@ -1431,7 +1435,7 @@ export class BrainSubagentCoordinator {
             threadGeneration,
             parsed.data,
             call.toolCallId,
-            params.authorizePluginCall,
+            forWorker(params.authorizePluginCall),
             call.signal,
             sessionContext,
             params.taskId,
@@ -1456,7 +1460,7 @@ export class BrainSubagentCoordinator {
             threadGeneration,
             parsed.data,
             call.toolCallId,
-            params.authorizePluginCall,
+            forWorker(params.authorizePluginCall),
             call.signal,
             sessionContext,
             params.taskId,

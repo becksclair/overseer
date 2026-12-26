@@ -5280,12 +5280,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 foregroundTools?.isCurrent
               )
                 claimed.voiceTools = binding;
-              if (driverOf(operator.target) === "brain" && binding && canPromptAgain(claimed))
+              // An outside caller's part has them for one run only: what it saves for them, such as
+              // an appointment, knows of no follow-up and would be saved twice.
+              if (
+                driverOf(operator.target) === "brain" &&
+                binding &&
+                currentTrustTier !== "external_phone" &&
+                canPromptAgain(claimed)
+              )
                 claimed.requestTools = {
                   binding,
                   trustTier: currentTrustTier,
                   names: bound,
-                  // The tools of a phone call or of a selected lookup see to their own.
+                  // The tools of a selected lookup see to their own.
                   rights: rights ?? (() => "held"),
                 };
               const asked = ledger.delegationForTask(claimed.sessionId, claimed.taskId);

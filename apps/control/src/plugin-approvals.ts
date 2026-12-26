@@ -396,9 +396,9 @@ export class PluginApprovals {
         approved: boolean;
       }) => void;
     } = {},
-  ): PortableMcpCallAuthorization {
     /** The calls of this request that may have done something, or that the owner declined. */
-    const acted = new RequestRecord<Acted>(options.progress);
+    acted = new RequestRecord<Acted>(options.progress),
+  ): PortableMcpCallAuthorization {
     const madeEarlier = ({ plugin, server, tool }: ToolOfServer) =>
       tool.annotations?.readOnlyHint === true
         ? []
@@ -636,6 +636,7 @@ export class PluginApprovals {
       return settle(outcome);
     };
     return Object.assign(authorize, {
+      forThisRun: () => this.bind(scope, current, screen, refresh, options, acted.forThisRun()),
       repeats(call: ToolOfServer & { arguments: Record<string, unknown> }) {
         const calls = madeEarlier(call);
         const same = calls.findLast(({ what }) =>

@@ -23,18 +23,25 @@ export function repetition(
 
 /** What a request did, and how far it had come. */
 export class RequestRecord<T> {
-  readonly #done: { what: T; at: RequestProgress }[] = [];
+  constructor(
+    private readonly now: () => RequestProgress = () => ({ run: 0, additions: 0 }),
+    private readonly done: { what: T; at: RequestProgress }[] = [],
+  ) {}
 
-  constructor(private readonly now: () => RequestProgress = () => ({ run: 0, additions: 0 })) {}
+  /** The same record for work that this run starts, and that stays its work once it is over. */
+  forThisRun(): RequestRecord<T> {
+    const { run } = this.now();
+    return new RequestRecord(() => ({ ...this.now(), run }), this.done);
+  }
 
   add(what: T) {
-    this.#done.push({ what, at: this.now() });
+    this.done.push({ what, at: this.now() });
   }
 
   /** What an earlier run did, oldest first. */
   earlier() {
     const now = this.now();
-    return this.#done.flatMap(({ what, at }) => {
+    return this.done.flatMap(({ what, at }) => {
       const repeat = repetition(at, now);
       return repeat ? [{ what, repeat }] : [];
     });

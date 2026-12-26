@@ -7,6 +7,7 @@
 import { describe, expect, test } from "bun:test";
 import type { DraftMessage } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
+import { z } from "zod";
 import {
   connect,
   enrollPhone,
@@ -18,6 +19,7 @@ import {
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
+import { NO_TOOLS } from "./source-facts.ts";
 import { type Call, codingLane, send, type Step, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -44,20 +46,29 @@ const tulips = {
 const onCall = { settledBy: "at six in the evening", asksFor: "new" };
 const LIST: Call = ["list_reminders"];
 const codingJob = (words: string): Call => ["delegate_coding", { task: words }];
-/** Waits for the worker that the request names. */
+/** Waits for the worker that the request names last. */
 const waits: Step = (request) => [
   "wait_agent",
-  { targets: [/agentId\W+([\w-]+)/u.exec(request)![1]] },
+  { targets: [[...request.matchAll(/agentId\W+(ag_\w+)/gu)].at(-1)![1]] },
+];
+const APPOINTMENT: Call = [
+  "pa_calendar_create_event",
+  { title: "Haircut", start: "2099-01-03T18:00:00+01:00", end: "2099-01-03T18:30:00+01:00" },
 ];
 
 async function conversation() {
   const sentDrafts: DraftMessage[] = [];
   const jobs: string[] = [];
+  const appointments: unknown[] = [];
   const verdicts: ("partial" | "complete")[] = [];
   const work = await startTypedWork((ledger) => ({
     codingWorkers: codingLane(ledger, jobs),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
     judgeReply: async () => verdicts.shift() ?? "complete",
+    phoneCalendar: () => ({
+      tools: [{ name: APPOINTMENT[0], description: "Save it", inputSchema: z.looseObject({}) }],
+      invoke: async (_name, args) => ({ kind: "saved", number: appointments.push(args) }),
+    }),
     draftTransport: {
       channel: "Post",
       async send(draft) {
@@ -82,6 +93,7 @@ async function conversation() {
     epoch,
     jobs,
     sentDrafts,
+    appointments,
     screen,
     /** Approves every card of the Mac on the phone as soon as it shows, and returns their number. */
     approveEach() {
@@ -301,6 +313,52 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
     expect(at.received).toEqual([FILE, FILE]);
     expect(approved()).toBe(2);
     expect(at.titles().toSorted()).toEqual(["Feed the cat", "Water the tulips"]);
+  });
+
+  // Only what the follow-up itself starts may repeat something. The rest was already under way.
+  test("lets a worker of the request go on as it was allowed to", async () => {
+    const at = await conversation();
+    const menu = await at.menu();
+    at.letSend();
+    let release: (() => void) | undefined;
+    const [name, args] = send("Ben", menu);
+    await at.ask(
+      ending,
+      [
+        send("Ana", menu),
+        () => {
+          release = at.holdWorkers();
+          return [name, { ...args, wait: false }];
+        },
+      ],
+      [
+        (request) => {
+          release!();
+          return waits(request) as Call;
+        },
+        send("Cleo", menu),
+      ],
+    );
+    const card = await at.screen.sees();
+    expect(JSON.stringify(card)).toContain("Cleo");
+    expect(at.received).toEqual([FILE, FILE]);
+    at.screen.elsewhere(at.screen.approval(card, "deny"));
+    await at.over();
+    expect(at.received).toHaveLength(2);
+  });
+
+  test("gives an outside caller's part no tools, and tells them nothing of the owner", async () => {
+    const at = await conversation();
+    at.saveTulips();
+    await at.phoneCall("mac", at.epoch);
+    await at.ask(ending, [APPOINTMENT], [APPOINTMENT], "spoken");
+    const requests = await at.over();
+    const followUp = requests.find(({ tools }) => tools.length === 0)!;
+    expect(requests[0]!.tools).toContain(APPOINTMENT[0]);
+    expect(at.appointments).toHaveLength(1);
+    // What it was sent back with, and that. Nothing of the owner's calendar, mail or notes.
+    const told = (JSON.parse(followUp.text) as { content: { text: string }[] }[]).at(-1)!;
+    expect(told.content.slice(1).map(({ text }) => text)).toEqual([NO_TOOLS]);
   });
 
   test("does again what the owner asks for again meanwhile", async () => {
