@@ -362,6 +362,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   arguments: Record<string, unknown>;
   permissionTier: PluginPermissionTier;
   decision: PluginToolPermissionDecision;
+  /** Only a follow-up needs approval for it, because an earlier run of its request used the tool. */
+  isCardForRepeat?: boolean;
   tainted?: boolean;
   /** The exact message this call would send, for the owner to read before approving. */
   message?: OutgoingMessage;
@@ -1247,6 +1249,8 @@ export class PortableMcpPool {
               : installation.permissionTier,
           );
     const needsApproval = decision === "require_approval";
+    const isCardForRepeat =
+      needsApproval && permission(installation.permissionTier) !== "require_approval";
     /** What the plugin has for the owner to read before this call. */
     const readCard = async (over: PooledConnection) => {
       if (!needsApproval) return {};
@@ -1277,6 +1281,7 @@ export class PortableMcpPool {
             arguments: structuredClone(args.shown),
             permissionTier: installation.permissionTier,
             decision,
+            ...(isCardForRepeat && { isCardForRepeat }),
             ...card.reviewed,
             ...(card.details && { details: card.details }),
             ...(card.subject && { subject: card.subject }),

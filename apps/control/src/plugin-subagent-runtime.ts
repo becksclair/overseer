@@ -847,6 +847,7 @@ export async function createPluginSubagentRuntime(
                         invocation.tool.annotations?.destructiveHint !== false,
                       permissionTier: invocation.permissionTier,
                       approved,
+                      ...(answer && invocation.isCardForRepeat && { isCardForRepeat: true }),
                       ...(refusal && { refusal }),
                     });
                     store.appendEvent(agentId, voiceSessionId, "approval", approvalDetail);

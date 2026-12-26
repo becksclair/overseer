@@ -187,6 +187,14 @@ async function conversation() {
         },
         Date.now(),
       ),
+    /** What was recorded of each call that a worker needed approval for. */
+    approvals: () =>
+      ledger.database
+        .query<{ detail_json: string }, []>(
+          "SELECT detail_json FROM brain_subagent_events WHERE event_type = 'approval' ORDER BY seq",
+        )
+        .all()
+        .map(({ detail_json }) => JSON.parse(detail_json) as Record<string, unknown>),
     titles: () => ledger.reminders.scheduled().map(({ title }) => title),
   };
 }
@@ -229,6 +237,7 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       expect(requests.at(-1)!.text).toContain("already");
       expect(at.received).toEqual([FILE]);
       expect(approved()).toBe(1);
+      expect(at.approvals()[0]).not.toHaveProperty("isCardForRepeat");
     });
 
     test("a send that needed no approval", async () => {
@@ -243,6 +252,11 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       at.screen.elsewhere(at.screen.approval(card, "deny"));
       await at.over();
       expect(at.received).toEqual([FILE]);
+      // Only the follow-up made that card necessary, so it can be counted. The refusal had none.
+      expect(at.approvals().map(({ isCardForRepeat }) => isCardForRepeat)).toEqual([
+        undefined,
+        true,
+      ]);
     });
 
     test("a draft that was sent", async () => {
