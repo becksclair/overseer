@@ -206,6 +206,24 @@ test("a request that ended well leaves only its answer to read, and any other sa
   ]);
 });
 
+test("a typed request is marked as one, and says which it repeats and whether it can go again", () => {
+  const submission = { text: "Order the blue kettle", attachments: [] };
+  const rows = [
+    event("TaskAccepted", { title: "Order", submission, repeats: "before" }, "asked"),
+    event("TaskFailed", {
+      code: "operator_failed",
+      message: "No signal",
+      retryable: false,
+      sendAgain: "check-first",
+    }),
+  ].flatMap(createChatProjection().rows);
+
+  expect(rows).toMatchObject([
+    { role: "user", typed: true, repeats: "before", taskId: "task" },
+    { role: "error", sendAgain: "check-first", taskId: "task" },
+  ]);
+});
+
 test("associates taskless operator replies only with the current task", () => {
   const feed = createChatProjection();
   const reply = {

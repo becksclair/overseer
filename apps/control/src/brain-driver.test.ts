@@ -46,7 +46,12 @@ import { learnFromPreviousToolName } from "./learning/brain-learning-tools.ts";
 import { Ledger } from "./ledger.ts";
 import { excludeTask } from "./main-conversation-fixture.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
-import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
+import {
+  BRAIN_PROJECT_ID,
+  brainFromEnvironment,
+  DEFAULT_BRAIN_MODEL,
+  OperatorDrivers,
+} from "./operator-drivers.ts";
 import { type OperatorRuntimeOptions } from "./runtime.ts";
 import { recordedSources } from "./source-labels.ts";
 import { startBoundSession } from "./test-support.ts";
@@ -5112,6 +5117,39 @@ describe("brain driver", () => {
     } finally {
       await next.runtime.close();
       recovered.close();
+    }
+  });
+
+  test("a task Claude cannot take for want of a key says why", async () => {
+    const { openLedger, start } = await daemonParts();
+    const ledger = openLedger("brain");
+    const claude = brainFromEnvironment(
+      {
+        OVERSEER_BRAIN_MODEL: "claude-sonnet-5-6",
+        OVERSEER_ANTHROPIC_CREDENTIALS: "/nonexistent/anthropic.json",
+      },
+      ledger.brainTranscripts.transcripts,
+    );
+    const epoch = ledger.startSessionConnection("voice-claude", "openai", "desktop", SETTINGS);
+    ledger.commitCommand(task("voice-claude", epoch, "c1", "Look it up"));
+    const { runtime } = await start(ledger, new RecordingT3(), false, undefined, undefined, {
+      operators: new OperatorDrivers(new RecordingT3(), claude, (voiceSessionId, generation) =>
+        ledger.operatorGenerationDriver(voiceSessionId, generation),
+      ),
+    });
+    try {
+      await until(() => outcomes(ledger, "voice-claude").length === 1);
+      expect(outcomes(ledger, "voice-claude")[0]).toMatchObject({
+        type: "TaskFailed",
+        payload: {
+          code: "operator_unavailable",
+          message: "Claude could not be used, because there is no working Anthropic key",
+          retryable: true,
+        },
+      });
+    } finally {
+      await runtime.close();
+      ledger.close();
     }
   });
 

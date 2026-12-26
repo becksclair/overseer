@@ -58,7 +58,8 @@ async function clearSession(ledger: string, socket: WebSocket, session: string, 
     [string]
   >(`
     SELECT thread_generation AS expectedThreadGeneration, context_epoch AS expectedContextEpoch
-    FROM operator_thread_bindings WHERE voice_session_id = ? ORDER BY thread_generation DESC LIMIT 1
+    FROM operator_thread_bindings
+    WHERE voice_session_id = ? AND lane = 'work' ORDER BY thread_generation DESC LIMIT 1
   `);
   const payload = thread.get(session);
   check(payload);

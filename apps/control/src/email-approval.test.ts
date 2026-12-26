@@ -979,7 +979,7 @@ test("the owner's cancel still takes the card away", async () => {
   await using mail = await mailbox();
   const { coordinator, card } = await waitingSender(mail);
   try {
-    await coordinator.abortActiveForSession(mail.binding.sessionId);
+    await coordinator.abortActive(mail.binding.sessionId, mail.binding.threadGeneration);
     expect(mail.changes.map((change) => change.state)).toEqual(["waiting", "withdrawn"]);
     expect(() => mail.answer(card.approvalId, "approve")).toThrow("stale");
     expect(mail.state.sent).toEqual([]);
@@ -1009,7 +1009,7 @@ test("a worker interrupted while an approved email goes out still learns that it
     const card = await mail.card();
     mail.answer(card.approvalId, "approve");
     await started.promise;
-    const stopped = coordinator.abortActiveForSession(mail.binding.sessionId);
+    const stopped = coordinator.abortActive(mail.binding.sessionId, mail.binding.threadGeneration);
     expect(mail.state.sent).toEqual([]);
     delivered.resolve();
     await stopped;
@@ -1107,7 +1107,7 @@ test("stopping a worker withdraws the next card, even after an approved email we
       return card.approvalId !== first.approvalId && card;
     }, "the card for the second email");
 
-    const stopped = coordinator.abortActiveForSession(mail.binding.sessionId);
+    const stopped = coordinator.abortActive(mail.binding.sessionId, mail.binding.threadGeneration);
     expect(() => mail.answer(second.approvalId, "approve")).toThrow("stale");
     await stopped;
     expect(mail.state.sent).toEqual(["v1"]);
