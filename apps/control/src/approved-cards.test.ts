@@ -147,10 +147,27 @@ test("the same message on a new card is still known to be the same", async () =>
     again,
   );
   await until(() => next.approvals.cards(SESSION, 1)[1]?.state === "done");
-  expect(next.approvals.outcomesSince(SESSION, 1, 0, "call")).toMatchObject([
+  expect(next.approvals.outcomesSince(SESSION, 0, "call")).toMatchObject([
     { approvalId: first, state: "unknown" },
     { approvalId: again, state: "done", earlier: "unknown" },
   ]);
+});
+
+test("each call that was told what came of a card is not told again after a restart", async () => {
+  const at = conversation();
+  const first = at.start();
+  const { approvalId } = await first.send(Promise.resolve("done"));
+  await until(() => first.approvals.cards(SESSION, 1)[0]?.state === "done");
+  const card = { sessionId: SESSION, approvalId };
+  for (const call of ["mac", "phone", "mac"]) first.approvals.toldOnCall(card, call);
+  const untold = () =>
+    ["mac", "phone", "later"].filter(
+      (call) => at.start().approvals.outcomesSince(SESSION, 0, call).length,
+    );
+  expect(untold()).toEqual(["later"]);
+  // Builds before this one kept the last call alone.
+  at.ledger.database.run("UPDATE approved_cards SET told_on_call = 'phone'");
+  expect(untold()).toEqual(["mac", "later"]);
 });
 
 test("a prompt that never reached the thread counts as not told after a restart", async () => {

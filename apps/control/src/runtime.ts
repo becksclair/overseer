@@ -23,6 +23,7 @@ import {
   type WhatsAppRead,
   type WhatsAppUpdate,
 } from "./whatsapp-awareness.ts";
+import type { MessageOnCard } from "./message-on-card.ts";
 import { localClock } from "./owner-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { describeWait, hiddenAfterRequest } from "./waited-message.ts";
@@ -1486,6 +1487,17 @@ const from = (...kinds: SourceKind[]): SourceLabel[] => kinds.map((kind) => ({ k
 /** The same for what a call is told without a turn having asked for it. */
 const given = (...kinds: SourceKind[]) => asCarried(from(...kinds));
 
+/** What a call was given of the message on a card: what it says, or that she has not seen it. */
+type CardTelling = { isText: boolean };
+
+/** The work of a helper, as something that a call can be told of. */
+const helperPiece = (sessionId: string, id: string): Opened => ({
+  pointerId: id,
+  parentSessionId: sessionId,
+  kind: "subagent",
+  refId: id,
+});
+
 const surroundingSources = (surroundings: CallSurroundings | undefined): Sources[] => [
   surroundings?.location ? from("location") : [],
   surroundings?.weather ? from("location", "web") : [],
@@ -1495,6 +1507,15 @@ const surroundingSources = (surroundings: CallSurroundings | undefined): Sources
 /** The pointers whose words a live call is given, as it is told what they draw on. */
 const toldPointers = (pointers: readonly ContextPointer[]): readonly ContextPointer[] =>
   pointers.map((pointer) => (saysUnknown(pointer) ? { ...pointer, sources: undefined } : pointer));
+
+/** The work behind a card, for a call in this session. */
+const cardWork = (
+  { sessionId, ...card }: Pick<PluginApprovalChange, "sessionId" | "taskId">,
+  voiceSessionId: string,
+): Basis =>
+  sessionId === voiceSessionId
+    ? { tasks: [card.taskId] }
+    : { work: [{ sessionId, taskId: card.taskId }] };
 
 /** What a call knows a card by. */
 const approvalCardKey = (approvalId: string) => `approval-card:${approvalId}`;
@@ -2215,6 +2236,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     toolContext?: OpenAiCallRequest["toolContext"];
     ownerEventId: string | null;
     owner: "desktop" | "android";
+    /** The approval cards of which it was told what their message says, or that she has not seen it. */
+    cardTexts?: Map<string, CardTelling>;
     state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
     lastTurnAtMs?: number;
@@ -2285,7 +2308,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     episodeId?: string;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
-  /** By card, how it stood when a call was last given word of it. */
+  /** By call and card, how the card stood when the call was last given word of it. */
   const cardsNoted = new Map<string, PluginApprovalChange["state"]>();
   /** The last change on a connection that is not among them, as while it is being made. */
   const earlyStandby = new Map<string, LiveStandbyChange>();
@@ -3889,13 +3912,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Whether the owner asked for it there. */
   const isPrivateTask = (task: TaskDispatch) =>
     isPrivateConversation(task.sessionId) && taskTrustTier(task) === "owner";
+  /** The owner themselves in their own conversation, and not somebody on the phone line. */
+  const isOwnerThere = (sessionId: string) =>
+    !phoneTrustSessions.has(sessionId) && isPrivateConversation(sessionId);
   const canPeekContext = (sessionId: string) => {
-    if (
-      options.liveContextEnabled === false ||
-      phoneTrustSessions.has(sessionId) ||
-      !isPrivateConversation(sessionId)
-    )
-      return false;
+    if (options.liveContextEnabled === false || !isOwnerThere(sessionId)) return false;
     const generation = ledger.operatorGeneration(sessionId);
     return Boolean(
       generation &&
@@ -3977,13 +3998,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const keys = items.map(({ key }) => key);
     if (source === "episodes") return recapPieces(ledger.database, keys);
     // What a helper was given counts, and it has no pointer yet while it works.
-    if (source === "results")
-      return keys.map((id) => ({
-        pointerId: id,
-        parentSessionId: sessionId,
-        kind: "subagent",
-        refId: id,
-      }));
+    if (source === "results") return keys.map((id) => helperPiece(sessionId, id));
     return [];
   };
   const recentWeather = (fix: CallLocality) => {
@@ -7763,46 +7778,154 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       });
     }));
   };
-  /** Tells the call that is up of a card, and what came of it. */
-  const noteApprovalCard = (change: PluginApprovalChange) => {
-    const connection = openAiConnections.get(change.sessionId);
-    if (!takesNews(connection) || sessionTrustTier(change.sessionId) !== "owner") return;
-    const { threadGeneration } = ledger.operatorGeneration(change.sessionId) ?? {};
-    if (change.threadGeneration !== threadGeneration) return;
-    const { approvalCardBrief } = controlPrompts(sessionLocale(change.sessionId));
-    const onlyHere = service.isWithheldTask(change.sessionId, change.taskId);
-    const isNoted = options.openAiRealtime?.noteWatch?.({
-      voiceSessionId: change.sessionId,
-      providerSessionId: connection.providerSessionId,
-      // A card each, so that what became of one outlasts the next.
-      key: approvalCardKey(change.approvalId),
-      brief: approvalCardBrief({ ...change, onlyHere }),
-      sources: recordedSources(ledger.database, change.sessionId, change.taskId),
-      // It can name what the work had read, as the one a draft is to.
-      restsOn: { tasks: [change.taskId] },
-      bare: true,
-      // The owner tapped Send and takes it for done.
-      ...(cameToNothing(change.state) && {
-        toSay: () => {
-          const since = service.cardSince(change);
-          if (!since) return approvalCardBrief(change, "no card");
-          // What becomes of a newer one is told with that one.
-          if (since.state === "waiting") return approvalCardBrief(change, "new card");
-        },
-      }),
+  const cardNoteKey = (connection: OpenAiConnection, approvalId: string) =>
+    `${callIdForUsage(connection)} ${approvalId}`;
+  /** Whether the owner is in a part of their one conversation, also one that has left memory. */
+  const isOwnersPart = (sessionId: string) =>
+    ledger.conversation.has(sessionId) && isOwnerThere(sessionId);
+  /**
+   * The calls that hear of a card: that of its own session first, and those that the owner is on
+   * elsewhere if every device may show it. One that heard of it before is told what comes of it,
+   * whatever has become of the session of the card since.
+   */
+  const callsForCard = (
+    card: Pick<PluginApprovalChange, "sessionId" | "taskId" | "approvalId"> & { state: string },
+    isCleared = false,
+  ) =>
+    [...new Set([card.sessionId, ...openAiConnections.keys()])].flatMap((voiceSessionId) => {
+      const connection = openAiConnections.get(voiceSessionId);
+      if (!takesNews(connection)) return [];
+      const isNoted = cardsNoted.has(cardNoteKey(connection, card.approvalId));
+      const isTold =
+        voiceSessionId === card.sessionId
+          ? !isCleared && isOwnersSession(voiceSessionId)
+          : isOwnersPart(voiceSessionId) &&
+            ((card.state !== "waiting" && isNoted) ||
+              (!isCleared &&
+                isOwnersPart(card.sessionId) &&
+                service.showsTask(card.sessionId, card.taskId) === true));
+      return isTold ? [{ voiceSessionId, connection }] : [];
     });
-    if (!isNoted) return;
-    cardsNoted.set(change.approvalId, change.state);
-    service.cardToldOnCall(change, callIdForUsage(connection));
+  /** What a card draws on, or with its author the message on it, for a call in this session. */
+  const cardSources = (
+    card: Pick<PluginApprovalChange, "sessionId" | "taskId">,
+    voiceSessionId: string,
+    author?: MessageOnCard["author"],
+  ) => {
+    const sources = joinSources([
+      recordedSources(ledger.database, card.sessionId, card.taskId),
+      ...(author ? [author.sources] : []),
+    ]);
+    return card.sessionId === voiceSessionId ? sources : lentSources(sources);
+  };
+  /** What the message on a card draws on, if she may be told what it says. */
+  const sourcesOnCard = ({ message, ...card }: PluginApprovalChange, voiceSessionId: string) => {
+    if (!message || service.isWithheldTask(card.sessionId, card.taskId)) return;
+    const sources = cardSources(card, voiceSessionId, message.author);
+    return areNamed(sources) ? sources : undefined;
+  };
+  /**
+   * Gives the call what the message on a waiting card says, or says that she has not seen it, once
+   * for each connection and again after a compaction.
+   */
+  const tellCardText = (
+    change: PluginApprovalChange,
+    message: MessageOnCard,
+    { voiceSessionId, connection }: { voiceSessionId: string; connection: OpenAiConnection },
+  ) => {
+    const { sessionId, threadGeneration, approvalId } = change;
+    const prompts = controlPrompts(sessionLocale(voiceSessionId));
+    const told = (connection.cardTexts ??= new Map());
+    const sources = sourcesOnCard(change, voiceSessionId);
+    const before = told.get(approvalId);
+    if (before && (before.isText || !sources)) return;
+    const tell = (telling: CardTelling, more: { brief: string; sources: Sources }) => {
+      told.set(approvalId, telling);
+      let isBegun = false;
+      options.openAiRealtime?.addBackground?.({
+        ...more,
+        voiceSessionId,
+        providerSessionId: connection.providerSessionId,
+        trust: telling.isText ? "untrusted" : "daemon",
+        restsOn: {
+          ...cardWork(change, voiceSessionId),
+          pieces:
+            telling.isText && message.author
+              ? [helperPiece(sessionId, message.author.agentId)]
+              : [],
+        },
+        volatile: true,
+        onPartial: () => (isBegun = true),
+        isCurrent: () => {
+          if (!isUp(telling)) return false;
+          if (!telling.isText || sourcesOnCard(change, voiceSessionId)) return true;
+          // A secret came in while it waited. The gateway is still going through what waits.
+          queueMicrotask(() => {
+            if (isUp(telling)) tellUnseen(isBegun);
+          });
+          return false;
+        },
+      });
+    };
+    const isUp = (telling: CardTelling) =>
+      openAiConnections.get(voiceSessionId) === connection &&
+      connection.cardTexts?.get(approvalId) === telling &&
+      ledger.operatorGeneration(sessionId)?.threadGeneration === threadGeneration &&
+      service.isCardOpen(change);
+    const tellUnseen = (isBegun?: boolean) =>
+      tell(
+        { isText: false },
+        {
+          brief: prompts.approvalCardUnseen(change, isBegun),
+          sources: cardSources(change, voiceSessionId),
+        },
+      );
+    if (sources)
+      tell({ isText: true }, { brief: prompts.approvalCardText(change, message), sources });
+    else tellUnseen();
+  };
+  /** Tells the calls that are up of a card, and what came of it. */
+  const noteApprovalCard = (change: PluginApprovalChange) => {
+    // A Reset leaves the card behind, with what it was about. Another call still takes it to wait.
+    const isCleared =
+      change.threadGeneration !== ledger.operatorGeneration(change.sessionId)?.threadGeneration;
+    const onlyHere = service.isWithheldTask(change.sessionId, change.taskId);
+    for (const call of callsForCard(change, isCleared)) {
+      const { voiceSessionId, connection } = call;
+      const { approvalCardBrief } = controlPrompts(sessionLocale(voiceSessionId));
+      const isNoted = options.openAiRealtime?.noteWatch?.({
+        voiceSessionId,
+        providerSessionId: connection.providerSessionId,
+        // A card each, so that what became of one outlasts the next.
+        key: approvalCardKey(change.approvalId),
+        brief: approvalCardBrief({ ...change, onlyHere }),
+        sources: cardSources(change, voiceSessionId),
+        // It can name what the work had read, as the one a draft is to.
+        restsOn: isCleared ? NOTHING : cardWork(change, voiceSessionId),
+        bare: true,
+        // The owner tapped Send and takes it for done.
+        ...(cameToNothing(change.state) && {
+          toSay: () => {
+            const since = service.cardSince(change);
+            if (!since) return approvalCardBrief(change, "no card");
+            // What becomes of a newer one is told with that one.
+            if (since.state === "waiting") return approvalCardBrief(change, "new card");
+          },
+        }),
+      });
+      if (!isNoted) continue;
+      cardsNoted.set(cardNoteKey(connection, change.approvalId), change.state);
+      service.cardToldOnCall(change, callIdForUsage(connection));
+      if (change.message) tellCardText(change, change.message, call);
+    }
   };
   /** A call that goes on over a restart of the daemon has not been told what came of its cards. */
   const recallApprovalCards = (sessionId: string, connection: OpenAiConnection) => {
-    const { threadGeneration } = ledger.operatorGeneration(sessionId) ?? {};
     const callId = callIdForUsage(connection);
     const call = sessionCall(sessionId, callId);
-    if (!threadGeneration || !call) return;
+    if (!call) return;
     const since = Date.parse(call.startedAt);
-    for (const change of service.cardOutcomesSince(sessionId, threadGeneration, since, callId))
+    for (const change of service.cardOutcomesSince(sessionId, since, callId))
       noteApprovalCard(change);
   };
   try {
@@ -7972,10 +8095,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             lastTurnAtMs: openAiConnections.get(sessionId)?.lastTurnAtMs,
           })),
       cardAlertTiming: options.jobAlertTiming,
-      cardOnCall: ({ sessionId, approvalId, state }) => {
-        if (!takesNews(openAiConnections.get(sessionId)) || !isOwnersSession(sessionId)) return;
-        const reach = options.openAiRealtime?.reachOf?.(sessionId, approvalCardKey(approvalId));
-        return reach && cardsNoted.get(approvalId) !== state ? { state: "behind" } : reach;
+      cardOnCall: (card) => {
+        const { approvalId, state } = card;
+        const [call] = callsForCard(card);
+        if (!call) return;
+        const reach = options.openAiRealtime?.reachOf?.(
+          call.voiceSessionId,
+          approvalCardKey(approvalId),
+        );
+        const noted = cardsNoted.get(cardNoteKey(call.connection, approvalId));
+        return reach && noted !== state ? { state: "behind" } : reach;
       },
       onPluginApproval: noteApprovalCard,
       onApprovalScreen: (sessionId) => {
@@ -9274,6 +9403,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 };
                 delete nextConnection.pointerSnapshot;
                 delete nextConnection.deliveredPeeks;
+                delete nextConnection.cardTexts;
                 if (call.replacedProviderSessionId) {
                   closedOpenAiCalls.set(call.replacedProviderSessionId, {
                     connectionEpoch: owner.connectionEpoch,
@@ -9326,6 +9456,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               if (!analysisSwap && !recoveringMediaConnection)
                 recallApprovalCards(sessionId, connection);
+              // A card can have come up before the call, or on the connection before this one.
+              if (analysisSwap !== "enter") service.retellWaitingCards(sessionId);
               for (const { task, event } of creation.typedEndings ?? [])
                 if (event.sequence > captured.snapshot.capturedThroughSequence)
                   noteTypedEnding(task, event);
@@ -12778,6 +12910,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sendFact(motionBrief(motion, locale), hasMotion, "owner_memory", given("location"));
   };
   const handleOpenAiContextCompacted = (call: CallIdentity) => {
+    const compacted = openAiConnections.get(call.voiceSessionId);
+    if (!closing && compacted?.providerSessionId === call.providerSessionId) {
+      delete compacted.cardTexts;
+      service.retellWaitingCards(call.voiceSessionId);
+    }
     sendPointerIndex(call, true);
     const connection = pointerConnection(call);
     if (

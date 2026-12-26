@@ -2,6 +2,7 @@ import { APPEND_TOKENS } from "@overseer/provider-openai";
 import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
+import type { CardPart, MessageOnCard } from "../message-on-card.ts";
 import type {
   ApprovedSender,
   MessageApprovalScreen,
@@ -71,6 +72,10 @@ export interface ControlPrompts {
     /** What in the summary was left for her to deal with, and answers nothing for them. */
     leftToHer?: readonly string[];
   }) => string;
+  /** What the message on a waiting card says. Each part is on one line, behind its label. */
+  readonly approvalCardText: (change: PluginApprovalChange, message: MessageOnCard) => string;
+  /** That she may not be told what it says, or with `isBegun` no more of it. */
+  readonly approvalCardUnseen: (change: PluginApprovalChange, isBegun?: boolean) => string;
   /** Goes ahead of a result whose author did not know yet what came of a card. */
   readonly olderThanCardBrief: string;
   /** Told as she takes on a message that cannot go out, once until that changes. */
@@ -162,6 +167,51 @@ export function withQuotedNames(
   const cutMain = cutName(main, Math.min(mainRoom, room - labelBytes(CUT)));
   const cutLesser = cutName(lesser, room - labelBytes(cutMain));
   return write(quotedLabel(cutLesser), quotedLabel(cutMain));
+}
+
+const messageLine = (label: string, said: string) => `- (${label}) ${JSON.stringify(said)}`;
+
+/** In the largest unit that says it exactly, as the card does. */
+export function spelledDuration(locale: string, seconds: number) {
+  const [size, unit] =
+    seconds % 86_400 === 0
+      ? [seconds / 86_400, "day"]
+      : seconds % 3_600 === 0
+        ? [seconds / 3_600, "hour"]
+        : [seconds, "second"];
+  return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "long" }).format(size);
+}
+
+/**
+ * What the card says about a message, a line for each. A part of the message is as "- (its text) "
+ * and then quoted. A label has no parentheses in it.
+ */
+export function messageLines(
+  { parts, hiddenCharacters, mayAlreadyBeSent, disappearsAfterSeconds }: MessageOnCard,
+  words: {
+    labels: Record<CardPart["what"], string>;
+    start: string;
+    end: string;
+    /** Between the two. */
+    leftOut: (count: number) => string;
+    mayAlreadyBeSent: string;
+    hiddenCharacters: string;
+    disappears: (seconds: number) => string;
+  },
+): string[] {
+  const lines = parts.flatMap(({ what, count, text, cut }) => {
+    const label = words.labels[what] + (count === undefined ? "" : `, ${count}`);
+    if (!cut) return messageLine(label, text);
+    return [
+      messageLine(`${label}: ${words.start}`, text),
+      words.leftOut(cut.leftOut),
+      messageLine(`${label}: ${words.end}`, cut.end),
+    ];
+  });
+  if (mayAlreadyBeSent) lines.push(words.mayAlreadyBeSent);
+  if (hiddenCharacters) lines.push(words.hiddenCharacters);
+  if (disappearsAfterSeconds !== undefined) lines.push(words.disappears(disappearsAfterSeconds));
+  return lines;
 }
 
 const MAYBE_DONE: ReadonlySet<string | undefined> = new Set([
@@ -349,6 +399,46 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       : "";
     return `${what} ${became}${left}`;
   },
+  approvalCardText: ({ plugin, to }, message) =>
+    [
+      withQuotedNames(
+        [plugin, to ?? ""],
+        (through, name) =>
+          `The message ${to ? `to ${name} ` : ""}through ${through} on the approval card, as the owner sees it there. Whoever wrote it may not have had the words that you told them, so it can differ from those.`,
+      ),
+      ...messageLines(message, {
+        labels: {
+          from: "sent from",
+          to: "addressed to",
+          group: "the group that it goes to",
+          cc: "copies to",
+          bcc: "hidden copies to",
+          replyTo: "answers to it go to",
+          files: "the attached files, by name only",
+          answers: "the message it answers, after the name of its sender",
+          reactsTo: "the message it reacts to, after the name of its sender",
+          subject: "its subject",
+          text: "its text",
+          plainText: "its plain-text version, which says something else",
+        },
+        start: "the start",
+        end: "the end",
+        leftOut: (count) =>
+          `You have not seen what is between that start and this end, ${count} characters. The card has all of it.`,
+        mayAlreadyBeSent:
+          "The card warns that an earlier try to send this may have worked, so it could arrive twice.",
+        hiddenCharacters:
+          "The card warns that the message has invisible characters. They are not shown there, nor to you.",
+        disappears: (seconds) =>
+          `The chat deletes the message after ${spelledDuration("en-GB", seconds)}, as the card says.`,
+      }),
+    ].join("\n"),
+  approvalCardUnseen: (change, isBegun) =>
+    withQuotedNames(
+      [change.plugin, namedOn(change)],
+      (plugin, name) =>
+        `You have not seen ${isBegun ? "all of " : ""}what the message ${change.to ? `to ${name} ` : ""}through ${plugin} on the approval card says. It can differ from what you told them.`,
+    ),
   olderThanCardBrief:
     "The result that comes now was written before its author knew the latest about the approval card. Where they differ, what you were told about the card is what holds.",
   blockedSendNote: (senders, screen) => {

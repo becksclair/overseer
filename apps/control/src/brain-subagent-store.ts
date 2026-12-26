@@ -5,7 +5,7 @@ import {
   type BrainTranscripts,
 } from "@overseer/brain-operator";
 import type { OperatorModelSelection } from "@overseer/operator-contract";
-import type { Sources } from "@overseer/protocol";
+import { joinSources, type Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
@@ -13,7 +13,7 @@ import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { linkWork } from "./main-conversation.ts";
 import type { PluginApprovalOutcome } from "./plugin-approvals.ts";
 import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
-import { helperSource, recordSources } from "./source-labels.ts";
+import { helperSource, helperWorkSources, recordSources } from "./source-labels.ts";
 
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
 export const MAX_SUBAGENT_SCRATCHPAD_BYTES = 256 * 1024;
@@ -438,6 +438,12 @@ export class BrainSubagentStore {
     } catch {
       return "kept-out";
     }
+  }
+
+  /** What it writes now draws on: what it was told, and what it has read until now. */
+  drawnOnBy(agentId: string, voiceSessionId: string): Sources {
+    const told = helperWorkSources(this.#ready(), voiceSessionId, agentId);
+    return joinSources([told, this.sourcesOf(agentId)]);
   }
 
   get(agentId: string): BrainSubagentRecord | undefined {

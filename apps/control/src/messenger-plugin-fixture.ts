@@ -61,6 +61,45 @@ function startMessenger() {
         },
         async ({ text }) => done("post", text),
       );
+      // Shows the owner a message before it goes out, like the WhatsApp connector.
+      const shown = { text: z.string(), proof: z.string() };
+      const review = "heliasar/message-review";
+      server.registerTool(
+        "show_message",
+        { inputSchema: shown, annotations: { readOnlyHint: true } },
+        async ({ text, proof }) => ({
+          content: [{ type: "text", text: "A message" }],
+          _meta: {
+            [review]: {
+              version: 1,
+              kind: "chat",
+              digest: proof,
+              service: "Messenger",
+              recipient: { kind: "person", name: "Nora" },
+              text,
+              attachments: [],
+              disappearsAfterSeconds: 0,
+              complete: true,
+            },
+          },
+        }),
+      );
+      server.registerTool(
+        "send_message",
+        {
+          description: "Send a message to Nora.",
+          inputSchema: shown,
+          annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+          _meta: {
+            [review]: { tool: "show_message", arguments: ["text", "proof"], digest: "proof" },
+          },
+        },
+        async ({ text }) => {
+          const answer = done("send_message", text);
+          await mayAnswer;
+          return answer;
+        },
+      );
       // Says nothing of what it does, as many plugins do.
       server.registerTool("next", { description: "Turn to the next page." }, async () =>
         done("next"),

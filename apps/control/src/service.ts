@@ -8611,6 +8611,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       pluginApprovals.toldOnCall(...told),
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
+    isCardOpen: (card: PluginApprovalChange) => pluginApprovals.isOpen(card),
+    retellWaitingCards: (sessionId: string) => pluginApprovals.retellWaiting(sessionId),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
     /** The sessions in which a card or a question waits for the owner. */
     cardSessions: () => ownerCards?.sessionIds ?? [],
