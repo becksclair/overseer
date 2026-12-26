@@ -4088,6 +4088,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   };
 
+  /** Asks what could not be asked when it came. Asked once, it does not wait any more. */
+  const askWaitingQuestion = (sessionId: string) => {
+    if (closing || slot.task?.sessionId !== sessionId) return;
+    openQuestion(slot.task)?.askAgain?.();
+  };
+
   /** Hands a call every result that still waits for it, oldest first. */
   const releaseResults = async (
     sessionId: string,
@@ -4107,8 +4113,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         options.onError?.(error);
       }
     }
-    if (closing || superseded() || slot.task?.sessionId !== sessionId) return;
-    openQuestion(slot.task)?.askAgain?.();
+    if (!superseded()) askWaitingQuestion(sessionId);
   };
 
   const handleOpenAiSidebandReconnected = async ({
@@ -8564,7 +8569,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (intent && !analysisSwap) intent.recovering = false;
               if (!analysisSwap) clearAnalysis(sessionId);
               openAiConnections.set(sessionId, connection);
-              if (!call.replacedProviderSessionId) registerCallLeg(sessionId, connection);
+              if (!call.replacedProviderSessionId) {
+                registerCallLeg(sessionId, connection);
+                askWaitingQuestion(sessionId);
+              }
               if (
                 rules &&
                 (analysisSwap === "exit" || call.forkedFrom || rules !== liveRules(sessionId))

@@ -2,7 +2,7 @@
  * What the daemon does with a report that waits in the call until a part before it was compared with
  * what she had said herself, if the call changes meanwhile.
  */
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { authenticateDesktop, liveGateway, openDesktop } from "./analysis-runtime-fixture.ts";
 import {
@@ -14,6 +14,7 @@ import {
   operatorFinish,
   operatorReply,
   resetCommand,
+  taskCommand,
 } from "./runtime-fixture.ts";
 import { t3Ledger } from "./test-support.ts";
 import { voiceNoteTag } from "./voice-note.ts";
@@ -94,6 +95,8 @@ async function call() {
       isDecided = !isOnlyNow;
       for (const resolve of waiting.splice(0)) resolve("awaited");
     },
+    taskId: () =>
+      ledger.database.query<{ id: string }, []>("SELECT task_id AS id FROM delegations").get()!.id,
     isStandby: () => isRecorded("VoiceStandbyChanged"),
     isJudged: () => until(() => waiting.length > 0),
     /** The operator cannot go on without an answer. */
@@ -115,6 +118,15 @@ async function call() {
       const swap = { supportsAnalysisSwap: true, analysisSwap, swapGeneration };
       expect((await desktop.offerCall(swap)).ok).toBeTrue();
       await until(() => sockets.length > count);
+    },
+    /** The app connects again, for the same call or, after a hang-up, for a new one. */
+    async reconnect() {
+      const count = sockets.length;
+      expect((await desktop.offerCall({ supportsAnalysisSwap: true })).ok).toBeTrue();
+      await gateway.waitUntilConnected({
+        voiceSessionId: SESSION,
+        providerSessionId: `live_${count + 1}`,
+      });
     },
     /** What she is given to say, by default on the first connection. */
     spoken: (connection = 0) =>
@@ -388,6 +400,62 @@ test("a question that came in standby is asked once it is over", async () => {
   c.push("session.resumed");
   await until(() => c.spoken().length > 0);
   expect(c.spoken()).toEqual([expect.stringContaining(WHICH)]);
+});
+
+describe("a question of the operator", () => {
+  type Call = Awaited<ReturnType<typeof call>>;
+  const drops = async (c: Call) =>
+    void expect((await c.desktop.endCall({ reason: "media-recovery" })).ok).toBeTrue();
+
+  const waits = async (c: Call) => {
+    c.push("session.paused");
+    await until(() => c.isStandby());
+    await c.ask();
+    await Bun.sleep(0);
+  };
+
+  test.each<[string, (c: Call) => Promise<void>]>([
+    ["came in standby, before the media dropped", async (c) => (await waits(c), drops(c))],
+    [
+      "came in standby, before the provider ended the session",
+      async (c) => (await waits(c), c.push("session.closed")),
+    ],
+    ["came between two connections", async (c) => (await drops(c), c.ask())],
+    [
+      "was held when they hung up",
+      async (c) => (await waits(c), void expect((await c.desktop.endCall()).ok).toBeTrue()),
+    ],
+  ])("that %s is asked on the next connection", async (_when, act) => {
+    await using c = await call();
+    await act(c);
+    expect(c.spoken()).toEqual([]);
+    await c.reconnect();
+    await until(() => c.spoken(1).length > 0);
+    expect(c.spoken(1)).toEqual([expect.stringContaining(WHICH)]);
+    // Once it was asked, a further connection does not ask it again.
+    await drops(c);
+    await c.reconnect();
+    await Bun.sleep(0);
+    expect(c.spoken(2)).toEqual([]);
+  });
+
+  test("that was answered meanwhile is not asked on the next connection", async () => {
+    await using c = await call();
+    await waits(c);
+    await drops(c);
+    c.desktop.socket.send(
+      JSON.stringify({
+        ...taskCommand(SESSION, c.desktop.connectionEpoch, "answer"),
+        taskId: c.taskId(),
+        type: "QuestionRespond",
+        payload: { questionId: "request-1", answers: [["The one at noon"]] },
+      }),
+    );
+    await until(() => c.operator.actions.some(({ kind }) => kind === "question"));
+    await c.reconnect();
+    await Bun.sleep(0);
+    expect(c.spoken(1)).toEqual([]);
+  });
 });
 
 test("no Reset comes between a result and the call that waits to be given it", async () => {
