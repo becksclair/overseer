@@ -2,7 +2,7 @@
  * An answer she was given stays with her until the owner has heard it. A judge reads the
  * conversation for that, and here its verdicts are given. Whether she then says it is hers.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ContextSnapshot } from "@overseer/protocol";
@@ -12,9 +12,12 @@ import {
   type LiveGatewayOptions,
   type LiveTurn,
   OpenAiLiveGateway,
+  openAiPrompts,
+  roomWithin,
   type StillUnheard,
 } from "./index.ts";
 import { createHeardJudge, type HeardJudge, type HeardVerdict } from "./intent.ts";
+import { splitText } from "./prompts/en.ts";
 import { type KeptResult, partsOf, type UnheardAnswer, UnheardAnswers } from "./unheard-answers.ts";
 
 ownClock();
@@ -263,6 +266,8 @@ async function call(
   };
 }
 
+const same = (note: string) => note;
+
 /** Until a turn has ended, and less than what counts as silence. */
 const turnEnds = () => Bun.sleep(2_000);
 const longSilence = () => Bun.sleep(20_000);
@@ -324,7 +329,10 @@ test("a long answer is given in full once, and then in short", async () => {
   const parts = c.notes().map((note) => /“(.*)”$/su.exec(note)?.[1]);
   expect(parts.length).toBeGreaterThan(1);
   expect(parts.join("")).toBe(long);
-  expect(c.notes().every((note) => Buffer.byteLength(note) <= 500)).toBe(true);
+  for (const [index, note] of c.notes().entries())
+    expect(Buffer.byteLength(parts[index]!)).toBeLessThanOrEqual(
+      roomWithin(note.replace(parts[index]!, "")),
+    );
   c.owner(6_000, 7_000, "And now?");
   await turnEnds();
   expect(c.notes()).toHaveLength(parts.length + 1);
@@ -332,6 +340,60 @@ test("a long answer is given in full once, and then in short", async () => {
   expect(reminder).toStartWith("Four shops have tulips. One of them is far away.");
   expect(reminder).toEndWith("(This is shortened. You have already read all of it.)");
   expect(reminder!.length).toBeLessThan(400);
+});
+
+describe("what stands around an answer", () => {
+  test("a text is split and kept whole however little room there is", () => {
+    const text = "«Sí», dijo Írís. 🌷 Bien.";
+    for (let room = -600; room <= 40; room++) expect(splitText(text, room).join("")).toBe(text);
+    expect(splitText("á🌷b", 0)).toEqual(["á", "🌷", "b", ""]);
+  });
+
+  test.each(["en", "es-ES"] as const)(
+    "leaves room for it, however it stands, in %s",
+    (language) => {
+      const { functionOutput: prompts } = openAiPrompts(language);
+      const facts = "<<<facts\n\nfacts>>>";
+      const open = [prompts.cameAfterYou, prompts.notHeardYet, prompts.maybeNotHeard];
+      const asked = [true, false].map((isSure) => (note: string) => prompts.askedFor(note, isSure));
+      const ages = [59, 3_599, 7_200, 9 * 86_400].map((seconds) => `${prompts.older(seconds)} `);
+      const late = [true, false].map(
+        (isAsked) => (note: string) => prompts.stillOpen(note, isAsked),
+      );
+
+      const wrappers = [
+        ...open.flatMap((wording) => [same, ...asked].map((of) => of(wording(facts)))),
+        prompts.leftToHer(facts),
+        prompts.maybeLeftToHer(facts),
+      ]
+        .flatMap((note) => ["", ...ages].map((older) => older + note))
+        .flatMap((note) => [same, ...late].map((of) => prompts.fromOutside(of(note))));
+      // A reminder of a long answer is about 350 bytes, so it takes two appends at most.
+      expect(Math.min(...wrappers.map(roomWithin))).toBeGreaterThanOrEqual(200);
+    },
+  );
+
+  test.each(["en", "es-ES"] as const)(
+    "she gets all of one that is late, asked for, from outside and not the newest, in %s",
+    async (language) => {
+      const c = await call(() => "awaited", { language });
+      const text = `Los tulipanes cuestan cuatro euros. ${"Uno está lejos. ".repeat(20)}`.trim();
+      await c.result(text, 1_000, { request: "Los tulipanes", sources: [{ kind: "mail" }] });
+      await c.result(ROSES, 1_500);
+      const start = c.contents("thinking").length;
+      for (let turn = 0; turn < 15; turn++) {
+        c.owner(2_000 + turn * 2_000, 2_500 + turn * 2_000, "Y otra cosa.");
+        await turnEnds();
+      }
+      const notes = c.contents("thinking").slice(start);
+      const { stillOpen } = openAiPrompts(language).functionOutput;
+      const last = notes.filter((note) => note.startsWith(stillOpen("", true).trim()));
+      const facts = last.flatMap((note) => /<<<facts\n(.*)\nfacts>>>/su.exec(note)?.[1] ?? []);
+      expect(facts.length).toBeGreaterThan(0);
+      expect(facts.length).toBeLessThanOrEqual(2);
+      expect(facts.join("")).toContain("Los tulipanes cuestan cuatro euros.");
+    },
+  );
 });
 
 describe("a result that answers several requests", () => {
@@ -416,8 +478,25 @@ describe("a result that answers several requests", () => {
       expect(LONG).not.toContain(said);
     });
 
+    test("is named the same way if it is a part of the result", async () => {
+      const output = { status: "partial", summary: LONG };
+      const { said } = await told({ request: REQUESTS.join("\n"), output });
+      expect(said).toContain("(“Set a reminder”; “Where is the key?”; “Write to Nora”)");
+    });
+
     test.each([
       ["it is on one request", { request: REQUESTS[0]! }],
+      [
+        "it is a question",
+        {
+          request: REQUESTS.join("\n"),
+          output: { status: "question", prompt: "Which of these?", choices: [LONG, KEY] },
+        },
+      ],
+      [
+        "it failed for a long reason",
+        { request: REQUESTS.join("\n"), output: { status: "failed", message: LONG } },
+      ],
       [
         "the requests leave no room",
         { request: "写信给诺拉，请她星期四来。".repeat(8).concat("\n").repeat(3).trim() },
@@ -1386,7 +1465,8 @@ describe("a result that she only has among what she knows", () => {
         expect(note).toContain(BEGIN);
         expect(note).toContain(END);
         expect(note.match(/>>>/gu)).toHaveLength(1);
-        expect(Buffer.byteLength(note)).toBeLessThanOrEqual(500);
+        const [, words = ""] = /<<<facts\n(.*)\nfacts>>>/su.exec(note)!;
+        expect(Buffer.byteLength(words)).toBeLessThanOrEqual(roomWithin(note.replace(words, "")));
       }
     },
   );
@@ -3892,6 +3972,68 @@ describe("while they wait for other work", () => {
     reading.resolve("awaited");
     await verdict();
     expect((await c.next(0)).cues).toEqual([]);
+  });
+
+  test.each([
+    ["the timer for the work comes first", [6_000, 20_000]],
+    ["the timer for the work comes second", [9_000, 20_000]],
+  ])("the answer is asked about once and said, if the judge is slow and %s", async (_, times) => {
+    const c = await waiting(
+      (_text, { isSilent }) =>
+        isSilent ? Bun.sleep(3_000).then(() => "awaited" as const) : "awaited",
+      { timing: { workingNudgeMs: times } },
+    );
+    const { cues } = await c.next(12_500);
+    expect(cues).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
+    expect(c.asked.filter(({ isSilent }) => isSilent)).toHaveLength(1);
+  });
+
+  test.each(["the call", "the work"])(
+    "no timer is left if %s ends while the judge reads for a silence, however many wait for it",
+    async (what) => {
+      const reading = Promise.withResolvers<HeardVerdict>();
+      const requests: string[] = [];
+      const c = await waiting((_, { isSilent }) => (isSilent ? reading.promise : "awaited"), {
+        onFunctionCall: ({ providerCallId }) => void requests.push(providerCallId),
+        timing: { workingNudgeMs: [9_000] },
+      });
+      await Bun.sleep(9_100);
+      expect(c.asked.at(-1)!.isSilent).toBe(true);
+      if (what === "the call") void c.gateway.closeCall("session");
+      else await c.result(ROSES, 11_000, { providerCallId: requests[0]! });
+      await verdict();
+      const before = jest.getTimerCount();
+      reading.resolve("awaited");
+      // The clock stands still for as long as nothing waits for a timer.
+      for (let step = 0; step < 50; step++) await Promise.resolve();
+      expect(jest.getTimerCount()).toBeLessThanOrEqual(before);
+    },
+  );
+
+  test("nothing is said of work that other work has replaced while the judge reads", async () => {
+    const reading = Promise.withResolvers<HeardVerdict>();
+    const routed = Promise.withResolvers<"delegate">();
+    let isFirst = true;
+    const c = await call((_, { isSilent }) => (isSilent ? reading.promise : "awaited"), {
+      classify: async () => {
+        if (!isFirst) return routed.promise;
+        isFirst = false;
+        return "delegate";
+      },
+      mayBegin: () => false,
+    });
+    await c.result(TULIPS, 1_000);
+    await exchange(c, 2, "And which paper did Teo want?", "I'll find out.");
+    await exchange(c, 6, "And who has the key?", "I'll look.");
+    await Bun.sleep(6_100);
+    expect(c.asked.at(-1)!.isSilent).toBe(true);
+    routed.resolve("delegate");
+    await verdict();
+    reading.resolve("awaited");
+    await verdict();
+    expect(c.contents("commentary").join()).not.toContain(HUM);
+    await Bun.sleep(8_000);
+    expect(c.contents("commentary").at(-1)).toContain(HUM);
   });
 
   test("nothing is said of work that has ended while the judge reads", async () => {

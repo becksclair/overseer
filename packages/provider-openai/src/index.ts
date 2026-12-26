@@ -220,6 +220,11 @@ export const MAX_OPENAI_SDP_CHARS = 1_000_000;
 const MAX_APPEND_CHARS = 1_600;
 /** What one full append can cost. A byte is a conservative token bound, so also a note's most bytes. */
 export const APPEND_TOKENS = 500;
+/**
+ * What one append has left for words that can be anything, in bytes. What stands around them is our
+ * own prose, and no token of that is shorter than two bytes on average.
+ */
+export const roomWithin = (around: string) => APPEND_TOKENS - Math.ceil(byteLength(around) / 2);
 const CONTEXT_TOKENS = 128_000;
 /** Live replaces its history with a short one past this share of the context. */
 const COMPACTION_RATIO = 0.9;
@@ -1491,6 +1496,8 @@ type ActiveCall = {
   lastSpokeMs?: number;
   /** The turn of theirs in which these were last judged, which is done once a turn. */
   unheardJudgedIn?: OpenTurn;
+  /** What is open is being read for a silence, and then acted on. */
+  silence?: Promise<void> | undefined;
   /** How many judgements there were of what they have heard. */
   judgements?: number;
   unheardTimer?: Timer;
@@ -4797,7 +4804,7 @@ export class OpenAiLiveGateway {
       const worded = (part: string) =>
         isMarked ? fromOutside(wording(`<<<facts\n${part}\nfacts>>>`)) : wording(part);
       const plain = isMarked ? text.replace(/>{3,}/gu, ">") : text;
-      const parts = splitText(plain, APPEND_TOKENS - byteLength(worded("")));
+      const parts = splitText(plain, roomWithin(worded("")));
       const note = new Set(ahead);
       for (const [at, part] of parts.entries()) {
         const isLast = index === notes.length - 1 && at === parts.length - 1;
@@ -5016,9 +5023,9 @@ export class OpenAiLiveGateway {
       () => {
         if (!this.isSilent(call) || quietLeft() > 0) return this.awaitSilence(call);
         const { lastTranscriptAt } = call;
-        void this.judgeUnheard(call, waiting(), "silence").then((judged) => {
-          if (!this.isSilent(call) || call.lastTranscriptAt !== lastTranscriptAt)
-            this.awaitSilence(call);
+        const again = () => this.awaitSilence(call);
+        this.readInSilence(call, waiting(), again, (judged) => {
+          if (!this.isSilent(call) || call.lastTranscriptAt !== lastTranscriptAt) again();
           else if (judged.mayBegin) this.tellUnheard(call, judged, "commentary");
         });
       },
@@ -5026,6 +5033,23 @@ export class OpenAiLiveGateway {
       quietLeft() > 0 ? quietLeft() : unheardQuietMs,
     );
     call.unheardTimer.unref?.();
+  }
+
+  /**
+   * Two timers read what is open in a silence: this one, and the one for running work. Read twice at
+   * once, the answers would count for the later reading alone, and to the earlier it would look as if
+   * nothing were open. So whoever comes second looks `again` once the first has acted.
+   */
+  private readInSilence(
+    call: ActiveCall,
+    answers: readonly UnheardAnswer[],
+    again: () => void,
+    act: (judged: Judged) => void,
+  ): void {
+    if (call.silence) return void call.silence.then(again);
+    call.silence = this.judgeUnheard(call, answers, "silence")
+      .then(act)
+      .finally(() => (call.silence = undefined));
   }
 
   /**
@@ -9289,15 +9313,19 @@ export class OpenAiLiveGateway {
     work: NonNullable<ActiveCall["work"]>,
     from = Date.now(),
   ): void {
-    if (this.isExternalPhone(call)) return;
+    // The work or the call can have ended while an answer was read.
+    const isOver = () => call.work !== work || call.closed || call.standby;
+    if (this.isExternalPhone(call) || isOver()) return;
     const kind = this.opts.workingNudges ?? "commentary";
     const delay = this.timing.workingNudgeMs[work.nudges];
     if (delay === undefined || kind === "off") return;
     const quietLeft = () =>
       Math.max(from, call.lastTranscriptAt, call.outputPlayoutUntil ?? 0) + delay - Date.now();
+    const inMs = Math.max(0, quietLeft());
     work.timer = setTimeout(() => {
-      if (call.work !== work || call.closed || call.standby) return;
-      if (quietLeft() > 0) return this.scheduleNudge(call, work, from);
+      if (isOver()) return;
+      const again = () => this.scheduleNudge(call, work, from);
+      if (quietLeft() > 0) return again();
       const open = this.isSilent(call) ? this.openAnswers(call, Infinity, "wait") : [];
       if (isOnlyDone({ answers: open })) {
         if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false)
@@ -9305,9 +9333,9 @@ export class OpenAiLiveGateway {
         return this.scheduleNudge(call, work);
       }
       const { lastTranscriptAt } = call;
-      void this.judgeUnheard(call, open, "silence").then((judged) => {
-        if (!this.isSilent(call) || call.lastTranscriptAt !== lastTranscriptAt)
-          return this.scheduleNudge(call, work, from);
+      this.readInSilence(call, open, again, (judged) => {
+        if (isOver() || !this.isSilent(call) || call.lastTranscriptAt !== lastTranscriptAt)
+          return again();
         const awaited = judged.unheard.filter(
           ({ answer, verdict }) => judged.mayBegin && verdict === "awaited" && !answer.isDone,
         );
@@ -9322,7 +9350,8 @@ export class OpenAiLiveGateway {
         }
         this.scheduleNudge(call, work);
       });
-    }, quietLeft());
+    }, inMs);
+    work.timer.unref?.();
   }
 
   /** A sound at first, and then how the work stands. That comes after what is open besides it. */
@@ -11355,7 +11384,10 @@ export class OpenAiLiveGateway {
         ending && byteLength(whole) > room
           ? [...splitText(summary, room), ...splitText(ending, room)]
           : splitText(whole, room);
-      const asked = ending || parts.length === 1 ? [] : requestsIn(request, REQUEST_CHARS);
+      // A question or a failure is no result on them, and its own words say what it is.
+      const isResult = output.status === "completed" || output.status === "partial";
+      const asked =
+        isResult && !ending && parts.length > 1 ? requestsIn(request, REQUEST_CHARS) : [];
       const ofAll = asked.length > 1 && outputPrompts.partsBefore(parts.length, asked);
       const isNamed = ofAll && byteLength(ofAll) <= APPEND_TOKENS;
       const final = isNamed ? ofAll : parts.pop()!;

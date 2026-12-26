@@ -325,16 +325,19 @@ export function ago(locale: string, seconds: number): string {
     : inWords.format(-Math.round(hours / 24), "day");
 }
 
-/** Splits after a sentence or line where it can, and never drops or changes any text. */
+/**
+ * Splits after a sentence or line where it can, and never drops or changes any text. Each part has
+ * at least one character, however little room there is.
+ */
 export function splitText(text: string, maxBytes: number): string[] {
   const parts: string[] = [];
   let rest = text;
-  while (byteLength(rest) > maxBytes) {
+  while (rest && byteLength(rest) > maxBytes) {
     let end = 0;
     let size = 0;
     for (const character of rest) {
       size += byteLength(character);
-      if (size > maxBytes) break;
+      if (size > maxBytes && end) break;
       end += character.length;
     }
     const head = rest.slice(0, end);
