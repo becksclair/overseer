@@ -8260,6 +8260,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const before = cardsNoted.get(noteKey);
       if (ifMoved && (!before || before.isWithheld === isWithheld)) continue;
       const isHere = voiceSessionId === change.sessionId;
+      // A newer chat on that device shows the cards of its older ones.
+      const isSameDevice =
+        ledger.sessionDeviceId(voiceSessionId) === ledger.sessionDeviceId(change.sessionId);
       const { approvalCardBrief } = controlPrompts(sessionLocale(voiceSessionId));
       const isNoted = options.openAiRealtime?.noteWatch?.({
         voiceSessionId,
@@ -8268,7 +8271,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         key: approvalCardKey(change.approvalId),
         brief: approvalCardBrief({
           ...change,
-          ...(isWithheld && { keptTo: isHere ? "this device" : "another device" }),
+          ...(isWithheld && { keptTo: isSameDevice ? "this device" : "another device" }),
         }),
         sources: cardSources(change, voiceSessionId),
         // It can name what the work had read, as the one a draft is to.
