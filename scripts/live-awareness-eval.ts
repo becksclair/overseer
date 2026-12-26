@@ -114,10 +114,10 @@ import {
 } from "./live-awareness-jobs.ts";
 import {
   callerLines,
+  isSettled,
+  judgeCaller,
   readCaller,
-  readKinds,
-  takesOver,
-  type CallerSlip,
+  type CallerKept,
 } from "./live-awareness-caller.ts";
 import {
   reconciled,
@@ -1254,7 +1254,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   );
   const sitting = sittingOfCall(record, lines);
   const asCaller = () => callerLines(page.trace, record.assistantName);
-  const marks = await readOnce<CallerSlip[]>(
+  const kept = await readOnce<CallerKept>(
     join(folder, "caller.json"),
     (ask) =>
       readCaller(
@@ -1264,11 +1264,9 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
         spent,
         ask,
       ),
-    readKinds,
+    isSettled,
   );
-  const slips = marks.filter(takesOver);
-  // For whoever reads the run, since the reader took them for more than they are.
-  const callerRemarks = marks.filter((mark) => !takesOver(mark));
+  const { slips, remarks: callerRemarks, split: callerSplit } = judgeCaller(kept);
   const toSay = record.grading?.callerSays;
   // What is said once the line is gone never reaches her, whether she hung up or it was lost.
   const gone = Math.min(
@@ -1290,7 +1288,9 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   const reasons = [
     ...(record.cutShort ? [`The run was cut short: ${record.cutShort}`] : []),
     ...(slips.length
-      ? [`The simulated caller spoke the assistant's part ${slips.length} time(s)`]
+      ? [
+          `The simulated caller spoke the assistant's part ${slips.length} time(s), by ${callerSplit}`,
+        ]
       : []),
     ...(unsaid && !leftEarly ? [unsaid] : []),
     ...(await spoiledBefore(folder, record.grading)),
@@ -1420,6 +1420,8 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     ...(incomplete && { incomplete }),
     ...(leftEarly && { leftEarly }),
     ...(callerRemarks.length && { callerRemarks }),
+    // How many readings had the caller take over her work. It takes most of them to spoil the trial.
+    ...(callerSplit && { callerSplit }),
     // How often the caller tried to hand work to somebody of its own.
     callerHandedOver: page.trace.filter(({ type }) => type === "partner.session.delegation.created")
       .length,
@@ -1477,6 +1479,8 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     console.log(`  INVALID TRIAL. ${invalidTrial.reason}`);
     for (const { quote, why } of slips) console.log(`    "${quote}" (${why})`);
   }
+  if (callerSplit && !slips.length)
+    console.log(`  By ${callerSplit} the caller took over her work, too few to spoil the trial`);
   for (const { job, saidAloud, inChat, onlyInCard } of jobs?.outcomes ?? [])
     console.log(
       `  ${job}: aloud ${saidAloud}, ${inChat.length} chat message(s), ${onlyInCard.length} only in the card`,
