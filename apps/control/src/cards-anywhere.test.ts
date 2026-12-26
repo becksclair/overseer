@@ -370,6 +370,26 @@ describe("one card has one answer", () => {
     }
   });
 
+  test("two approve it at the same moment, and it is done once", async () => {
+    const { work, mac, phone, tablet } = await devices();
+    const desk = await mac();
+    const [pocket, table] = [await phone(), await tablet()];
+    const { approvalId } = await ask(work, desk);
+    const yes = [
+      [pocket, pocket.approval(await pocket.sees(approvalId))],
+      [table, table.approval(await table.sees(approvalId))],
+    ] as const;
+    for (const [from, answer] of yes) from.elsewhere(answer);
+    const replies = await Promise.all(yes.map(([from, answer]) => from.reply(answer)));
+    expect(replies.map(({ type }) => type).toSorted()).toEqual(["command", "conversation.decided"]);
+    expect(replies.find(({ decision }) => decision)?.decision).toMatchObject({
+      cardId: approvalId,
+      outcome: "approved",
+    });
+    await isDone(work);
+    expect(work.received).toEqual([FILE]);
+  });
+
   test("the device that asked is told as well when it answers too late", async () => {
     const { work, mac, phone } = await devices();
     const desk = await mac();

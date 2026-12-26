@@ -96,8 +96,12 @@ export type PluginApprovalChange = {
   /** Whom the message is for, in the plugin's words. */
   to?: string;
   state: "waiting" | PluginApprovalOutcome | AllowedCallOutcome;
-  /** The owner approved a card for the same thing before this one, and this became of it. */
-  earlier?: Exclude<AllowedCallOutcome, "done">;
+  /**
+   * The owner approved cards for the same thing before this one, and this became of one of them: of
+   * all that is over, what says most about whether it was done already. Next to one that was done,
+   * another may have been as well.
+   */
+  earlier?: AllowedCallOutcome | "done_and_unknown";
 };
 
 /** A card that is up now, or one the owner approved and what has become of the call so far. */
@@ -126,6 +130,9 @@ export const cameToNothing = (
   state: PluginApprovalChange["state"] | OwnerCard["state"],
 ): state is Exclude<AllowedCallOutcome, "done"> =>
   state === "not_run" || state === "refused" || state === "unreadable" || state === "unknown";
+
+/** What a later try has to know first: whether it was done already, or may have been. */
+const MOST_TELLING = ["done", "unknown", "unreadable", "refused", "not_run"] as const;
 
 /** What became of a call that the owner approved, or that needed no approval. */
 const BECAME: Record<Acted["state"] | PhoneActionOpen, string> = {
@@ -167,7 +174,7 @@ function ownerCardBrief(card: OwnerCard, isCutOff: boolean): string {
   if (state === "waiting")
     return `Since ${time} a card with ${what} has waited for the owner on their devices. They have not answered it: Overseer knows at once when they do, so a tap they speak of was on another card.`;
   const unseen = cameToNothing(state)
-    ? " The card closed and did not show them that. If they say that they tapped it, it is this same tap and not another try."
+    ? " The card closed and did not show them that. If they say that they tapped it, it may be this same tap and not another try."
     : "";
   const became =
     card.isUntracked && state === "approved"
@@ -644,11 +651,13 @@ export class PluginApprovals {
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;
         // One that is still under way says nothing yet, and may end while this card is up.
-        const before = others.findLast(
-          (other) => other.state !== "approved" && isSame(other, shown),
-        )?.state;
-        const earlier = before && cameToNothing(before) && { earlier: before };
-        this.onChange?.({ ...about, state, ...earlier });
+        const before = new Set(
+          others.filter((other) => isSame(other, shown)).map((other) => other.state),
+        );
+        const most = MOST_TELLING.find((outcome) => before.has(outcome));
+        const isAnotherUnknown = before.has("unknown") || before.has("unreadable");
+        const earlier = most === "done" && isAnotherUnknown ? "done_and_unknown" : most;
+        this.onChange?.({ ...about, state, ...(earlier && { earlier }) });
       };
       // It asks because they had said nothing. Once they do, on a call, the request has to read that
       // instead of waiting here. A worker reads nothing of it, so its card stays.
@@ -697,7 +706,7 @@ export class PluginApprovals {
             Object.assign(shown, { state: cameTo, since: Date.now() });
             report(cameTo);
             const up = this.#pending.get(session);
-            if (cameToNothing(cameTo) && up && isSame(up.shown, shown)) up.retell();
+            if (up && isSame(up.shown, shown)) up.retell();
           });
         };
         const withdraw = () => finish("withdrawn");
