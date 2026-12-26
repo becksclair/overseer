@@ -2276,8 +2276,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   };
   /** The call's last words are in. From here only a pending request keeps its brief "writing". */
-  const briefSettled = (sessionId: string, call: EndedCall) => {
-    const callId = callIdForUsage(call);
+  const briefSettled = (sessionId: string, callId: string) => {
     const wasDue = briefsDue.delete(callKey(sessionId, callId));
     noBriefToCome(sessionId, callId);
     if (wasDue) publishCall(sessionId, callId);
@@ -2774,7 +2773,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     try {
       saveClosedCallEpisode(sessionId, connection, endingRegister);
     } finally {
-      briefSettled(sessionId, connection);
+      briefSettled(sessionId, callIdForUsage(connection));
     }
   };
   const saveClosedCallEpisode = (
@@ -2897,7 +2896,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const [key, { sessionId, callId }] of cutShort) {
       if (goesOn?.sessionId === sessionId && goesOn.callId === callId) continue;
       // Until its new connection is up, nobody knows whether a call goes on.
-      if (!goesOn && creatingOpenAiCalls.has(sessionId)) continue;
+      if (creatingOpenAiCalls.has(sessionId)) continue;
       cutShort.delete(key);
       try {
         const call = sessionCall(sessionId, callId);
@@ -2917,6 +2916,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           privateStartup: pointer?.trust !== "owner_memory",
         };
         callRecords.briefTried(sessionId, callId);
+        // It is over, as after a hang-up, so a Reset of what it was told no longer reaches it.
+        forgetCallTold(ledger.database, { sessionId, callId });
         if (saved?.source !== "synthesized") {
           recordClosedCallEpisode(sessionId, ended, saved?.registerArc);
           continue;
@@ -2924,7 +2925,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // Her own recap was done, so only the card is missing.
         briefsDue.delete(key);
         retryCallBrief(sessionId, callId);
-        briefSettled(sessionId, ended);
+        briefSettled(sessionId, callId);
       } catch (error) {
         options.onError?.(error);
         if (briefsDue.delete(key)) publishCall(sessionId, callId);
@@ -4380,6 +4381,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What was asked for at the end of a call can still wait for earlier work.
     for (const [leg, ended] of hungUpCalls)
       if (ended.sessionId === sessionId) hungUpCalls.delete(leg);
+    // Nor is anything written of a call from before it that a stop of the daemon cut short.
+    for (const [key, call] of cutShort)
+      if (call.sessionId === sessionId) {
+        cutShort.delete(key);
+        briefSettled(sessionId, call.callId);
+      }
     // An offer belongs to the conversation Reset left behind.
     if (connection) endOffer(connection);
     bookmarks.clear(sessionId);
@@ -5009,7 +5016,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (settled && !closing) {
       const recorded = settled.then(record).catch((error: unknown) => {
         options.onError?.(error);
-        briefSettled(sessionId, connection);
+        briefSettled(sessionId, callIdForUsage(connection));
       });
       awaitLastWords(sessionId, connection.providerSessionId, recorded);
     } else {
