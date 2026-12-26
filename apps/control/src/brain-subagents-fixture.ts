@@ -35,6 +35,11 @@ export function makeFakeBrainFactory(
     restored,
     async createSubagent(agentId, model, _systemPrompt, options) {
       let turn = 0;
+      /**
+       * Stops the turn under way. As on the real loop, none of its tools can be called any more. A
+       * call that had begun goes on here, where the real loop cuts it off.
+       */
+      let stop = new AbortController();
       let listeners: ((event: OperatorEvent) => void)[] = [];
       let closed = false;
 
@@ -66,6 +71,7 @@ export function makeFakeBrainFactory(
         ): Promise<OperatorResult> {
           if (closed) return { kind: "rejected", commandId: action.commandId, reason: "closed" };
           if (action.kind === "abort") {
+            stop.abort();
             queueMicrotask(() =>
               emit({ kind: "cancelled", eventId: `ev-${++eventSeq}`, threadId }),
             );
@@ -82,6 +88,15 @@ export function makeFakeBrainFactory(
           commandIds.push(action.commandId);
           turn += 1;
           const currentTurn = turn;
+          const { signal } = (stop = new AbortController());
+          const given = context?.tools;
+          const tools: typeof given = given && {
+            ...given,
+            async invoke(name, args, call) {
+              signal.throwIfAborted();
+              return given.invoke(name, args, call);
+            },
+          };
           const { commandId } = action;
           const message = { role: "user", content: action.text };
           for (const [kind, payload] of [
@@ -91,7 +106,8 @@ export function makeFakeBrainFactory(
             options?.transcripts?.commit(threadId, { kind, payload: JSON.stringify(payload) });
           queueMicrotask(async () => {
             try {
-              const reply = await handler(agentId, action.text, currentTurn, context?.tools);
+              const reply = await handler(agentId, action.text, currentTurn, tools);
+              if (signal.aborted) return;
               options?.transcripts?.commit(threadId, {
                 kind: "message",
                 payload: JSON.stringify({ message: { role: "assistant", content: reply } }),
@@ -107,6 +123,7 @@ export function makeFakeBrainFactory(
               });
               emit({ kind: "completed", eventId: `ev-${++eventSeq}`, threadId });
             } catch (error) {
+              if (signal.aborted) return;
               emit({
                 kind: "failed",
                 eventId: `ev-${++eventSeq}`,
