@@ -594,7 +594,7 @@ test("a name that nothing shows needs a card once, and is known after the owner 
     expect(at.shown()).toBe(before + (shown ? 1 : 0));
     return shown?.reason as string | undefined;
   };
-  expect(await send("Mum", "One", "deny")).toContain('Send also remembers this address for "Mum".');
+  expect(await send("Mum", "One", "deny")).toContain('Sending saves this address for "Mum".');
   expect(await send("Mum", "Two", "approve")).toContain('Nothing shows that this is "Mum"');
   expect(await send("mum", "Three", "deny")).toBeUndefined();
   expect(at.chat.sent).toEqual([`${ILSE.phone}: Two`, `${ILSE.phone}: Three`]);
@@ -1471,4 +1471,44 @@ test("speech already in progress when the verdict arrives is included before sen
   speaking = false;
   await sending;
   expect(at.state.judged[1].instruction).toContain("Stop. Don't send anything.");
+});
+
+test("a message in chat cannot erase an unknown send on the same session's call", async () => {
+  const at = await owner();
+  const scope = at.service.scope("owner");
+  at.ledger.commitCommand(
+    {
+      protocolVersion: 1,
+      sessionId: "owner",
+      provider: "openai",
+      connectionEpoch: scope.connectionEpoch,
+      eventId: "chat-task",
+      commandId: "chat-task",
+      taskId: "chat-task",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      createdAt: new Date().toISOString(),
+      type: "TaskSteer",
+      payload: { instruction: "Send the second message." },
+    },
+    () => [],
+    undefined,
+    undefined,
+    undefined,
+    { lane: "chat" },
+  );
+  const chat = at.ledger.operatorGeneration("owner", "chat")!;
+  const approvals = new PluginApprovals(at.ledger);
+  cleanups.push(() => approvals.close());
+  const send = (taskId: string, threadGeneration: number, text: string) =>
+    approvals.bind(
+      { ...scope, taskId, threadGeneration },
+      () => true,
+      () => "no_screen",
+      () => {},
+      { ownerAsks: () => async () => undefined },
+    ).forThisRun!(asked(ILSE.phone, text))(sendDraft(text));
+  expect(await send(scope.taskId, scope.threadGeneration, "Tuesday works.")).toBe(true);
+  expect(await send("chat-task", chat.threadGeneration, "Noon works.")).toBe(true);
+  expect(await send("retry", chat.threadGeneration, "Tuesday works.")).toBe(false);
 });

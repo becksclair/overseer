@@ -503,6 +503,15 @@ export class PluginApprovals {
     return cards.filter((card) => card.threadGeneration === threadGeneration);
   }
 
+  /** Chat and work share a session. A new card only replaces history left behind by a Reset. */
+  #addCard(card: OwnerCard) {
+    const active = this.ledger.currentGenerations(card.sessionId);
+    const kept = (this.#cards.get(card.sessionId) ?? []).filter((other) =>
+      active.includes(other.threadGeneration),
+    );
+    this.#cards.set(card.sessionId, [...kept, card]);
+  }
+
   /** The conversation went on in another thread, where what was told in a tool result is missing. */
   goOn(sessionId: string, from: number, to: number): void {
     for (const card of this.cards(sessionId, from)) {
@@ -966,7 +975,7 @@ export class PluginApprovals {
           const change = { ...about, isAsked: true } as const;
           const times = { at: this.#approvedAt, since: now };
           const sent: OwnerCard = { ...change, matches, ...times, state: "approved" };
-          this.#cards.set(session, [...this.cards(session, threadGeneration), sent]);
+          this.#addCard(sent);
           this.#save(sent, "add");
           this.#reviewWaiting();
           this.#follow(sent, callOutcome, (state) => this.#report({ ...change, state }));
@@ -1016,11 +1025,17 @@ export class PluginApprovals {
             ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
             : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
       };
-      if (same)
+      if (same) {
+        const declined = same.what.state === "declined";
         candidate.reason +=
-          same.what.state === "declined"
-            ? " You declined exactly this before, in the same request."
-            : " The same request already did exactly this once.";
+          message && options.spanish
+            ? declined
+              ? " Ya lo rechazaste en esta solicitud."
+              : " Ya se hizo una vez en esta solicitud."
+            : declined
+              ? " You declined exactly this before, in the same request."
+              : " The same request already did exactly this once.";
+      }
       if (acted.isOwnerSilent)
         candidate.reason +=
           " This comes from a check after the last reply. You have not said anything since.";
@@ -1029,9 +1044,9 @@ export class PluginApprovals {
         const name = quotedLabel(stated.asked.to);
         if (options.spanish) {
           candidate.reason = `No se ha podido confirmar que sea ${name}. Al enviar, se recordará esta dirección para ${name}.`;
-        } else candidate.reason += ` Send also remembers this address for ${name}.`;
+        } else candidate.reason += ` Sending saves this address for ${name}.`;
       }
-      const repeated = (became: string): PluginMcpApproval => ({
+      const repeated = (done: boolean): PluginMcpApproval => ({
         ...candidate,
         args: {
           ...candidate.args,
@@ -1039,20 +1054,17 @@ export class PluginApprovals {
         },
         reason: same
           ? candidate.reason
-          : `${candidate.reason} You approved the same before, and it ${became}.`,
+          : message && options.spanish
+            ? `${candidate.reason} Ya aprobaste este mensaje y ${done ? "se envió" : "puede que ya se haya enviado"}.`
+            : `${candidate.reason} You approved the same before, and it ${done ? "has been done" : "may have worked"}.`,
       });
       // Each can be due while the card is up, so all have to fit.
-      const [first, repeat, done] = [
-        candidate,
-        repeated("may have worked"),
-        repeated("has been done"),
-      ].map((version) => {
+      const [first, repeat, done] = [candidate, repeated(false), repeated(true)].map((version) => {
         const card = pluginMcpApprovalSchema.safeParse(version).data;
         return card && Buffer.byteLength(JSON.stringify(card)) <= MAX_CARD_BYTES ? card : undefined;
       });
       if (!first || !repeat || !done) return settle("unshowable");
 
-      const others = this.cards(session, threadGeneration);
       const since = Date.now();
       const shown: OwnerCard = { ...about, matches, at: since, since, state: "waiting" };
       // What was done before the card went up, the owner knew when they asked for it again.
@@ -1156,7 +1168,7 @@ export class PluginApprovals {
           finish,
         };
         this.#pending.set(session, pending);
-        this.#cards.set(session, [...others, shown]);
+        this.#addCard(shown);
         onCard?.();
         signal.addEventListener("abort", withdraw, { once: true });
         refresh();
