@@ -210,6 +210,70 @@ test.each<[string, () => void]>([
   expect(limited()).toEqual([]);
 });
 
+test("a call is charged with what the thread of the chat had read for its first request", () => {
+  startSession(ledger, "garden");
+  const type = (id: string, source: string) => {
+    tick();
+    ledger.commitCommand(
+      task(CALLER, epochOf(ledger, CALLER), id, "Where is the paddle?"),
+      (command) => [
+        {
+          eventId: `accepted-${id}`,
+          source: "system",
+          ingestionPolicy: "eligible",
+          type: "TaskAccepted",
+          taskId: command.taskId!,
+          payload: { title: "Where is the paddle?" },
+        },
+      ],
+      undefined,
+      undefined,
+      undefined,
+      { lane: "chat" },
+    );
+    // The thread begins right after the request was accepted, which can be a millisecond later.
+    ledger.database
+      .query("UPDATE session_events SET created_at = ? WHERE event_id = ?")
+      .run(new Date(Date.now() - 1).toISOString(), `accepted-${id}`);
+    const { threadGeneration } = ledger.operatorGeneration(CALLER, "chat")!;
+    const recap = recapOf(source);
+    recordLegReads(
+      ledger.database,
+      { sessionId: CALLER, threadId: `${CALLER}/${threadGeneration}` },
+      [recap],
+    );
+    ledger.appendTaskEvent(
+      id,
+      {
+        eventId: `ended-${id}`,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskCompleted",
+        payload: { summary: "In the shed." },
+      },
+      "completed",
+    );
+    connect(`leg-${id}`, `call-${id}`);
+    recordCallTold(ledger.database, callOn(`leg-${id}`), { tasks: [`task-${id}`] });
+    return recap.pointerId;
+  };
+  const toldOf = (id: string) =>
+    ledger.database
+      .query<{ pointer: string }, [string]>(
+        "SELECT pointer_id AS pointer FROM call_told WHERE call_id = ? AND source_session_id <> 'kitchen'",
+      )
+      .all(`call-${id}`)
+      .map(({ pointer }) => pointer);
+
+  const first = type("first", SOURCE);
+  expect(toldOf("first")).toEqual([first]);
+  tick();
+  reset(ledger, CALLER);
+  // Not with what the thread from before the Reset had read.
+  const afterReset = type("after-reset", "garden");
+  expect(toldOf("after-reset")).toEqual([afterReset]);
+});
+
 test("a call that was finished is left alone until it goes on after all", () => {
   const recap = recapOf(SOURCE);
   connect("first", "call");

@@ -194,6 +194,9 @@ const THREADS_OF_TASKS = `
       coalesce(
         (SELECT created_at FROM delegations
           WHERE session_id = w.value ->> 'sessionId' AND task_id = w.value ->> 'taskId'),
+        -- The first request of the chat has the time at which its thread began.
+        (SELECT min(created_at) FROM task_dispatches
+          WHERE session_id = w.value ->> 'sessionId' AND task_id = w.value ->> 'taskId'),
         (SELECT min(e.created_at) FROM session_events e INDEXED BY session_events_task_projection
           WHERE e.session_id = w.value ->> 'sessionId' AND e.event_type = 'TaskAccepted'
             AND ${EVENT_TASK("e")} = w.value ->> 'taskId')),
