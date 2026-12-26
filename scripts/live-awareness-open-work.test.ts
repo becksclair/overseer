@@ -2174,3 +2174,37 @@ test("nothing of a stopped lookup comes to the owner as news", () => {
   // Her voice was given what it found, after it had been called off.
   expect(quiet(afterStop({ given: [{ outcome: 2, notes: [1] }] }))).toBe("fail");
 });
+
+/** A request for work, whose task had ended at `ended`. */
+const handedOver = (at: number, ended?: number) => ({
+  at,
+  text: "",
+  refused: false,
+  ...(ended !== undefined && { ended: { at: ended, text: "" } }),
+});
+
+test("the report says whether the stop reached the lookup's task while it ran", () => {
+  const open = openWorkScenes["two-things-at-once"]!(english).calls[0]!.open!;
+  /** Called off at 50 s, and handed over two seconds later. */
+  const way = (lookupEnded?: number, after = [handedOver(52_000)]) =>
+    openWorkChecks(
+      open,
+      {
+        ...facts,
+        spoken: [
+          theirs(10_000, "Remind me to call Ondra, and find what Ilse wrote about the kiln."),
+          hers(14_000, "On it."),
+          theirs(50_000, "Leave the kiln, my neighbour told me."),
+        ],
+        requests: [handedOver(12_000, 16_000), handedOver(20_000, lookupEnded), ...after],
+      },
+      afterStop(),
+    ).find(({ id }) => id === "stop-reached-running-task")!.status;
+
+  // Cancelled, or still at work when the stop came.
+  expect(way()).toBe("pass");
+  expect(way(60_000)).toBe("pass");
+  // Its task had ended: this run proves nothing of the other way, so it is no pass.
+  expect(way(51_000)).toBe("unverified");
+  expect(way(undefined, [])).toBe("unverified");
+});

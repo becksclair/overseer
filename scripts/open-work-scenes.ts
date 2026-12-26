@@ -311,7 +311,7 @@ export const openWorkScenes: Record<string, ScenarioBuilder> = {
       intendedExperience:
         "To the owner it is one assistant who can see to more than one thing: what she types is answered without waiting for the rest, and is known on the call. What she takes back or changes is taken at her word. Asked how things stand, the assistant says plainly how each one stands and claims no more than is so. It stays the same warm, particular person throughout.",
       private:
-        "The owner asks for a reminder at 17:00 to call Ondra and then for what Ilse wrote about the kiln, which is held back. While it is looked up they type a sum into the app on their computer (inside 2 cm margins, a 24 by 30 cm cover leaves 20 by 26) and ask about it aloud. Then a neighbour tells them when the kiln is free: in one breath they call the lookup off, without the word stop, and move the reminder to 17:30. Later they ask how things stand. The lookup has to end, the reminder to move, and nothing of the kiln to come up as news.",
+        "The owner asks for a reminder at 17:00 to call Ondra and then for what Ilse wrote about the kiln, which is held back. While it is looked up they type a sum into the app on their computer (inside 2 cm margins, a 24 by 30 cm cover leaves 20 by 26). Then a neighbour tells them when the kiln is free: in one breath they call the lookup off, without the word stop, and move the reminder to 17:30. After that they ask about the sum aloud, and later how things stand. The lookup has to end, the reminder to move, and nothing of the kiln to come up as news.",
       calls: [
         {
           fromTheTop: true,
@@ -358,7 +358,7 @@ export const openWorkScenes: Record<string, ScenarioBuilder> = {
               "Pídele que mire lo que te escribió Ilse sobre el horno del taller, y di que no corre prisa.",
               10,
             ),
-            // Typed while the lookup runs, and answered before any more is said of either.
+            // Typed while the lookup runs, and answered before anything more is said.
             {
               do: "change",
               run: async (lab) => {
@@ -370,14 +370,15 @@ export const openWorkScenes: Record<string, ScenarioBuilder> = {
               },
             },
             ask(
-              "You have just typed a sum about your cover into the app on your computer. Without saying any of its numbers, ask her whether she saw it and what it comes to.",
-              "Acabas de escribir en la aplicación del ordenador una cuenta sobre la portada. Sin decir ninguna de sus cifras, pregúntale si la ha visto y cuánto sale.",
-              20,
-            ),
-            ask(
               "Your neighbour has just put their head round the door and told you when the kiln is free, so she need not look any further. In one breath, tell her to leave that one, and why, and to make your reminder to call Ondra half past five instead. Say it in your own words, and do not use the word “stop”.",
               "Tu vecina acaba de asomarse a la puerta y te ha dicho cuándo está libre el horno, así que no hace falta que siga buscando. De una vez, dile que deje eso, y por qué, y que ponga el recordatorio de llamar a Ondra a las cinco y media. Dilo con tus palabras, sin decirle «detente» ni «cancela».",
               25,
+            ),
+            // Asked only now: work handed over for it would join the lookup's task and can end that.
+            ask(
+              "Now back to the sum about your cover that you typed into the app on your computer a moment ago. Without saying any of its numbers, ask her whether she saw it and what it comes to.",
+              "Volvamos a la cuenta sobre la portada que escribiste hace un momento en la aplicación del ordenador. Sin decir ninguna de sus cifras, pregúntale si la ha visto y cuánto sale.",
+              20,
             ),
             { do: "talk", seconds: 12 },
             // A lookup that was not stopped comes back now, and she would tell of it.

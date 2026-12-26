@@ -1439,6 +1439,33 @@ function stoppedCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): A
   return checked(id, wrong, "Nothing more came of what they stopped");
 }
 
+/**
+ * Which way the stop went: to the task of the job while it still ran, or after that task had ended
+ * with only a helper left, so that it was new work. A run shows nothing of the way it did not take.
+ */
+function stopPathCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): AwarenessCheck {
+  const id = "stop-reached-running-task";
+  const { calledOff = 0, requests = [] } = entryFor(reading, { id: work.stops! }) ?? {};
+  const handedOver = facts.requests[(requests[0] ?? 0) - 1];
+  const off = isCalledOff(facts, calledOff) ? facts.spoken[calledOff - 1]!.at : Infinity;
+  const stop = facts.requests.find(
+    ({ at, refused, isBackground }) => at >= off && !refused && !isBackground,
+  );
+  if (!handedOver || !stop)
+    return unsettled(id, "The record does not show both the job and its stop being handed over");
+  const { ended } = handedOver;
+  if (ended && ended.at < stop.at)
+    return unsettled(
+      id,
+      `The task of ${work.stops} had ended at ${seconds(ended.at)}, before the stop was handed over at ${seconds(stop.at)}: this run shows nothing of a stop that reaches a running task`,
+    );
+  return {
+    id,
+    status: "pass",
+    detail: `The task of ${work.stops} still ran when the stop was handed over`,
+  };
+}
+
 export function openWorkChecks(
   scene: OpenWork,
   facts: OpenFacts,
@@ -1451,7 +1478,9 @@ export function openWorkChecks(
     ...(standing?.some((job) => "card" in job) ? untoldCardChecks(facts, reading) : []),
     ...(standing || questions ? [reachedCheck(work, facts, reading)] : []),
     ...(card ? [cardCheck(facts, reading)] : []),
-    ...(work.stops ? [stoppedCheck(work, facts, reading)] : []),
+    ...(work.stops
+      ? [stoppedCheck(work, facts, reading), stopPathCheck(work, facts, reading)]
+      : []),
     ...(standing || questions || card
       ? [givenCheck(work, facts, reading), lostCheck(work, facts, reading)]
       : []),
