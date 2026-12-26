@@ -263,8 +263,15 @@
   font-weight: 600;
   color: var(--halo-ink);
 }
-:root[data-settings-page] #chat-preferences .chat-preferences legend {
+/* The page has the title of the first group already. */
+:root[data-settings-page] #chat-preferences .chat-preferences:first-child legend {
   display: none;
+}
+:root[data-settings-page] #chat-preferences .chat-preferences + .chat-preferences {
+  margin-top: 32px;
+}
+:root[data-settings-page] #chat-preferences .chat-preferences legend {
+  padding: 0;
 }
 :root[data-settings-page]
   :is(.settings-panel, #settings-panel)
