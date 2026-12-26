@@ -236,7 +236,9 @@ export function createAnalysisModeController(
     } finally {
       state.busy = false;
       render();
-      if (restoreFocus && !state.active && !toggleButton.hidden && !toggleButton.disabled) {
+      // The owner can be writing by the time the answer comes.
+      const isLost = restoreFocus && leavesNoFocus(pill);
+      if (isLost && !state.active && !toggleButton.hidden && !toggleButton.disabled) {
         toggleButton.focus?.();
       }
     }
