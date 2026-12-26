@@ -314,7 +314,7 @@ import {
   tellsOutsideRecap,
   hiddenReplies,
   isHiddenTask,
-  isUntitledTask,
+  untitledTasks,
   askedSources,
   recapLinks,
   REPLY_NOT_SHOWN,
@@ -2692,8 +2692,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const hiddenTasks = new Set(
       [...tasksById.keys()].filter((id) => isHiddenTask(ledger.database, sessionId, id)),
     );
+    const isUntitled = untitledTasks(ledger.database, sessionId);
     const tasks = [...tasksById].map(([id, task]) => {
-      if (!isUntitledTask(ledger.database, sessionId, id)) return task;
+      if (!isUntitled(id)) return task;
       const summary = hiddenTasks.has(id) ? undefined : task.summary;
       return { status: task.status, summary, isHidden: true };
     });

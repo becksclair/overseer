@@ -52,7 +52,7 @@ import {
   callOf,
   isHiddenReply,
   isHiddenTask,
-  isUntitledTask,
+  untitledTasks,
   lentSources,
   recordedSources,
   REPLY_NOT_SHOWN,
@@ -1524,6 +1524,7 @@ export function createSqliteContextPointerResolvers(options: {
         )
         .iterate(...taskParams);
 
+      const isUntitledTask = untitledTasks(options.database, sessionId);
       taskOutcomes = readNewest(taskRows, enough(40), (row) => {
         try {
           const envelope = JSON.parse(row.envelope_json) as {
@@ -1538,8 +1539,7 @@ export function createSqliteContextPointerResolvers(options: {
           if (!payload || typeof payload !== "object") return;
           const isLater = readOptions?.isLaterRead && !!envelope.taskId;
           const isHidden = isLater && isHiddenTask(options.database, sessionId, envelope.taskId!);
-          const isUntitled =
-            isLater && isUntitledTask(options.database, sessionId, envelope.taskId!);
+          const isUntitled = isLater && isUntitledTask(envelope.taskId!);
           const summary = isHidden ? undefined : (payload.summary ?? payload.message);
           return ofTask(
             {

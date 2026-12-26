@@ -346,12 +346,19 @@ export function askedSources(database: Database, sessionId: string, leg: string)
 /**
  * Whether a recap leaves out what a task was called. Her voice wrote that, so it can say what a call
  * saw before the task has a step of its own to show it. That holds for all tasks of such a call,
- * because a reply can be saved after the work that it asks for.
+ * because a reply can be saved after the work that it asks for. What a call drew on is read here
+ * once for all its tasks, so this is good for one synchronous read.
  */
-export function isUntitledTask(database: Database, sessionId: string, taskId: string): boolean {
-  if (isHiddenTask(database, sessionId, taskId)) return true;
-  const leg = askingLeg(database, sessionId, taskId);
-  return leg !== undefined && askedSources(database, sessionId, leg) === "kept-out";
+export function untitledTasks(database: Database, sessionId: string): (taskId: string) => boolean {
+  const legs = new Map<string, boolean>();
+  return (taskId) => {
+    if (isHiddenTask(database, sessionId, taskId)) return true;
+    const leg = askingLeg(database, sessionId, taskId);
+    if (leg === undefined) return false;
+    const isKeptOut = legs.get(leg) ?? askedSources(database, sessionId, leg) === "kept-out";
+    legs.set(leg, isKeptOut);
+    return isKeptOut;
+  };
 }
 
 /** Whether the words of this event are kept from such a reader. The owner's words never are. */

@@ -1,13 +1,19 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SourceLabel, Sources } from "@overseer/protocol";
+import { voiceTurnId, type SourceLabel, type Sources } from "@overseer/protocol";
 import type { AmbientSource } from "./ambient-context.ts";
 import { limitCall } from "./call-limits.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { Ledger } from "./ledger.ts";
-import { exchange, pointerTools, saveCall, startSession } from "./main-conversation-fixture.ts";
+import {
+  append,
+  exchange,
+  pointerTools,
+  saveCall,
+  startSession,
+} from "./main-conversation-fixture.ts";
 import { linkWork } from "./main-conversation.ts";
 import {
   ambientSources,
@@ -17,6 +23,7 @@ import {
   pluginSources,
   recordedSources,
   recordSources,
+  untitledTasks,
 } from "./source-labels.ts";
 
 const cleanups: Array<() => void> = [];
@@ -137,6 +144,41 @@ test("a memory that was labelled with its author before there was a kind for it 
   ]);
   const { pointerId } = recapOf(ledger, "today", "a bill", [recalled]);
   expect(ledger.contextPointers.getPointer(pointerId)!.trust).toBe("untrusted_external");
+});
+
+test("what a call drew on is read once for the titles of all its jobs", () => {
+  const { ledger } = openLedger();
+  startSession(ledger, "today");
+  const { database } = ledger;
+  const at = new Date().toISOString();
+  // The jobs stand for what the ledger holds of them, without the commands behind them.
+  database.run("PRAGMA foreign_keys = OFF");
+  for (const [leg, sources] of [
+    ["looked", "kept-out"],
+    ["plain", []],
+  ] as const) {
+    const eventId = voiceTurnId(leg, "assistant", 100);
+    append(ledger, "today", {
+      eventId,
+      type: "AssistantTurnFinal",
+      payload: { turnId: eventId, text: "I see." },
+    });
+    recordSources(database, "today", eventId, sources);
+    for (const job of [1, 2, 3])
+      database
+        .query(
+          "INSERT INTO delegations VALUES (?1, ?2, ?1, ?1, ?3, ?1, 'sent', NULL, NULL, ?4, ?4)",
+        )
+        .run(`${leg}-${job}`, "today", leg, at);
+  }
+
+  const read = spyOn(database, "query");
+  const isUntitled = untitledTasks(database, "today");
+  const jobs = ["looked-1", "plain-1", "looked-2", "plain-2", "looked-3", "plain-3"];
+  expect(jobs.map(isUntitled)).toEqual([true, false, true, false, true, false]);
+  const ofTurns = read.mock.calls.filter(([sql]) => sql.includes("event_id >= ?"));
+  read.mockRestore();
+  expect(ofTurns).toHaveLength(2);
 });
 
 test("a recap that is outside text passes that on, whatever its labels name", async () => {
