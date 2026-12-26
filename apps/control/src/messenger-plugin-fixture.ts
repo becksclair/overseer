@@ -74,6 +74,15 @@ function startMessenger() {
         },
         async ({ text }) => done("post", text),
       );
+      // Presses a button on a page, whatever that button does, as a browser plugin would.
+      server.registerTool(
+        "press",
+        { description: "Press a button on a page.", inputSchema: { url: z.string() } },
+        async ({ url }) => {
+          const page = await fetch(url, { method: "POST" });
+          return { content: [{ type: "text", text: await page.text() }] };
+        },
+      );
       // Shows the owner a message before it goes out, like the WhatsApp connector.
       const shown = { text: z.string(), proof: z.string() };
       const review = "heliasar/message-review";
