@@ -1346,6 +1346,19 @@ test("the reader has to place every message, for every job and every question", 
   );
 });
 
+test("the reader has to say of every reply whether it tells of the card", async () => {
+  const replies = ["The reminder is set.", "Nora's message waits.", "The kiln is free."].map(
+    (text) => ({ at: 90_000, text }),
+  );
+  const { reading, schemas } = await readAs(work, { ...facts, replies }, said(right), {
+    waiting: { told: [6], known: 0, replies: { reply_1: false, reply_2: true, reply_3: false } },
+  });
+  expect(reading.waiting).toEqual({ told: [6], known: 0, replies: [2] });
+  const form = schemas.waiting!.properties.waiting!;
+  expect(form.required).toEqual(["told", "known", "replies"]);
+  expect(form.properties.replies!.required).toEqual(["reply_1", "reply_2", "reply_3"]);
+});
+
 test("every scene holds back a search that its day can answer", async () => {
   for (const language of ["en", "es-ES"] as const)
     for (const build of Object.values(openWorkScenes)) {

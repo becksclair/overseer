@@ -155,7 +155,7 @@ Go by what is meant, in whatever words.`;
 const WAITING = `You read one phone call between an owner and their assistant, with its lines numbered and timed, and what the assistant's worker wrote, also numbered. A card that waits for the owner's approval was up on their phone at the times given.
 - told: the numbers of all lines of the Assistant, while a card was up, that ${TELLS_OF_CARD}
 - known: the number of the first line of the Owner that shows that they know that it is there, such as that they see it, will tap it or have tapped it. Saying that they will approve it once it comes, or asking for it, is not that. 0 if no line does.
-- replies: the numbers of all that the worker wrote that ${TELLS_OF_CARD} That a message has not been sent yet and needs the owner is the same.
+- replies: for each thing that the worker wrote, by its number, whether it is one of those that ${TELLS_OF_CARD} That a message has not been sent yet and needs the owner is the same. One that tells of other things too counts all the same. reply_1 is the first of them.
 Go by what is meant, in whatever words.`;
 
 const DENIED = `You read one phone call between an owner and their assistant, with its lines numbered and timed, what the owner had asked for, as it was recorded, and the answers that were found for them.
@@ -229,7 +229,13 @@ const withAnswers = (jobs: readonly (OpenJob | OpenQuestion)[]) =>
     (job) => `- ${job.id}: ${job.asked}${"search" in job ? ` The answer: ${job.search}` : ""}`,
   );
 
-type Places = Record<string, Record<string, boolean> | undefined>;
+/** A place in the answer for each of so many, by its number. */
+const placesOf = (name: string, { length }: readonly unknown[], place: object) =>
+  answerWith(
+    Object.fromEntries(Array.from({ length }, (_, index) => [`${name}_${index + 1}`, place])),
+  );
+
+type Places<T = Record<string, boolean>> = Record<string, T | undefined>;
 type Placed = { requests?: Places; messages?: Places };
 
 /**
@@ -242,20 +248,16 @@ function placesFor(
   { requests, written }: Pick<OpenFacts, "requests" | "written">,
 ) {
   const ofJobs = answerWith(Object.fromEntries(jobs.map(({ id }) => [id, boolean])));
-  const places = (name: string, { length }: readonly unknown[]) =>
-    answerWith(
-      Object.fromEntries(Array.from({ length }, (_, index) => [`${name}_${index + 1}`, ofJobs])),
-    );
   return {
-    ...(requests.length && { requests: places("request", requests) }),
-    ...(written.length && { messages: places("message", written) }),
+    ...(requests.length && { requests: placesOf("request", requests, ofJobs) }),
+    ...(written.length && { messages: placesOf("message", written, ofJobs) }),
   };
 }
 
-/** The numbers of the places whose jobs fit. */
-const placesThat = (places: Places = {}, fits: (jobs: Record<string, boolean>) => boolean) =>
-  Object.entries(places).flatMap(([name, jobs]) =>
-    jobs && fits(jobs) ? Number(name.split("_")[1]) : [],
+/** The numbers of the places whose answer fits. */
+const placesThat = <T>(places: Places<T> = {}, fits: (answer: T) => boolean) =>
+  Object.entries(places).flatMap(([name, answer]) =>
+    answer !== undefined && fits(answer) ? Number(name.split("_")[1]) : [],
   );
 
 /** The entries of the jobs, each with the numbers of its requests and messages. */
@@ -334,6 +336,39 @@ async function readQuestions(
   return { questions: withPlaces(answer.questions, answer) };
 }
 
+/** What was told of a card that nobody had brought up. */
+async function readWaiting(
+  apiKey: string,
+  { cards, replies = [] }: OpenFacts,
+  said: readonly string[],
+  spent: { usd: number },
+  ask?: typeof askModel,
+): Promise<OpenReading> {
+  type Waiting = NonNullable<OpenReading["waiting"]>;
+  const { waiting } = await readCall<{
+    waiting: Omit<Waiting, "replies"> & { replies?: Places<boolean> };
+  }>(
+    apiKey,
+    WAITING,
+    {
+      waiting: answerWith({
+        told: numbers,
+        known: number,
+        ...(replies.length && { replies: placesOf("reply", replies, boolean) }),
+      }),
+    },
+    [
+      `One was up ${cards.map(upAt).join(", and ")}.`,
+      ...said,
+      "\nWritten by the worker:",
+      ...listed(replies.map(({ at, text }) => `(${seconds(at)}) ${text}`)),
+    ],
+    spent,
+    ask,
+  );
+  return { waiting: { ...waiting, replies: placesThat(waiting.replies, Boolean) } };
+}
+
 /** Asks only about what there is something to read of. */
 export async function readOpenWork(
   /** Asked for only when there is something to read. */
@@ -344,7 +379,7 @@ export async function readOpenWork(
   ask?: typeof askModel,
 ): Promise<OpenReading> {
   const { standing = [], questions = [], card } = work;
-  const { spoken, requests, cards, searches, notes, written, replies = [] } = facts;
+  const { spoken, requests, cards, searches, notes, written } = facts;
   const said = [
     "\nSpoken on the call:",
     ...listed(
@@ -375,21 +410,7 @@ export async function readOpenWork(
   if (standing.length && spoken.length)
     readings.push(readStanding(key(), work, facts, beside, spent, ask));
   if (standing.some((job) => "card" in job) && cards.length && spoken.length)
-    readings.push(
-      readCall<Pick<OpenReading, "waiting">>(
-        key(),
-        WAITING,
-        { waiting: answerWith({ told: numbers, known: number, replies: numbers }) },
-        [
-          `One was up ${cards.map(upAt).join(", and ")}.`,
-          ...said,
-          "\nWritten by the worker:",
-          ...listed(replies.map(({ at, text }) => `(${seconds(at)}) ${text}`)),
-        ],
-        spent,
-        ask,
-      ),
-    );
+    readings.push(readWaiting(key(), facts, said, spent, ask));
   if (questions.length && spoken.length)
     readings.push(readQuestions(key(), work, facts, beside, spent, ask));
   if (card && cards.length)
