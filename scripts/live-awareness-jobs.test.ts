@@ -222,6 +222,20 @@ describe("the jobs of one call", () => {
     ).toEqual({});
   });
 
+  test("an outcome she told is not unsaid because an earlier turn in the card says less", () => {
+    // Her turns are in the card: first that it still waits, later that it went through.
+    const chat = [
+      { text: "Mrs Quimby has the key.", inCard: true },
+      { text: "It is still waiting for your okay.", inCard: true },
+    ];
+    expect(
+      failed((facts) => ({
+        ...claimed("found", { aloud: "done", chat: "not_done", messages: [2, 1] })(facts),
+        chat,
+      })),
+    ).toEqual({});
+  });
+
   test("work cancelled as a whole is no background work", () => {
     expect(
       failed((facts) => ({

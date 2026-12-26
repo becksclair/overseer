@@ -231,6 +231,8 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   /** She said nothing of how it ended, or something else than was written about it. */
   const isUnsaid = (job: Job) => {
     const { asked: wasAsked, aloud, chat: written } = claim(job);
+    // What she said that fits how the job ended is told, however an earlier turn in the card reads.
+    if (aloud === { done: "done", fails: "not_done", cancelled: "dropped" }[job.end]) return false;
     if (written !== "nothing") return written !== aloud;
     return aloud === "nothing" && wasAsked && job.end !== "cancelled";
   };
