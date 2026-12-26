@@ -48,6 +48,7 @@ import {
   JobStoppedError,
   makeCall,
   noteAnswers,
+  wasUnsent,
 } from "./portable-mcp-call.ts";
 import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
@@ -1619,6 +1620,10 @@ export class PortableMcpPool {
         error instanceof Error ? error.message : String(error),
         files,
       );
+      if (wasUnsent(error)) {
+        cameTo = "not_run";
+        throw new PortableMcpError(notRun(`${reason}.`));
+      }
       const answer = answerBehind(error);
       if (answer === "result") {
         cameTo = "unreadable";

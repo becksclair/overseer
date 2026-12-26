@@ -1729,6 +1729,8 @@ type DispatchStart = {
   background?: LabelledText;
   /** By the call that asked for it. */
   handedOver?: FunctionCall;
+  /** It was to have the tools of a call that no longer has any right to them. */
+  lacksCallTools?: boolean;
   foregroundTools?: {
     /** Whether the owner who delegated this by voice still holds the conversation. */
     ownerHolds?: () => boolean;
@@ -1817,6 +1819,8 @@ function operatorUnreachable(error: unknown): boolean {
 
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
+const CALL_TOOLS_GONE =
+  "It did not begin. It was asked for on a call, and the conversation is no longer held as it was then, so it could not get the tools of that call";
 /** A reply such as "Yes, do that" means nothing without the question it answers, so the question always travels with it. */
 function spokenInstruction({ question, desktopOffer, desktopRecentAction }: VisualQuestion) {
   if (!desktopOffer) return question;
@@ -1869,7 +1873,10 @@ const closingError = () =>
 function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): string {
   if (result.kind === "indeterminate")
     return "Operator dispatch is indeterminate and requires reconciliation";
-  if (Object.values(desktopLookups).some(({ error }) => result.reason === error))
+  if (
+    result.reason === CALL_TOOLS_GONE ||
+    Object.values(desktopLookups).some(({ error }) => result.reason === error)
+  )
     return result.reason;
   return result.reason === NOT_SENT.reason
     ? "The operator could not be reached, so nothing was sent"
@@ -5409,6 +5416,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     noteCutOff(task, "cancel");
     stopHelpers(task);
     saveCancel(task, commandId);
+    service.requestStopped();
     slotOf(task).endTask(task, settle);
   };
 
@@ -5886,6 +5894,43 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
+   * What a request starts with that only the ledger still knows, as after a restart. One from the
+   * owner's call gets what a job keeps that outlives its call, as long as they hold the conversation.
+   * Undefined while they are not there for it.
+   */
+  const startFromRecord = (task: TaskDispatch): DispatchStart | undefined => {
+    const { sessionId, commandId, lane } = task;
+    if (!isPrivateTask(task) || !ledger.delegationForTask(sessionId, task.taskId)) return {};
+    const session = ledger.actionSession(sessionId);
+    if (!session || ledger.ownerRequestEpoch(sessionId, commandId, session.owner) === undefined)
+      return { lacksCallTools: true };
+    const scope = service.daemonToolScopeForDispatch(sessionId, {
+      taskId: task.taskId,
+      dispatchId: commandId,
+    });
+    if (!scope) return;
+    const ownerHolds = () => {
+      const owner = ledger.actionSession(sessionId)?.owner;
+      const generation = ledger.operatorGeneration(sessionId, lane);
+      return (
+        owner !== undefined &&
+        ledger.ownerRequestEpoch(sessionId, commandId, owner) !== undefined &&
+        generation?.threadGeneration === scope.threadGeneration &&
+        generation.contextEpoch === scope.contextEpoch
+      );
+    };
+    return {
+      foregroundTools: {
+        scope,
+        trigger: "read-only",
+        allowVoicePlugins: true,
+        isCurrent: () => false,
+        ownerHolds,
+      },
+    };
+  };
+
+  /**
    * What a held request's turn starts with, or undefined while its owner is not there for it. One
    * typed on a phone or tablet runs while they are away. One typed on the desktop waits for it,
    * because its tools are chosen at the start. A phone call in the same conversation is not its
@@ -5894,7 +5939,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const heldRequest = (task: TaskDispatch): DispatchStart | undefined => {
     if (!task.needsOwner) {
       if (!mayTellThread(task)) return;
-      return startsLater.get(task.commandId)?.() ?? {};
+      return startsLater.get(task.commandId)?.() ?? startFromRecord(task);
     }
     if (
       !ledger.actionSession(task.sessionId)?.deviceId &&
@@ -6847,7 +6892,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const dispatchPending = async (
     pending: TaskDispatch,
-    { background, handedOver, foregroundTools }: DispatchStart = {},
+    { background, handedOver, foregroundTools, lacksCallTools }: DispatchStart = {},
   ) => {
     const claim = () => ledger.claimTaskDispatch(pending.commandId);
     const claimed: ActiveTask | null =
@@ -7160,6 +7205,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               // Its owner left as its turn came. A request that waited goes back to waiting for them.
               unavailable = true;
               result = { ...NOT_SENT, commandId: claimed.commandId };
+            } else if (lacksCallTools && driverOf(operator.target) === "brain") {
+              result = {
+                kind: "rejected",
+                commandId: claimed.commandId,
+                reason: CALL_TOOLS_GONE,
+              };
             } else if (
               currentTrustTier === "external_phone" &&
               driverOf(operator.target) !== "brain"
@@ -7597,10 +7648,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // A task that ended meanwhile completed its actions with it.
     if (!isActive(task)) return;
     const abort = claimed.kind === "abort";
-    if (abort) {
-      holdCancelledReport(task);
-      stopHelpers(task);
-    }
+    if (abort) holdCancelledReport(task);
     const operator = await resolveOperator(task);
     // Nothing overtakes a send on the thread. Check the durable outcome after the last wait,
     // including on a fresh process where the original send's answer is no longer cached.
@@ -7636,6 +7684,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
       }
       if (!confirmed) {
+        stopHelpers(task);
         const reason = "Overseer could not confirm delivery. No interrupt was sent.";
         ledger.transitionOperatorAction(claimed.commandId, "dispatching", "indeterminate", reason);
         append(task, {
@@ -7672,6 +7721,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!isActive(task)) return;
     // She asked for this work to stop, so if it fails anyway that is final rather than retried.
     if (abort) task.retried = true;
+    // The helpers begin nothing new while the stop is under way. If it is refused, the work goes on
+    // and they go on with it, so they are stopped only now.
+    if (abort && result.kind === "indeterminate") stopHelpers(task);
     if (result.kind === "indeterminate") {
       ledger.transitionOperatorAction(
         claimed.commandId,
@@ -12815,6 +12867,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           },
           "cancelled",
         );
+        service.requestStopped();
         endLine(task);
         break;
       }
@@ -13022,7 +13075,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       operator?.durableReceipts;
     if (isRecovered)
       recoverTask(line, task, operator).catch((error: unknown) => options.onError?.(error));
-    else if (task?.state === "pending") void dispatchPending(task);
+    else if (task?.state === "pending")
+      void dispatchPending(task, startFromRecord(task) ?? { lacksCallTools: true });
     // `recoverTask` sees to its own. What belongs to no task that runs is for the work.
     const isLeft = (left: { sessionId: string; taskId: string; state: string }) => {
       const other = lineOf[otherLane(line.lane)].slot.task;
@@ -15824,7 +15878,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         includeTranscriptTail: !externalPhoneSession,
       },
     };
-    const isHeld = comesAfter && !workSlot.free;
+    // What they stopped can still be ending, for example while an approved message goes out.
+    const isEndingStopped =
+      !externalPhoneSession && (!workSlot.task || workSlot.task.cancelledBy !== undefined);
+    const isHeld = !workSlot.free && (comesAfter || isEndingStopped);
     const holder = externalPhoneSession || isHeld ? undefined : heldByApproval(lineOf.work);
     if (holder) {
       const isElsewhere =
@@ -15889,6 +15946,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ].filter((part) => part !== undefined);
     const start = (): DispatchStart => ({
       handedOver: call,
+      lacksCallTools:
+        isHeld &&
+        !!toolContext &&
+        isPrivateConversation(voiceSessionId) &&
+        !isCurrentCall() &&
+        !ownerHolds(),
       background: found.length
         ? {
             text: found.map(({ text }) => text).join("\n"),

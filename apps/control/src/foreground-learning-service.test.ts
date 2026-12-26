@@ -341,6 +341,7 @@ test("Brain reuses a found procedure for the diagnostic, which then counts as un
         },
       }),
       async afterReset() {},
+      async afterStop() {},
     },
   });
   const provider = reviewProvider([

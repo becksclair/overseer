@@ -48,6 +48,16 @@ If it is unclear, or the judge is not sure enough, nothing is stopped. Only a si
 
 **Nothing new begins after a stop.** From the moment it is accepted, no call of the job or its helpers goes out, whatever its permission. The plugin pool asks for that before it reads what a card is to show, and again right before each request to the plugin goes out, also when that one repeats a request after a sign-in was renewed. It reads the recorded state of the task, so it holds after a restart too. A message that is already on its way finishes, and what became of it is recorded and told. A job that only outlives its call goes on, because hanging up is no stop. Built.
 
+**Other actions are cut off.** An action without a card that had begun may have gone through all the same, so the result of the helper names it and says so, also beside an answer that the helper had filed before. One that was still waiting for its sign-in and never went out is not named. Built.
+
+**The operator can refuse a stop.** Then the job goes on, and its helpers go on with it. While the stop is under way they begin nothing. Built.
+
+**A job asked for while the stopped one is still ending waits for it,** and then begins by itself. After a restart it gets the tools that a job keeps when it outlives its call, as long as the owner who asked still holds the conversation. If they do not, it fails and says why. Built.
+
+**Coding jobs.** A stop also interrupts the coding jobs that worked only for stopped requests, once the operator has accepted it (`isStoppedWithRequest`). Nothing is deleted: the thread in T3 Code stays, with its branch and what was done so far. The owner is told once that the job was stopped and can be taken up again. It goes on if another request that was not stopped has worked with it, or if the owner has written in its thread themselves. If it ends by itself first, that is what is told, also if T3 never confirmed that it had its task. If T3 cannot be reached, the regular sweep of the coding jobs makes up for it, also after a restart. Each try looks again right before the request goes out, and only for the run that the stop was for: T3 stops whatever runs at that time. Built.
+
+**A stopped coding job can go on.** Kate can write to it again, and it takes up its work in the same thread. While T3 is still stopping it, she is told to wait for that. An instruction that was written before a stop, and still waited for a judgment, a card or its turn, is not sent afterwards, because it would revive the job. Its card goes away, and she is told why. If T3 never confirmed the task and the thread has had no run, she is told to start a new job instead. Each stop has an ID of its own (`stop_id`), because T3 carries out a repeated one only once. Built.
+
 **Neither lane may instruct, interrupt or close a helper of the other.** `list_agents` and `read_agent` show them, and every other tool says that they belong to the other thread. Only the owner's Cancel reaches across. Built.
 
 ## What else depends on the single slot
