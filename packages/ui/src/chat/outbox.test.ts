@@ -319,6 +319,23 @@ test("a refused message is handed back, and the next one still goes", async () =
   expect(phone.settled).toEqual(["Too much: Refused", "Fine"]);
 });
 
+test("a request that is sent again is on its way until it is settled, also after a restart", async () => {
+  const store = memory();
+  const texts = new Texts();
+  const { phone, outbox } = await started(store, texts);
+  phone.isConnected = false;
+  outbox.sendAgain("task-before", "Order the kettle");
+  outbox.sendAgain("task-before", "Order the kettle");
+  expect([...outbox.repeating()]).toEqual(["task-before"]);
+  await Bun.sleep(100);
+
+  const next = await started(store, texts.asOfNow());
+  expect([...next.outbox.repeating()]).toEqual(["task-before"]);
+  await Bun.sleep(1_000);
+  expect(next.phone.settled).toEqual(["Order the kettle"]);
+  expect([...next.outbox.repeating()]).toEqual([]);
+});
+
 test("what was not sent is still there after the app was closed, until the device is signed out", async () => {
   const before = await started();
   before.phone.isConnected = false;
@@ -714,6 +731,9 @@ function fakeDatabase() {
     /** Storing fails, and the transaction never ends, as in WebKit. */
     refusesWrites: false,
     abortsWrites: false,
+    aborted: 0,
+    commitsAfterError: false,
+    abortThrows: false,
     /** Storing fails at once, before there is a request, after so many records. */
     throwsAfter: Infinity,
     /** A transaction ends, and nobody is told. */
@@ -751,6 +771,8 @@ function fakeDatabase() {
             throw new DOMException("No copy", "DataCloneError");
           if (database.refusesWrites) return end(request(undefined, new Error("Cannot store it")));
           next.set(`${owner}/${position}`, message);
+          if (database.abortThrows) throw new Error("Write already committing");
+          if (database.commitsAfterError) tell(transaction, "error");
           return end(request(position));
         },
       };
@@ -758,7 +780,9 @@ function fakeDatabase() {
         error: null,
         objectStore: () => store,
         abort() {
+          if (database.abortThrows) throw new DOMException("Committing", "InvalidStateError");
           isOver = true;
+          database.aborted++;
           tell(transaction, "abort");
         },
       });
@@ -809,7 +833,7 @@ test("a message that cannot be stored stays with its file, and stops nobody else
   phone.isConnected = false;
   database.refusesWrites = false;
   outbox.add("And after it", []);
-  await Bun.sleep(100);
+  await until(() => database.kept.size, "write after the unanswered transaction");
   expect(Array.from(database.kept.values())).toMatchObject([{ text: "And after it" }]);
   outbox.clear();
   await Bun.sleep(100);
@@ -908,6 +932,73 @@ test("an aborted write cannot bring back a cancellation when neither store works
   await outbox.flush();
   expect(phone.sent).toEqual([]);
 });
+
+for (const fault of ["abortThrows", "commitsAfterError"] as const) {
+  test(`cancellation waits for a replacement write when a transaction commits despite ${fault}`, async () => {
+    using database = fakeDatabase();
+    const store = deviceUnsentStore();
+    const { phone, outbox, texts, waiting } = await started(store);
+    phone.isConnected = false;
+    texts.isFull = true;
+    database[fault] = true;
+    const { taskId } = outbox.add("Book a boat", []);
+    await until(() => database.kept.size, "write committed");
+    database[fault] = false;
+    database.abortsWrites = true;
+    const cancelled = outbox.cancel(taskId);
+    expect(waiting()).toEqual(["Book a boat: cancelling"]);
+    await until(() => database.aborted > 0 && database.open === 0, "replacement write aborted");
+    expect(waiting()).toEqual(["Book a boat: cancelling"]);
+    expect(database.kept.get(`${OWNER}/0`)?.taskId).toBe(taskId);
+    database.abortsWrites = false;
+    expect(await cancelled).toBe(true);
+    const restarted = await started(store, texts);
+    await restarted.outbox.flush();
+    expect(restarted.phone.sent).toEqual([]);
+  });
+}
+
+test("a store can reject after committing without reporting a transaction outcome", async () => {
+  const store = memory();
+  const write = store.save;
+  const { outbox, texts, phone, waiting } = await started(store);
+  phone.isConnected = false;
+  texts.isFull = true;
+  store.save = async (owner, messages) => {
+    if (messages.length) await write(owner, messages);
+    throw new Error("Connection lost");
+  };
+  const { taskId } = outbox.add("Reserve a table", []);
+  await until(() => phone.warnings.length, "write failed after committing");
+  const cancelled = outbox.cancel(taskId);
+  expect(waiting()).toEqual(["Reserve a table: cancelling"]);
+  expect(store.left()).toEqual(["Reserve a table"]);
+  store.save = write;
+  expect(await cancelled).toBe(true);
+  expect(store.left()).toEqual([]);
+});
+
+for (const references of [false, true]) {
+  test(`missing files survive a restart and an aborted save (draft references: ${references})`, async () => {
+    using database = fakeDatabase();
+    const store = deviceUnsentStore();
+    const before = await started(store, new Texts(), references);
+    before.phone.isConnected = false;
+    const gone = new File(["x"], "route.txt");
+    spyOn(gone, "arrayBuffer").mockRejectedValue(new Error("Moved"));
+    before.outbox.add("Compare", [new File(["y"], "map.txt"), gone]);
+    const draft = references ? before.texts.asOfNow() : new Texts();
+    await until(() => database.kept.size, "partial save");
+    database.abortsWrites = true;
+    const after = setup(store, draft, references);
+    after.phone.isConnected = false;
+    await after.start();
+    const warning = { isLosingFiles: true, unstoredFiles: ["route.txt"] };
+    expect(after.outbox.waiting()[0]).toMatchObject(warning);
+    await until(() => database.aborted > 0 && database.open === 0, "write aborted");
+    expect(after.outbox.waiting()[0]).toMatchObject(warning);
+  });
+}
 
 test("a failed command save leaves the earlier file on the device", async () => {
   using database = fakeDatabase();

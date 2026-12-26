@@ -102,6 +102,18 @@ export const IS_FINISHED = (database: Database, sessionId: string, callId: strin
     ? `EXISTS (SELECT 1 FROM call_records WHERE voice_session_id = ${sessionId}
         AND call_id = ${callId} AND brief_due < ${BRIEF_STARTS})`
     : "FALSE";
+/** After a Reset nothing from before it is told. Safe before the table exists. */
+export function clearUnheard(database: Database, sessionId: string): void {
+  const exists = database
+    .query("SELECT 1 FROM pragma_table_info('call_records') WHERE name = 'unheard'")
+    .get();
+  if (exists)
+    database
+      .query(
+        "UPDATE call_records SET unheard = '{}' WHERE voice_session_id = ? AND unheard IS NOT NULL",
+      )
+      .run(sessionId);
+}
 
 /** A call that recovered has a leg for each connection. One from before logical calls has only itself. */
 const CALL_ID = (leg: string) => `COALESCE(${leg}.logical_call_id, ${leg}.provider_session_id)`;
@@ -273,15 +285,6 @@ export class CallRecords {
     this.#database
       .query("UPDATE call_records SET unheard = NULL WHERE voice_session_id = ? AND call_id = ?")
       .run(sessionId, callId);
-  }
-
-  /** After a Reset nothing from before it is told. */
-  clearUnheard(sessionId: string) {
-    this.#database
-      .query(
-        "UPDATE call_records SET unheard = '{}' WHERE voice_session_id = ? AND unheard IS NOT NULL",
-      )
-      .run(sessionId);
   }
 
   /**

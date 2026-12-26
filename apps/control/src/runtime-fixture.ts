@@ -28,7 +28,7 @@ import {
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
-import type { HeardState, FactReach } from "@overseer/provider-openai";
+import type { FactReach, HeardState, StillUnheard } from "@overseer/provider-openai";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 
@@ -488,8 +488,17 @@ export class FakeOpenAiRealtime {
     request?: string;
     isPending?: () => boolean;
   }> = [];
+  /** What the device of the call gives her itself. */
+  readonly late: StillUnheard["answers"][number][] = [];
+  followLateResult(_call: object, result: (typeof this.late)[number]) {
+    this.late.push(result);
+  }
   /** By output, what learns whether the owner has heard it. */
   readonly heard: (Heard | undefined)[] = [];
+  /** Nothing from before a Reset is open any more, and whoever keeps it learns that. */
+  forgetConversation(_voiceSessionId: string) {
+    for (const learns of this.heard) learns?.(["settled"]);
+  }
   connected = true;
   closed = false;
   providerSessionId = "rtc_voice_1";

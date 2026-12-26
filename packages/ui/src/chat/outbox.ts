@@ -19,6 +19,8 @@ export type UnsentMessage = MessageIds & {
   lostFiles?: string[];
   /** The only leg that may get it, because it changes something that came from there. */
   sessionId?: string;
+  /** The failed request that this one sends again. The daemon has its files. */
+  repeats?: string;
   /**
    * The command it was sent with. It can have arrived although nobody said so, and the daemon
    * confirms exactly this one.
@@ -234,7 +236,7 @@ export function createOutbox(options: {
     } else {
       for (const taskId of saved.keys()) {
         if (!stored.has(taskId)) failedWrites.add(taskId);
-        if (result.error instanceof UnansweredWrite) uncertain.add(taskId);
+        if (!(result.error instanceof NotStored)) uncertain.add(taskId);
       }
       clearTimeout(again);
       again = setTimeout(() => void save(), retryAfter(++failures));
@@ -382,6 +384,7 @@ export function createOutbox(options: {
   /** Puts what storage has before what is new. What both have is the same message. */
   function merge(before: readonly UnsentMessage[]) {
     const known = new Map(messages.map((message) => [message.taskId, message]));
+    missingFiles = omittedFiles(before);
     stored = new Map(before.map(({ taskId, command }) => [taskId, command]));
     const older = before
       .filter(({ taskId }) => !dropped.has(taskId))
@@ -479,8 +482,12 @@ export function createOutbox(options: {
       return before;
     },
     /** With a `sessionId` no other leg may get it. `ids` are those that its draft had. */
-    add(text: string, files: File[], { sessionId, ids = newMessageIds() }: AddOptions = {}) {
-      const message: UnsentMessage = { ...ids, text, files, sessionId };
+    add(
+      text: string,
+      files: File[],
+      { sessionId, repeats, ids = newMessageIds() }: AddOptions = {},
+    ) {
+      const message: UnsentMessage = { ...ids, text, files, sessionId, repeats };
       messages.push(message);
       // First of all, so that nothing is lost and nothing has another ID later.
       keep();
@@ -488,6 +495,14 @@ export function createOutbox(options: {
       void flush();
       changed();
       return message;
+    },
+    /**
+     * Sends a failed request again, never twice at once, also before its button is gone. The daemon
+     * has its files.
+     */
+    sendAgain(taskId: string, text: string) {
+      if (!messages.some(({ repeats }) => repeats === taskId))
+        this.add(text, [], { repeats: taskId });
     },
     /** Sends what can go now. */
     flush,
@@ -523,6 +538,8 @@ export function createOutbox(options: {
     unstored,
     /** Nothing waits, and nothing is on its way. */
     isEmpty: () => messages.length === 0,
+    /** The failed requests that are on their way to be sent again. */
+    repeating: (): ReadonlySet<string> => new Set(messages.flatMap(({ repeats }) => repeats ?? [])),
     waiting: (): HeldTask[] =>
       messages
         .filter((message) => waited.has(message) && !arrived(message))
@@ -532,23 +549,33 @@ export function createOutbox(options: {
           isEnding: cancelled.has(message),
           // The draft has at most their names or references.
           isLosingFiles:
-            message.files.length > 0 &&
-            (missingFiles.has(message.taskId) || readFailed || failedWrites.has(message.taskId)),
+            missingFiles.has(message.taskId) ||
+            (message.files.length > 0 && (readFailed || failedWrites.has(message.taskId))),
           unstoredFiles: missingFiles.get(message.taskId),
         })),
   };
 }
-type AddOptions = { sessionId?: string; ids?: MessageIds };
+type AddOptions = { sessionId?: string; repeats?: string; ids?: MessageIds };
 
 /** The storage has failed if it does not answer for so long. */
 const ANSWER_MS = 5_000;
-class UnansweredWrite extends Error {}
-async function inTime<T>(work: Promise<T>, writing?: () => boolean): Promise<T> {
+class NotStored extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : "The storage failed", { cause });
+  }
+}
+function omittedFiles(messages: readonly { taskId: string; lostFiles?: string[] }[]) {
+  const missing = new Map<string, string[]>();
+  for (const { taskId, lostFiles } of messages) {
+    if (lostFiles?.length) missing.set(taskId, lostFiles);
+  }
+  return missing;
+}
+async function inTime<T>(work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      const Failure = writing?.() ? UnansweredWrite : Error;
-      reject(new Failure("The storage does not answer"));
+      reject(new Error("The storage does not answer"));
     }, ANSWER_MS);
   });
   try {
@@ -566,36 +593,56 @@ async function run<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) =>
   const { promise, resolve, reject } = Promise.withResolvers<T>();
   let isOver = false;
   let database: IDBDatabase | undefined;
-  let writing = false;
-  const opening = indexedDB.open("overseer-unsent", 1);
-  opening.addEventListener("upgradeneeded", () => opening.result.createObjectStore("unsent"));
-  opening.addEventListener("error", () => reject(opening.error));
-  opening.addEventListener("success", () => {
-    database = opening.result;
-    if (isOver) return database.close();
-    let transaction: IDBTransaction | undefined;
-    try {
-      transaction = database.transaction("unsent", mode);
-      writing = mode === "readwrite";
-      const request = work(transaction.objectStore("unsent"));
-      request.addEventListener("error", () => reject(request.error));
-      transaction.addEventListener("complete", () => resolve(request.result));
-      for (const failed of ["error", "abort"])
-        transaction.addEventListener(failed, () =>
-          // An error of any request comes here, before the transaction has one itself.
-          reject(transaction!.error ?? new Error("The storage failed")),
-        );
-    } catch (error) {
-      reject(error);
-      // What the work did before it failed would be stored otherwise.
-      transaction?.abort();
-    }
-  });
+  let transaction: IDBTransaction | undefined;
+  function close() {
+    database?.close();
+    database = undefined;
+  }
   try {
-    return await inTime(promise, () => writing);
+    const opening = indexedDB.open("overseer-unsent", 1);
+    opening.addEventListener("upgradeneeded", () => opening.result.createObjectStore("unsent"));
+    opening.addEventListener("error", () => reject(opening.error));
+    opening.addEventListener("success", () => {
+      database = opening.result;
+      if (isOver) return close();
+      let failure: unknown;
+      try {
+        const current = database.transaction("unsent", mode);
+        transaction = current;
+        let request: IDBRequest<T>;
+        current.addEventListener("abort", () => reject(new NotStored(failure ?? current.error)));
+        current.addEventListener("complete", () => {
+          if (failure) reject(failure);
+          else resolve(request.result);
+        });
+        // An error may precede an abort, a commit, or no further event at all.
+        current.addEventListener("error", () => {
+          failure ??= current.error ?? new Error("The storage failed");
+          close();
+        });
+        request = work(current.objectStore("unsent"));
+        request.addEventListener("error", () => {
+          failure = request.error;
+          close();
+        });
+      } catch (error) {
+        if (!transaction) return reject(error);
+        failure = error;
+        try {
+          transaction.abort();
+        } catch {
+          // It may already be committing.
+          reject(error);
+        }
+      }
+    });
+    return await inTime(promise);
+  } catch (error) {
+    if (!transaction) throw new NotStored(error);
+    throw error;
   } finally {
     isOver = true;
-    database?.close();
+    close();
   }
 }
 
@@ -659,18 +706,16 @@ export function deviceUnsentStore(): UnsentStore {
       // As they are now. A transaction ends while anything else is awaited, so the files come first.
       const copy = Promise.all(messages.map(storedForm));
       return inOrder(async () => {
-        const stored = await inTime(copy);
+        const stored = await inTime(copy).catch((error: unknown) => {
+          throw new NotStored(error);
+        });
         await run("readwrite", (store) => {
           if (began !== life) throw new Error("All was removed meanwhile");
           const cleared = store.clear();
           stored.forEach((message, position) => store.put(message, [owner, position]));
           return cleared;
         });
-        const missing = new Map<string, string[]>();
-        for (const { taskId, lostFiles } of stored) {
-          if (lostFiles?.length) missing.set(taskId, lostFiles);
-        }
-        return missing;
+        return omittedFiles(stored);
       });
     },
     clear() {

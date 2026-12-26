@@ -34,18 +34,9 @@ export function createWaitingMessages(
     if (isLosingFiles) {
       const note = document.createElement("span");
       note.className = "waiting-messages__note";
-      const spanish = navigator.language.split("-")[0] === "es";
       const names = unstoredFiles?.join(", ");
-      const warning = spanish
-        ? names
-          ? `No se pudo guardar: ${names}.`
-          : "No se pudieron guardar los archivos."
-        : names
-          ? `Could not store: ${names}.`
-          : "Its files could not be stored.";
-      note.textContent = spanish
-        ? `${warning} Mantén la aplicación abierta hasta que se envíe el mensaje.`
-        : `${warning} Keep the app open until it is sent.`;
+      const warning = names ? `Could not store ${names}.` : "Its files could not be stored.";
+      note.textContent = `${warning} Keep the app open until it is sent.`;
       item.append(note);
     }
     return item;

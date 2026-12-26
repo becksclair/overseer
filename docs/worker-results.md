@@ -94,8 +94,11 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   (`done-so-far.ts`), so a refusal or a lookup gives none. A later change to the same thing replaces
   its note. A call that starts while the request goes on gets the notes too, but not after a restart
   of the daemon. The result of the request can name the same again. The note says so, and that it is
-  no news to an owner who has it from her. Something typed that is private is not noted, nor is a
-  secret on another device. What waits for a card is told with that card instead.
+  no news to an owner who has it from her. A note goes out only while the records still say the same,
+  as the owner can have changed the thing in the app. Something typed that is private is not noted,
+  nor is a secret on another device. If an earlier note was about the same thing, one that names
+  nothing takes its place. A change of a standing rule is always noted on a call that has the rules,
+  which is given each change of them anyway. What waits for a card is told with that card instead.
 - **Asked for on another device.** If such a request ends during a call, typed or said on a call that
   is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
   It is only for her to know, and corrects what the call had as still open. Of something private she
@@ -158,12 +161,16 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     pause that ends each of their turns while such a part is open, and changes nothing if they stay.
     Thanks and a goodbye sound as if they needed nothing more. So these words either surely settle a
     result or count for nothing. The cue goes out with the verdict, since her goodbye follows at once,
-    but not once their voice is heard again. If she has begun it by then, she is not interrupted, and
-    what is open is left to the chat.
+    or as soon as their voice has stopped if the verdict was faster. If she has begun her goodbye by
+    then, she is not interrupted, and what is open is left to the chat.
   - That something small they asked for was done, such as a reminder set, is owed to them as well. It
     has the same notes and the same cue in her reply. No silence is broken for it alone, and with
     others it comes ahead of them. A courtesy, or something small that nobody asked for, is noted once
     and then left to her.
+  - What is open goes with the call over a restart of the daemon. The ledger keeps only IDs and states
+    of it, and a Reset or the end of the call takes them, also of one that hangs up while it has no
+    connection. A late result, which the device gives her itself, is followed as open from the moment
+    the device has taken it.
   - A note that the operator left for her (`notesToHer`) is a part of its own. She reads that it is
     still hers to deal with, not that the owner has not heard it. It is never given to her to say.
   - If a result shows that something she said is wrong, she reads all that she had said in that turn
