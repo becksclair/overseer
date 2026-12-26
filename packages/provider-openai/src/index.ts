@@ -4019,24 +4019,43 @@ export class OpenAiLiveGateway {
    */
   private judgeInTurn(call: ActiveCall): void {
     const turn = call.open.user;
-    if (!turn || call.open.assistant || call.unheardJudgedIn === turn) return;
-    const answers = this.openAnswers(call, turn.startMs);
+    if (!turn || call.open.assistant) return;
+    this.noteUnreminded(call, turn);
+    if (call.unheardJudgedIn === turn) return;
+    const answers = this.openAnswers(call, turn.startMs, "turn");
     if (!answers.length || !this.mayJudgeHeard(call)) return;
     call.unheardJudgedIn = turn;
     void this.judgeUnheard(call, answers, "turn").then((judged) => {
-      const isInTime =
-        call.open.user === turn &&
-        !call.open.assistant &&
-        // Anything added now would cancel what she is about to acknowledge.
-        (call.ackDueUntil ?? 0) <= Date.now() &&
-        this.mayJudgeHeard(call);
-      if (isInTime) this.tellUnheard(call, judged, "thinking");
+      if (this.mayNoteIn(call, turn)) this.tellUnheard(call, judged, "thinking");
     });
   }
 
+  /** They are still speaking, and she can read something before she answers. */
+  private mayNoteIn(call: ActiveCall, turn: OpenTurn): boolean {
+    return (
+      call.open.user === turn &&
+      !call.open.assistant &&
+      // Anything added now would cancel what she is about to acknowledge.
+      (call.ackDueUntil ?? 0) <= Date.now() &&
+      this.mayJudgeHeard(call)
+    );
+  }
+
+  /**
+   * No judge can tell any more whether she has told these, and she was never reminded of them. She
+   * may know it herself, so she reads that once, and nothing presses her to say it.
+   */
+  private noteUnreminded(call: ActiveCall, turn: OpenTurn): void {
+    const answers = call.unheard.unreminded(judgedTurns(call).length);
+    if (!answers.length || !this.mayNoteIn(call, turn)) return;
+    const { maybeNotHeard } = openAiPrompts(call.locale).functionOutput;
+    if (this.noteAnswers(call, "thinking", answers, maybeNotHeard))
+      for (const answer of answers) call.unheard.letGo(answer);
+  }
+
   /** Those from before `ms` of which the judge can still read whether they were told. */
-  private openAnswers(call: ActiveCall, ms: number): UnheardAnswer[] {
-    return call.unheard.before(ms, judgedTurns(call).length);
+  private openAnswers(call: ActiveCall, ms: number, at: "turn" | "silence"): UnheardAnswer[] {
+    return call.unheard.before(ms, judgedTurns(call).length, at);
   }
 
   /**
@@ -4047,7 +4066,7 @@ export class OpenAiLiveGateway {
   private awaitSilence(call: ActiveCall): void {
     clearTimeout(call.unheardTimer);
     call.unheardTimer = undefined;
-    const waiting = () => this.openAnswers(call, Infinity).filter(({ isRaised }) => !isRaised);
+    const waiting = () => this.openAnswers(call, Infinity, "silence");
     if (!waiting().length || !this.mayJudgeHeard(call)) return;
     const { unheardQuietMs } = this.timing;
     // Her words are transcribed before they have been heard to the end.
@@ -4085,8 +4104,8 @@ export class OpenAiLiveGateway {
     const awaited = those("awaited");
     if (!awaited.length || !this.noteAnswers(call, kind, awaited, notHeardYet)) return;
     for (const answer of awaited) {
-      answer.notes = (answer.notes ?? 0) + 1;
       if (kind === "commentary") answer.isRaised = true;
+      else answer.notes = (answer.notes ?? 0) + 1;
     }
   }
 

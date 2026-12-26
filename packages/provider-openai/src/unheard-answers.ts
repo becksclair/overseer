@@ -13,9 +13,10 @@ export type KeptResult = {
 
 /**
  * How often she reads that an answer is open before it is hers to say or not. A verdict that is
- * wrong each time would otherwise press her to repeat herself at every turn.
+ * wrong each time would otherwise press her to repeat herself at every turn. Whether she has told
+ * one that is kept out is harder to judge, and each note invites her to read a password out again.
  */
-const MAX_NOTES = 3;
+const maxNotes = ({ sources }: UnheardAnswer) => (sources === "kept-out" ? 1 : 3);
 
 /** An answer that was sent to be said and that, as far as is known, the owner has not heard. */
 export type UnheardAnswer = {
@@ -28,7 +29,7 @@ export type UnheardAnswer = {
   result?: KeptResult;
   /** Where Live put it on the session clock. Without that it has not reached her yet. */
   atMs?: number;
-  /** How many turns have ended since then. */
+  /** How many turns have ended since then. Endless once she may have told it out of sight. */
   turns?: number;
   /** She has read all of it in a note that says so. */
   isNoted?: true;
@@ -43,8 +44,8 @@ export type UnheardAnswer = {
 };
 
 /** Characters of a result that tell what it is about, from its start and its end. */
-const JUDGED_START = 500;
-const JUDGED_END = 250;
+const JUDGED_START = 1_400;
+const JUDGED_END = 600;
 
 const shortened = (text: string) =>
   text.length > JUDGED_START + JUDGED_END
@@ -67,6 +68,11 @@ export function forJudge({
 
 /** It was a question that has been answered, on a card or by voice. */
 const isAnswered = ({ isPending }: UnheardAnswer) => isPending?.() === false;
+
+/** She has read or been told that it is open, or it needs no word. */
+const isReminded = (answer: UnheardAnswer) =>
+  Boolean(answer.notes || answer.isRaised || answer.isLeftToHer || answer.isPassing) ||
+  isAnswered(answer);
 
 /** Whether she spoke from `fromMs` to `toMs` with none of their words over hers: they heard that. */
 function saidInAGap(heard: readonly Utterance[], fromMs: number, toMs: number) {
@@ -119,14 +125,28 @@ export class UnheardAnswers {
   /**
    * `count` turns have ended at `endMs`, and `visible` of the last ones can be read again. An answer
    * is let go once some that came after it cannot be: she may have told it there. It is not known to
-   * be heard either. So is one that Live never placed.
+   * be heard either, so one of which she was never reminded stays for `unreminded`. The same goes for
+   * one that Live never placed.
    */
   followed(endMs: number, count: number, visible: number): void {
     for (const [id, answer] of this.#answers) {
       if (answer.atMs !== undefined && answer.atMs >= endMs) continue;
       answer.turns = (answer.turns ?? 0) + count;
-      if (answer.turns > visible) this.#answers.delete(id);
+      if (answer.turns <= visible) continue;
+      if (isReminded(answer)) this.#answers.delete(id);
+      else answer.turns = Infinity;
     }
+  }
+
+  /** Those that are to be let go and of which she was never reminded. */
+  unreminded(visible: number): UnheardAnswer[] {
+    return [...this.#answers.values()].filter(
+      (answer) => (answer.turns ?? 0) > visible && !isReminded(answer),
+    );
+  }
+
+  letGo(answer: UnheardAnswer): void {
+    for (const [id, other] of this.#answers) if (other === answer) this.#answers.delete(id);
   }
 
   /**
@@ -153,15 +173,18 @@ export class UnheardAnswers {
 
   /**
    * Those that reached her before `ms`, that somebody may be waiting for, and since which every turn
-   * is among the `visible` last ones.
+   * is among the `visible` last ones. A silence is broken once for each, and never for one that is
+   * kept out: nobody should hear a password read out into a quiet room.
    */
-  before(ms: number, visible: number): UnheardAnswer[] {
+  before(ms: number, visible: number, at: "turn" | "silence"): UnheardAnswer[] {
     return [...this.#answers.values()].filter(
       (answer) =>
         answer.atMs !== undefined &&
         answer.atMs < ms &&
         (answer.turns ?? 0) <= visible &&
-        (answer.notes ?? 0) < MAX_NOTES &&
+        (at === "turn"
+          ? (answer.notes ?? 0) < maxNotes(answer)
+          : !answer.isRaised && answer.sources !== "kept-out") &&
         !answer.isLeftToHer &&
         !answer.isPassing &&
         !isAnswered(answer),
@@ -176,7 +199,7 @@ export class UnheardAnswers {
   /** They have heard it, or need no word of it. */
   settle(answer: UnheardAnswer): void {
     if (answer.result) answer.result.isUnheard = false;
-    for (const [id, other] of this.#answers) if (other === answer) this.#answers.delete(id);
+    this.letGo(answer);
   }
 
   clear(): void {

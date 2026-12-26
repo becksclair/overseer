@@ -31,7 +31,7 @@ const talk = (...lines: string[]): Said[] =>
 const told = (text: string) => ({ text, stands: "told" as const });
 const minor = (text: string) => ({ text, stands: "minor" as const });
 const awaited = (text: string) => ({ text, stands: "awaited" as const });
-const filler = (text: string) => `${text} `.repeat(14);
+const filler = (text: string, times = 14) => `${text} `.repeat(times);
 
 const tuning: Omit<HeardCase, "group">[] = [
   {
@@ -677,7 +677,7 @@ const tuning: Omit<HeardCase, "group">[] = [
     ),
     results: [
       told(
-        `The council writes about the new parking zones. ${filler("The zones are listed street by street with their hours and fees.")}To do: send back form P2 by 9 March.`,
+        `The council writes about the new parking zones. ${filler("The zones are listed street by street with their hours and fees.", 40)}To do: send back form P2 by 9 March.`,
       ),
     ],
   },
