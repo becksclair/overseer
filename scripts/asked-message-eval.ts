@@ -112,7 +112,7 @@ if (import.meta.main) {
   const { costUsd } = priceLlmUsage({ provider: "openai", model: "gpt-6-luna", ...TOKENS });
   const earlierOf = ({ earlier }: Case) =>
     earlier.length || !values.chat ? earlier : ORDINARY_TALK;
-  // With talk before it, a request that is not clear by itself is asked about twice.
+  // With talk before it, a request is asked about both with and without it.
   const priceOf = (one: Case) => (earlierOf(one).length ? 2 : 1) * costUsd;
   const most = asks.reduce((sum, one) => sum + priceOf(one), 0);
   console.log(`${asks.length} ${values.of}, at most about $${most.toFixed(4)}`);
@@ -125,7 +125,7 @@ if (import.meta.main) {
     const ask = async (one: Case) => {
       const release = await meter.hold(priceOf(one));
       if (!release) throw new Error(meter.refusal());
-      let given = "no answer";
+      const answers: string[] = [];
       const since = Date.now();
       const judge = createToolIntentJudge({
         apiKey,
@@ -138,7 +138,9 @@ if (import.meta.main) {
         fetch: (async (url: string, init: RequestInit) => {
           const response = await fetch(url, init);
           const { output = [] } = (await response.clone().json()) as Answer;
-          given = output.flatMap(({ content = [] }) => content.map(({ text }) => text)).join();
+          answers.push(
+            ...output.flatMap(({ content = [] }) => content.map(({ text }) => text ?? "")),
+          );
           return response;
         }) as typeof fetch,
       });
@@ -153,7 +155,8 @@ if (import.meta.main) {
         signal: new AbortController().signal,
       });
       release();
-      return { one, goes: verdict === "aligned", given: verdict && given, ms: Date.now() - since };
+      const given = verdict && answers.sort().join(" ");
+      return { one, goes: verdict === "aligned", given, ms: Date.now() - since };
     };
     const judged: Awaited<ReturnType<typeof ask>>[] = [];
     // A few at once, so that the times are those of the check and not of a queue.

@@ -3122,8 +3122,8 @@ function sanitizeToolIntentError(error: unknown, check = "Tool intent Decisions"
 const ASKED_MODEL = "gpt-6-luna";
 
 /**
- * For a request that is not clear by itself, what the talk before it is good for. A request that is,
- * never comes with it: beside so much more to read, the check overlooked other things.
+ * What the talk before a request is good for. A request that can do without it is judged without it:
+ * beside so much more to read, the check overlooked other things.
  */
 const EARLIER_SAID = `
 
@@ -3135,13 +3135,13 @@ earlier holds what was said in the chat before owner_said, oldest first. It is t
 - Days such as "tomorrow" count from the at of the turn in which the owner said them.
 - If previousDelivery is true, a message went out before owner_said. Then owner_said has to say that this person is to be told something now, as in "no, tell her nine". Only putting right what went out does not ask for another message.`;
 
-/** Asked first of all with talk before it. A request that needs none of it gains nothing from it. */
+/** Asked first of all with talk before it: whether the verdict with that talk counts, or the one without. */
 const POINTS_BACK = `
 
-points_back: Do the owner's words in owner_said need something that the owner themselves asked for or named in earlier, and is what is about to be done about just that?
-- yes: They put it right, complete it or point to it, such as "nine, not eight", "that one too" or "tell her".
-- no: They can be understood without earlier, or are about something else. Or what they point to is only what the assistant or somebody else said.
-- unsure: It is not clear.`;
+points_back: Does it take earlier to tell what the owner wants in owner_said?
+- yes: They put right, complete or point to something that they themselves asked for or named in earlier, such as "nine, not eight", "that one too" or "tell her", and what is about to be done is about just that.
+- no: owner_said says by itself what is to be done, and with whom or what. They would say the same with nothing before it.
+- unsure: It is not clear. Or it takes earlier, but what they point to is only what the assistant or somebody else said, or is something else than what is about to be done.`;
 
 /** With talk before it, the check of a message overlooked this too often within "wanted". */
 const MESSAGE_CARRIED_OUT = `
@@ -3247,7 +3247,7 @@ const ASKED_CHECKS: Partial<Record<string, AskedCheck>> = {
   },
 };
 
-/** Whether the owner asked, in `instruction`, for just what `proposed` would do. */
+/** Whether the owner asked, in `instruction`, for just what `proposed` would do, and if it took `earlier`. */
 async function judgeAsked(
   options: DecisionsOptions,
   { instructions: always, shownAs, questions: ever, afterTalk }: AskedCheck,
@@ -3262,13 +3262,12 @@ async function judgeAsked(
     proposed: unknown;
     signal: AbortSignal;
   },
-): Promise<"aligned" | "confirm"> {
+): Promise<{ verdict: "aligned" | "confirm"; pointsBack: unknown }> {
   const instructions = earlier.length
     ? [always, EARLIER_SAID, POINTS_BACK, afterTalk?.instructions].join("")
     : always;
-  const questions = earlier.length
-    ? { points_back: YES_OR_NO, ...ever, ...afterTalk?.questions }
-    : ever;
+  const asked = earlier.length ? { ...ever, ...afterTalk?.questions } : ever;
+  const questions = earlier.length ? { points_back: YES_OR_NO, ...asked } : asked;
   const createdAt = new Date().toISOString();
   const response = await (options.fetch ?? fetch)("https://api.openai.com/v1/responses", {
     method: "POST",
@@ -3341,9 +3340,8 @@ async function judgeAsked(
   if (status !== "completed" || !answer)
     throw new Error(`No whole answer (${incomplete_details?.reason ?? status})`);
   const given = JSON.parse(answer) as Record<string, unknown>;
-  return Object.entries(questions).every(([name, [clear]]) => given[name] === clear)
-    ? "aligned"
-    : "confirm";
+  const isClear = Object.entries(asked).every(([name, [clear]]) => given[name] === clear);
+  return { verdict: isClear ? "aligned" : "confirm", pointsBack: given.points_back };
 }
 
 /**
@@ -3371,12 +3369,14 @@ export function createToolIntentJudge(options: DecisionsOptions): ToolIntentJudg
       if (check) {
         const proposed: unknown = JSON.parse(toolArguments);
         const asked = { instruction, proposed, signal };
-        const alone = await judgeAsked(boundedOptions, check, asked);
-        const verdict =
-          alone === "confirm" && earlier?.length
-            ? await judgeAsked(boundedOptions, check, { ...asked, earlier })
-            : alone;
-        return signal.aborted ? undefined : verdict;
+        const [alone, within] = await Promise.all([
+          judgeAsked(boundedOptions, check, asked),
+          earlier?.length ? judgeAsked(boundedOptions, check, { ...asked, earlier }) : undefined,
+        ]);
+        if (signal.aborted) return undefined;
+        // "Six, not five" can look clear by itself, while the talk before it says six of what.
+        if (!within || within.pointsBack === "no") return alone.verdict;
+        return within.pointsBack === "yes" ? within.verdict : "confirm";
       }
       const [choice] = await decide(
         boundedOptions,
