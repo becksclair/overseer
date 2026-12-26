@@ -350,6 +350,37 @@ test.skipIf(!canWall)(
   120_000,
 );
 
+test.skipIf(!canWall)(
+  "a daemon behind the wall is given what a lab needs to have its memory saved, and no other",
+  async () => {
+    const folder = await scratch(tmpdir(), "lab-wall-memory-");
+    const home = join(folder, "home");
+    await mkdir(home);
+    const log = join(folder, "said.log");
+    await using said = await open(log, "w");
+    const walled = await spawnWalled({
+      command: ["bun", "--no-env-file", "-e", "console.log(Object.keys(process.env).join())"],
+      home,
+      write: [],
+      env: {
+        OVERSEER_HINDSIGHT_DEV_CAPTURE: "1",
+        OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN: "lab",
+        OVERSEER_HINDSIGHT_PRODUCTION_CAPTURE_TOKEN: "owner",
+      },
+      calls: [],
+      serves: [],
+      output: said.fd,
+    });
+    await walled.exited;
+
+    const names = (await readFile(log, "utf8")).trim().split(",");
+    expect(names).toContain("OVERSEER_HINDSIGHT_DEV_CAPTURE");
+    expect(names).toContain("OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN");
+    expect(names).not.toContain("OVERSEER_HINDSIGHT_PRODUCTION_CAPTURE_TOKEN");
+  },
+  120_000,
+);
+
 test.skipIf(!canWall)("the program tool is inside only where it is asked for", async () => {
   // A stand-in for sky-cua, with one file that is not the tool's.
   const skyCua = await scratch(tmpdir(), "lab-sky-cua-");

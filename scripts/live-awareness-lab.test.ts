@@ -1,9 +1,21 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
+import { brainThreadId } from "../apps/control/src/brain-transcript-store.ts";
 import { CallRecords } from "../apps/control/src/call-records.ts";
+import { claimLine } from "../apps/control/src/claim-line.ts";
+import { configureHindsight, startLedgerCapture } from "../apps/control/src/hindsight-daemon.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
+import { append, startSession } from "../apps/control/src/main-conversation-fixture.ts";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
-import { closeAll, requestsAndCalls, typedOutcome } from "./live-awareness-lab.ts";
+import { until } from "../packages/test-support/src/index.ts";
+import {
+  awaitsMemory,
+  closeAll,
+  collective,
+  keptBeside,
+  requestsAndCalls,
+  typedOutcome,
+} from "./live-awareness-lab.ts";
 
 /**
  * An app connection with these cards up one after another. Her work on the message ends once none is
@@ -104,4 +116,151 @@ test("what was asked is read from the ledger of a running daemon and never writt
     calls: records.list("session", { writing: () => false, canWrite: false }),
   });
   daemon.close();
+});
+
+/** The daemon's own memory client, and what it saves, on the lab's stand-in for the service. */
+async function remembering(keeps: boolean) {
+  const home = await freshTestDirectory("awareness-memory-");
+  const service = await collective(
+    home,
+    [{ domain: "private", text: "Buys beans at Tollgate." }],
+    keeps,
+  );
+  const ledger = new Ledger(join(home, "ledger.sqlite"));
+  ledger.operatorDriver = "brain";
+  const errors: unknown[] = [];
+  const failed = (error?: unknown) => void errors.push(error ?? "capture failed");
+  const ca = await Bun.file(service.env.NODE_EXTRA_CA_CERTS).text();
+  const hindsight = configureHindsight(
+    ledger.database,
+    service.env,
+    failed,
+    "development",
+    (url, init) => fetch(url, { ...init, tls: { ca } }),
+  )!;
+  const stop = startLedgerCapture(ledger, hindsight, failed);
+  startSession(ledger, "call");
+  return {
+    service,
+    ledger,
+    hindsight,
+    errors,
+    /** The owner says this on a call that is over. */
+    say(text: string) {
+      const eventId = "voice:leg:user:1";
+      const payload = { turnId: eventId, text };
+      append(ledger, "call", {
+        eventId,
+        source: "openai",
+        type: "UserTurnFinal",
+        payload,
+      });
+    },
+    async [Symbol.asyncDispose]() {
+      await stop();
+      await hindsight.close();
+      ledger.close();
+      service.stop();
+    },
+  };
+}
+
+test("what was said is saved through the daemon's own capture, and a later search finds it", async () => {
+  await using memory = await remembering(true);
+  const { service, ledger, hindsight } = memory;
+  memory.say("My coffee is the Heron.");
+  // Until it stands saved, the next conversation is not to begin.
+  expect(awaitsMemory(ledger.database, "call")).toBe(true);
+  hindsight.spoke("call");
+  await until(() => !awaitsMemory(ledger.database, "call"), "the words to be saved");
+
+  expect(service.saved()).toEqual([{ by: "owner", text: "My coffee is the Heron." }]);
+
+  // What was typed waits in another queue, and counts as much.
+  const generation = ledger.operatorGeneration("call")!.threadGeneration;
+  ledger.brainTranscripts.transcripts.commit(brainThreadId("call", generation), {
+    kind: "message",
+    payload: JSON.stringify({
+      message: { role: "user", content: "Two bags." },
+    }),
+    capture: { role: "user", text: "Two bags.", sources: [] },
+  });
+  expect(awaitsMemory(ledger.database, "call")).toBe(true);
+  await until(() => !awaitsMemory(ledger.database, "call"), "what was typed to be saved");
+  expect(service.saved().map(({ text }) => text)).toContain("Two bags.");
+
+  // So does what is on its way and has no answer yet.
+  ledger.database.run(
+    "INSERT INTO hindsight_retain_receipts VALUES ('sent', 'call', 1, 'capture', 'd', 'x', 'y', 'reserved')",
+  );
+  expect(awaitsMemory(ledger.database, "call")).toBe(true);
+  const found = await hindsight.recallBackground("coffee");
+  expect(found.map(({ text, sourceRole }) => [sourceRole, text])).toEqual([
+    ["user", "My coffee is the Heron."],
+    ["user", "Two bags."],
+    [undefined, "Buys beans at Tollgate."],
+  ]);
+  expect(memory.errors).toEqual([]);
+});
+
+test("what she said from a connector is saved as hers, with what it draws on", async () => {
+  await using memory = await remembering(true);
+  const { service } = memory;
+  const text = "The shop writes that Kestrel is in.";
+  const line = claimLine(text, [{ kind: "connector", ref: "whatsapp" }]);
+  const response = await fetch(
+    `${service.env.OVERSEER_HINDSIGHT_DEV_BASE_URL}/ext/overseer/v1/retain`,
+    {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${service.env.OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN}`,
+      },
+      body: JSON.stringify({
+        items: [
+          {
+            content: line + text,
+            document_id: "d",
+            metadata: { record: JSON.stringify({ author: "kate-dev" }) },
+          },
+        ],
+      }),
+      tls: { ca: await Bun.file(service.env.NODE_EXTRA_CA_CERTS).text() },
+    },
+  );
+
+  expect(response.status).toBe(202);
+  expect(service.saved()).toEqual([{ by: "assistant", text, from: ["whatsapp"] }]);
+});
+
+test("a later conversation can also find the recaps and what was added to a note", () => {
+  const ledger = new Ledger(":memory:");
+  const records = new CallRecords(ledger.database);
+  const called = (callId: string, at: string, brief?: string) => {
+    records.open("call", callId, at, false);
+    if (brief) records.saveBrief("call", callId, brief);
+  };
+  called("second", "2026-12-26T11:00:00.000Z", "They asked for an order.");
+  called("first", "2026-12-26T10:00:00.000Z", "They named their coffee.");
+  called("unread", "2026-12-26T12:00:00.000Z");
+
+  expect(
+    keptBeside(ledger.database, [
+      ["# About\n- Draws\n", "# About\n- Draws\n- Drinks Marlin\n"],
+      ["unchanged", "unchanged"],
+    ]),
+  ).toEqual([
+    { by: "recap", text: "They named their coffee." },
+    { by: "recap", text: "They asked for an order." },
+    { by: "note", text: "- Drinks Marlin" },
+  ]);
+  ledger.close();
+});
+
+test("a scene that keeps no memory is given nothing to save it with", async () => {
+  await using memory = await remembering(false);
+  memory.say("My coffee is the Heron.");
+  memory.hindsight.spoke("call");
+
+  expect(memory.hindsight.captureEnabled).toBe(false);
+  expect(memory.service.saved()).toEqual([]);
 });
