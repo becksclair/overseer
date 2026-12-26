@@ -136,13 +136,14 @@ const isEnd = ({ kind }: OperatorEvent) =>
 /** Sends a prompt and waits for the end of its run, which is not the end of one before it. */
 async function sent(
   action: Omit<Extract<OperatorAction, { kind: "prompt" }>, "kind" | "commandId">,
+  continues?: string,
 ): Promise<OperatorEvent[]> {
   const controller = new AbortController();
   const events = await operator.events(controller.signal);
   const commandId = `prompt-${++prompts}`;
   const result = await operator.dispatch(
     { kind: "prompt", commandId, ingestionPolicy: "eligible", ...action },
-    { tools: tools() },
+    { tools: tools(), ...(continues && { continues }) },
   );
   expect(result.kind).toBe("accepted");
   let seen: OperatorEvent[] = [];
@@ -164,14 +165,14 @@ const runOf = (commandId: string) => {
   );
   return record && String(record.run);
 };
-const ask = (text: string) => sent({ text });
+const ask = (text: string, continues?: string) => sent({ text }, continues);
 const said = (events: OperatorEvent[]) =>
   events.flatMap((event) => (event.kind === "assistant-text" ? [event.text] : []));
 /** Has the model make a tool call that the owner's words do not spell out. */
-const call = (name: string, args: Record<string, unknown>) => {
+const call = (name: string, args: Record<string, unknown>, continues?: string) => {
   const prompt = `Please go on (${prompts})`;
   fixture.callToolFor(prompt, name, args);
-  return ask(prompt);
+  return ask(prompt, continues);
 };
 
 const records = (sessionId = "reader") =>
@@ -541,11 +542,12 @@ describe("the trace of what was done", () => {
   });
 });
 
-test("what it learned stays out of memory, and still asks for the owner's consent", async () => {
+test("what it learned stays out of memory, and its request still asks for the owner's consent", async () => {
   startSession(ledger, "third");
   const outside = saveCall(ledger, "third", "orchard", { trusted: false });
   await peek(share());
   await peek({ pointer: outside });
+  const request = `prompt-${prompts}`;
   const captured = () =>
     ledger.database
       .query("SELECT count(*) AS n FROM brain_transcript_entries WHERE capture_role = 'assistant'")
@@ -557,7 +559,7 @@ test("what it learned stays out of memory, and still asks for the owner's consen
       await brain.close();
       await open();
     }
-    await call("note", { text: "Water the ferns" });
+    await call("note", { text: "Water the ferns" }, request);
     expect(noted.at(-1)!.untrustedSources).toContain("context_pointer_untrusted");
     expect(captured()).toEqual(memories);
   }

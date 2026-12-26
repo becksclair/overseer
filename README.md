@@ -1355,7 +1355,7 @@ lookups and `/look` unchanged. Brain treats job replies as untrusted data. Hinds
 them out and saves Kate's own replies about them as [claims of coding work](#capture-boundaries).
 
 After a tool returns outside content, including a worker's reply, Kate may ask before
-starting, steering or stopping a job. The desktop card shows the project, model, job ID
+starting, steering or stopping a job in the same request. Your next request starts clean. The desktop card shows the project, model, job ID
 when applicable and full instruction. **Allow once** applies only to that action. The card
 expires after two minutes. Cancelling the request, reconnecting or restarting invalidates it.
 Job status stays read-only.
