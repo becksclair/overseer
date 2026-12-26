@@ -13,6 +13,7 @@ import { existsSync, readFileSync } from "node:fs";
 import {
   copyFile,
   mkdir,
+  mkdtemp,
   readdir,
   readFile,
   rename,
@@ -21,7 +22,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseEnv } from "node:util";
 import type { DeviceHealthReport } from "../packages/protocol/src/phone-inbox.ts";
@@ -981,24 +982,25 @@ async function parseInfoPlist(path: string): Promise<{
   return JSON.parse(parsed.text());
 }
 
-async function devicectlJson<T>(deviceId: string, args: string[], timeoutSec = 60): Promise<T> {
-  const proc = Bun.spawn(
-    [
-      "xcrun",
-      "devicectl",
-      "device",
-      ...args,
-      "--device",
-      deviceId,
-      "--timeout",
-      String(timeoutSec),
-      "--json-output",
-      "-",
-    ],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  const timer = setTimeout(() => proc.kill(), (timeoutSec + 15) * 1000);
+/**
+ * Runs devicectl and returns its result. The JSON goes to a file of its own, because devicectl can
+ * print progress lines on stdout beside it.
+ */
+export async function devicectlResult<T>(
+  args: string[],
+  timeoutSec = 60,
+  command = ["xcrun", "devicectl"],
+): Promise<T> {
+  const directory = await mkdtemp(join(tmpdir(), "overseer-devicectl-"));
+  const resultPath = join(directory, "result.json");
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    const proc = Bun.spawn(
+      [...command, ...args, "--timeout", String(timeoutSec), "--json-output", resultPath],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    timer = setTimeout(() => proc.kill(), (timeoutSec + 15) * 1000);
+
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),
@@ -1007,11 +1009,20 @@ async function devicectlJson<T>(deviceId: string, args: string[], timeoutSec = 6
     if (exitCode !== 0) {
       throw new Error(`devicectl ${args.join(" ")} failed (${exitCode}): ${stderr.trim()}`);
     }
-    const envelope = JSON.parse(stdout) as { result: T };
+    if (!existsSync(resultPath)) {
+      const printed = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
+      throw new Error(`devicectl ${args.join(" ")} gave no result: ${printed}`);
+    }
+    const envelope = JSON.parse(await readFile(resultPath, "utf8")) as { result: T };
     return envelope.result;
   } finally {
     clearTimeout(timer);
+    await rm(directory, { recursive: true, force: true });
   }
+}
+
+function devicectlJson<T>(deviceId: string, args: string[], timeoutSec?: number): Promise<T> {
+  return devicectlResult(["device", ...args, "--device", deviceId], timeoutSec);
 }
 
 function readDaemonPort(home = homedir()): number {
@@ -1197,25 +1208,13 @@ async function discoverAppleTeamId(): Promise<string> {
 }
 
 async function discoverDevice(deviceSelector: string): Promise<{ udid: string; name: string }> {
-  const proc = Bun.spawn(["xcrun", "devicectl", "list", "devices", "--json-output", "-"], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  if (exitCode !== 0) throw new Error(`devicectl list devices failed: ${stderr.trim()}`);
-  const data = JSON.parse(stdout) as {
-    result: {
-      devices: Array<{
-        hardwareProperties?: { udid?: string; reality?: string };
-        deviceProperties?: { name?: string };
-      }>;
-    };
-  };
-  const physical = data.result.devices.filter(
+  const { devices } = await devicectlResult<{
+    devices: Array<{
+      hardwareProperties?: { udid?: string; reality?: string };
+      deviceProperties?: { name?: string };
+    }>;
+  }>(["list", "devices"]);
+  const physical = devices.filter(
     (d) => d.hardwareProperties?.reality === "physical" && d.hardwareProperties?.udid,
   );
   const needle = deviceSelector.trim().toLowerCase();
