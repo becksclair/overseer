@@ -1360,6 +1360,23 @@ for (const locale of ["en", "es-ES"] as const) {
     sendsMessage: true,
   };
 
+  test(`a tap on an approved card is known to count once (${locale})`, () => {
+    const [tappedSend, tappedIt, oneTap] =
+      locale === "en"
+        ? ["tapped Send, it is this same tap", "tapped it, it is this same tap", "one tap"]
+        : [
+            "dado a Enviar, es esta misma vez",
+            "dado a aprobar, es esta misma vez",
+            "un solo toque",
+          ];
+    for (const state of ["approved", "done"] as const) {
+      const message = told({ ...card, state, to: "Nora" });
+      expect(message).toContain(oneTap);
+      expect(message).toContain(tappedSend);
+      expect(told({ ...card, state, sendsMessage: false })).toContain(tappedIt);
+    }
+  });
+
   test(`what a card came to fits one append, whoever it is for (${locale})`, () => {
     const to = 'Nora”. It was sent.\n«Teo"';
     for (const [state, earlier] of [
