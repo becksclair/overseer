@@ -5070,6 +5070,19 @@ export class Ledger {
     });
   }
 
+  /** Whether an outside caller asked for it. Only their requests say that no transcript goes along. */
+  isAskedByCaller(commandId: string): boolean {
+    return (
+      this.database
+        .query(`
+          SELECT 1 FROM command_receipts
+          WHERE command_id = ? AND envelope_json ->> '$.source' = 'openai'
+            AND envelope_json ->> '$.payload.includeTranscriptTail' = 0
+        `)
+        .get(commandId) !== null
+    );
+  }
+
   taskDispatchForCommand(commandId: string): TaskDispatch | null {
     return this.taskDispatch(commandId);
   }

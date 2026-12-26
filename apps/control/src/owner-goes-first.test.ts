@@ -49,6 +49,11 @@ const WAITS: Step = (request) => [
 /** The provider names each call. */
 class Calls extends FakePhoneRealtime {
   next = "rtc_mac";
+  readonly noted: { key: string; brief: string; toSay?: () => string | undefined }[] = [];
+  noteWatch(input: Calls["noted"][number]) {
+    this.noted.push(input);
+    return true;
+  }
   override async createCall(input: Parameters<FakePhoneRealtime["createCall"]>[0]) {
     const call = await super.createCall(input);
     return input.voiceSessionId === "mac" ? { ...call, providerSessionId: this.next } : call;
@@ -142,6 +147,8 @@ async function conversation(
             : [],
         ),
     onCall: {
+      /** What it was told silently. */
+      noted: realtime.noted,
       async start(providerSessionId = "rtc_mac") {
         realtime.next = providerSessionId;
         await openCall(runtime, "mac", desk.socket.epoch, { sessionChannel: "standard" });
@@ -587,6 +594,22 @@ test("a check waits for the work of a coordinator, and so does the message", asy
   at.onPhone.elsewhere(at.onPhone.approval(card));
   expect(await at.ends("next")).toBe("completed");
   expect(at.received).toEqual([FILE]);
+});
+
+test.each([
+  ["the owner's call is", "standard", true],
+  ["a caller on the session is not", "phone_call", false],
+] as const)("%s told what becomes of a card", async (_, sessionChannel, isTold) => {
+  const at = await conversation();
+  at.letSend();
+  at.ask([at.sends]);
+  await at.onPhone.sees();
+  await openCall(at.runtime, "mac", at.desk.socket.epoch, { sessionChannel });
+  // A caller on the session ends the check for the card by itself.
+  if (isTold) at.desk.cancel("ask");
+  expect(await at.ends("ask")).toBe(isTold ? "cancelled" : "completed");
+  await at.onPhone.noneOpen();
+  expect(at.onCall.noted.some(({ key }) => key.startsWith("approval-card:"))).toBe(isTold);
 });
 
 test("a check of a reply to an outside caller goes on", async () => {
