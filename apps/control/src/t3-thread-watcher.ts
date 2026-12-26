@@ -103,6 +103,8 @@ type PendingRequests = {
   unlisted: number;
   /** One for each of these that was seen twice. */
   confirmed: string[];
+  /** The last change to the thread that the last look saw, by the clock of T3. */
+  seenThrough?: string;
 };
 
 /** The events that tell of the requests that are open. */
@@ -202,6 +204,8 @@ export class T3ThreadWatcher {
       // So it also finds an end that the watch would tell at its next look, under the same ID.
       const { addedAt, lastStatus, lastBusy, lastRunId } = before;
       Object.assign(entry, { addedAt, lastStatus, lastBusy, lastRunId });
+      const known = this.pending.get(before);
+      if (known) probe.pending.set(entry, structuredClone(known));
     }
     const found = await probe.pollOnce();
     // What T3 only counts is told at the second look.
@@ -232,13 +236,13 @@ export class T3ThreadWatcher {
       return { seen, requests };
     }
 
+    const pending = probe.pending.get(entry);
+    if (pending) this.pending.set(existing ?? entry, pending);
     if (existing) {
       // An end that still waits to be told would end the watch that is wanted again now.
       this.over.delete(existing);
       return { watch: this.watch(id, undefined, entry), seen, requests };
     }
-    const pending = probe.pending.get(entry);
-    if (pending) this.pending.set(entry, pending);
     const state = this.stateOf(entry);
     this.store?.save({ ...entry, state });
     this.stored.set(entry, state);
@@ -435,18 +439,24 @@ export class T3ThreadWatcher {
 
       const { approvals } = pending;
       const shown = new Set<string>();
-      for (const { itemId, type, status, runId: itemRun } of items) {
+      const { seenThrough } = pending;
+      for (const { itemId, type, status, runId: itemRun, updatedAt } of items) {
         if (type !== "approval_request") continue;
         if (TERMINAL_ITEM_STATUSES.has(status ?? "")) approvals.delete(itemId);
         else if (itemRun == null || waitingRunId === "none" || itemRun === waitingRunId) {
           shown.add(itemId);
-          if (!approvals.has(itemId))
-            approvals.set(itemId, {
-              eventId: eventIdOf("waiting_approval", itemId),
-              hasRun: itemRun != null,
-            });
+          if (approvals.has(itemId)) continue;
+          // T3 can count an approval before its item is there. One that waited by the last look is
+          // among those that were told without an item.
+          const wasCounted = updatedAt && seenThrough && updatedAt <= seenThrough;
+          approvals.set(itemId, {
+            eventId:
+              (wasCounted && pending.confirmed.shift()) || eventIdOf("waiting_approval", itemId),
+            hasRun: itemRun != null,
+          });
         }
       }
+      pending.seenThrough = thread.updatedAt;
       const isNewRun = pending.runId !== waitingRunId;
       pending.runId = waitingRunId;
       if (isNewRun) {
