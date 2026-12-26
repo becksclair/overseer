@@ -1655,7 +1655,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         answer?.choice === "standing_instructions" ||
         (changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE) ||
         (putsRight?.choice === "arrangement" &&
-          (needsScreen
+          (askScreen
             ? isOffScreen && putsRight.confidence >= PUTS_RIGHT_MIN_CONFIDENCE.offScreen
             : putsRight.confidence >= PUTS_RIGHT_MIN_CONFIDENCE.unasked));
       const changesKeptThings = callsOffReminder || isCorrection;

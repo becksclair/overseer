@@ -395,7 +395,8 @@ test.each<[string, Prepare]>([
     async ({ work, owner }) => {
       const release = work.keepBusy();
       owner.socket.send(task(mac, owner.socket.epoch, "request", wrong));
-      await until(() => work.state("request") === "active");
+      // Later the model would take it for the correction, and give it the answer that is for that.
+      await until(() => work.state("request") === "active" && work.requests.length > 0);
       owner.cancel("request");
       await until(() => work.state("request") === "cancelled");
       release();

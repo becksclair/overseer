@@ -698,6 +698,50 @@ test("what the owner asks for is not sent into a phone call that begins meanwhil
   expect([outputs, delivered, backgrounds]).toEqual([[], [], []]);
 });
 
+test("the owner's work is not sent back into a phone call that has begun meanwhile", async () => {
+  const judged = Promise.withResolvers<void>();
+  const verdict = Promise.withResolvers<"partial">();
+  const LETTERS = "Read me the letter from Nora, and the one from Tom";
+  const all = await both({
+    realtime: new FakePhoneLines(),
+    judgeReply({ asked }) {
+      if (asked[0] !== LETTERS) return Promise.resolve("complete");
+      judged.resolve();
+      return verdict.promise;
+    },
+  });
+  const ask = (line: string, instruction: string) =>
+    all.work.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: MAC,
+      providerSessionId: line,
+      providerCallId: line,
+      name: "delegate_to_operator",
+      instruction,
+    });
+  // The thread began for a caller, so it takes what is sent on another phone call.
+  const first = await all.owner();
+  const firstEnds = await all.work.phoneCall(MAC, first.socket.epoch);
+  all.work.follow([{ says: "It opens at nine." }]);
+  await ask("line-1", "When does the museum open?");
+  await until(() => all.ends().length === 1);
+  await firstEnds();
+
+  const { hangUp } = await all.begin();
+  all.work.follow([{ says: "She will be here at six." }]);
+  await ask("line-2", LETTERS);
+  await judged.promise;
+  await hangUp();
+  const { socket } = await all.owner();
+  const callEnds = await all.work.phoneCall(MAC, socket.epoch);
+  const asked = all.work.requests.length;
+  verdict.resolve("partial");
+  // The reply stands as the result, which the owner still gets.
+  await until(() => all.ends().length === 2);
+  expect(all.ends()).toEqual(["TaskCompleted", "TaskCompleted"]);
+  expect(all.work.requests).toHaveLength(asked);
+  await callEnds();
+});
+
 describe("on a later call, while the work of an earlier one goes on", () => {
   const BOTH = "Stop looking for a cat sitter, and from now on ask for Tom.";
   const RULE = "When you look for a sitter, ask for Tom.";

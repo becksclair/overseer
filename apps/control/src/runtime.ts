@@ -3642,6 +3642,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     phoneCallSessions.add(sessionId);
     ledger.conversation.leave(sessionId);
     service.leftConversation(sessionId);
+    void ownPosts.stopIn(sessionId);
   };
   const activePhoneCalls = new Map<string, ActivePhoneCallRuntimeRecord>();
   const isPhoneCallSessionId = (sessionId: string): boolean => {
@@ -5892,8 +5893,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const heldRequest = (task: TaskDispatch): DispatchStart | undefined => {
     if (!task.needsOwner) {
-      if (sessionTrustTier(task.sessionId) !== "owner" && !ledger.isAskedByCaller(task.commandId))
-        return;
+      if (!mayTellThread(task)) return;
       return startsLater.get(task.commandId)?.() ?? {};
     }
     if (
@@ -6073,9 +6073,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ledger.operatorBinding(task.sessionId, task.lane)?.opencodeSessionId ===
       operator.target.threadId;
 
-  /** Whether work for `task` may still be sent to `operator`: also, nothing is interrupting it. */
+  /**
+   * Whether `task` may be spoken of in its session's thread. While somebody else's phone call has the
+   * session, only what the caller asked for may be.
+   */
+  const mayTellThread = ({ sessionId, commandId }: TaskDispatch) =>
+    isOwnersSession(sessionId) || ledger.isAskedByCaller(commandId);
+
+  /**
+   * Whether work for `task` may still be sent to `operator`: also, nothing is interrupting it.
+   * Whatever is sent for a task, first or later, asks this right before it, with nothing awaited in
+   * between.
+   */
   const canStillSend = (task: TaskDispatch, operator: OperatorContract) =>
-    slotOf(task).maySend(task) && canStillReach(task, operator);
+    slotOf(task).maySend(task) && canStillReach(task, operator) && mayTellThread(task);
 
   /**
    * The effort that Settings has now, for the owner's own conversation. The conversation goes on in
@@ -6318,7 +6329,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           return options.judgeJob!(input, dispatch ? taskUsageCall(dispatch) : undefined);
         }
       : undefined,
-    callActive: isCallUp,
+    // Nor while somebody else's phone call has the session, when nobody may read what its workers
+    // found: without that the outcome would be recorded short of it.
+    callActive: (sessionId) => isCallUp(sessionId) || !isOwnersSession(sessionId),
     mayBeSeen: (sessionId) => service.mayBeSeen(sessionId),
     workers: (sessionId, jobId) =>
       options.brainSubagents?.jobWorkers(
@@ -6927,7 +6940,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       try {
         operator = await operatorForSession(claimed);
       } catch (error) {
-        unavailable = operatorUnreachable(error);
+        // The thread is refused as well while somebody else's phone call has the session.
+        unavailable = operatorUnreachable(error) || !mayTellThread(claimed);
         if (!unavailable) options.onError?.(error);
         result = { ...NOT_SENT, commandId: claimed.commandId };
       }
@@ -7007,6 +7021,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             reason: error instanceof Error ? error.message : "Could not prepare the attachments.",
           };
         }
+      }
+      // Somebody else's phone call has taken the session as its turn came. A request that waited goes
+      // back to waiting, and any other can be tried again.
+      if (operator && !mayTellThread(claimed)) {
+        unavailable = true;
+        result = { ...NOT_SENT, commandId: claimed.commandId };
       }
       if (operator && !result) {
         if (claimed.cancelledBy || !canStillSend(claimed, operator))
@@ -7130,12 +7150,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               spokenDesktop.run.fileScope?.correcting
                 ? "desktop_list_folder"
                 : lookup && desktopLookups[lookup].name;
-            if (
-              (currentTrustTier !== "owner" && !ledger.isAskedByCaller(claimed.commandId)) ||
-              (claimed.needsOwner && driverOf(operator.target) === "brain" && !tools)
-            ) {
-              // Its owner left as its turn came, also to somebody else's phone call, whose thread
-              // must not get it. A request that waited goes back to waiting for them.
+            if (claimed.needsOwner && driverOf(operator.target) === "brain" && !tools) {
+              // Its owner left as its turn came. A request that waited goes back to waiting for them.
               unavailable = true;
               result = { ...NOT_SENT, commandId: claimed.commandId };
             } else if (
@@ -11214,6 +11230,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             connection.sessionChannel = "standard";
           } else {
             clearAutoPhoneTrustGate(session.sessionId);
+            // A phone call that never got a line has held up what ended here meanwhile.
+            jobAlerts.changed(session.sessionId);
           }
         }
         if (session.provider === "openai") {
@@ -16608,6 +16626,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...(config?.phoneBindings ? { phoneBindings: config.phoneBindings } : {}),
         ...(config?.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : {}),
       });
+      void ownPosts.stopIn(sessionId);
     },
     unregisterPhoneTrustGate(sessionId: string) {
       phoneTrustSessions.delete(sessionId);

@@ -1393,6 +1393,9 @@ test("words about the screen stay there, however they are taken for a correction
     expect(await taken("desktop", { ...no, confidence: 0.3 }, no)).toBe("desktop");
     expect(await taken("visual", yes, no)).toBe("visual");
     expect(await taken("none", yes, no)).toBe("visual");
+    // Asked and not answered, it is not known to be about something else.
+    const unanswered = { choice: "", confidence: 0 };
+    expect(await taken("desktop", unanswered, no)).toBe("desktop");
     // Known not to be about it, the words are for the work.
     expect(await taken("desktop", no, no)).toBe("delegate");
     expect(await taken("desktop", no, { ...yes, confidence: 0.3 })).toBe("delegate");
