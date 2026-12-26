@@ -169,6 +169,7 @@ const helpBeside = (
           OR EXISTS (
             SELECT 1 FROM delegation_steers added
             WHERE added.delegation_id = other.delegation_id AND added.created_at > ?2
+              AND added.state <> 'failed'
           )
         )
         AND NOT EXISTS (SELECT 1 FROM session_events WHERE event_id = ?4 || other.command_id)

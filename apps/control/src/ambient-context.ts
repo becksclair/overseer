@@ -623,9 +623,8 @@ export class AmbientSlots implements AmbientContext {
     // First forget everything, so that no source counts on another's copy that is also gone.
     for (const slot of this.#slots.values()) {
       this.#abandon(slot);
-      const { source, delivered, confirmedAtMs, scope } = slot;
-      if (remembered.has(source) && confirmedAtMs !== undefined)
-        slot.earlier ??= { contents: delivered, confirmedAtMs, scope, inThisCall: true };
+      const known = remembered.has(slot.source) && this.#known(slot);
+      if (known) slot.earlier = { ...known, inThisCall: true };
       slot.delivered = new Map();
       slot.stated = new Set();
       slot.knownEmpty = false;
@@ -997,7 +996,15 @@ export class AmbientSlots implements AmbientContext {
         slot.partial = false;
         slot.unsupported = false;
         slot.lost = false;
-        if (!isUnread && !(isPart && slot.earlier?.inThisCall)) slot.earlier = undefined;
+        if (!isUnread) {
+          const { earlier } = slot;
+          // Only what was not told of now still waits.
+          const rest = [...(earlier?.contents ?? [])].filter(
+            ([key, item]) => !contents.has(key) && !since.versions.has(version(item)),
+          );
+          slot.earlier =
+            isPart && earlier?.inThisCall ? { ...earlier, contents: new Map(rest) } : undefined;
+        }
         slot.delivered = contents;
         // Nothing of another selection of calendars, or of one that was withdrawn, is told again.
         if (scope !== slot.scope || withdrawn.has(state.outcome)) slot.changes = [];
@@ -1146,7 +1153,7 @@ export class AmbientSlots implements AmbientContext {
   }
 
   /** What moved on since the previous call or a compaction, unless another source has said it. */
-  #sinceEarlier({ source, earlier }: Slot, state: AmbientState, contents: Contents) {
+  #sinceEarlier({ source, earlier, delivered }: Slot, state: AmbientState, contents: Contents) {
     const lines: string[] = [];
     const changes: Change[] = [];
     const since = new Set<string>();
@@ -1159,6 +1166,8 @@ export class AmbientSlots implements AmbientContext {
     const quoted: AmbientItem[] = [];
     for (const { item, before, line } of changed) {
       if (item.isOwn) continue;
+      // What was told again since the compaction is compared with that.
+      if (inThisCall && delivered.size && !before) continue;
       const news = before ? [item, before] : [item];
       if (news.some((one) => this.#since.has(version(one)))) continue;
       lines.push(line);
@@ -1168,11 +1177,12 @@ export class AmbientSlots implements AmbientContext {
     }
     const vouched = this.#vouched(this.#slot(source));
     const listed = statedBy(contents.values());
-    const held = statedBy(inThisCall ? state.items : []);
+    const held = inThisCall ? state.items : [];
+    const [heldFacts, heldKeys] = [statedBy(held), byKey(held)];
     for (const { item, line } of removed) {
       const value = fact(item);
       if (this.#since.has(value) || vouched.has(value) || unread(state, item)) continue;
-      if (held.has(value)) continue;
+      if (heldFacts.has(value) || heldKeys.has(item.key)) continue;
       lines.push(line);
       changes.push({ line, gone: value, quotes: [item] });
       quoted.push(item);

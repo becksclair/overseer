@@ -575,6 +575,23 @@ describe("a caller who asks something else while the operator is at their first 
     await caller.ended(4);
   });
 
+  test("words that the running work did not take do not count as worked on", async () => {
+    const line = await phoneLine();
+    const caller = await line.ring("caller");
+    const free = line.keepBusy();
+    await caller.ask(...CALLER);
+    await until(() => line.requests.length === 1);
+    await caller.ask(LATER);
+    await caller.add("Caller: The green ones, I mean.");
+    line.ledger.database.run("UPDATE delegation_steers SET state = 'failed'");
+    await caller.ask("Caller: And on Monday?");
+    await caller.ended(2);
+    const last = (await line.chat()).find((text) => text.endsWith("Monday?"));
+    expect(last).toContain(NOBODY);
+    free();
+    await caller.ended(3);
+  });
+
   test.each(["fails", "fails after they hung up", "is cut short by a restart"])(
     "the owner hears once if that then %s, with what they had asked",
     async (end) => {
