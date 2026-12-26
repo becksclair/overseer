@@ -254,6 +254,16 @@ async function owner(
   let pool!: PortableMcpPool;
   let grants!: PortableMcpGrants;
   let workers!: BrainSubagentCoordinator;
+  const brain = makeFakeBrainFactory(async (_id, prompt, _turn, tools) => {
+    state.jobs.push(prompt);
+    const reply = await tools!.invoke(
+      "codemode",
+      { code: state.script },
+      { toolCallId: crypto.randomUUID() },
+    );
+    state.replies.push((reply as { data: unknown }).data);
+    return "done";
+  });
   const state = {
     /** What the next worker runs, and what it was told. */
     script: job(),
@@ -292,16 +302,7 @@ async function owner(
     });
     workers = new BrainSubagentCoordinator({
       onChanged: () => state.onWorkers(),
-      brain: makeFakeBrainFactory(async (_id, prompt, _turn, tools) => {
-        state.jobs.push(prompt);
-        const reply = await tools!.invoke(
-          "codemode",
-          { code: state.script },
-          { toolCallId: crypto.randomUUID() },
-        );
-        state.replies.push((reply as { data: unknown }).data);
-        return "done";
-      }),
+      brain,
       store: ledger.subagents,
       stateStore: ledger.plugins,
       pool,
@@ -426,6 +427,7 @@ async function owner(
     service,
     client,
     chat: chat.state,
+    brain,
     state,
     handOver,
     card,
@@ -574,6 +576,19 @@ describe("nothing is checked early", () => {
     expect(result.reason).toContain("is not installed");
     const gone = await at.goes(asked(), "send_input", { target: "ag_gone" });
     expect(gone.reason).toContain("is not active");
+    expect(at.state.jobs).toEqual([]);
+    expect(at.state.judged).toEqual([]);
+  });
+
+  test("for a job that the model of the worker rejects", async () => {
+    const at = await owner();
+    const { createSubagent } = at.brain;
+    at.brain.createSubagent = async (...given) => ({
+      ...(await createSubagent(...given)),
+      dispatch: async ({ commandId }) => ({ kind: "rejected", commandId, reason: "Too busy" }),
+    });
+    const result = await at.goes(asked());
+    expect(JSON.stringify(result)).toContain("Too busy");
     expect(at.state.jobs).toEqual([]);
     expect(at.state.judged).toEqual([]);
   });
@@ -1107,6 +1122,29 @@ const leavesMemory = ({ ledger }: Pick<Awaited<ReturnType<typeof onCall>>, "ledg
   expect(ledger.conversation.isWithheld("owner")).toBe(true);
 };
 
+test.each(["confirm", "aligned", undefined] as const)(
+  "words taken out while the worker prepares a first message make it need a clear yes (then: %s)",
+  async (then) => {
+    const at = await onCall("Only draft this for Ilse. Don't send anything.", "Tuesday works.");
+    const [first] = at.ledger.database
+      .query<{ id: string }, []>(
+        "SELECT event_id AS id FROM session_events WHERE envelope_json ->> '$.payload.text' LIKE 'Only draft%'",
+      )
+      .all();
+    at.state.verdict = "confirm";
+    at.chat.onShown = () => {
+      at.ledger.excludeEvent(first!.id);
+      at.state.verdict = then;
+    };
+    if (then === "aligned") await at.goes(asked());
+    else await at.refusedOnCard(asked());
+    expect(judgedWords(at)).toEqual([
+      "Only draft this for Ilse. Don't send anything.\nTuesday works.",
+      "Tuesday works.",
+    ]);
+  },
+);
+
 describe("a call that left memory", () => {
   const before = "There is a letter in the box.";
 
@@ -1121,6 +1159,16 @@ describe("a call that left memory", () => {
     await at.goes(asked());
     expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
     expect(judgedWords(at)).toEqual([request]);
+  });
+
+  test("gives the check only the last turn of a request, so what is left has to be clear", async () => {
+    const at = await onCall(before);
+    leavesMemory(at);
+    at.say("Tell Ilse something for me.");
+    at.next("fresh", "Tuesday works.");
+    at.state.verdict = "confirm";
+    await at.refusedOnCard(asked());
+    expect(judgedWords(at)).toEqual(["Tuesday works."]);
   });
 
   test.each([

@@ -41,6 +41,11 @@ export type LogEntry = {
   agentId?: string;
   tool?: string;
   durationMs?: number;
+  /** How what was said reached her work: `steer` puts it into work that runs. */
+  delivery?: string;
+  /** Of a tool of the worker's: what it was given and what came of it. */
+  args?: { reminderId?: string; target?: string };
+  result?: { changed?: boolean };
   /** Of what the live session was told. */
   kind?: string;
   delegationId?: string;

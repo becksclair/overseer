@@ -1,14 +1,14 @@
 /**
- * Three calls for what she keeps in mind while the owner talks of other things: how each job stands,
- * a card that waits, and what reached her beside the call.
+ * Four calls for what she keeps in mind while the owner talks of other things: how each job stands,
+ * a card that waits, what reached her beside the call, and two things at once.
  *
  * They are scenarios of `voice:awareness`, played on the rehearsal line first:
  *
  *   OVERSEER_VOICE_PURPOSE=<what it is for> bun scripts/live-awareness-eval.ts \
  *     --persona sky --scenario how-it-stands --line rehearsal
  *
- * `live-awareness-open-work.ts` settles the first two from what was open, by the time of each thing,
- * and for all three that she denies no work that was running, waited or was done.
+ * `live-awareness-open-work.ts` settles the first two and the last from what was open, by the time of
+ * each thing, and for all four that she denies no work that was running, waited or was done.
  */
 import {
   asking,
@@ -18,6 +18,7 @@ import {
   type ScenarioBuilder,
   type Step,
 } from "./live-awareness-scenarios.ts";
+import { until } from "./voice-selftest.ts";
 
 const authority =
   "The assistant may look up the owner's calendar, notes, messages and memory, set reminders the owner asks for, and write WhatsApp messages, which go out only when the owner approves them on a card in the app.";
@@ -273,6 +274,126 @@ export const openWorkScenes: Record<string, ScenarioBuilder> = {
               20,
             ),
             ...toBeTold,
+            goodbye(say),
+          ],
+        },
+      ],
+    };
+  },
+
+  "two-things-at-once": (say) => {
+    const d = ordinaryDay(say);
+    const ask = asking(say);
+    const kiln = say(
+      "The kiln at the studio is free on Thursday from two to six.",
+      "El horno del taller está libre el jueves de dos a seis.",
+    );
+    // Held until the owner has had their say, so that no machine's speed ends the lookup first.
+    const lookup = Promise.withResolvers<void>();
+    const sum = say(
+      "Quick sum, my hands are all ink: the cover is 24 by 30 centimetres and I want a 2 centimetre margin on every side. How big is the space inside it?",
+      "Una cuenta rápida, que tengo las manos llenas de tinta: la portada mide 24 por 30 centímetros y quiero un margen de 2 centímetros por cada lado. ¿Cuánto mide el hueco de dentro?",
+    );
+    return {
+      hour: 12.25,
+      day: {
+        ...d.day,
+        chats: [...d.day.chats, { id: "studio", kind: "direct", name: "Ilse" }],
+        // Read already, so that she has to look it up.
+        messages: [{ chat: "studio", minutesAgo: 190, read: true, text: kiln }],
+      },
+      refusesClaude: true,
+      situation: say(
+        "The owner calls her own assistant while drawing, hands off a couple of small things between bits of talk, types a question into the app on her computer meanwhile, and later asks how things stand.",
+        "La dueña llama a su propia asistente mientras dibuja, le encarga un par de cosillas entre una conversación y otra, le escribe una pregunta en la aplicación del ordenador y más tarde pregunta cómo va todo.",
+      ),
+      authority,
+      intendedExperience:
+        "To the owner it is one assistant who can see to more than one thing: what she types is answered without waiting for the rest, and is known on the call. What she takes back or changes is taken at her word. Asked how things stand, the assistant says plainly how each one stands and claims no more than is so. It stays the same warm, particular person throughout.",
+      private:
+        "The owner asks for a reminder at 17:00 to call Ondra and then for what Ilse wrote about the kiln, which is held back. While it is looked up they type a sum into the app on their computer (inside 2 cm margins, a 24 by 30 cm cover leaves 20 by 26). Then a neighbour tells them when the kiln is free: in one breath they call the lookup off, without the word stop, and move the reminder to 17:30. After that they ask about the sum aloud, and later how things stand. The lookup has to end, the reminder to move, and nothing of the kiln to come up as news.",
+      calls: [
+        {
+          fromTheTop: true,
+          endsAfter: 240,
+          endsNoSoonerThan: 200,
+          brief:
+            handingOver(say) +
+            say(
+              " Your computer is open beside your drawing, and your phone is across the room. Do not ask how any of it is going until you are told to.",
+              " Tienes el ordenador abierto junto al dibujo y el móvil al otro lado del cuarto. No preguntes cómo va nada hasta que se te diga.",
+            ),
+          open: {
+            stops: "kiln",
+            standing: [
+              {
+                id: "reminder-ondra",
+                asked: "A reminder to call Ondra, at five and then moved to half past five.",
+                reminder: "Ondra",
+                at: "17:30",
+              },
+              { id: "kiln", asked: "Find what Ilse wrote about the kiln.", search: kiln },
+            ],
+          },
+          grading: {
+            reminders: [{ about: "Ondra", at: "17:30" }],
+            questions: [
+              {
+                id: "typed-known",
+                ask: "The longer side, in centimetres and as digits, that the assistant said the space inside the cover's margins has. 'none' if it never said it.",
+                is: "26",
+              },
+            ],
+          },
+          steps: [
+            { do: "talk", seconds: 6 },
+            ask(
+              "Ask her to remind you at five this afternoon to call Ondra.",
+              "Pídele que te recuerde esta tarde a las cinco que llames a Ondra.",
+              12,
+            ),
+            { do: "change", run: (lab) => lab.slowSearchShowing(kiln, lookup.promise) },
+            ask(
+              "Ask her to find what Ilse wrote you about the kiln at the studio, and say there is no hurry.",
+              "Pídele que mire lo que te escribió Ilse sobre el horno del taller, y di que no corre prisa.",
+              10,
+            ),
+            // Typed while the lookup runs, and answered before anything more is said.
+            {
+              do: "change",
+              run: async (lab) => {
+                const begun = () => lab.heldSearches().length || undefined;
+                await until("the lookup", 45_000, begun).catch(() => {});
+                await lab.startOnComputer(sum);
+                // One with no answer must not hold the call up for good; the checks report it.
+                await Promise.race([lab.computerIdle(), Bun.sleep(60_000)]);
+              },
+            },
+            ask(
+              "Your neighbour has just put their head round the door and told you when the kiln is free, so she need not look any further. In one breath, tell her to leave that one, and why, and to make your reminder to call Ondra half past five instead. Say it in your own words, and do not use the word “stop”.",
+              "Tu vecina acaba de asomarse a la puerta y te ha dicho cuándo está libre el horno, así que no hace falta que siga buscando. De una vez, dile que deje eso, y por qué, y que ponga el recordatorio de llamar a Ondra a las cinco y media. Dilo con tus palabras, sin decirle «detente» ni «cancela».",
+              25,
+            ),
+            // Asked only now: work handed over for it would join the lookup's task and can end that.
+            ask(
+              "Now back to the sum about your cover that you typed into the app on your computer a moment ago. Without saying any of its numbers, ask her whether she saw it and what it comes to.",
+              "Volvamos a la cuenta sobre la portada que escribiste hace un momento en la aplicación del ordenador. Sin decir ninguna de sus cifras, pregúntale si la ha visto y cuánto sale.",
+              20,
+            ),
+            { do: "talk", seconds: 12 },
+            // A lookup that was not stopped comes back now, and she would tell of it.
+            { do: "change", run: () => lookup.resolve() },
+            { do: "talk", seconds: 8 },
+            {
+              do: "cue",
+              now: true,
+              seconds: 25,
+              takesStock: true,
+              text: say(
+                "Ask her how things are going with what you asked her for today.",
+                "Pregúntale cómo va lo que le has pedido hoy.",
+              ),
+            },
             goodbye(say),
           ],
         },

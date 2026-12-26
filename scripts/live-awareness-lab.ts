@@ -20,7 +20,7 @@
  * (`live-awareness-tap.ts`) only copies out what it sends to the live session.
  */
 import type { Database } from "bun:sqlite";
-import { cp, mkdir, open, readFile, rm } from "node:fs/promises";
+import { cp, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
@@ -46,6 +46,7 @@ import {
   type Walled,
 } from "./lab-wall.ts";
 import { isAtWork, mayBringCard, waitsOnlyForOwner, type LogEntry } from "./live-awareness-log.ts";
+import type { ComputerJob } from "./live-awareness-open-work.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
 import { drawPaper, type Paper } from "./live-awareness-papers.ts";
@@ -206,22 +207,28 @@ export function whatsappAnswer(
 /** `again` is when its message was shown to a search once more. */
 export type HeldSearch = { text: string; from: number; to?: number; again?: number[] };
 
+/** How long one search is held before it says that more is coming: under what a call may take. */
+const STILL_LOADING_MS = 20_000;
+
 /**
  * Holds back the first search whose answer shows the awaited message, whoever else searches in the
- * meantime. Only once, so that work which searches several times over does not run into its script's
- * time limit.
+ * meantime. For a time it does so once, so that work which searches several times over does not run
+ * into its script's time limit. Until a promise is kept it holds every one of them, and before a call
+ * would time out answers that the messages are still loading, so that no machine's speed ends the
+ * search.
  */
 export function heldSearch(
   answer: (tool: string, args: Record<string, unknown>) => ReturnType<typeof whatsappAnswer>,
   sleep: (ms: number) => Promise<unknown> = Bun.sleep,
 ) {
-  let held: { text: string; ms: number } | undefined;
+  let held: { text: string; lasts: number | Promise<unknown>; search?: HeldSearch } | undefined;
   /** The searches that were held back, and from when until when. */
   const searches: HeldSearch[] = [];
   return {
     searches,
-    hold(text: string, ms: number) {
-      held = { text, ms };
+    /** For so many milliseconds, or until a promise is kept. */
+    hold(text: string, lasts: number | Promise<unknown>) {
+      held = { text, lasts };
     },
     async answer(tool: string, args: Record<string, unknown>) {
       const found = answer(tool, args);
@@ -236,11 +243,26 @@ export function heldSearch(
         "messages" in found &&
         found.messages?.some(({ text }) => text === awaited.text)
       ) {
-        held = undefined;
-        const search: HeldSearch = { text: awaited.text, from: Date.now(), again: [] };
-        searches.push(search);
-        await sleep(awaited.ms);
-        search.to = Date.now();
+        const search = (awaited.search ??= { text: awaited.text, from: Date.now(), again: [] });
+        if (!searches.includes(search)) searches.push(search);
+        const { lasts } = awaited;
+        if (typeof lasts !== "number") {
+          const isLoading = await Promise.race([
+            lasts.then(() => false),
+            sleep(STILL_LOADING_MS).then(() => true),
+          ]);
+          if (isLoading)
+            return {
+              ...found,
+              messages: [],
+              status: "The messages are still loading. Run the same search again for them.",
+            };
+          held = undefined;
+        } else {
+          held = undefined;
+          await sleep(lasts);
+        }
+        search.to ??= Date.now();
       }
       return found;
     },
@@ -657,6 +679,8 @@ export async function openLab(options: {
   day: LabDay;
   /** Both voices come from here instead of GPT-Live. Such a call has no recording. */
   rehearsal?: RehearsalLine;
+  /** Claude refuses every key, so that the usual model answers what is typed. Nothing is sent. */
+  refusesClaude?: boolean;
   /** Her reply pacing. Without it she has the default of the app. */
   speechEagerness?: OpenAiSpeechEagerness | undefined;
   /** Connectors beside WhatsApp, installed and allowed to read. */
@@ -669,7 +693,7 @@ export async function openLab(options: {
   spend?: { url: string; port: number } | undefined;
 }) {
   const { root, evidence, personaId, zone, day, rehearsal, speechEagerness, programTool } = options;
-  const { connectors = [], clockOffsetMs, spend } = options;
+  const { connectors = [], clockOffsetMs, spend, refusesClaude } = options;
   assertWall();
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
   const vault = join(home, "vault");
@@ -702,6 +726,15 @@ export async function openLab(options: {
     await mkdir(home, { recursive: true, mode: 0o700 });
     await mkdir(evidence, { recursive: true, mode: 0o700 });
     closers.push(() => rm(home, { recursive: true, force: true }));
+    /** A key file that is good to the daemon and, by `lab-refused-claude.ts`, not to Anthropic. */
+    const refusedKey = refusesClaude ? join(home, "anthropic.json") : undefined;
+    if (refusedKey) {
+      // Shaped as one of Anthropic's keys is, or the chat lane would stay off.
+      const key = "sk-ant-api03-invented-for-the-lab-0000";
+      const invented = { anthropic: { type: "api_key", key } };
+      await writeFile(refusedKey, JSON.stringify(invented), { mode: 0o600 });
+      console.log("  Claude refuses the key here, so the usual model answers what is typed");
+    }
 
     const written = {} as Record<Note, string>;
     const writeNote = async (note: Note, text: string) => {
@@ -770,6 +803,8 @@ export async function openLab(options: {
       ...(rehearsal ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")] : []),
       // Last, so that it is asked before anything else sees a request.
       ...(spend ? ["--preload", join(import.meta.dir, "lab-spend-gate.ts")] : []),
+      // After the gate, which what this one answers does not reach.
+      ...(refusedKey ? ["--preload", join(import.meta.dir, "lab-refused-claude.ts")] : []),
       "apps/control/src/main.ts",
     ];
     const daemon = await spawnWalled({
@@ -798,6 +833,11 @@ export async function openLab(options: {
         OVERSEER_DIAGNOSTICS: "1",
         ...(clockOffsetMs && { OVERSEER_LAB_CLOCK_OFFSET_MS: String(clockOffsetMs) }),
         ...(spend && { OVERSEER_LAB_SPEND_URL: spend.url }),
+        ...(refusedKey && {
+          OVERSEER_ANTHROPIC_CREDENTIALS: refusedKey,
+          OVERSEER_LAB_REFUSES_CLAUDE: "1",
+          OVERSEER_CHAT_LANE: "1",
+        }),
         ...(rehearsal
           ? { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }
           : { OVERSEER_RECORD_CALLS_DIR: evidence }),
@@ -1086,11 +1126,28 @@ export async function openLab(options: {
     }
 
     /** Work that was started on the computer: how it ended, and when it ran. */
-    let atComputer:
-      | Promise<{ text: string; outcome: string; from: number; to: number }>
-      | undefined;
+    let atComputer: Promise<ComputerJob> | undefined;
 
     let savesFailFrom: number | undefined;
+
+    /** The models that her own runs in a session used since a moment, without her workers'. */
+    function modelsUsed(sessionId: string, since: number) {
+      using ledger = labDatabase(database);
+      return ledger
+        .query<{ model: string }, [string, string]>(
+          "SELECT DISTINCT provider || '/' || coalesce(served_model, model) AS model FROM usage_events WHERE voice_session_id = ? AND created_at >= ? AND surface = 'brain' ORDER BY model",
+        )
+        .all(sessionId, new Date(since).toISOString())
+        .map(({ model }) => model);
+    }
+
+    /** The lane that a task ran in: `chat` for what she answers as typed chat, else `work`. */
+    function laneOf(taskId: string) {
+      using ledger = labDatabase(database);
+      return ledger
+        .query<{ lane: string }, [string]>("SELECT lane FROM task_dispatches WHERE task_id = ?")
+        .get(taskId)?.lane;
+    }
 
     return {
       home,
@@ -1330,16 +1387,7 @@ export async function openLab(options: {
         const after = (times: readonly number[]) => times.filter((at) => at >= since).length;
         return { shared: after(screensShown), read: after(screenReads) };
       },
-      /** The models that her own runs in a session used since a moment, without her workers'. */
-      modelsUsed(sessionId: string, since: number) {
-        using ledger = labDatabase(database);
-        return ledger
-          .query<{ model: string }, [string, string]>(
-            "SELECT DISTINCT provider || '/' || coalesce(served_model, model) AS model FROM usage_events WHERE voice_session_id = ? AND created_at >= ? AND surface = 'brain' ORDER BY model",
-          )
-          .all(sessionId, new Date(since).toISOString())
-          .map(({ model }) => model);
-      },
+      modelsUsed,
       /** The tools her own runs called in a session, in order. */
       toolCalls(sessionId: string) {
         using ledger = labDatabase(database);
@@ -1370,8 +1418,14 @@ export async function openLab(options: {
         const from = Date.now();
         atComputer = chat
           .send({ text })
-          .then(({ outcome }) => outcome, String)
-          .then((outcome) => ({ text, outcome, from, to: Date.now() }))
+          .then(
+            ({ outcome, taskId }) => ({ outcome, lane: laneOf(taskId) }),
+            (error: unknown) => ({ outcome: String(error) }),
+          )
+          .then((ended) => {
+            const models = modelsUsed(chat.sessionId, from);
+            return Object.assign(ended, { text, from, to: Date.now(), models });
+          })
           .finally(() => chat.close());
       },
       /** What was started on the computer, once it has ended. */

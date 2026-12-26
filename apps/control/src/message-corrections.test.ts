@@ -296,6 +296,27 @@ test.each(["during the check", "between the check and the send"])(
   },
 );
 
+test("a first message needs a clear yes once a no rested on words that left memory", async () => {
+  const drafts = `Only draft this for ${to}. Don't send anything.`;
+  const judged: (string[] | undefined)[] = [];
+  const work = await startTypedWork({
+    judgeAskedMessage: async ({ earlier }) => {
+      judged.push(earlier?.map(({ text: words }) => words));
+      if (judged.length > 1) return undefined;
+      work.ledger.database.run(exclude("request"));
+      return "confirm";
+    },
+  });
+  const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
+  await owner.say("request", drafts, [], [{ says: "What should it say?" }]);
+  const sending = owner.say("words", text, [], [stated(text)]);
+  const card = await Promise.race([owner.card(), sending.then(() => undefined)]);
+  expect(work.notes).toEqual([]);
+  owner.approve(card!, "deny");
+  await sending;
+  expect(judged).toEqual([[drafts, "What should it say?"], undefined]);
+});
+
 const job = (message: string, more: object = {}): Call => [
   "spawn_agent",
   { task_name: "Entry", message, plugins: ["messenger"], ...more },

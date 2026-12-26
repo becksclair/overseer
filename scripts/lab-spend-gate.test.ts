@@ -3,6 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import { until } from "../packages/test-support/src/index.ts";
+import { refusingClaude } from "./lab-refused-claude.ts";
 import { gated, mostUsd, spendDesk, type SpendDesk } from "./lab-spend-gate.ts";
 
 const BRAIN = "https://api.fireworks.ai/inference/v1/chat/completions";
@@ -389,4 +390,19 @@ test("a daemon started with a desk's address asks there before it sends", async 
     "The lab held a request to models.invalid back",
   );
   expect(refused).toEqual([expect.stringContaining("models.invalid")]);
+});
+
+test("a lab without Claude answers it as it answers a refused key, and sends it nothing", async () => {
+  const sent: string[] = [];
+  const inner = async (input: string | URL | Request) => {
+    sent.push(String(input));
+    return new Response("answered");
+  };
+  const through = refusingClaude(Object.assign(inner, { preconnect() {} }) as typeof fetch);
+
+  const refused = await through("https://api.anthropic.com/v1/messages", { method: "POST" });
+  expect(refused.status).toBe(401);
+  expect(await refused.json()).toMatchObject({ error: { type: "authentication_error" } });
+  await through("https://api.openai.com/v1/responses", { method: "POST" });
+  expect(sent).toEqual(["https://api.openai.com/v1/responses"]);
 });

@@ -8239,7 +8239,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         // On a call, what the owner said before is among the words that are judged.
         const readEarlier = () => (dispatch ? ledger.saidBefore(dispatch) : []);
         const earlierTurns = (said = readEarlier()) => earlierToJudge(said, ownerClock.timeZone);
-        const wasWithheld = ledger.conversation.isWithheld(sessionId) === true;
+        const handedOver =
+          messages.length && JSON.stringify([wordsToJudge()?.revision, readEarlier()]);
         // A worker takes seconds to prepare a message. Asked once it has the job, the check is mostly
         // done by then. The answer is good for exactly the same question alone, while the same words
         // may be read.
@@ -8302,8 +8303,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return now?.revision === words.revision && now.additions === words.additions;
             };
             const hasAdded = words.additions !== additions || words.hasNewSpeech;
-            // An answer from before can have been a no, for words that nobody may look at again.
-            const hasLeftMemory = !isAction && words.isWithheld !== wasWithheld;
             if (hasUnknown(words)) return changed;
             /** Kate said this before she had the words of anyone else, and it is the first of its kind. */
             const isFirst =
@@ -8312,12 +8311,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
               !before.length &&
               !attempt &&
               !hasAdded &&
-              !hasLeftMemory &&
               !namesInFull &&
               !(isAction && proposed.needsCheck) &&
               (isAction ? proposed.nth : 0) < (clean.get(statementKey(stated)) ?? 0);
             if (isFirst && isAction) return stillCurrent;
             earlier = readEarlier();
+            // The early check can have said no to words that nobody may look at again.
+            const mayGoUnanswered =
+              isFirst && JSON.stringify([words.revision, earlier]) === handedOver;
             const ownWords = [
               ...earlier.flatMap(({ by, text }) => (by === "owner" ? text : [])),
               words.instruction,
@@ -8352,12 +8353,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 };
             const key = JSON.stringify([words.revision, question]);
             const answer = begun.get(key) ?? judge(question, signal);
-            const verdict = await (isFirst ? answer?.catch(() => undefined) : answer);
+            const verdict = await (mayGoUnanswered ? answer?.catch(() => undefined) : answer);
             if (!stillCurrent()) continue;
             // Nothing speaks against a first message, so only a "no" to it holds it back.
-            if (verdict === "aligned" || (isFirst && !verdict)) return stillCurrent;
+            if (verdict === "aligned" || (mayGoUnanswered && !verdict)) return stillCurrent;
             if (hasAdded || attempt) return changed;
-            if (isFirst || !isStated || after !== undefined || hasLeftMemory)
+            if (isFirst || !isStated || after !== undefined)
               return "I couldn't confirm this message from your own words.";
             if (namesInFull) return "I couldn't confirm the full name from your request.";
             if (before.length) return "I couldn't confirm that you want to send them this as well.";
