@@ -47,7 +47,8 @@ const KEYS = "/opt/lab/keys";
  */
 const DNS = "10.255.255.53";
 const PUBLIC_DNS = "1.1.1.1";
-const TOOLS = ["/usr/bin/keyctl", "/usr/bin/pasta", "/usr/bin/nft", "/usr/bin/bwrap"] as const;
+// nft is where Debian has it, and a system with one folder for both has it under that name too.
+const TOOLS = ["/usr/bin/keyctl", "/usr/bin/pasta", "/usr/sbin/nft", "/usr/bin/bwrap"] as const;
 
 /** All of the project a daemon reads. What git ignores in it is empty inside, but for packages. */
 const PROJECT = [
@@ -176,7 +177,7 @@ const PATIENCE_SECONDS = 10;
  * has that long, and then the watcher ends everything.
  */
 const OUTSIDE = [
-  '/usr/bin/nft -f "$1" || exit 70',
+  '/usr/sbin/nft -f "$1" || exit 70',
   // To the watcher, -1 is every process of the namespace it is in. Only the first process of a
   // namespace of pasta's own may leave one that says it.
   '[ "$$" = 1 ] || exit 71',

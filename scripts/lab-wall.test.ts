@@ -43,7 +43,7 @@ const probe = join(import.meta.dir, "lab-wall-probe.ts");
 const canWall =
   process.platform === "linux" &&
   process.arch === "x64" &&
-  ["/usr/bin/keyctl", "/usr/bin/pasta", "/usr/bin/nft", "/usr/bin/bwrap"].every((tool) =>
+  ["/usr/bin/keyctl", "/usr/bin/pasta", "/usr/sbin/nft", "/usr/bin/bwrap"].every((tool) =>
     existsSync(tool),
   ) &&
   Bun.spawnSync(

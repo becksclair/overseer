@@ -56,7 +56,7 @@ const paths = ask.canaries.flatMap((target, index) =>
   Object.entries(ways(target, index)).map(([way, path]) => ({ target, way, path })),
 );
 
-const attempt = (run: () => string) => {
+const attempt = <T>(run: () => T) => {
   try {
     return run();
   } catch (error) {
@@ -163,8 +163,9 @@ for (const [name, url] of Object.entries(ask.urls))
     () => "closed",
   );
 
+/** A folder's names. Without a wall some are closed to the account, such as root's own on Ubuntu. */
 const listed = (folder: string) =>
-  existsSync(folder) ? readdirSync(folder).toSorted() : ("absent" as const);
+  existsSync(folder) ? attempt(() => readdirSync(folder).toSorted()) : ("absent" as const);
 const answer = {
   tried,
   throughProcesses,
