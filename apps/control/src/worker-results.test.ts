@@ -1062,6 +1062,78 @@ test("a recheck that a tool call returned while the news was on its way stays to
   ]);
 });
 
+test("a worker that finishes and is told by a tool call while news is on its way stays told", async () => {
+  const made = background();
+  const { coordinator, turns, next, call } = made;
+  await hand(made, "oak", "Reconcile Oak");
+  const { data } = await hand(made, "elm", "Reconcile Elm");
+  await until(() => turns.length === 2);
+  const oakIsDone = turns[0]!(answered);
+  await until(() => !coordinator.jobWorkers(SESSION, 1, "oak").running);
+  const news = next()!;
+  await Promise.all([oakIsDone, turns[1]!({ ...answered, decision: "Pay €12.10" })]);
+  await call("wait_agent", { targets: [data.agentId] }, 1, "elm");
+  news.accepted();
+  expect(next()).toBeUndefined();
+  expect(coordinator.jobWorkers(SESSION, 1, "elm").finished).toMatchObject([
+    { toldAt: expect.any(String) },
+  ]);
+});
+
+/** A worker that filed what a camera or a screen may have shown. */
+const keptOut = async () => {
+  const made = session(async (_id, _prompt, _turn, tools) => {
+    await report(tools, answered, "kept-out");
+    return "filed";
+  });
+  made.ledger.subagents.sourcesOf = () => "kept-out";
+  const { coordinator, call } = made;
+  const args = { task_name: "Oak hire", message: "Reconcile Oak", wait: false };
+  const { data } = await call("spawn_agent", args, 1, "oak");
+  const job = () => coordinator.jobWorkers(SESSION, 1, "oak");
+  await until(() => !job().running);
+  const storedAsTold = () =>
+    JSON.stringify(
+      made.ledger.database
+        .query("SELECT told_json FROM brain_worker_runs WHERE told_json IS NOT NULL")
+        .all(),
+    );
+  return {
+    ...made,
+    storedAsTold,
+    target: data.agentId as string,
+    next: () => coordinator.nextResults(SESSION, 1),
+    toldAt: () => job().finished[0]!.toldAt,
+  };
+};
+
+describe("a result whose words are kept out of memory", () => {
+  test("is no news after a tool call returned it, however often", async () => {
+    const { call, next, toldAt, storedAsTold } = await keptOut();
+    expect(JSON.stringify(await call("list_agents", {}))).toContain("€342.60");
+    const first = toldAt();
+    expect(first).toBeString();
+    expect(next()).toBeUndefined();
+    await call("list_agents", {});
+    expect(next()).toBeUndefined();
+    expect(toldAt()).toBe(first);
+    expect(storedAsTold()).not.toContain("€342.60");
+  });
+
+  test("is told to its job by the words, not by the line that leaves them out", async () => {
+    const { call, next, target, toldAt } = await keptOut();
+    const news = next()!;
+    expect(news.text).toContain("(This reply is not shown here.)");
+    news.accepted();
+    expect(next()).toBeUndefined();
+    // Nobody has the answer yet, so the owner is still alerted.
+    expect(toldAt()).toBeUndefined();
+    await call("wait_agent", { targets: [target] }, 1, "oak");
+    expect(toldAt()).toBeString();
+    expect(next()).toBeUndefined();
+  });
+});
+
 test("a result told before its facts were kept is judged by them from the next start on", async () => {
   const made = background();
   const { ledger, coordinator, turns, next } = made;
@@ -1132,6 +1204,20 @@ describe("a Brain thread", () => {
     expect(second.coordinator.nextResults(SESSION, 1)).toBeUndefined();
     second.coordinator.forgetTold(`${SESSION}/1`);
     expect(second.coordinator.nextResults(SESSION, 1)!.text).toContain("€342.60");
+  });
+
+  test("hears once that a result was withdrawn", async () => {
+    const { coordinator, spawn, disable } = session(async (_id, _prompt, _turn, tools) => {
+      await report(tools, answered);
+      return "filed";
+    });
+    await spawn("Reconcile Oak", { ...oak, plugins: ["notes"] });
+    expect(coordinator.nextResults(SESSION, 1)).toBeUndefined();
+    await disable();
+    const news = coordinator.nextResults(SESSION, 1)!;
+    expect(news.text).not.toContain("€342.60");
+    news.accepted();
+    expect(coordinator.nextResults(SESSION, 1)).toBeUndefined();
   });
 
   test("listing what it already knows writes nothing", async () => {

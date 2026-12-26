@@ -1700,7 +1700,7 @@ export type MemoryObserver = {
   turnOrdinary(call: SessionIds, startMs: number): void;
   /** Nothing is open any more about whether a turn belongs in the conversation. */
   turnsSettled(call: SessionIds): void;
-  /** The provider ended the call before its last turns were settled. */
+  /** The call ended before its last turns were settled, and not because the owner hung up. */
   lastWords(call: SessionIds, settled: Promise<void>): void;
 };
 
@@ -9625,8 +9625,8 @@ export class OpenAiLiveGateway {
       const timer = setTimeout(() => this.takeLastWords(voiceSessionId), this.timing.lateHangUpMs);
       timer.unref?.();
       this.lastWords.set(voiceSessionId, { call, unrouted: routable, settled, timer });
-      if (settled) this.memoryObserver?.lastWords(call, settled);
     }
+    if (!hungUp && settled) this.memoryObserver?.lastWords(call, settled);
     call.closed = true;
     call.pendingSwap = undefined;
     if (call.pendingSwapTimer) {
