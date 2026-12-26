@@ -1441,6 +1441,20 @@ test("phone tools telemetry records every event kind and scrubs passphrases befo
   }
 });
 
+test("a run that the environment can serve starts without a daemon.env", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-no-env-"));
+  try {
+    const envPath = join(dir, "daemon.env");
+    await expect(loadSelftestBrainEnv({ envPath })).rejects.toThrow("was not found");
+    expect(await loadSelftestBrainEnv({ envPath, optional: true })).toEqual({});
+    // One that is there but cannot be read is still an error.
+    await mkdir(envPath);
+    await expect(loadSelftestBrainEnv({ envPath, optional: true })).rejects.toThrow("EISDIR");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("--with-brain flag parses cleanly and loadSelftestBrainEnv loads only allowlisted Brain/Fireworks vars without leaking prod config", async () => {
   expect(parseVoiceSelftestOptions(["--say", "Hi"]).withBrain).toBe(false);
   expect(parseVoiceSelftestOptions(["--say", "Hi", "--with-brain"]).withBrain).toBe(true);

@@ -384,6 +384,7 @@ export type Walled = {
    * `*.unclean`, and what is in them is not to be read.
    */
   readonly exited: Promise<number>;
+  /** Set as soon as the daemon has ended, before its folders are fit to read. */
   readonly exitCode: number | null;
   /** Any signal but `SIGKILL` asks the daemon to end as `SIGTERM` does. */
   kill(signal?: NodeJS.Signals): void;
@@ -520,6 +521,7 @@ export async function spawnWalled(options: {
   );
   let exitCode: number | null = null;
   const exited = child.exited.then(async (code) => {
+    exitCode = code;
     try {
       await emptySandbox(basename(etc));
       for (const folder of [home, ...write]) await keepPlain(folder);
@@ -539,7 +541,6 @@ export async function spawnWalled(options: {
       );
     }
     await rm(etc, { recursive: true, force: true });
-    exitCode = code;
     return code;
   });
   // Whoever awaits it sees a rejection; a daemon that ends on its own must not take the lab down.

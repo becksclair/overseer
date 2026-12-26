@@ -128,6 +128,32 @@ test("a database is opened with no link followed, to it or to what SQLite keeps 
   expect(() => labDatabase(own)).toThrow("is not followed");
 });
 
+test("a ledger read from Python is not followed through a link either", async () => {
+  const folder = await scratch(tmpdir(), "lab-python-");
+  const elsewhere = await scratch(tmpdir(), "lab-elsewhere-");
+  makeDatabase(join(folder, "own.sqlite"));
+  makeDatabase(join(elsewhere, "theirs.sqlite"));
+  await symlink(join(elsewhere, "theirs.sqlite"), join(folder, "linked.sqlite"));
+  const read = (name: string) => {
+    const ran = Bun.spawnSync([
+      "python3",
+      "-I",
+      "-c",
+      "import pathlib, sys; sys.path.insert(0, sys.argv[1]); from lab_ledger import open_ledger; print(open_ledger(pathlib.Path(sys.argv[2])).execute('SELECT v FROM t').fetchall())",
+      import.meta.dir,
+      join(folder, name),
+    ]);
+    return ran.stdout.toString() + ran.stderr.toString();
+  };
+  expect(read("own.sqlite")).toBe("[('a',)]\n");
+  expect(read("linked.sqlite")).toContain("is a link, so it is not followed");
+  await writeFile(join(elsewhere, "victim"), "canary");
+  await rm(join(folder, "own.sqlite-wal"), { force: true });
+  await symlink(join(elsewhere, "victim"), join(folder, "own.sqlite-wal"));
+  expect(read("own.sqlite")).toContain("unable to open database file");
+  expect(await readFile(join(elsewhere, "victim"), "utf8")).toBe("canary");
+});
+
 test.skipIf(!canWall)(
   "nothing is cleaned while anything is left inside a wall",
   async () => {
@@ -170,6 +196,8 @@ test.skipIf(!canWall)(
     made.push(`${home}.unclean`);
     try {
       await expect(walled.exited).rejects.toThrow("nothing in its folders is to be read");
+      // Who only asks whether it still runs is told that it does not.
+      expect(walled.exitCode).toBe(0);
       expect([existsSync(home), existsSync(evidence)]).toEqual([false, false]);
       expect(existsSync(join(`${evidence}.unclean`, "daemon.log"))).toBe(true);
     } finally {

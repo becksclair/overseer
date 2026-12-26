@@ -816,7 +816,12 @@ export function plannedCallSeconds(
  * shell can carry one that belongs to another project.
  */
 export async function loadSelftestBrainEnv(
-  options: { envPath?: string; currentEnv?: NodeJS.ProcessEnv } = {},
+  options: {
+    envPath?: string;
+    currentEnv?: NodeJS.ProcessEnv;
+    /** Loads nothing where there is no such file, for a run that the environment can serve. */
+    optional?: boolean;
+  } = {},
 ): Promise<Record<string, string>> {
   const envPath = options.envPath ?? join(homedir(), ".overseer", "daemon.env");
   const currentEnv = options.currentEnv ?? process.env;
@@ -826,6 +831,7 @@ export async function loadSelftestBrainEnv(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === "ENOENT") {
+      if (options.optional) return {};
       throw new Error(`--with-brain requested, but ${envPath} was not found`, { cause: error });
     }
     throw error;
