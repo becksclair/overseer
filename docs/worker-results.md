@@ -165,19 +165,21 @@ if its window has the focus, nothing covers the chat, the screen is not locked, 
 the last minute, or on a call input or a word from the owner in the last five. When the app starts or
 its window gets the focus, it asks the computer for both, because neither needs anybody to be there.
 Input from before the app started does not count, because the screen may have been locked since. The
-app can also start behind the lock screen, as after an update. So the Mac app asks macOS at the start
-whether the screen is locked, and takes that as true until it is unlocked. If no app reports it, a judge compares the result with what was said
+app can also start behind the lock screen, as after an update. So the Mac app asks macOS after the
+start whether the screen is locked, and again each time it needs to know, until macOS says no or the
+owner unlocks it. It may have missed the unlock, and a Mac that slept without a lock screen counts as
+locked and reports none. Without an answer within five seconds the screen counts as not locked. If no app reports it, a judge compares the result with what was said
 on the call. A question is settled once they answer it on the call. If they only heard it, it still
 alerts them. The judge also says whether the result asks the owner something. It is not asked about a
 job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in
 the phone inbox. `CardAlerts` brings it to the device they are at, as it does with a card: the Mac
 or iPad in use at once, and the companion phone if the item is still unread 20 seconds later, or if
 they are at no other device. If no device has confirmed the notification by then, the next one that
-they use gets it as well. If no phone can be woken, the first device that asks for its alerts gets it. A Mac says when it is locked, so it does not count as in use from then on. If several jobs have ended when they are back at the Mac, its app shows one alert for all of them. A click opens one that is still unread, and the alert goes once all are read.
+they use gets it as well. If no phone can be woken, the first device that asks for its alerts gets it, and a phone that can be woken later gets it then if it is still unread. A Mac says when it is locked, so it does not count as in use from then on. If several jobs have ended when they are back at the Mac, its app shows one alert for all of them. A click opens one that is still unread, and the alert goes once all are read.
 
 A restart of the daemon, as with an update, alerts no device a second time. A result that a phone has
 confirmed stays where it is until it is read. One that only another device has confirmed goes on to
-the phone after another 20 seconds. One that no device has confirmed takes the same way once more, ten
+the phone after another 20 seconds, or later once a phone can be woken. One that no device has confirmed takes the same way once more, ten
 seconds after the start, when the devices have said whether the owner is at them and what they had
 already shown. The phone is woken once for all of them. "Delivered" is recorded for
 each device, and only when it confirms that it posted the notification. If the judge fails, the owner is alerted.

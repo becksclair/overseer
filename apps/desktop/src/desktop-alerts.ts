@@ -154,7 +154,7 @@ export function startDesktopAlerts(options: {
     init?: { method: string; headers: Record<string, string>; body: string },
   ): Promise<unknown>;
   /** Whether somebody is at the computer, so that a card alerts the owner where they are. */
-  presence(): ComputerPresence;
+  presence(): Promise<ComputerPresence>;
   notifications: AlertNotifications;
   saved: ReturnType<typeof savedAlerts>;
   open(target: AlertTarget): void;
@@ -217,7 +217,7 @@ export function startDesktopAlerts(options: {
 
   async function check() {
     // It shows the cards of every device.
-    const { idleSeconds, isLocked, uptimeSeconds } = options.presence();
+    const { idleSeconds, isLocked, uptimeSeconds } = await options.presence();
     const state = isLocked
       ? "&cards=1&locked=1"
       : // The screen may have been locked between older input and the start of the app.

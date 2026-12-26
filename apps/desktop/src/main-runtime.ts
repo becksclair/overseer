@@ -705,11 +705,14 @@ function windowControls() {
 }
 
 const lockAtStart = lockBeforeStart(async () => process.platform === "darwin" && isMacLocked());
-const computerPresence = (): ComputerPresence => ({
-  idleSeconds: powerMonitor.getSystemIdleTime(),
-  isLocked: lockAtStart.isLocked() || powerMonitor.getSystemIdleState(60) === "locked",
-  uptimeSeconds: process.uptime(),
-});
+async function computerPresence(): Promise<ComputerPresence> {
+  const wasLockedAtStart = await lockAtStart.isLocked();
+  return {
+    idleSeconds: powerMonitor.getSystemIdleTime(),
+    isLocked: wasLockedAtStart || powerMonitor.getSystemIdleState(60) === "locked",
+    uptimeSeconds: process.uptime(),
+  };
+}
 
 /** Alerts come from the main process, because the owner usually keeps the window closed. */
 function installAlerts(window: BrowserWindow) {
@@ -720,8 +723,8 @@ function installAlerts(window: BrowserWindow) {
   const installation = alertInstallationId(
     path.join(app.getPath("userData"), "alerts-installation-id"),
   );
-  void Promise.all([installation, lockAtStart.known])
-    .then(([installationId]) => {
+  void installation
+    .then((installationId) => {
       if (window.isDestroyed()) return;
       stop = startDesktopAlerts({
         installationId,
@@ -1640,10 +1643,7 @@ function createWindow() {
       displayMediaCoordinator.clearActiveSource();
     }
   });
-  window.webContents.ipc.handle("screen-presence", async () => {
-    await lockAtStart.known;
-    return computerPresence();
-  });
+  window.webContents.ipc.handle("screen-presence", computerPresence);
   const tellLock = (isLocked: boolean) => window.webContents.send("screen-lock-changed", isLocked);
   const stopMediaForSleep = () => {
     tellLock(true);

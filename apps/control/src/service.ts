@@ -4260,6 +4260,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return errorResponse("invalid_request", "Invalid handoff token");
           if (!handoffs.register(deviceId, token, walkingDirections))
             return errorResponse("forbidden", "Active Android device authorization required", 403);
+          cardAlerts.phonesChanged();
           inboxDelivery.wake();
           return new Response(null, { status: 204 });
         }
@@ -4873,8 +4874,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 }
               }
             }
-            if (previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId)
+            if (previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId) {
+              cardAlerts.phonesChanged();
               inboxDelivery.wake();
+            }
             phoneLineControl.notifySettingsUpdated?.({
               revision: saved.revision,
               answerRingDelay: saved.answerRingDelay,

@@ -1210,11 +1210,17 @@ describe("the owner's phones", () => {
 });
 
 /** Two phones, of which one gets results, and a job typed on the Mac or on that phone. */
-async function finished(where: "mac" | "phone", idle: number | "locked", firstWaitMs?: number) {
+async function finished(
+  where: "mac" | "phone",
+  idle: number | "locked",
+  firstWaitMs?: number,
+  phoneIs?: "has no push token" | "is not theirs to get results",
+) {
   const all = await phones({ jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0, firstWaitMs } });
   const { work, canBeWoken, setRoles } = all;
-  await setRoles({ outboundCompanionDeviceId: "phone" });
-  await canBeWoken("phone");
+  if (phoneIs !== "is not theirs to get results")
+    await setRoles({ outboundCompanionDeviceId: "phone" });
+  if (phoneIs !== "has no push token") await canBeWoken("phone");
   await canBeWoken("tablet");
   if (idle === "locked") await onMac(work, 0);
   await onMac(work, idle);
@@ -1314,6 +1320,25 @@ describe("the result of a job alerts the owner", () => {
     await until(() => pushes.length >= rings.phone);
     expect({ mac, phone: pushes.length }).toEqual(rings);
   });
+
+  test.each(["has no push token", "is not theirs to get results"] as const)(
+    "on a phone that %s until after a restart, if only the Mac had shown it",
+    async (phoneIs) => {
+      const all = await finished("mac", 1, 60, phoneIs);
+      const { work, phone, pushes, call, canBeWoken, setRoles } = all;
+      const keys = await onMac(work, 1);
+      await call(undefined, `/v1/alerts/ack?desktop=${MAC_APP}`, "POST", { keys });
+      await work.restart();
+      await onMac(work, 1);
+      await Bun.sleep(100);
+      expect(pushes).toEqual([]);
+      if (phoneIs === "has no push token") await canBeWoken("phone");
+      else await setRoles({ outboundCompanionDeviceId: "phone" });
+      await until(() => pushes.length > 0, "a push to the phone");
+      expect(await phone()).toEqual(keys);
+      expect(pushes).toEqual(["phone-token"]);
+    },
+  );
 
   test("on the phone at once if they have just locked the Mac", async () => {
     const { work, phone, pushes } = await finished("mac", "locked");

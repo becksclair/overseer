@@ -159,14 +159,31 @@ export class CardAlerts {
    */
   result(sessionId: string, dedupeKey: string): void {
     try {
-      const unread = new Set(
-        this.#items().flatMap((item) => (item.state === "unread" ? item.dedupeKey : [])),
-      );
-      for (const [key, alert] of this.#alerts)
-        if (!alert.card && !unread.has(key)) this.#alerts.delete(key);
+      this.#forgetRead();
       const alert = newAlert({ dedupeKey, sessionId });
       this.#alerts.set(dedupeKey, alert);
       this.#next([alert]);
+    } catch (error) {
+      this.options.onError?.(error);
+    }
+  }
+
+  /**
+   * The phones that can be woken may have changed. One that can be now gets what is still open and
+   * no phone that may get it was told of. A device that has some time alone with an alert keeps it.
+   */
+  phonesChanged(): void {
+    try {
+      const phones = this.options.phones();
+      if (!phones.length) return;
+      this.#forgetRead();
+      this.#next(
+        [...this.#alerts.values()].filter((alert) => {
+          if (alert.timer) return false;
+          const may = phones.filter((phone) => this.#mayAlert(phone, alert));
+          return may.length > 0 && !may.some((phone) => alert.told.has(phone));
+        }),
+      );
     } catch (error) {
       this.options.onError?.(error);
     }
@@ -253,9 +270,18 @@ export class CardAlerts {
     for (const { timer } of this.#alerts.values()) clearTimeout(timer);
   }
 
+  /** Results that were read, removed or have expired alert nobody any more. */
+  #forgetRead() {
+    const unread = new Set(
+      this.#items().flatMap((item) => (item.state === "unread" ? item.dedupeKey : [])),
+    );
+    for (const [key, alert] of this.#alerts)
+      if (!alert.card && !unread.has(key)) this.#alerts.delete(key);
+  }
+
   /**
-   * Goes on with results from before a restart. One that a phone has shown is done, or that any
-   * device has if no phone can be woken. Returns those that none has shown.
+   * Goes on with results from before a restart. One that a phone has shown is done. One that only
+   * other devices have shown waits for a phone. Returns those that none has shown.
    */
   #goOn(results: readonly Alert[]): Alert[] {
     const phones = this.options.resultPhones();
@@ -266,7 +292,7 @@ export class CardAlerts {
       const item = items.get(alert.dedupeKey);
       const shown = item ? this.options.shownBy(item) : [];
       if (!shown.length) unshown.push(alert);
-      else if (!phones.length || shown.some((recipient) => phones.includes(recipient)))
+      else if (shown.some((recipient) => phones.includes(recipient)))
         this.#alerts.delete(alert.dedupeKey);
       else {
         for (const recipient of shown) {
@@ -276,7 +302,10 @@ export class CardAlerts {
         elsewhere.push(alert);
       }
     }
-    this.#arm(elsewhere, this.options.firstWaitMs ?? FIRST_WAIT_MS);
+    this.#arm(elsewhere, this.options.firstWaitMs ?? FIRST_WAIT_MS, (due) => {
+      // They wait for a phone, and not for one more device after the one that has shown them.
+      if (this.options.resultPhones().length) this.#next(due);
+    });
     return unshown;
   }
 
