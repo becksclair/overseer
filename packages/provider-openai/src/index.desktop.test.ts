@@ -918,6 +918,22 @@ test("onset holds before words, unrelated speech resumes, correction supersedes 
   expect(f.work).toEqual([]);
 });
 
+/** Decides every turn by these answers. What is not in them is answered with "nothing". */
+const answeredWith = (answers: Record<string, string>, confidence = 0.6) =>
+  createDecisionsClassifier({
+    apiKey: "dummy",
+    fetch: (async (_input: string, init: RequestInit) => {
+      const { questions } = JSON.parse(String(init.body)) as { questions: { name: string }[] };
+      return Response.json({
+        answers: questions.map(({ name }) => ({
+          choice: answers[name] ?? "nothing",
+          confidence,
+          probabilities: [],
+        })),
+      });
+    }) as unknown as typeof fetch,
+  });
+
 test("a rule put right while the Mac is at work goes to the work, and the Mac goes on", async () => {
   const f = await fixture();
   f.state.intent = "desktop";
@@ -930,19 +946,7 @@ test("a rule put right while the Mac is at work goes to the work, and the Mac go
     puts_right: "arrangement",
     changes_kept: "no",
   };
-  const classify = createDecisionsClassifier({
-    apiKey: "dummy",
-    fetch: (async (_input: string, init: RequestInit) => {
-      const { questions } = JSON.parse(String(init.body)) as { questions: { name: string }[] };
-      return Response.json({
-        answers: questions.map(({ name }) => ({
-          choice: answers[name] ?? "nothing",
-          confidence: 0.6,
-          probabilities: [],
-        })),
-      });
-    }) as unknown as typeof fetch,
-  });
+  const classify = answeredWith(answers);
   const kept = ["When you book a table, ask for the terrace."];
   f.state.classify = (request) => classify({ ...request, kept });
   const words = "Not the terrace, I meant the winter garden.";
@@ -958,6 +962,24 @@ test("a rule put right while the Mac is at work goes to the work, and the Mac go
   await Bun.sleep(30);
   expect(f.work).toHaveLength(1);
   expect(f.actions).toHaveLength(2);
+});
+
+test("words about the screen stay out of the conversation, though they sound like a correction", async () => {
+  const f = await fixture();
+  const classify = answeredWith({
+    intent: "desktop",
+    needs_screen: "no",
+    operates_screen: "yes",
+    puts_right: "arrangement",
+    changes_kept: "no",
+  });
+  const kept = ["When you book a table, ask for the terrace."];
+  f.state.classify = (request) => classify({ ...request, kept });
+  f.speak("No, not that booking, open the other tab.", "tab");
+  await Bun.sleep(30);
+  expect(f.actions).toHaveLength(1);
+  expect(f.work).toEqual([]);
+  expect(f.turns).toEqual([]);
 });
 
 test("ordinary work and unrelated providers keep their existing routes", async () => {

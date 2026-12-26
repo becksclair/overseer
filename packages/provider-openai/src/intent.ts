@@ -635,7 +635,13 @@ const PUTS_RIGHT: Question = {
     },
   ],
 };
-const PUTS_RIGHT_MIN_CONFIDENCE = 0.25;
+/**
+ * A turn about the screen stays out of the conversation, so an unsure verdict counts only once the
+ * words are known not to be about it. While she works on the Mac that is not asked, and in the count
+ * the lowest such correction has 0.72.
+ */
+const PUTS_RIGHT_MIN_CONFIDENCE = { offScreen: 0.25, unasked: 0.6 };
+const OFF_SCREEN_MIN_CONFIDENCE = 0.5;
 
 /**
  * Asked beside the intent while the call holds today's plans. "Can you check whether..." reads as
@@ -1239,6 +1245,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       });
     // A look would take the place of Mac work that is running, so there it stays one more choice.
     const askScreen = allowVisual && !cameraOn && !desktopActive;
+    const asksPutsRight = !!kept?.length && desktopMode === "on";
     const ordinaryContext =
       desktopMode === "read" &&
       !desktopActive &&
@@ -1621,7 +1628,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(hiddenReply ? [ANSWERS_TO(hiddenReply.before)] : []),
           ...(askIfAsked ? [ASKED] : []),
           ...(onAsksNoState ? [ASKS_STATE] : []),
-          ...(kept && desktopMode ? [PUTS_RIGHT] : []),
+          ...(asksPutsRight ? [PUTS_RIGHT] : []),
           ...(kept ? [CHANGES_KEPT] : []),
           CALLED_OFF,
         ],
@@ -1629,13 +1636,28 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       );
       const calledOff = additional.pop();
       const changesKept = kept && additional.pop();
-      const putsRight = kept && desktopMode ? additional.pop() : undefined;
+      const putsRight = asksPutsRight ? additional.pop() : undefined;
+      const asksState = onAsksNoState && additional.pop();
+      const asked = askIfAsked ? additional.pop() : undefined;
+      const answersTo = hiddenReply && additional.pop();
+      const shown = askShown ? additional.pop() : undefined;
+      const operatesScreen = askScreen && desktopMode ? additional.pop() : undefined;
+      const needsScreen = askScreen ? additional.pop() : undefined;
       const callsOffReminder =
         calledOff?.choice === "reminder" && calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE;
+      const isOffScreen =
+        needsScreen?.choice === "no" &&
+        needsScreen.confidence >= OFF_SCREEN_MIN_CONFIDENCE &&
+        !(
+          operatesScreen?.choice === "yes" && operatesScreen.confidence >= OFF_SCREEN_MIN_CONFIDENCE
+        );
       const isCorrection =
         answer?.choice === "standing_instructions" ||
         (changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE) ||
-        (putsRight?.choice === "arrangement" && putsRight.confidence >= PUTS_RIGHT_MIN_CONFIDENCE);
+        (putsRight?.choice === "arrangement" &&
+          (needsScreen
+            ? isOffScreen && putsRight.confidence >= PUTS_RIGHT_MIN_CONFIDENCE.offScreen
+            : putsRight.confidence >= PUTS_RIGHT_MIN_CONFIDENCE.unasked));
       const changesKeptThings = callsOffReminder || isCorrection;
       const isForSomebodyElse = answer?.choice === "ambient";
       let aboutJobs = await judgedJobs;
@@ -1673,19 +1695,14 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           }));
       }
       const [stops, whichJob, asksMore] = aboutJobs ?? [];
-      const asksState = onAsksNoState && additional.pop();
+      // Told only now, as the turn can be judged anew while the jobs are, and then keeps the later.
       if (asksState?.choice === "no" && asksState.confidence >= ASKS_STATE_MIN_CONFIDENCE)
         onAsksNoState?.();
-      const asked = askIfAsked ? additional.pop() : undefined;
-      const answersTo = hiddenReply && additional.pop();
       if (answersTo)
         hiddenReply?.onAnswersTo(
           answersTo.choice as AnswersTo,
           answersTo.confidence >= ANSWERS_TO_MIN_CONFIDENCE,
         );
-      const shown = askShown ? additional.pop() : undefined;
-      const operatesScreen = askScreen && desktopMode ? additional.pop() : undefined;
-      const needsScreen = askScreen ? additional.pop() : undefined;
       const sends = onSendsMessage && additional.pop();
       if (sends?.choice === "yes" && sends.confidence >= SENDS_MESSAGE_MIN_CONFIDENCE)
         onSendsMessage?.();

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { GIVE_UP_MS } from "@overseer/test-support";
+import { GIVE_UP_MS, until } from "@overseer/test-support";
 import {
   createDecisionsClassifier,
   createRuleChangeJudge,
@@ -1286,10 +1286,16 @@ const judgeChangesKept = (
   changesKept: { choice: string; confidence: number },
   input: Partial<TurnIntentRequest>,
   putsRight = { choice: "nothing", confidence: 0.9 },
+  /** Whether it needs the screen, and is something to do on it, if that is asked. */
+  screen = [
+    { choice: "no", confidence: 0.9 },
+    { choice: "no", confidence: 0.9 },
+  ],
 ) => {
   const { fetcher, bodies } = answering([
     { choice, confidence: 0.6 },
-    ...(input.kept && input.desktopMode ? [putsRight] : []),
+    ...(input.allowVisual ? screen : []),
+    ...(input.kept?.length && input.desktopMode === "on" ? [putsRight] : []),
     ...(input.kept ? [changesKept] : []),
     { choice: "nothing", confidence: 0.9 },
   ]);
@@ -1331,15 +1337,16 @@ const takenFor = async (...given: Parameters<typeof judgeChangesKept>) =>
 test("what puts something right that is kept is work, and never something to do on the Mac", async () => {
   const kept = ["Order the Heron on Fridays."];
   const unsure = { choice: "yes", confidence: 0.2 };
-  const onMac = { kept, desktopMode: "on" as const };
+  const onMac = { kept, desktopMode: "on" as const, allowVisual: true };
   const arrangement = { choice: "arrangement", confidence: 0.4 };
   for (const taken of ["desktop", "none", "unsure", "cancel"]) {
     expect(await takenFor(taken, unsure, onMac, arrangement)).toBe("delegate");
     const activeTask = "Send Nora the letter";
     expect(await takenFor(taken, unsure, { ...onMac, activeTask }, arrangement)).toBe("steer");
   }
-  const atWork = { ...onMac, desktopActive: true, desktopReference: true };
-  expect(await takenFor("desktop_followup", unsure, atWork, arrangement)).toBe("delegate");
+  const atWork = { ...onMac, allowVisual: false, desktopActive: true, desktopReference: true };
+  const certain = { ...arrangement, confidence: 0.7 };
+  expect(await takenFor("desktop_followup", unsure, atWork, certain)).toBe("delegate");
 
   // What she is doing there goes to the Mac, as does what nobody is sure of.
   for (const putsRight of [
@@ -1357,12 +1364,87 @@ test("what puts something right that is kept is work, and never something to do 
   for (const [input, isAsked] of [
     [onMac, true],
     [{ kept }, false],
+    [{ ...onMac, desktopMode: "read" }, false],
+    // With nothing saved there is nothing to put right.
+    [{ ...onMac, kept: [] }, false],
     [{ desktopMode: "on" }, false],
   ] as const) {
     const { verdict, bodies } = judgeChangesKept("none", unsure, input);
     await verdict;
     expect(JSON.stringify(bodies).includes("puts_right")).toBe(isAsked);
   }
+});
+
+test("words about the screen stay there, however they are taken for a correction", async () => {
+  const onMac = {
+    kept: ["Order the Heron on Fridays."],
+    desktopMode: "on" as const,
+    allowVisual: true,
+  };
+  const keeps = { choice: "no", confidence: 0.9 };
+  const yes = { choice: "yes", confidence: 0.9 };
+  const no = { choice: "no", confidence: 0.9 };
+  for (const confidence of [0.3, 0.9]) {
+    const arrangement = { choice: "arrangement", confidence };
+    const taken = (choice: string, ...screen: (typeof yes)[]) =>
+      takenFor(choice, keeps, onMac, arrangement, screen);
+    expect(await taken("desktop", no, yes)).toBe("desktop");
+    expect(await taken("desktop", yes, yes)).toBe("desktop");
+    expect(await taken("desktop", { ...no, confidence: 0.3 }, no)).toBe("desktop");
+    expect(await taken("visual", yes, no)).toBe("visual");
+    expect(await taken("none", yes, no)).toBe("visual");
+    // Known not to be about it, the words are for the work.
+    expect(await taken("desktop", no, no)).toBe("delegate");
+    expect(await taken("desktop", no, { ...yes, confidence: 0.3 })).toBe("delegate");
+  }
+  // While she works there nobody asks about the screen, so only a certain verdict counts.
+  const atWork = { ...onMac, allowVisual: false, desktopActive: true, desktopReference: true };
+  const unsure = { choice: "arrangement", confidence: 0.5 };
+  expect(await takenFor("desktop_followup", keeps, atWork, unsure)).toBe("desktop_followup");
+});
+
+test("what a turn answers is told only once the jobs are judged too", async () => {
+  const { promise: jobsJudged, resolve } = Promise.withResolvers<void>();
+  const answers: Record<string, string> = {
+    intent: "none",
+    answers_to: "itself",
+    asks_state: "no",
+  };
+  const asked: string[] = [];
+  const told: string[] = [];
+  const verdict = createDecisionsClassifier({
+    apiKey: "dummy-key",
+    fetch: (async (_url: string, init: RequestInit) => {
+      const { questions } = JSON.parse(String(init.body)) as { questions: { name: string }[] };
+      asked.push(...questions.map(({ name }) => name));
+      if (questions.some(({ name }) => name === "stops")) await jobsJudged;
+      return Response.json({
+        answers: questions.map(({ name }) => ({
+          choice: answers[name] ?? "nothing",
+          confidence: 0.9,
+          probabilities: [],
+        })),
+      });
+    }) as unknown as typeof fetch,
+  })({
+    dialogue: [{ role: "user", text: "Yes please." }],
+    hiddenReply: { onAnswersTo: (what) => void told.push(what) },
+    onAsksNoState: () => void told.push("no state"),
+    stoppable: {
+      jobs: [
+        { id: "ferns", request: "Water the ferns" },
+        { id: "cat", request: "Find a sitter for the cat" },
+      ],
+      onVerdict: () => void told.push("jobs"),
+    },
+  });
+  await until(() => ["stops", "answers_to", "asks_state"].every((name) => asked.includes(name)));
+  await Bun.sleep(5);
+  // The turn can be judged anew meanwhile. That later answer is the one to keep.
+  expect(told).toEqual([]);
+  resolve();
+  await verdict;
+  expect(told).toEqual(["jobs", "no state", "itself"]);
 });
 
 const judgePromise = (answers: { choice: string; confidence: number }[]) =>

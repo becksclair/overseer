@@ -7131,10 +7131,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ? "desktop_list_folder"
                 : lookup && desktopLookups[lookup].name;
             if (
-              claimed.needsOwner &&
-              (currentTrustTier !== "owner" || (driverOf(operator.target) === "brain" && !tools))
+              (currentTrustTier !== "owner" && !ledger.isAskedByCaller(claimed.commandId)) ||
+              (claimed.needsOwner && driverOf(operator.target) === "brain" && !tools)
             ) {
-              // Its owner left as its turn came, so it goes back to waiting for them.
+              // Its owner left as its turn came, also to somebody else's phone call, whose thread
+              // must not get it. A request that waited goes back to waiting for them.
               unavailable = true;
               result = { ...NOT_SENT, commandId: claimed.commandId };
             } else if (
@@ -13103,8 +13104,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       clearTimeout(timer);
       queueRetries.delete(id);
     }
-    for (const id of startsLater.keys())
-      if (!queue.some(({ commandId }) => commandId === id)) startsLater.delete(id);
+    // One that is being sent can still come back.
+    const isLeft = (id: string) =>
+      queue.some(({ commandId }) => commandId === id) ||
+      allLines.some(({ slot }) => slot.task?.commandId === id);
+    for (const id of startsLater.keys()) if (!isLeft(id)) startsLater.delete(id);
     line.queueHead = head;
     return head;
   }

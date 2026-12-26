@@ -7011,6 +7011,7 @@ export class OpenAiLiveGateway {
         asksState: answer?.asksState,
         calledOff: answer?.calledOff,
         changesKept: answer?.changesKept,
+        putsRight: answer?.putsRight,
         latencyMs: Math.round(performance.now() - started),
         // The same rules with every turn would fill the log.
         input: input.kept ? { ...input, kept: input.kept.length } : input,
