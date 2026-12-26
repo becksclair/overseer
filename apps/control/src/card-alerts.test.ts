@@ -2,9 +2,11 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { alertedCard, type ConversationCard, type PhoneInboxItem } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { enrollPhone } from "./brain-driver-daemon.ts";
+import { task as request } from "./brain-driver-fixture.ts";
 import { CardAlerts } from "./card-alerts.ts";
 import { saveJobItem } from "./job-items.ts";
 import { Ledger } from "./ledger.ts";
+import { recordSources } from "./source-labels.ts";
 
 ownClock();
 const cleanups: Array<() => unknown> = [];
@@ -111,6 +113,65 @@ function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
       all().forEach(({ itemId }) => ledger.phoneErrands.markInboxItemReviewed(itemId, "read")),
   };
 }
+
+test("a result on a withheld phone stays on that phone unless its sources are known", () => {
+  const { ledger, alerts, finish, on, showCards } = setup({ phones: ["phone", "tablet"] });
+  showCards(MAC);
+  ledger.conversation.withhold("pocket");
+  expect(ledger.conversation.isWithheld("pocket")).toBeTrue();
+  recordSources(ledger.database, "pocket", "plan", "kept-out");
+  finish("plan", "pocket");
+  const item = ledger.phoneErrands.listInboxItems()[0]!;
+  expect(alerts.mayShow(item, "phone")).toBeTrue();
+  expect(alerts.mayShow(item)).toBeFalse();
+  expect(alerts.mayShow(item, "tablet")).toBeFalse();
+  expect(on()).toEqual(["phone"]);
+  recordSources(ledger.database, "pocket", "tickets", []);
+  finish("tickets", "pocket");
+  const shared = ledger.phoneErrands
+    .listInboxItems()
+    .find(({ dedupeKey }) => dedupeKey === "job:tickets:12")!;
+  expect(alerts.mayShow(shared)).toBeTrue();
+  expect(alerts.mayShow(shared, "tablet")).toBeTrue();
+  ledger.conversation.clear("pocket", 0, new Date().toISOString());
+  expect(alerts.mayShow(item)).toBeFalse();
+});
+
+test("a withheld job saved after Reset still belongs to the phone that asked", async () => {
+  const { ledger, alerts, finish, on, showCards } = setup({ phones: ["phone", "tablet"] });
+  showCards(MAC);
+  ledger.conversation.withhold("pocket");
+  const ask = (id: string) => {
+    const input = { ...request("pocket", 1, id, "Plan the week"), source: "android" };
+    ledger.commitCommand(input);
+    ledger.appendTaskEvent(id, {
+      eventId: "done-" + id,
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: input.taskId,
+      type: "TaskCompleted",
+      payload: { summary: "Monday is free." },
+    });
+    return input.taskId;
+  };
+  const old = ask("plan");
+  recordSources(ledger.database, "pocket", old, "kept-out");
+  await Bun.sleep(1);
+  ledger.conversation.clear("pocket", 0, new Date().toISOString());
+  await Bun.sleep(1);
+  finish(old, "pocket");
+  const item = ledger.phoneErrands.listInboxItems()[0]!;
+  expect(alerts.mayShow(item, "phone")).toBeTrue();
+  expect(alerts.mayShow(item, "tablet")).toBeFalse();
+  expect(alerts.mayShow(item)).toBeFalse();
+  expect(on()).toEqual(["phone"]);
+  const fresh = ask("new");
+  finish(fresh, "pocket");
+  const next = ledger.phoneErrands
+    .listInboxItems()
+    .find(({ dedupeKey }) => dedupeKey === "job:task-new:12")!;
+  expect(alerts.mayShow(next, "tablet")).toBeTrue();
+});
 
 /** Overseer starts again after a result that may have been shown or read by then. */
 async function restarted(given: {

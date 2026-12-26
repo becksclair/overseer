@@ -39,6 +39,8 @@ async function bookingOnTheLine(google?: Promise<void>, lastWords?: string[]) {
   );
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
+  // The outcome is then posted as it is.
+  ledger.setOwnWriting(1, false);
   const settings = ledger.phoneLineSettings();
   ledger.setPhoneLineSettings(settings.revision, {
     ...settings,

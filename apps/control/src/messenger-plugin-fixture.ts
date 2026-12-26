@@ -88,7 +88,7 @@ function startMessenger() {
               kind: "chat",
               digest: proof,
               service: "Messenger",
-              recipient: { kind: "person", name: "Nora" },
+              recipient: { kind: "person", name: "Nora", number: "+12025550101" },
               text,
               attachments: [],
               disappearsAfterSeconds: 0,

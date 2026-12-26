@@ -640,6 +640,25 @@ export class WorkerResultStore {
       .get({ ...toldAs(workerResultItem(result)), $agent: result.handle })?.told_at;
   }
 
+  /** Whether this particular filing reached the separate chat after the original job ended.
+   * Receiving it there does not mean the owner was told. Copied history is not a new delivery. */
+  givenToChatSince(item: ResultItem, chat: number, after: string): boolean {
+    return (
+      this.#db()
+        .query(`
+          WITH received AS (
+            SELECT CASE WHEN thread_generation = $chat THEN told_json ELSE told_other_json END AS told_json,
+                   CASE WHEN thread_generation = $chat THEN told_at
+                        ELSE told_other_json ->> '$.receivedAt' END AS received_at
+            FROM brain_worker_runs WHERE agent_id = $agent
+          )
+          SELECT 1 FROM received
+          WHERE received_at > $after AND ${TOLD_SAME} AND NOT COALESCE(${TOLD_LINE}, 0)
+        `)
+        .get({ ...toldAs(item), $chat: chat, $after: after, $agent: item.key }) !== null
+    );
+  }
+
   /**
    * The owner has heard this answer on a call, or some of it. What was heard once stays heard. Says
    * whether that is news: a verdict can come once the worker has corrected its answer.
@@ -755,10 +774,10 @@ export class WorkerResultStore {
   #setToldOther(agentId: string, told: string | null) {
     this.#db()
       .query(
-        `UPDATE brain_worker_runs SET told_other_json = ?1
+        `UPDATE brain_worker_runs SET told_other_json = json_set(?1, '$.receivedAt', ?3)
          WHERE seq = (SELECT MIN(seq) FROM brain_worker_runs WHERE agent_id = ?2)`,
       )
-      .run(told, agentId);
+      .run(told, agentId, new Date().toISOString());
   }
 
   /** The other thread begins with the history of this one, so it knows what this one was told. */
@@ -896,12 +915,15 @@ export const MESSAGE_ANSWERED =
 
 const words = {
   en: {
-    card: ({ plugin, tool, sendsMessage, saysWhatSentMeans, to, at, state }: WorkerCard) => {
+    card: (card: WorkerCard) => {
+      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
       const what = sendsMessage
         ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
         : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
       const shown = `the owner was shown a card with ${what}`;
-      const approved = `${shown} and approved it there`;
+      const approved = isAsked
+        ? `the owner had asked for exactly ${what}, so it needed no card`
+        : `${shown} and approved it there`;
       const went = `a card with ${what} went away before the owner had answered it`;
       const notAsked = `the owner was not asked about ${what}`;
       const how = {
@@ -922,7 +944,11 @@ const words = {
         unshowable: notAsked,
         busy: notAsked,
       }[state];
-      return `Overseer's own record, not the worker's: on ${minute(at)} ${how}.`;
+      const timing =
+        isAsked && state === "done"
+          ? " If an earlier attempt failed before sending, tell the owner when this one went out."
+          : "";
+      return `Overseer's own record, not the worker's: on ${minute(at)} ${how}.${timing}`;
     },
     answered: "Answered: ",
     empty: "Looked and found nothing: ",
@@ -978,12 +1004,15 @@ const words = {
         .join("; ")}.`,
   },
   "es-ES": {
-    card: ({ plugin, tool, sendsMessage, saysWhatSentMeans, to, at, state }: WorkerCard) => {
+    card: (card: WorkerCard) => {
+      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
       const what = sendsMessage
         ? `el mensaje ${to ? `para ${quotedLabel(to)} ` : ""}por ${quotedLabel(plugin)}`
         : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
       const shown = `le salió en pantalla una tarjeta con ${what}`;
-      const approved = `${shown} y la aprobó ahí`;
+      const approved = isAsked
+        ? `había pedido exactamente ${what}, así que no hizo falta una tarjeta`
+        : `${shown} y la aprobó ahí`;
       const went = `una tarjeta con ${what} desapareció antes de que respondiera`;
       const notAsked = `no se le preguntó por ${what}`;
       const how = {
@@ -1004,7 +1033,11 @@ const words = {
         unshowable: notAsked,
         busy: notAsked,
       }[state];
-      return `Registro de Overseer, no del trabajo: el ${minute(at)} ${how}.`;
+      const timing =
+        isAsked && state === "done"
+          ? " Si un intento anterior falló antes del envío, indica cuándo se envió esta vez."
+          : "";
+      return `Registro de Overseer, no del trabajo: el ${minute(at)} ${how}.${timing}`;
     },
     answered: "Resuelto: ",
     empty: "Ha buscado y no hay nada: ",

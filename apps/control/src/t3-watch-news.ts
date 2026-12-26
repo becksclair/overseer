@@ -3,6 +3,7 @@ import { newestOwnerSession } from "./caller-messages.ts";
 import { type JobStatus, saveJobItem } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 import type { WatchEventRecord, WatchRulesBroker } from "./watch-rules.ts";
+import { codingEnd } from "./worker-jobs.ts";
 
 const REQUESTS: ReadonlySet<string> = new Set(["waiting_approval", "waiting_question"]);
 /** Nothing was finished when a watch ends because its thread is elsewhere or gone. */
@@ -74,8 +75,12 @@ export class T3WatchNews {
         ? open.has(keyOf(event.eventId)) || !isFromWatch(event)
         : !event.subjectId || !subjects.has(event.subjectId);
       if (!isRequest && event.subjectId) subjects.add(event.subjectId);
+      // The owner hears of their own job with what came of it. Until then it stays unread here, so
+      // that nothing takes it for told.
+      const end = codingEnd(ledger.database, event);
+      if (end === "awaited") continue;
       if (isNews && isOnCall(event.eventId)) continue;
-      if (isNews) this.#save(sessionId, event, isRequest);
+      if (isNews && !end) this.#save(sessionId, event, isRequest);
       rules.acknowledgeUnread(event.eventId);
     }
   }
