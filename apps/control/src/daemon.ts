@@ -1132,16 +1132,19 @@ async function startDaemon(
       console.error("Decisions request failed", errorMessage(error)),
     ),
   };
+  const toolIntentJudge = createToolIntentJudge(decisions);
   const liveDecisions = { ...decisions, fetch: checks.wrap() };
   const classifier = createDecisionsClassifier(liveDecisions);
   const judgeToolIntent =
-    codingWorkers && process.env.OVERSEER_TOOL_INTENT_DECISIONS === "1"
-      ? createToolIntentJudge(decisions)
-      : undefined;
+    process.env.OVERSEER_TOOL_INTENT_DECISIONS === "1" ? toolIntentJudge : undefined;
   if (judgeToolIntent)
     console.log(
-      "Coding intent checks send eligible typed Brain requests and action metadata to the metered OpenAI Decisions API",
+      "Intent checks send eligible owner requests and action metadata to the metered OpenAI Decisions API",
     );
+  // On unless OVERSEER_MESSAGE_CHECK=0. Without it, a clearly stated message shows a card as soon as
+  // the request has read anything by somebody else.
+  const judgeAskedMessage =
+    process.env.OVERSEER_MESSAGE_CHECK === "0" ? undefined : toolIntentJudge;
   // Enabled by default unless OVERSEER_CAMERA=0 disables it; live camera can also be toggled from
   // app settings (/v1/settings/camera). Local RAM frame ring is $0-idle; Fireworks examiner runs
   // strictly on demand for post-compaction lookback & fine-OCR when a key is configured.
@@ -1849,6 +1852,7 @@ async function startDaemon(
     isSessionExcludedFromHindsight: (sessionId, threadGeneration) =>
       isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
     judgeToolIntent,
+    judgeAskedMessage,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
       ledger.database,

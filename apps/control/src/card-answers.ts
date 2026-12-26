@@ -88,6 +88,7 @@ export function createCardAnswers(cards: {
     scope: () => DaemonToolScope | undefined,
     /** Asks for the receipt and answers nothing. */
     lookup: boolean,
+    showsMessageReasons = false,
   ): Promise<Receipt> => {
     switch (kind) {
       case "draft":
@@ -105,7 +106,7 @@ export function createCardAnswers(cards: {
       case "coding":
         return cards.coding.respond(command, scope(), lookup);
       case "plugin":
-        return cards.plugins.respond(command, owner, lookup);
+        return cards.plugins.respond(command, owner, lookup, showsMessageReasons);
       case "watch":
         return cards.watchReceipt(command, owner);
     }

@@ -81,7 +81,11 @@ export async function startTypedWork(
     await mayStart;
     if (given === "Break off") throw new Error("The worker's model broke off");
     if (given.startsWith("Write ")) {
-      const message = JSON.stringify({ text: given.slice("Write ".length), proof: "v1" });
+      // The statement and instructions appended to the job aren't part of the text.
+      const message = JSON.stringify({
+        text: given.slice("Write ".length).split("\n\n")[0],
+        proof: "v1",
+      });
       const code = `return await tools.messenger.send_message(${message});`;
       return JSON.stringify(
         await (tools as OperatorToolBinding).invoke("codemode", { code }, { toolCallId: "write" }),

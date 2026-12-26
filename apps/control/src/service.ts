@@ -152,6 +152,7 @@ import {
   isPhoneLineLiveWsMessage,
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
+import { needsNameCheck, statementKey, type AskedDoubt, type OwnerAsked } from "./owner-asked.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
@@ -184,8 +185,8 @@ import {
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
-import type { ToolIntentJudge } from "@overseer/provider-openai";
-import { CodingApprovals } from "./coding-approvals.ts";
+import { TOOL_INTENT_LIMITS, type ToolIntentJudge } from "@overseer/provider-openai";
+import { CodingApprovals, judgedDispatch, sourceLabels } from "./coding-approvals.ts";
 import {
   brainSubagentToolNames,
   REQUEST_OVER,
@@ -380,7 +381,13 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
-import { areOwners, arePublic, pluginSources } from "./source-labels.ts";
+import {
+  areOnly,
+  KEPT_BY_OWNER,
+  OWNERS_OWN,
+  pluginSources,
+  PUBLIC_KINDS,
+} from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
@@ -459,6 +466,7 @@ type SocketData = {
   /** It shows a summary of any length. Others refuse a card whose summary is not short. */
   longApprovalCards?: boolean;
   chatRepeatWarnings?: boolean;
+  messageApprovalReasons?: boolean;
   /** 1 shows pictures and plays audio, 2 also plays video. */
   approvalFilePreviews?: number;
   draftCards?: boolean;
@@ -537,6 +545,17 @@ export type OpenAiCallEndRequest = {
 export type OwningClientDeliveryRequest = Omit<ClientDeliveryEnqueue, "recipientId" | "owner">;
 class SnapshotBindingRefused extends Error {}
 
+/**
+ * Labels that a tool call can carry before the request has read anything. Whether its background
+ * holds words of others, the runtime says itself. What was said earlier in the conversation or call
+ * does not count, also when she read a mail aloud there: that was another request.
+ */
+const COMES_WITH_REQUEST: ReadonlySet<string> = new Set([
+  "transcript",
+  "background",
+  "batch",
+  "standing-instructions",
+]);
 /** The tools that open an address that she gives. */
 const OPENS_ADDRESS: ReadonlySet<string> = new Set([PUBLIC_WEB_FETCH_TOOL_NAME, "open_link"]);
 /** Tools that only tell of the owner's own setup, or that they did their job. */
@@ -815,6 +834,9 @@ export type ControlServiceOptions = {
    */
   procedureDiscovery?: ReturnType<typeof procedureDiscovery>;
   judgeToolIntent?: ToolIntentJudge;
+  /** Holds a message that the owner is said to have asked for against their own words. */
+  judgeAskedMessage?: ToolIntentJudge;
+  ownerSpeechPending?: (sessionId: string) => boolean;
   handoffPush?: HandoffPush;
   phoneLineWakePush?: PhoneLineWakePush;
   phoneInboxPush?: PhoneInboxPush;
@@ -2446,6 +2468,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return scope && { ...scope, connectionEpoch };
         },
         false,
+        socket.data.messageApprovalReasons,
       );
     });
   }
@@ -5934,6 +5957,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.pluginApprovalCards && value.messageApprovalCards === 1;
             data.chatApprovalCards = data.pluginApprovalCards && value.chatApprovalCards === 1;
             data.chatRepeatWarnings = value.chatRepeatWarnings === 1;
+            data.messageApprovalReasons = value.messageApprovalReasons === 1;
             data.longApprovalCards = data.pluginApprovalCards && value.longApprovalCards === 1;
             data.approvalFilePreviews = [1, 2].find(
               (version) => version === value.approvalFilePreviews,
@@ -6899,7 +6923,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const shows = data[ANSWERED_BY[answer.kind]] === true;
             if (!shows && (!lookup || isCoding)) throw new Error("No such card is available");
             const scope = () => daemonToolScope(command.sessionId, socket);
-            await settleAnswer(socket, command, () => answerCard(answer, owner, scope, lookup));
+            await settleAnswer(socket, command, () =>
+              answerCard(answer, owner, scope, lookup, data.messageApprovalReasons),
+            );
             return;
           }
           if (lookup) {
@@ -7454,9 +7480,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const cardsLive = () => (requestLives() && ownerTrusted()) || jobRuns();
       let turnTainted = false;
       let hasReceipt = false;
+      /** Where what the request had read came from. */
+      const readFrom = new Set<string>();
+      /** Whether it had read something before it got these tools, as after a restart. */
+      let hasReadBefore: boolean | undefined;
       const isTainted = () => turnTainted || hasReceipt;
       let readSources: Sources = [];
       const drawnOn = () => joinSources([readSources, bindOptions?.givenSources?.() ?? []]);
+      /** Whether it was given what an app on their phone says of itself. No label tells of that. */
+      let hasReadApp = false;
       const noteRead = (tool: string) => {
         if (RECEIPTS.has(tool)) hasReceipt = true;
         else turnTainted = true;
@@ -7468,10 +7500,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins);
       /**
+       * Whether she can have the words of someone other than the owner from this request. Their
+       * memory and what they set do not count, but a calendar has invitations and a note can be
+       * pasted.
+       */
+      const mayQuoteOthers = () =>
+        hasReadBefore === true || hasReadApp || !areOnly(drawnOn(), OWNERS_OWN);
+      /**
        * Whether the request has read something private of the owner's, such as their mail, notes,
        * calendar, files or memories. Its follow-ups keep these tools.
        */
-      const hasReadPrivate = () => !arePublic(drawnOn());
+      const hasReadPrivate = () => !areOnly(drawnOn(), PUBLIC_KINDS);
       const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
       /** The request as the owner typed it. A call passes on their words in its own. */
       const typedWords = () =>
@@ -7499,7 +7538,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             : LINK_IN_OWN_CHECK;
         if (isGiven || webAddresses.isRead(url) || !hasReadPrivate()) return;
         // The evening that is free goes into the booking page, unless she read what strangers write.
-        if (areOwners(drawnOn()) && webAddresses.addsToPage(url, words)) return;
+        if (areOnly(drawnOn(), KEPT_BY_OWNER) && webAddresses.addsToPage(url, words)) return;
         return HER_ADDRESS;
       };
       /** Outside content was read, so nothing after it counts as the owner's own rule. */
@@ -7569,6 +7608,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
           if (!active()) return denied;
           noteRead(name);
+          const { candidates } = result.structuredContent as { candidates?: unknown[] };
+          hasReadApp ||= !!candidates?.length;
           return { kind: "untrusted", source: "device", data: result.structuredContent };
         },
       };
@@ -7851,6 +7892,87 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
         : undefined;
       const surfaceSignal = sceneHost?.surfaceSignal;
+      // Others may be speaking to a public persona.
+      const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
+      const speechPending = () => options.ownerSpeechPending?.(sessionId);
+      const wordsToJudge = (after?: number) => {
+        const dispatch = judgedDispatch(ledger, expected);
+        if (!dispatch) return;
+        const words = ledger.messageRequest(
+          dispatchId,
+          TOOL_INTENT_LIMITS.instructionChars,
+          allowVoicePlugins ? undefined : dispatch,
+          after,
+        );
+        if (!words) return;
+        return { ...words, additions: progress?.().additions };
+      };
+      /**
+       * What she said that the owner asked for before she had the words of anyone else, and how often
+       * they had added to the request by then. What is read later cannot have put it there.
+       */
+      const statedFirst = new Map<string, number | undefined>();
+      const ownerAsks = ({ messages }: OwnerAsked): AskedDoubt => {
+        const { additions } = progress?.() ?? {};
+        const carried = ledger.transcriptTailNow(dispatchId)?.sources ?? [];
+        if (!mayQuoteOthers() && areOnly(carried, OWNERS_OWN))
+          for (const message of messages) statedFirst.set(statementKey(message), additions);
+        const clean = new Set(
+          [...statedFirst].flatMap(([key, then]) => (then === additions ? [key] : [])),
+        );
+        return async (message, signal, after) => {
+          const { to, text, subject, listedAs } = message;
+          const changed = "You have added something since.";
+          for (let attempt = 0; attempt < 2; attempt++) {
+            // The judge's timeout starts only once the owner has finished speaking. A normal
+            // spoken turn can last longer than the entire check.
+            while (speechPending()) {
+              signal.throwIfAborted();
+              if (!cardsLive()) return "That request is over.";
+              await Bun.sleep(50);
+            }
+            const words = wordsToJudge(after);
+            if (!words) return "Nobody could check that you asked for it.";
+            const stillCurrent = () => {
+              if (speechPending()) return false;
+              const now = wordsToJudge(after);
+              return now?.revision === words.revision && now.additions === words.additions;
+            };
+            const hasAdded = words.additions !== additions || words.hasNewSpeech;
+            if (!allowVoicePlugins && words.additions && !words.hasNewSpeech) return changed;
+            if (
+              messages.length &&
+              after === undefined &&
+              !attempt &&
+              !hasAdded &&
+              !needsNameCheck(to) &&
+              clean.has(statementKey(message))
+            )
+              return stillCurrent;
+            const verdict = await options.judgeAskedMessage?.({
+              instruction: words.instruction,
+              tool: "send_message",
+              arguments: JSON.stringify({
+                recipient: to,
+                ...(listedAs && { listedAs }),
+                ...(after !== undefined && { previousDelivery: true }),
+                text,
+                ...(subject && { subject }),
+              }),
+              sources: sourceLabels(readFrom),
+              signal,
+            });
+            if (!stillCurrent()) continue;
+            if (verdict === "aligned") return stillCurrent;
+            if (hasAdded || attempt) return changed;
+            if (!messages.length || after !== undefined)
+              return "I couldn't confirm this message from your own words.";
+            if (needsNameCheck(to)) return "I couldn't confirm the full name from your request.";
+            return "Kate had read something before that is not from you.";
+          }
+          return changed;
+        };
+      };
       const approve = !ephemeralReplay
         ? pluginApprovals.bind(
             expected,
@@ -7871,6 +7993,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ownerReturns: () => ownerTrusted() && ownerReturns(expected),
               goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
               progress,
+              ...(isOwnerAlone && {
+                ownerAsks,
+                spanish: personaLanguage(ledger.personaSnapshot(sessionId)) === "es-ES",
+              }),
               onDecision({ plugin, mayChange, approved }) {
                 if (approved && mayChange && plugin !== SCENE_PLUGIN)
                   webAddresses.hasPluginWritten = true;
@@ -8030,8 +8156,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       const savedReminders = new RequestRecord<SavedReminder>(progress);
       const answeredDrafts = new RequestRecord<string>(progress);
-      // Nor does a change. Others may be speaking to a public persona.
-      const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
+      // Nor does a change.
       const changeTools = isOwnerAlone ? reminderChangeTools : [];
       const threadWatches =
         isOwnerAlone && options.t3Watcher
@@ -8491,13 +8616,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? { getSkillOverride: () => wrappedBinding.getSkillOverride?.() }
           : {}),
         async invoke(name, args, call) {
+          const { untrustedSources = [] } = call;
+          for (const source of untrustedSources) readFrom.add(source);
+          hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
           if (hasReadPrivate()) webAddresses.wrote(args);
           const result = await wrappedBinding.invoke(name, args, call);
           if (isUntrustedToolResult(result)) {
             noteRead(name);
             const { source } = result;
             const sources = KEPT_HERE.has(source) ? OWN : outsideSources(result);
-            readSources = joinSources([readSources, sources]);
+            // A forecast has the labels of a public page, but nobody's words.
+            if (source !== "weather") readSources = joinSources([readSources, sources]);
           }
           return result;
         },

@@ -131,11 +131,11 @@ export function describeSendReviews(
     if (!review || "instead" in review) continue;
     notes.set(
       name,
-      "In Overseer this call is what puts the message in front of the owner. Unless the plugin has full access, it shows them the exact message, waits, and sends it only if they approve. With full access it sends at once.",
+      "Call this to send. Overseer checks the draft against the message the owner asked for. If it needs a card, Overseer shows the exact draft and sends it only if they approve. With full access it sends at once.",
     );
     notes.set(
       review.tool,
-      `In Overseer this returns the message to you and shows the owner nothing. If the plugin needs approval to send, they see it when you call ${name}. With full access that call sends at once.`,
+      `In Overseer this returns the message to you and shows the owner nothing. If the plugin needs approval to send, they see it when you call ${name}, except if they had asked for exactly it. With full access that call sends at once.`,
     );
   }
   return notes;

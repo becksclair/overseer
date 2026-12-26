@@ -1094,6 +1094,7 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string;
     }): (() => string) | undefined;
     isCallActive?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
+    ownerSpeechPending?(voiceSessionId: string): boolean;
     hasUnsettledTurns?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     sendFunctionOutput(input: {
       voiceSessionId: string;
@@ -8673,10 +8674,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const change of service.cardOutcomesSince(sessionId, since, callId))
       noteApprovalCard(change);
   };
+  const speechPending = (id: string) => options.openAiRealtime?.ownerSpeechPending?.(id) === true;
   try {
     service = createControlService({
       ...options,
       hasLiveCall,
+      ownerSpeechPending: (sessionId) => {
+        if (speechPending(sessionId)) return true;
+        return (
+          ledger.conversation.has(sessionId) &&
+          [...openAiConnections.keys()].some(
+            (id) => id !== sessionId && ledger.conversation.has(id) && speechPending(id),
+          )
+        );
+      },
       sessionCalls: listCalls,
       conversation: conversationReader,
       retryCallBrief,
@@ -11101,9 +11112,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return;
     const { sendApprovalBrief, blockedSendNote } = controlPrompts(sessionLocale(sessionId));
     const screen = service.messageApprovalScreen(sessionId);
-    noteOnce("send-approval", sessionId, connection, sendApprovalBrief(senders, screen), {
+    // The same as for the jobs of this call: neither a phone line nor a public persona.
+    const takesAsked =
+      !isPhoneCallSessionId(sessionId) && mayUsePrivateMemory(ledger, sessionId, false);
+    const brief = sendApprovalBrief(senders, screen, takesAsked);
+    noteOnce("send-approval", sessionId, connection, brief, {
       ...(senders.length &&
-        screen !== "ready" && { whenSending: blockedSendNote(senders, screen) }),
+        screen !== "ready" && { whenSending: blockedSendNote(senders, screen, takesAsked) }),
     });
   }
 

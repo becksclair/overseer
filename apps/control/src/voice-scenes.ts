@@ -6,6 +6,7 @@ import {
   type ApparitionLayout,
   type ApparitionState,
 } from "@overseer/protocol";
+import type { OwnerAsked } from "./owner-asked.ts";
 import type { PortableMcpPool, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 
 const uuid = z.uuid();
@@ -113,11 +114,15 @@ export function authorizeSceneTools(
     }
     return approve(call);
   };
-  const { followUpLimit, forThisRun } = approve;
+  const { followUpLimit, forThisRun, takesAsked, askedMessages } = approve;
   return Object.assign(authorize, {
     followUpLimit,
+    takesAsked,
+    askedMessages,
     forThisRun:
-      forThisRun && (() => authorizeSceneTools(forThisRun(), phone, steer, taskId, attempted)),
+      forThisRun &&
+      ((asked?: OwnerAsked) =>
+        authorizeSceneTools(forThisRun(asked), phone, steer, taskId, attempted)),
   });
 }
 

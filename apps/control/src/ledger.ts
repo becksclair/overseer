@@ -107,6 +107,7 @@ import {
   type VoiceUpdateBatch,
   type Event,
   type EventEnvelope,
+  voiceTurnLeg,
   type VoiceProvider,
   type SessionOwner,
   type SessionCatalogCursor,
@@ -150,6 +151,9 @@ import {
   createConversationTables,
   EVENT_TASK,
   hasMainConversation,
+  HISTORY_EVENT_TYPES,
+  isSharedEvent,
+  readableConversation,
   KEEPS_TASK_OUT_OF_RECAPS,
   MainConversation,
   purgeArchivedTranscripts,
@@ -8424,11 +8428,103 @@ export class Ledger {
         ),
         sources: tail.sources,
       });
-    const cleared = readCleared(
-      this.database,
-      task.sessionId,
-      from.isSpoken ? from.callId : undefined,
-    );
+    return this.readPicked(task.sessionId, from, isOutside);
+  }
+
+  /**
+   * What the owner asked, then everything they have said or typed since, even if a different
+   * device or lane is holding it in a queue. Only the original call contributes earlier words.
+   * If a correction is private or does not fit, we cannot check the request without it.
+   */
+  messageRequest(commandId: string, maxChars: number, typed?: TaskDispatch, after?: number) {
+    return this.transaction(() => {
+      const task = typed ?? this.taskDispatchForCommand(commandId);
+      if (!task) return;
+      const { sessionId } = task;
+      const from = !typed ? this.storedTail(commandId)?.stored.from : undefined;
+      if (!typed && (!from?.isSpoken || !from.callId)) return;
+      const db = this.database;
+      type Words = Pick<EventEnvelope, "eventId" | "sequence" | "createdAt" | "sessionId"> & {
+        text: string | null;
+      };
+      // Count corrections from the spoken request itself, not just from the later handoff.
+      const start = db
+        .query<Pick<Words, "sequence" | "createdAt">, [string, string]>(`
+        SELECT sequence, created_at AS createdAt FROM session_events
+        WHERE session_id = ? AND event_id IN (SELECT value FROM json_each(?))
+          AND event_type IN ('UserTurnFinal','TaskAccepted')
+        ORDER BY sequence DESC LIMIT 1
+      `)
+        .get(sessionId, JSON.stringify(from?.turns ?? [`accepted:${commandId}`]));
+      if (!start && !typed) return;
+      const since = start?.createdAt ?? task.createdAt;
+      if (after !== undefined && Date.parse(since) <= after) return;
+      const conversation = readableConversation(db, sessionId);
+      const later = db
+        .query<Words, [string, number | null, string, string | null]>(`
+        SELECT e.event_id AS eventId, e.sequence, e.created_at AS createdAt, e.session_id AS sessionId,
+          CASE WHEN e.envelope_json ->> '$.ingestionPolicy' IS NOT 'exclude'
+            AND (e.session_id = ?1 OR ${isSharedEvent("e", "l", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(db, hidden))})
+            THEN CASE WHEN e.event_type = 'UserTurnFinal' THEN e.envelope_json ->> '$.payload.text'
+              WHEN ${isTypedMessage(db, "e")} AND json_array_length(e.envelope_json, '$.payload.submission.attachments') = 0
+                THEN e.envelope_json ->> '$.payload.submission.text' END
+          END AS text
+        FROM session_events e LEFT JOIN conversation_legs l ON l.session_id = e.session_id
+        WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at >= ?3
+          AND (e.event_type = 'UserTurnFinal' OR (e.event_type = 'TaskAccepted'
+            AND e.envelope_json ->> '$.payload.submission' IS NOT NULL AND EXISTS (
+              SELECT 1 FROM command_receipts c WHERE c.command_id = e.command_id
+              AND c.envelope_json ->> '$.source' IN ('desktop','android'))))
+          AND ((e.session_id = ?1 AND (?2 IS NULL OR e.sequence > ?2))
+            OR (e.session_id <> ?1 AND l.conversation_id = ?4 AND l.kind = 'session'))
+        ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC
+      `)
+        .iterate(sessionId, start?.sequence ?? null, since, conversation ?? null);
+      const turns: string[] = [];
+      let instruction = "";
+      const include = (id: string, text: string | null) => {
+        if (!text) return false;
+        const whole = instruction ? text + "\n" + instruction : text;
+        if (whole.length > maxChars) return false;
+        turns.push(id);
+        instruction = whole;
+        return true;
+      };
+      const cleared = readCleared(db, sessionId, from?.callId);
+      for (const row of later) {
+        if (row.sessionId === sessionId && cleared.hides(row)) return;
+        if (!include(row.eventId, row.text)) return;
+      }
+      const hasNewSpeech = turns.length > 0;
+      if (typed) {
+        if (!include(commandId, typed.instruction)) return;
+      } else if (from && start) {
+        const rows = db
+          .query<Words, [string, number, number]>(`
+          SELECT event_id AS eventId, sequence, created_at AS createdAt, session_id AS sessionId,
+            CASE WHEN envelope_json ->> '$.ingestionPolicy' IS NOT 'exclude'
+              THEN envelope_json ->> '$.payload.text' END AS text
+          FROM session_events WHERE session_id = ? AND sequence > ? AND sequence <= ?
+            AND event_type = 'UserTurnFinal' ORDER BY sequence DESC
+        `)
+          .iterate(sessionId, cleared.through, start.sequence);
+        const before = turns.length;
+        for (const row of inSpokenOrder(db, sessionId, rows)) {
+          const leg = voiceTurnLeg(row.eventId);
+          if (!leg) continue;
+          if ((this.usage.logicalCallForLeg(sessionId, leg) ?? leg) !== from.callId) break;
+          if (after !== undefined && Date.parse(row.createdAt) <= after) break;
+          if (cleared.hides(row) || !include(row.eventId, row.text)) break;
+        }
+        if (turns.length === before) return;
+      }
+      return { instruction, revision: JSON.stringify([turns, instruction]), hasNewSpeech };
+    });
+  }
+
+  /** Reads the turns that were picked, as they are now. */
+  private readPicked(sessionId: string, from: TailPick, isOutside = false) {
+    const cleared = readCleared(this.database, sessionId, from.isSpoken ? from.callId : undefined);
     const turns = this.database
       .query<{ envelope_json: string }, [string, string]>(`
         SELECT envelope_json FROM json_each(?2) picked
@@ -8436,13 +8532,13 @@ export class Ledger {
         WHERE COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
         ORDER BY picked.key
       `)
-      .all(task.sessionId, JSON.stringify(from.turns))
+      .all(sessionId, JSON.stringify(from.turns))
       .map(({ envelope_json }) => parseEventEnvelope(JSON.parse(envelope_json)))
       .filter(isTurn)
       .filter((event) => !cleared.hides(event));
-    const marked = ownerTurnsBeforeHidden(this.database, task.sessionId, from.turns, { cleared });
+    const marked = ownerTurnsBeforeHidden(this.database, sessionId, from.turns, { cleared });
     const since = isOutside ? { isOutside } : undefined;
-    return this.readTailInside(task.sessionId, turns, from, marked, since);
+    return this.readTailInside(sessionId, turns, from, marked, since);
   }
 
   /**

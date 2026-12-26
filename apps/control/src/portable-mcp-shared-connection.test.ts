@@ -379,6 +379,51 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
   }
 }
 
+test("a correction before the wire requires a fresh card before anything goes out", async () => {
+  await using plugin = await connectedPlugin("http");
+  const decisions: boolean[] = [];
+  const ended = Promise.withResolvers<AllowedCallOutcome | undefined>();
+  const sending = plugin.pool.callTool(
+    { plugin: "notes", server: "notes" },
+    "send",
+    { name: "v1" },
+    {
+      authorize({ goesAsAsked, outcome, requestChanged, message }) {
+        decisions.push(!!requestChanged);
+        expect(message).toBeDefined();
+        if (requestChanged) return false;
+        ended.resolve(outcome);
+        goesAsAsked?.(() => false);
+        return true;
+      },
+    },
+  );
+  await expect(sending).rejects.toThrow("denied");
+  expect(decisions).toEqual([false, true]);
+  expect(await ended.promise).toBe("not_run");
+  expect(plugin.server.state.sent).toBe(0);
+});
+
+test("speech after a cardless approval still stops the send before it reaches the plugin", async () => {
+  await using plugin = await connectedPlugin("http");
+  const ended = Promise.withResolvers<AllowedCallOutcome | undefined>();
+  const sending = plugin.pool.callTool(
+    { plugin: "notes", server: "notes" },
+    "send",
+    { name: "v1" },
+    {
+      authorize({ goesAsAsked, outcome }) {
+        ended.resolve(outcome);
+        goesAsAsked?.(() => false);
+        return true;
+      },
+    },
+  );
+  await expect(sending).rejects.toThrow("request changed before sending");
+  expect(await ended.promise).toBe("not_run");
+  expect(plugin.server.state.sent).toBe(0);
+});
+
 describe.each<Transport>(["http", "stdio"])("over %s", (transport) => {
   test("a cancelled call leaves the other calls and an open card alone", async () => {
     await using plugin = await connectedPlugin(transport);

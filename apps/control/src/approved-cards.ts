@@ -15,8 +15,10 @@ type CardRow = {
   state: OwnerCard["state"];
   since: number;
   matches: string;
+  addresses: string | null;
   is_own_tool: number;
   is_untracked: number;
+  is_asked: number;
   cut_off: OwnerCard["cutOff"] | null;
   told: string | null;
   told_on_call: string | null;
@@ -44,7 +46,8 @@ export function ownCardsOf(database: Database, sessionId: string, taskId: string
 }
 
 /**
- * The cards that the owner approved, so that a restart of the daemon does not lose them. Of what was
+ * The cards that the owner approved, and the messages that went without one because they had asked for
+ * exactly them, so that a restart of the daemon does not lose them. Of what was
  * approved it keeps whom a message is for in the clear, and otherwise only fingerprints that
  * recognize the same thing in a later card. They are plain SHA-256, so whoever can read the ledger
  * can confirm a guess at something short. The table is created here, without a new ledger schema
@@ -66,14 +69,20 @@ export class ApprovedCardStore {
         state TEXT NOT NULL,
         since INTEGER NOT NULL,
         matches TEXT NOT NULL,
+        addresses TEXT,
         is_own_tool INTEGER NOT NULL,
         is_untracked INTEGER NOT NULL,
+        is_asked INTEGER NOT NULL DEFAULT 0,
         cut_off TEXT,
         told TEXT,
         told_on_call TEXT
       ) STRICT;
       CREATE INDEX IF NOT EXISTS approved_cards_session ON approved_cards (voice_session_id);
     `);
+    const has = database.query("SELECT 1 FROM pragma_table_info('approved_cards') WHERE name = ?");
+    if (!has.get("addresses")) database.run("ALTER TABLE approved_cards ADD COLUMN addresses TEXT");
+    if (!has.get("is_asked"))
+      database.run("ALTER TABLE approved_cards ADD COLUMN is_asked INTEGER NOT NULL DEFAULT 0");
   }
 
   /**
@@ -109,9 +118,9 @@ export class ApprovedCardStore {
       .query(`
         INSERT INTO approved_cards (
           approval_id, voice_session_id, thread_generation, task_id, plugin, tool, sends_message,
-          recipient, approved_at, state, since, matches, is_own_tool, is_untracked, cut_off,
-          told, told_on_call
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          recipient, approved_at, state, since, matches, addresses, is_own_tool, is_untracked, is_asked,
+          cut_off, told, told_on_call
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         card.approvalId,
@@ -126,8 +135,10 @@ export class ApprovedCardStore {
         card.state,
         card.since,
         JSON.stringify(card.matches),
+        card.addresses ? JSON.stringify(card.addresses) : null,
         Number(card.isOwnTool ?? false),
         Number(card.isUntracked ?? false),
+        Number(card.isAsked ?? false),
         card.cutOff ?? null,
         toldJson(card),
         card.toldOnCall ? JSON.stringify(card.toldOnCall) : null,
@@ -171,8 +182,10 @@ const toCard = (row: CardRow): OwnerCard => ({
   state: row.state,
   since: row.since,
   matches: JSON.parse(row.matches) as string[],
+  ...(row.addresses && { addresses: JSON.parse(row.addresses) as string[] }),
   ...(row.is_own_tool === 1 && { isOwnTool: true }),
   ...(row.is_untracked === 1 && { isUntracked: true }),
+  ...(row.is_asked === 1 && { isAsked: true }),
   ...(row.cut_off && { cutOff: row.cut_off }),
   ...(row.told_on_call !== null && { toldOnCall: toldCalls(row.told_on_call) }),
   ...(row.told !== null && { told: JSON.parse(row.told) as NonNullable<OwnerCard["told"]> }),

@@ -896,12 +896,15 @@ export const MESSAGE_ANSWERED =
 
 const words = {
   en: {
-    card: ({ plugin, tool, sendsMessage, saysWhatSentMeans, to, at, state }: WorkerCard) => {
+    card: (card: WorkerCard) => {
+      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
       const what = sendsMessage
         ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
         : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
       const shown = `the owner was shown a card with ${what}`;
-      const approved = `${shown} and approved it there`;
+      const approved = isAsked
+        ? `the owner had asked for exactly ${what}, so it needed no card`
+        : `${shown} and approved it there`;
       const went = `a card with ${what} went away before the owner had answered it`;
       const notAsked = `the owner was not asked about ${what}`;
       const how = {
@@ -978,12 +981,15 @@ const words = {
         .join("; ")}.`,
   },
   "es-ES": {
-    card: ({ plugin, tool, sendsMessage, saysWhatSentMeans, to, at, state }: WorkerCard) => {
+    card: (card: WorkerCard) => {
+      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
       const what = sendsMessage
         ? `el mensaje ${to ? `para ${quotedLabel(to)} ` : ""}por ${quotedLabel(plugin)}`
         : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
       const shown = `le salió en pantalla una tarjeta con ${what}`;
-      const approved = `${shown} y la aprobó ahí`;
+      const approved = isAsked
+        ? `había pedido exactamente ${what}, así que no hizo falta una tarjeta`
+        : `${shown} y la aprobó ahí`;
       const went = `una tarjeta con ${what} desapareció antes de que respondiera`;
       const notAsked = `no se le preguntó por ${what}`;
       const how = {

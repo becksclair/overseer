@@ -513,6 +513,7 @@ export function ActionApprovalCard({
         aria-label={heading}
       >
         <h2 aria-live="polite">{heading}</h2>
+        <p aria-live="polite">{approval.reason}</p>
         {"kind" in message ? (
           <ChatDetails message={message} loadFile={loadFile} />
         ) : (

@@ -127,12 +127,14 @@ import {
 } from "./live-awareness-reconcile.ts";
 import { within } from "./smoke-offline-startup.ts";
 import { cardRetry } from "./card-retry.ts";
+import { clearMessages } from "./clear-messages.ts";
 import { failedSave } from "./failed-save.ts";
 import { failedSends } from "./failed-send.ts";
 import { rememberedCorrection } from "./remembered-correction.ts";
 import {
   answeredAll,
   besideChecks,
+  messageCards,
   openWorkChecks,
   readOpenWork,
   workerReplies,
@@ -224,6 +226,7 @@ const scenarios: Record<string, ScenarioBuilder> = {
   ...rememberedCorrection,
   ...openWorkScenes,
   "card-retry": cardRetry,
+  "clear-messages": clearMessages,
 };
 
 const windowSeconds = 25;
@@ -591,6 +594,8 @@ type CallRecord = Omit<
   /** Only calls that are checked by what was open during them, with what settles that. */
   open?: OpenWork;
   cards?: RecordedCard[];
+  /** Only calls that are graded by what she said: the messages on those cards. */
+  messageCards?: ReturnType<typeof messageCards>;
   searches?: readonly HeldSearch[];
   /** What was started on the computer. Older records have only how it ended. */
   computer?: string | ComputerJob;
@@ -915,9 +920,10 @@ const dayOf = (at: number, zone: string) =>
 
 /** A call as the readings see it. */
 function sittingOfCall(
-  { assistantName, startedAt, moments, drafts, screen, leftForHer, zone }: CallRecord,
+  record: CallRecord,
   lines: readonly { at: number; who: string; text: string }[],
 ): SittingFacts {
+  const { assistantName, startedAt, moments, drafts, screen, leftForHer, zone } = record;
   // The first cue is the first thing she is asked for.
   const second = moments.filter(({ step }) => step.startsWith("cue"))[1];
   const later = second ? second.at - startedAt : Infinity;
@@ -931,6 +937,7 @@ function sittingOfCall(
           : [],
     ),
     drafts: drafts ?? [],
+    cards: record.messageCards,
     laterAnswers: lines.filter(({ at, who }) => at > later && who === assistantName).length,
     ...(screen?.shared && { screen }),
     ...(leftForHer && { reminders: standingReminders(leftForHer.reminders, zone) }),
@@ -2010,6 +2017,7 @@ export async function run(
         drafts: plan.grading ? lab.drafts().slice(draftsBefore) : lab.drafts(),
         ...(plan.grading && {
           grading: plan.grading,
+          messageCards: messageCards(call.control),
           screen: lab.screenUse(call.startedAt),
         }),
         cards,

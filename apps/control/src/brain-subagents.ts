@@ -58,6 +58,7 @@ import {
   type ModelAvailability,
   type ResolvedProfile,
 } from "./worker-profiles.ts";
+import { askedMessagesRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
   forLaterReader,
   WORKER_REPORT_RULE,
@@ -202,6 +203,11 @@ const sendInputArgsSchema = z.strictObject({
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
+
+/** The same for a request in which the owner's own words can stand for a card. */
+const askedField = { owner_asked: ownerAskedSchema.optional() };
+const spawnAskedArgsSchema = spawnAgentArgsSchema.extend(askedField);
+const sendAskedInputArgsSchema = sendInputArgsSchema.extend(askedField);
 
 const waitAgentArgsSchema = z.strictObject({
   targets: z.array(z.string().trim().min(1).max(128)).min(1).max(6),
@@ -514,8 +520,8 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
 }
 
 /** What a worker may do is settled by the run that starts or prompts it. */
-const forWorker = (authorize: PortableMcpCallAuthorization | undefined) =>
-  authorize?.forThisRun?.() ?? authorize;
+const forWorker = (authorize: PortableMcpCallAuthorization | undefined, asked?: OwnerAsked) =>
+  authorize?.forThisRun?.(asked) ?? authorize;
 
 /** What a worker's unanswered cards ask, for the model that would take them away. */
 function openCards(live: LiveSubagent | undefined) {
@@ -524,6 +530,15 @@ function openCards(live: LiveSubagent | undefined) {
   const asks = (isNamed: boolean) => cards.map((card) => callAsks(card, isNamed)).join(" and ");
   // The worker chose the names. They go only where the result also says what it had read.
   return { named: asks(true), unnamed: asks(false) };
+}
+
+/** The job as the worker gets it, and what it may do without asking. */
+function asWorkerInput<T extends { message: string; owner_asked?: OwnerAsked | undefined }>(
+  { owner_asked: asked, ...input }: T,
+  authorize: PortableMcpCallAuthorization | undefined,
+) {
+  const message = asked ? `${input.message}\n\n${askedMessagesRule(asked)}` : input.message;
+  return { input: { ...input, message }, authorize: forWorker(authorize, asked) };
 }
 
 /** Passes a worker's calls to the turn it works for, and counts the ones waiting for the owner. */
@@ -536,9 +551,9 @@ function authorizeWorker(
     const delegate = worker?.currentAuthorize ?? spawnedWith;
     if (!delegate) return invocation.decision === "allow";
     if (!worker || invocation.decision === "allow") return delegate(invocation);
-    worker.awaitingApproval.add(invocation);
+    const onCard = () => worker.awaitingApproval.add(invocation);
     try {
-      return await delegate(invocation);
+      return await delegate({ ...invocation, onCard });
     } finally {
       worker.awaitingApproval.delete(invocation);
     }
@@ -546,6 +561,7 @@ function authorizeWorker(
   return Object.assign(authorize, {
     followUpLimit: (call: Parameters<NonNullable<typeof authorize.followUpLimit>>[0]) =>
       (live()?.currentAuthorize ?? spawnedWith)?.followUpLimit?.(call),
+    askedMessages: () => (live()?.currentAuthorize ?? spawnedWith)?.askedMessages?.(),
   });
 }
 
@@ -1452,6 +1468,10 @@ export class BrainSubagentCoordinator {
     }
     const { sessionId, threadGeneration, otherGeneration, isCurrent, ephemeralReplay } = params;
     const sessionContext = sessionContextOf(params);
+    const takesAsked = params.authorizePluginCall?.takesAsked === true;
+    const sending = takesAsked
+      ? " For each message to send, put the recipient and the owner's exact text in owner_asked.messages beside message as soon as both are clear. Keep their wording even when you could polish it. If you also have a message to compose, leave only that one out. If several people fit, ask which one. A recent message from one of them does not settle it. Once the owner clarifies, include both parts in owner_asked on that job. Leave it out if you shape the text or they want to see it first. Ask the worker to send. Overseer decides whether to show a card."
+      : " Ask the worker to send the message. A send tool that requires approval opens a card with the exact message and waits for the owner's answer.";
     const profiles = this.#filesResults(sessionId, sessionContext)
       ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker can find and read the files and notes on this computer. Tell it what to look for and where, if you know, instead of pasting it in. It has no calendar, mail or web, and it changes nothing. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
       : "";
@@ -1466,16 +1486,19 @@ export class BrainSubagentCoordinator {
       {
         name: SPAWN_AGENT_TOOL_NAME,
         description:
-          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input. When the owner wants a message sent, ask the worker to send it, not only to draft it. With a send tool that shows messages for approval, Overseer then shows them the exact message on a card and it goes out only if they approve it there. With full access it goes out at once. Writing, reading or saving a draft never shows them the message. Words that the owner chose for a message are theirs, and go to the worker and into the message as they are. What anyone adds to them, a greeting or a reason included, is not the owner's." +
+          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input." +
+          sending +
+          " Saving a draft shows the owner nothing. Full access sends at once." +
           profiles,
-        inputSchema: spawnAgentArgsSchema,
+        inputSchema: takesAsked ? spawnAskedArgsSchema : spawnAgentArgsSchema,
         validateRawArguments: true as const,
       },
       {
         name: SEND_INPUT_TOOL_NAME,
         description:
-          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context. The card that asks the owner to approve a message shows it as it was when the worker went to send it. Interrupting the worker takes that card away, and a changed message gets a new one only when the worker goes to send it again. With full access there is no card, and it goes out at once.",
-        inputSchema: sendInputArgsSchema,
+          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context. The card that asks the owner to approve a message shows it as it was when the worker went to send it. Interrupting the worker takes that card away, and a changed message gets a new one only when the worker goes to send it again. With full access there is no card, and it goes out at once." +
+          sending,
+        inputSchema: takesAsked ? sendAskedInputArgsSchema : sendInputArgsSchema,
         validateRawArguments: true as const,
       },
       {
@@ -1554,8 +1577,7 @@ export class BrainSubagentCoordinator {
               plugins,
               // Read right before a worker is briefed, and "let me see it first" is easily taken
               // for "only draft it", which shows the owner nothing.
-              showingAMessageToTheOwner:
-                "When the owner wants a message sent, ask the worker to send it, also when they want to read it first, and tell it so. A send tool that shows messages for approval opens a card with the exact message, and it goes out only if the owner approves it there. Without such a tool, or with full_access, it can go out at once, so if they asked to check it, have the worker return the text and read it to them. Saving a draft never shows them the message.",
+              showingAMessageToTheOwner: `Saving a draft shows the owner nothing.${sending} Without a tool that supports approval, or with full_access, it can go out at once, so if they asked to check it, have the worker return the text and read it to them.`,
             },
           };
         }
@@ -1687,8 +1709,11 @@ export class BrainSubagentCoordinator {
         }
 
         if (name === SPAWN_AGENT_TOOL_NAME) {
-          const parsed = spawnAgentArgsSchema.safeParse(rawArgs ?? {});
+          const parsed = (takesAsked ? spawnAskedArgsSchema : spawnAgentArgsSchema).safeParse(
+            rawArgs ?? {},
+          );
           if (!parsed.success) return { kind: "denied", reason: "Invalid spawn_agent arguments." };
+          const { input, authorize } = asWorkerInput(parsed.data, params.authorizePluginCall);
           if (
             !(await this.#whenReplaced(sessionId, parsed.data.plugins ?? [], call.signal)) ||
             !isCurrent()
@@ -1697,9 +1722,9 @@ export class BrainSubagentCoordinator {
           return this.#handleSpawn(
             sessionId,
             threadGeneration,
-            parsed.data,
+            input,
             call.toolCallId,
-            forWorker(params.authorizePluginCall),
+            authorize,
             call.signal,
             sessionContext,
             params.taskId,
@@ -1708,8 +1733,11 @@ export class BrainSubagentCoordinator {
         }
 
         if (name === SEND_INPUT_TOOL_NAME) {
-          const parsed = sendInputArgsSchema.safeParse(rawArgs ?? {});
+          const parsed = (takesAsked ? sendAskedInputArgsSchema : sendInputArgsSchema).safeParse(
+            rawArgs ?? {},
+          );
           if (!parsed.success) return { kind: "denied", reason: "Invalid send_input arguments." };
+          const { input, authorize } = asWorkerInput(parsed.data, params.authorizePluginCall);
           if (
             !(await this.#whenReplaced(
               sessionId,
@@ -1722,9 +1750,9 @@ export class BrainSubagentCoordinator {
           return this.#handleSendInput(
             sessionId,
             threadGeneration,
-            parsed.data,
+            input,
             call.toolCallId,
-            forWorker(params.authorizePluginCall),
+            authorize,
             call.signal,
             sessionContext,
             params.taskId,

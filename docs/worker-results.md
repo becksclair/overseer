@@ -53,9 +53,10 @@ That answer does not say whether it arrived or was read. Answered: Sent, word fo
 ```
 
 The record comes from the `owner_card` events of that worker, so it survives a restart. It also says
-when the owner declined, did not answer or was never asked, and when an approved call came to
-nothing. If the daemon ended during an approved call, nobody knows whether it went through, and the
-record says so. The worker itself reads the same answers under `ownerApprovals` in the result of its run.
+when the owner declined, did not answer or was never asked, when a message needed no card because they
+had asked for exactly it, and when an approved call came to nothing. If the daemon ended during an
+approved call, nobody knows whether it went through, and the record says so. The worker itself reads
+the same answers under `ownerApprovals` in the result of its run.
 
 Plugins that send messages rarely say what their answer leaves open. The WhatsApp plugin's "sent"
 means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record

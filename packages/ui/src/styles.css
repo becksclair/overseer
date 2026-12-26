@@ -167,6 +167,10 @@
 }
 
 .action-approval-card--message {
+  > p {
+    overflow-wrap: anywhere;
+  }
+
   .action-approval-card__payload {
     min-height: 5lh;
     max-height: none;
