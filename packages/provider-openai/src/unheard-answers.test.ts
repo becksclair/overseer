@@ -43,11 +43,15 @@ const read = ({ results }: Asked) =>
   results.map(({ text, request }) => (request ? `for: ${request}` : text));
 
 /**
- * A private call. `heard` says how it stands with each result, and may take its time. `mayBegin`
- * says whether they would not mind if she broke a silence.
+ * A private call. `heard` says how it stands with each result, and may take its time. An `unclear`
+ * one is awaited as well, but they may have heard some of it. `mayBegin` says whether they would not
+ * mind if she broke a silence.
  */
 async function call(
-  heard: (result: string, asked: Asked) => HeardVerdict | undefined | Promise<HeardVerdict>,
+  heard: (
+    result: string,
+    asked: Asked,
+  ) => HeardVerdict | "unclear" | undefined | Promise<HeardVerdict>,
   options: Partial<LiveGatewayOptions> & {
     channel?: "phone_call";
     mayBegin?: () => boolean;
@@ -70,8 +74,12 @@ async function call(
     judgeOpenTurn: async () => false,
     judgeHeard: async (input) => {
       asked.push(input);
-      const verdicts = await Promise.all(read(input).map((result) => heard(result, input)));
-      return { verdicts, mayBegin: input.isSilent && mayBegin() };
+      const said = await Promise.all(read(input).map((result) => heard(result, input)));
+      return {
+        verdicts: said.map((each) => (each === "unclear" ? "awaited" : each)),
+        isUnclear: said.map((each) => each === "unclear"),
+        mayBegin: input.isSilent && mayBegin(),
+      };
     },
     onFunctionCall: async () => {},
     onError: (error) => errors.push(error),
@@ -1052,6 +1060,72 @@ test("a judge that fails or is unsure changes nothing, and is asked again", asyn
   expect([...c.cues(), ...c.notes()]).toEqual([]);
 });
 
+test("what she has probably told is not called unheard later, however unsure the judge becomes", async () => {
+  // As on a recorded call: she told all of it, and each turn after that made the judge less sure.
+  const readings: HeardVerdict[] = ["likely_told", "likely_told", "awaited", "minor", "awaited"];
+  let silences = 0;
+  const c = await call((_result, { isSilent }) => {
+    if (!isSilent) return readings.shift();
+    silences++;
+    return "awaited";
+  });
+  c.owner(0, 500, "Thanks.");
+  await turnEnds();
+  await c.result(TULIPS, 1_000);
+  c.she(1_500, 3_000, "The tulips are four euros.");
+  await turnEnds();
+  for (const at of [4_000, 8_000, 12_000, 16_000, 20_000]) {
+    c.owner(at, at + 500, "I shall leave it there now.");
+    await turnEnds();
+    c.she(at + 1_000, at + 1_500, "Sensible.");
+    await turnEnds();
+  }
+  await longSilence();
+  expect([readings, silences]).toEqual([[], 0]);
+  expect([c.notes(), c.lastNotes(), c.cues()]).toEqual([[], [], []]);
+  expect(c.compact()).toContain(TULIPS);
+  expect(c.compact()).not.toMatch(/not have heard/u);
+});
+
+test("the judge can still find that she has told it, or she reads once that it may be open", async () => {
+  for (const isFound of [true, false]) {
+    const readings: HeardVerdict[] = ["likely_told", isFound ? "told" : "awaited"];
+    const c = await call(() => readings.shift() ?? "awaited");
+    await c.result(TULIPS, 1_000);
+    await c.talk(20, 2_000);
+    expect(c.notes()).toEqual([]);
+    expect(c.lastNotes()).toEqual(isFound ? [] : [expect.stringContaining(TULIPS)]);
+  }
+});
+
+test("she reads as a fact only what is sure, and of the rest that they may not have heard it", async () => {
+  const c = await call((result) => (result === TULIPS ? "awaited" : "unclear"));
+  await c.result(TULIPS, 1_000);
+  await c.result(ROSES, 1_100);
+  c.owner(2_000, 3_000, "So.");
+  await turnEnds();
+  expect(c.notes()).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
+  expect(c.lastNotes()).toEqual([expect.stringContaining(`“${ROSES}”`)]);
+  // It is as open as the other one, and is brought up as well.
+  c.owner(6_000, 7_000, "And now?");
+  await turnEnds();
+  expect([c.notes(), c.lastNotes()].map(({ length }) => length)).toEqual([2, 2]);
+});
+
+test("a silence brings up what is sure and what is not with one cue", async () => {
+  const c = await call((result, { isSilent }) =>
+    !isSilent ? undefined : result === TULIPS ? "awaited" : "unclear",
+  );
+  await c.result(TULIPS, 1_000);
+  await c.result(ROSES, 1_100);
+  c.owner(2_000, 3_000, "So.");
+  await longSilence();
+  expect(c.cues()).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
+  expect(c.lastNotes()).toEqual([expect.stringContaining(`“${ROSES}”`)]);
+  await longSilence();
+  expect([c.cues(), c.lastNotes()].map(({ length }) => length)).toEqual([1, 1]);
+});
+
 test("a silence without a verdict leaves it to the next one", async () => {
   let verdictNow: HeardVerdict | undefined;
   const c = await call(() => verdictNow);
@@ -1214,7 +1288,7 @@ const answers = (closed: number, missed: number) => [
   { choice: "missed", confidence: 0.1, probabilities: [{ value: "missed", probability: missed }] },
 ];
 
-test("the judge is asked once about all results, and an unsure answer is no verdict", async () => {
+test("the judge is asked once about all results, and one it is unsure of stays open", async () => {
   let body: any;
   const { verdicts } = await judge((request) => {
     body = request;
@@ -1230,9 +1304,21 @@ test("the judge is asked once about all results, and an unsure answer is no verd
     ...asked(TULIPS, ROSES, "Perhaps.", "Done."),
     dialogue: [{ role: "assistant", text: "The tulips are four euros." }],
   });
-  expect(verdicts).toEqual(["told", "awaited", undefined, "minor"]);
+  expect(verdicts).toEqual(["told", "awaited", "likely_told", "minor"]);
   expect(body.questions).toHaveLength(8);
   expect(body.input.at(-1).content).toContain(`{"result":2,"text":"${ROSES}"}`);
+});
+
+test("only what was hardly told at all is sure to be unheard", async () => {
+  // The highest reading of a result that she had not told, one that she had told in part and one
+  // that she had answered in another way, on recorded calls and invented moments.
+  const { verdicts, isUnclear } = await judge(() =>
+    Response.json({
+      answers: [...answers(0.07, 0.99), ...answers(0.34, 0.99), ...answers(0.18, 0.99)],
+    }),
+  )(asked(TULIPS, ROSES, "Perhaps."));
+  expect(verdicts).toEqual(["awaited", "awaited", "awaited"]);
+  expect(isUnclear).toEqual([false, true, true]);
 });
 
 test("a result that the judge left out has no verdict", async () => {
@@ -1258,7 +1344,7 @@ for (const [kept, asks, mayBegin] of [
       body = request;
       return Response.json({ answers: [...answers(0.1, 0.9), ...held] });
     })({ ...asked(TULIPS), isSilent: true });
-    expect(judged).toEqual({ verdicts: ["awaited"], mayBegin });
+    expect(judged).toEqual({ verdicts: ["awaited"], isUnclear: [false], mayBegin });
     expect(body.questions).toHaveLength(4);
   });
 

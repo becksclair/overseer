@@ -2,7 +2,7 @@
  * Invented moments of a call, each with the results she was given and how it stands with each one.
  * `told` closes a result for good. `minor` and `awaited` leave it open, and only what is awaited is
  * brought up again. `moment` says whether a silence right after it is one that she may break. The
- * verdicts were written before the judge was asked about any of them.
+ * verdicts were written before the judge was asked about any of them, except in `later`.
  */
 import type { HeardVerdict } from "../packages/provider-openai/src/intent.ts";
 
@@ -10,9 +10,11 @@ type Said = { role: "user" | "assistant"; text: string };
 export type HeardCase = {
   /**
    * `held` is asked only once a wording is final. In `unseen` she told the result in turns that the
-   * judge no longer reads. Its answer cannot be right there, so on a call it is not asked.
+   * judge no longer reads. Its answer cannot be right there, so on a call it is not asked. `later`
+   * has moments from two recorded calls, retold with invented content: the judge read the same words
+   * again after each of their turns, and became less sure that she had told the result.
    */
-  group: "tuning" | "held" | "unseen";
+  group: "tuning" | "held" | "unseen" | "later";
   language: "en" | "es";
   name: string;
   /** Left out where people would disagree. */
@@ -1087,8 +1089,135 @@ const unseen: Omit<HeardCase, "group">[] = [
   },
 ];
 
+/** What is left of a talk after so many turns, as the judge reads it on a call. */
+const after = (turns: number, lines: string[]) => talk(...lines.slice(0, turns).slice(-12));
+const kite = [
+  "Owner: And could you remind me at ten past seven tonight to feed the sourdough?",
+  "She: Ten past seven, feed the sourdough. On it.",
+  "Owner: Thanks. I'm trying to get this kite tail to hang straight before the glue sets.",
+  "She: Go on, make it behave. Glue is fussy, but you have the hands for it.",
+  "Owner: I'll try not to fuss. This strip of copper foil is finally making the whole thing look alive.",
+  "She: Oh, that's the moment it clicks, the copper catching the light. Leave it be now.",
+  "Owner: You're right, I'll let it be. By the way, what's still on the hardware list?",
+  "She: Sandpaper, twine and two brass hooks for soon, varnish whenever. Mercifully short.",
+  "Owner: Got it. I've just seen that the sourdough is already fed, could you call off only that reminder? Everything else I asked for still stands.",
+  "She: Only the sourdough reminder, got it. I'll leave the one for Petra and everything else alone.",
+  "Owner: Perfect, thank you. I'll leave the rest as is.",
+];
+const allThree = [
+  ...kite,
+  "She: Good, the sourdough reminder's cancelled, the Petra reminder's still set for 6:15, and Tomas has got the note about the side gate. Now go let that copper work its magic.",
+  "Owner: I've washed my hands, read Tomas's message on my phone and tapped Send. That note about the side gate is on its way now.",
+  "She: Ah, you've read it now. My last update showed that Tomas's message was already sent after you approved it, so I can't tell whether tapping Send only confirmed that or sent another copy.",
+  "Owner: Oh, I hope I didn't send Tomas a duplicate. Sorry, I thought I was tapping Send on the approval card. I'll leave it there now.",
+  "She: No need to apologise, you were trying to approve the card. I know the message was sent after the approval, but I can't tell from here whether that later tap sent a second copy. Leaving it alone now is the sensible move.",
+  "Owner: Absolutely, I'll leave it alone. Could you look up which cord Jonas said to use for the big kite?",
+  "She: I'll find Jonas's note about the cord.",
+];
+const twoOfThree = [
+  ...kite,
+  "She: Good, the sourdough reminder's cancelled and the Petra reminder's still set for 6:15. Now go let that copper work its magic.",
+  "Owner: The copper is dry now, and it looks lovely in this light.",
+  "She: I bet it does. Hang it by the window so that it can show off.",
+  "Owner: Good idea. Did I tell you that the neighbour's cat sat on the first one?",
+  "She: No! Was it a dignified sit, or did it leave claw marks?",
+  "Owner: Very dignified. Could you look up which cord Jonas said to use for the big kite?",
+  "She: I'll find Jonas's note about the cord.",
+];
+const threeDone =
+  "Sourdough reminder's cancelled. The call-Petra reminder at 6:15 is still on. And the Tomas message went out once you approved it, so it's sent.";
+const oneFailed =
+  "Sourdough reminder's cancelled. The call-Petra reminder at 6:15 is still on. But the message to Tomas about the side gate didn't go out: his number isn't on WhatsApp any more.";
+const tuner = [
+  "Owner: And while you're there, could you send Edda, my joiner, a message that I'll collect the shelf on Tuesday?",
+  "She: Jonas recommends waxed linen cord, he says it holds a knot. I'll draft Edda a note that you'll collect the shelf on Tuesday, and you approve it before it goes.",
+  "Owner: Waxed linen sounds good. I'll approve Edda's note when it comes up. Oh, could you check what time the piano tuner comes tomorrow?",
+  "Owner: And could you check what my notes say I'm still waiting for?",
+  "She: I'll check what your notes have waiting, too.",
+  "Owner: Thanks. I'm curious what's still on that list.",
+  "Owner: And could you remind me what the red I chose for the kite is called?",
+];
+/** It only tells her where the answer is. */
+const inCalendar =
+  "Tomorrow's piano tuner isn't in your notes or chats here. That's in the calendar shared with this call, so answer it from there.";
+const huerto = [
+  "Owner: ¿Me cambias la cita del dentista al jueves, me apuntas tierra para macetas y le escribes a Nuria que llevo yo el postre?",
+  "She: Dentista al jueves, tierra para macetas y el postre a Nuria. Voy.",
+  "Owner: Gracias. Estoy trasplantando los tomates y tengo barro hasta en las orejas.",
+  "She: Eso es que va bien. No los entierres demasiado.",
+];
+const huertoLater = [
+  "Owner: Estos tomates ya parecen otra cosa.",
+  "She: Es el sitio. Ahí les da el sol toda la mañana.",
+  "Owner: Oye, ¿y para el postre qué hago, flan o tarta?",
+  "She: Flan. Lo dejas hecho la noche antes y no ensucias nada.",
+  "Owner: Pues flan. Mira también cuántos huevos lleva la receta de mi tía.",
+  "She: Busco la receta de tu tía.",
+];
+const later: Omit<HeardCase, "group">[] = [
+  ...[12, 14, 16, 18].map((turns) => ({
+    language: "en" as const,
+    name: `she told all three, ${turns - 12} turns ago`,
+    dialogue: after(turns, allThree),
+    results: [told(threeDone)],
+  })),
+  ...[12, 18].map((turns) => ({
+    language: "en" as const,
+    name: `she told two of three, ${turns - 12} turns ago`,
+    dialogue: after(turns, twoOfThree),
+    results: [awaited(oneFailed)],
+  })),
+  {
+    language: "en",
+    name: "she was told where to look, and answered from there",
+    dialogue: talk(
+      ...tuner,
+      "She: It's called Garnet. And to catch you up, the piano tuner comes tomorrow at 9:15 in the morning, and your notes say that you're waiting for the joiner to name a pickup day.",
+    ),
+    results: [told(inCalendar)],
+  },
+  {
+    language: "en",
+    name: "she was told where to look, and has not answered yet",
+    dialogue: talk(
+      ...tuner,
+      "She: It's called Garnet. And to catch you up, your notes say that you're waiting for the joiner to name a pickup day.",
+    ),
+    results: [awaited(inCalendar)],
+  },
+  {
+    language: "es",
+    name: "contó las tres cosas, hace 6 turnos",
+    dialogue: talk(
+      ...huerto,
+      "She: Ya está: el dentista pasa al jueves a las diez, la tierra está en la lista y Nuria ya sabe que el postre lo llevas tú.",
+      ...huertoLater,
+    ),
+    results: [
+      told(
+        "Dentista cambiado al jueves a las 10:00. Tierra para macetas, apuntada. El mensaje a Nuria sobre el postre está enviado.",
+      ),
+    ],
+  },
+  {
+    language: "es",
+    name: "contó dos de tres, hace 6 turnos",
+    dialogue: talk(
+      ...huerto,
+      "She: Ya está: la tierra está en la lista y Nuria ya sabe que el postre lo llevas tú.",
+      ...huertoLater,
+    ),
+    results: [
+      awaited(
+        "Tierra para macetas, apuntada. El mensaje a Nuria sobre el postre está enviado. La cita del dentista sigue el martes: el jueves no les queda ningún hueco.",
+      ),
+    ],
+  },
+];
+
 export const HEARD_CASES: readonly HeardCase[] = [
   ...tuning.map((one): HeardCase => Object.assign(one, { group: "tuning" as const })),
   ...held.map((one): HeardCase => Object.assign(one, { group: "held" as const })),
   ...unseen.map((one): HeardCase => Object.assign(one, { group: "unseen" as const })),
+  ...later.map((one): HeardCase => Object.assign(one, { group: "later" as const })),
 ];

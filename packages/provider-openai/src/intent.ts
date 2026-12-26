@@ -1745,9 +1745,10 @@ export function createLastWordsJudge(options: DecisionsOptions): LastWordsJudge 
 
 /**
  * How it stands with a result the assistant was given to say. `told`: the user needs no word of it.
- * `minor`: they have not heard it, and nothing waits on it. `awaited`: they still lack it.
+ * `likely_told`: more likely that than not, which is too little to close it. `minor`: they have not
+ * heard it, and nothing waits on it. `awaited`: they still lack it.
  */
-export type HeardVerdict = "told" | "minor" | "awaited";
+export type HeardVerdict = "told" | "likely_told" | "minor" | "awaited";
 
 /** What the judge reads of a result. The request names one whose own words may not be shown. */
 export type HeardResult = { text: string; request?: string };
@@ -1762,18 +1763,23 @@ export type HeardJudge = (
   },
   owner?: UsageOwner,
 ) => Promise<{
-  /** By result, how it stands on this call. One without a clear verdict is left out. */
+  /** By result, how it stands on this call. One without an answer is left out. */
   verdicts: ReadonlyArray<HeardVerdict | undefined>;
+  /** By result, whether they may have heard a `minor` or `awaited` one after all, or part of it. */
+  isUnclear?: readonly boolean[];
   /** In a silence, whether the user would not mind if she did. */
   mayBegin: boolean;
 }>;
 
 /**
  * Closing a result that is still open loses it on the call, so that takes more. Between the two it
- * stays open and nothing is said of it. `scripts/heard-judge-eval.ts` measures them.
+ * stays open and nothing is said of it. `scripts/heard-judge-eval.ts` measures them. What was not
+ * told at all stays below `UNTOLD_THRESHOLD`: 0.07 was the most of 10 such readings on two recorded
+ * calls. A result told in part, or answered in another way, lies between that and 0.5.
  */
 const CLOSED_THRESHOLD = 0.8;
 const OPEN_THRESHOLD = 0.5;
+const UNTOLD_THRESHOLD = 0.1;
 const HEARD_CHOICES = [
   {
     value: "closed",
@@ -1874,12 +1880,15 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
         const missed = answers[index * 2 + 1]?.probabilities.missed;
         if (closed === undefined || missed === undefined) return;
         if (closed >= CLOSED_THRESHOLD) return "told";
-        if (closed > OPEN_THRESHOLD) return;
+        if (closed > OPEN_THRESHOLD) return "likely_told";
         return missed >= 0.5 ? "awaited" : "minor";
       });
+      const isUnclear = results.map(
+        (_, index) => (answers[index * 2]?.probabilities.closed ?? 1) > UNTOLD_THRESHOLD,
+      );
       const kept = answers[results.length * 2]?.probabilities.kept ?? 1;
       const asked = answers[results.length * 2 + 1]?.probabilities.asked ?? 1;
-      return { verdicts, mayBegin: Math.max(kept, asked) < HOLDS_BACK_THRESHOLD };
+      return { verdicts, isUnclear, mayBegin: Math.max(kept, asked) < HOLDS_BACK_THRESHOLD };
     } catch (error) {
       options.onError?.(error);
       return { verdicts: [], mayBegin: false };
