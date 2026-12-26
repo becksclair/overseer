@@ -7993,19 +7993,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return { ...words, additions: progress?.().additions };
       };
       /**
-       * What she said that the owner asked for before she had the words of anyone else, and how often
-       * they had added to the request by then. What is read later cannot have put it there.
+       * What she said that the owner asked for before she had the words of anyone else, how often she
+       * said it in one job, and how often they had added to the request by then. What is read later
+       * cannot have put it there, but it can have asked for one more.
        */
-      const statedFirst = new Map<string, number | undefined>();
+      const statedFirst = new Map<string, { additions: number | undefined; times: number }>();
       const ownerAsks = (asked: OwnerAsked): AskedDoubt => {
         const { additions } = progress?.() ?? {};
         const { messages = [] } = asked;
         const carried = ledger.transcriptTailNow(dispatchId)?.sources ?? [];
-        if (!mayQuoteOthers() && areOnly(carried, OWNERS_OWN))
-          for (const stated of [...messages, ...(asked.actions ?? [])])
-            statedFirst.set(statementKey(stated), additions);
-        const clean = new Set(
-          [...statedFirst].flatMap(([key, then]) => (then === additions ? [key] : [])),
+        if (!mayQuoteOthers() && areOnly(carried, OWNERS_OWN)) {
+          const keys = [...messages, ...(asked.actions ?? [])].map(statementKey);
+          for (const key of keys) {
+            const before = statedFirst.get(key);
+            const times = keys.filter((other) => other === key).length;
+            statedFirst.set(key, {
+              additions,
+              times:
+                before && before.additions === additions ? Math.max(before.times, times) : times,
+            });
+          }
+        }
+        const clean = new Map(
+          [...statedFirst].flatMap(([key, then]) =>
+            then.additions === additions ? [[key, then.times]] : [],
+          ),
         );
         return async (proposed, signal, after) => {
           const isAction = "action" in proposed;
@@ -8037,7 +8049,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               !hasAdded &&
               !namesInFull &&
               !(isAction && proposed.needsCheck) &&
-              clean.has(statementKey(stated))
+              (isAction ? proposed.nth : 0) < (clean.get(statementKey(stated)) ?? 0)
             )
               return stillCurrent;
             if (!isAction && namesInFull && !ownerGaveFullName(proposed.to, words.instruction))

@@ -93,6 +93,10 @@ const validator = new CfWorkerJsonSchemaValidator();
 
 export type PluginToolPermissionDecision = "allow" | "require_approval";
 
+/** A tool that also says it can destroy something is not taken to only read. */
+const onlyReads = (hints: CachedMcpToolAnnotations | undefined): boolean =>
+  hints?.readOnlyHint === true && hints.destructiveHint !== true;
+
 /**
  * Evaluate whether a plugin MCP tool call can run immediately or must bubble up an approval card.
  * Tool annotations are hints only; daemon enablement, OAuth scopes, and this tier gate authority.
@@ -102,7 +106,7 @@ export function evaluatePluginToolPermission(
   annotations?: CachedMcpToolAnnotations,
 ): PluginToolPermissionDecision {
   if (tier === "full_access") return "allow";
-  if (annotations?.readOnlyHint === true && annotations.destructiveHint !== true) return "allow";
+  if (onlyReads(annotations)) return "allow";
   if (tier === "allow_low_risk") {
     // A send destroys nothing but cannot be taken back, so acting on the outside world always asks.
     if (annotations?.openWorldHint === true) return "require_approval";
@@ -117,8 +121,7 @@ export function evaluatePluginToolPermission(
  * its plugin. A hint that is missing says the opposite, as in the MCP specification.
  */
 const isHarmless = (hints: CachedMcpToolAnnotations | undefined): boolean =>
-  hints?.readOnlyHint === true ||
-  (hints?.destructiveHint === false && hints.openWorldHint === false);
+  onlyReads(hints) || (hints?.destructiveHint === false && hints.openWorldHint === false);
 
 /**
  * Filter out MCP Apps UI-only tools (`_meta.ui.visibility` contains `"app"` without `"model"`),
@@ -146,8 +149,7 @@ function toCachedTool(tool: Tool, note?: string): CachedMcpTool {
   const annotations: CachedMcpToolAnnotations | undefined = tool.annotations
     ? {
         ...(tool.annotations.readOnlyHint !== undefined && {
-          // A tool that says both can destroy something, so it is not taken to only read.
-          readOnlyHint: tool.annotations.readOnlyHint && tool.annotations.destructiveHint !== true,
+          readOnlyHint: onlyReads(tool.annotations),
         }),
         ...(tool.annotations.destructiveHint !== undefined && {
           destructiveHint: tool.annotations.destructiveHint,
@@ -1207,7 +1209,7 @@ export class PortableMcpPool {
     signal: AbortSignal | undefined,
     meta?: Record<string, unknown>,
   ) {
-    if (conn.rawTools.get(review.tool)?.annotations?.readOnlyHint !== true)
+    if (!onlyReads(conn.rawTools.get(review.tool)?.annotations))
       throw new MessageReviewError("The plugin has no way to show this to the owner.");
     let shown;
     try {

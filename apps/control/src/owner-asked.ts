@@ -257,6 +257,8 @@ type ProposedAction = {
   args: Record<string, unknown>;
   /** What the worker filled in can hold more than what was looked up, so the statement is not enough. */
   needsCheck?: true;
+  /** How many calls that the same statement was good for came before this one. */
+  nth: number;
 };
 
 /** Says why the owner has to be asked after all, for them to read, or nothing if they need not. */
@@ -285,11 +287,12 @@ export type Match = {
   ambiguous?: true;
 };
 
+/** A statement, and how often it was made, which is how often it can go without a card. */
+type StatedTimes = { asked: StatedAction; times: number };
 /** A call that was stated, as far as the statement settles it. */
 type ActionMatch = {
-  asked: StatedAction;
-  /** How often exactly this was stated, and so how often it can go without a card. */
-  times: number;
+  /** The statement that the call belongs to. If nothing tells which it is, each that it can be. */
+  of: [StatedTimes, ...StatedTimes[]];
   /** Why it is not simply that, for the owner to read. */
   differs?: string;
   needsCheck?: true;
@@ -301,12 +304,27 @@ const isSet = (value: unknown) => value !== undefined && value !== null;
 const leftOpen = ({ worker_fills, arguments: args }: StatedAction) =>
   worker_fills.filter((name) => !isSet(args[name]));
 
-/** Why a call is not simply the action that was stated for it, for the owner to read. */
+/** What the owner has to see about a stated call, whoever asked for it. */
+function riskOf({ destroys, pays, reaches_others }: StatedAction): string | undefined {
+  if (destroys) return "It can take something away for good.";
+  if (pays) return "It can cost money.";
+  if (reaches_others) return "It can reach other people.";
+}
+
+/**
+ * Whether one statement says more about a call than another that says the same about the rest of it.
+ */
+const saysMore = (one: StatedAction, other: StatedAction) => {
+  const [more, less] = [one, other].map(({ arguments: args }) => Object.entries(args));
+  return (
+    more!.length > less!.length &&
+    less!.every(([name, value]) => isDeepStrictEqual(one.arguments[name], value))
+  );
+};
+
+/** Why the arguments of a call are not the stated ones, for the owner to read. */
 function differsFrom(stated: StatedAction, args: Record<string, unknown>): string | undefined {
   const open = leftOpen(stated);
-  if (stated.destroys) return "It can take something away for good.";
-  if (stated.pays) return "It can cost money.";
-  if (stated.reaches_others) return "It can reach other people.";
   // An empty value can erase what is there, so it is a difference like any other.
   for (const [name, value] of Object.entries(args))
     if (
@@ -485,29 +503,50 @@ export class AskedByOwner {
     { plugin, server, tool, isOneOfSeveral }: ActionCall,
     args: Record<string, unknown>,
   ): ActionMatch | undefined {
-    const tried = (this.asked.actions ?? [])
-      .filter(
-        (stated) =>
-          stated.plugin === plugin &&
-          stated.tool === tool &&
-          (stated.server === undefined || stated.server === server),
-      )
-      .map((asked) => ({
-        asked,
-        differs:
-          isOneOfSeveral && !asked.server
-            ? `It was not said that ${quotedLabel(server)} should do it.`
-            : differsFrom(asked, args),
-      }));
-    const { asked, differs } = tried.find((one) => !one.differs) ?? tried[0] ?? {};
-    if (!asked) return;
-    const isAlike = (one: { asked: StatedAction }) =>
-      isDeepStrictEqual(one.asked.arguments, asked.arguments);
+    const ofPlugin = (this.asked.actions ?? []).filter(
+      (stated) =>
+        stated.plugin === plugin && (stated.server === undefined || stated.server === server),
+    );
+    const all = ofPlugin.filter((stated) => stated.tool === tool);
+    const fitting = all.filter((stated) => !differsFrom(stated, args));
+    const near = all.filter(({ arguments: stated }) =>
+      Object.entries(stated).every(
+        ([name, value]) => args[name] === undefined || isDeepStrictEqual(args[name], value),
+      ),
+    );
+    const possible = [fitting, near, all].find((some) => some.length) ?? [];
+    // The one that says most about the call is the one that it was stated for.
+    const closest = possible.filter((one) => !possible.some((other) => saysMore(other, one)));
+    const of: StatedTimes[] = [];
+    for (const asked of closest) {
+      const same = of.find((one) => isDeepStrictEqual(one.asked.arguments, asked.arguments));
+      if (same) same.times++;
+      else of.push({ asked, times: 1 });
+    }
+    const [first, ...others] = of;
+    if (!first) return;
+    const { asked } = first;
+    const open = leftOpen(asked);
+    // Whatever a worker looked up, it must not be what only another statement gave, for others to see.
+    const lookedUp = ofPlugin.find(
+      (other) =>
+        riskOf(other) &&
+        open.some(
+          (name) => isSet(args[name]) && isDeepStrictEqual(other.arguments[name], args[name]),
+        ),
+    );
+    const risky = closest.find(riskOf) ?? lookedUp;
+    const differs =
+      (risky && riskOf(risky)) ??
+      (others.length
+        ? "It is not clear which of the things that you asked for this is."
+        : isOneOfSeveral && !asked.server
+          ? `It was not said that ${quotedLabel(server)} should do it.`
+          : differsFrom(asked, args));
     return {
-      asked,
-      times: tried.filter(isAlike).length,
+      of: [first, ...others],
       ...(differs && { differs }),
-      ...(leftOpen(asked).some((name) => typeof args[name] === "object") && { needsCheck: true }),
+      ...(open.some((name) => typeof args[name] === "object") && { needsCheck: true }),
     };
   }
 

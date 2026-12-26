@@ -66,6 +66,8 @@ function chatPlugin() {
     answer: "sent" as "sent" | "error" | "none" | "lateError" | "lostReply",
     /** What was put into the owner's calendar, or taken out of it. */
     calendar: [] as string[],
+    /** What the tool that shows a draft says of itself. */
+    viewer: { readOnlyHint: true } as { readOnlyHint: boolean; destructiveHint?: boolean },
     /** Changes what the draft says once someone looks at it. */
     onShown: undefined as undefined | (() => void),
   };
@@ -143,7 +145,7 @@ function chatPlugin() {
     );
     server.registerTool(
       "show_draft",
-      { inputSchema: { id: z.string(), proof: z.string() }, annotations: { readOnlyHint: true } },
+      { inputSchema: { id: z.string(), proof: z.string() }, annotations: state.viewer },
       async ({ id }) => {
         const { to, text } = state.drafts[Number(id)]!;
         const shown = {
@@ -2259,6 +2261,17 @@ test("identical names in a listing cannot fall back to a number chosen by the wo
   expect(at.state.judged).toEqual([]);
 });
 
+test("a tool that says it can destroy something is not run to show the owner a draft", async () => {
+  const at = await owner();
+  at.chat.viewer = { readOnlyHint: true, destructiveHint: true };
+  let views = 0;
+  at.chat.onShown = () => void views++;
+  await at.handOver(asked());
+  expect(JSON.stringify(at.state.replies)).toContain("no way to show this to the owner");
+  expect(views).toBe(0);
+  expect(at.chat.sent).toEqual([]);
+});
+
 const EVENT = { title: "Dentist", start: "2026-12-29T10:00:00" };
 const event = (...changes: Partial<StatedAction>[]): OwnerAsked => ({
   actions: (changes.length ? changes : [{}]).map((change) =>
@@ -2438,6 +2451,115 @@ test.each([
   },
 );
 
+const SHARED = {
+  arguments: { ...EVENT, calendar: "team" },
+  worker_fills: [],
+  reaches_others: true,
+};
+test.each<[string, Partial<StatedAction>[]]>([
+  ["the same entry", [{}, SHARED]],
+  ["the same entry, stated the other way round", [SHARED, {}]],
+  ["another entry", [{}, { ...SHARED, arguments: { title: "Team day", calendar: "team" } }]],
+  ["a call that leaves the same open", [{}, { reaches_others: true }]],
+])(
+  "a calendar that others see is not one that a worker looked up, with %s stated for it",
+  async (_case, stated) => {
+    const at = await owner();
+    at.state.script = adds({ calendar: "team" });
+    expect((await at.refusedOnCard(event(...stated))).reason).toContain("can reach other people");
+    expect(at.chat.calendar).toEqual([]);
+  },
+);
+
+test("an entry of their own still goes beside one that others see", async () => {
+  for (const stated of [
+    [{}, SHARED],
+    [{ arguments: { ...EVENT, calendar: "own" } }, { reaches_others: true }],
+  ]) {
+    const at = await owner();
+    at.state.script = adds();
+    await at.goes(event(...stated));
+    expect(at.chat.calendar).toEqual([ADDED]);
+  }
+});
+
+const EYES = { title: "Eye exam", start: "2026-12-30T09:00:00" };
+test("a changed entry counts as the one that it changes, and leaves the others alone", async () => {
+  const at = await owner();
+  const eyes = adds(EYES);
+  const both = event({}, { arguments: EYES });
+  at.state.script = `${adds({ ...EYES, guests: [] })} ${adds()} ${eyes}`;
+  const adding = at.handOver(both);
+  const changed = await at.cardOf(adding);
+  expect(changed.reason).toContain('"guests" is not what you');
+  at.answer(changed.approvalId, "approve");
+  const second = await at.cardOf(adding);
+  expect(second.reason).toContain("done or tried once already");
+  expect(second.args.summary).toContain("Eye exam");
+  at.answer(second.approvalId, "deny");
+  await adding;
+  expect(at.chat.calendar).toHaveLength(2);
+  expect(at.chat.calendar[1]).toBe(ADDED);
+});
+
+test.each(["approve", "deny"] as const)(
+  "an entry that can be any of those stated counts as each of them (%s)",
+  async (decision) => {
+    const both = event({}, { arguments: EYES });
+    const at = await owner();
+    at.state.script = adds({ title: "Appointment" });
+    const adding = at.handOver(both);
+    const unclear = await at.cardOf(adding);
+    expect(unclear.reason).toContain("not clear which");
+    at.answer(unclear.approvalId, decision);
+    await adding;
+    const before = at.chat.calendar.length;
+    for (const entry of [EVENT, EYES]) {
+      at.state.script = adds(entry);
+      await at.refusedOnCard(both);
+    }
+    expect(at.chat.calendar).toHaveLength(before);
+  },
+);
+
+test("a statement that fits two ways is not settled by their order", async () => {
+  const [byTitle, byStart] = [
+    { arguments: { title: EVENT.title }, worker_fills: ["calendar", "start"] },
+    { arguments: { start: EVENT.start }, worker_fills: ["calendar", "title"] },
+  ];
+  for (const stated of [event(byTitle, byStart), event(byStart, byTitle)]) {
+    const at = await owner();
+    at.state.script = adds();
+    expect((await at.refusedOnCard(stated)).reason).toContain("not clear which");
+    expect(at.chat.calendar).toEqual([]);
+  }
+});
+
+test("what was stated once before anything was read covers one entry, and more are checked", async () => {
+  const at = await owner();
+  at.state.script = `await tools.chat.read_messages({}); ${adds()}`;
+  await at.goes(event());
+  // What was read can have asked for the second.
+  at.state.verdict = "confirm";
+  at.state.script = adds({ calendar: "work" });
+  await at.refusedOnCard(event({}, {}));
+  expect(at.state.judged).toHaveLength(1);
+  expect(at.chat.calendar).toEqual([ADDED]);
+});
+
+test("two workers at once cannot both use what was stated once before anything was read", async () => {
+  const at = await owner();
+  at.state.script = `await tools.chat.read_messages({});`;
+  await at.handOver(event());
+  at.state.verdict = "confirm";
+  at.state.script = `await Promise.all([${["own", "work"].map((calendar) => `(async () => { ${adds({ calendar })} })()`).join(", ")}]);`;
+  const adding = at.handOver(event({}, {}));
+  at.answer((await at.cardOf(adding)).approvalId, "deny");
+  await adding;
+  expect(at.state.judged).toHaveLength(1);
+  expect(at.chat.calendar).toHaveLength(1);
+});
+
 const twoServers = () => owner(undefined, "desktop", true, ["team"]);
 test("with several servers in a plugin the statement says which one it is for", async () => {
   const at = await twoServers();
@@ -2499,7 +2621,8 @@ test("an action holds as it was stated before anything was read, and else asks",
   const at = await owner("Put the date from Ilse's message into my calendar");
   const later = { arguments: { title: "Dentist" }, worker_fills: ["calendar", "start"] };
   at.state.script = `await tools.chat.read_messages({}); ${adds()}`;
-  await at.goes(event(later));
+  // They want it in two calendars, and the second one follows below.
+  await at.goes(event(later, later));
   // The worker's result is there now, and it can have asked for another one.
   at.state.script = adds({ title: "Call Oskar" });
   const other = event({ ...later, arguments: { title: "Call Oskar" } });

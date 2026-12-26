@@ -28,6 +28,7 @@ import {
   contentKey,
   deliveredText,
   recipientKeys,
+  type StatedAction,
   statementKey,
   type AskedDoubt,
   type OwnerAsked,
@@ -420,8 +421,8 @@ type Acted = {
     compared: number;
   };
   state: "approved" | "declined" | AllowedCallOutcome;
-  /** The action that she had stated for it, if she had. */
-  asked?: string;
+  /** The action that she had stated for it, if she had, or each that it can have been. */
+  asked?: string[];
 };
 
 /**
@@ -516,6 +517,8 @@ function describeAction(
 export class PluginApprovals {
   readonly #pending = new Map<string, Pending>();
   readonly #cards = new Map<string, OwnerCard[]>();
+  /** What was stated for the calls that are being checked, so that no two of them use the same. */
+  readonly #beingChecked = new Set<string>();
   /** The purchases that the owner is being asked about, each until its answer is on record. */
   readonly #openOrders = new Set<{
     scope: DaemonToolScope;
@@ -1046,7 +1049,7 @@ export class PluginApprovals {
               compared: 0,
             },
           }),
-          ...(action && { asked: statementKey(action.asked) }),
+          ...(action && { asked: action.of.map(actionKey) }),
           state,
         };
         acted.add(call);
@@ -1057,22 +1060,28 @@ export class PluginApprovals {
       const action = message
         ? undefined
         : asked?.matchAction({ plugin, server, tool: tool.name, isOneOfSeveral }, toolArgs);
-      /** What the owner asked for once is done once in a request, whatever a worker fills in. */
-      const claims = Array.from({ length: action?.times ?? 0 }, (_, nth) =>
-        fingerprint({
-          request: scope.taskId,
-          plugin,
-          server,
-          tool: tool.name,
-          stated: action!.asked.arguments,
-          nth,
-        }),
-      );
-      const freeClaim = () => {
-        const tries = this.#everywhere(session).filter(({ state }) => state !== "not_run");
-        return claims.find((claim) => !tries.some(({ matches: held }) => held.includes(claim)));
+      const actionKey = ({ asked: { arguments: args } }: { asked: StatedAction }) =>
+        fingerprint({ request: scope.taskId, plugin, server, tool: tool.name, stated: args });
+      /**
+       * What the owner asked for once is done once in a request, whatever a worker fills in. For each
+       * statement that the call can belong to, this is the first of its times that is still free.
+       */
+      const freeClaims = () => {
+        const held = new Set([
+          ...this.#beingChecked,
+          ...this.#everywhere(session).flatMap(({ state, matches: of }) =>
+            state === "not_run" ? [] : of,
+          ),
+        ]);
+        return (action?.of ?? []).flatMap((one) => {
+          const claims = Array.from({ length: one.times }, (_, nth) => ({
+            nth,
+            id: fingerprint({ stated: actionKey(one), nth }),
+          }));
+          return claims.find(({ id }) => !held.has(id)) ?? [];
+        });
       };
-      const withClaim = () => [freeClaim() ?? [], matches].flat();
+      const withClaims = () => [...freeClaims().map(({ id }) => id), ...matches];
       /** The card tells the owner for whom this person was taken, and nothing else is in doubt. */
       let settlesRecipient = false;
       const settle = (
@@ -1212,17 +1221,22 @@ export class PluginApprovals {
         const confirmed = previous === "card" ? undefined : previous;
         if (stated && asked.fromDraft && author?.sources === "kept-out")
           doubt = "This draft may contain private material.";
+        const [claim] = freeClaims();
         const proposed = stated
           ? stated.asked
           : {
-              action: action!.asked,
+              action: action!.of[0].asked,
               args: toolArgs,
               ...(action!.needsCheck && { needsCheck: true as const }),
+              nth: claim?.nth ?? 0,
             };
-        if (proposed && (!doubt || stated?.unproven) && previous !== "card") {
+        if (proposed && (stated || claim) && (!doubt || stated?.unproven) && previous !== "card") {
+          if (claim) this.#beingChecked.add(claim.id);
           const other = await asked
             .doubt(proposed, signal, confirmed?.since)
             .catch(() => "Nobody could check that you asked for it.");
+          // What follows runs in one go until the call or its card holds the claim.
+          if (claim) this.#beingChecked.delete(claim.id);
           if (typeof other === "function") stillCurrent = other;
           if (typeof other === "string") doubt ??= other;
           else if (stillCurrent && !stillCurrent()) doubt = "You have added something since.";
@@ -1250,10 +1264,13 @@ export class PluginApprovals {
         const isDeclined = (what: Acted) =>
           what.state === "declined" &&
           isOf({ plugin, server, tool })(what) &&
-          (what.asked === statementKey(action!.asked) || shareOne(what.matches, own));
+          shareOne(
+            [...(what.asked ?? []), ...what.matches],
+            [...action!.of.map(actionKey), ...own],
+          );
         if (!doubt && action && acted.some(isDeclined))
           doubt = "You said no to this before, in the same request.";
-        if (!doubt && action && !freeClaim())
+        if (!doubt && action && !freeClaims().length)
           doubt = "What you asked for was done or tried once already in this request.";
         if (!doubt && message)
           doubt = this.#claim(scope, message, stated!.asked, true, callOutcome, asked.fromDraft);
@@ -1264,7 +1281,7 @@ export class PluginApprovals {
           const times = { at: this.#approvedAt, since: now };
           const sent: OwnerCard = {
             ...change,
-            matches: withClaim(),
+            matches: withClaims(),
             ...(message && { addresses }),
             ...times,
             state: "approved",
@@ -1399,7 +1416,7 @@ export class PluginApprovals {
       const since = Date.now();
       const shown: OwnerCard = {
         ...about,
-        matches: withClaim(),
+        matches: withClaims(),
         ...(message && { addresses }),
         at: since,
         since,
