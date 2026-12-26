@@ -202,6 +202,8 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 
 - **One turn, no task.** Once the operator is free, she gets everything of that conversation that is
   untold at that moment, so jobs that end close together share a turn. No waiting time decides that.
+  While something else has the operator for longer than two minutes, the owner gets the outcome as it is.
+  A card can hold the operator for days, so nothing waits with one, whichever came first.
   Her only tool is `write_to_owner`. She writes a message and names the work it covers, says that the
   owner knows something already, or leaves it in the inbox. What she writes outside the tool is not shown.
 - **Told once.** Whether each outcome is still untold is asked again in the transaction that posts. If
@@ -209,10 +211,10 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   An outcome that changed is offered again. The post, its inbox item and the end of the row are one
   transaction, so a restart neither loses the message nor sends a second one.
 - **The owner comes first.** A message, a call, a Reset or the switch ends her turn, and what she has
-  not posted stays untold. On a call she can say it there, and what is left follows after the hang-up.
+  not posted stays untold. So does a request from somebody else who is on the line. On a call she can say it there, and what is left follows after the hang-up.
   An errand that ends during a call alerts them as it is, since a call can last.
-- **It never tries forever.** If her turn fails, or she ends it without a decision, the owner gets the
-  outcome as it is, with an alert. `own_post.failed` in the diagnostics log has the reason. The same happens
+- **It never tries forever.** If her turn fails, takes longer than two minutes or ends without a
+  decision, or if three of her messages are refused, the owner gets the outcome as it is, with an alert. `own_post.failed` in the diagnostics log has the reason. The same happens
   if the switch is off, or if no model may read the outcome.
 - **Data stays data.** The outcomes are outside background, fenced and one JSON line each. The message
   has the sources of what she was given. The notification says only that a job is finished, failed or

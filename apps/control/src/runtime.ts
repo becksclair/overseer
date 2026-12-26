@@ -873,6 +873,7 @@ export type OperatorRuntimeOptions = Omit<
   | "desktopAccess"
   | "onDesktopEdge"
   | "onOwnWritingChanged"
+  | "onCardsChanged"
   | "camera"
   | "canStartCamera"
   | "setAnalysisMode"
@@ -1213,6 +1214,8 @@ export type OperatorRuntimeOptions = Omit<
   slowToolCallMs?: number;
   /** How long a Reset waits for the turn it cancelled to end. */
   resetWaitMs?: number;
+  /** How long work that has ended waits for the operator before it goes out as it is. */
+  ownPostPatienceMs?: number;
   /** Short-lived, isolated Brain reads. There is no foreground operator fallback. */
   backgroundReads?: {
     unread: boolean;
@@ -5484,6 +5487,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     whenFree: () => drainSoon(),
     onAbort: (abortId, commandId) => void idleAborts.set(idleAbortEventId(abortId), commandId),
     stopWaitMs: options.resetWaitMs ?? 5_000,
+    patienceMs: options.ownPostPatienceMs,
     onError: options.onError,
   });
 
@@ -7989,7 +7993,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       onAppLeft: () => jobAlerts.appLeft(),
       // One that is under way posts nothing once this is off, and what it was to tell goes out raw.
-      onOwnWritingChanged: () => void ownPosts.stop(),
+      onOwnWritingChanged() {
+        void ownPosts.stop();
+        drainSoon();
+      },
+      // Work that has ended does not wait with a card, whichever of them came first.
+      onCardsChanged: () => drainSoon(),
       showFiles,
       onStandingInstructionsChanged() {
         for (const [id, connection] of openAiConnections) {
@@ -10236,6 +10245,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ownPosts: {
         mayTell: (sessionId, generation) =>
           mayWriteUnasked(sessionId) === "yes" &&
+          !heldByApproval() &&
           generation === ledger.operatorGeneration(sessionId)?.threadGeneration &&
           !service.onFullLinePhone(sessionId),
         tell: (sessionId, dedupeKey) => jobAlerts.tellItem(sessionId, dedupeKey),
@@ -11697,12 +11707,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return head;
   }
 
+  /** Requests on calls that are on their way to the operator. */
+  let requestsOnCalls = 0;
+
   /** Probe only the head. A different head need never wait for an old probe to finish. */
   async function drainQueue(): Promise<void> {
-    if (closing || !slot.free) return;
-    const head = queueLedgerAccess(currentQueueHead);
-    if (!head) return ownPosts.next();
-    if (head.probing) return;
+    if (closing) return;
+    const head = slot.free ? queueLedgerAccess(currentQueueHead) : undefined;
+    // A request on a call takes the operator in a moment and cannot wait for her to have written.
+    if (slot.free && !head) return requestsOnCalls ? undefined : ownPosts.next();
+    ownPosts.heldUp(() => heldByApproval() !== undefined);
+    if (!head || head.probing) return;
     head.probing = true;
     let failure: { error: unknown } | undefined;
     try {
@@ -13645,18 +13660,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {
+    if (call.name !== "delegate_to_operator")
+      return call.afterHangUp
+        ? handleLastWords({ ...call, afterHangUp: true })
+        : actOnFunctionCall(call, assertOpenAiCall(call));
     let isLastWords = call.afterHangUp;
-    if (call.name === "delegate_to_operator" && isPrivateConversation(call.voiceSessionId)) {
-      if (!isLastWords) assertOpenAiCall(call);
-      if (isOwnCheck(slot.task) || slot.state === "writing") {
+    if (!isLastWords) assertOpenAiCall(call);
+    requestsOnCalls += 1;
+    try {
+      // Whoever is on the line comes before what she writes. Her check of a reply is the owner's.
+      if (
+        (slot.state === "writing" && sessionAuthState(call.voiceSessionId) !== "owner_locked") ||
+        (isOwnCheck(slot.task) && isPrivateConversation(call.voiceSessionId))
+      ) {
         await makeWayForCall();
         // If they hung up meanwhile, this was their last request on that call.
         if (hungUpCalls.has(call.providerSessionId)) isLastWords = true;
       }
+      await (isLastWords
+        ? handleLastWords({ ...call, afterHangUp: true })
+        : actOnFunctionCall(call, assertOpenAiCall(call)));
+    } finally {
+      requestsOnCalls -= 1;
+      drainSoon();
     }
-    return isLastWords
-      ? handleLastWords({ ...call, afterHangUp: true })
-      : actOnFunctionCall(call, assertOpenAiCall(call));
   };
 
   const actOnFunctionCall = async (
