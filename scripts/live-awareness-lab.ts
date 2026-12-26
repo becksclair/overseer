@@ -966,7 +966,8 @@ export async function openLab(options: {
         provider: "openai" as const,
         connectionEpoch: session.connectionEpoch as number,
       };
-      const tapped = new Set<string>();
+      /** When the owner first tapped each card. */
+      const tapped = new Map<string, number>();
       /** The newest approval card on the owner's screen. */
       const newestCard = () => {
         const last = control.findLast(({ message }) => message.type === "action.approval");
@@ -977,7 +978,7 @@ export async function openLab(options: {
         if (!approval) return undefined;
         const { approvalId, taskId } = approval;
         const answer = (decision: "approve" | "deny") => () => {
-          if (decision === "approve") tapped.add(approvalId);
+          if (decision === "approve" && !tapped.has(approvalId)) tapped.set(approvalId, Date.now());
           socket.send(
             JSON.stringify(envelope(identity, "ApprovalRespond", { approvalId, decision }, taskId)),
           );

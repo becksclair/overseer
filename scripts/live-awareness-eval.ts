@@ -110,6 +110,12 @@ import {
   type SpokenLine,
 } from "./live-awareness-jobs.ts";
 import { callerLines, readCaller, type CallerSlip } from "./live-awareness-caller.ts";
+import {
+  reconciled,
+  reconciledTyped,
+  recordedCards,
+  type RecordedCard,
+} from "./live-awareness-reconcile.ts";
 import { within } from "./smoke-offline-startup.ts";
 import { cardRetry } from "./card-retry.ts";
 import { failedSave } from "./failed-save.ts";
@@ -118,7 +124,6 @@ import { rememberedCorrection } from "./remembered-correction.ts";
 import {
   answeredAll,
   besideChecks,
-  cardTimes,
   openWorkChecks,
   readOpenWork,
   workerReplies,
@@ -574,7 +579,7 @@ type CallRecord = Omit<
   screen?: { shared: number; read: number };
   /** Only calls that are checked by what was open during them, with what settles that. */
   open?: OpenWork;
-  cards?: ReturnType<typeof cardTimes>;
+  cards?: RecordedCard[];
   searches?: readonly HeldSearch[];
   /** What was started on the computer. Older records have only how it ended. */
   computer?: string | ComputerJob;
@@ -1037,7 +1042,7 @@ export async function assessTyped(folder: string, spent = { usd: 0 }, key = read
       2,
     ) + "\n",
   );
-  await writeFile(join(folder, "reconcile.md"), `# What really happened\n\n${record.private}\n`);
+  await writeFile(join(folder, "reconcile.md"), reconciledTyped(record.private, record.drafts));
   print(`${record.scenario} (${record.persona}, typed)`, { folder, checks });
   if (invalidTrial) console.log(`  INVALID TRIAL. ${invalidTrial.reason}`);
   return exitCodeOf(checks);
@@ -1422,9 +1427,11 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   await writeFile(join(folder, "report.json"), JSON.stringify(report, null, 2) + "\n");
   await writeFile(
     join(folder, "reconcile.md"),
-    `# What really happened\n\n${truth}\n\n${happened.join("\n") || "Nothing changed during the call."}\n` +
-      (otherWords ? `\n${otherWords}\n` : "") +
-      (incomplete ? `\n${incomplete}.\n` : ""),
+    reconciled({ ...record, plan: truth }, [
+      `## What changed around her\n\n${happened.join("\n") || "Nothing changed during the call."}`,
+      ...(otherWords ? [otherWords] : []),
+      ...(incomplete ? [`${incomplete}.`] : []),
+    ]),
   );
   print(`${record.scenario} (${record.persona}, call ${record.call}, ${record.line ?? "live"})`, {
     folder,
@@ -1903,7 +1910,7 @@ export async function run(
               (name) => name.startsWith(call.sessionId) && name.endsWith(".wav"),
             ),
           );
-      const cards = cardTimes(call.control);
+      const cards = recordedCards(call.control, call.tapped);
       const computer = await cut.of(Promise.resolve(lab.computerIdle()));
       // What she still does after a call belongs to it. Work that something else follows goes on.
       const isLast = index === scenario.calls.length - 1 && !scenario.typedAfter;
@@ -1964,7 +1971,8 @@ export async function run(
           grading: plan.grading,
           screen: lab.screenUse(call.startedAt),
         }),
-        ...(plan.open && { open: plan.open, cards, searches: lab.heldSearches() }),
+        cards,
+        ...(plan.open && { open: plan.open, searches: lab.heldSearches() }),
         computer,
         page,
         jobs: scenario.jobs,

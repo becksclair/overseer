@@ -228,7 +228,7 @@ async function played(how: Played) {
         startedAt: Date.now(),
         assistantName: "Kate",
         pageErrors: [],
-        tapped: new Set<string>(),
+        tapped: new Map<string, number>(),
         control,
         muteCaller: async () => {},
         tellCaller: async (_kind: string, cue: string) => {

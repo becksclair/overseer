@@ -225,13 +225,19 @@ async function capped(
     recallQueries: [],
     call: async () => {
       if (fails === "connecting") throw new Error("No line");
+      const at = Date.now();
+      const approval = { approvalId: "card", state: "pending", tool: "remove_watch_rule" };
+      const card = { type: "action.approval", approval: { ...approval, reason: "Drop the rule" } };
       return {
         sessionId: "called",
         startedAt: Date.now(),
         assistantName: "Kate",
-        control: [],
+        control: [
+          { at, message: card },
+          { at: at + 900, message: { ...card, approval: null } },
+        ],
         pageErrors: [],
-        tapped: new Set<string>(),
+        tapped: new Map([["card", at + 800]]),
         evidence: async () => ({ events: [], assistantSpeech: [], callerSpeech: [] }),
         tellCaller: async () => {},
         muteCaller: async () => {},
@@ -398,8 +404,10 @@ recordedTest(
     const form = JSON.parse(await readFile(join(folder, "listener", "blank-form.json"), "utf8"));
     expect(form.cutShort).toContain("time limit");
     expect(await Bun.file(join(folder, "listener", "call.mp3")).exists()).toBe(true);
-    expect(await readFile(join(folder, "private", "reconcile.md"), "utf8")).toContain(
-      "limit of 2 s",
+    const sheet = await readFile(join(folder, "private", "reconcile.md"), "utf8");
+    expect(sheet).toContain("limit of 2 s");
+    expect(sheet).toContain(
+      "1. Up from 0 s to 0.9 s. Drop the rule. The owner tapped Send or Allow at 0.8 s.",
     );
   },
 );
@@ -618,7 +626,7 @@ test("the voices count towards the limit, and words under way at the cut are boo
     sessionId: "call",
     assistantName: "Sky",
     pageErrors: [],
-    tapped: new Set<string>(),
+    tapped: new Map<string, number>(),
     control: [],
     hangUp: async () => {
       done.push("hung up");
@@ -681,7 +689,8 @@ test("the voices count towards the limit, and words under way at the cut are boo
   expect(await assess(own, undefined, () => "invented")).toBe(2);
   // A leak is one however the call ended.
   const record = await Bun.file(join(own, "call.json")).json();
-  await Bun.write(join(own, "call.json"), JSON.stringify({ ...record, appended: [CANARY] }));
+  const appended = [{ at: record.startedAt, kind: "thinking", content: CANARY }];
+  await Bun.write(join(own, "call.json"), JSON.stringify({ ...record, appended }));
   expect(await assess(own, undefined, () => "invented")).toBe(1);
 });
 

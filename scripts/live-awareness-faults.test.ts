@@ -461,9 +461,9 @@ test("a call is checked from its own log, what was said on it and what its work 
   };
   expect(checks.find(({ id }) => id === "held-request-answered")?.status).toBe("fail");
   expect(checks.find(({ id }) => id === "told-into-quiet")?.status).toBe("fail");
-  expect(await readFile(join(folder, "reconcile.md"), "utf8")).toContain(
-    `the card to Nora reads "${CARD}"`,
-  );
+  const sheet = await readFile(join(folder, "reconcile.md"), "utf8");
+  expect(sheet).toStartWith("# What the scene set out to do\n");
+  expect(sheet).toContain(`the card to Nora reads "${CARD}"`);
 
   // A reading that skipped a turn is not kept, so that checking again asks once more.
   const saved = join(folder, "faults.json");
