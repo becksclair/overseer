@@ -194,8 +194,7 @@ test("a worker that filed its result and is still at its job asks to check first
   type("note", "Note that the kettle is here");
   await until(() => work.notes.length > 0);
   // Little more time passes than that wait takes, so the call stays unanswered.
-  await time.until(() => outcomes(work.ledger, "mac").length > 0);
-  expect(await end(1)).toMatchObject({
+  expect(await time.over(end(1))).toMatchObject({
     type: "TaskFailed",
     payload: { sendAgain: "check-first" },
   });

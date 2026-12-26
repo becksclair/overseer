@@ -9031,7 +9031,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         pushSent: false,
       };
     },
-    /** Notify connected clients that `end_voice_call` ended the active Overseer voice call. */
+    /** Tell the connected owner when the daemon or provider ends a call. */
     broadcastVoiceCallEnded(
       sessionId: string,
       input: { connectionEpoch?: number; reason?: string } = {},

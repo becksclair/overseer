@@ -67,6 +67,7 @@ import {
   sessionPlanSuccessResultSchema,
   settingsCapabilitiesSchema,
   voiceCallEndedControlMessageSchema,
+  OPENAI_OUT_OF_CREDITS,
   sessionCallControlMessageSchema,
   waitingTasksControlMessageSchema,
 } from "@overseer/protocol";
@@ -155,6 +156,7 @@ import {
   LiveSpeakingState,
   liveAppendEvent,
   liveErrorText,
+  isOutOfCredits,
 } from "@overseer/provider-openai";
 import { hasInboundAudioStarted, untilCallEnds, waitForMicrophoneAccess } from "./call-media.ts";
 import { createCommandDelivery, type SendResult } from "./command-delivery.ts";
@@ -3383,6 +3385,7 @@ window.overseer.control.onMessage((raw) => {
           parsed.connectionEpoch !== identity.connectionEpoch)
       )
         return;
+      if (parsed.reason === OPENAI_OUT_OF_CREDITS) return endForCredits();
       const endedEvent = {
         type: "overseer.voice_call.ended",
         ...(parsed.reason ? { reason: parsed.reason } : {}),
@@ -3460,6 +3463,8 @@ function handleRealtime(raw: string) {
   } catch {
     return;
   }
+  if ((event.type === "error" || event.type === "session.closed") && isOutOfCredits(event.error))
+    return endForCredits();
   syntheticMicrophone?.record(event);
   if (event.type === "session.started") {
     if (activeCallLatency && activeCallLatency.marks.sessionStartedAtMs === undefined) {
@@ -4348,6 +4353,12 @@ function showError(error: unknown) {
   const message = error instanceof Error ? error.message : "Unexpected desktop error";
   entry("error", message);
   setVoiceStatus("Needs attention");
+}
+
+function endForCredits() {
+  if (!running || callLifetime.signal.aborted) return;
+  entry("error", OPENAI_OUT_OF_CREDITS);
+  void queueSessionStop();
 }
 
 function queueSessionStop(call = callGeneration, endedEvent?: Record<string, unknown>) {
