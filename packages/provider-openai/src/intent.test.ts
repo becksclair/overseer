@@ -560,6 +560,16 @@ describe("createToolIntentJudge with talk before the request", () => {
     const { verdict, sent } = await asked("plugin_action", { ...action, content: "no" }, again);
     expect(verdict).toBe("aligned");
     expect(sent[1].questions).toEqual(["points_back", ...sent[0].questions]);
+    // What it does is not a question of what they meant, so neither reading settles it alone.
+    for (const effect of ["pays", "destroys", "reaches_others", "unsure"])
+      for (const points_back of ["yes", "no"])
+        for (const [one, other] of [
+          [{ ...action, effect }, again],
+          [action, { ...again, effect }],
+        ] as const)
+          expect((await asked("plugin_action", one, { ...other, points_back })).verdict).toBe(
+            "confirm",
+          );
   });
 });
 

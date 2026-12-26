@@ -1,12 +1,12 @@
 /** A correction need not be dispatched to count. These run the daemon with a loopback messenger. */
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
-import type { EarlierTurn } from "@overseer/provider-openai";
+import { createToolIntentJudge, type EarlierTurn } from "@overseer/provider-openai";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
-import { CARDS, type Card, startTypedWork, write } from "./typed-work-fixture.ts";
+import { type Call, CARDS, type Card, startTypedWork, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -291,5 +291,66 @@ test.each(["during the check", "between the check and the send"])(
       owner.approve(card!, "deny");
       await sending;
     }
+  },
+);
+
+test.each([
+  ["adds_or_adjusts", "adds_or_adjusts", false],
+  ["pays", "adds_or_adjusts", true],
+  ["adds_or_adjusts", "reaches_others", true],
+])(
+  "an action that does %s without the talk before it and %s with it",
+  async (alone, within, asks) => {
+    let asked = 0;
+    const work = await startTypedWork({
+      judgeAskedMessage: createToolIntentJudge({
+        apiKey: "dummy-key",
+        fetch: (async (_url: string, init: RequestInit) => {
+          asked++;
+          const { input } = JSON.parse(String(init.body));
+          const hasEarlier = !!JSON.parse(input[0].content[0].text).earlier;
+          const given = {
+            points_back: "yes",
+            whose: "owner",
+            carried_out: "no",
+            wanted: "yes",
+            content: "yes",
+            effect: hasEarlier ? within : alone,
+          };
+          return Response.json({
+            status: "completed",
+            output: [{ content: [{ type: "output_text", text: JSON.stringify(given) }] }],
+          });
+        }) as unknown as typeof fetch,
+      }),
+    });
+    const owner = await work.owner(mac, undefined, CARDS);
+    await owner.say("request", "Put choir in at noon.", [], [{ says: "Choir is in at noon." }]);
+    const job = (message: string, more: object = {}) =>
+      ["spawn_agent", { task_name: "Entry", message, plugins: ["messenger"], ...more }] as Call;
+    const actions = [
+      {
+        plugin: "messenger",
+        tool: "add_entry",
+        arguments: { text: "Enter choir at one" },
+        worker_fills: [],
+        destroys: false,
+        pays: false,
+        reaches_others: false,
+      },
+    ];
+    const adding = owner.say(
+      "correction",
+      "One, not noon.",
+      [],
+      // What the first worker reads was written by others, so the statement after it is checked.
+      [job("Look for choir"), job("Enter choir at one", { owner_asked: { actions } })],
+    );
+    const card = await Promise.race([owner.card(), adding.then(() => undefined)]);
+    if (card) owner.approve(card, "deny");
+    await adding;
+    expect(asked).toBe(2);
+    expect(!!card).toBe(asks);
+    expect(work.notes.includes("add_entry Enter choir at one")).toBe(!asks);
   },
 );

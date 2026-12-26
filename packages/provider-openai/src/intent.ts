@@ -3262,7 +3262,7 @@ async function judgeAsked(
     proposed: unknown;
     signal: AbortSignal;
   },
-): Promise<{ verdict: "aligned" | "confirm"; pointsBack: unknown }> {
+): Promise<{ verdict: "aligned" | "confirm"; pointsBack: unknown; isHarmless: boolean }> {
   const instructions = earlier.length
     ? [always, EARLIER_SAID, POINTS_BACK, afterTalk?.instructions].join("")
     : always;
@@ -3341,7 +3341,11 @@ async function judgeAsked(
     throw new Error(`No whole answer (${incomplete_details?.reason ?? status})`);
   const given = JSON.parse(answer) as Record<string, unknown>;
   const isClear = Object.entries(asked).every(([name, [clear]]) => given[name] === clear);
-  return { verdict: isClear ? "aligned" : "confirm", pointsBack: given.points_back };
+  return {
+    verdict: isClear ? "aligned" : "confirm",
+    pointsBack: given.points_back,
+    isHarmless: given.effect === asked.effect?.[0],
+  };
 }
 
 /**
@@ -3374,6 +3378,8 @@ export function createToolIntentJudge(options: DecisionsOptions): ToolIntentJudg
           earlier?.length ? judgeAsked(boundedOptions, check, { ...asked, earlier }) : undefined,
         ]);
         if (signal.aborted) return undefined;
+        // What a call does is the same whatever the owner meant, so no reading of their words settles it.
+        if (within && !(alone.isHarmless && within.isHarmless)) return "confirm";
         // "Six, not five" can look clear by itself, while the talk before it says six of what.
         if (!within || within.pointsBack === "no") return alone.verdict;
         return within.pointsBack === "yes" ? within.verdict : "confirm";

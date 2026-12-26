@@ -122,6 +122,16 @@ function startMessenger() {
           return answer;
         },
       );
+      // Can invite guests, so it says that it reaches the outside world, like a calendar's tool.
+      server.registerTool(
+        "add_entry",
+        {
+          description: "Add an entry to a calendar.",
+          inputSchema: { text: z.string() },
+          annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+        },
+        async ({ text }) => done("add_entry", text),
+      );
       // Says nothing of what it does, as many plugins do.
       server.registerTool("next", { description: "Turn to the next page." }, async () =>
         done("next"),
