@@ -11,7 +11,11 @@ import type { HindsightMemory } from "./hindsight-memory.ts";
 import { RecallPages } from "./hindsight-recall.ts";
 import { runningTask, SESSION } from "./interrupted-task-fixture.ts";
 import type { Ledger } from "./ledger.ts";
-import { formatHindsightMemories, normalizeBriefFingerprint } from "./live-context-briefing.ts";
+import {
+  formatHindsightMemories,
+  normalizeBriefFingerprint,
+  noteTold,
+} from "./live-context-briefing.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { HEARD, HEARD_IN_PUBLIC, HEARD_TOO } from "./source-facts.ts";
 
@@ -312,6 +316,181 @@ test("on a call, what the owner said again has the date of the last time", () =>
   expect(texts([said(tuesday, 10), repeated], {})).toEqual([
     `(memory; 2026-03-04 10:10:00) ${tuesday}`,
   ]);
+});
+
+test("on a call, memories that differ only at the end are two memories", () => {
+  const start = "We talked about the shelves, the lamp and the garden for a while. ".repeat(4);
+  const items = ["Thursday", "Tuesday"].map((day) => ({
+    text: `${start}The flight is on ${day}.`,
+    domain: "private:kate",
+  }));
+  const told = formatHindsightMemories(items);
+  expect(told.map(({ text }) => text)).toEqual(items.map(({ text }) => `(memory) ${text}`));
+  expect(new Set(told.map(({ key }) => key)).size).toBe(2);
+  const exclude = new Set([normalizeBriefFingerprint("- " + told[0]!.text)]);
+  expect(formatHindsightMemories(items, { exclude })).toMatchObject([{ text: told[1]!.text }]);
+  // In any script, and with any sign.
+  const others = ["Полёт в четверг", "Полёт во вторник", "It cost 9 €", "It cost 9 $"];
+  expect(
+    texts(
+      others.map((text) => ({ text })),
+      {},
+    ),
+  ).toHaveLength(4);
+});
+
+test("on a call, a memory that was cut comes back whole, once, beside what is new", () => {
+  const chat = "We talked about the shelves, the lamp and the garden for a while. ".repeat(24);
+  const long = (id: string) => ({ text: `${id}. ${chat}The flight moved to ${id}.` });
+  const items = ["Thursday", "Friday", "Monday"].map(long);
+  const told = new Set<string>();
+  const tell = (found: HindsightBackgroundItem[]) => {
+    const lines = formatHindsightMemories(found, { exclude: told });
+    noteTold(told, lines);
+    return lines.map(({ text }) => text);
+  };
+  expect(tell(items).every((text) => text.startsWith("(memory; cut short"))).toBe(true);
+
+  // Two do not fit at once, and what is new keeps its own room.
+  const fresh = long("Sunday");
+  expect(tell([...items, fresh])).toEqual([`(memory) ${items[0]!.text}`, `(memory) ${fresh.text}`]);
+  expect(tell([...items, fresh])).toEqual([`(memory) ${items[1]!.text}`]);
+  expect(tell([items[2]!])).toEqual([`(memory) ${items[2]!.text}`]);
+  expect(tell([...items, fresh])).toEqual([]);
+
+  // However long it is, the best match comes.
+  const longest = { text: `${chat}${chat}The flight moved to Saturday.` };
+  expect(tell([longest])).toMatchObject([expect.stringContaining("; cut short")]);
+  expect(tell([longest])).toEqual([`(memory) ${longest.text}`]);
+});
+
+/** What each look-up of one call is told. */
+const teller = () => {
+  const told = new Set<string>();
+  return (found: HindsightBackgroundItem[]) => {
+    const lines = formatHindsightMemories(found, { exclude: told, timeZone: "UTC" });
+    noteTold(told, lines);
+    return lines.map(({ text }) => text);
+  };
+};
+
+test("on a call, an older memory that is told whole says that something later did not fit", () => {
+  const chat = "We talked about the shelves, the lamp and the garden for a while. ".repeat(24);
+  const items = [1, 3, 5].map((day) =>
+    Object.assign(said(`${chat}The flight is on the ${day}th.`, 0), {
+      eventTime: `2026-03-0${day}T10:00:00Z`,
+    }),
+  );
+  const tell = teller();
+  expect(tell(items)).toHaveLength(3);
+  const [first] = tell(items);
+  expect(first).toBe(
+    `(memory; 2026-03-01 10:00:00; something Bex said later did not fit here) ${items[0]!.text}`,
+  );
+  expect(tell(items)).toEqual([
+    `(memory; 2026-03-03 10:00:00; something Bex said later did not fit here) ${items[1]!.text}`,
+  ]);
+  expect(tell(items)).toEqual([`(memory; 2026-03-05 10:00:00) ${items[2]!.text}`]);
+});
+
+test.each(["- [x] ", "- (Friday) ", "* (a) ", "• [1] "])(
+  "on a call, a memory that begins with %p is told once, and is another one than without it",
+  (start) => {
+    const items = [`${start}Book the kayak`, "- [ ] Book the kayak"].map((text) => ({ text }));
+    const tell = teller();
+    expect(tell(items)).toEqual(items.map(({ text }) => `(memory) ${text}`));
+    expect(tell(items)).toEqual([]);
+
+    // Cut at first, it comes back once as well.
+    const long = { text: start + "Book the kayak for the lake. ".repeat(100) };
+    expect(tell([long])[0]).toContain("cut short");
+    expect(tell([long])).toEqual([`(memory) ${long.text.trim()}`]);
+    expect(tell([long])).toEqual([]);
+  },
+);
+
+test("on a call, a sign before or after a number makes it another number", () => {
+  const items = ["It is -5 degrees", "It is 5 degrees", "It is 5%", "It is 5"].map((text) => ({
+    text,
+  }));
+  expect(texts(items, {})).toHaveLength(4);
+  // Written with either sign, and between two numbers it is none.
+  expect(texts([{ text: "It is −5 degrees" }, items[0]!], {})).toHaveLength(1);
+  expect(texts([{ text: "Pages 2-5" }, { text: "Pages 2 5" }], {})).toHaveLength(1);
+});
+
+test("on a call, a very long memory is told in parts, and says so until the last one", () => {
+  const long = Array.from({ length: 900 }, (_, id) => `Sentence ${id} is about the garden.`);
+  const item = { text: long.join(" ") };
+  const other = { text: "The lamp is green. ".repeat(130).trim() };
+  const tell = teller();
+  expect(tell([item])).toEqual([expect.stringContaining("(memory; cut short, there is more) ")]);
+  // Beside a better match it waits, however little that one is.
+  expect(tell([{ text: "Bex likes tea" }, item])).toEqual(["(memory) Bex likes tea"]);
+
+  const parts: string[] = [];
+  for (let told = tell([item, other]); told.length; told = tell([item])) parts.push(told[0]!);
+  expect(parts.length).toBeGreaterThan(5);
+  for (const [index, part] of parts.entries()) {
+    expect(part).toStartWith(`(memory; part ${index + 1} of ${parts.length}) Sentence `);
+    expect(Buffer.byteLength(part)).toBeLessThan(4_100);
+  }
+  expect(parts.map((part) => part.slice(part.indexOf(") ") + 2)).join(" ")).toBe(item.text);
+  expect(texts([item], { locale: "es-ES", exclude: new Set() })[0]).toContain("recortado, sigue");
+});
+
+test("on a call, a long memory comes back although a better match was told before", () => {
+  const items = ["Bex likes tea.", "We talked about the shelves. ".repeat(75).trim()].map(
+    (text) => ({ text }),
+  );
+  const tell = teller();
+  expect(tell(items)).toEqual([
+    "(memory) Bex likes tea.",
+    expect.stringContaining("(memory; cut short, there is more) "),
+  ]);
+  expect(tell(items)).toEqual([`(memory) ${items[1]!.text}`]);
+  expect(tell(items)).toEqual([]);
+});
+
+test("on a call, an older memory says so while what was said later is only partly told", () => {
+  const chat = "We talked about the shelves, the lamp and the garden for a while. ".repeat(200);
+  const items = [
+    { ...said("The flight is on Friday.", 0), eventTime: "2026-03-01T10:00:00Z" },
+    { ...said(`${chat}The flight moved to Monday.`, 0), eventTime: "2026-03-05T10:00:00Z" },
+  ];
+  const [older, later] = items as [HindsightBackgroundItem, HindsightBackgroundItem];
+  const warned =
+    "(memory; 2026-03-01 10:00:00; something Bex said later did not fit here) The flight is on Friday.";
+  // Beside the beginning of it, and beside a part from the middle.
+  const [first, cut] = teller()(items);
+  expect(first).toBe(warned);
+  expect(cut).toContain("cut short");
+  const tell = teller();
+  tell([later]);
+  tell([later]);
+  expect(tell([later, older])).toEqual([expect.stringContaining("part 2 of 4"), warned]);
+  // Beside its last part, nothing is missing.
+  tell([later]);
+  const same = { ...older, text: "The flight leaves on Friday." };
+  expect(tell([later, same])).toEqual([
+    expect.stringContaining("part 4 of 4"),
+    "(memory; 2026-03-01 10:00:00) The flight leaves on Friday.",
+  ]);
+});
+
+test("on a call, a memory in parts starts again when its signs change", () => {
+  const sentences = Array.from({ length: 300 }, (_, id) => `Sentence ${id} is about the garden`);
+  const before = { text: `${sentences.join(" ... ... ... ")}.` };
+  const after = { text: `${sentences.join(". ")}.` };
+  const tell = teller();
+  tell([before]);
+  const parts = Number(/part 1 of (\d+)/.exec(tell([before])[0]!)![1]);
+  for (let part = 2; part < parts; part++) tell([before]);
+
+  const again: string[] = [];
+  for (let told = tell([after]); told.length; told = tell([after])) again.push(told[0]!);
+  expect(again.length).toBeLessThan(parts);
+  expect(again.map((part) => part.slice(part.indexOf(") ") + 2)).join(" ")).toBe(after.text);
 });
 
 const readPage = async (results: HindsightBackgroundItem[]) => {

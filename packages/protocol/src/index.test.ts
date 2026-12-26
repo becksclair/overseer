@@ -873,20 +873,27 @@ describe("context snapshot contract", () => {
         },
       }),
     ).toThrow();
+    const saidAt = (...sequences: number[]) => ({
+      ...valid,
+      dialogue: sequences.map((sequence) => ({ sequence, role: "user", text: "a" })),
+      metrics: {
+        ...valid.metrics,
+        dialogue: { ...valid.metrics.dialogue, includedItems: 2, includedUtf8Bytes: 2 },
+      },
+    });
+    // The last words of a call can be recorded once the next one is up.
+    expect(contextSnapshotSchema.parse(saidAt(1, 2)).dialogue).toHaveLength(2);
+    expect(() => contextSnapshotSchema.parse(saidAt(2, 2))).toThrow("must not repeat");
     expect(() =>
       contextSnapshotSchema.parse({
         ...valid,
-        dialogue: [
-          { sequence: 1, role: "user", text: "a" },
-          { sequence: 2, role: "assistant", text: "b" },
+        tasks: [
+          { sequence: 1, status: "active" },
+          { sequence: 2, status: "active" },
         ],
         metrics: {
           ...valid.metrics,
-          dialogue: {
-            ...valid.metrics.dialogue,
-            includedItems: 2,
-            includedUtf8Bytes: 2,
-          },
+          tasks: { ...valid.metrics.tasks, includedItems: 2, includedUtf8Bytes: 0 },
         },
       }),
     ).toThrow("newest first");

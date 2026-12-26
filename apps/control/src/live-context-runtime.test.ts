@@ -788,6 +788,14 @@ describe("GPT-Live owner context integration", () => {
         ),
       ).toEqual([]);
       expect(backgrounds.some((entry) => entry.providerSessionId === "live_edge_5")).toBe(false);
+      // The list of recent pointers does, because only the session before was told it.
+      expect(
+        backgrounds.filter(
+          (entry) =>
+            entry.providerSessionId === "live_edge_6" &&
+            entry.brief.includes(indexed[0]!.pointerId),
+        ),
+      ).toHaveLength(1);
       s1.close();
 
       // 2. Session excluded from Hindsight (e.g. 1Password secret turn) must NOT persist an episode.
