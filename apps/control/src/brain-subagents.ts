@@ -200,18 +200,6 @@ const lookSchema = z
     `Only for a plugin worker that is to look later at what became of a purchase whose click was made: the ID of its approval, from ${PURCHASE_CARD_TOOL}. That worker can only read. It waits between its looks for as long as it decides, also after this request or call has ended, and its report reaches the owner. It always runs in the background.`,
   );
 
-const LOOK_ENDINGS = new Set([LOOK_BROKE_OFF, LOOK_STOPPED]);
-/** Overseer's own sentence about how a look ended, with nothing that its plugin or worker had. */
-const endingOfLook = ({ handle, number, outcome, error }: WorkerResult): WorkerResult => ({
-  handle,
-  taskName: "Look at a purchase",
-  plugins: [],
-  number,
-  outcome,
-  error,
-  sources: [],
-});
-
 const noLook = (reason: string) => ({
   kind: "denied" as const,
   reason: `No look was started. ${reason}`,
@@ -902,13 +890,7 @@ export class BrainSubagentCoordinator {
     const { database } = this.#options.store;
     return this.results
       .list(voiceSessionId, generations)
-      .flatMap((result) => {
-        const { handle, plugins } = result;
-        if (this.#mayTellOf(handle, plugins)) return result;
-        return this.#mayTellOf(handle, []) && result.error && LOOK_ENDINGS.has(result.error)
-          ? endingOfLook(result)
-          : [];
-      })
+      .filter(({ handle, plugins }) => this.#mayTellOf(handle, plugins))
       .map((result) =>
         later
           ? forLaterReader(
