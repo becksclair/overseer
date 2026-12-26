@@ -68,6 +68,8 @@ export interface ControlPrompts {
     change: PluginApprovalChange & { keptTo?: "this device" | "another device" },
     toSay?: "no card" | "new card",
   ) => string;
+  /** That a card still waits for them, as something that they are to hear. */
+  readonly cardStillWaits: (change: PluginApprovalChange) => string;
   /** What came of a request from the chat. Without `request` its words are private. */
   readonly endingBrief: (ending: {
     /** Set if it was asked for on another device. */
@@ -328,6 +330,21 @@ function doneInWords(done: Exclude<DoneThing, { did: "refused" }>, name: string)
   }
 }
 
+/** What a card is about, with its names already quoted, and that it has brought nothing about. */
+function onCard(
+  { sendsMessage, isPurchase, to }: PluginApprovalChange,
+  plugin: string,
+  name: string,
+) {
+  const subject = isPurchase
+    ? `the last click of a purchase${to ? `, ${name}` : ""}`
+    : sendsMessage
+      ? `the message ${to ? `to ${name} ` : ""}through ${plugin}`
+      : `the ${plugin} action ${name}`;
+  const did = isPurchase ? "ordered" : sendsMessage ? "sent" : "done";
+  return { subject, did, nothing: `Nothing was ${did} through this card` };
+}
+
 export const EN_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer has no current conversation device.",
   noDeviceOther:
@@ -428,14 +445,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) =>
     withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
-      const { sendsMessage, isPurchase, to, state, earlier, keptTo, isAsked } = change;
-      const subject = isPurchase
-        ? `the last click of a purchase${to ? `, ${name}` : ""}`
-        : sendsMessage
-          ? `the message ${to ? `to ${name} ` : ""}through ${plugin}`
-          : `the ${plugin} action ${name}`;
-      const did = isPurchase ? "ordered" : sendsMessage ? "sent" : "done";
-      const nothing = `Nothing was ${did} through this card`;
+      const { sendsMessage, state, earlier, keptTo, isAsked } = change;
+      const { subject, nothing, did } = onCard(change, plugin, name);
       const tapped = `if they say that they tapped ${sendsMessage ? "Send" : "it"}, it may be this same tap`;
       const unseen = ` This card showed them nothing of this: ${tapped}.`;
       const once = `A card takes one tap and then closes, so another tap on this card does nothing: ${tapped}.`;
@@ -503,6 +514,11 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         default:
           return `The card with ${subject} is no longer on screen and the owner had not answered it. ${nothing}. ${none}${before}`;
       }
+    }),
+  cardStillWaits: (change) =>
+    withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
+      const { subject, nothing, did } = onCard(change, plugin, name);
+      return `Not ${did} yet: ${subject}. It waits for their tap on an approval card that is open. ${nothing}.`;
     }),
   endingBrief: ({
     askedOn,

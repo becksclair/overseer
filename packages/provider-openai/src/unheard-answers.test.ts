@@ -3964,6 +3964,26 @@ describe("as they are leaving", () => {
     expect(c.cues()).toHaveLength(1);
   });
 
+  test("a card that they only say they tapped is hers to say, and one that was tapped is not", async () => {
+    const card = "Not sent yet: the message to Nora. It waits for their tap.";
+    for (const isTapped of [false, true]) {
+      const c = await call(() => "awaited", { isLeaving });
+      const { result, takeBack } = late();
+      c.gateway.followResult(
+        { voiceSessionId: "session", providerSessionId: "provider" },
+        { ...result, about: card },
+      );
+      await exchange(c, 2, "I tapped Send. How is the drawing?", "It has nerve.");
+      if (isTapped) {
+        takeBack();
+        await longSilence();
+      }
+      await exchange(c, 30, BYE, "Bye!");
+      const said = c.contents("commentary").filter((text) => text.includes(card));
+      expect(said).toHaveLength(isTapped ? 0 : 1);
+    }
+  });
+
   test("it is as before if they are not", async () => {
     const c = await goodbye(undefined, { isLeaving: () => false, mayAdd: () => true });
     expect(counts(c)).toEqual([1, 0, 0]);
@@ -4615,6 +4635,37 @@ describe("a long result that is brought up again", () => {
     expect(notes.at(-1)!.content).toContain("the 3 silent notes just before this one");
     expect(notes.slice(1, -1).map(({ content }) => /“(.*)”/u.exec(content)![1])).toEqual(parts);
     expect(notes.slice(0, -1).every(({ kind }) => kind === "thinking")).toBeTrue();
+  });
+
+  test("counts only its own parts if she had said otherwise on more than one", async () => {
+    const wrong = ["The tulips are sold out.", "The roses are gone as well."];
+    const c = await call(() => "awaited", {
+      corrects: (text, { dialogue }) =>
+        dialogue.findIndex((turn) => turn.text === wrong[text === TULIPS ? 0 : 1]),
+    });
+    await exchange(c, 0, "Are there tulips?", wrong[0]!);
+    await exchange(c, 6, "And roses?", wrong[1]!);
+    await c.result(`${TULIPS}\n\n${ROSES}`, 12_000);
+    const { length } = c.sent();
+    await longSilence();
+    const notes = since(c, length).map(({ content }) => content);
+    // What she had said comes first, so that the parts are the notes right before the cue.
+    expect(notes.slice(-5)).toEqual([
+      expect.stringContaining(`“${wrong[0]}”`),
+      expect.stringContaining(`“${wrong[1]}”`),
+      expect.stringContaining(TULIPS),
+      expect.stringContaining(ROSES),
+      expect.stringContaining("the 2 silent notes just before this one"),
+    ]);
+  });
+
+  test("quotes once what more than one of its parts proves wrong", async () => {
+    const wrong = "They have no flowers at all.";
+    const c = await call(() => "awaited", { corrects: () => 1 });
+    await exchange(c, 0, "Are there flowers?", wrong);
+    await c.result(`${TULIPS}\n\n${ROSES}`, 6_000);
+    await longSilence();
+    expect(quotes(c)).toEqual([wrong]);
   });
 
   test("keeps them so as they leave, with what she has probably told", async () => {

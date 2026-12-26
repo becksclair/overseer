@@ -256,6 +256,9 @@ async function owner(
     replies: [] as any[],
     verdict: "aligned" as "aligned" | "confirm" | undefined,
     judged: [] as any[],
+    /** What the last check was told of earlier messages to the same person, and of the words since. */
+    sentBefore: undefined as unknown,
+    saidSince: undefined as string | undefined,
     /** Runs while the check is under way. */
     whileJudging: undefined as undefined | (() => void),
     givenSources: [] as Sources,
@@ -306,8 +309,16 @@ async function owner(
       brainSubagents: workers,
       isPhoneCallSession: () => state.onPhoneLine,
       ownerSpeechPending: () => state.speechPending(),
-      judgeAskedMessage: async ({ instruction: words, tool, sources, arguments: given }) => {
+      judgeAskedMessage: async ({
+        instruction: words,
+        tool,
+        sources,
+        arguments: given,
+        ...more
+      }) => {
         state.judged.push({ instruction: words, tool, sources, arguments: JSON.parse(given) });
+        state.sentBefore = more.sentBefore;
+        state.saidSince = more.saidSince;
         await state.whileJudging?.();
         return state.verdict;
       },
@@ -2247,6 +2258,40 @@ for (const [name, first, question, text] of [
   );
 }
 
+test.each(["sent", "lostReply"] as const)(
+  "on a call a question about a message (%s) does not send it again in other words",
+  async (answer) => {
+    const at = await onCall("Tell Ilse that Tuesday works.");
+    at.chat.answer = answer;
+    await at.goes(asked());
+    expect(at.state.judged).toEqual([]);
+    setSystemTime(Date.now() + 60_000);
+    try {
+      at.next("question", "Has she got it?");
+      at.chat.answer = "sent";
+      at.state.verdict = "confirm";
+      at.state.script = job("Tuesday works for me.");
+      const card = await at.refusedOnCard(asked("Ilse", "Tuesday works for me."));
+      expect(card.reason).toContain("send them this as well");
+      expect(at.state.saidSince).toBe("Has she got it?");
+      expect(at.state.sentBefore).toMatchObject([
+        { outcome: answer === "sent" ? "went_out" : "unclear", text: "Tuesday works." },
+      ]);
+
+      // Something new needs no card, also while nobody knows about the first.
+      setSystemTime(Date.now() + 60_000);
+      at.next("late", "Tell Ilse I'll be late.");
+      at.state.verdict = "aligned";
+      at.state.script = job("I'll be late.");
+      await at.goes(asked("Ilse", "I'll be late."));
+      expect(at.state.saidSince).toBe("Has she got it?\nTell Ilse I'll be late.");
+      expect(at.chat.sent).toHaveLength(2);
+    } finally {
+      setSystemTime();
+    }
+  },
+);
+
 test.each([true, false])(
   "Mara alone does not choose Mara Stenholm (statement: %s)",
   async (statement) => {
@@ -2597,7 +2642,8 @@ test("two workers at once cannot both use what was stated once before anything w
   at.state.script = `await tools.chat.read_messages({});`;
   await at.handOver(event());
   at.state.verdict = "confirm";
-  at.state.script = `await Promise.all([${["own", "work"].map((calendar) => `(async () => { ${adds({ calendar })} })()`).join(", ")}]);`;
+  // A refusal of one must not end the run while the other is still being written.
+  at.state.script = `await Promise.allSettled([${["own", "work"].map((calendar) => `(async () => { ${adds({ calendar })} })()`).join(", ")}]);`;
   const adding = at.handOver(event({}, {}));
   at.answer((await at.cardOf(adding)).approvalId, "deny");
   await adding;

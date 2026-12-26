@@ -117,6 +117,14 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   nor is a secret on another device. If an earlier note was about the same thing, one that names
   nothing takes its place. A change of a standing rule is always noted on a call that has the rules,
   which is given each change of them anyway. What waits for a card is told with that card instead.
+- **Waiting for a tap.** The note of an approval card is silent, and Kate can pass it over. An owner who
+  believes that they tapped it would then hang up although nothing was sent. So a card for something
+  that they asked for on the call is followed like a result (`followWaitingCard` in `runtime.ts`)
+  until they have heard that it waits. She is given it again silently, then for a reply or a silence,
+  and at their goodbye. It ends once the card is answered, closes or is left behind by a Reset. That
+  rests on the record of this card, so a tap on the one before it does not count, and neither does
+  the owner's word that they tapped it. The card of a typed request is in the chat, and one from
+  before the call is not followed on it.
 - **Done, and left out of the result.** The result of a request can leave out what it saved on the way.
   So when a request from the call has ended, each thing that it has saved, changed or removed is
   followed by itself until the owner has heard it: silently before Kate's next reply, and aloud once
@@ -227,6 +235,12 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     or as soon as their voice has stopped if the verdict was faster. If she has begun her goodbye by
     then, she is not interrupted, and what is open is left to the chat.
   - While other work runs, she gets a cue after a pause: a sound first, and later how the work stands.
+    That names the workers that still run for the request, because she can have read that another one
+    found nothing. One that filed its result or waits on a card is left out. Names she may not have,
+    those given after words of someone else were read, and those that do not fit into the cue are
+    counted. A name can still quote a shared invite or note, so names stand between marks as data, the
+    way they do in the list of open work. The latest step is cut short before the count is left out. While something else runs than
+    what she waits for, the cue says neither.
     If a part is open then, the judge reads whether they still lack it and would mind hearing it. If
     they would not, the part takes the place of that cue, once. If she passes it over and it is still
     surely open, she reads of it again right before each later cue on the work, which says that it

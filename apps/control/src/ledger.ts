@@ -132,10 +132,11 @@ import {
 import {
   CONVERSATION_HISTORY_DEFAULT_LIMIT,
   readConversationHistory,
+  readSharedTurns,
   type ConversationHistoryPage,
   type HistoryReader,
 } from "./conversation-history.ts";
-import { HIDDEN_QUESTION } from "@overseer/provider-openai";
+import { HIDDEN_QUESTION, TOOL_INTENT_LIMITS } from "@overseer/provider-openai";
 import { createCallTold, recordWorkTold, withdrawFromCalls } from "./call-reads.ts";
 import {
   restoreArchiveSearch,
@@ -242,6 +243,7 @@ import {
   hasOperatorLanes,
   type NextThread,
   type ThreadOrigin,
+  IS_IN_LANE,
 } from "./operator-lanes.ts";
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
@@ -258,7 +260,10 @@ import {
   isHiddenTask,
   REPLY_NOT_SHOWN,
   type LaterCall,
+  areOnly,
+  OWNERS_OWN,
 } from "./source-labels.ts";
+import type { EarlierSaid } from "./owner-asked.ts";
 import { wholeReply } from "./voice-note.ts";
 
 export { SCHEMA_VERSION };
@@ -8447,6 +8452,7 @@ export class Ledger {
    * What the owner asked, then everything they have said or typed since, even if a different
    * device or lane is holding it in a queue. Only the original call contributes earlier words.
    * If a correction is private or does not fit, we cannot check the request without it.
+   * `said` holds the same words by turn, with the time of each.
    */
   messageRequest(commandId: string, maxChars: number, typed?: TaskDispatch, after?: number) {
     return this.transaction(() => {
@@ -8493,23 +8499,25 @@ export class Ledger {
       `)
         .iterate(sessionId, start?.sequence ?? null, since, conversation ?? null);
       const turns: string[] = [];
+      const said: { at: number; text: string }[] = [];
       let instruction = "";
-      const include = (id: string, text: string | null) => {
+      const include = (id: string, text: string | null, at: string) => {
         if (!text) return false;
         const whole = instruction ? text + "\n" + instruction : text;
         if (whole.length > maxChars) return false;
         turns.push(id);
+        said.unshift({ at: Date.parse(at), text });
         instruction = whole;
         return true;
       };
       const cleared = readCleared(db, sessionId, from?.callId);
       for (const row of later) {
         if (row.sessionId === sessionId && cleared.hides(row)) return;
-        if (!include(row.eventId, row.text)) return;
+        if (!include(row.eventId, row.text, row.createdAt)) return;
       }
       const hasNewSpeech = turns.length > 0;
       if (typed) {
-        if (!include(commandId, typed.instruction)) return;
+        if (!include(commandId, typed.instruction, since)) return;
       } else if (from && start) {
         const rows = db
           .query<Words, [string, number, number]>(`
@@ -8526,12 +8534,97 @@ export class Ledger {
           if (!leg) continue;
           if ((this.usage.logicalCallForLeg(sessionId, leg) ?? leg) !== from.callId) break;
           if (after !== undefined && Date.parse(row.createdAt) <= after) break;
-          if (cleared.hides(row) || !include(row.eventId, row.text)) break;
+          if (cleared.hides(row) || !include(row.eventId, row.text, row.createdAt)) break;
         }
         if (turns.length === before) return;
       }
-      return { instruction, revision: JSON.stringify([turns, instruction]), hasNewSpeech };
+      return { instruction, said, revision: JSON.stringify([turns, instruction]), hasNewSpeech };
     });
+  }
+
+  /**
+   * What was said in the same thread before a typed request, oldest first. A correction can be about
+   * any of it, so it begins after the last words of the owner that are not among it whole, such as
+   * those from a call or another device, and after the last time that they stopped or declined
+   * something. Either can have taken back what stands before it.
+   */
+  saidBefore({ sessionId, commandId, lane }: TaskDispatch): EarlierSaid[] {
+    return this.transaction(() => {
+      const db = this.database;
+      const accepted = this.sequenceOf(`accepted:${commandId}`);
+      // Kate may read on in her own thread what left memory. This check is not part of it.
+      if (accepted === undefined || this.conversation.isWithheld(sessionId)) return [];
+      const { turns } = readSharedTurns(db, sessionId, {
+        lane,
+        through: accepted - 1,
+        newest: CONVERSATION_HISTORY_DEFAULT_LIMIT,
+      });
+      const [oldest] = turns;
+      if (!oldest) return [];
+      const notWhole = db
+        .query<{ sequence: number }, [string, number, number]>(`
+        SELECT e.sequence FROM session_events e
+        WHERE e.session_id = ? AND e.sequence >= ? AND e.sequence < ?
+          AND e.event_type = 'TaskAccepted' AND ${IS_IN_LANE("e", lane)}
+          AND e.envelope_json ->> '$.payload.submission' IS NOT NULL
+          AND (json_array_length(e.envelope_json, '$.payload.submission.attachments') > 0
+            OR NOT ${isTypedMessage(db, "e")})
+        ORDER BY e.sequence DESC LIMIT 1
+      `)
+        .get(sessionId, oldest.event.sequence, accepted)?.sequence;
+      const ended = this.lastOwnerEnd(sessionId, lane, oldest.message.createdAt, accepted);
+      const { earlierItems, earlierTurnBytes, earlierBytes } = TOOL_INTENT_LIMITS;
+      const said: EarlierSaid[] = [];
+      let room = earlierBytes;
+      for (const { event, message } of turns.toReversed()) {
+        const { role, isHidden, laterWordsNotShown, createdAt: at } = message;
+        const words = isHidden ? REPLY_NOT_SHOWN : message.text;
+        const text = cutUtf8(words, Math.min(room, earlierTurnBytes));
+        const isOwner = role === "user";
+        if (event.sequence <= (notWhole ?? 0) || said.length === earlierItems) break;
+        if (ended !== undefined && at <= ended) break;
+        if (room <= 0 || (isOwner && (laterWordsNotShown || text !== words))) break;
+        const sources = eventSources(db, sessionId, [event]);
+        said.unshift({
+          by: isOwner ? "owner" : "assistant",
+          text,
+          at,
+          ...(!isOwner && !areOnly(sources, OWNERS_OWN) && { isOutside: true }),
+        });
+        room -= utf8Bytes(text);
+      }
+      return said;
+    });
+  }
+
+  /**
+   * When, since then, the owner last stopped or declined something in the conversation, or said
+   * something before this event that its thread does not have. A receipt was received by the clock of
+   * the app, which can be wrong, and completed by the daemon's.
+   */
+  private lastOwnerEnd(sessionId: string, lane: OperatorLane, since: string, before: number) {
+    const db = this.database;
+    const conversation = readableConversation(db, sessionId) ?? null;
+    return (
+      db
+        .query<{ at: string | null }, [string, string | null, number, string]>(`
+        WITH parts AS (SELECT ?1 AS session_id UNION SELECT session_id FROM conversation_legs
+          WHERE conversation_id = ?2 AND kind <> 'objective')
+        SELECT max(at) AS at FROM (
+          SELECT max(r.completed_at) AS at FROM command_receipts r JOIN parts USING (session_id)
+          WHERE r.completed_at >= ?4 AND (r.command_type = 'TaskCancel'
+            OR (r.command_type = 'ApprovalRespond'
+              AND r.envelope_json ->> '$.payload.decision' IS NOT 'approve'))
+          UNION ALL
+          SELECT max(e.created_at) FROM session_events e JOIN parts USING (session_id)
+          WHERE e.created_at BETWEEN ?4 AND (SELECT created_at FROM session_events
+              WHERE session_id = ?1 AND sequence = ?3)
+            AND (e.event_type = 'UserTurnFinal' OR (e.event_type = 'TaskAccepted'
+              AND e.envelope_json ->> '$.payload.submission' IS NOT NULL
+              AND NOT (e.session_id = ?1 AND (e.sequence >= ?3 OR ${IS_IN_LANE("e", lane)})))))
+      `)
+        .get(sessionId, conversation, before, since)?.at ?? undefined
+    );
   }
 
   /** Reads the turns that were picked, as they are now. */

@@ -50,8 +50,11 @@ class Voice extends FakePhoneRealtime {
   }
   /** What is followed until the owner has heard it, and since when she has had it. */
   readonly followed: { result: Parameters<Follow>[1]; givenAtMs: number | undefined }[] = [];
+  /** The same of cards that wait for them. */
+  readonly cards: Parameters<Follow>[1][] = [];
   followResult(...[, result, givenAtMs]: Parameters<Follow>) {
-    this.followed.push({ result, givenAtMs });
+    if (result.id!.startsWith("approval-card:")) this.cards.push(result);
+    else this.followed.push({ result, givenAtMs });
   }
   /** Keys whose notes still wait to go out. */
   readonly waiting = new Set<string>();
@@ -256,6 +259,150 @@ describe("what a job that was asked for on the call has done", () => {
   });
 });
 
+describe("a card that waits for what was asked for on the call", () => {
+  const TO_NORA =
+    'Not sent yet: the message to "Nora" through "messenger". It waits for their tap on an approval card that is open. Nothing was sent through this card.';
+
+  test("is followed for as long as it waits, whatever became of the card before it", async () => {
+    const at = await onCall();
+    const { work, desk, voice, asks } = at;
+    await asks([MESSAGE, write("The roses are not."), { says: "Nora has one of them." }]);
+    const first = await desk.card();
+    await until(() => voice.cards.length === 1);
+    expect(voice.cards[0]!.isPending!()).toBe(true);
+
+    desk.approve(first);
+    const second = await desk.card(first);
+    await until(() => voice.cards.length === 2);
+    const [one, other] = voice.cards;
+    expect(one!.isPending!()).toBe(false);
+    expect(other!.isPending!()).toBe(true);
+    expect(other).toMatchObject({
+      about: TO_NORA,
+      sources: recordedSources(work.ledger.database, "mac", taskOf(at)),
+      request: "Remind me of the tulips at five, and tell Nora that they are fine",
+      states: [],
+    });
+
+    desk.approve(second, "deny");
+    await hasEnded(at);
+    expect(other!.isPending!()).toBe(false);
+    expect(voice.cards).toHaveLength(2);
+  });
+
+  test("is no longer followed once they tapped it, although the plugin has not answered", async () => {
+    const at = await onCall();
+    const { work, desk, voice, asks, results } = at;
+    const release = work.holdAnswers();
+    await asks([MESSAGE, { says: "Nora has her answer." }]);
+    const card = await desk.card();
+    await until(() => voice.cards.length === 1);
+    desk.approve(card);
+    await until(() => work.notes.length === 1);
+    const isWaiting = voice.cards[0]!.isPending!();
+    const notes = () => voice.noted.filter(({ key }) => key.startsWith("approval-card:"));
+    const underWay = notes().at(-1)!.brief;
+    release();
+    expect(isWaiting).toBe(false);
+    expect(underWay).toStartWith("The owner approved the card");
+
+    // What came of it reaches her as with any other card.
+    await until(() => results().length > 0);
+    expect(notes().at(-1)!.brief).toStartWith("The owner approved it and the plugin has answered");
+    expect(results()).toMatchObject([{ output: { summary: "Nora has her answer." } }]);
+    expect(voice.cards).toHaveLength(1);
+  });
+
+  test("is left to the chat if they typed it, and to its own call", async () => {
+    const typed = await onCall();
+    typed.types([MESSAGE]);
+    await typed.desk.card();
+    await typed.waits();
+    expect(typed.voice.cards).toEqual([]);
+
+    const later = await onCall(new Lines());
+    await later.asks([MESSAGE]);
+    await later.desk.card();
+    await later.waits();
+    await later.hangUp();
+    const notes = later.voice.noted.length;
+    await later.starts();
+    // The new call has word of the card all the same.
+    await until(() => later.voice.noted.length > notes);
+    expect(later.voice.cards).toHaveLength(1);
+  });
+
+  test.each([
+    ["they have heard some of it", ["unclear"], 2],
+    ["they have heard it", ["settled"], 1],
+  ] as const)("goes on after a lost connection as it stood: %s", async (_, heard, times) => {
+    const { desk, voice, asks, waits, hangUp, starts } = await onCall(new Lines());
+    await asks([MESSAGE]);
+    await desk.card();
+    await waits();
+    voice.cards[0]!.onHeard!(heard);
+    const notes = voice.noted.length;
+    await hangUp({ reason: "media-recovery" });
+    await starts();
+    await until(() => voice.noted.length > notes);
+    expect(voice.cards).toHaveLength(times);
+    if (times === 2) expect(voice.cards[1]).toMatchObject({ about: TO_NORA, states: heard });
+  });
+
+  test.each([
+    [
+      { sendsMessage: true, to: "Nora", tool: "send_message" },
+      TO_NORA,
+      'Aún sin enviar: el mensaje para "Nora" por "messenger". Espera a que le dé un toque en una tarjeta que está abierta. Con esta tarjeta no se ha enviado nada.',
+    ],
+    [
+      { sendsMessage: false, isPurchase: true, to: "EUR 4.00 at Tulip Hall", tool: "ask_to_buy" },
+      'Not ordered yet: the last click of a purchase, "EUR 4.00 at Tulip Hall". It waits for their tap on an approval card that is open. Nothing was ordered through this card.',
+      'Aún sin pedir: el último clic de una compra, "EUR 4.00 at Tulip Hall". Espera a que le dé un toque en una tarjeta que está abierta. Con esta tarjeta no se ha pedido nada.',
+    ],
+    [
+      { sendsMessage: false, tool: "archive_chat" },
+      'Not done yet: the "messenger" action "archive_chat". It waits for their tap on an approval card that is open. Nothing was done through this card.',
+      'Aún sin hacer: la acción "archive_chat" de "messenger". Espera a que le dé un toque en una tarjeta que está abierta. Con esta tarjeta no se ha hecho nada.',
+    ],
+  ] as const)("is worded for what it holds: %p", (card, en, es) => {
+    const change = {
+      sessionId: "mac",
+      threadGeneration: 1,
+      taskId: "task",
+      approvalId: "card",
+      plugin: "messenger",
+      state: "waiting" as const,
+      ...card,
+    };
+    expect(controlPrompts("en").cardStillWaits(change)).toBe(en);
+    expect(controlPrompts("es-ES").cardStillWaits(change)).toBe(es);
+  });
+});
+
+/** A job that saves a rule and is refused a change of it. */
+async function refusedChange(voice?: Voice) {
+  const at = await onCall(voice, {
+    judgeRuleChange: async ({ after }) => after !== "Order the Heron",
+  });
+  at.work.runtime.recordVoiceTurn({
+    voiceSessionId: "mac",
+    providerSessionId: "rtc_mac",
+    role: "user",
+    text: "When you order my coffee, I want the Marlin.",
+    startMs: 1_000,
+    sources: [],
+  });
+  const steps: Step[] = [
+    ["add_standing_instruction", { text: "Order the Marlin" }],
+    () => {
+      const { id, revision } = at.work.ledger.standingInstructions.list()[0]!;
+      return ["update_standing_instruction", { id, revision, text: "Order the Heron" }];
+    },
+  ];
+  return { ...at, steps };
+}
+
 describe("a job that goes on after one part of it is done", () => {
   test("has her voice know of a saved reminder while a card of the same job waits", async () => {
     const { work, desk, voice, asks, done, waits, results } = await onCall();
@@ -448,6 +595,76 @@ describe("a job that goes on after one part of it is done", () => {
     expect(voice.followed.map(({ result }) => result.about)).toEqual([
       'Done: the standing rule "Order the Marlin" was saved.',
     ]);
+  });
+
+  describe("a rule that was saved, and then not changed", () => {
+    const SAVED = 'the standing rule "Order the Marlin" was saved';
+    const STAYS = 'the standing rule "Order the Marlin", which stays as it is';
+
+    test("is still to be heard once the job has ended", async () => {
+      const { voice, asks, done, results, steps } = await refusedChange();
+      await asks([...steps, { says: "All set." }]);
+      await until(() => results().length > 0);
+      expect(done().map(({ brief }) => brief)).toEqual([
+        expect.stringContaining(SAVED),
+        expect.stringContaining(STAYS),
+      ]);
+      expect(voice.followed.map(({ result }) => result.about)).toEqual([`Done: ${SAVED}.`]);
+    });
+
+    const KESTREL = "Order the Kestrel";
+    test.each([
+      ["both, the refusal last", undefined, [SAVED, STAYS]],
+      ["a later change alone", KESTREL, [`the standing rule "${KESTREL}" was changed`]],
+    ])("tells a call that starts meanwhile of %s", async (_, text, told) => {
+      const at = await refusedChange(new Lines());
+      const { work, desk, asks, waits, done, hangUp, starts, steps } = at;
+      const change = (): Call => {
+        const { id, revision } = work.ledger.standingInstructions.list()[0]!;
+        return ["update_standing_instruction", { id, revision, text }];
+      };
+      await asks([...steps, ...(text ? [change] : []), MESSAGE]);
+      await desk.card();
+      await waits();
+      const { length } = done();
+      await hangUp();
+      await starts();
+      expect(
+        done()
+          .slice(length)
+          .map(({ brief }) => brief),
+      ).toEqual(told.map((words) => expect.stringContaining(words)));
+    });
+  });
+
+  test("tells a call that starts meanwhile last of the last refusal", async () => {
+    const at = await refusedChange(new Lines());
+    const { work, desk, asks, waits, done, hangUp, starts, steps } = at;
+    const [, isRefused] = steps;
+    const { standingInstructions } = work.ledger;
+    standingInstructions.change({ action: "add", text: "Order the Marlin" }, "assistant");
+    await asks([
+      ["list_standing_instructions"],
+      isRefused!,
+      () => {
+        const { id, revision } = standingInstructions.list()[0]!;
+        return ["update_standing_instruction", { id, revision, text: "Order the Kestrel" }];
+      },
+      isRefused!,
+      MESSAGE,
+    ]);
+    await desk.card();
+    await waits();
+    const known = done().map(({ brief }) => brief);
+    expect(known).toEqual([
+      expect.stringContaining('"Order the Marlin", which stays as it is'),
+      expect.stringContaining('"Order the Kestrel" was changed'),
+      expect.stringContaining('"Order the Kestrel", which stays as it is'),
+    ]);
+    await hangUp();
+    await starts();
+    const later = done().slice(known.length);
+    expect(later.map(({ brief }) => brief)).toEqual(known.slice(1));
   });
 
   test("keeps to itself what was typed about something private", async () => {

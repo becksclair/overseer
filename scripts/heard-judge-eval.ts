@@ -28,6 +28,11 @@
  *           told       10      4        0                  0          0
  *   saved   done       4       0        0                  0          0
  *           told       0       2        1                  0          0
+ *   card    awaited    4       1        0                  0          0
+ *           told       0       1        2                  0          0
+ *
+ * With a card that still waits, she reads that it may be news to them although she has told them. It
+ * is still open then, so to hear of it twice costs little.
  *
  * One more of `added` that was done was read as awaited, and two of `left` that are awaited as minor:
  * she reads of these once more. What was asked of her is let go or left to her if the judge is
@@ -50,7 +55,7 @@
  * In the `unseen` ones she told it before the moment begins. On a call the judge has read that turn
  * by then, and goes on asking only about what is still open.
  *
- * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved] [--limit 0.01] [--price]
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved|card] [--limit 0.01] [--price]
  *
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
  * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
@@ -144,7 +149,7 @@ if (import.meta.main) {
           [...dialogue.keys()].slice(-newTurns),
         ),
         // The readings of the recorded calls came after a turn of theirs.
-        isSilent: group !== "later" && group !== "added",
+        isSilent: group !== "later" && group !== "added" && reply === undefined,
         isReplyDue: reply !== undefined,
         compare: results.map(({ known }) =>
           isCompared && !known?.askedByUser

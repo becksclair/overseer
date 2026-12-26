@@ -75,13 +75,10 @@ export const lentSources = (sources: Sources): Sources =>
 export const OWNERS_OWN: ReadonlySet<SourceKind> = new Set(OWN_KINDS);
 /** Nothing private of the owner's, such as public pages and the places around them. */
 export const PUBLIC_KINDS: ReadonlySet<SourceKind> = new Set(["web", "location"]);
+/** The owner's own and what they keep themselves. Each call starts with some of it. */
+export const OWNERS_RECORDS: ReadonlySet<SourceKind> = new Set([...OWN_KINDS, "calendar", "notes"]);
 /** What the owner keeps for themselves, beside what is public. */
-export const KEPT_BY_OWNER: ReadonlySet<SourceKind> = new Set([
-  ...PUBLIC_KINDS,
-  ...OWN_KINDS,
-  "calendar",
-  "notes",
-]);
+export const KEPT_BY_OWNER: ReadonlySet<SourceKind> = new Set([...PUBLIC_KINDS, ...OWNERS_RECORDS]);
 /** The rest of its labels, when the owner's memory and their other sessions do not matter. */
 export const withoutOwn = (sources: Sources): Sources =>
   areNamed(sources) ? sources.filter(({ kind }) => !OWNERS_OWN.has(kind)) : sources;
