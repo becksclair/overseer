@@ -74,10 +74,17 @@ export async function makeCall<T>(send: () => Promise<T>, signal?: AbortSignal):
  * still waits, as for a sign-in to be renewed, would be sent afterwards. This transport ends it.
  */
 export class CallHttpTransport extends StreamableHTTPClientTransport {
+  readonly #left = Promise.withResolvers<void>();
+
   constructor(url: URL, options: StreamableHTTPClientTransportOptions & { fetch: FetchLike }) {
     super(url, {
       ...options,
       fetch: (resource, init) => {
+        if (init?.method === "DELETE") {
+          const answer = options.fetch(resource, init);
+          this.#left.resolve();
+          return answer;
+        }
         const over = currentCall.getStore()?.over;
         // The client also renews a sign-in through here. Other calls need the answer to that.
         if (!over || String(resource) !== url.href) return options.fetch(resource, init);
@@ -85,6 +92,11 @@ export class CallHttpTransport extends StreamableHTTPClientTransport {
         return options.fetch(resource, { ...init, signal });
       },
     });
+  }
+
+  /** Settles once the server is being told that the session ends, before it answers that. */
+  get left(): Promise<void> {
+    return this.#left.promise;
   }
 
   override send(

@@ -63,11 +63,19 @@ const refused = (reason: string) => ({
   reason: `Nothing was saved. ${reason}`,
 });
 
-/** Saves the reminder, or says why not. A repeat of the same request saves nothing new. */
+/** A reminder as the request that saved it was told. */
+export type SavedReminder = { title: string; due: string };
+
+/**
+ * Saves the reminder, or says why not. A repeat of the same request saves nothing new. `earlier` is
+ * what the request saved before Overseer asked for the rest of it. Once the owner has spoken since,
+ * only the very same reminder counts as a repeat.
+ */
 export function saveReminder(
   reminders: Pick<ReminderClock, "list" | "saveOnce" | "now">,
   args: unknown,
   requestId: string,
+  earlier: readonly { what: SavedReminder; repeat: "unasked" | "unclear" }[] = [],
 ):
   | { kind: "denied"; reason: string }
   | { saved: true; title: string; due: string; minutesFromNow: number; zone: string } {
@@ -85,6 +93,19 @@ export function saveReminder(
       "Look for the one they have in list_reminders and use change_reminder. If it is not there, " +
         "save it as 'new'.",
     );
+  // It may come back in other words, or as "in an hour" counted from now, and would ring twice.
+  const due = spokenTime(Date.parse(dueAt), timezone);
+  const repeated = earlier.flatMap(({ what, repeat }) =>
+    repeat === "unasked" || (what.title === title && what.due === due) ? [what] : [],
+  );
+  if (repeated.length && asksFor !== "another")
+    return {
+      kind: "denied",
+      reason:
+        "Nothing more was saved. This request already saved " +
+        `${repeated.map((one) => `"${one.title}" for ${one.due}`).join(" and ")}. If the owner ` +
+        "asked for one more than that, save it as 'another'.",
+    };
   const runAt = Date.parse(dueAt);
   const fault = offsetFault(dueAt, timezone);
   if (fault) return refused(fault);
@@ -113,11 +134,19 @@ export function saveReminder(
     return refused(
       `That time has already passed. It is now ${spokenTime(now, timezone)} in ${timezone}.`,
     );
-  if (status !== "created") return refused("This request was already used.");
+  // As a new one it is what they asked for. As one more it would not ring a second time.
+  if (status === "exists" && asksFor === "another")
+    return {
+      kind: "denied",
+      reason:
+        `Nothing more was saved. They already have "${title}" for ${due}, and two with the same ` +
+        "title and time are kept as one. A second one needs another title or another time.",
+    };
+  if (status === "collision") return refused("This request was already used.");
   return {
     saved: true,
     title,
-    due: spokenTime(runAt, timezone),
+    due,
     minutesFromNow: Math.round((runAt - now) / 60_000),
     zone: timezone,
   };

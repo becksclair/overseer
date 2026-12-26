@@ -15,7 +15,7 @@ export const newMessageIds = (): MessageIds => ({
 export type UnsentMessage = MessageIds & {
   text: string;
   files: File[];
-  /** It comes from the draft, which can hold only the names of its files. */
+  /** It comes from the draft, which had only the names of these files. */
   lostFiles?: string[];
   /** The only leg that may get it, because it changes something that came from there. */
   sessionId?: string;
@@ -504,7 +504,7 @@ export function createOutbox(options: {
           taskId: message.taskId,
           title: message.text,
           isEnding: cancelled.has(message),
-          // The draft has only their names.
+          // The draft has at most their names or references.
           isLosingFiles: failures > 0 && message.files.length > 0 && !isStored(message),
         })),
   };

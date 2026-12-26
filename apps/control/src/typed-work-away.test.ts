@@ -168,7 +168,8 @@ describe("typed work while the owner is away", () => {
 
 test("a phone action needed while the phone is away says so, and is not taken for a finished request", async () => {
   const away = await phoneWork();
-  const owner = await away.open();
+  const actions = { phoneActions: 1, intentActions: 1 };
+  const owner = await away.work.owner(away.sessionId, PHONE, actions);
   const finish = away.keepBusy();
   const say = (id: string, words: string) =>
     owner.socket.send({

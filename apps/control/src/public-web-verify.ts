@@ -123,6 +123,17 @@ export type PublicWebVerifyOptions = {
   allowHttpForTests?: boolean;
 };
 
+export type PublicWebBinding = OperatorToolBinding & {
+  /**
+   * Whether a page can be asked for while the owner is silent. Either the public web itself gave
+   * the address in the same request: a search found it, or it is a link on a page that was reached
+   * from one. The words of a mail or of the assistant count for nothing here, not even when a
+   * search repeats them. Or nothing would leave: the next part of a page that is already loaded, or
+   * an address that is refused in any case.
+   */
+  needsNoCard?(fetchArguments: unknown): Promise<boolean>;
+};
+
 const publicWebSearchInputSchema = z.strictObject({
   query: z.string().trim().min(1).max(PUBLIC_WEB_MAX_QUERY_CHARS),
   maxResults: z.number().int().min(1).max(PUBLIC_WEB_MAX_SEARCH_RESULTS).optional(),
@@ -587,19 +598,17 @@ export async function checkExfiltrationRisk(
   return { safe: true };
 }
 
-/**
- * Validates a URL for SSRF safety: scheme (`https:` only by default), no credentials,
- * standard port only, non-internal hostname, and DNS resolution where EVERY resolved A/AAAA
- * record must be a public IP address.
- */
-export async function validatePublicWebUrl(
+type UrlCheckOptions = {
+  dnsLookup?: PublicWebDnsLookup;
+  allowHttpForTests?: boolean;
+  ownerPhoneNumbers?: readonly string[];
+};
+
+/** The part of `validatePublicWebUrl` that asks nobody, not even for the address of the host. */
+async function checkUrlOffline(
   rawUrl: string,
-  options: {
-    dnsLookup?: PublicWebDnsLookup;
-    allowHttpForTests?: boolean;
-    ownerPhoneNumbers?: readonly string[];
-  } = {},
-): Promise<{ ok: true; url: URL; resolvedIps: string[] } | { ok: false; reason: string }> {
+  options: UrlCheckOptions,
+): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > PUBLIC_WEB_MAX_URL_CHARS) {
     return {
@@ -656,12 +665,26 @@ export async function validatePublicWebUrl(
     return { ok: false, reason: "Blocked URL host (private, local, or internal destination)." };
   }
 
-  if (isIP(strippedHost) !== 0) {
-    if (isBlockedIpAddress(strippedHost)) {
-      return { ok: false, reason: "Blocked IP address (non-public range)." };
-    }
-    return { ok: true, url, resolvedIps: [strippedHost] };
+  if (isIP(strippedHost) !== 0 && isBlockedIpAddress(strippedHost)) {
+    return { ok: false, reason: "Blocked IP address (non-public range)." };
   }
+  return { ok: true, url };
+}
+
+/**
+ * Validates a URL for SSRF safety: scheme (`https:` only by default), no credentials,
+ * standard port only, non-internal hostname, and DNS resolution where EVERY resolved A/AAAA
+ * record must be a public IP address.
+ */
+export async function validatePublicWebUrl(
+  rawUrl: string,
+  options: UrlCheckOptions = {},
+): Promise<{ ok: true; url: URL; resolvedIps: string[] } | { ok: false; reason: string }> {
+  const checked = await checkUrlOffline(rawUrl, options);
+  if (!checked.ok) return checked;
+  const { url } = checked;
+  const strippedHost = url.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+  if (isIP(strippedHost) !== 0) return { ok: true, url, resolvedIps: [strippedHost] };
 
   const resolve = options.dnsLookup ?? defaultDnsLookup;
   let records: readonly { address: string }[];
@@ -1030,6 +1053,8 @@ function extractTagName(tagInner: string): { closing: boolean; name: string } | 
 export function extractPlainTextFromHtml(
   html: string,
   baseUrl?: string,
+  /** Gets the address of each link that the text names. */
+  links: string[] = [],
 ): { title?: string; text: string } {
   const lower = html.toLowerCase();
   const out: string[] = [];
@@ -1114,7 +1139,10 @@ export function extractPlainTextFromHtml(
 
     if (baseUrl && tagInfo.name === "a") {
       if (tagInfo.closing) {
-        if (destination) out.push(" (" + destination + ")");
+        if (destination) {
+          out.push(" (" + destination + ")");
+          links.push(destination);
+        }
         destination = undefined;
       } else {
         destination = undefined;
@@ -1310,6 +1338,34 @@ function hasCssClass(classValue: string | undefined, target: string): boolean {
   return classValue.split(/\s+/u).includes(target);
 }
 
+/** An address as it is asked for, so that two spellings of the same one are equal. */
+function requestedAddress(raw: string): string {
+  const url = URL.parse(raw);
+  if (!url) return raw;
+  url.hash = "";
+  return url.href;
+}
+
+/** Text without the differences that an address can have between a query and a result. */
+const foldAddress = (text: string) =>
+  decodeValidPercentEscapes(text)
+    .decoded.replace(/[\s+]+/gu, "")
+    .toLowerCase();
+
+/**
+ * Whether a search only repeats an address that a query already named. Its path or one of its
+ * parameters is enough, because a provider may complete or tidy the rest. A bare home page has
+ * neither, and opening one does nothing.
+ */
+function isRepeated(address: string, foldedQueries: string[]): boolean {
+  const url = URL.parse(address);
+  if (!url) return true;
+  const parameters = url.search.slice(1).split("&");
+  return [url.pathname.replace(/\/+$/u, ""), ...parameters.filter((part) => part.includes("="))]
+    .map(foldAddress)
+    .some((part) => part && foldedQueries.some((query) => query.includes(part)));
+}
+
 function publicSourceUrl(raw: string) {
   const url = URL.parse(raw);
   if (
@@ -1444,7 +1500,7 @@ function parseDuckDuckGoHtmlResults(html: string, maxResults: number): PublicWeb
  */
 export function createPublicWebVerifyBinding(
   options: PublicWebVerifyOptions = {},
-): OperatorToolBinding {
+): PublicWebBinding {
   if (options.braveSearchApiKey) {
     protectText(options.braveSearchApiKey);
   }
@@ -1473,9 +1529,21 @@ export function createPublicWebVerifyBinding(
     status: number;
   };
   const pages = new Map<string, WebPage>();
+  /** What a search found, and the links on pages that were reached from there. */
+  const offered = new Set<string>();
+  const offer = (urls: string[]) => {
+    for (const url of urls) offered.add(requestedAddress(url));
+  };
+  const queries: string[] = [];
+  const offerFound = (results: PublicWebSearchResultItem[]) =>
+    offer(results.map(({ url }) => url).filter((url) => !isRepeated(url, queries)));
   const maxExtractedTextBytes =
     options.maxExtractedTextBytes ?? (owner ? 16 * 1024 : PUBLIC_WEB_MAX_EXTRACTED_TEXT_BYTES);
-  const allowHttpForTests = options.allowHttpForTests === true;
+  const urlChecks: UrlCheckOptions = {
+    dnsLookup,
+    allowHttpForTests: options.allowHttpForTests === true,
+    ownerPhoneNumbers: options.ownerPhoneNumbers,
+  };
 
   function pageResult(url: string, page: WebPage) {
     const { text, title, nextOffset: offset, truncated, ...metadata } = page;
@@ -1561,11 +1629,7 @@ export function createPublicWebVerifyBinding(
     const hopLimit = fetchOpts.maxHops ?? maxRedirects;
     let currentUrl = initialUrl;
     for (let hop = 0; hop <= hopLimit; hop += 1) {
-      const checked = await validatePublicWebUrl(currentUrl, {
-        dnsLookup,
-        allowHttpForTests,
-        ownerPhoneNumbers: options.ownerPhoneNumbers,
-      });
+      const checked = await validatePublicWebUrl(currentUrl, urlChecks);
       if (!checked.ok) {
         return { ok: false, reason: checked.reason };
       }
@@ -1830,6 +1894,12 @@ export function createPublicWebVerifyBinding(
         validateRawArguments: true as const,
       },
     ],
+    async needsNoCard(rawArgs) {
+      const { data } = fetchSchema.safeParse(rawArgs);
+      if (!data || ("offset" in data && data.offset !== undefined)) return true;
+      if (offered.has(requestedAddress(data.url))) return true;
+      return !(await checkUrlOffline(data.url, urlChecks)).ok;
+    },
     async invoke(name, rawArgs, call) {
       if (call.signal?.aborted) {
         return { kind: "denied", reason: "Public web lookup was aborted." };
@@ -1888,10 +1958,12 @@ export function createPublicWebVerifyBinding(
           if (!exfil.safe) {
             return { kind: "denied", reason: exfil.reason };
           }
+          queries.push(foldAddress(query));
 
           if (options.searchBackend) {
             try {
               const out = await options.searchBackend(query, maxResults, signal);
+              offerFound(out.results);
               return {
                 kind: "untrusted",
                 source: PUBLIC_WEB_UNTRUSTED_SOURCE,
@@ -1917,6 +1989,7 @@ export function createPublicWebVerifyBinding(
           if ("denied" in searchResult) {
             return { kind: "denied", reason: searchResult.denied };
           }
+          offerFound(searchResult.results);
           return {
             kind: "untrusted",
             source: PUBLIC_WEB_UNTRUSTED_SOURCE,
@@ -1954,9 +2027,12 @@ export function createPublicWebVerifyBinding(
         const decodedBody = new TextDecoder("utf-8", { fatal: false }).decode(fetched.bytes);
         const isHtml =
           fetched.contentType === "text/html" || fetched.contentType === "application/xhtml+xml";
+        const links: string[] = [];
         const extracted = isHtml
-          ? extractPlainTextFromHtml(decodedBody, owner ? fetched.finalUrl : undefined)
+          ? extractPlainTextFromHtml(decodedBody, owner ? fetched.finalUrl : undefined, links)
           : { text: decodedBody.trim() };
+        // A page from elsewhere, such as one that a mail names, offers nothing.
+        if (offered.has(requestedAddress(input.url))) offer([fetched.finalUrl, ...links]);
         return pageResult(fetched.finalUrl, {
           ...extracted,
           contentType: fetched.contentType,

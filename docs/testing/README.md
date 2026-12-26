@@ -56,6 +56,10 @@ What she says without a call, such as a tip before a lunch, has [scenes of its o
 
 `bun scripts/told-answers-eval.ts` asks the real question after a call, whether she told an answer, about invented transcripts in English and Spanish. It counts answers taken for told that the owner never heard, which would hide them in the call card, and told ones that the chat repeats. Hiding one is the serious mistake. Run it after any change to that request, also with `--long`, which makes one long call of them. The groups work as above.
 
+## Replies that end too early, or rightly wait
+
+`bun scripts/reply-judge-eval.ts` asks the real judge of finished replies about invented ones in English, German and Spanish, and counts which of them send her back for the rest. Some leave a part out, which should. Some stop because the owner has to approve, choose or add something first, and some are whole, which should not. A run costs about a tenth of a cent. `--limit` (one cent unless given) is the most that may be noted for its purpose before it stops asking, and `--price` prints the most a run can cost and asks nothing. Run it after any change to that judge. The groups work as above.
+
 ## Claims about papers
 
 `bun scripts/paper-claims-eval.ts` asks the typed chat's Brain about 40 invented papers, one message with the file attached each, and has another model check everything an answer claims, asked for or not. It reports the answers that claim something wrong, the useful remarks beyond the question, and reply times. `--chat` times ordinary messages. It needs the Fireworks key file for her answers and the OpenAI key for the judge, and places no call. Its model calls are noted with what the test calls cost (`bun run voice:spend`), and `--limit` (2 dollars unless given) is the most it spends before it starts no new one.

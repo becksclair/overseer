@@ -16,6 +16,7 @@ public class ControlResumeTest {
         assertEquals(1, coPresence.getInt("pluginApprovalCards"));
         assertEquals(1, coPresence.getInt("messageApprovalCards"));
         assertEquals(1, coPresence.getInt("chatApprovalCards"));
+        assertEquals(1, coPresence.getInt("longApprovalCards"));
         assertEquals(2, coPresence.getInt("approvalFilePreviews"));
         assertEquals(1, coPresence.getInt("draftCards"));
         assertEquals(1, coPresence.getInt("conversationCards"));

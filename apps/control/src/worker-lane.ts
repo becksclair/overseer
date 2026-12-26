@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { operatorUnavailableReason, type OperatorToolBinding } from "@overseer/operator-contract";
 import { codingInstructionSchema } from "@overseer/protocol";
 import {
@@ -11,13 +12,14 @@ import {
 } from "@overseer/t3-operator";
 import { z } from "zod";
 import { brainThreadId } from "./brain-transcript-store.ts";
-import type { CodingConsent } from "./coding-approvals.ts";
+import type { CodingAction, CodingConsent } from "./coding-approvals.ts";
 import { refreshOpenPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { linkWork, settleDelivery } from "./main-conversation.ts";
+import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 import { dropPendingSend, handOffCodingJobs } from "./worker-jobs.ts";
 
 type JobRow = {
@@ -410,6 +412,8 @@ export function createCodingWorkerLane(options: {
       consent?: CodingConsent,
       /** What a call without an approved card needs too. */
       mayActAlone = isCurrentRun,
+      /** How far the request has come. A follow-up of Overseer's own may repeat what it did. */
+      progress?: () => RequestProgress,
     ): OperatorToolBinding | undefined {
       if (!offered) return;
       if (
@@ -427,6 +431,8 @@ export function createCodingWorkerLane(options: {
       // sessions can still use the host while the owner is reading a card.
       const review = serialQueue();
       let firstAction = true;
+      const startedJobs = new RequestRecord<string>(progress);
+      const declined = new RequestRecord<CodingAction>(progress);
       const owned = (jobId: string) => {
         const job = row(jobId);
         return job?.session_id === expected.sessionId &&
@@ -440,7 +446,17 @@ export function createCodingWorkerLane(options: {
           const sources = call.untrustedSources;
           try {
             if (name === "coding_status") return await serial(() => run(name, args, call));
-            if (!sources?.length) {
+            const isSecondJob = name === "delegate_coding" && startedJobs.earlier().length > 0;
+            const before = declined
+              .earlier()
+              .findLast(({ what }) => isDeepStrictEqual(what, { tool: name, args }));
+            if (before?.repeat === "unasked")
+              return denied(
+                "This request already asked the owner for exactly this, and they declined it. They were not asked again",
+              );
+            const wasDeclined = before !== undefined;
+            const { isOwnerSilent } = declined;
+            if (!sources?.length && !isSecondJob && !wasDeclined && !isOwnerSilent) {
               firstAction = false;
               return await serial(() => run(name, args, call));
             }
@@ -474,14 +490,30 @@ export function createCodingWorkerLane(options: {
               });
               if (!current) return denied("Coding action was not authorized");
               if (typeof current === "string") return { kind: "result", status: current };
-              const mayClassify = firstAction;
+              const mayClassify = firstAction && !isSecondJob && !wasDeclined && !isOwnerSilent;
               firstAction = false;
               const given = await consent(action.data, current, {
-                sources,
+                sources: sources ?? [],
                 mayClassify,
+                isSecondJob,
+                wasDeclined,
+                isOwnerSilent,
                 signal: call.signal,
               });
-              if (!given) return denied("Coding action was not authorized");
+              if (given === "declined") declined.add(action.data);
+              if (given !== "approved" && given !== "asked") {
+                const why = isSecondJob
+                  ? "This request already started a coding job, so a second one needs the owner's approval"
+                  : isOwnerSilent &&
+                    "The owner has said nothing since the last reply, so this needs their approval";
+                const answer =
+                  given === "declined"
+                    ? "they declined it"
+                    : given === "unanswered"
+                      ? "they did not answer the card"
+                      : "they were not asked, because no card could be shown";
+                return denied(why ? `${why}, and ${answer}` : "Coding action was not authorized");
+              }
               // Use the parsed snapshot that was shown, never a caller's mutable argument object.
               return await serial(() => run(name, action.data.args, call, given === "approved"));
             });
@@ -588,6 +620,7 @@ export function createCodingWorkerLane(options: {
                   : "Tool binding is no longer active",
               );
             }
+            startedJobs.add(jobId);
             return {
               kind: "result",
               jobId,

@@ -258,6 +258,17 @@ function MessageText({ label, text }: { label: string; text: string }) {
   );
 }
 
+/** All of what is approved. Each line hangs, so a long one cannot pass for the next detail. */
+function CallDetails({ summary }: { summary: string }) {
+  return (
+    <div className="action-approval-card__details" role="group" aria-label="Details" dir="auto">
+      {summary.split("\n").map((line, index) => (
+        <p key={index}>{line}</p>
+      ))}
+    </div>
+  );
+}
+
 function HiddenCharacters({ kind }: { kind: string }) {
   return (
     <p className="action-approval-card__scope">
@@ -492,7 +503,10 @@ export function ActionApprovalCard({
     const heading = messageHeading(message);
     const loadFile = files && ((index: number) => files.load(approval.approvalId, index));
     return (
-      <section className="action-approval-card action-approval-card--message" aria-label={heading}>
+      <section
+        className="action-approval-card action-approval-card--whole action-approval-card--message"
+        aria-label={heading}
+      >
         <h2 aria-live="polite">{heading}</h2>
         {"kind" in message ? (
           <ChatDetails message={message} loadFile={loadFile} />
@@ -509,8 +523,8 @@ export function ActionApprovalCard({
       ? "Confirm destructive plugin action"
       : "Confirm plugin action";
     return (
-      <section className="action-approval-card" aria-label={heading} aria-live="polite">
-        <h2>{heading}</h2>
+      <section className="action-approval-card action-approval-card--whole" aria-label={heading}>
+        <h2 aria-live="polite">{heading}</h2>
         <dl>
           <dt>Plugin</dt>
           <dd>
@@ -524,12 +538,9 @@ export function ActionApprovalCard({
           <dd>
             <code>{approval.args.mcpTool}</code>
           </dd>
-          <dt>Details</dt>
-          <dd>
-            <code className="action-approval-card__verbatim">{approval.args.summary}</code>
-          </dd>
         </dl>
         <p>{approval.reason}</p>
+        <CallDetails summary={approval.args.summary} />
         {actions}
       </section>
     );

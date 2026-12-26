@@ -1,3 +1,8 @@
+import {
+  learnFromPreviousToolName,
+  markCorrectionToolName,
+} from "./learning/brain-learning-tools.ts";
+import { getCallWeather } from "./daemon-tool-policy.ts";
 import { standingTools } from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import {
@@ -81,24 +86,40 @@ const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [
   { name: "general", description: "Additional Overseer tools and utilities." },
 ];
 
+type ToolDefinition = OperatorToolBinding["tools"][number];
+
 const toolSearchArgsSchema = z.strictObject({
   query: z.string().trim().min(1).max(200),
   limit: z.number().int().min(1).max(10).optional(),
 });
 
-const toolSearchTool = {
+/** Bound for some requests of a conversation and not for others, by how each one arrived. */
+const PER_REQUEST_TOOLS: ReadonlySet<string> = new Set([
+  learnFromPreviousToolName,
+  markCorrectionToolName,
+  // Gone after a reconnect during the call, while the tools for the call stay.
+  getCallWeather.name,
+]);
+
+/**
+ * Names the tools behind the search, so it never suggests one that this request did not get.
+ * It is part of the cached prompt: the same tools always give the same words, whatever their order
+ * and whichever of them are loaded. Those that come and go between requests are left out.
+ */
+const toolSearchTool = (deferred: readonly ToolDefinition[]) => ({
   name: TOOL_SEARCH_TOOL_NAME,
   description:
-    "Find and load deferred Overseer tools by capability. Categories: reminders and routines, " +
-    "watch rules and connector event subscriptions, email and calendar (drafts, Fastmail, Gmail, Google Calendar), notes and memory " +
-    "(Obsidian, procedures), coding workers and T3 threads (git repos, branches, files, shell commands), daemon health/voice/model status, " +
-    "phone-call controls when in a phone-call session, weather, and node REPL helpers. Returns " +
-    "matching tools with parameter schemas; loaded tools can be called directly.",
+    "Find and load deferred Overseer tools by name or by what they do. Behind it for this " +
+    `request: ${deferred
+      .map(({ name }) => name)
+      .filter((name) => !PER_REQUEST_TOOLS.has(name))
+      .toSorted()
+      .join(", ")}. Some requests have more, such as the weather during a call, which a search ` +
+    "finds. Returns matching tools with parameter schemas; loaded tools can be called directly.",
   inputSchema: toolSearchArgsSchema,
   validateRawArguments: true as const,
-};
+});
 
-type ToolDefinition = OperatorToolBinding["tools"][number];
 type WrapOptions = {
   sessionId: string;
   threadGeneration: number;
@@ -236,7 +257,7 @@ export class DeferredToolRegistry {
     }
     const loaded = loadedSet;
     const alreadyLoaded = deferred.filter((tool) => loaded.has(tool.name));
-    const activeTools: ToolDefinition[] = [...alwaysOn, toolSearchTool, ...alreadyLoaded];
+    const activeTools: ToolDefinition[] = [...alwaysOn, toolSearchTool(deferred), ...alreadyLoaded];
 
     const loadedByGeneration = this.loadedByGeneration;
     return {

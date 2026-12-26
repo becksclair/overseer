@@ -30,6 +30,7 @@ test("the daemon hears that the window shows every kind of card, also of other d
     pluginApprovalCards: 1,
     messageApprovalCards: 1,
     chatApprovalCards: 1,
+    longApprovalCards: 1,
     approvalFilePreviews: 2,
     draftCards: 1,
     reminderPauseCards: 1,

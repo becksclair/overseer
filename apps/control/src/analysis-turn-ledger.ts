@@ -393,7 +393,8 @@ export class AnalysisTurnLedger {
         type === "tool" ||
         type === "report.withheld" ||
         type === "report.allowed" ||
-        type === "tools.bound"
+        type === "tools.bound" ||
+        type === "judge.reply"
       )
     )
       return;
@@ -403,6 +404,11 @@ export class AnalysisTurnLedger {
     const taskId = entry.tasks.get(key)!;
     if (type === "tools.bound") {
       entry.tasks.set(task, taskId);
+      return;
+    }
+    if (type === "judge.reply") {
+      if (typeof fields.outcome === "string")
+        this.recordDecision(entry.turn.turnId, { kind: "other", choice: fields.outcome });
       return;
     }
     if (

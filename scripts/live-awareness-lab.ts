@@ -704,6 +704,7 @@ export async function openLab(options: {
       pluginApprovalCards: 1,
       messageApprovalCards: 1,
       chatApprovalCards: 1,
+      longApprovalCards: 1,
     };
 
     return {

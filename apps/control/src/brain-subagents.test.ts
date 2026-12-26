@@ -470,7 +470,7 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
       }),
     ).toBe(false);
 
-    // Subagent AbortSignal clears the approval card immediately and strips hidden/control chars.
+    // Subagent AbortSignal clears the approval card immediately. What a reader cannot see is written out.
     const abortCtrl = new AbortController();
     const abortedCall = authorize({
       plugin: "tidal-connector\u200B",
@@ -485,10 +485,36 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
       decision: "require_approval",
       signal: abortCtrl.signal,
     });
-    expect(approvals.currentCard(scope)?.args.plugin).toBe("tidal-connector");
+    expect(approvals.currentCard(scope)?.args).toMatchObject({
+      plugin: "tidal-connector\\u200b",
+      summary: '{"note":"bad\\u0000text\\u202e"}',
+    });
     abortCtrl.abort();
     expect(await abortedCall).toBe(false);
     expect(approvals.currentCard(scope)).toBeUndefined();
+
+    // An argument that is hidden is named as hidden. An uploaded file is only counted.
+    const upload = new AbortController();
+    const uploading = authorize({
+      plugin: "tracker",
+      server: "tracker",
+      tool: { name: "attach", inputSchema: { type: "object" } },
+      arguments: {
+        ticket: "OPS-12",
+        file: "QUJD".repeat(600),
+        url: "https://a.example/?code=made",
+      },
+      permissionTier: "ask",
+      decision: "require_approval",
+      signal: upload.signal,
+    });
+    expect(approvals.currentCard(scope)?.args.summary?.split("\n")).toEqual([
+      '{"ticket":"[redacted]","file":"[omitted data, 2400 characters]","url":"https://a.example/?code=[redacted]"}',
+      "ticket: hidden, because its name looks like that of a password or sign-in code",
+      "url: partly hidden, because that part looks like a password or sign-in code",
+    ]);
+    upload.abort();
+    await uploading;
   } finally {
     approvals.close();
     ledger.close();

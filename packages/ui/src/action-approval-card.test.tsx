@@ -186,7 +186,7 @@ test("renders plugin_mcp_call approvals for destructive plugin writes", () => {
       plugin: "tidal-connector",
       server: "tidal",
       mcpTool: "delete_playlist",
-      summary: '{"id":"pl-9"}',
+      summary: 'Goal:\n  Two lines\n\nAlso: {"id":"pl-9"}',
       destructive: true,
     },
     reason: 'Plugin "tidal-connector" wants to run destructive action "delete_playlist".',
@@ -194,6 +194,9 @@ test("renders plugin_mcp_call approvals for destructive plugin writes", () => {
   expect(html).toContain("Confirm destructive plugin action");
   expect(html).toContain("<code>tidal-connector</code>");
   expect(html).toContain("<code>delete_playlist</code>");
+  expect(html).toContain(
+    "<p>Goal:</p><p>  Two lines</p><p></p><p>Also: {&quot;id&quot;:&quot;pl-9&quot;}</p>",
+  );
   expect(html).toContain(">Deny</button>");
   expect(html).toContain(">Allow once</button>");
 });

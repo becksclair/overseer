@@ -54,6 +54,9 @@ const AMBIENT_KINDS: Readonly<Record<AmbientSource, readonly SourceKind[]>> = {
   whatsapp: ["whatsapp"],
 };
 
+/** What an ambient source of a call comes from. */
+export const ambientKinds = (source: AmbientSource) => AMBIENT_KINDS[source];
+
 /**
  * The labels of what another session drew on. A label outlives what it stands for, and that session
  * can take back whose chat it was.

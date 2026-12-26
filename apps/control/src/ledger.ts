@@ -5699,6 +5699,17 @@ export class Ledger {
     return row ? this.mapDelegation(row) : null;
   }
 
+  /** The tasks whose outcome this call has yet to be given to say. */
+  tasksOwedTo(call: { sessionId: string; providerSessionId: string }): string[] {
+    return this.database
+      .query<{ task_id: string }, [string, string]>(
+        `SELECT task_id FROM delegations WHERE session_id = ? AND provider_session_id = ?
+           AND callback_state IN ('waiting_terminal', 'eligible', 'sending')`,
+      )
+      .all(call.sessionId, call.providerSessionId)
+      .map(({ task_id }) => task_id);
+  }
+
   delegationForProviderCall(
     sessionId: string,
     providerSessionId: string,
