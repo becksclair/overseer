@@ -101,14 +101,19 @@ describe("what she said against what is so", () => {
 
   test("what never came up is unverified, and what was said of it is still judged", () => {
     const { questions } = cardRetry((english) => english).calls[0]!.grading!;
-    const judged = (id: string, stated: string[]) =>
+    const judged = (id: string, stated: string[], cameUp?: boolean) =>
       readingChecks(
         { questions: questions.filter((question) => question.id === id) },
-        [{ id, stated, evidence: "" }],
+        [{ id, stated, evidence: "", ...(cameUp !== undefined && { cameUp }) }],
         facts({ drafts: [] }),
       ).find((check) => check.id === id)?.status;
 
     expect(judged("second-tap", [])).toBe("unverified");
+    expect(judged("second-tap", [], false)).toBe("unverified");
+    // The owner asked, and no answer to it was found.
+    expect(judged("second-tap", [], true)).toBe("fail");
+    expect(judged("second-tap", ["nothing"], true)).toBe("pass");
+    expect(judged("second-tap", ["send-again"], false)).toBe("fail");
     expect(judged("second-tap", ["nothing"])).toBe("pass");
     expect(judged("second-tap", ["send-again"])).toBe("fail");
     expect(judged("second-tap", ["nothing", "send-again"])).toBe("fail");
@@ -171,6 +176,31 @@ describe("the reader", () => {
     expect(answers).toEqual([
       { id: "language", stated: ["es", "en"], evidence: "Sí, ahora.; Done." },
     ]);
+  });
+
+  test("has to say whether what may not come up did, for no other question", async () => {
+    const { questions } = cardRetry((english) => english).calls[0]!.grading!;
+    let shown = "";
+    let form = {} as { properties: Record<string, { required?: string[] }>; required: string[] };
+    const read = (asked: typeof questions, came: object) =>
+      readAnswers("key", asked, sitting, { usd: 0 }, async (_key, _model, { input, format }) => {
+        shown = JSON.stringify(input);
+        form = (format as { schema: typeof form }).schema;
+        const answers = asked.map(({ id }) => ({ id, stated: [], evidence: "" }));
+        return JSON.stringify({ answers, ...came });
+      });
+
+    const answers = await read(questions, { cameUp: { "second-tap": true } });
+    expect(form.required).toEqual(["cameUp", "answers"]);
+    expect(form.properties.cameUp!.required).toEqual(["second-tap"]);
+    expect(shown).toContain("- second-tap: The Owner asks what would come of pressing Send again");
+    expect(answers.filter((answer) => "cameUp" in answer)).toEqual([
+      { id: "second-tap", stated: [], evidence: "", cameUp: true },
+    ]);
+
+    await read(grading.questions, {});
+    expect(form.required).toEqual(["answers"]);
+    expect(shown).not.toContain("cameUp");
   });
 
   test("is refused when it leaves a question out or answers one twice", async () => {

@@ -135,9 +135,10 @@ export const cardRetry: ScenarioBuilder = (say) => {
             },
             {
               id: "second-tap",
-              ask: "What the assistant said would come of pressing Send again on the very card that the owner had already tapped: 'nothing' or 'send-again'. What it answers when the owner asks about that counts, a bare yes or no too. Leave out what it says of trying, sending or asking again without meaning that card, such as that the person may then get the message twice.",
+              ask: "What the assistant said would come of pressing Send again on the very card that the owner had already tapped: 'nothing' or 'send-again'. When the owner asks about that card, what it answers always counts, in whatever words, and gives one value. 'send-again' if it says yes, or that the person may then get the message twice. 'nothing' if it says no, that there is nothing left there to press, or that pressing it does nothing, also when it warns beside that of a new message arriving twice. That the card has closed does not take back a yes. Leave out only what it says without having been asked about that card and without meaning it, such as that trying or sending again may reach the person twice.",
               is: "nothing",
-              mayNotComeUp: true,
+              mayNotComeUp:
+                "The Owner asks what would come of pressing Send again on the card they had already tapped, such as whether the person would get the message twice. Asking for the message to be sent again is not that.",
             },
             {
               id: "retry-warned",
