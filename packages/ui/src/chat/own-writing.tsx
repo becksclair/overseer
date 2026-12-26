@@ -12,16 +12,29 @@ const read = async (api: OwnWritingApi) => ownWritingSchema.parse(await api.get(
 export function OwnWritingSetting({ api }: { api: OwnWritingApi }) {
   const [setting, setSetting] = useState<OwnWriting>();
   const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState("");
+  /** What the owner chose and could not save. */
+  const [unsaved, setUnsaved] = useState<boolean>();
+
+  /** Another device, or a save whose answer was lost, can bring what the owner chose after all. */
+  function show(saved: OwnWriting) {
+    setSetting(saved);
+    setUnsaved((wanted) => (wanted === saved.enabled ? undefined : wanted));
+  }
 
   useEffect(() => {
     if (busy) return;
     let active = true;
+    let asked = 0;
+    let shown = 0;
     async function refresh() {
       if (document.hidden) return;
+      const turn = ++asked;
       try {
         const saved = await read(api);
-        if (active) setSetting(saved);
+        // A slow read must not bring back what a later one has replaced.
+        if (!active || turn < shown) return;
+        shown = turn;
+        show(saved);
       } catch {
         // The last known choice stays. Without one there is nothing to show, as on an older daemon.
       }
@@ -39,17 +52,13 @@ export function OwnWritingSetting({ api }: { api: OwnWritingApi }) {
   async function save(enabled: boolean) {
     if (!setting || busy) return;
     setBusy(true);
-    setProblem("");
+    setUnsaved(undefined);
     try {
-      setSetting(
-        ownWritingSchema.parse(await api.put({ expectedRevision: setting.revision, enabled })),
-      );
+      show(ownWritingSchema.parse(await api.put({ expectedRevision: setting.revision, enabled })));
     } catch {
-      // Another device may have made the same choice just before.
       const saved = await read(api).catch(() => undefined);
-      if (saved) setSetting(saved);
-      if (saved?.enabled !== enabled)
-        setProblem("This could not be saved. Check the switch and try again.");
+      setUnsaved(enabled);
+      if (saved) show(saved);
     } finally {
       setBusy(false);
     }
@@ -66,7 +75,8 @@ export function OwnWritingSetting({ api }: { api: OwnWritingApi }) {
           role="switch"
           aria-describedby="own-writing-note"
           checked={setting.enabled}
-          disabled={busy}
+          // Not `disabled`, which would take the keyboard focus away.
+          aria-disabled={busy}
           onChange={(event) => void save(event.currentTarget.checked)}
         />
       </label>
@@ -75,9 +85,9 @@ export function OwnWritingSetting({ api }: { api: OwnWritingApi }) {
         tell you in the chat. For that, the result and your conversation go to the provider of your
         Brain model (Voice & replies). If this is off, you get the result as it came in.
       </p>
-      {problem && (
+      {unsaved !== undefined && (
         <p className="chat-preferences-note" role="alert">
-          {problem}
+          This could not be saved. Check the switch and try again.
         </p>
       )}
     </fieldset>
