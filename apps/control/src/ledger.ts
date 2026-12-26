@@ -8546,7 +8546,7 @@ export class Ledger {
         if (turns.length === before) return;
       }
       const revision = JSON.stringify([turns, instruction, isWithheld]);
-      return { instruction, said, revision, hasNewSpeech, isWithheld };
+      return { instruction, said, revision, hasNewSpeech };
     });
   }
 
