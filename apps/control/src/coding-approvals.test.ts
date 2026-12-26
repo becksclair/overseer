@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import type { CodingApproval } from "@overseer/protocol";
 import type { ToolIntentJudge } from "@overseer/provider-openai";
-import type { CodingWorkerBinding } from "@overseer/t3-operator";
+import { type CodingWorkerBinding, T3McpError } from "@overseer/t3-operator";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
 import type { RequestProgress } from "./request-progress.ts";
@@ -29,6 +29,8 @@ async function fixture(
     /** As in the running daemon, the request stays the owner's while their app is away. */
     isKept?: boolean;
     progress?: RequestProgress;
+    /** T3 Code gets what is sent, and its receipt is lost. */
+    losesReceipts?: boolean;
   } = {},
 ) {
   const ledger = new Ledger(":memory:");
@@ -46,6 +48,7 @@ async function fixture(
       send: async (_, text, __, commit) => {
         commit?.();
         effects.push(text);
+        if (options.losesReceipts) throw new T3McpError("No receipt", "ambiguous");
       },
       interrupt: async () => {
         effects.push("stop");
@@ -317,6 +320,19 @@ test("another try does not start the same job twice, unless the owner spoke or i
   expect((await start("First")).status).toBe("started");
   const launched = f.effects.filter((effect) => effect !== "launch");
   expect(launched).toEqual(["First", "First", "Second", "stop", "Second", "First"]);
+});
+
+test("another try is not told that a job runs when nobody knows whether it got its task", async () => {
+  const progress = { run: 0, additions: 0, isOwnerSilent: false };
+  await using f = await fixture({ cards: false, progress, losesReceipts: true });
+  const start = () =>
+    f.tools.invoke("delegate_coding", { task: "First" }, { toolCallId: crypto.randomUUID() });
+  const first = await start();
+  expect(first).toMatchObject({ kind: "result", status: "unconfirmed" });
+
+  progress.run = 1;
+  expect(await start()).toEqual(first);
+  expect(f.effects).toEqual(["launch", "First"]);
 });
 
 test.each([false, true])(
