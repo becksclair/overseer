@@ -4137,13 +4137,14 @@ export class OpenAiLiveGateway {
   ): Promise<Judged> {
     const { voiceSessionId, providerSessionId } = call;
     const recent = judgedTurns(call);
-    // She may have said it in a turn that no judge may read. At last only a clear "told" counts.
+    // She may have said it in a turn that no judge may read, also in one that had begun before it
+    // came. At last only a clear "told" counts.
     const hidden =
       at === "last" ? [] : recent.filter((turn) => turn.role === "assistant" && !isKept(turn));
     const readable = answers.flatMap((answer) => {
       const { atMs = 0 } = answer;
       const result = forJudge(answer);
-      return result && !hidden.some(({ startMs = Infinity }) => startMs >= atMs)
+      return result && !hidden.some(({ endMs = Infinity }) => endMs > atMs)
         ? [{ answer, result }]
         : [];
     });

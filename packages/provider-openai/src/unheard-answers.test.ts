@@ -303,6 +303,30 @@ test("what she said in a turn that no judge may read keeps an answer from being 
   expect([...c.cues(), ...c.notes()]).toEqual([]);
 });
 
+test("a hidden turn in which she was still speaking when an answer came keeps it from being judged", async () => {
+  let turnId = "";
+  const c = await call(() => "awaited", {
+    onVisualQuestion: (question) => void ({ turnId } = question),
+  });
+  c.gateway.armVisualSnapshot({ voiceSessionId: "session", armedUntil: Date.now() + 3_000 });
+  c.owner(1_000, 2_000, "What is this?");
+  await until(() => turnId !== "");
+  c.gateway.deliverVisualAnswer({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    turnId,
+    summary: "A tulip.",
+  });
+  c.she(3_000, 4_000, "A tulip, ");
+  await c.result(TULIPS, 4_100);
+  c.she(4_200, 6_000, "and those cost four euros.");
+  await longSilence();
+  c.owner(30_000, 31_000, "Pretty.");
+  await longSilence();
+  expect(c.asked).toEqual([]);
+  expect([...c.cues(), ...c.notes()]).toEqual([]);
+});
+
 test("what she said about work on the screen keeps an answer from being judged as well", async () => {
   let turnId = "";
   const c = await call(() => "awaited", {
@@ -437,11 +461,13 @@ test("a judge that is too late holds the last word back for one turn at most", a
 const quoted = (notes: string[]) =>
   notes.map((note) => /^They may not have heard this from you: “(.*)”$/su.exec(note)?.[1]).join("");
 
+/** An answer of about 8,000 characters. */
+const manyWords = (name: string) => `${name} sells tulips. ${"They are red. ".repeat(600)}`.trim();
+
 test("the last word on long answers that she has read names each by its request and its start", async () => {
   const c = await call(() => undefined);
-  const long = (name: string) => `${name} sells tulips. ${"They are red. ".repeat(600)}`.trim();
   for (const [index, name] of ["Ana", "Ben", "Cleo", "Dora", "Emil", "Fay"].entries())
-    await c.result(long(name), 1_000 + index, { request: `Ask ${name} for tulips` });
+    await c.result(manyWords(name), 1_000 + index, { request: `Ask ${name} for tulips` });
   await c.talk(13, 2_000);
   c.owner(40_000, 41_000, "Well.");
   await verdict();
