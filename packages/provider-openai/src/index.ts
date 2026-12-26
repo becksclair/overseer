@@ -1414,10 +1414,9 @@ type ActiveCall = {
 const idPattern = /^[A-Za-z0-9_-]{1,256}$/;
 /** A new call this soon after the last turn is the same call coming back after a drop. */
 const RECONNECT_WINDOW_MS = 120_000;
+/** For another connection. It has no times, since each connection counts them from its own start. */
 const cloneDialogueTurn = (entry: DialogueTurn): DialogueTurn => {
   const copy: DialogueTurn = { role: entry.role, text: entry.text };
-  if (entry.startMs !== undefined) copy.startMs = entry.startMs;
-  if (entry.endMs !== undefined) copy.endMs = entry.endMs;
   if (entry.visual) copy.visual = true;
   if (entry.withheld) copy.withheld = true;
   return copy;
@@ -4608,15 +4607,13 @@ export class OpenAiLiveGateway {
     const { voiceSessionId, providerSessionId } = call;
     const recent = judgedTurns(call);
     // She may have said it in a turn that no judge may read, also in one that had begun before it
-    // came. At last only a clear "told" counts.
+    // came. One without a time is from an earlier connection. At last only a clear "told" counts.
     const hidden =
       at === "last" ? [] : recent.filter((turn) => turn.role === "assistant" && !isKept(turn));
     const readable = answers.flatMap((answer) => {
       const { atMs = 0 } = answer;
       const result = forJudge(answer);
-      return result && !hidden.some(({ endMs = Infinity }) => endMs > atMs)
-        ? [{ answer, result }]
-        : [];
+      return result && !hidden.some(({ endMs = 0 }) => endMs > atMs) ? [{ answer, result }] : [];
     });
     // The newest are the likeliest to be spoken of. The others stay open and have their turn later.
     const asked = readable.slice(-MAX_JUDGED);

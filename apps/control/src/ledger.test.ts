@@ -807,6 +807,15 @@ describe("SQLite ledger", () => {
     ]);
     const held2 = commit("held-2", { queued: true, transcriptTailOf: "last" });
     expect(lines(held2.transcriptTail).at(-1)).toBe(LINE);
+
+    // Whoever may only have what was said after the line has nothing without one.
+    expect(lines(ledger.transcriptTailNow("since", true))).toEqual([
+      LINE,
+      "assistant: Shall I order the lamp?",
+    ]);
+    for (let turn = 0; turn < 13; turn += 1) said("assistant", `Later ${turn}.`);
+    expect(lines(commit("plain").transcriptTail)).toHaveLength(12);
+    expect(lines(ledger.transcriptTailNow("plain", true))).toEqual([]);
     ledger.close();
   });
 

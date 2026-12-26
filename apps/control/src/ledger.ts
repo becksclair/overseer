@@ -8010,7 +8010,8 @@ export class Ledger {
       return isAfterHidden.has(event) ? [line, hiddenLine] : [line];
     });
     if (beforeRequest !== undefined && !nextToRequest) lines.unshift(hiddenLine);
-    if (since && lines.includes(hiddenLine)) lines = lines.slice(0, lines.indexOf(hiddenLine) + 1);
+    // Without the line nobody knows where it would be, so nothing is told.
+    if (since) lines = lines.slice(0, lines.indexOf(hiddenLine) + 1);
     const { maxItems } = TASK_STEER_TRANSCRIPT_TAIL_LIMITS;
     const tail = fitTranscriptTail(
       lines.slice(0, maxItems),

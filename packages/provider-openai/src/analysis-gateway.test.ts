@@ -1355,9 +1355,9 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     await Bun.sleep(45);
     expect(classifyCalls.length).toBe(classifyBeforeOrphan);
 
-    // Pre-analysis turns keep their original startMs/endMs timestamps across Enter/Exit swaps.
-    const restoredRecent = gateway.recentDialogue("sess-swap", 10);
-    expect(restoredRecent[0]?.atMs).toBeGreaterThan(0);
+    // Pre-analysis turns come back without their times, which counted from another start.
+    const [first] = gateway.recentDialogue("sess-swap", 10);
+    expect(first).toMatchObject({ text: expect.stringContaining("Hola Marta"), atMs: 0 });
 
     gateway.closeCall("sess-swap");
   });

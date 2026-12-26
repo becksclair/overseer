@@ -33,6 +33,7 @@ async function setupCall(
     classify?: LiveGatewayOptions["classify"];
     judgeScreen?: LiveGatewayOptions["judgeScreen"];
     judgeOpenTurn?: LiveGatewayOptions["judgeOpenTurn"];
+    judgeHeard?: LiveGatewayOptions["judgeHeard"];
     judgeLastWords?: LiveGatewayOptions["judgeLastWords"];
     onRequestDropped?: LiveGatewayOptions["onRequestDropped"];
     judgeRegister?: LiveGatewayOptions["judgeRegister"];
@@ -62,6 +63,7 @@ async function setupCall(
     classify: options.classify ?? (async () => "delegate"),
     judgeScreen: options.judgeScreen ?? (async () => "unsure"),
     judgeOpenTurn: options.judgeOpenTurn,
+    judgeHeard: options.judgeHeard,
     judgeLastWords: options.judgeLastWords,
     onRequestDropped: options.onRequestDropped,
     judgeRegister: options.judgeRegister,
@@ -2588,6 +2590,60 @@ describe("ordinary speech on a call that can see the screen", () => {
       gateway.closeAll();
     });
 
+    test.each(["Analysis Mode", "a look after it"])(
+      "comes after what she asked before %s, and not after the line",
+      async (where) => {
+        const heard: string[][] = [];
+        const { gateway, sockets, turns, visualQuestions } = await setupCall({
+          cameraOn: () => true,
+          classify: async ({ dialogue }) => {
+            heard.push(dialogue.map(({ text }) => text));
+            return dialogue.at(-1)!.text.startsWith("What") ? "visual" : "none";
+          },
+          judgeBackground: async () => false,
+        });
+        let at = 5_000;
+        const says = async (role: "input" | "output", text: string) => {
+          say(sockets.at(-1)!, role, text, (at += 100));
+          await until(() => turns.some(({ text: said }) => said === text));
+          await Bun.sleep(40);
+        };
+        const swap = async (analysisSwap: "enter" | "exit", swapGeneration: number) => {
+          gateway.setAnalysisMode("sess-vis", analysisSwap === "enter");
+          await gateway.createCall({
+            voiceSessionId: "sess-vis",
+            sdp: "v=0\r\n",
+            persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
+            supportsAnalysisSwap: true,
+            analysisSwap,
+            swapGeneration,
+          });
+          // Its clock starts again.
+          at = 0;
+        };
+        await says("output", OPEN);
+        await swap("enter", 1);
+        say(sockets.at(-1)!, "output", "Shall I show you the raw scores?", (at += 100));
+        await Bun.sleep(30);
+        await swap("exit", 2);
+        if (where === "a look after it") {
+          await says("input", "What does that say?");
+          gateway.deliverVisualAnswer({
+            voiceSessionId: "sess-vis",
+            providerSessionId: "live_vis_1",
+            turnId: (await until(() => visualQuestions[0])).turnId,
+            summary: "COBALT",
+          });
+          await says("output", PRIVATE);
+        }
+        await says("input", "Hm.");
+        await says("output", "Take your time.");
+        await says("input", YES);
+        expect(heard.at(-1)).toEqual([OPEN, HIDDEN_QUESTION, "Hm.", "Take your time.", YES]);
+        gateway.closeAll();
+      },
+    );
+
     test("is as good as any once the conversation was Reset", async () => {
       const talk = await talking();
       talk.gateway.forgetConversation("sess-vis");
@@ -2903,6 +2959,55 @@ describe("ordinary speech on a call that can see the screen", () => {
     say(sockets.at(-1)!, "input", "My sister lands on Friday.", 400);
     await until(() => heard.includes("My sister lands on Friday."));
     expect(heard).not.toContain("It says COBALT.");
+    gateway.closeAll();
+  });
+
+  test("an answer kept out before Analysis Mode does not hide what she tells after it", async () => {
+    let judged = 0;
+    const results: string[] = [];
+    const { gateway, sockets, turns } = await setupCall({
+      classify: async () => (judged++ ? "none" : "unsure"),
+      judgeScreen: async () => "screen",
+      judgeHeard: async (input) => {
+        results.push(...input.results.map(({ text }) => text));
+        return { verdicts: input.results.map(() => "told"), mayBegin: false };
+      },
+    });
+    const swap = (analysisSwap: "enter" | "exit", swapGeneration: number) =>
+      gateway.createCall({
+        voiceSessionId: "sess-vis",
+        sdp: "v=0\r\n",
+        persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
+        supportsAnalysisSwap: true,
+        analysisSwap,
+        swapGeneration,
+      });
+    say(sockets.at(-1)!, "input", "What does that say?", 90_000);
+    say(sockets.at(-1)!, "output", "It says COBALT.", 91_000);
+    await until(() => keptOut(turns)[91_000] === true);
+    await Bun.sleep(30);
+    gateway.setAnalysisMode("sess-vis", true);
+    await swap("enter", 1);
+    gateway.setAnalysisMode("sess-vis", false);
+    await swap("exit", 2);
+    const live = sockets.at(-1)!;
+    await gateway.sendFunctionOutput({
+      voiceSessionId: "sess-vis",
+      providerSessionId: "live_vis_1",
+      providerCallId: "earlier",
+      output: { status: "completed", summary: "The ferry leaves at nine." },
+      sources: [],
+    });
+    live.emit({
+      type: "session.commentary.appended",
+      event_id: "appended",
+      client_event_id: live.sent.at(-1)!.event_id,
+      start_ms: 100,
+    });
+    say(live, "output", "Your ferry leaves at nine.", 200);
+    say(live, "input", "Lovely.", 3_000);
+    await until(() => results.length > 0);
+    expect(results.join()).toContain("The ferry leaves at nine.");
     gateway.closeAll();
   });
 
