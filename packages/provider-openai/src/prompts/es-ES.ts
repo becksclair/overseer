@@ -316,6 +316,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     notHeardYet: (about) =>
       `Por lo que consta en esta llamada, todavía no te han oído decir esto: «${about}»`,
     maybeNotHeard: (about) => `Quizá no te han oído decir esto: «${about}»`,
+    startOfResult: (start, request) =>
+      `${request ? `Sobre «${request}»: ` : ""}${start}… (Esto es solo el comienzo. Ya lo has leído entero.)`,
     completedAlreadyHeard:
       "Ese trabajo ya ha terminado. Ya ha oído la respuesta completa. No la repitas.",
     completedWrapUpThinking:
