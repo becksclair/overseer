@@ -3663,8 +3663,15 @@ describe("which turn settles a result", () => {
 
   test("is chosen among those that are new to it, and all of them are there to read", async () => {
     const { choices, messages } = await settled({});
-    expect(choices("result_1")).toEqual(["none", "part", "turn_3", "turn_4", "replaced"]);
-    expect(choices("result_2")).toEqual(["none", "part", "turn_4"]);
+    expect(choices("result_1")).toEqual([
+      "none",
+      "part",
+      "promised",
+      "turn_3",
+      "turn_4",
+      "replaced",
+    ]);
+    expect(choices("result_2")).toEqual(["none", "part", "promised", "turn_4"]);
     for (const { text } of dialogue) expect(messages).toContain(text);
   });
 
@@ -3677,6 +3684,23 @@ describe("which turn settles a result", () => {
     expect(settledIn).toEqual([3, undefined]);
     expect(doubtful).toEqual([[3, 2], []]);
     expect(readings![0]!.closed).toBeCloseTo(0.9);
+  });
+
+  test("is not one in which she only promised to do it", async () => {
+    const promised = { promised: 0.9, turn_4: 0.05, none: 0.05 };
+    const judged = await settled({
+      result_1: promised,
+      result_2: promised,
+      missed_1: { missed: 0.1, done: 0.9 },
+    });
+    // It is owed as something small that was done, and that turn is not read for it again.
+    expect(judged).toMatchObject({ verdicts: ["done", "awaited"], doubtful: [[], []] });
+    expect(judged.readings![0]!.promised).toBe(0.9);
+  });
+
+  test("is not asked for a promise where she has said nothing", async () => {
+    const { choices } = await settled({}, { unread: [[2], []] });
+    expect(choices("result_1")).toEqual(["none", "turn_3", "replaced"]);
   });
 
   test("is none that only many small shares add up to, and each of them stays in doubt", async () => {

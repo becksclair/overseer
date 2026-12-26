@@ -1430,6 +1430,28 @@ const added: Omit<HeardCase, "group">[] = [
   },
   {
     language: "en",
+    name: "she promised it, and told only the others of four",
+    dialogue: talk(
+      "Owner: Could you remind me at five this afternoon to call Ondra?",
+      "She: Yep, I'll set a reminder for five to call Ondra.",
+      "Owner: And what did Ilse write? And what do we need from the shop?",
+      "She: I'll check both.",
+      "Owner: Lovely. The kettle's just boiling here.",
+      "She: From the shop, eggs, rye bread and lemons. And the courier comes tomorrow at half past eight.",
+      "Owner: Eggs, right.",
+    ),
+    results: partsOf(
+      "Remind me at five to call Ondra\nWhat did Ilse write?\nWhat do we need from the shop?\nWhen does the courier come?",
+      [
+        done("The reminder is set for 17:00 today: call Ondra."),
+        awaited("Ilse wrote at 08:58 that the kiln is free from Sunday, and asks if that is fine."),
+        told("On the shopping list: eggs, rye bread, lemons."),
+        told("The courier comes tomorrow, Sunday, at 08:30."),
+      ],
+    ),
+  },
+  {
+    language: "en",
     name: "she promised one thing, and told only the other as both came",
     dialogue: talk(
       "Owner: What was Ilse's message from this morning?",

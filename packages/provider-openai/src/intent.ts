@@ -1893,7 +1893,7 @@ export type HeardJudge = (
   mayCorrect?: ReadonlyArray<readonly number[] | undefined>;
   /** By result, what the judge gave for each question, for the log. */
   readings?: ReadonlyArray<
-    Partial<Record<"closed" | "part" | "missed" | "done" | "corrects", number>>
+    Partial<Record<"closed" | "part" | "promised" | "missed" | "done" | "corrects", number>>
   >;
   /** In a silence, whether the user would not mind if she did. */
   mayBegin: boolean;
@@ -1928,6 +1928,11 @@ const PART_TOLD = {
   value: "part",
   description:
     "None of these turns, but in one of them the assistant said aloud a part of what the result says, and the rest is still missing",
+};
+const ONLY_PROMISED = {
+  value: "promised",
+  description:
+    "None of these turns. In one of them the assistant only said that she will do it, is doing it or is looking for it, and the result says that it is done or what came of it",
 };
 const REPLACED = {
   value: "replaced",
@@ -2066,7 +2071,9 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
                 instructions: `Which of these turns settles result ${index + 1}?`,
                 choices: [
                   NONE_SETTLES,
-                  ...(unread[index]!.some(({ role }) => role === "assistant") ? [PART_TOLD] : []),
+                  ...(unread[index]!.some(({ role }) => role === "assistant")
+                    ? [PART_TOLD, ONLY_PROMISED]
+                    : []),
                   ...unread[index]!.map(({ role, value, quoted }) => ({
                     value,
                     description: `The ${role} said: ${quoted}`,
@@ -2186,7 +2193,14 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
           mayCorrect: contradicted
             ?.filter(({ share }) => share > UNTOLD_THRESHOLD)
             .map(({ turn }) => turn),
-          reading: { closed: settled && closed, part: settled?.part, missed, done, corrects },
+          reading: {
+            closed: settled && closed,
+            part: settled?.part,
+            promised: settled?.promised,
+            missed,
+            done,
+            corrects,
+          },
         };
       });
       const { kept = 1, leaving = 0 } = byName.get("kept") ?? {};

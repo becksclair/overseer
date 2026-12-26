@@ -110,7 +110,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     word of it. It chooses only among turns that nobody has read for that part yet, also those from
     before the result came. So each turn is read once, and what they go on to talk about closes
     nothing that nobody has said. If it finds the part told and cannot name a turn, all of these
-    turns stay in doubt.
+    turns stay in doubt. That she said she would do it or look for it does not say that it is done or
+    what came of it. The judge has an answer of its own for that, which closes nothing.
   - A turn is offered again if the reading failed, came too late or was unsure of it. So are the
     words that they were only finishing, and on a new connection every turn that it still shows. A
     doubt about a turn lasts until a later reading clears it. While there is one, she reads once that
