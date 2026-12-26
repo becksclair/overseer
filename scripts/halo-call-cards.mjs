@@ -259,6 +259,10 @@ export async function proveChatSearch(page, { press, picture, theme }) {
 
   await press(open);
   assert(await field.evaluate((element) => element === document.activeElement));
+  await press(view.getByRole("button", { name: "Back to the chat" }));
+  await view.waitFor({ state: "detached" });
+  assert(await open.evaluate((element) => element === document.activeElement), "The focus is back");
+  await press(open);
   await field.fill("LIGHTHOUSE");
   await results.nth(2).waitFor();
   assert.deepEqual(

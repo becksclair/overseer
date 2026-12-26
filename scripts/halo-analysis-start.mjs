@@ -335,8 +335,11 @@ export async function proveAnalysisStart(page, { shot }) {
   await toggle.tap();
   await page.locator('html[data-analysis-mode="true"]').waitFor();
   assert.deepEqual((await state()).requests, [true, false, true], "Analysis still opens in a call");
+  await page.locator("#analysis-mode-exit").tap();
+  await page.locator('html:not([data-analysis-mode="true"])').waitFor();
+  assert(await toggle.evaluate((it) => it === document.activeElement), "The focus stays near");
   await hangUp();
-  await ordinaryCall(3);
+  await ordinaryCall(4);
 
   await holdCall();
   await voice.click();
@@ -344,7 +347,7 @@ export async function proveAnalysisStart(page, { shot }) {
   await toggle.tap();
   await connect();
   await page.locator('html[data-analysis-mode="true"]').waitFor();
-  assert.equal((await state()).requests.length, 4, "A tap joins the call that is connecting");
+  assert.equal((await state()).requests.length, 5, "A tap joins the call that is connecting");
   await hangUp();
 
   await set({ refuseAnalysis: true });
@@ -356,7 +359,7 @@ export async function proveAnalysisStart(page, { shot }) {
   await shot("analysis-refused");
   await hangUp();
   await set({ refuseAnalysis: false });
-  await ordinaryCall(5);
+  await ordinaryCall(6);
 
   await set({ failSwap: true });
   await toggle.tap();
@@ -367,5 +370,5 @@ export async function proveAnalysisStart(page, { shot }) {
   assert(await message.isVisible(), "The recovered call still says why Analysis closed");
   await set({ failSwap: false });
   await hangUp();
-  await ordinaryCall(6);
+  await ordinaryCall(7);
 }

@@ -49,6 +49,7 @@ import { createRange } from "./range.ts";
 import { createRecords } from "./records.ts";
 import { SubagentRow } from "./subagent.tsx";
 import type { Findable } from "./search.tsx";
+import { leavesNoFocus } from "../leaving-focus.ts";
 import { createTableEdits } from "../table-edits.ts";
 import "./timeline.css";
 
@@ -973,7 +974,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   }
   function closeSearch() {
     if (!searching) return;
-    if (searching.contains(document.activeElement)) options.searchButton?.focus();
+    if (leavesNoFocus(searching)) options.searchButton?.focus();
     searching.remove();
     searching = undefined;
     uncover();
@@ -1011,7 +1012,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   function closeCall() {
     const view = reading();
     if (!view) return;
-    const hadFocus = view.host.contains(document.activeElement);
+    const returnsFocus = leavesNoFocus(view.host);
     view.host.inert = true;
     view.host.dataset.leaving = "true";
     view.leaving = setTimeout(() => {
@@ -1020,7 +1021,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     }, CALL_VIEW_LEAVE_MS);
     found = undefined;
     uncover();
-    if (hadFocus)
+    if (returnsFocus)
       container
         .querySelector<HTMLElement>(`[data-call-id="${CSS.escape(view.callId)}"] .chat-call-open`)
         ?.focus({ preventScroll: true });
