@@ -5888,10 +5888,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * What a held request's turn starts with, or undefined while its owner is not there for it. One
    * typed on a phone or tablet runs while they are away. One typed on the desktop waits for it,
    * because its tools are chosen at the start. A phone call in the same conversation is not its
-   * owner.
+   * owner, so whatever the owner asked for waits until that is over.
    */
   const heldRequest = (task: TaskDispatch): DispatchStart | undefined => {
-    if (!task.needsOwner) return startsLater.get(task.commandId)?.() ?? {};
+    if (!task.needsOwner) {
+      if (sessionTrustTier(task.sessionId) !== "owner" && !ledger.isAskedByCaller(task.commandId))
+        return;
+      return startsLater.get(task.commandId)?.() ?? {};
+    }
     if (
       !ledger.actionSession(task.sessionId)?.deviceId &&
       !service.currentDaemonToolContext(task.sessionId)

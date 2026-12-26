@@ -423,6 +423,23 @@ test("what they said elsewhere before the request leaves it as it is", async () 
   expect(earlier?.map(({ text: words }) => words)).toEqual([wrong, "Shall I send it?"]);
 });
 
+test.each([
+  ["before the request leaves it as it is", true],
+  ["after the request takes it back", false],
+])("what they said aloud in the same millisecond, but %s", async (_, isBefore) => {
+  const earlier = await saidBefore(async (at) => {
+    if (isBefore) speaks(at, "And the first one?");
+    await asksToSend(at);
+    if (!isBefore) speaks(at, stop);
+    at.work.ledger.database.run(
+      "UPDATE session_events SET created_at = (SELECT max(created_at) FROM session_events)",
+    );
+  });
+  expect(earlier?.map(({ text: words }) => words)).toEqual(
+    isBefore ? [wrong, "Shall I send it?"] : undefined,
+  );
+});
+
 /** She says that the owner asked for exactly this message. */
 const stated = (says: string): Call => {
   const [name, args] = write(says);

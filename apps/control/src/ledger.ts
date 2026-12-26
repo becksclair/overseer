@@ -133,6 +133,7 @@ import {
   CONVERSATION_HISTORY_DEFAULT_LIMIT,
   readConversationHistory,
   readSharedTurns,
+  type SharedTurn,
   type ConversationHistoryPage,
   type HistoryReader,
 } from "./conversation-history.ts";
@@ -1173,6 +1174,10 @@ export const endedBeforeSend = ({
 
 /** What a late delivery carries, and the candidate that it was made from if it says. */
 export type LateResult = { candidateId?: string | undefined; information: string };
+
+/** Whether an event `e` is a request that the owner typed. */
+const IS_TYPED = `(e.event_type = 'TaskAccepted'
+  AND e.envelope_json ->> '$.payload.submission' IS NOT NULL)`;
 
 export class Ledger {
   readonly database: Database;
@@ -8576,7 +8581,7 @@ export class Ledger {
         ORDER BY e.sequence DESC LIMIT 1
       `)
         .get(sessionId, oldest.event.sequence, accepted)?.sequence;
-      const ended = this.lastOwnerEnd(sessionId, lane, oldest.message.createdAt, accepted);
+      const ended = this.lastOwnerEnd(sessionId, lane, oldest, accepted);
       const { earlierItems, earlierTurnBytes, earlierBytes } = TOOL_INTENT_LIMITS;
       const said: EarlierSaid[] = [];
       let room = earlierBytes;
@@ -8586,7 +8591,7 @@ export class Ledger {
         const text = cutUtf8(words, Math.min(room, earlierTurnBytes));
         const isOwner = role === "user";
         if (event.sequence <= (notWhole ?? 0) || said.length === earlierItems) break;
-        if (ended !== undefined && at <= ended) break;
+        if (event.sequence < ended.sequence || (ended.at !== null && at <= ended.at)) break;
         if (room <= 0 || (isOwner && (laterWordsNotShown || text !== words))) break;
         const sources = eventSources(db, sessionId, [event]);
         said.unshift({
@@ -8603,32 +8608,43 @@ export class Ledger {
 
   /**
    * When, since then, the owner last stopped or declined something in the conversation, or said
-   * something before this event that its thread does not have. A receipt was received by the clock of
-   * the app, which can be wrong, and completed by the daemon's.
+   * something on another device before this event, and after which event of this session they last
+   * said something that its thread does not have. Two events of a session can bear the same time,
+   * and only their sequence tells which came first. A receipt was received by the clock of the app,
+   * which can be wrong, and completed by the daemon's.
    */
-  private lastOwnerEnd(sessionId: string, lane: OperatorLane, since: string, before: number) {
+  private lastOwnerEnd(
+    sessionId: string,
+    lane: OperatorLane,
+    { event, message }: SharedTurn,
+    before: number,
+  ) {
     const db = this.database;
     const conversation = readableConversation(db, sessionId) ?? null;
-    return (
-      db
-        .query<{ at: string | null }, [string, string | null, number, string]>(`
-        WITH parts AS (SELECT ?1 AS session_id UNION SELECT session_id FROM conversation_legs
-          WHERE conversation_id = ?2 AND kind <> 'objective')
-        SELECT max(at) AS at FROM (
-          SELECT max(r.completed_at) AS at FROM command_receipts r JOIN parts USING (session_id)
-          WHERE r.completed_at >= ?4 AND (r.command_type = 'TaskCancel'
+    return db
+      .query<
+        { at: string | null; sequence: number },
+        [string, string | null, number, string, number]
+      >(`
+        WITH others AS (SELECT session_id FROM conversation_legs
+          WHERE conversation_id = ?2 AND kind <> 'objective' AND session_id <> ?1)
+        SELECT (SELECT max(at) FROM (
+          SELECT max(r.completed_at) AS at FROM command_receipts r
+          WHERE (r.session_id = ?1 OR r.session_id IN others)
+            AND r.completed_at >= ?4 AND (r.command_type = 'TaskCancel'
             OR (r.command_type = 'ApprovalRespond'
               AND r.envelope_json ->> '$.payload.decision' IS NOT 'approve'))
           UNION ALL
-          SELECT max(e.created_at) FROM session_events e JOIN parts USING (session_id)
+          SELECT max(e.created_at) FROM session_events e JOIN others USING (session_id)
           WHERE e.created_at BETWEEN ?4 AND (SELECT created_at FROM session_events
               WHERE session_id = ?1 AND sequence = ?3)
-            AND (e.event_type = 'UserTurnFinal' OR (e.event_type = 'TaskAccepted'
-              AND e.envelope_json ->> '$.payload.submission' IS NOT NULL
-              AND NOT (e.session_id = ?1 AND (e.sequence >= ?3 OR ${IS_IN_LANE("e", lane)})))))
+            AND (e.event_type = 'UserTurnFinal' OR ${IS_TYPED}))) AS at,
+          (SELECT coalesce(max(e.sequence), 0) FROM session_events e
+          WHERE e.session_id = ?1 AND e.sequence > ?5 AND e.sequence < ?3
+            AND (e.event_type = 'UserTurnFinal'
+              OR (${IS_TYPED} AND NOT ${IS_IN_LANE("e", lane)}))) AS sequence
       `)
-        .get(sessionId, conversation, before, since)?.at ?? undefined
-    );
+      .get(sessionId, conversation, before, message.createdAt, event.sequence)!;
   }
 
   /** Reads the turns that were picked, as they are now. */
