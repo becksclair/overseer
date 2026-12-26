@@ -498,6 +498,42 @@ test("without a usable key nothing is sent, and the reason says so", async () =>
   expect(fixture.requests).toHaveLength(0);
 });
 
+test("a long Claude thread is summarized by its own model", async () => {
+  const { fixture, manager } = await setup({
+    compaction: { compactAtTokens: 500, backgroundTriggerTokens: 450, keepRecentTokens: 40 },
+  });
+  fixture.answer((asked) =>
+    asked.startsWith("Conversation turns to summarize:") || asked.startsWith("Previous summary:")
+      ? "Synthetic summary."
+      : "Noted.",
+  );
+  // The reported size of the context is what starts a compaction.
+  fixture.editStream((events) =>
+    events.map(([type, data]) => [
+      type,
+      type === "message_start"
+        ? {
+            message: {
+              ...(data.message as object),
+              usage: { input_tokens: 600, output_tokens: 1 },
+            },
+          }
+        : data,
+    ]),
+  );
+  const operator = await manager.create("voice", 1, selection("claude-sonnet-5-6", "medium"));
+  for (const text of ["turn one ", "turn two ", "turn three "]) {
+    const events = (await operator.events())[Symbol.asyncIterator]();
+    await operator.dispatch({ kind: "prompt", text: text.repeat(120), commandId: text });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+  }
+  const summary = fixture.requests.find((request) =>
+    request.lastUserText.includes("Conversation turns to summarize:"),
+  );
+  expect(summary).toMatchObject({ model: "claude-sonnet-5-6", effort: "medium" });
+  expect(fixture.requests.at(-1)?.dialogue.join()).toContain("Synthetic summary.");
+});
+
 test("an ambient Anthropic setting stops a Claude Brain before it sends", async () => {
   const { fixture, manager } = await setup();
   process.env.ANTHROPIC_BASE_URL = "https://example.invalid";

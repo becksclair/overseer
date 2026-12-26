@@ -41,6 +41,7 @@ import {
   brainForegroundPrompt,
   brainFromEnvironment,
   brainSpeedLookup,
+  chatModelFromEnvironment,
   DEFAULT_BRAIN_MODEL,
   driverOf,
   anthropicBrainKeyFromEnvironment,
@@ -124,6 +125,13 @@ async function brain() {
     { load: () => [], commit: () => {} },
   )!;
 }
+
+/** A selection of a Claude model at an effort. */
+const claudeChat = (model: string, effort: string) => ({
+  instanceId: "anthropic",
+  model,
+  options: [{ id: "reasoningEffort", value: effort }],
+});
 
 describe("operator drivers", () => {
   test("a partial Fireworks selection cannot switch to an unrelated credential or endpoint", () => {
@@ -223,6 +231,51 @@ describe("operator drivers", () => {
         model: model!,
         options: [{ id: "reasoningEffort", value: "high" }],
       });
+      await drivers.close();
+    }
+  });
+  test("the chat has a model and effort of its own, Sonnet at medium unless set", () => {
+    expect(chatModelFromEnvironment({})).toEqual(claudeChat("claude-sonnet-5-6", "medium"));
+    expect(
+      chatModelFromEnvironment({
+        OVERSEER_CHAT_MODEL: "claude-opus-5-6",
+        OVERSEER_CHAT_EFFORT: "high",
+        OVERSEER_BRAIN_MODEL: "gpt-6.1-terra",
+      }),
+    ).toEqual(claudeChat("claude-opus-5-6", "high"));
+    // A setting that cannot be run stops the daemon, so no other model answers in its place.
+    for (const wrong of [
+      { OVERSEER_CHAT_MODEL: "gpt-6.1-terra" },
+      { OVERSEER_CHAT_EFFORT: "minimal" },
+    ])
+      expect(() => brainFromEnvironment(wrong, NO_TRANSCRIPTS)).toThrow("OVERSEER_CHAT_MODEL");
+  });
+  test("only a chat thread runs the chat's model, and without its key it says so", async () => {
+    const configured = brainFromEnvironment(
+      {
+        OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials(),
+        OVERSEER_CHAT_EFFORT: "low",
+      },
+      NO_TRANSCRIPTS,
+    );
+    const drivers = new OperatorDrivers(fakeT3().manager, configured, () => "brain");
+    const chat = chatModelFromEnvironment({ OVERSEER_CHAT_EFFORT: "low" });
+    try {
+      expect(drivers.brainSelection(T3_MODEL, "chat")).toEqual(chat);
+      expect(drivers.brainSelection(T3_MODEL)).toMatchObject({
+        instanceId: "openai-codex",
+        model: DEFAULT_BRAIN_MODEL,
+      });
+      const work = await drivers.create("voice-work", 1, T3_MODEL, "full-access");
+      expect(work.target.model.instanceId).toBe("openai-codex");
+      const operator = await drivers.create("voice-chat", 1, T3_MODEL, "full-access", {
+        lane: "chat",
+      });
+      expect(operator.target.model).toEqual(chat);
+      expect(
+        await operator.dispatch({ kind: "prompt", text: "hi", commandId: "c1" }),
+      ).toMatchObject({ kind: "rejected", unavailable: "credential-missing" });
+    } finally {
       await drivers.close();
     }
   });

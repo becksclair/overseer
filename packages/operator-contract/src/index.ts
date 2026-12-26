@@ -597,14 +597,17 @@ export type ProblemReportLaunch = {
   assertCurrent?: () => void;
 };
 
+/** What the owner types outside a call has a thread of its own. All other work shares one. */
+export type OperatorLane = "chat" | "work";
+
 export interface OperatorManagerContract {
   create(
     voiceSessionId: string,
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
-    /** `exact` runs `model` as given. Without it, the owner's choice for new chats decides. */
-    options?: { trustTier?: TrustTier; exact?: boolean },
+    /** `exact` runs `model` as given. Without it, the lane decides, and `work` is the default. */
+    options?: { trustTier?: TrustTier; exact?: boolean; lane?: OperatorLane },
   ): Promise<OperatorContract>;
   bind(target: OperatorTarget): Promise<OperatorContract>;
   deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult>;

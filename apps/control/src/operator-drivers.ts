@@ -12,6 +12,7 @@ import {
   foregroundCatalog,
   isClaudeBrainModel,
   isForegroundModel,
+  isClaudeBrainSelection,
   BrainOperatorManager,
   type BrainOperatorOptions,
   type BrainDiagnostic,
@@ -39,6 +40,7 @@ import {
   type OperatorCatalog,
   type OperatorContract,
   type OperatorDeletionResult,
+  type OperatorLane,
   type OperatorManagerContract,
   type OperatorModelSelection,
   type OperatorTarget,
@@ -58,6 +60,10 @@ export type OperatorDriver = "t3" | "brain";
 
 /** The brain model new brain generations use unless `OVERSEER_BRAIN_MODEL` names another. */
 export const DEFAULT_BRAIN_MODEL = "gpt-6.1-terra";
+
+/** What the chat runs unless `OVERSEER_CHAT_MODEL` and `OVERSEER_CHAT_EFFORT` say otherwise. */
+export const DEFAULT_CHAT_MODEL = "claude-sonnet-5-6";
+export const DEFAULT_CHAT_EFFORT = "medium";
 
 /** Project id that marks brain targets. T3 project ids never contain a colon. */
 export const BRAIN_PROJECT_ID = "overseer:brain";
@@ -250,6 +256,8 @@ export type BrainDriver = {
   alternatives?: () => BrainModel[];
   /** The speed a model's requests ask for now, from the environment or Settings. */
   speed?: NonNullable<BrainOperatorOptions["speed"]>;
+  /** What the chat lane runs. Without it, the default chat model. */
+  chat?: OperatorModelSelection;
   foreground?: {
     provider: typeof FOREGROUND_PROVIDER | typeof ANTHROPIC_PROVIDER;
     model: string;
@@ -326,6 +334,26 @@ export function anthropicBrainKeyFromEnvironment(environment: NodeJS.ProcessEnv)
 }
 
 /**
+ * The model and effort of the chat lane, checked at startup. Only the settings are checked: with no
+ * usable Anthropic key, each request says so, and calls and their work go on. No other provider
+ * answers in its place.
+ */
+export function chatModelFromEnvironment(environment: NodeJS.ProcessEnv): OperatorModelSelection {
+  const selection = {
+    instanceId: ANTHROPIC_PROVIDER,
+    model: environment.OVERSEER_CHAT_MODEL || DEFAULT_CHAT_MODEL,
+    options: [
+      { id: "reasoningEffort", value: environment.OVERSEER_CHAT_EFFORT || DEFAULT_CHAT_EFFORT },
+    ],
+  };
+  if (!isClaudeBrainSelection(selection))
+    throw new Error(
+      `OVERSEER_CHAT_MODEL must be one of ${CLAUDE_BRAIN_MODELS.join(", ")}, and OVERSEER_CHAT_EFFORT one of low, medium, high, xhigh or max`,
+    );
+  return selection;
+}
+
+/**
  * By default the brain uses the owner-only credential file in `OVERSEER_BRAIN_CREDENTIALS`.
  * Without it, its threads still resume from their transcripts, so recovered work ends and frees
  * the operator, and every prompt is rejected as unavailable. `OVERSEER_BRAIN_MODEL` names its
@@ -371,6 +399,7 @@ export function brainFromEnvironment(
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const anthropicKeyFile = anthropicBrainKeyFromEnvironment(environment);
   const selected = environment.OVERSEER_BRAIN_MODEL;
+  const chat = chatModelFromEnvironment(environment);
   const speed = brainSpeedLookup(environment, savedOptions);
   const manager = new BrainOperatorManager({
     ...(fireworksKeyFile && { fireworksKeyFile }),
@@ -419,6 +448,7 @@ export function brainFromEnvironment(
   if (isClaudeBrainModel(selected))
     return {
       manager,
+      chat,
       alternatives,
       speed,
       model: DEFAULT_BRAIN_MODEL,
@@ -427,12 +457,13 @@ export function brainFromEnvironment(
   return selected && isForegroundModel(selected) && fireworksKeyFile
     ? {
         manager,
+        chat,
         alternatives,
         speed,
         model: DEFAULT_BRAIN_MODEL,
         foreground: { provider: FOREGROUND_PROVIDER, model: selected },
       }
-    : { manager, alternatives, speed, model: selected || DEFAULT_BRAIN_MODEL };
+    : { manager, chat, alternatives, speed, model: selected || DEFAULT_BRAIN_MODEL };
 }
 
 /** An environment speed is fixed for a test or benchmark, so it wins over the saved one. */
@@ -629,6 +660,7 @@ export class OperatorDrivers implements OperatorManagerContract {
   readonly #brain: BrainOperatorManager;
   readonly #configured: BrainModel;
   readonly #alternatives: () => BrainModel[];
+  readonly #chat: OperatorModelSelection;
   readonly #generationDriver: GenerationDriver;
 
   constructor(
@@ -645,6 +677,7 @@ export class OperatorDrivers implements OperatorManagerContract {
     this.#brain = brain.manager;
     this.#configured = brain.foreground ?? { provider: BRAIN_PROVIDER, model: brain.model };
     this.#alternatives = brain.alternatives ?? (() => []);
+    this.#chat = brain.chat ?? chatModelFromEnvironment({});
     this.#generationDriver = generationDriver;
   }
 
@@ -663,18 +696,26 @@ export class OperatorDrivers implements OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
-    options?: { trustTier?: TrustTier; exact?: boolean },
+    options?: { trustTier?: TrustTier; exact?: boolean; lane?: OperatorLane },
   ): Promise<OperatorContract> {
     if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain") {
       return Promise.reject(
         new OperatorBackendError("No active Brain generation for this session"),
       );
     }
-    const brainModel = options?.exact ? model : this.brainSelection(model);
+    const brainModel = options?.exact ? model : this.brainSelection(model, options?.lane);
     return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode, options);
   }
 
-  brainSelection(model: OperatorModelSelection): OperatorModelSelection {
+  /**
+   * The model a new thread of `lane` runs. `model` is what the session asks for; the chat has a
+   * setting of its own and ignores it.
+   */
+  brainSelection(
+    model: OperatorModelSelection,
+    lane: OperatorLane = "work",
+  ): OperatorModelSelection {
+    if (lane === "chat") return this.#chat;
     const chosen = this.#chosen(model.options);
     const resolved = chosen.effort && resolveBrainEffort(model.options, chosen.effort);
     // Fireworks and Claude always need a valid effort; Codex preserves omitted effort when

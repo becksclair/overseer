@@ -73,7 +73,7 @@ The `chat` thread of an existing session begins in the same way, from its presen
 3. **The `chat` thread, still one task at a time.** _Tests:_ something agreed on a call is known in text and the other way round. In rehearsal calls, work is no worse without the typed history in its thread.
 4. **Both lanes at once.** _Tests:_ a typed question is answered while a job from a call runs. A Cancel, crash, lost connection or waiting approval in one lane leaves the other and its helpers alone. The owner stops either job or both by voice, and an unclear stop leads to a question. Mac control turned off during a chat.
 5. **Joining a run, and handing over.** _Tests:_ a second question during her own long job. A reused helper stops with its present task only. One that finishes after a restart is reported once.
-6. **The model for the chat,** chosen after the blind comparison.
+6. **The model for the chat:** Claude Sonnet 5.6 at medium effort, set apart from the work's model ([ADR 0002](adr/0002-model-routing-and-fail-closed-auth.md)). The setting exists and step 3 puts it to use. `scripts/chat-model-lab.ts` tries it against a stand-in. The daemon needs its Anthropic key before step 3 ships, or typed requests fail.
 
 ## Waits for "one chat on every device"
 
