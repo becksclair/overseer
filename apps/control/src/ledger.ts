@@ -4723,9 +4723,15 @@ export class Ledger {
           `Stale connection epoch ${command.connectionEpoch}; current epoch is ${commandSession.connection_epoch}`,
         );
       }
+      // A caller's request takes nothing along, also if she said something in private before it.
+      const isCallers =
+        command.type === "TaskSteer" &&
+        command.source === "openai" &&
+        command.payload.includeTranscriptTail === false;
       const transcriptTail = transcriptTailOf
         ? this.storedTail(transcriptTailOf)?.stored
         : command.type === "TaskSteer" &&
+            !isCallers &&
             // What was typed says nothing of the call, and here it may only make sense with it.
             (command.payload.includeTranscriptTail === true || afterHiddenQuestion)
           ? this.pickTaskSteerTranscriptTailInside(

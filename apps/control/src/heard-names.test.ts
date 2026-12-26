@@ -125,6 +125,7 @@ test("the operator learns that a yes may be to a question it is not shown", asyn
   const places = ["Shall I send Nora", HIDDEN_QUESTION, "Yes, please."].map((part) =>
     userBlocks.join().lastIndexOf(part),
   );
+  expect(userBlocks.join()).toContain("spoken sentences");
   expect(places).not.toContain(-1);
   expect(places).toEqual(places.toSorted((a, b) => a - b));
   expect(await talk.says("Book the ferry")).not.toContain(AFTER_HIDDEN_QUESTION);
@@ -163,6 +164,8 @@ test("a yes typed during the call comes with what was said there, if part of it 
   talk.saysInPrivate();
   const { known, said } = await typed("Yes, please");
   expect(known).toEndWith(AFTER_HIDDEN_QUESTION);
+  // They read the answer in the chat, so it is not asked for in the style of the call.
+  expect(said).not.toContain("spoken sentences");
   expect(said).not.toContain("What does that say?");
   expect(said.indexOf("Shall I send Nora")).toBeGreaterThan(-1);
   expect(said.indexOf("Shall I send Nora")).toBeLessThan(said.indexOf(HIDDEN_QUESTION));

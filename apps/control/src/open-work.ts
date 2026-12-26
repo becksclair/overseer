@@ -35,7 +35,7 @@ export function isVisualTask(task: Pick<TaskDispatch, "requiredLookup">) {
 
 type Request = Pick<TaskDispatch, "taskId" | "instruction" | "requiredLookup" | "ingestionPolicy">;
 type Running = Request &
-  Pick<TaskDispatch, "sessionId" | "state" | "createdAt"> & {
+  Pick<TaskDispatch, "sessionId" | "commandId" | "state" | "createdAt"> & {
     cancelledBy?: unknown;
     /** What it asks them now. */
     question?: string | undefined;
@@ -49,6 +49,8 @@ type Options = {
   /** The request that she offered to hold until T3 answers. */
   offered: string | undefined;
   isOwners: (sessionId: string) => boolean;
+  /** Not of somebody who called here. Their session is the owner's again once they hang up. */
+  isOwnersTask: (task: Pick<TaskDispatch, "sessionId" | "commandId">) => boolean;
   isHelperAwaitingApproval: (agentId: string) => boolean;
   /** By the owner's calendar. */
   isToday: (atMs: number) => boolean;
@@ -95,12 +97,11 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
 }
 
 /** The same of one session. `askedOn` is its device, unless the call is in this session. */
-function workOf(
-  sessionId: string,
-  { ledger, service, running, activeWork, offered, isHelperAwaitingApproval, isToday }: Options,
-  askedOn: AskedOn | undefined,
-): OpenWork[] {
+function workOf(sessionId: string, options: Options, askedOn: AskedOn | undefined): OpenWork[] {
+  const { ledger, service, activeWork, offered, isOwnersTask, isHelperAwaitingApproval, isToday } =
+    options;
   const { database } = ledger;
+  const running = options.running && isOwnersTask(options.running) ? options.running : undefined;
   // Nobody has worked on it yet, or only its request is named, and that is the owner's own.
   const own: Sources = [];
   // What is done on their Mac may be private, and so is what may only show on one device. One that
@@ -150,17 +151,17 @@ function workOf(
   // A request can have ended and still have a card of its helper open.
   for (const { taskId, waitsFor } of service.waitingCards(sessionId)) {
     const task = listed.has(taskId) ? undefined : requestOf(taskId);
-    if (!task) continue;
+    if (!task || !isOwnersTask(task)) continue;
     listed.add(taskId);
     works.push(requested(task, `waits_for_${waitsFor}`, task.createdAt));
   }
   if (!askedOn) {
-    for (const { completedAt, ...task } of ledger.untoldEndings(sessionId))
+    for (const { completedAt, ...task } of ledger.untoldEndings(sessionId).filter(isOwnersTask))
       works.push(requested(task, "ended", completedAt));
     if (offered !== undefined) works.push({ what: offered, state: "offered", sources: own });
   }
   for (const task of ledger.queuedTaskDispatches())
-    if (task.sessionId === sessionId && !listed.has(task.taskId))
+    if (task.sessionId === sessionId && !listed.has(task.taskId) && isOwnersTask(task))
       works.push(requested(task, "held", task.queuedAt ?? task.createdAt));
 
   const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;

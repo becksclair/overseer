@@ -289,7 +289,7 @@ import {
   driverOf,
   type OperatorDriver,
 } from "./operator-drivers.ts";
-import { isForegroundSelection } from "@overseer/brain-operator";
+import { isForegroundSelection, LATER_WORDS_MARK } from "@overseer/brain-operator";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
@@ -1495,7 +1495,11 @@ const isSaidByVoice = ({ role, text }: TaskSteerTranscriptTail["items"][number])
 /** For T3, with what the voice has said since that it may read. Without any, the note is enough. */
 const afterHidden = (tail: TaskSteerTranscriptTail | undefined) =>
   tail?.items.some(isSaidByVoice)
-    ? `${AFTER_HIDDEN_QUESTION}\nSaid on the call: ${JSON.stringify(tail.items)}`
+    ? `${AFTER_HIDDEN_QUESTION}\nSaid on the call: ${JSON.stringify(tail.items)}${
+        tail.items.some(({ laterWordsNotShown }) => laterWordsNotShown)
+          ? `\n${LATER_WORDS_MARK.trimEnd()}`
+          : ""
+      }`
     : AFTER_HIDDEN_QUESTION;
 
 function promptAction(
@@ -1504,6 +1508,7 @@ function promptAction(
   attachments: OperatorAttachment[] = [],
   { text: background, sources: backgroundSources }: Partial<LabelledText> = {},
   brain = false,
+  isTyped = false,
 ): OperatorAction {
   return {
     kind: "prompt",
@@ -1521,7 +1526,9 @@ function promptAction(
     ...(deviceContext ? { deviceContext } : {}),
     commandId: dispatch.commandId,
     ingestionPolicy: dispatch.ingestionPolicy,
-    ...(dispatch.transcriptTail ? { transcriptTail: dispatch.transcriptTail } : {}),
+    ...(dispatch.transcriptTail
+      ? { transcriptTail: dispatch.transcriptTail, ...(isTyped && { isTyped: true as const }) }
+      : {}),
     ...(attachments.length ? { attachments } : {}),
   };
 }
@@ -2341,17 +2348,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   };
   /**
+   * Whether a call handed over this request: it has a delegation, or brings what was just said. One
+   * that was typed during a call can bring that as well.
+   */
+  const isFromCall = (task: TaskDispatch) =>
+    (task.transcriptTail !== undefined && !ledger.isTyped(task.commandId)) ||
+    ledger.delegationForTask(task.sessionId, task.taskId) !== null;
+  /**
    * Whether Kate answers this request herself, in the chat. What a call hands over is legwork for
-   * her voice: it has a delegation, or brings what was just said. The ledger records both, so that
-   * holds after a restart too. So is anything typed during a call, when only the voice speaks. That
-   * call is known only while it is up: after a restart, she answers such a request herself.
+   * her voice. The ledger records it, so that holds after a restart too. So is anything typed during
+   * a call, when only the voice speaks. That call is known only while it is up: after a restart, she
+   * answers such a request herself.
    * A look at a window goes through the computer-use route, which keeps its own prompt either way.
    */
   const isOwnerChat = (task: TaskDispatch) =>
-    isPrivateConversation(task.sessionId) &&
-    !liveCallId(task.sessionId) &&
-    !task.transcriptTail &&
-    !ledger.delegationForTask(task.sessionId, task.taskId);
+    isPrivateConversation(task.sessionId) && !liveCallId(task.sessionId) && !isFromCall(task);
   /** For a request that the owner typed: what was said on other devices and on calls meanwhile. */
   const saidElsewhere = (
     { sessionId, taskId: asked }: TaskDispatch,
@@ -2407,7 +2418,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /** For a request that the owner typed: which replies they did not have yet when they wrote it. */
   const waitOf = (task: TaskDispatch) => {
-    if (task.transcriptTail || ledger.delegationForTask(task.sessionId, task.taskId)) return;
+    if (isFromCall(task)) return;
     try {
       return describeWait(ledger.database, task, {
         withElsewhere: canPeekContext(task.sessionId),
@@ -5951,6 +5962,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             preparedAttachments,
             currentTrustTier === "owner" ? background : undefined,
             driverOf(operator.target) === "brain",
+            ledger.isTyped(claimed.commandId),
           );
           const pluginDeltaCue =
             driverOf(operator.target) === "brain" && foregroundTools && currentTrustTier === "owner"
@@ -6802,9 +6814,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
           const steerOwner = taskTrustTier(currentTask) === "owner";
           const isBrain = driverOf(operator.target) === "brain";
-          const transcriptTail = claimed.afterHiddenQuestion
-            ? ledger.saidSinceHidden(claimed.sessionId, claimed.providerSessionId, !isBrain)
-            : undefined;
+          const transcriptTail =
+            steerOwner && claimed.afterHiddenQuestion
+              ? ledger.saidSinceHidden(claimed.sessionId, claimed.providerSessionId, !isBrain)
+              : undefined;
           // Goes with what the request itself was told, which only Brain is.
           const heard = isBrain
             ? [HEARD_TOO, transcriptTail && AFTER_HIDDEN_QUESTION].filter(Boolean).join("\n\n")
@@ -14047,6 +14060,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         activeWork,
         offered: openAiConnections.get(sessionId)?.offer?.instruction,
         isOwners: isOwnersSession,
+        isOwnersTask: (asked) =>
+          !ledger.isAskedByCaller(asked.commandId) && isOwnersSession(asked.sessionId),
         isHelperAwaitingApproval: (agentId) =>
           options.brainSubagents?.isAwaitingApproval(agentId) === true,
       });

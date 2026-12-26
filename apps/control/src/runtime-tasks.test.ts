@@ -3776,6 +3776,37 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("T3 learns what the mark of words with others after them means, if there is one", async () => {
+    const operator = new FakeOperator();
+    const { runtime, voiceCall, close } = await voiceTask(operator);
+    const turn = (role: "user" | "assistant", text: string, startMs: number, of = {}) =>
+      runtime.recordVoiceTurn({ ...voiceCall, role, text, startMs, sources: [], ...of });
+    const adds = async (providerCallId: string) => {
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId,
+        name: "steer_operator",
+        instruction: "Yes, please.",
+        afterHiddenQuestion: true,
+      });
+      const action = operator.actions.at(-1)!;
+      return action.kind === "prompt" ? action.text : "";
+    };
+    const EXPLAINED = "marks words after which something was said that no tool can show";
+    try {
+      turn("user", "Let me think.", 100, { afterHiddenQuestion: true });
+      turn("assistant", "Shall I order the lamp?", 200);
+      expect(await adds("plain")).not.toContain(EXPLAINED);
+      turn("user", "What does this say?", 300, { visual: true });
+      turn("assistant", "Shall I order the lamp now?", 400);
+      const marked = await adds("marked");
+      expect(marked).toContain('"laterWordsNotShown":true');
+      expect(marked).toContain(EXPLAINED);
+    } finally {
+      await close();
+    }
+  });
+
   test("a question the operator keeps refusing answers to stops claiming what she says", async () => {
     // T3 refuses an answer to a question that was answered in T3 Code or went away with its run.
     class RefusingAnswers extends FakeOperator {

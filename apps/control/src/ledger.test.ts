@@ -770,13 +770,14 @@ describe("SQLite ledger", () => {
           ...(hiddenBefore && { hiddenBefore: `turn-${hiddenBefore}` }),
         },
       });
-    const commit = (id: string, options = {}) => {
+    const commit = (id: string, options = {}, more = {}) => {
       ledger.commitCommand(
         command(epoch, {
           commandId: id,
           taskId: id,
           eventId: id,
           payload: { instruction: "Yes, please.", includeTranscriptTail: true },
+          ...more,
         }),
         undefined,
         undefined,
@@ -814,6 +815,14 @@ describe("SQLite ledger", () => {
     ledger = t3Ledger(path);
     expect(lines(ledger.transcriptTailNow("first"))).toEqual(asked);
     expect(ledger.taskDispatchForCommand("first")!.afterHiddenQuestion).toBe(true);
+    // Whoever calls the owner gets none of it, whatever the call says of their request.
+    const caller = commit(
+      "caller",
+      { afterHiddenQuestion: true },
+      { source: "openai", payload: { instruction: "Yes, please.", includeTranscriptTail: false } },
+    );
+    expect(caller.transcriptTail).toBeUndefined();
+    expect(caller.afterHiddenQuestion).toBeUndefined();
     // One that waits takes both along.
     const held = commit("held", { queued: true, transcriptTailOf: "first" });
     expect(lines(held.transcriptTail)).toEqual(asked);
