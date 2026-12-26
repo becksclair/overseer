@@ -124,12 +124,17 @@ export type WorkerResult = {
   isHidden?: true;
   /** The request that it is for is not over. Only a call is told, which may take it for the answer. */
   interim?: Interim;
+  /** It was told as interim, and the request has ended without an answer that could hold it. */
+  isLeftOut?: true;
 };
 export type Interim = {
   /** The request itself goes on, or only what it has started. */
   isWorkedOn: boolean;
-  /** The names of its other workers that still run. */
+  /** The names of its other workers that still run, and how many more there are without theirs. */
   running: readonly string[];
+  unnamed: number;
+  /** What the names draw on. */
+  sources: Sources;
 };
 
 type RunRow = {
@@ -207,12 +212,13 @@ const toldJson = (item: AmbientItem) => JSON.stringify({ ...item, sources: undef
 const TOLD_SAME = `(CASE WHEN told_json ->> '$.version' IS NULL THEN told_json ->> '$.text' = $text
   ELSE COALESCE(told_json ->> '$.whole', told_json ->> '$.version') = $version END
   AND COALESCE(told_json ->> '$.number' = $number, true))`;
-type ResultItem = AmbientItem & {
+export type ResultItem = AmbientItem & {
   /** How many results its worker had filed. */
   number?: number;
   /** Its words were left out, unless `whole` names the version with them that a tool call returned. */
   isHidden?: true;
   whole?: string;
+  isInterim?: true;
 };
 /** Which facts of this filing a thread was told with their words, if any. */
 const TOLD_WHOLE = `CASE WHEN told_json ->> '$.number' = $number THEN COALESCE(told_json ->> '$.whole',
@@ -794,10 +800,16 @@ const words = {
     },
     result: "result",
     profile: "Worker profile: ",
-    interim: ({ isWorkedOn, running }: Interim) =>
+    interim: ({ isWorkedOn, running, unnamed }: Interim) =>
       `Interim, not yet the answer to the request it is for: ${[
         isWorkedOn && "that request is still being worked on",
-        running.length && `still running for it: ${running.join(", ")}`,
+        running.length + unnamed > 0 &&
+          `still running for it: ${[
+            ...running,
+            unnamed > 0 && `${unnamed} ${running.length ? "more" : "other"}`,
+          ]
+            .filter(Boolean)
+            .join(", ")}`,
       ]
         .filter(Boolean)
         .join("; ")}.`,
@@ -861,10 +873,16 @@ const words = {
     },
     result: "resultado",
     profile: "Perfil: ",
-    interim: ({ isWorkedOn, running }: Interim) =>
+    interim: ({ isWorkedOn, running, unnamed }: Interim) =>
       `Provisional, todavía no es la respuesta a la petición para la que se hizo: ${[
         isWorkedOn && "se sigue trabajando en esa petición",
-        running.length && `siguen en marcha para ella: ${running.join(", ")}`,
+        running.length + unnamed > 0 &&
+          `en marcha para ella: ${[
+            ...running,
+            unnamed > 0 && `${unnamed} ${running.length ? "más" : unnamed > 1 ? "otros" : "otro"}`,
+          ]
+            .filter(Boolean)
+            .join(", ")}`,
       ]
         .filter(Boolean)
         .join("; ")}.`,
@@ -949,7 +967,7 @@ function factsOf(result: WorkerResult): string {
     sources: _,
     plugins: _p,
     number: _n,
-    // The end of the request brings news of its own.
+    // The answer to the request brings what came of it. Only one that was left out is news.
     interim: _i,
     used,
     cards,
@@ -973,7 +991,8 @@ function factsOf(result: WorkerResult): string {
 }
 
 export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en"): ResultItem {
-  const { handle, number, sources } = result;
+  const { handle, number, interim } = result;
+  const sources = interim ? joinSources([result.sources, interim.sources]) : result.sources;
   return {
     key: handle,
     text: workerResultText(result, locale),
@@ -983,6 +1002,7 @@ export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en
     label: `[${handle}] ${result.taskName}${number ? `, ${words[locale].result} ${number}` : ""}`,
     sources,
     ...(result.isHidden && { isHidden: true }),
+    ...(interim && { isInterim: true }),
   };
 }
 
@@ -998,9 +1018,9 @@ export function workerResultState(
     locale?: VoiceLocale;
     isCurrent?: () => boolean;
     onTheirWay?: ReadonlySet<string>;
-    told?: readonly AmbientItem[];
+    told?: readonly ResultItem[];
   } = {},
-): AmbientState {
+): AmbientState & { items: readonly ResultItem[] } {
   const { locale = "en", isCurrent, onTheirWay, told = [] } = options;
   const items = (results ?? []).flatMap((result) =>
     onTheirWay?.has(result.handle)

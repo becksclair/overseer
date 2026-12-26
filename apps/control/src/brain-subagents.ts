@@ -695,6 +695,15 @@ export class BrainSubagentCoordinator {
       return `Subagent "${record.agentId}" read plugin "${plugin}", which is no longer enabled. Its result is withdrawn.`;
   }
 
+  /** Whether the call may be told what this worker found, or its name. */
+  #mayTellOf(agentId: string, plugins: readonly string[]): boolean {
+    return (
+      !this.#isLivePhoneCallOnly(agentId) &&
+      !plugins.some((name) => this.#phoneCallOnlyPlugins.has(name)) &&
+      !this.#revokedPlugin({ plugins: [...plugins] })
+    );
+  }
+
   /**
    * What the session's workers have finished, as Kate may see it now. A worker whose plugin was
    * disabled is left out. `undefined` means that the session may hold no results at all.
@@ -711,12 +720,7 @@ export class BrainSubagentCoordinator {
     const { database } = this.#options.store;
     return this.results
       .list(voiceSessionId, threadGeneration)
-      .filter(
-        ({ handle, plugins }) =>
-          !this.#isLivePhoneCallOnly(handle) &&
-          !plugins.some((name) => this.#phoneCallOnlyPlugins.has(name)) &&
-          !this.#revokedPlugin({ plugins: [...plugins] }),
-      )
+      .filter(({ handle, plugins }) => this.#mayTellOf(handle, plugins))
       .map((result) =>
         later
           ? forLaterReader(
@@ -731,24 +735,38 @@ export class BrainSubagentCoordinator {
 
   /**
    * What still goes on for the request that this result is for, if anything does. `isWorkedOn` says
-   * whether a request does.
+   * whether a request does, and `nameSources` what the name of a worker draws on, if it may be told.
    */
   interimOf(
     { handle }: WorkerResult,
     voiceSessionId: string,
     threadGeneration: number,
-    isWorkedOn: (taskId: string) => boolean,
+    {
+      isWorkedOn,
+      nameSources,
+    }: {
+      isWorkedOn: (taskId: string) => boolean;
+      nameSources: (agentId: string) => Sources | undefined;
+    },
   ): Interim | undefined {
     const taskId = this.results.requestOf(handle);
     if (taskId === undefined) return;
-    const running = this.results
+    const others = this.results
       .forJob(voiceSessionId, threadGeneration, taskId)
-      .flatMap((other) => {
-        const isOther = other.running && other.agentId !== handle;
-        const worker = isOther ? this.#options.store.get(other.agentId) : undefined;
-        return worker ? [scrubOwnerPointerText(worker.taskName)] : [];
-      });
-    if (isWorkedOn(taskId) || running.length) return { isWorkedOn: isWorkedOn(taskId), running };
+      .filter(({ agentId, running }) => running && agentId !== handle);
+    if (!others.length && !isWorkedOn(taskId)) return;
+    const named = others.flatMap(({ agentId }) => {
+      const worker = this.#options.store.get(agentId);
+      const sources =
+        worker && this.#mayTellOf(agentId, worker.plugins) ? nameSources(agentId) : undefined;
+      return worker && sources ? { name: scrubOwnerPointerText(worker.taskName), sources } : [];
+    });
+    return {
+      isWorkedOn: isWorkedOn(taskId),
+      running: named.map(({ name }) => name),
+      unnamed: others.length - named.length,
+      sources: joinSources(named.map(({ sources }) => sources)),
+    };
   }
 
   /** What the workers of one job have done, for the owner to read. */

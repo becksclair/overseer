@@ -350,11 +350,11 @@ import {
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
-import { workerResultState } from "./worker-results.ts";
+import { type ResultItem, workerResultState } from "./worker-results.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
-import { isVisualTask, openWork } from "./open-work.ts";
+import { helperNameSources, isVisualTask, openWork } from "./open-work.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { DaemonToolTrigger } from "./daemon-tool-policy.ts";
@@ -1697,7 +1697,9 @@ async function delivered(status: AcknowledgementFailed["status"], tell: () => Pr
 type CallAmbient = BriefingCall & {
   slots: AmbientSlots;
   /** The results of background workers as she last got them. */
-  results?: readonly AmbientItem[];
+  results?: readonly ResultItem[];
+  /** Those that no answer held, by worker and number. That stays so once a later request has them. */
+  leftOut?: Set<string>;
   /** When she was last told the time. */
   clockAtMs: number;
   /** When the sources that cannot announce every change were last asked. */
@@ -4394,8 +4396,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (event.taskId && !closing) {
         const state = ledger.delegationForTask(event.sessionId, event.taskId)?.callbackState;
         // Until then the call has yet to be given it, as while she is in standby.
-        if (!state || state === "sent" || state === "indeterminate")
-          releaseWorkerResults(event.sessionId, event.taskId);
+        if (!state || state === "sent" || state === "indeterminate") {
+          options.brainSubagents?.goesOn(event.taskId);
+          // What was interim until now is so no more, also if the request had waited for nothing.
+          const ambient = openAiConnections.get(event.sessionId)?.ambient;
+          if (ambient) noteWorkerResults(ambient);
+        }
       }
     }
   };
@@ -12481,12 +12487,31 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const owedTasks = call
       ? ledger.tasksOwedTo({ sessionId, providerSessionId: call.providerSessionId })
       : [];
-    const isWorkedOn = (asked: string) => slot.task?.taskId === asked || owedTasks.includes(asked);
+    const endOf = (asked: string) => {
+      const latest = ledger.taskOutcome(sessionId, asked);
+      if (latest && latest.terminalEventSequence !== null)
+        return ledger.taskDispatchForCommand(latest.commandId)?.state;
+    };
+    const leftOut = (ambient.leftOut ??= new Set());
+    const known = {
+      isWorkedOn: (asked: string) => slot.task?.taskId === asked || owedTasks.includes(asked),
+      nameSources: (agentId: string) => helperNameSources({ ledger, service }, sessionId, agentId),
+    };
     const results = workers
       .workerResults(sessionId, generation, { callId: call && callIdForUsage(call) })
       ?.map((result) => {
-        const interim = workers.interimOf(result, sessionId, generation, isWorkedOn);
-        return Object.assign({}, result, interim && { interim });
+        const interim = workers.interimOf(result, sessionId, generation, known);
+        if (interim) return Object.assign({}, result, { interim });
+        const id = `${result.handle}/${result.number}`;
+        // The Brain had it while it wrote an answer, or else nobody has told what it says.
+        const asked = workers.results.requestOf(result.handle);
+        const isAnswered =
+          asked !== undefined && endOf(asked) === "completed" && workers.results.toldAt(result);
+        const wasInterim = ambient.results?.some(
+          ({ key, isInterim }) => key === result.handle && isInterim,
+        );
+        if (wasInterim && !isAnswered) leftOut.add(id);
+        return Object.assign({}, result, leftOut.has(id) && { isLeftOut: true as const });
       });
     const onTheirWay = new Set<string>();
     for (const owed of owedTasks)
