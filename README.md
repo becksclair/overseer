@@ -308,7 +308,7 @@ Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](do
 
 ### Brain driver
 
-**Change reasoning effort.** Set **Operator effort** in Settings, on any device. It applies from your next request, in the conversation you already have. A task in progress keeps the level it started with. A conversation still on another Brain model than the one in Settings, and a phone call, keep the effort they started with.
+**Change reasoning effort.** Set **Operator effort** in Settings, on any device. It applies to calls and other work from the next request, in the conversation you already have. Typed chat ignores it while it has [a model and effort of its own](docs/adr/0002-model-routing-and-fail-closed-auth.md). A task in progress keeps the level it started with. A conversation still on another Brain model than the one in Settings, and a phone call, keep the effort they started with.
 
 On upgrade, the daemon preserves old T3 thread references for history and deletion. Settled T3 sessions start fresh Brain conversations. The daemon isolates sessions with unresolved work. Their saved messages stay in the conversation, and the apps go on in another session. Resolve the outstanding work before restarting to retry the migration. Overseer never resends it to Brain. Existing Brain bindings keep their models. The obsolete `OVERSEER_OPERATOR_DRIVER` and `OVERSEER_BACKGROUND_INSTANCE` settings have no effect.
 
@@ -327,7 +327,7 @@ OVERSEER_FIREWORKS_KEY_FILE=/absolute/path/to/fireworks-api.key
 
 Install a build that supports 1214 before changing the router. Overseer 9.0.1 rejects 1214 at startup. On the Mac that runs the daemon, change only `OVERSEER_BRAIN_MODEL` in `~/.overseer/daemon.env` if you already use 1017. Once calls and tasks are idle, quit and reopen Overseer. A value inherited from the launch environment takes precedence over the file.
 
-That model is the default. **Settings → Brain model** offers it with every other model the daemon has credentials for, and new chats use the one you save. Each model keeps its own effort. Each speed is its own entry. A full bolt is Ultrafast, a half-filled bolt is Priority and no bolt is Standard. The model of an existing chat stays pinned, but a new speed reaches open chats on that model with their next request.
+That model is the default. **Settings → Brain model** offers it with every other model the daemon has credentials for, and new conversations use the one you save for calls and other work. Typed chat uses it only while it has no model of its own. Each model keeps its own effort. Each speed is its own entry. A full bolt is Ultrafast, a half-filled bolt is Priority and no bolt is Standard. The model of an existing chat stays pinned, but a new speed reaches open chats on that model with their next request.
 
 | DeepSeek V4.1 Flash 1214 | [Price per million output tokens](https://docs.fireworks.ai/serverless/pricing) | Trade-off                               |
 | ------------------------ | ------------------------------------------------------------------------------- | --------------------------------------- |
