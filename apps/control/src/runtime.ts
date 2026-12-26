@@ -157,6 +157,7 @@ import {
   normalizeBriefFingerprint,
   noteTold as noteToldItems,
   READ_TIMEOUT_MS,
+  untilAborted,
   type LiveContextFixture,
   type OwnerBriefingArea,
   type OwnerBriefing,
@@ -11064,7 +11065,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (options.liveContextFixture) {
       recalled.push(...matchFixtureHindsightRecall(options.liveContextFixture, query, 6));
     } else if (options.hindsight?.recallBackground) {
-      const remote = await options.hindsight.recallBackground(query, { signal }).catch(() => {
+      // The next lookup waits for this one, so it ends with its signal whatever the client does.
+      const remote = await untilAborted(
+        options.hindsight.recallBackground(query, { signal }),
+        signal,
+      ).catch(() => {
         failed = true;
         return [];
       });

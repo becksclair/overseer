@@ -1164,7 +1164,7 @@ const wait = (ms: number) =>
   });
 
 /** Settles as soon as the signal aborts, for work that does not watch it. */
-function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+export function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason);
   const aborted = Promise.withResolvers<never>();
   const abort = () => aborted.reject(signal.reason);

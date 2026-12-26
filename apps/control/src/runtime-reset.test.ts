@@ -342,3 +342,36 @@ test("the end of a memory that was cut at the start of a call is told when it is
     await daemon.close();
   }
 });
+
+test("a search of memory that ignores its signal does not hold up the next one", async () => {
+  const limits: AbortController[] = [];
+  const timeout = spyOn(AbortSignal, "timeout").mockImplementation(() => {
+    limits.push(new AbortController());
+    return limits.at(-1)!.signal;
+  });
+  const searches: string[] = [];
+  const daemon = await liveCalls(ledger, HOME, {
+    async recallBackground(query) {
+      searches.push(query);
+      return query.includes("lantern") ? new Promise<never>(() => {}) : [];
+    },
+  });
+  const say = (words: string) =>
+    daemon.runtime.handleOpenAiMemoryRecall({
+      voiceSessionId: HOME,
+      providerSessionId: "live-leg",
+      conversation: `Her: ${words}`,
+    });
+  try {
+    expect((await daemon.start()).status).toBe(200);
+    say("Where is the lantern?");
+    const limit = limits.at(-1)!;
+    say("And the kayak?");
+    expect(searches.at(-1)).toBe("Where is the lantern?");
+    limit.abort();
+    await until(() => searches.at(-1) === "And the kayak?");
+  } finally {
+    timeout.mockRestore();
+    await daemon.close();
+  }
+});
