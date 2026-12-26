@@ -56,6 +56,11 @@ test("the owner's clock follows the device they last used", () => {
     " Local date and time when this context was prepared: Thursday, December 24, 2026, 12:46 at night. Time zone: Europe/Madrid (UTC+01:00). Before 2026-10-25T01:00Z the offset there was UTC+02:00. From 2027-03-28T01:00Z it is UTC+02:00. Mail and tools often give times in UTC.",
   );
 
+  // There the day has begun already.
+  expect(clock.today()).toBe("Thursday, December 24, 2026");
+  clock.seenIn("America/New_York");
+  expect(clock.today()).toBe("Wednesday, December 23, 2026");
+
   clock.seenIn("Asia/Tokyo");
   clock.seenIn(undefined);
   expect(clock.describe()).toContain("8:46 in the morning. Time zone: Asia/Tokyo (UTC+09:00).");
