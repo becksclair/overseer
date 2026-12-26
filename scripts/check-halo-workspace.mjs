@@ -41,6 +41,7 @@ import {
   serveConversation,
 } from "./halo-one-conversation.mjs";
 import { proveCardAlert, proveCardsAnywhere, proveCardsInView } from "./halo-owner-cards.mjs";
+import { HANGS_MS, resizeTo } from "./halo-page.mjs";
 
 const pages = {
   "mobile.invalid": resolve("apps/android/dist"),
@@ -193,7 +194,7 @@ try {
       isMobile: true,
       reducedMotion: "reduce",
     });
-    mobile.setDefaultTimeout(7500);
+    mobile.setDefaultTimeout(HANGS_MS);
     await mobile.exposeFunction("recordPreview", (request) => previews.push(request));
     mobile.on("pageerror", (e) => errors.push(e.message));
     await mobile.route("**/*", serveBuilt);
@@ -222,7 +223,7 @@ try {
       colorScheme: "dark",
       reducedMotion: "reduce",
     });
-    desktop.setDefaultTimeout(7500);
+    desktop.setDefaultTimeout(HANGS_MS);
     desktop.on("pageerror", (e) => errors.push(e.message));
     await desktop.route("**/*", serveBuilt);
     await desktop.addInitScript(installDesktop, responses);
@@ -393,12 +394,12 @@ try {
     await button("Stop Gleam sample").waitFor();
     assert.equal(previews.length, 1, "The cached recording should play after reload");
     await page.keyboard.press("Escape");
-    await page.setViewportSize({ width: 1000, height: 653 });
+    await resizeTo(page, { width: 1000, height: 653 });
     await page.locator("#settings-panel").evaluate((el) => {
       el.scrollTop = el.scrollHeight;
     });
     await box(".settings-portrait");
-    await page.setViewportSize({ width: 834, height: 1194 });
+    await resizeTo(page, { width: 834, height: 1194 });
     await button("Call").tap();
     assert((await box("#conversation-panel")).y >= (await box("#voice")).height);
     await shot("portrait");
@@ -431,10 +432,10 @@ try {
     await page.waitForFunction(
       () => !document.getAnimations().some((a) => a.id === "workspace-motion"),
     );
-    await page.setViewportSize({ width: 1194, height: 834 });
+    await resizeTo(page, { width: 1194, height: 834 });
     await proveAnalysisStart(page, { shot });
     await page.reload();
-    await page.setViewportSize({ width: 393, height: 852 });
+    await resizeTo(page, { width: 393, height: 852 });
     await page.waitForFunction(() => document.documentElement.dataset.shell === "phone");
     assert.equal(await page.locator("#conversation-panel").getAttribute("data-mode"), "sheet");
     assert.deepEqual(await headerControls(page), ["Settings"]);
@@ -501,11 +502,11 @@ try {
     await press("Switch to light mode");
     assert.equal(await desktop.evaluate(() => window.chosenAppearance), "light");
     await press("Call");
-    await desktop.setViewportSize({ width: 420, height: 600 });
+    await resizeTo(desktop, { width: 420, height: 600 });
     await desktop.locator('html[data-shell="phone"]').waitFor();
     assert.deepEqual(await headerControls(desktop), ["Settings"]);
     await picture("narrow");
-    await desktop.setViewportSize({ width: 800, height: 640 });
+    await resizeTo(desktop, { width: 800, height: 640 });
     assert(!(await headerControls(desktop)).some((name) => name.startsWith("Switch to")));
     await press("Settings");
     assert(
@@ -513,7 +514,7 @@ try {
     );
     await picture("compact-settings");
 
-    await desktop.setViewportSize({ width: 1194, height: 834 });
+    await resizeTo(desktop, { width: 1194, height: 834 });
     await desktop.emulateMedia({ reducedMotion: "no-preference" });
     const window = { press: (item) => item.click(), theme: theme(desktop), picture };
     await proveCallCards(desktop, {
