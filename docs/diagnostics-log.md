@@ -48,6 +48,7 @@ call, and do not attach one to a public issue.
 - Image and sound bytes, WebRTC session descriptions, request headers and
   environment variables.
 - What the camera shows. The log has that a scene note was sent and its length.
+  The same goes for a note that an answer from a look may not have been heard.
   A spoken question about the camera and its answer stay, like any other words.
 - API keys, bearer tokens, cookies and other recognizable credentials, which
   are replaced with `[redacted]`.

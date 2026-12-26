@@ -2,7 +2,7 @@ import type { Sources } from "@overseer/protocol";
 import type { HeardResult } from "./intent.ts";
 
 /** What one side was heard to say, as Live timed it. */
-type Utterance = { role: "user" | "assistant"; startMs: number; endMs: number };
+export type Utterance = { role: "user" | "assistant"; startMs: number; endMs: number };
 
 /** One of the last results she was given, as a compaction restates it. */
 export type KeptResult = {
@@ -105,7 +105,7 @@ function forgetNote(answer: UnheardAnswer): void {
 }
 
 /** Whether she spoke from `fromMs` to `toMs` with none of their words over hers: they heard that. */
-function saidInAGap(heard: readonly Utterance[], fromMs: number, toMs: number) {
+export function saidInAGap(heard: readonly Utterance[], fromMs: number, toMs: number) {
   const hers = heard.filter(
     ({ role, startMs }) => role === "assistant" && startMs >= fromMs && startMs < toMs,
   );

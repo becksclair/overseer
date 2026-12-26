@@ -1,0 +1,284 @@
+/**
+ * What came back from the camera, a screen or the Mac is for this call alone, so nobody can judge
+ * whether the owner heard it. Only the times count.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
+import { FakeSocket } from "./gateway-fixture.ts";
+import { OpenAiLiveGateway, type VisualQuestion } from "./index.ts";
+
+ownClock();
+
+const SESSION = "session";
+const ASKED = "What does the label say?";
+const SEEN = "It says 4711 Rosenweg.";
+/** How each kind of look comes about. */
+const KINDS = ["camera", "capture", "phone screen", "Mac window", "Mac task"] as const;
+type Kind = (typeof KINDS)[number];
+const isMac = (kind: Kind) => kind.startsWith("Mac");
+
+const open: OpenAiLiveGateway[] = [];
+afterEach(() => {
+  for (const gateway of open.splice(0)) gateway.closeAll();
+});
+
+async function call(kind: Kind, { answersLate = true } = {}) {
+  const sockets: FakeSocket[] = [];
+  const questions: VisualQuestion[] = [];
+  const judged: unknown[] = [];
+  const log: unknown[] = [];
+  const mode = { "Mac window": "read", "Mac task": "on" }[kind as string] as "read" | "on";
+  let isLook = true;
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    classify: async () => (!isLook ? "none" : kind === "Mac task" ? "desktop" : "visual"),
+    judgeScreen: async () => "screen",
+    judgeOpenTurn: async (input) => (judged.push(input), true),
+    judgeHeard: async (input) => {
+      judged.push(input);
+      return { verdicts: input.results.map(() => "awaited" as const), mayBegin: true };
+    },
+    onVisualQuestion: (question) => void questions.push(question),
+    onDesktopRequest: (question) => void questions.push(question),
+    canInspectScreen: () => kind === "capture",
+    cameraOn: () => kind === "camera",
+    ...(isMac(kind) && { desktopMode: () => mode }),
+    snapshotConnectionEpoch: () => 1,
+    onFunctionCall: async () => {},
+    onDiagnostic: (event) => log.push(event),
+    fetch: async () =>
+      Response.json({
+        session: { id: `live_${sockets.length + 1}` },
+        transport: { sdp: "v=0\r\n" },
+      }),
+    socketFactory: async () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+  });
+  open.push(gateway);
+  const connect = (isMediaReconnect = false, analysisSwap?: "enter" | "exit") =>
+    gateway.createCall({
+      voiceSessionId: SESSION,
+      sdp: "v=0\r\n",
+      isMediaReconnect,
+      supportsAnalysisSwap: true,
+      ...(analysisSwap && { analysisSwap }),
+      callDevice: { kind: "desktop" },
+      persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
+    });
+  await connect();
+  const socket = () => sockets.at(-1)!;
+  const speaks = (side: "input" | "output") => (startMs: number, endMs: number, delta: string) =>
+    socket().emit({
+      type: `session.${side}_transcript.delta`,
+      event_id: crypto.randomUUID(),
+      delta,
+      start_ms: startMs,
+      end_ms: endMs,
+    });
+  const owner = speaks("input");
+  const placed = new Set<unknown>();
+  if (kind === "capture")
+    gateway.armVisualSnapshot({ voiceSessionId: SESSION, armedUntil: Date.now() + 10_000 });
+  if (kind === "phone screen")
+    gateway.offerAndroidScreen(SESSION, "live_1", {
+      connectionEpoch: 1,
+      signal: new AbortController().signal,
+      finish: () => {},
+      read: async () => SEEN,
+    });
+  owner(100, 900, ASKED);
+  socket().emit({ type: "session.delegation.created", event_id: "d", delegation: { id: "d" } });
+  await turnEnds();
+  expect(questions).toHaveLength(1);
+  isLook = false;
+  const contents = (type: string) =>
+    socket().sent.flatMap((sent) =>
+      sent.type === `session.${type}.append` ? [String(sent.content)] : [],
+    );
+  const c = {
+    gateway,
+    judged,
+    log,
+    owner,
+    she: speaks("output"),
+    answer: () =>
+      gateway.deliverVisualAnswer({
+        voiceSessionId: SESSION,
+        providerSessionId: "live_1",
+        turnId: questions[0]!.turnId,
+        summary: SEEN,
+        hostLabel: "observed",
+      }),
+    /** Live puts what it was sent at `atMs` of the call. */
+    place(atMs: number) {
+      for (const { type, event_id } of socket().sent)
+        if (/commentary|thinking/.test(String(type)) && !placed.has(event_id)) {
+          placed.add(event_id);
+          socket().emit({ type: `${type}ed`, client_event_id: event_id, start_ms: atMs });
+        }
+    },
+    async replace(between = () => {}) {
+      void gateway.closeCall(SESSION);
+      between();
+      await connect(true);
+    },
+    /** Into Analysis Mode and out again, each on a connection of its own. */
+    async analysis() {
+      gateway.setAnalysisMode(SESSION, true, { source: "ui" });
+      // An app with one connection ends it before it makes the next one.
+      if (isMac(kind)) socket().emit({ type: "session.closed", event_id: "closed" });
+      await connect(false, "enter");
+      owner(100, 900, "Why was that slow?");
+      await turnEnds();
+      expect(c.notes()).toEqual([]);
+      gateway.setAnalysisMode(SESSION, false, { source: "ui" });
+      await connect(false, "exit");
+    },
+    given: () => contents("commentary").filter((text) => text.includes(SEEN)),
+    notes: () => contents("thinking").filter((text) => /may not have heard/u.test(text)),
+  };
+  if (!answersLate) return c;
+  c.answer();
+  c.place(5_000);
+  expect(c.given()).toHaveLength(1);
+  return c;
+}
+
+const turnEnds = () => Bun.sleep(4_000);
+const longSilence = () => Bun.sleep(20_000);
+
+describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
+  test("is noted once at their next words if she never said it", async () => {
+    const c = await call(kind);
+    await longSilence();
+    expect(c.notes()).toEqual([]);
+    c.owner(30_000, 31_000, "What a day.");
+    expect(c.notes()).toEqual([expect.stringContaining(ASKED)]);
+    expect(c.notes()[0]).not.toContain("4711");
+    await turnEnds();
+    c.owner(40_000, 41_000, "And so on.");
+    await turnEnds();
+    expect(c.notes()).toHaveLength(1);
+    // No judge gets to see it, and the log holds only the length of the note.
+    expect(c.judged).toEqual([]);
+    expect(JSON.stringify(c.log)).not.toContain("may not have heard");
+  });
+
+  test("is not noted if she said something after it that they could hear", async () => {
+    const c = await call(kind);
+    c.she(5_500, 7_000, "It is 4711 Rosenweg.");
+    await turnEnds();
+    c.owner(10_000, 11_000, "Thank you.");
+    await turnEnds();
+    expect(c.notes()).toEqual([]);
+  });
+
+  test("is not taken for told by what she said before it reached her", async () => {
+    const c = await call(kind, { answersLate: false });
+    c.answer();
+    c.she(3_000, 4_000, "One moment.");
+    c.place(5_000);
+    await turnEnds();
+    c.owner(10_000, 11_000, "So.");
+    expect(c.notes()).toHaveLength(1);
+  });
+
+  test("is noted if they talked over her", async () => {
+    const c = await call(kind);
+    c.she(5_500, 7_000, "It is 4711 Rosenweg.");
+    c.owner(5_800, 7_500, "Nora wrote about lunch.");
+    await turnEnds();
+    c.owner(10_000, 11_000, "So.");
+    await turnEnds();
+    expect(c.notes()).toHaveLength(1);
+  });
+
+  test("waits until they have finished speaking", async () => {
+    const c = await call(kind, { answersLate: false });
+    c.owner(5_000, 6_000, "And Nora wrote ");
+    c.answer();
+    expect(c.given()).toEqual([]);
+    c.owner(6_100, 7_000, "about lunch.");
+    await longSilence();
+    expect(c.given()).toHaveLength(1);
+  });
+
+  test.each(["after", "before"])(
+    "is said to be open on a new connection that came %s it, without a word of it",
+    async (when) => {
+      const c = await call(kind, { answersLate: when === "after" });
+      await c.replace();
+      c.answer();
+      await longSilence();
+      expect(c.notes()).toEqual([]);
+      c.owner(100, 900, "Can you hear me?");
+      expect(c.notes()).toHaveLength(1);
+      expect(c.notes()[0]).not.toMatch(/label|4711/u);
+      await turnEnds();
+      c.owner(5_000, 6_000, "Good.");
+      await turnEnds();
+      expect(c.notes()).toHaveLength(1);
+      expect(c.given()).toEqual([]);
+    },
+  );
+
+  test("is not said to be open there if she told it before", async () => {
+    const c = await call(kind);
+    c.she(5_500, 7_000, "It is 4711 Rosenweg.");
+    await turnEnds();
+    await c.replace();
+    c.owner(100, 900, "Can you hear me?");
+    await turnEnds();
+    expect(c.notes()).toEqual([]);
+  });
+
+  test.each([true, false])(
+    "is said to be open after Analysis Mode (came before it: %p)",
+    async (isIn) => {
+      const c = await call(kind, { answersLate: isIn });
+      await c.analysis();
+      c.owner(100, 900, "Can you hear me?");
+      await turnEnds();
+      expect(c.notes()).toHaveLength(1);
+      expect(c.notes()[0]).not.toMatch(/label|4711/u);
+    },
+  );
+
+  test("is not noted if it was still open at a Reset", async () => {
+    const c = await call(kind, { answersLate: false });
+    c.gateway.forgetConversation(SESSION);
+    c.answer();
+    c.place(5_000);
+    c.owner(30_000, 31_000, "What a day.");
+    await turnEnds();
+    expect(c.notes()).toEqual([]);
+  });
+
+  test("is not noted if a Reset came between two connections", async () => {
+    const c = await call(kind);
+    await c.replace(() => c.gateway.forgetConversation(SESSION));
+    c.owner(100, 900, "Can you hear me?");
+    await turnEnds();
+    expect(c.notes()).toEqual([]);
+  });
+
+  test.each<[string, (c: Awaited<ReturnType<typeof call>>) => unknown]>([
+    ["cleared", (c) => c.gateway.clearVisualSnapshot({ voiceSessionId: SESSION })],
+    ["reset", (c) => c.gateway.forgetConversation(SESSION)],
+  ])("is not noted once it was %s", async (_how, act) => {
+    const c = await call(kind);
+    act(c);
+    c.owner(30_000, 31_000, "What a day.");
+    await turnEnds();
+    expect(c.notes()).toEqual([]);
+    act(c);
+    await c.replace();
+    c.owner(100, 900, "Can you hear me?");
+    await turnEnds();
+    expect(c.notes()).toEqual([]);
+  });
+});

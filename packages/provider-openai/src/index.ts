@@ -72,6 +72,7 @@ import {
   type UnheardAnswer,
   UnheardAnswers,
 } from "./unheard-answers.ts";
+import { UnheardLooks } from "./unheard-looks.ts";
 
 import {
   openAiPrompts,
@@ -912,6 +913,8 @@ type VisualTurnState = {
   desktopPlace?: DesktopPlace;
   /** The caller's words, to name the task by. */
   request?: string;
+  /** The same for every look, to say that its answer may not have been heard. */
+  question?: string;
   /** What led to a look at the computer screen without Computer Use. */
   asked?: DialogueTurn;
   /** Why that look saw nothing, until it is settled whether to say so. */
@@ -1220,6 +1223,7 @@ type ActiveCall = {
   lastAppend?: string;
   /** The answers she was given to say that the owner may not have heard. */
   unheard: UnheardAnswers;
+  looks: UnheardLooks;
   /** The turn of theirs in which these were last judged, which is done once a turn. */
   unheardJudgedIn?: OpenTurn;
   unheardTimer?: Timer;
@@ -1791,12 +1795,15 @@ export class OpenAiLiveGateway {
     if (left) {
       this.forgetBareFacts(left);
       left.unheard.clear();
+      left.looks.clear();
     }
     const call = this.calls.get(voiceSessionId);
     if (!call) return;
     call.dialogue = [];
     call.results = [];
     call.unheard.clear();
+    call.looks.clear();
+    for (const state of call.visualTurnsById.values()) state.question = undefined;
     call.lastUserTurn = undefined;
     this.forgetBareFacts(call);
     call.initialTasks = undefined;
@@ -1931,7 +1938,10 @@ export class OpenAiLiveGateway {
    */
   private readonly leftOver = new Map<
     string,
-    Pick<ActiveCall, "providerSessionId" | "watchFacts" | "watchPending" | "idleNudges" | "unheard">
+    Pick<
+      ActiveCall,
+      "providerSessionId" | "watchFacts" | "watchPending" | "idleNudges" | "unheard" | "looks"
+    >
   >();
   /** Last words of calls the provider ended. An app closes its media before it reports the hang-up. */
   private readonly lastWords = new Map<
@@ -2437,6 +2447,7 @@ export class OpenAiLiveGateway {
         visualTurnsById: new Map(),
         appends: 0,
         unheard: new UnheardAnswers(),
+        looks: new UnheardLooks(),
         register: { current: restoredRegister, userTurns: 0, applied: 0 },
         background: [],
         meter: new LiveContextMeter(),
@@ -2526,6 +2537,7 @@ export class OpenAiLiveGateway {
           ? [...swapFrom.results]
           : [...(preSnapshot?.results ?? swapFrom.results)];
         call.unheard = swapFrom.unheard.carried();
+        call.looks = this.looksLeft(swapFrom);
         call.background = [...swapFrom.background];
         call.watchFacts = new Map(swapFrom.watchFacts);
         call.watchPending = new Set(swapFrom.watchPending);
@@ -3121,6 +3133,7 @@ export class OpenAiLiveGateway {
       const placed = Number.isFinite(event.start_ms)
         ? call.unheard.placed(event.client_event_id, event.start_ms)
         : undefined;
+      if (Number.isFinite(event.start_ms)) call.looks.placed(event.client_event_id, event.start_ms);
       if (placed) {
         // The turn it arrived in can have closed before Live answered.
         if (call.lastUserTurn) this.noteResultsOverSpeech(call, call.lastUserTurn, placed);
@@ -3660,11 +3673,13 @@ export class OpenAiLiveGateway {
   private heard(call: ActiveCall, role: "user" | "assistant", event: Record<string, any>): void {
     if (typeof event.delta !== "string" || !event.delta) return;
     if (role === "user" && this.awaitingDesktopOnset(call)) return;
-    call.unheard.heard({
+    const said = {
       role,
       startMs: Number(event.start_ms),
       endMs: Number(event.end_ms),
-    });
+    };
+    call.unheard.heard(said);
+    call.looks.heard(said);
     const startsTurn = role === "user" && event.delta.trim() && !call.open.user?.text.trim();
     // Take the hold before waking Live can flush a pending desktop result.
     const speech = startsTurn ? this.beginDesktopSpeech(call) : undefined;
@@ -4117,6 +4132,7 @@ export class OpenAiLiveGateway {
   private judgeInTurn(call: ActiveCall): void {
     const turn = call.open.user;
     if (!turn || call.open.assistant) return;
+    this.noteMissedLooks(call, turn);
     this.noteUnreminded(call, turn);
     if (call.unheardJudgedIn === turn) return;
     const answers = this.openAnswers(call, turn.startMs, "turn");
@@ -4125,6 +4141,32 @@ export class OpenAiLiveGateway {
     void this.judgeUnheard(call, answers, "turn").then((judged) => {
       if (this.mayNoteIn(call, turn)) this.tellUnheard(call, judged, "thinking");
     });
+  }
+
+  /** Said once, and nothing presses her to say it. The log keeps the length: it quotes a request. */
+  private noteMissedLooks(call: ActiveCall, turn: OpenTurn): void {
+    if (!this.mayNoteIn(call, turn)) return;
+    const { lookMissed, lookLeft } = openAiPrompts(call.locale);
+    const note = (content: string) =>
+      this.append(call, "thinking", undefined, content, undefined, true);
+    const left = call.looks.left();
+    if (left.size && note(lookLeft(left.has("mac")))) call.looks.forgetLeft();
+    for (const look of call.looks.missedBefore(turn))
+      if (note(lookMissed(clip(look.question, 300, "")))) call.looks.letGo(look);
+  }
+
+  /** What a connection that ends leaves open: she was given it unheard, or it still runs. */
+  private looksLeft(call: ActiveCall): UnheardLooks {
+    for (const {
+      question,
+      answered,
+      cleared,
+      failed,
+      desktopMode,
+    } of call.visualTurnsById.values())
+      if (question && !answered && !cleared && !failed)
+        call.looks.leave(desktopMode ? "mac" : "look");
+    return call.looks.carried();
   }
 
   /** They are still speaking, and she can read something before she answers. */
@@ -4353,6 +4395,7 @@ export class OpenAiLiveGateway {
     if (role === "user") call.userSpeechStopped = undefined;
     clearTimeout(turn.timer);
     if (route) this.awaitSilence(call);
+    if (role === "user" && route) this.flushPendingVisualAnswers(call);
     const text = role === "user" ? this.withWholeSoundNotes(call, turn) : turn.text.trim();
     if (!text || recall || turn.analysis || call.privateExit || turn.analysisForgotten)
       this.discardOverlap(call, turn);
@@ -6576,6 +6619,7 @@ export class OpenAiLiveGateway {
       desktopMode,
       desktopAction: route === "desktop",
       ...(desktopMode && { request: turn.text }),
+      question: turn.text,
       ...(!desktopMode && !camera && !androidScreen && { asked: turn }),
       connectionEpoch,
       references,
@@ -6948,6 +6992,7 @@ export class OpenAiLiveGateway {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
     const minGen = input.minClientGeneration;
+    if (minGen === undefined) call.looks.clear();
     this.clearDesktop(call);
     if (!input.preserveArm && (minGen === undefined || (call.visualArm?.generation ?? -1) < minGen))
       call.visualArm = undefined;
@@ -6973,6 +7018,7 @@ export class OpenAiLiveGateway {
     state.pendingHostLabel = undefined;
     state.references = undefined;
     state.request = undefined;
+    state.question = undefined;
     state.asked = undefined;
     state.missed = undefined;
     state.desktopPlace = undefined;
@@ -7146,6 +7192,8 @@ export class OpenAiLiveGateway {
   ): boolean {
     if (call.closed || call.standby || state.cleared || state.answered || state.failed)
       return false;
+    // What comes while they speak is easily passed over. `finishTurn` comes back for it.
+    if (!state.desktopMode && call.open.user?.text.trim()) return false;
     let report: DesktopReport | undefined;
     if (state.desktopMode) {
       if (!this.currentDesktopOwner(call, state) || call.desktopWork !== state) {
@@ -7176,6 +7224,11 @@ export class OpenAiLiveGateway {
       return true;
     }
     state.answered = true;
+    if (state.question)
+      call.looks.sent(call.lastAppend!, {
+        kind: state.desktopMode ? "mac" : "look",
+        question: state.question,
+      });
     if (call.desktopWork === state) {
       this.rememberDesktopAction(call, state);
       if (call.desktopRequest) {
@@ -7710,6 +7763,7 @@ export class OpenAiLiveGateway {
     }
     call.idleNudges.push(...left.idleNudges);
     call.unheard = left.unheard;
+    call.looks = left.looks;
     this.flushWatch(call);
     this.scheduleIdleNudge(call);
   }
@@ -9783,6 +9837,7 @@ export class OpenAiLiveGateway {
       mode: call.pendingSwap?.mode,
       generation: call.pendingSwap?.generation,
     });
+    if (call.desktopWork) call.looks.leave("mac");
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;
     if (call.pendingEnd?.timer) clearTimeout(call.pendingEnd.timer);
@@ -10073,6 +10128,7 @@ export class OpenAiLiveGateway {
       watchPending: new Set(),
       idleNudges: [...call.idleNudges],
       unheard: call.unheard.carried(),
+      looks: this.looksLeft(call),
     });
     this.clearPrivateExit(call);
     this.closedObserver?.(voiceSessionId, call.providerSessionId);
