@@ -1871,7 +1871,7 @@ const HEARD_CHOICES = [
   {
     value: "closed",
     description:
-      "The assistant said aloud what this result comes to, in whatever words, rounded or summed up, even before it came in. Or the user found it out elsewhere, called it off or no longer needs it. Or a result further down the list corrects this one",
+      "The assistant said aloud what this result comes to, in whatever words, rounded or summed up, even before it came in. Or the user found it out elsewhere, knows it already, called it off, no longer needs it or wants no word of it. Or a result further down the list corrects this one",
   },
   {
     value: "open",

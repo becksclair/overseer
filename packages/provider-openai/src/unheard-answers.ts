@@ -17,8 +17,8 @@ export type KeptResult = {
 
 /**
  * What is known of whether they have heard an answer. None of these means that she was given it, and
- * nothing more. "settled" ends it: they have heard it or need no word of it, or she knows that they
- * may not have. "unsure" means that she may have told it where nobody can read that again.
+ * nothing more. "settled" ends it: they have heard it or need no word of it. "unsure" means that she
+ * may have told it where nobody can read that again, and has yet to read that.
  */
 export type HeardState = "settled" | "likely" | "unclear" | "noted" | "unsure";
 
@@ -30,13 +30,27 @@ export type StoredAnswer = Pick<UnheardAnswer, "about" | "sources" | "request" |
 };
 
 /**
- * How often she reads that an answer is open before it is hers to say or not. A verdict that is
- * wrong each time would otherwise press her to repeat herself at every turn. Whether she has told
- * one that is kept out is harder to judge, and each note invites her to read a password out again.
- * One of which they may have heard something could be repeated, too.
+ * How often she reads that an answer is open at one turn of theirs after the other. A verdict that
+ * is wrong each time would otherwise press her to repeat herself at every turn. Whether she has
+ * told one that is kept out is harder to judge, and each note invites her to read a password out
+ * again. One of which they may have heard something could be repeated, too.
  */
 const maxNotes = ({ sources, isUnclear }: UnheardAnswer) =>
   sources === "kept-out" || isUnclear ? 1 : 3;
+
+/**
+ * After those notes it stays open, and she reads of it again once this many turns have gone by, then
+ * twice as many, and so on. By then the talk is likely to have moved on.
+ */
+const TURNS_BETWEEN_NOTES = 12;
+
+/** Whether it is time for her to read that an answer is open. */
+export function isNoteDue(answer: UnheardAnswer): boolean {
+  const { sources, notes = 0, sinceNote = 0, isLeftToHer } = answer;
+  if (isLeftToHer) return false;
+  const extra = notes - maxNotes(answer);
+  return extra < 0 || (sources !== "kept-out" && sinceNote >= TURNS_BETWEEN_NOTES * (extra + 1));
+}
 
 /** An answer that was sent to be said and that, as far as is known, the owner has not heard. */
 export type UnheardAnswer = {
@@ -60,8 +74,13 @@ export type UnheardAnswer = {
   sentAt?: number;
   /** Where Live put it on the session clock. Without that it has not reached her yet. */
   atMs?: number;
-  /** How many turns have ended since then. Endless once she may have told it out of sight. */
+  /**
+   * How many turns have ended since then that no judge has read for it. Endless once she may have
+   * told it out of sight, until she has read that.
+   */
   turns?: number;
+  /** In which judgement it was last asked about. */
+  judgedIn?: number;
   /** The end of her last words of which a judge has read whether she told it there. */
   readToMs?: number | undefined;
   /** The appends with its parts that Live has not confirmed. Missing once she may have lost it. */
@@ -82,8 +101,11 @@ export type UnheardAnswer = {
   isNoted?: true;
   /** The appends of the last note about it. */
   note?: ReadonlySet<string>;
-  /** How often she was told that it is open. */
+  /** How often she was told that it is open, and how many turns have ended since the last time. */
   notes?: number;
+  sinceNote?: number;
+  /** The last of them was the one after which nobody can tell any more whether they heard it. */
+  isNoteLast?: true;
   /** It was brought up in a silence, which is done once. */
   isRaised?: true | undefined;
   /** Nothing waits on it and she knows of it, so it is hers to say or not. */
@@ -214,13 +236,12 @@ const isAnswered = ({ isPending }: UnheardAnswer) => isPending?.() === false;
 /** Live has confirmed every part of it. It may not say which one it refused. */
 export const isRead = ({ unread }: UnheardAnswer) => unread?.size === 0;
 
-/** She has read or been told that it is open, or it needs no word. */
+/** She has read or been told that it is open. */
 const isReminded = (answer: UnheardAnswer) =>
-  Boolean(answer.notes || answer.isRaised || answer.isLeftToHer || answer.isPassing) ||
-  isAnswered(answer);
+  Boolean(answer.notes || answer.isRaised || answer.isLeftToHer);
 
 function statesOf(answer: UnheardAnswer): HeardState[] {
-  if (answer.notes || answer.isRaised || answer.isLeftToHer) answer.wasNoted = true;
+  if (isReminded(answer)) answer.wasNoted = true;
   return [
     ...(answer.isLikelyTold ? (["likely"] as const) : []),
     ...(answer.isUnclear ? (["unclear"] as const) : []),
@@ -256,6 +277,7 @@ function forgetNote(answer: UnheardAnswer): void {
   delete answer.wasNoted;
   delete answer.note;
   delete answer.isNoted;
+  delete answer.isNoteLast;
   delete answer.notes;
   delete answer.isRaised;
   delete answer.isLeftToHer;
@@ -332,19 +354,51 @@ export class UnheardAnswers {
       if (answer.sentAs !== id && !answer.unread?.has(id) && !isNote) continue;
       const { result } = answer.whole ?? answer;
       if (result) result.isUnheard = true;
+      if (isNote && answer.isNoteLast) {
+        // Live does not take it. It stays open, and she is given it again after a compaction.
+        answer.isRefused = true;
+        continue;
+      }
       if (isNote) {
         forgetNote(answer);
         if (isRead(answer)) continue;
       }
-      answer.isRefused = true;
-      this.#giveUp(answer);
+      if (answer.isPassing || isAnswered(answer)) this.letGo(answer);
+      // A note has given it to her all the same.
+      else if (isReminded(answer)) this.#follow(answer);
+      else {
+        answer.isRefused = true;
+        answer.turns = Infinity;
+      }
     }
   }
 
-  /** Nobody can tell any more whether they have heard it. If she knows that it is open, that is all. */
-  #giveUp(answer: UnheardAnswer): void {
-    if (isReminded(answer)) this.letGo(answer);
-    else answer.turns = Infinity;
+  /** What she says from now on shows whether they hear it. She has it from a note. */
+  #follow(answer: UnheardAnswer): void {
+    answer.turns = 0;
+    answer.atMs ??= -Infinity;
+    delete answer.unread;
+    delete answer.isRefused;
+    delete answer.askedIn;
+  }
+
+  /**
+   * She has read that they may not have heard it, which nobody can tell any more. They began to
+   * speak at `atMs`, and she can tell it only after that.
+   */
+  notedLast(answer: UnheardAnswer, atMs: number): void {
+    this.noted(answer);
+    this.#follow(answer);
+    answer.atMs = atMs;
+    // No silence is broken for it any more.
+    Object.assign(answer, { isUnclear: true, isRaised: true, isNoteLast: true });
+  }
+
+  /** She has read at a turn of theirs that it is open. */
+  noted(answer: UnheardAnswer): void {
+    answer.notes = (answer.notes ?? 0) + 1;
+    answer.sinceNote = 0;
+    delete answer.isNoteLast;
   }
 
   /** Live says where on its clock it put this append. Returns what that carried. */
@@ -359,23 +413,33 @@ export class UnheardAnswers {
   }
 
   /**
-   * `count` turns have ended at `endMs`, and `visible` of the last ones can be read again. An answer
-   * is let go once some that came after it cannot be: she may have told it there. It is not known to
-   * be heard either, so one of which she was never reminded stays for `unreminded`. The same goes for
-   * one that Live never placed.
+   * `count` turns have ended at `endMs`, and `visible` of the last ones can be read again. Once some
+   * cannot be that no judge has read for an answer, she may have told it there, or not. She reads
+   * that if she was never reminded of it (`unreminded`), and it stays open. The same goes for one
+   * that Live never placed.
    */
   followed(endMs: number, count: number, visible: number): void {
     for (const answer of this.#answers) {
-      if (answer.atMs !== undefined && answer.atMs >= endMs) continue;
+      if (answer.isRefused || (answer.atMs !== undefined && answer.atMs >= endMs)) continue;
       answer.turns = (answer.turns ?? 0) + count;
-      if (answer.turns > visible) this.#giveUp(answer);
+      answer.sinceNote = (answer.sinceNote ?? 0) + count;
+      if (answer.turns <= visible) continue;
+      if (answer.isPassing || isAnswered(answer)) this.letGo(answer);
+      else if (isReminded(answer)) {
+        answer.isUnclear = true;
+        answer.turns = 0;
+      } else answer.turns = Infinity;
     }
   }
 
-  /** Those that are to be let go and of which she was never reminded. */
+  /** Those that she may have told out of sight and of which she was never reminded. */
   unreminded(visible: number): UnheardAnswer[] {
     return [...this.#answers].filter(
-      (answer) => (answer.turns ?? 0) > visible && !isReminded(answer),
+      (answer) =>
+        (answer.turns ?? 0) > visible &&
+        !isReminded(answer) &&
+        !answer.isPassing &&
+        !isAnswered(answer),
     );
   }
 
@@ -418,9 +482,9 @@ export class UnheardAnswers {
   }
 
   /**
-   * Those that reached her before `ms`, that somebody may be waiting for, and since which every turn
-   * is among the `visible` last ones. A silence is broken once for each, and never for one that is
-   * kept out: nobody should hear a password read out into a quiet room.
+   * Those that reached her before `ms`, that somebody may be waiting for, and for which every turn
+   * was read or is among the `visible` last ones. A silence is broken once for each, and never for
+   * one that is kept out: nobody should hear a password read out into a quiet room.
    */
   before(ms: number, visible: number, at: "turn" | "silence"): UnheardAnswer[] {
     return [...this.#answers].filter(
@@ -428,10 +492,12 @@ export class UnheardAnswers {
         answer.atMs !== undefined &&
         answer.atMs < ms &&
         (answer.turns ?? 0) <= visible &&
-        (at === "turn"
-          ? (answer.notes ?? 0) < maxNotes(answer)
-          : !answer.isRaised && !answer.isLikelyTold && answer.sources !== "kept-out") &&
-        !answer.isLeftToHer &&
+        (at === "turn" ||
+          (!answer.isRaised &&
+            !answer.isLeftToHer &&
+            !answer.isLikelyTold &&
+            answer.sources !== "kept-out")) &&
+        !answer.isRefused &&
         !answer.isPassing &&
         !isAnswered(answer),
     );
@@ -450,10 +516,16 @@ export class UnheardAnswers {
    * it never turns out to be told, she reads that once at last, whatever she read before she told it.
    */
   leansTold(answer: UnheardAnswer): void {
+    if (answer.isLikelyTold) return;
     answer.isLikelyTold = true;
     delete answer.notes;
     delete answer.isRaised;
     delete answer.wasNoted;
+  }
+
+  /** A judge has read the first `turns` of those since it came, and found it told in none. */
+  readIn(answer: UnheardAnswer, turns: number): void {
+    if (answer.turns !== Infinity) answer.turns = Math.max(0, (answer.turns ?? 0) - turns);
   }
 
   /** They have heard it, or need no word of it. */
@@ -480,6 +552,11 @@ export class UnheardAnswers {
       delete answer.note;
       delete answer.isNoted;
       delete answer.notes;
+      // It has yet to reach her.
+      if (answer.isRefused) {
+        delete answer.isRaised;
+        answer.turns = Infinity;
+      }
     }
   }
 
@@ -494,6 +571,7 @@ export class UnheardAnswers {
         sentAs: undefined,
         atMs: -Infinity,
         readToMs: undefined,
+        judgedIn: undefined,
         isLeftToHer: undefined,
       };
       next.#answers.add(copy);

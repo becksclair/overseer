@@ -501,7 +501,7 @@ test("one that stays open is with her three times in all, the first note include
   expect(c.silent().filter((text) => text.includes(about))).toHaveLength(3);
 });
 
-test("it is no longer judged once her answer has left the conversation that the judge reads", async () => {
+test("once her answer has left what the judge reads, it is only said that they may not have heard it", async () => {
   let now: HeardVerdict | undefined = "told";
   const c = await asked({ heard: () => now });
   await handedOver();
@@ -515,9 +515,12 @@ test("it is no longer judged once her answer has left the conversation that the 
   await c.answer({ summary: RESULT });
   now = undefined;
   await goesOn(8, 20);
-  expect(c.judged.length).toBeGreaterThan(1);
-  for (const { dialogue } of c.judged)
-    expect(dialogue).toContainEqual({ role: "assistant", text: HERS });
+  expect(c.judged.at(-1)!.dialogue).not.toContainEqual({ role: "assistant", text: HERS });
+  now = "awaited";
+  await goesOn(20, 45);
+  const { length } = c.silent().filter((text) => /may not have heard/u.test(text));
+  expect(length).toBeGreaterThan(0);
+  expect(c.silent().filter((text) => /have not heard/u.test(text))).toEqual([]);
 });
 
 test("what she has told herself is not brought up again", async () => {
