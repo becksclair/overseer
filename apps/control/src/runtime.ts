@@ -5455,7 +5455,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const efforts = offered.effort?.values.map(String) ?? [];
     if (!choice.effort || !efforts.includes(choice.effort))
       throw new Error("Unsupported effort for this Brain model");
-    if (openAiConnections.has(sessionId)) throw new Error("End the call before changing the model");
+    if (openAiConnections.has(sessionId) || hasLiveCall(sessionId))
+      throw new Error("End the call before changing the model");
     if (creatingThreads.has(`${sessionId}:${threadGeneration}`))
       throw new Error("Session changed. Reopen the model picker.");
     const model = {
@@ -6192,6 +6193,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     string,
     {
       threadGeneration: number;
+      lane: OperatorLane;
       taskId: string;
       at: string;
       calls: readonly { name: string; hasEnded: boolean }[];
@@ -6209,7 +6211,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * beside this.
    */
   const newsFromElsewhere = (
-    sessionId: string,
+    { sessionId, lane }: ThreadOf,
     generation: number,
     told: readonly unknown[],
     toldBeside: ReadonlySet<string>,
@@ -6217,9 +6219,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!isOwnersLeg(sessionId)) return;
     const heard = readHeardElsewhere(told);
     const checks = [...stoppedChecks].flatMap(([id, check]) =>
-      !(id === sessionId && check.threadGeneration === generation) &&
+      !(id === sessionId && check.lane === lane) &&
       isOwnersLeg(id) &&
-      ledger.isCurrentGeneration(id, check.threadGeneration) &&
+      goesOnStill(ledger.database, id, check.threadGeneration) &&
       !heard.checks.includes(check.taskId)
         ? [{ ...check, sessionId: id }]
         : [],
@@ -6298,7 +6300,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const toldBeside = new Set(stated);
     const cards = forOwner ? service.ownerCardNews(sessionId, generation, toldBeside) : undefined;
     const elsewhere = forOwner
-      ? newsFromElsewhere(sessionId, generation, told, toldBeside)
+      ? newsFromElsewhere({ sessionId, lane }, generation, told, toldBeside)
       : undefined;
     const callers = forOwner ? newsOfCallers(sessionId) : undefined;
     if (!results && !cards && !elsewhere && !callers) return;
@@ -11170,6 +11172,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (threadGeneration)
       stoppedChecks.set(task.sessionId, {
         threadGeneration,
+        lane: task.lane,
         taskId: task.taskId,
         at: new Date().toISOString(),
         calls: structuredClone(checkCalls),

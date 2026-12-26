@@ -14,10 +14,12 @@ import { developmentCollective, task } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { ApprovedCardStore } from "./approved-cards.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import type { Ledger } from "./ledger.ts";
 import { withdrawPointer } from "./leg-reads.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { isWithheldFromMemory } from "./private-memory.ts";
 import { saveCall, startSession } from "./main-conversation-fixture.ts";
 import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { OperatorDrivers } from "./operator-drivers.ts";
@@ -282,6 +284,74 @@ test("the model stays during a call", async () => {
   expect(threads(at.ledger)).toHaveLength(1);
 });
 
+test("the model stays while a call is being set up", async () => {
+  const mayConnect = Promise.withResolvers<void>();
+  const isAsked = Promise.withResolvers<void>();
+  class Slow extends FakePhoneRealtime {
+    override async createCall(input: Parameters<FakePhoneRealtime["createCall"]>[0]) {
+      isAsked.resolve();
+      await mayConnect.promise;
+      return super.createCall(input);
+    }
+  }
+  const at = await chat(undefined, { openAiRealtime: new Slow() });
+  const opened = openCall(at.runtime, CHAT, at.owner.epoch, { sessionChannel: "standard" });
+  await isAsked.promise;
+  const refused = await at.change();
+  mayConnect.resolve();
+  expect([refused.status, await refused.text()]).toEqual([
+    400,
+    expect.stringContaining("End the call before changing the model"),
+  ]);
+  await opened;
+  expect(threads(at.ledger)).toHaveLength(1);
+});
+
+test("she is still told what became of a card that was approved before the change", async () => {
+  const first = await chat();
+  await first.ask("Hello");
+  new ApprovedCardStore(first.ledger.database).add({
+    approvalId: "card",
+    sessionId: CHAT,
+    threadGeneration: 1,
+    taskId: "task",
+    plugin: "messenger",
+    tool: "send",
+    sendsMessage: true,
+    at: 1,
+    since: 1,
+    state: "unknown",
+    matches: ["one"],
+  });
+  const saved = first.ledger.database.serialize();
+  await first.close();
+
+  const at = await chat(saved);
+  expect((await at.change()).status).toBe(200);
+  const told = async (text: string) => {
+    const { userBlocks, unspoken } = await at.ask(text);
+    return [...userBlocks, unspoken].join("\n");
+  };
+  expect(await told("Did it go out?")).toContain(
+    'the owner approved the message through "messenger"',
+  );
+});
+
+test("the app hears whether the new thread can use the computer", async () => {
+  const at = await chat(undefined, {
+    desktop: {
+      installed: () => true,
+      open: never,
+      preview: { start: () => {}, stop: () => {}, latest: () => undefined },
+    },
+  });
+  await at.ask("Hello");
+  const states = () => at.owner.messages.filter(({ type }) => type === "computer-use.state");
+  const before = states().length;
+  expect((await at.change()).status).toBe(200);
+  await until(() => states().length > before);
+});
+
 test("what is withdrawn later goes from the new thread too, and only that", async () => {
   const at = await chat();
   startSession(at.ledger, "source");
@@ -357,6 +427,19 @@ test("memory gets every turn once, and nothing that draws on what is kept out", 
     "Echo: She likes herons",
     "What was that about?",
   ]);
+});
+
+test("a conversation that leaves memory after the change leaves it with all its threads", async () => {
+  const at = await chat();
+  await at.ask("Ottilie is my aunt");
+  await at.change();
+  const withheld = () =>
+    [1, 2].map((threadGeneration) =>
+      isWithheldFromMemory(at.ledger, { sessionId: CHAT, threadGeneration }),
+    );
+  expect(withheld()).toEqual([false, false]);
+  at.ledger.conversation.withhold(CHAT);
+  expect(withheld()).toEqual([true, true]);
 });
 
 test("a memory that is turned on after the change gets nothing from before", async () => {
