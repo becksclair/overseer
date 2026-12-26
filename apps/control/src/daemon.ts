@@ -385,13 +385,6 @@ async function startDaemon(
     allowFireworksPluginRoute,
   );
   anthropicBrainKeyFromEnvironment(process.env);
-  const chatLane = await chatLaneFromEnvironment(process.env);
-  if (chatLane.problem)
-    console.error("Chat configuration", `The chat lane is off: ${chatLane.problem}`);
-  else if (chatLane.model) {
-    const { model, options } = chatLane.model;
-    console.log(`The chat lane is on: ${model} at ${options![0]!.value} effort`);
-  }
   const openAiApiKey = required("OPENAI_API_KEY");
   const brainBaseUrl = process.env.OVERSEER_BRAIN_BASE_URL;
   if (brainBaseUrl) {
@@ -466,6 +459,16 @@ async function startDaemon(
   } catch (error) {
     await closeQuietPrepRoutes();
     throw new StartupError(errorMessage(error), { cause: error });
+  }
+
+  // Decided before the ledger opens, and after what stops a start, so that a start that fails says
+  // only why it failed.
+  const chatLane = await chatLaneFromEnvironment(process.env);
+  if (chatLane.problem)
+    console.error("Chat configuration", `The chat lane is off: ${chatLane.problem}`);
+  else if (chatLane.model) {
+    const { model, options } = chatLane.model;
+    console.log(`The chat lane is on: ${model} at ${options![0]!.value} effort`);
   }
 
   const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
