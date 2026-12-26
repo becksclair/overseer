@@ -298,31 +298,23 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       expect(approved()).toBe(1);
     });
 
-    test("a reminder that the owner approved", async () => {
-      const at = await conversation();
-      const approved = at.approveEach();
-      const reminder: Call = ["create_reminder", tulips];
-      await at.ask(ending, [reminder], [reminder]);
-      const requests = await at.over();
-      expect(requests.at(-1)!.text.match(/\\"outcome\\":\\"created\\"/gu)).toHaveLength(2);
-      expect(at.titles()).toEqual(["Water the tulips"]);
-      expect(approved()).toBe(1);
-    });
-
-    test("a reminder saved on a call, in other words and a minute later", async () => {
-      const at = await conversation();
-      await at.startCall();
-      const again = { title: "Tulips need water", dueAt: "2099-01-03T18:01:00+01:00" };
-      await at.ask(
-        ending,
-        [["save_reminder", { ...tulips, ...onCall }]],
-        [["save_reminder", { ...tulips, ...onCall, ...again }]],
-        "spoken",
-      );
-      const requests = await at.over();
-      expect(requests.at(-1)!.text).toContain("already saved");
-      expect(at.titles()).toEqual(["Water the tulips"]);
-    });
+    test.each(["typed", "spoken"] as const)(
+      "a %s reminder, in other words and a minute later",
+      async (from) => {
+        const at = await conversation();
+        if (from === "spoken") await at.startCall();
+        const again = { title: "Tulips need water", dueAt: "2099-01-03T18:01:00+01:00" };
+        await at.ask(
+          ending,
+          [["save_reminder", { ...tulips, ...onCall }]],
+          [["save_reminder", { ...tulips, ...onCall, ...again }]],
+          from,
+        );
+        const requests = await at.over();
+        expect(requests.at(-1)!.text).toContain("already saved");
+        expect(at.titles()).toEqual(["Water the tulips"]);
+      },
+    );
 
     test("a coding job, unless the owner approves a second one", async () => {
       const at = await conversation();
@@ -486,29 +478,29 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       subject: "Hi",
       body: "At six?",
     };
-    test.each([
-      ["a draft", ["draft_message", DRAFT], "cancelled"],
-      ["a reminder", ["create_reminder", tulips], "denied"],
-    ] as [string, Call, string][])("%s", async (_name, call, outcome) => {
-      const at = await conversation();
-      await at.ask(ending, [call], [call]);
-      const card = await at.screen.sees();
-      const { draftId, revision, revisionHash } = card.card as Record<string, unknown>;
-      at.screen.elsewhere(
-        card.kind === "draft"
-          ? at.screen.respond(
-              card,
-              "DraftRespond",
-              { draftId, revision, revisionHash, action: "cancel" },
-              "cancel",
-            )
-          : at.screen.approval(card, "deny"),
-      );
-      const requests = await at.over();
-      const told = new RegExp(`\\\\"outcome\\\\":\\\\"${outcome}\\\\"`, "gu");
-      expect(requests.at(-1)!.text.match(told)).toHaveLength(2);
-      expect([at.sentDrafts, at.titles()]).toEqual([[], []]);
-    });
+    test.each([["a draft", ["draft_message", DRAFT], "cancelled"]] as [string, Call, string][])(
+      "%s",
+      async (_name, call, outcome) => {
+        const at = await conversation();
+        await at.ask(ending, [call], [call]);
+        const card = await at.screen.sees();
+        const { draftId, revision, revisionHash } = card.card as Record<string, unknown>;
+        at.screen.elsewhere(
+          card.kind === "draft"
+            ? at.screen.respond(
+                card,
+                "DraftRespond",
+                { draftId, revision, revisionHash, action: "cancel" },
+                "cancel",
+              )
+            : at.screen.approval(card, "deny"),
+        );
+        const requests = await at.over();
+        const told = new RegExp(`\\\\"outcome\\\\":\\\\"${outcome}\\\\"`, "gu");
+        expect(requests.at(-1)!.text.match(told)).toHaveLength(2);
+        expect([at.sentDrafts, at.titles()]).toEqual([[], []]);
+      },
+    );
   });
 
   test.each([

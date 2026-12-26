@@ -26,7 +26,6 @@ import {
   UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME,
 } from "./connector-event-tools.ts";
 import { PEEK_CONTEXT_TOOL_NAME, SEARCH_POINTERS_TOOL_NAME } from "./context-pointer-peek.ts";
-import { createReminderTool } from "./daemon-reminder-creates.ts";
 import { fastmailReadToolName } from "./fastmail-read.ts";
 import { gmailLabelReadToolName } from "./gmail-label-read.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
@@ -93,7 +92,6 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
 
   ["remove_watch_rule", "own_card"],
   ["draft_message", "own_card"],
-  [createReminderTool.name, "own_card"],
   ["delegate_coding", "own_card"],
   ["coding_steer", "own_card"],
   ["coding_cancel", "own_card"],
@@ -107,7 +105,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [watchT3ThreadTool.name, "refused"],
   [stopWatchingT3ThreadTool.name, "refused"],
 
-  // The owner decided that a reminder changes without a card. It can be changed back.
+  // The owner decided that a reminder is saved and changed without a card. It can be changed back.
   [changeReminderTool.name, "free"],
   [saveReminderTool.name, "free"],
   // Their plugin calls ask by themselves, and so do those of a worker that is prompted.

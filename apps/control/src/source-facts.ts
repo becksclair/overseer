@@ -77,7 +77,6 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "apparition_host",
   "cancel_after_call_playback",
   "change_reminder",
-  "create_reminder",
   "delete_reminder",
   "delete_standing_instruction",
   "draft_message",
