@@ -43,7 +43,7 @@ import {
   spawnWalled,
   type Walled,
 } from "./lab-wall.ts";
-import { mayBringCard, waitsOnlyForOwner, type LogEntry } from "./live-awareness-log.ts";
+import { isAtWork, mayBringCard, waitsOnlyForOwner, type LogEntry } from "./live-awareness-log.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
 import { drawPaper, type Paper } from "./live-awareness-papers.ts";
@@ -807,9 +807,12 @@ export async function openLab(options: {
         realtime: { ...realtime, ...(speechEagerness && { speech_eagerness: speechEagerness }) },
       },
     });
-    for (const { name: plugin } of [whatsapp.plugin, ...connectors]) {
+    for (const [plugin, permissionTier] of [
+      [whatsapp.plugin.name, "allow_low_risk"],
+      ...connectors.map((connector) => [connector.name, connector.permissionTier]),
+    ]) {
       await request("/v1/plugins/enable", "POST", { plugin, enabled: true });
-      await request("/v1/plugins/permission", "POST", { plugin, permissionTier: "allow_low_risk" });
+      await request("/v1/plugins/permission", "POST", { plugin, permissionTier });
     }
     await until("the WhatsApp subscription", 90_000, whatsapp.delivery);
 
@@ -991,20 +994,29 @@ export async function openLab(options: {
         return (JSON.parse(text) as { attachment: { id: string } }).attachment.id;
       };
       const answered = new Set<string>();
+      const post = async ({ text, files = [] }: TypedTurn) => {
+        const attachmentIds: string[] = [];
+        for (const paper of files) attachmentIds.push(await attach(paper));
+        const taskId: string = crypto.randomUUID();
+        const askedAt = Date.now();
+        app.socket.send(
+          JSON.stringify(
+            app.envelope(app.identity, "TaskSteer", { instruction: text, attachmentIds }, taskId),
+          ),
+        );
+        return { taskId, askedAt };
+      };
       return {
         sessionId,
+        /** Sends one message and leaves its cards to whoever asked. */
+        async post(turn: TypedTurn) {
+          const { taskId } = await post(turn);
+          return { newestCard: app.newestCard, outcome: () => endOf(app, taskId) };
+        },
         /** Sends one message and waits until her work on it has ended. */
-        async send({ text, files = [], approve }: TypedTurn) {
-          const attachmentIds: string[] = [];
-          for (const paper of files) attachmentIds.push(await attach(paper));
-          const taskId: string = crypto.randomUUID();
-          const askedAt = Date.now();
-          app.socket.send(
-            JSON.stringify(
-              app.envelope(app.identity, "TaskSteer", { instruction: text, attachmentIds }, taskId),
-            ),
-          );
-          return { taskId, askedAt, ...(await typedOutcome(app, taskId, approve, answered)) };
+        async send(turn: TypedTurn) {
+          const sent = await post(turn);
+          return { ...sent, ...(await typedOutcome(app, sent.taskId, turn.approve, answered)) };
         },
         async close() {
           app.socket.close();
@@ -1059,6 +1071,12 @@ export async function openLab(options: {
         if (await workEnds(async () => (await cardMayCome?.(since)) ?? false)) return;
         workWentOn.push({ from: since, to: Date.now() });
         console.log("  Her work had not ended after three minutes, and the scene goes on");
+      },
+      /** Whether she or one of her workers is still at something, a card that waits included. */
+      async isAtWork() {
+        const entries = await readDiagnostics<LogEntry & { seq: number }>(home);
+        // While she writes she is not done.
+        return glance(database, (ledger) => isAtWork(ledger, entries)) ?? true;
       },
       /** Each time that her work was waited for in vain. */
       workWentOn,

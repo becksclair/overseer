@@ -1,5 +1,6 @@
 // The cards of the owner's other devices, in the built clients. A stand-in daemon says what waits.
 import assert from "node:assert/strict";
+import { PURCHASE_CARD_TOOL } from "../packages/protocol/src/index.ts";
 
 const MAC = { sessionId: "mac", kind: "desktop", name: "Studio Mac" };
 /** The same card of another device. */
@@ -41,6 +42,33 @@ export const purchase = (last = "1") => {
     }),
   );
 };
+/** The question before the last click of a purchase, asked a second time. */
+const buyThis = waits(
+  "action",
+  "daemon:plugin:4f3c1c0e-7a52-4c8e-9d1b-2a6f0b7e5d19",
+  pending({
+    approvalId: "daemon:plugin:4f3c1c0e-7a52-4c8e-9d1b-2a6f0b7e5d19",
+    tool: "plugin_mcp_call",
+    reason:
+      "An order is about to be placed: EUR 27.80 at Paper & Twine. If you approve, the last button is clicked once. If you do not, nothing is bought. You already approved EUR 25.40 at Paper & Twine in the same request. If that went through, this is another order.",
+    args: {
+      plugin: "Overseer",
+      server: "overseer",
+      mcpTool: PURCHASE_CARD_TOOL,
+      summary: [
+        "Shop: Paper & Twine",
+        "Items:",
+        "  2 × Blue notebook, A5, dotted",
+        "  1 × Pencils, HB, box of 12",
+        "Total: EUR 27.80",
+        "Delivery: Standard, 2 to 4 working days, to 4 Invented Lane, Port Sample",
+        "Paid with: the saved test card",
+        "Since the last question: Delivery went up by EUR 2.40. That click was not made.",
+      ].join("\n"),
+      destructive: false,
+    },
+  }),
+);
 const lampQuestion = waits("question", "which-lamp", {
   questionId: "which-lamp",
   prompt: "Which lamp do you want?",
@@ -165,6 +193,20 @@ export async function proveCardsAnywhere(
   await line.show([], { decided: [decided(which, "answered", elsewhere)] });
   await says(`Answered ${on}.`);
   await button("Close").click();
+
+  const order = cardFrom(elsewhere, buyThis);
+  await line.show([order]);
+  for (const text of ["Buy this?", "Total: EUR 27.80", "this is another order"]) await says(text);
+  await shot("buy");
+  await button("Buy").waitFor();
+  await button("Don't buy").click();
+  const refusal = await line.answer(3);
+  assert.deepEqual(refusal.payload, { approvalId: order.cardId, decision: "deny" });
+  await line.receipt(refusal);
+  await line.show([], { decided: [decided(order, "declined", { sessionId: own })] });
+  await says(/^Declined\.$/u);
+  await button("Close").click();
+  await root.waitFor({ state: "hidden" });
 
   // What is typed here outlasts a change from another device, and the end of the draft.
   const lunch = (revision, body) => cardFrom(elsewhere, draft(revision, body));
