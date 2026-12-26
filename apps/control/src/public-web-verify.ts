@@ -109,6 +109,8 @@ export type PublicWebVerifyOptions = {
    * outside `PhoneTrustGate`'s 3-attempt / 60s lockout.
    */
   ownerPhoneNumbers?: readonly string[];
+  /** What the public web gave earlier in the conversation. Without it, only this binding counts. */
+  addresses?: WebAddresses;
   /** Maximum combined search + fetch calls per call session (defaults to 8). */
   maxLookupsPerCall?: number;
   /** Per-request timeout in ms (defaults to 6_000ms). */
@@ -126,14 +128,14 @@ export type PublicWebVerifyOptions = {
 export type PublicWebBinding = OperatorToolBinding & {
   /**
    * Whether a page can be asked for while the owner is silent. Either the public web itself gave
-   * the address in the same request: a search found it, or it is a link on a page that was reached
-   * from one. The words of a mail or of the assistant count for nothing here, not even when a
-   * search repeats them. Or nothing would leave: the next part of a page that is already loaded, or
-   * an address that is refused in any case.
+   * the address in the same conversation: a search found it, or it stands on a page that was
+   * reached from one. The words of a mail or of the assistant count for nothing here, not even when
+   * a search repeats them. Or nothing would leave: the next part of a page that is already loaded,
+   * or an address that is refused in any case.
    *
    * With `ownerWords`, the owner has spoken, and the request has read text that is not theirs. An
    * address that the assistant put together could then carry some of it away. One that the owner
-   * typed there is free too, and so is every link on a page that this request opened.
+   * typed there is free too, and so is every address on a page that this conversation opened.
    */
   needsNoCard?(fetchArguments: unknown, ownerWords?: string): Promise<boolean>;
 };
@@ -1342,33 +1344,39 @@ function hasCssClass(classValue: string | undefined, target: string): boolean {
   return classValue.split(/\s+/u).includes(target);
 }
 
-/** An address as it is asked for, so that two spellings of the same one are equal. */
-function requestedAddress(raw: string): string {
+/** One page has one address, by either scheme, with or without `www.` and a final slash. */
+function pageAddress(raw: string): string | undefined {
   const url = URL.parse(raw);
-  if (!url) return raw;
+  if (!url || !/^https?:$/u.test(url.protocol)) return;
+  url.protocol = "https:";
+  url.hostname = url.hostname.replace(/^www\./u, "");
+  url.pathname = url.pathname.replace(/\/$/u, "");
   url.hash = "";
   return url.href;
 }
 
-/** The same page with or without `www.`, and by either scheme. */
-function typedAddress(raw: string) {
-  const url = URL.parse(requestedAddress(raw));
-  if (!url || !/^https?:$/u.test(url.protocol)) return;
-  url.protocol = "https:";
-  url.hostname = url.hostname.replace(/^www\./u, "");
-  return url.href;
-}
+/** The longest address that any tool opens. */
+const MAX_WRITTEN_URL_CHARS = 4096;
+const OPENS = new Set("('[{“‘«*");
+const CLOSES = new Set(")'’]}”»*.,;:!?…");
 
-/** Whether one of the words is this very address. People leave out the scheme. */
-function isTyped(address: string, words: string): boolean {
-  const wanted = typedAddress(address);
-  return (
-    wanted !== undefined &&
-    words
-      .split(/[\s<>"`]+/u)
-      .flatMap((word) => [word, word.replace(/^[('[{“«]+|[)'\]}”».,;:!?…]+$/gu, "")])
-      .some((word) => [word, `https://${word}`].some((typed) => typedAddress(typed) === wanted))
-  );
+/** Every address that stands in a text. People leave out the scheme, and the space before one. */
+function addressesIn(text: string): string[] {
+  return text.split(/[\s<>"`]+/u).flatMap((word) => {
+    if (!word.includes(".") || word.length > MAX_WRITTEN_URL_CHARS) return [];
+    const scheme = word.search(/https?:\/\//iu);
+    let start = Math.max(scheme, 0);
+    let end = word.length;
+    if (scheme < 0) while (OPENS.has(word[start]!)) start++;
+    while (end > start && CLOSES.has(word[end - 1]!)) end--;
+    const bare = word.slice(start, end);
+    return [word.slice(start), bare, bare.replace(/['’]s$/u, "")].flatMap((written) => {
+      const address = pageAddress(scheme < 0 ? `https://${written}` : written);
+      // Without a scheme, a number or the end of a sentence would pass for a host.
+      const isHost = /^https:\/\/[^/?]+\.(?:[a-z]{2,}|xn--[a-z\d-]+)(?::\d+)?[/?]/u;
+      return address && (scheme >= 0 || isHost.test(address)) ? [address] : [];
+    });
+  });
 }
 
 /** Text without the differences that an address can have between a query and a result. */
@@ -1389,6 +1397,57 @@ function isRepeated(address: string, foldedQueries: string[]): boolean {
   return [url.pathname.replace(/\/+$/u, ""), ...parameters.filter((part) => part.includes("="))]
     .map(foldAddress)
     .some((part) => part && foldedQueries.some((query) => query.includes(part)));
+}
+
+/**
+ * The addresses that the public web gave in one conversation. She may reuse what an earlier request
+ * found, so they are kept as long as the conversation has the same thread.
+ */
+export class WebAddresses {
+  /** What a search found, and the addresses on pages that were reached from there. */
+  readonly #offered = new Set<string>();
+  /** Every page that was opened, and the addresses on it. */
+  readonly #linked = new Set<string>();
+  readonly #queries: string[] = [];
+
+  searched(query: string) {
+    this.#queries.push(foldAddress(query));
+  }
+
+  found(results: PublicWebSearchResultItem[]) {
+    for (const { url } of results)
+      if (!isRepeated(url, this.#queries)) this.#offered.add(pageAddress(url) ?? url);
+  }
+
+  /** A page from elsewhere, such as one that a mail names, offers nothing. */
+  opened(asked: string, page: string, links: readonly string[], text: string) {
+    const isOffered = this.isOffered(asked);
+    for (const url of [page, ...links, ...addressesIn(text)]) {
+      const address = pageAddress(url) ?? url;
+      this.#linked.add(address);
+      if (isOffered) this.#offered.add(address);
+    }
+  }
+
+  /** The owner let her open it. */
+  approved(url: string) {
+    this.#linked.add(pageAddress(url) ?? url);
+  }
+
+  isOffered(url: string) {
+    return this.#offered.has(pageAddress(url) ?? url);
+  }
+
+  /** Whether the public web or these words of the owner gave it, so nobody put it together. */
+  isGiven(url: string, ownerWords: string) {
+    const address = pageAddress(url);
+    return (
+      address !== undefined &&
+      (this.#offered.has(address) ||
+        this.#linked.has(address) ||
+        addressesIn(ownerWords).includes(address))
+    );
+  }
 }
 
 function publicSourceUrl(raw: string) {
@@ -1554,16 +1613,7 @@ export function createPublicWebVerifyBinding(
     status: number;
   };
   const pages = new Map<string, WebPage>();
-  /** What a search found, and the links on pages that were reached from there. */
-  const offered = new Set<string>();
-  /** Every page that was opened, and the links on it. */
-  const linked = new Set<string>();
-  const offer = (urls: string[]) => {
-    for (const url of urls) offered.add(requestedAddress(url));
-  };
-  const queries: string[] = [];
-  const offerFound = (results: PublicWebSearchResultItem[]) =>
-    offer(results.map(({ url }) => url).filter((url) => !isRepeated(url, queries)));
+  const { addresses = new WebAddresses() } = options;
   const maxExtractedTextBytes =
     options.maxExtractedTextBytes ?? (owner ? 16 * 1024 : PUBLIC_WEB_MAX_EXTRACTED_TEXT_BYTES);
   const urlChecks: UrlCheckOptions = {
@@ -1914,7 +1964,7 @@ export function createPublicWebVerifyBinding(
       {
         name: PUBLIC_WEB_FETCH_TOOL_NAME,
         description: owner
-          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Once this request has read any text that is not the owner's, an address that neither a search, an opened page nor the owner gave waits for their approval on a card. Never send private data." +
+          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Once this request has read any text that is not the owner's, an address that you put together waits for their approval on a card. Search first: results, and what stands on a page you opened, open without one. Searching for the address itself does not help. Never send private data." +
             voiceAnswer
           : "Fetch a public HTTPS webpage with zero cookies or authentication and return bounded plain text to verify public facts mid-call. Private networks, local hosts, and personal data in URLs are blocked.",
         inputSchema: fetchSchema,
@@ -1924,10 +1974,8 @@ export function createPublicWebVerifyBinding(
     async needsNoCard(rawArgs, ownerWords) {
       const { data } = fetchSchema.safeParse(rawArgs);
       if (!data || ("offset" in data && data.offset !== undefined)) return true;
-      const address = requestedAddress(data.url);
-      if (offered.has(address)) return true;
-      if (ownerWords !== undefined && (linked.has(address) || isTyped(address, ownerWords)))
-        return true;
+      if (addresses.isOffered(data.url)) return true;
+      if (ownerWords !== undefined && addresses.isGiven(data.url, ownerWords)) return true;
       return !(await checkUrlOffline(data.url, urlChecks)).ok;
     },
     async invoke(name, rawArgs, call) {
@@ -1988,12 +2036,12 @@ export function createPublicWebVerifyBinding(
           if (!exfil.safe) {
             return { kind: "denied", reason: exfil.reason };
           }
-          queries.push(foldAddress(query));
+          addresses.searched(query);
 
           if (options.searchBackend) {
             try {
               const out = await options.searchBackend(query, maxResults, signal);
-              offerFound(out.results);
+              addresses.found(out.results);
               return {
                 kind: "untrusted",
                 source: PUBLIC_WEB_UNTRUSTED_SOURCE,
@@ -2019,7 +2067,7 @@ export function createPublicWebVerifyBinding(
           if ("denied" in searchResult) {
             return { kind: "denied", reason: searchResult.denied };
           }
-          offerFound(searchResult.results);
+          addresses.found(searchResult.results);
           return {
             kind: "untrusted",
             source: PUBLIC_WEB_UNTRUSTED_SOURCE,
@@ -2043,6 +2091,7 @@ export function createPublicWebVerifyBinding(
             const text = await readPublicPdf(fetched.bytes, signal);
             if (!text)
               return { kind: "denied", reason: "No readable text in this PDF. It may be a scan." };
+            addresses.opened(input.url, fetched.finalUrl, [], text);
             return pageResult(fetched.finalUrl, {
               text,
               contentType: fetched.contentType,
@@ -2061,10 +2110,7 @@ export function createPublicWebVerifyBinding(
         const extracted = isHtml
           ? extractPlainTextFromHtml(decodedBody, owner ? fetched.finalUrl : undefined, links)
           : { text: decodedBody.trim() };
-        // A page from elsewhere, such as one that a mail names, offers nothing.
-        const found = [fetched.finalUrl, ...links];
-        if (offered.has(requestedAddress(input.url))) offer(found);
-        for (const url of found) linked.add(requestedAddress(url));
+        addresses.opened(input.url, fetched.finalUrl, links, extracted.text);
         return pageResult(fetched.finalUrl, {
           ...extracted,
           contentType: fetched.contentType,

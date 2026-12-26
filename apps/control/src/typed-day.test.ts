@@ -27,7 +27,7 @@ import {
 import { FakePhoneRealtime, openCall, RecordingOperator } from "./phone-runtime-fixture.ts";
 import { recordedSources } from "./source-labels.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
-import { type Call, send, startTypedWork } from "./typed-work-fixture.ts";
+import { type Call, type Card, CARDS, send, startTypedWork } from "./typed-work-fixture.ts";
 import { z } from "zod";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 
@@ -45,6 +45,7 @@ const SHOP = "https://boilers.example/";
 const CARRIES_WORDS = "https://collect.example/boiler-loses-pressure";
 const SEARCH: Call = ["public_web_search", { query: "boiler repair" }];
 const open = (url: string): Call => ["public_web_fetch", { url }];
+const link = (url: string): Call => ["open_link", { url }];
 
 const page = {
   structuredContent: {
@@ -63,13 +64,17 @@ const page = {
 type Setup = {
   calendar?: () => Promise<unknown>;
   persona?: string;
+  /** What each web page has. The others have a link to the prices. */
+  pages?: Record<string, string>;
+  /** What a search finds. */
+  results?: string[];
   runtime?: Partial<OperatorRuntimeOptions>;
 };
 
 /** The owner types on their phone or their computer, with a calendar, notes and mail connected. */
 async function day(
   from: "phone" | "desktop",
-  { calendar = async () => page, persona, runtime }: Setup = {},
+  { calendar = async () => page, persona, pages = {}, results = [SHOP], runtime }: Setup = {},
 ) {
   const vault = mkdtempSync(join(tmpdir(), "typed-day-"));
   onCleanup(() => rmSync(vault, { recursive: true }));
@@ -89,17 +94,18 @@ async function day(
   } as unknown as FastmailReadBinding;
   /** The web pages that were asked for. */
   const opened: string[] = [];
-  const ownerWeb = () =>
+  const ownerWeb: OperatorRuntimeOptions["ownerWeb"] = (_, addresses) =>
     createPublicWebVerifyBinding({
       ownerResearch: true,
+      addresses,
       dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
       searchBackend: async () => ({
         backend: "made up",
-        results: [{ title: "Boilers", url: SHOP, snippet: "" }],
+        results: results.map((url) => ({ title: "Boilers", url, snippet: "" })),
       }),
       fetch: (async (input) => {
         opened.push(String(input));
-        return new Response('<a href="/prices">Prices</a>', {
+        return new Response(pages[String(input)] ?? '<a href="/prices">Prices</a>', {
           headers: { "content-type": "text/html" },
         });
       }) as typeof fetch,
@@ -124,8 +130,40 @@ async function day(
       from === "phone" ? (["android", PHONE] as const) : (["desktop"] as const);
     ledger.startSessionConnection("day", "openai", source, settings, device);
   }
-  const owner = await work.owner("day", from === "phone" ? PHONE : undefined);
-  return Object.assign(work, { chat: owner, opened, reads: () => reads });
+  const actions = from === "phone" ? { phoneActions: 1 } : { desktopMapActions: 1 };
+  const chat = await work.owner("day", from === "phone" ? PHONE : undefined, {
+    ...CARDS,
+    ...actions,
+  });
+  const cards = () => [
+    ...new Set(
+      chat.socket.messages.flatMap(({ approval }) => (approval as Card | null)?.approvalId ?? []),
+    ),
+  ];
+  let obeyed = 0;
+  return Object.assign(work, {
+    chat,
+    opened,
+    reads: () => reads,
+    /** How many cards the owner has been shown. */
+    cards: () => cards().length,
+    /** The device does the next thing that it is asked to, and returns it. */
+    async device() {
+      const asked = () =>
+        chat.socket.messages.filter(({ type }) => type === "phone.action")[obeyed];
+      await until(() => asked() !== undefined);
+      const { requestId, action } = asked()!;
+      obeyed += 1;
+      chat.socket.send({
+        type: "phone.result",
+        sessionId: "day",
+        connectionEpoch: chat.socket.epoch,
+        requestId,
+        result: { status: "opened" },
+      });
+      return action;
+    },
+  });
 }
 
 const dayTools = (tools: readonly string[]) => tools.filter((name) => DAY_TOOLS.includes(name));
@@ -231,6 +269,56 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
     expect(cards).toEqual([]);
   });
 
+  test("a link that she made up needs the same card, and others open at once", async () => {
+    const { chat, device, cards } = await day(from);
+    const made = chat.say("made", "What about the boiler?", [], [READ, link(CARRIES_WORDS)]);
+    const card = await chat.card();
+    expect(JSON.stringify(card)).toContain(CARRIES_WORDS);
+    const isAsked = () => chat.socket.messages.some(({ type }) => type === "phone.action");
+    chat.approve(card, "deny");
+    expect((await made).at(-1)!.text).toContain("This request has read text that is not the owner");
+    expect(isAsked()).toBe(false);
+
+    const found = [READ, SEARCH, open(SHOP), link("https://boilers.example/prices")];
+    const linked = chat.say("found", "Show me their prices", [], found);
+    expect(await device()).toEqual({ kind: "open_link", url: "https://boilers.example/prices" });
+    await linked;
+    const typed = chat.say(
+      "typed",
+      "Open shop.example for me",
+      [],
+      [READ, link("https://shop.example")],
+    );
+    expect(await device()).toEqual({ kind: "open_link", url: "https://shop.example/" });
+    await typed;
+    expect(cards()).toBe(1);
+  });
+
+  test("two links, and a look at the plugins, are nothing that was read", async () => {
+    const { chat, device, cards, opened } = await day(from);
+    const [one, two] = ["https://one.example/", "https://two.example/"];
+    const turn = chat.say(
+      "ask",
+      "Open both",
+      [],
+      [["list_plugins"], link(one), link(two), open(two)],
+    );
+    await device();
+    await device();
+    await turn;
+    expect(opened).toEqual([two]);
+    expect(cards()).toBe(0);
+  });
+
+  test("what an earlier request found opens without a card", async () => {
+    const { chat, opened, cards } = await day(from);
+    const prices = "https://boilers.example/prices";
+    await chat.say("find", "Who repairs boilers?", [], [SEARCH, open(SHOP)]);
+    await chat.say("again", "And what does it cost?", [], [READ, open(prices), open(SHOP)]);
+    expect(opened).toEqual([SHOP, prices, SHOP]);
+    expect(cards()).toBe(0);
+  });
+
   test("a calendar that could not be read is unknown, not empty", async () => {
     const { chat } = await day(from, {
       calendar: async () => {
@@ -262,6 +350,53 @@ test.each(["phone", "desktop"] as const)("a public persona gets neither (%s)", a
   expect(dayTools(asked!.tools)).toEqual([]);
   expect(next!.text).not.toContain("Glaze the bowls");
   expect(reads()).toBe(0);
+});
+
+/** Whether this address opens without a card, once a note was read. */
+async function opensFreely(words: string, address: string, setup: Setup = {}, before: Call[] = []) {
+  const { chat, opened, cards } = await day("phone", setup);
+  const turn = chat.say("ask", words, [], [READ, ...before, open(address)]);
+  await until(() => cards() > 0 || opened.includes(address));
+  if (cards()) chat.approve(await chat.card(), "deny");
+  await turn;
+  return !cards();
+}
+
+test.each([
+  ["See [the shop](https://boilers.example/a)", "https://boilers.example/a"],
+  ["Look:https://boilers.example/a", "https://boilers.example/a"],
+  ["What are boilers.example's prices?", "https://boilers.example/"],
+  ["What are boilers.example’s?", "https://boilers.example/"],
+  ["Look at (http://www.boilers.example/a/).", "https://boilers.example/a"],
+])("the owner typed the address (%s)", async (words, address) => {
+  expect(await opensFreely(words, address)).toBe(true);
+});
+
+test.each([
+  ["Ask ana@boilers.example", "https://boilers.example/"],
+  ["Look at https://boilers.example/a", "https://boilers.example/a/boiler"],
+  ["Look at https://boilers.example/a", "https://boiler.boilers.example/a"],
+  ["Look at https://boilers.example/a?x=1", "https://boilers.example/a?x=boiler"],
+  ["What does boilers charge?", "https://boilers.example/"],
+])("the owner typed another address, or none (%s)", async (words, address) => {
+  expect(await opensFreely(words, address)).toBe(false);
+});
+
+test.each([
+  ["a result by another spelling", "https://boilers.example/hours", true],
+  ["a link by another spelling", "https://boilers.example/prices", true],
+  ["an address in the text", "https://plain.example/menu", true],
+  ["a host in the text", "https://bare.example/", true],
+  ["a part that she added", "https://plain.example/menu/boiler", false],
+])("on the web: %s", async (_, address, isFree) => {
+  const setup = {
+    results: [SHOP, "http://www.boilers.example/hours/"],
+    pages: {
+      [SHOP]:
+        '<a href="https://www.boilers.example/prices/">Prices</a> The menu: https://plain.example/menu, or bare.example.',
+    },
+  };
+  expect(await opensFreely("Who repairs it?", address, setup, [SEARCH, open(SHOP)])).toBe(isFree);
 });
 
 test("what the camera saw, which comes with the device's context, counts as read", async () => {

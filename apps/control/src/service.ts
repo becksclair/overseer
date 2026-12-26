@@ -9,6 +9,7 @@ import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
   PUBLIC_WEB_TOOL_NAMES,
   type PublicWebBinding,
+  WebAddresses,
 } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
@@ -188,6 +189,7 @@ import {
   brainSubagentToolNames,
   REQUEST_OVER,
   SEND_INPUT_TOOL_NAME,
+  LIST_PLUGINS_TOOL_NAME,
   SPAWN_AGENT_TOOL_NAME,
   type BrainSubagentCoordinator,
 } from "./brain-subagents.ts";
@@ -535,6 +537,11 @@ export type OpenAiCallEndRequest = {
 export type OwningClientDeliveryRequest = Omit<ClientDeliveryEnqueue, "recipientId" | "owner">;
 class SnapshotBindingRefused extends Error {}
 
+/** The tools that open an address that she gives. */
+const OPENS_ADDRESS: ReadonlySet<string> = new Set([PUBLIC_WEB_FETCH_TOOL_NAME, "open_link"]);
+/** Tools that only tell of the owner's own setup, or that they did their job. */
+const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_link"]);
+
 function isUntrustedToolResult(value: unknown): boolean {
   return (
     value !== null &&
@@ -730,8 +737,11 @@ export type ControlServiceOptions = {
   stateDirectory?: string;
   /** Called when 1Password settings or credentials change so active secret-backed transports can reset. */
   onOnePasswordSettingsChanged?: () => void | Promise<void>;
-  /** A fresh reader per direct owner request, including all its continuations. */
-  ownerWeb?: (voiceSessionId?: string) => PublicWebBinding;
+  /**
+   * A fresh reader per direct owner request, including all its continuations. It keeps the addresses
+   * that the public web gave for the requests after it.
+   */
+  ownerWeb?: (voiceSessionId: string | undefined, addresses: WebAddresses) => PublicWebBinding;
   /** Optional unprivileged public-web verification tools for `external_phone` calls. */
   publicWebVerify?: OperatorToolBinding | ((sessionId: string) => OperatorToolBinding | undefined);
   /** Safe scrubbed Personal Reference reader (Track 1D) for `external_public` phone calls. */
@@ -2685,6 +2695,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const holders = new Map<string, string>();
   /** What the app of each device has said that it can do. Unknown after a restart. */
   const deviceSupport = new Map<string, "none" | "actions" | "intents">();
+  /** What the public web gave in the current thread of each session. Unknown after a restart. */
+  const webAddressesBySession = new Map<string, { generation: number; addresses: WebAddresses }>();
+  function webAddressesOf(sessionId: string, generation: number): WebAddresses {
+    const known = webAddressesBySession.get(sessionId);
+    if (known?.generation === generation) return known.addresses;
+    const addresses = new WebAddresses();
+    webAddressesBySession.set(sessionId, { generation, addresses });
+    return addresses;
+  }
   /** Refuses a connection that would take a session from an app that is still using it. */
   function assertMayTake(socket: ServerWebSocket<SocketData>, sessionId: string): void {
     if (socket.data.principal.kind !== "admin") return;
@@ -7355,6 +7374,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const reachesItsEnd = () => requestLives() || jobRuns();
       const cardsLive = () => (requestLives() && ownerTrusted()) || jobRuns();
       let turnTainted = false;
+      let hasReceipt = false;
+      const isTainted = () => turnTainted || hasReceipt;
+      const noteRead = (tool: string) => {
+        if (RECEIPTS.has(tool)) hasReceipt = true;
+        else turnTainted = true;
+      };
       const ownerToolsAllowed =
         !lookup &&
         !ephemeralReplay &&
@@ -7370,7 +7395,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const mayChangeStanding = ({
         untrustedSources = [],
       }: Parameters<OperatorToolBinding["invoke"]>[2]) =>
-        !turnTainted &&
+        !isTainted() &&
         untrustedSources.every(
           (source) => source === "transcript" || source === "standing-instructions",
         );
@@ -7434,7 +7459,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             JSON.stringify([sessionId, expected.threadGeneration]),
           );
           if (!active()) return denied;
-          turnTainted = true;
+          noteRead(name);
           const { candidates = [] } = result.structuredContent as Pick<PhoneResult, "candidates">;
           for (const candidate of candidates) foundIntents.set(candidate.id, candidate);
           return { kind: "untrusted", source: "device", data: result.structuredContent };
@@ -7793,7 +7818,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ledger.plugins.getInstallation(plugin)?.permissionTier ?? "ask",
               isPluginEnabled: (plugin) => ledger.plugins.getInstallation(plugin)?.enabled === true,
               isCurrent: isOwnerCurrent,
-              isTurnTainted: () => turnTainted,
+              isTurnTainted: isTainted,
               isOwnerSilent: () => progress?.().isOwnerSilent === true,
               authorizePluginCall,
             })
@@ -7862,13 +7887,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   : { trustTier: initialTrustTier }),
             })
           : undefined;
+      const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
       const ownerWeb =
         !lookup &&
         !ephemeralReplay &&
         !phoneCallSession &&
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins)
-          ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined)
+          ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined, webAddresses)
           : undefined;
       // The owner decided that this needs no card on their own voice call (ADR 0003).
       const saveTool = ownCall ? saveReminderTool : undefined;
@@ -7999,12 +8025,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
           const isSilent = progress?.().isOwnerSilent;
           // What was read may ask her to put the owner's own things into an address.
-          const isAfterReading =
-            !isSilent && name === PUBLIC_WEB_FETCH_TOOL_NAME && hasReadOthers();
+          const url = OPENS_ADDRESS.has(name)
+            ? String((args as { url?: unknown })?.url)
+            : undefined;
+          const isAfterReading = !isSilent && url !== undefined && hasReadOthers();
           const needsNoCard =
-            (isSilent || isAfterReading) &&
-            name === PUBLIC_WEB_FETCH_TOOL_NAME &&
-            (await ownerWeb?.needsNoCard?.(args, isAfterReading ? typedWords() : undefined));
+            name === PUBLIC_WEB_FETCH_TOOL_NAME
+              ? (isSilent || isAfterReading) &&
+                (await ownerWeb?.needsNoCard?.(args, isAfterReading ? typedWords() : undefined))
+              : !!url && isAfterReading && webAddresses.isGiven(url, typedWords());
           const rule = (isSilent || isAfterReading) && !needsNoCard ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
@@ -8021,6 +8050,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               outcome: outcomes.get(call),
             });
             if (reason) return { kind: "denied", reason };
+            if (url) webAddresses.approved(url);
             if (call.signal?.aborted || !runs()) return denied;
           }
           if (saveTool && name === saveTool.name) {
@@ -8199,7 +8229,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!(startsWork ? stillBound() : reachesItsEnd())) return denied;
             const result = await subagentBinding.invoke(name, args, call);
             if (call.signal?.aborted || !reachesItsEnd()) return denied;
-            if (!isDeniedToolResult(result)) turnTainted = true;
+            if (!isDeniedToolResult(result)) noteRead(name);
             return result;
           }
           if (connectorEventBinding?.tools.some((tool) => tool.name === name)) {
@@ -8399,7 +8429,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : {}),
         async invoke(name, args, call) {
           const result = await wrappedBinding.invoke(name, args, call);
-          if (isUntrustedToolResult(result)) turnTainted = true;
+          if (isUntrustedToolResult(result)) noteRead(name);
           return result;
         },
       };

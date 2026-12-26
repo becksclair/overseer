@@ -34,7 +34,7 @@ export type Step =
   | "fails";
 export type Card = { approvalId: string; state: string; taskId: string };
 
-const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
+export const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
 
 /** The client name of an enrolled phone or tablet, which its connections share. */
 const phoneClient = (deviceId: string) => `android:${deviceId}`;

@@ -91,7 +91,7 @@ const describeTools = (owner: ActionOwner) => [
   {
     name: "open_link",
     description:
-      "Open an HTTPS link on the device running this conversation. On Android, awaiting_tap means the user must tap a notification.",
+      "Open an HTTPS link on the device running this conversation. Take it from a search, an opened page or the user's own words. Once this request has read any text that is not theirs, a link that you put together waits for their approval on a card. On Android, awaiting_tap means the user must tap a notification.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({ url: z.string().max(4096) }),
   },

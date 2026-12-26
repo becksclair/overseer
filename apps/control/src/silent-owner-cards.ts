@@ -78,8 +78,9 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   // A link, an app or a script can carry anything out, and nothing here can tell what it does.
   ["open_link", "card"],
   // Asking a page for its text can also press a button, such as the one of a mail that cancels a
-  // booking. What the public web itself offered in this request needs no card (see service.ts, which
-  // also asks for an address that was put together after the request had read someone's text).
+  // booking. What the public web itself offered in this conversation needs no card. For this and for
+  // links, service.ts also asks for an address that was put together after the request had read
+  // someone's text.
   [PUBLIC_WEB_FETCH_TOOL_NAME, "card"],
   ["run_android_intent", "card"],
   [NODE_REPL_JS_TOOL_NAME, "destroys"],

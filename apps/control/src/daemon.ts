@@ -1681,7 +1681,7 @@ async function startDaemon(
         },
       };
     },
-    ownerWeb: (sessionId) => {
+    ownerWeb: (sessionId, addresses) => {
       if (sessionId && memoryProfile !== "production" && phoneToolsFixture?.publicWeb)
         return createFixturePublicWebVerifyBinding(
           phoneToolsFixture,
@@ -1691,6 +1691,7 @@ async function startDaemon(
       const providerSessionId = sessionId && voice?.activeOpenAiProviderSessionId(sessionId);
       return createPublicWebVerifyBinding({
         ownerResearch: true,
+        addresses,
         voiceRequest: !!sessionId,
         openAiApiKey,
         onUsage: onAuxiliaryUsage,
