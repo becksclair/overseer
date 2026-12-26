@@ -8,6 +8,7 @@ import {
 } from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
+import { readSharedTurns } from "./conversation-history.ts";
 import { saveJobItem } from "./job-items.ts";
 import { isHiddenReply, isHiddenTask, recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import type { Ledger } from "./ledger.ts";
@@ -426,6 +427,14 @@ export class JobAlerts {
           this.#isOpen(row)
         );
       },
+      toldInChat: this.#chatCheck(
+        row,
+        about,
+        hasFailed ? [wholeReply(answer, forVoice), ...updates] : updates,
+        later.at(-1)!.at,
+        terminalSequence,
+        commandId,
+      ),
       forThread: () => {
         const known = this.options.knownReports?.(sessionId);
         const given = later.flatMap(({ report }) =>
@@ -492,6 +501,7 @@ export class JobAlerts {
       id: key,
       sessionId,
       about: errand?.goal ?? title,
+      toldInChat: this.#chatCheck(row, errand?.goal ?? title, [outcome], item.updatedAt, 0, key),
       status: item.job?.status ?? statusOf(errand),
       outcome,
       // Nobody recorded what the goal of an errand was written from.
@@ -512,6 +522,59 @@ export class JobAlerts {
     };
     if (this.options.isOutOfReach?.(work)) return settle("alert");
     tell(work);
+  }
+
+  /** Read the same visible answers as chat history, even after a restart. No call to the
+   * judge for an ordinary turn or for an answer that came before the last result. */
+  #chatCheck(
+    row: JobRow,
+    request: string,
+    results: string[],
+    finishedAt: string,
+    after: number,
+    commandId: string,
+  ) {
+    const { ledger, judge } = this.options;
+    const { session_id: sessionId } = row;
+    let checkedThrough = after;
+    return () => {
+      if (!judge || results.some((result) => !result) || !this.#isOpen(row)) return;
+      const through = ledger.sessionEventSequence(sessionId);
+      if (through <= checkedThrough) return;
+      // An inbox item need not have an event of its own. Avoid projecting the whole session.
+      const boundary =
+        this.#database
+          .query<{ sequence: number }, [string, string]>(
+            "SELECT sequence FROM session_events WHERE session_id = ? AND created_at <= ? ORDER BY sequence DESC LIMIT 1",
+          )
+          .get(sessionId, finishedAt)?.sequence ?? 0;
+      const previous = checkedThrough;
+      checkedThrough = through;
+      if (through <= boundary) return;
+      const answers = readSharedTurns(this.#database, sessionId, {
+        after: Math.max(after, boundary),
+        spoken: false,
+      }).turns.filter(
+        ({ event, message }) =>
+          (event.type === "AssistantTurnFinal" || event.type === "TaskCompleted") &&
+          !message.isHidden &&
+          message.createdAt > finishedAt &&
+          event.taskId &&
+          ledger.typedRequest(event.taskId)?.sessionId === sessionId,
+      );
+      if (!answers.some(({ event }) => event.sequence > previous)) return;
+      const said = answers.map(({ message }) => message.text);
+      // One answer about one worker cannot settle the rest of the job.
+      return Promise.all(
+        results.map(async (result) => {
+          const verdict = await judge(
+            { request, result, said, asked: [], callPlaced: false },
+            commandId,
+          );
+          return verdict.told;
+        }),
+      ).then((told) => told.every(Boolean));
+    };
   }
 
   /** The post is in the inbox. Unless the owner has it in front of them, it alerts them as well. */
