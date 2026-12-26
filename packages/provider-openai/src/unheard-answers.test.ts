@@ -2198,6 +2198,54 @@ describe("after the process restarted", () => {
   });
 });
 
+/** The same with the ID by which it is known on every connection. */
+function lateAnswer(summary = ROSES) {
+  const { learned, stored } = storedAnswer([], summary);
+  return { learned, answer: { ...stored.answers[0]!, id: "late" } };
+}
+
+describe("a result that the device gives her itself", () => {
+  const CALL = { voiceSessionId: "session", providerSessionId: "provider" };
+
+  test("is open from then on, once, until they have heard it", async () => {
+    let now: HeardVerdict = "awaited";
+    const { learned, answer } = lateAnswer();
+    const c = await call(() => now);
+    for (let time = 0; time < 2; time++) c.gateway.followLateResult(CALL, answer);
+    await ask(c, 1);
+    expect(c.notes()).toEqual([expect.stringContaining(ROSES)]);
+    now = "told";
+    c.she(5_000, 6_000, ROSES);
+    await turnEnds();
+    c.owner(8_000, 9_000, "Thanks.");
+    await turnEnds();
+    expect(learned.at(-1)).toBe("settled");
+  });
+
+  test("without words is none", async () => {
+    const c = await call(() => "awaited");
+    c.gateway.followLateResult(CALL, lateAnswer("").answer);
+    await ask(c, 1);
+    expect(c.asked).toEqual([]);
+  });
+
+  test("goes over to the next connection, also if this one did not learn of it", async () => {
+    const { stored } = storedAnswer([]);
+    // Its own come first. It cannot tell whether one without an ID is among them.
+    const answers = [...stored.answers, lateAnswer().answer];
+    for (const isKnown of [false, true]) {
+      const c = await call(() => "awaited", { stored: { answers, looks: [] } });
+      if (isKnown) c.gateway.followLateResult(CALL, lateAnswer().answer);
+      else c.gateway.forgetConversation("session");
+      await c.reconnect(snapshot());
+      await ask(c, 1);
+      const notes = c.notes().join();
+      expect(notes.split(ROSES)).toHaveLength(2);
+      expect(notes.split(TULIPS)).toHaveLength(isKnown ? 2 : 1);
+    }
+  });
+});
+
 test("whoever gives an answer learns what becomes of it, and never its words", async () => {
   const learned: string[] = [];
   const onHeard = (states: readonly HeardState[]) => void learned.push(states.join());
@@ -3168,7 +3216,9 @@ describe("only a turn that says it settles an answer", () => {
     expect(c.notes().slice(4)).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
     expect(c.cues()).toEqual([expect.stringContaining(`“${ROSES}”`)]);
     // She knows ahead of them that they are not a list to read out.
-    const several = c.contents("thinking").findIndex((text) => text.startsWith("The next 2 notes"));
+    const several = c
+      .contents("thinking")
+      .findIndex((text) => text.startsWith("The notes that follow"));
     expect(c.contents("thinking").slice(several + 1)).toEqual(c.notes().slice(4));
     for (let silence = 0; silence < 2; silence += 1) await longSilence();
     expect(c.cues()).toHaveLength(1);

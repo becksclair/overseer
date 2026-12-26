@@ -4803,9 +4803,12 @@ export class OpenAiLiveGateway {
     return left;
   }
 
-  /** Only that something is open, never what. Nothing of Analysis Mode is reported. */
+  /**
+   * Only that something is open, never what. Nothing of Analysis Mode is reported. Once a call has
+   * ended, what it left open stands, though its work is cleared away then.
+   */
   private reportLooks(call: ActiveCall): void {
-    if (call.analysis) return;
+    if (call.analysis || this.calls.get(call.voiceSessionId) !== call) return;
     const open = [...this.looksLeft(call).left()].toSorted();
     if (call.reportedLooks === open.join()) return;
     call.reportedLooks = open.join();
@@ -5046,7 +5049,7 @@ export class OpenAiLiveGateway {
     const { stillOpen, severalOpen } = openAiPrompts(call.locale).functionOutput;
     const count = groups.reduce((sum, { answers }) => sum + answers.length, 0);
     if (kind === "commentary" && count > 1)
-      this.append(call, "thinking", undefined, severalOpen(count), []);
+      this.append(call, "thinking", undefined, severalOpen, []);
     for (const [index, { answers, isLate }] of groups.entries()) {
       const as = index === groups.length - 1 ? kind : "thinking";
       const wording = (answer: UnheardAnswer) => (about: string) => {
@@ -9128,13 +9131,10 @@ export class OpenAiLiveGateway {
     call.replies = left?.replies ?? [{ ...HIDDEN_REPLY }];
     // All of it is for the owner.
     if (this.isExternalPhone(call)) return;
+    const stored = stillUnheard?.();
+    const answers = stored?.answers.flatMap((answer) => this.withWords(call, answer)) ?? [];
     if (!left) {
-      const stored = stillUnheard?.();
       if (!stored) return;
-      const answers = stored.answers.flatMap(({ output, ...answer }) => {
-        const about = wordsOf(output, call.locale);
-        return about ? { ...answer, about } : [];
-      });
       call.unheard = UnheardAnswers.restored(answers);
       call.looks = UnheardLooks.restored(stored.looks);
       return;
@@ -9148,9 +9148,30 @@ export class OpenAiLiveGateway {
       if (!gone.thisConnectionOnly) call.watchDropped.set(key, gone);
     call.idleNudges.push(...left.idleNudges);
     call.unheard = left.unheard;
+    // The last connection knows of all that it sent itself. Of the rest it can have missed some.
+    for (const answer of answers)
+      if (answer.id !== undefined) call.unheard.follow(answer, -Infinity);
     call.looks = left.looks;
     this.flushWatch(call);
     this.scheduleIdleNudge(call);
+  }
+
+  private withWords(call: ActiveCall, { output, ...answer }: StillUnheard["answers"][number]) {
+    const about = wordsOf(output, call.locale);
+    return about ? [{ ...answer, about }] : [];
+  }
+
+  /**
+   * The device that the call is on has this result and gives it to her itself. Nothing says whether
+   * she got it, so it is open from now on, under its `id` once, until the owner has heard it.
+   */
+  followLateResult(
+    identity: { voiceSessionId: string; providerSessionId: string },
+    result: StillUnheard["answers"][number],
+  ): void {
+    const call = this.calls.get(identity.voiceSessionId);
+    for (const answer of call ? this.withWords(call, result) : [])
+      this.followResult(identity, answer);
   }
 
   /** What stops a message from going out now, until she has been told of it as one was asked for. */

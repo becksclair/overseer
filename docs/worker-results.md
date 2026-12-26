@@ -164,6 +164,10 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     has the same notes and the same cue in her reply. No silence is broken for it alone, and with
     others it comes ahead of them. A courtesy, or something small that nobody asked for, is noted once
     and then left to her.
+  - What is open goes with the call over a restart of the daemon. The ledger keeps only IDs and states
+    of it, and a Reset or the end of the call takes them, also of one that hangs up while it has no
+    connection. A late result, which the device gives her itself, is followed as open from the moment
+    the device has taken it.
   - A note that the operator left for her (`notesToHer`) is a part of its own. She reads that it is
     still hers to deal with, not that the owner has not heard it. It is never given to her to say.
   - If a result shows that something she said is wrong, she reads all that she had said in that turn

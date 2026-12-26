@@ -856,6 +856,8 @@ export type ControlServiceOptions = {
   beforeReset?: (command: Extract<CommandEnvelope, { type: "SessionReset" }>) => Promise<void>;
   /** Clears in-process state of the generation a committed Reset superseded. */
   afterReset?: (sessionId: string) => void;
+  /** A device has taken what it was given until now, such as a late result to tell. */
+  onDeliveriesTaken?: (sessionId: string) => void;
   executeDeletion?: (
     command: Extract<CommandEnvelope, { type: "HistoryDeleteSession" | "HistoryDeleteAll" }>,
     actorId: string,
@@ -6881,6 +6883,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               (value as { type?: unknown }).type === "client.late_outcome.retrieve")
           ) {
             handleClientDeliveryMessage(ledger, socket, data, value);
+            if (value.type === "client.delivery.ack") options.onDeliveriesTaken?.(data.sessionId!);
             return;
           }
           // A resumed client can look up the original envelope without dispatching it again.

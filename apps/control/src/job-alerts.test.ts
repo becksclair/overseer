@@ -14,7 +14,6 @@ import type { SaidOnCall } from "./worker-results.ts";
 import { reset } from "./main-conversation-fixture.ts";
 import {
   cancelTask,
-  cleanUpRuntimeDatabases,
   createT3OperatorRuntime,
   FakeOpenAiRealtime,
   FakeOperator,
@@ -33,7 +32,6 @@ import { voiceNoteTag } from "./voice-note.ts";
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
-  await cleanUpRuntimeDatabases();
 });
 
 const RESULT = "Hotel Sol is the best: 90 euros and close to the station.";
