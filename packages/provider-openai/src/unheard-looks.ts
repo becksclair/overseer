@@ -1,6 +1,6 @@
 import type { Utterance } from "./unheard-answers.ts";
 
-type LookKind = "look" | "mac";
+export type LookKind = "look" | "mac";
 /** What came back from the camera, a screen or the Mac on something the owner had asked. */
 type Look = {
   kind: LookKind;
@@ -234,10 +234,16 @@ export class UnheardLooks {
 
   /** For a new connection of the same call: that something is open, and neither question nor answer. */
   carried(): UnheardLooks {
-    const next = new UnheardLooks();
-    for (const kind of this.#left) next.leave(kind);
+    const next = UnheardLooks.restored(this.#left);
     for (const look of this.#looks.values())
       if (this.#outcome(look, this.#lastMs() + 1) !== "told") next.leave(look.kind);
+    return next;
+  }
+
+  /** The same after a restart, when nothing more was stored either. */
+  static restored(kinds: Iterable<LookKind>): UnheardLooks {
+    const next = new UnheardLooks();
+    for (const kind of kinds) next.leave(kind);
     return next;
   }
 }

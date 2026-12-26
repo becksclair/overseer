@@ -7,7 +7,12 @@ import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ContextSnapshot } from "@overseer/protocol";
 import { budget, FakeSocket } from "./gateway-fixture.ts";
-import { OpenAiLiveGateway, type LiveGatewayOptions } from "./index.ts";
+import {
+  type HeardState,
+  type LiveGatewayOptions,
+  OpenAiLiveGateway,
+  type StillUnheard,
+} from "./index.ts";
 import { createHeardJudge, type HeardJudge, type HeardVerdict } from "./intent.ts";
 
 ownClock();
@@ -55,12 +60,14 @@ async function call(
   options: Partial<LiveGatewayOptions> & {
     channel?: "phone_call";
     mayBegin?: () => boolean;
+    /** What an earlier process had stored of this call, which goes on here. */
+    stored?: StillUnheard;
   } = {},
 ) {
   const asked: Asked[] = [];
   const errors: unknown[] = [];
   let socket = new FakeSocket();
-  const { channel, mayBegin = () => true, ...rest } = options;
+  const { channel, mayBegin = () => true, stored, ...rest } = options;
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     fetch: async () =>
@@ -96,11 +103,12 @@ async function call(
       isMediaReconnect,
       supportsAnalysisSwap: true,
       contextSnapshot,
+      stillUnheard: stored && (() => stored),
       ...(analysisSwap && { analysisSwap }),
       ...(channel && { sessionChannel: channel }),
       persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
     });
-  await connect(false);
+  await connect(stored !== undefined);
   const push = (type: string, data: object = {}) =>
     socket.emit({ type, event_id: crypto.randomUUID(), ...data });
   const speaks = (side: "input" | "output") => (startMs: number, endMs: number, delta: string) =>
@@ -1273,6 +1281,166 @@ test("a call that reconnects keeps them, and has read nothing of them", async ()
   c.owner(100, 900, "Can you hear me?");
   await turnEnds();
   expect(c.notes()).toEqual([expect.stringContaining(long)]);
+});
+
+/** An answer as it was stored, and all that is learned of it from there on. */
+function storedAnswer(states: readonly HeardState[], summary = TULIPS, turns = 0) {
+  const learned: string[] = [];
+  const answer = {
+    output: { status: "completed", summary },
+    sources: [],
+    request: undefined,
+    isPending: undefined,
+    turns,
+    states,
+    onHeard: (next: readonly HeardState[]) => void learned.push(next.join()),
+  };
+  return { learned, stored: { answers: [answer], looks: [] } };
+}
+/** Turns of theirs, so far apart that no silence brings anything up. */
+async function ask(c: Awaited<ReturnType<typeof call>>, times: number) {
+  for (let turn = 0; turn < times; turn++) {
+    c.owner(100 + turn * 4_000, 900 + turn * 4_000, "And now?");
+    await turnEnds();
+  }
+}
+
+describe("after the process restarted", () => {
+  test("an open answer is with her in full before she replies", async () => {
+    const long = `${TULIPS} ${"They are red. ".repeat(20)}`.trim();
+    for (const states of [[], ["noted"]] as const) {
+      const c = await call(() => "awaited", storedAnswer(states, long));
+      await ask(c, 1);
+      expect(c.notes()).toEqual([expect.stringContaining(long)]);
+    }
+  });
+
+  test("one of which she was told counts as told of once", async () => {
+    for (const [states, notes] of [
+      [[], 3],
+      [["noted"], 2],
+    ] as const) {
+      const c = await call(() => "awaited", storedAnswer(states));
+      await ask(c, 6);
+      expect(c.notes()).toHaveLength(notes);
+    }
+  });
+
+  test("one that was unclear is not a fact, and is not noted twice", async () => {
+    for (const [states, notes] of [
+      [["unclear"], 1],
+      [["unclear", "noted"], 0],
+    ] as const) {
+      const c = await call(() => "awaited", storedAnswer(states));
+      await ask(c, 3);
+      expect([c.notes(), c.lastNotes()].map(({ length }) => length)).toEqual([0, notes]);
+    }
+  });
+
+  test("what is learned of it is passed on, and nothing that was known", async () => {
+    let now: HeardVerdict = "awaited";
+    const { learned, stored } = storedAnswer([]);
+    const c = await call(() => now, { stored });
+    expect(learned).toEqual([]);
+    await ask(c, 1);
+    expect(learned).toEqual(["noted"]);
+    now = "told";
+    c.she(5_000, 6_000, TULIPS);
+    await turnEnds();
+    c.owner(8_000, 9_000, "Thanks.");
+    await turnEnds();
+    expect(learned).toEqual(["noted", "settled"]);
+  });
+
+  test("one that she had probably told is not called unheard", async () => {
+    const c = await call(() => "awaited", storedAnswer(["likely"]));
+    await ask(c, 1);
+    expect(c.notes()).toEqual([]);
+  });
+
+  test("one that was said out of sight is only noted as that, and then let go", async () => {
+    for (const [states, turns] of [
+      [["unsure"], 0],
+      [[], 30],
+    ] as const) {
+      const { learned, stored } = storedAnswer(states, TULIPS, turns);
+      const c = await call(() => "awaited", { stored });
+      await ask(c, 1);
+      expect([c.notes(), c.lastNotes()].map(({ length }) => length)).toEqual([0, 1]);
+      expect(learned.at(-1)).toBe("settled");
+    }
+  });
+
+  test("a part whose source was taken back is told no more", async () => {
+    const { stored } = storedAnswer([]);
+    const answers = stored.answers.map((answer) => ({ ...answer, isPending: () => false }));
+    const c = await call(() => "awaited", { stored: { ...stored, answers } });
+    await ask(c, 1);
+    expect([...c.notes(), ...c.lastNotes()]).toEqual([]);
+  });
+
+  test("an answer without words is none", async () => {
+    const c = await call(() => "awaited", storedAnswer([], ""));
+    await ask(c, 1);
+    expect(c.asked).toEqual([]);
+  });
+
+  test("what the gateway still has goes before what was stored", async () => {
+    const c = await call(() => "awaited", storedAnswer([], ROSES));
+    await c.result(TULIPS, 1_000);
+    c.gateway.forgetConversation("session");
+    await c.reconnect(snapshot());
+    await ask(c, 1);
+    expect(c.notes()).toEqual([]);
+  });
+});
+
+test("whoever gives an answer learns what becomes of it, and never its words", async () => {
+  const learned: string[] = [];
+  const onHeard = (states: readonly HeardState[]) => void learned.push(states.join());
+  let now: HeardVerdict = "awaited";
+  const c = await call(() => now);
+  await c.result(TULIPS, 1_000, { onHeard });
+  expect(learned).toEqual([""]);
+  c.owner(2_000, 3_000, "So.");
+  await turnEnds();
+  now = "likely_told";
+  c.owner(6_000, 7_000, "And now?");
+  await turnEnds();
+  now = "told";
+  c.owner(10_000, 11_000, "And?");
+  await turnEnds();
+  expect(learned).toEqual(["", "noted", "likely", "settled"]);
+
+  // A call with somebody else is not followed, so nothing of it is open.
+  const other = await call(() => "awaited", { channel: "phone_call" });
+  await other.result(TULIPS, 1_000, { onHeard: (states) => void learned.push(states.join()) });
+  expect(learned.slice(4)).toEqual(["settled"]);
+});
+
+test("a Reset settles what was open, and the end of a connection does not", async () => {
+  for (const isReset of [true, false]) {
+    const learned: string[] = [];
+    const c = await call(() => "awaited");
+    await c.result(TULIPS, 1_000, { onHeard: (states) => void learned.push(states.join()) });
+    await c.talk(isReset ? 2 : 12, 2_000);
+    learned.length = 0;
+    if (isReset) c.gateway.forgetConversation("session");
+    else {
+      // Their last words, which end with the connection, put it out of sight there.
+      for (const at of [31_000, 33_000]) c.owner(at, at + 500, "And ");
+      await c.reconnect(snapshot(...Array.from({ length: 12 }, () => "And so on.")));
+    }
+    expect(learned).toEqual(isReset ? ["settled"] : []);
+  }
+});
+
+test("one that nobody can judge any more is known as that", async () => {
+  const learned: string[] = [];
+  const c = await call(() => undefined);
+  await c.result(TULIPS, 1_000, { onHeard: (states) => void learned.push(states.join()) });
+  await c.talk(20, 2_000);
+  expect(learned).toEqual(["", "unsure", "settled"]);
 });
 
 test("they outlast Analysis Mode, in which nothing is judged", async () => {

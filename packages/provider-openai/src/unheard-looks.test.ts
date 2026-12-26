@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
-import { type LiveTurn, OpenAiLiveGateway, type VisualQuestion } from "./index.ts";
+import { type LiveTurn, type LookKind, OpenAiLiveGateway, type VisualQuestion } from "./index.ts";
 import { UnheardLooks } from "./unheard-looks.ts";
 
 ownClock();
@@ -32,8 +32,13 @@ async function call(
     answersLate = true,
     isOpen = () => true,
     generation,
+    leftOpen,
+    onLooks,
   }: {
     answersLate?: boolean;
+    /** What an earlier process had stored of this call, which goes on here. */
+    leftOpen?: readonly LookKind[];
+    onLooks?: Parameters<OpenAiLiveGateway["setLooksObserver"]>[0];
     isOpen?: () => boolean | Promise<boolean>;
     generation?: number;
   } = {},
@@ -76,17 +81,24 @@ async function call(
     },
   });
   open.push(gateway);
+  // Not the gateway's own object of the call, which holds all of it.
+  gateway.setLooksObserver(
+    onLooks &&
+      (({ voiceSessionId, providerSessionId }, looks) =>
+        onLooks({ voiceSessionId, providerSessionId }, looks)),
+  );
   const connect = (isMediaReconnect = false, analysisSwap?: "enter" | "exit") =>
     gateway.createCall({
       voiceSessionId: SESSION,
       sdp: "v=0\r\n",
       isMediaReconnect,
+      stillUnheard: leftOpen && (() => ({ answers: [], looks: leftOpen })),
       supportsAnalysisSwap: true,
       ...(analysisSwap && { analysisSwap }),
       callDevice: { kind: "desktop" },
       persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
     });
-  await connect();
+  await connect(leftOpen !== undefined);
   const socket = () => sockets.at(-1)!;
   const speaks = (side: "input" | "output") => (startMs: number, endMs: number, delta: string) =>
     socket().emit({
@@ -487,6 +499,38 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     c.owner(100, 900, "Can you hear me?");
     await turnEnds();
     expect(c.notes()).toHaveLength(1);
+  });
+
+  test("is reported as open until she has told it or read that it is, and without a word of it", async () => {
+    const what = isMac(kind) ? "mac" : "look";
+    for (const isTold of [true, false]) {
+      const reports: unknown[] = [];
+      const c = await call(kind, { onLooks: (...report) => void reports.push(report) });
+      const leg = { voiceSessionId: SESSION, providerSessionId: "live_1" };
+      const isOpen = [leg, [what]];
+      expect(reports.at(-1)).toEqual(isOpen);
+      if (isTold) c.she(9_000, 12_000, SEEN);
+      await turnEnds();
+      c.owner(20_000, 21_000, "So.");
+      await turnEnds();
+      expect(reports).toEqual([[leg, []], isOpen, [leg, []]]);
+      expect(c.notes()).toHaveLength(isTold ? 0 : 1);
+    }
+  });
+
+  test("stays reported as open while Analysis Mode lasts", async () => {
+    const reports: unknown[] = [];
+    const c = await call(kind, { onLooks: (_, looks) => void reports.push(looks.length) });
+    expect(reports).toEqual([0, 1]);
+    await c.analysis();
+    expect(reports.slice(1)).not.toContain(0);
+  });
+
+  test.if(kind === "camera")("is open after a restart if that was stored", async () => {
+    const c = await call(kind);
+    c.gateway.closeAll();
+    const next = await call(kind, { answersLate: false, leftOpen: ["look"] });
+    expect(next.notes()).toHaveLength(1);
   });
 
   test("is not taken for told by the end of what she was saying when it reached her", async () => {

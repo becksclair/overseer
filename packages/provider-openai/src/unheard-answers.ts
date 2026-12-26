@@ -12,6 +12,20 @@ export type KeptResult = {
 };
 
 /**
+ * What is known of whether they have heard an answer. None of these means that she was given it, and
+ * nothing more. "settled" ends it: they have heard it or need no word of it, or she knows that they
+ * may not have. "unsure" means that she may have told it where nobody can read that again.
+ */
+export type HeardState = "settled" | "likely" | "unclear" | "noted" | "unsure";
+
+/** An answer of an earlier connection, of which this gateway has nothing in memory. */
+export type StoredAnswer = Pick<UnheardAnswer, "about" | "sources" | "request" | "isPending"> & {
+  turns: number;
+  states: readonly HeardState[];
+  onHeard: (states: readonly HeardState[]) => void;
+};
+
+/**
  * How often she reads that an answer is open before it is hers to say or not. A verdict that is
  * wrong each time would otherwise press her to repeat herself at every turn. Whether she has told
  * one that is kept out is harder to judge, and each note invites her to read a password out again.
@@ -59,6 +73,12 @@ export type UnheardAnswer = {
   isLeftToHer?: true | undefined;
   /** Only its arrival over their words is noted on this kind of call. Then it is let go. */
   isPassing?: boolean;
+  /** On some connection of the call she was told that it is open. */
+  wasNoted?: true;
+  /** Learns what is known of it, each time that changes, so that it can outlive this process. */
+  onHeard?: ((states: readonly HeardState[]) => void) | undefined;
+  /** What it learned last. */
+  reported?: string;
 };
 
 /** Characters of a result that tell what it is about, from its start and its end. */
@@ -95,8 +115,26 @@ const isReminded = (answer: UnheardAnswer) =>
   Boolean(answer.notes || answer.isRaised || answer.isLeftToHer || answer.isPassing) ||
   isAnswered(answer);
 
+function statesOf(answer: UnheardAnswer): HeardState[] {
+  if (answer.notes || answer.isRaised || answer.isLeftToHer) answer.wasNoted = true;
+  return [
+    ...(answer.isLikelyTold ? (["likely"] as const) : []),
+    ...(answer.isUnclear ? (["unclear"] as const) : []),
+    ...(answer.wasNoted ? (["noted"] as const) : []),
+    ...(answer.turns === Infinity ? (["unsure"] as const) : []),
+  ];
+}
+
+function report(answer: UnheardAnswer, states: readonly HeardState[] = statesOf(answer)): void {
+  const known = states.join();
+  if (answer.reported === known) return;
+  answer.reported = known;
+  answer.onHeard?.(states);
+}
+
 /** What the last note said of it did not reach her whole. */
 function forgetNote(answer: UnheardAnswer): void {
+  delete answer.wasNoted;
   delete answer.note;
   delete answer.isNoted;
   delete answer.notes;
@@ -133,6 +171,12 @@ export class UnheardAnswers {
 
   sent(id: string, answer: UnheardAnswer): void {
     this.#answers.set(id, answer);
+    report(answer, answer.isPassing ? ["settled"] : undefined);
+  }
+
+  /** Tells whoever keeps it what a judge or a note has changed. */
+  report(): void {
+    for (const answer of this.#answers.values()) if (!answer.isPassing) report(answer);
   }
 
   /** Live took this append. */
@@ -154,13 +198,13 @@ export class UnheardAnswers {
         if (isRead(answer)) continue;
       }
       answer.isRefused = true;
-      this.#giveUp(last, answer);
+      this.#giveUp(answer);
     }
   }
 
   /** Nobody can tell any more whether they have heard it. If she knows that it is open, that is all. */
-  #giveUp(id: string, answer: UnheardAnswer): void {
-    if (isReminded(answer)) this.#answers.delete(id);
+  #giveUp(answer: UnheardAnswer): void {
+    if (isReminded(answer)) this.letGo(answer);
     else answer.turns = Infinity;
   }
 
@@ -181,10 +225,10 @@ export class UnheardAnswers {
    * one that Live never placed.
    */
   followed(endMs: number, count: number, visible: number): void {
-    for (const [id, answer] of this.#answers) {
+    for (const answer of this.#answers.values()) {
       if (answer.atMs !== undefined && answer.atMs >= endMs) continue;
       answer.turns = (answer.turns ?? 0) + count;
-      if (answer.turns > visible) this.#giveUp(id, answer);
+      if (answer.turns > visible) this.#giveUp(answer);
     }
   }
 
@@ -197,6 +241,7 @@ export class UnheardAnswers {
 
   letGo(answer: UnheardAnswer): void {
     for (const [id, other] of this.#answers) if (other === answer) this.#answers.delete(id);
+    report(answer, ["settled"]);
   }
 
   /**
@@ -257,6 +302,7 @@ export class UnheardAnswers {
     answer.isLikelyTold = true;
     delete answer.notes;
     delete answer.isRaised;
+    delete answer.wasNoted;
   }
 
   /** They have heard it, or need no word of it. */
@@ -266,6 +312,7 @@ export class UnheardAnswers {
   }
 
   clear(): void {
+    for (const answer of this.#answers.values()) report(answer, ["settled"]);
     this.#answers.clear();
     this.#heard = [];
   }
@@ -283,10 +330,34 @@ export class UnheardAnswers {
   /** For a new connection of the same call, whose clock is another one and which has read nothing. */
   carried(): UnheardAnswers {
     const next = new UnheardAnswers();
-    for (const [id, answer] of this.#answers)
-      if (!answer.isPassing)
-        next.sent(`carried_${id}`, { ...answer, atMs: -Infinity, isLeftToHer: undefined });
+    for (const [id, answer] of this.#answers) {
+      if (answer.isPassing) continue;
+      next.sent(`carried_${id}`, { ...answer, atMs: -Infinity, isLeftToHer: undefined });
+      // What the old connection still hears about its own copy says nothing about the new one.
+      delete answer.onHeard;
+    }
     next.forgetNotes();
+    return next;
+  }
+
+  /**
+   * The same after a restart, from what was stored of them. One of which she was told counts as told
+   * of once, so that a daemon that restarts often does not make her repeat herself.
+   */
+  static restored(answers: readonly StoredAnswer[]): UnheardAnswers {
+    const next = new UnheardAnswers();
+    for (const [index, { states, turns, ...answer }] of answers.entries()) {
+      const isNoted = states.includes("noted");
+      next.sent(`stored_${index}`, {
+        ...answer,
+        atMs: -Infinity,
+        turns: states.includes("unsure") ? Infinity : turns,
+        reported: states.join(),
+        ...(states.includes("likely") && { isLikelyTold: true }),
+        ...(states.includes("unclear") && { isUnclear: true }),
+        ...(isNoted && { notes: 1, isRaised: true }),
+      });
+    }
     return next;
   }
 }
