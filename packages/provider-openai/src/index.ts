@@ -868,6 +868,8 @@ type WatchFact = {
   toSay?: () => string | undefined;
   /** About the connection it was told to. One that takes its place does not get it from here. */
   thisConnectionOnly?: boolean;
+  /** About what comes right after it, so it is over once that was given. It is not restated. */
+  isPassing?: boolean;
 };
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
@@ -1217,6 +1219,8 @@ type ActiveCall = {
   watchFacts: Map<string, WatchFact>;
   watchPending: Set<string>;
   watchTimer?: Timer;
+  /** She read them again after a compaction. That stays in force until another block replaces it. */
+  isWatchRestated?: true;
   /** Last time any transcript delta arrived, used to gate idle-beat nudges. */
   lastTranscriptAt: number;
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
@@ -3161,28 +3165,37 @@ export class OpenAiLiveGateway {
    * An earlier card can still matter for what she says of a later one. What does not fit is given by
    * its start or, if that does not fit either, counted, so that she knows that there is more. What
    * Overseer itself states, such as what came of a card, goes ahead of news from outside, and what is
-   * newer ahead of what is older.
+   * newer ahead of what is older. A passing one is over by then.
    */
   private restatedUpdates(call: ActiveCall): string {
     const prompts = openAiPrompts(call.locale);
-    const facts = [...call.watchFacts.values()].filter(({ standing }) => !standing);
-    if (!facts.length) return "";
+    const facts = [...call.watchFacts.values()].filter(
+      ({ standing, isPassing }) => !standing && !isPassing,
+    );
+    if (!facts.length && !call.isWatchRestated) return "";
+    call.isWatchRestated = true;
     const kept = new Map<WatchFact, string>();
     const write = () =>
       prompts.compactionUpdates(
         facts.flatMap((fact) => kept.get(fact) ?? []),
         facts.length - kept.size,
       );
-    const newestFirst = facts.toReversed();
-    for (const fact of [
-      ...newestFirst.filter(({ bare }) => bare),
-      ...newestFirst.filter(({ bare }) => !bare),
-    ])
-      for (const brief of [fact.brief, clip(fact.brief, 150, prompts.cutShort)]) {
-        kept.set(fact, brief);
-        if (byteLength(write()) <= MAX_APPEND_CHARS) break;
-        kept.delete(fact);
-      }
+    const fits = (fact: WatchFact, brief: string) => {
+      kept.set(fact, brief);
+      if (byteLength(write()) <= MAX_APPEND_CHARS) return true;
+      kept.delete(fact);
+      return false;
+    };
+    for (const isOwn of [true, false])
+      // Nothing older is given in place of one that does not fit at all.
+      facts
+        .filter(({ bare }) => Boolean(bare) === isOwn)
+        .toReversed()
+        .every((fact) => {
+          // On a line of its own, so that none can pass for another.
+          const brief = fact.brief.replace(/\s+/gu, " ");
+          return fits(fact, brief) || fits(fact, clip(brief, 150, prompts.cutShort));
+        });
     return write();
   }
 
@@ -7436,6 +7449,7 @@ export class OpenAiLiveGateway {
     bare?: boolean;
     toSay?: () => string | undefined;
     thisConnectionOnly?: boolean;
+    isPassing?: boolean;
   }): boolean {
     const live = this.calls.get(input.voiceSessionId);
     // Between two connections of a call, it is kept for the next one.
@@ -7456,6 +7470,7 @@ export class OpenAiLiveGateway {
       ...(input.bare && { bare: true }),
       ...(input.toSay && { toSay: input.toSay }),
       ...(input.thisConnectionOnly && { thisConnectionOnly: true }),
+      ...(input.isPassing && { isPassing: true }),
     });
     for (;;) {
       // What she still has to say is no history, so it takes no room there and is not pushed out.
