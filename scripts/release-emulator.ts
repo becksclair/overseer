@@ -133,9 +133,14 @@ export async function openEmulator(
     throw error instanceof Skipped ? error : new Skipped(`${serial} did not finish booting`);
   });
   // The store updates the WebView soon after boot, and Android then ends every app that shows one.
-  // An image without the store refuses this.
-  const stopUpdates = ["shell", "pm", "disable-user", "--user", "0", "com.android.vending"];
-  await emulator.adb(stopUpdates).catch(unlessSkipped(""));
+  const store = "com.android.vending";
+  try {
+    const installed = await emulator.adb(["shell", "pm", "list", "packages", store]);
+    if (installed.split(/\r?\n/).includes(`package:${store}`))
+      await emulator.adb(["shell", "pm", "disable-user", "--user", "0", store]);
+  } catch (error) {
+    throw error instanceof Skipped ? error : new Skipped(`${serial} kept its store on: ${error}`);
+  }
   return emulator;
 }
 
