@@ -9303,7 +9303,12 @@ export class OpenAiLiveGateway {
     const outputPrompts = prompts.functionOutput;
     const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
     const { sources = "unknown", request } = input;
-    const about = spoken(output.summary ?? output.message ?? output.prompt ?? output.reason);
+    const finishedParts = trimmed(output.finishedParts);
+    const about = spoken(
+      [output.summary ?? output.message ?? output.prompt ?? output.reason, finishedParts]
+        .filter(Boolean)
+        .join("\n\n"),
+    );
     let answer: UnheardAnswer | undefined;
     const deliverResult = (summary: string) => {
       // Live rejects appends over 500 tokens. A byte is a conservative token bound.
@@ -9401,9 +9406,12 @@ export class OpenAiLiveGateway {
       if (summary) told(summary);
     } else if (output.status === "failed") {
       this.endWork(call, id);
-      const failure = trimmed(output.message)
+      const reason = trimmed(output.message)
         ? outputPrompts.failedWithReason(trimmed(output.message))
         : outputPrompts.failedNoReason;
+      const failure = finishedParts
+        ? `${reason}\n\n${outputPrompts.finishedBefore(finishedParts)}`
+        : reason;
       deliverResult(spoken(failure));
       told(failure);
     } else if (output.status === "cancelled") {

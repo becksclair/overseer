@@ -507,9 +507,10 @@ type ActiveTask = TaskDispatch & {
   additionCount?: number;
   /** Counts everything sent to the operator, so a verdict on an older reply can be told apart. */
   round?: number;
-  /** Every reply the operator posted for it, in order; how many were already spoken. */
+  /** Every reply the operator posted for it, in order. */
   replies?: Reply[];
-  spokenReplies?: number;
+  /** Those of an attempt that failed. They are no part of the result, unless there comes none. */
+  failedReplies?: Reply[];
   /** Everything left for the voice, also by replies that are no part of the result. */
   voiceNotes?: Set<string>;
   /** Speaks the latest replies as a partial result if the work is still going on. */
@@ -588,11 +589,19 @@ const forSpeaking = (replies: readonly Reply[]) =>
     .filter(Boolean)
     .join("\n\n");
 
+/** The same, reply by reply. */
+const spokenWords = (replies: readonly Reply[]) =>
+  replies.map((reply) => forSpeaking([reply])).filter(Boolean);
+
 const voiceNotesOf = (task: ActiveTask) => [...(task.voiceNotes ?? [])].join("\n\n");
+
+/** The replies that the call was given, or is being given now. */
+const spokenReplies = new WeakSet<Reply>();
+const isSpoken = (reply: Reply) => spokenReplies.has(reply);
 
 /** The notes that replies already told to the call carried. */
 const notesTold = (task: ActiveTask) =>
-  task.replies?.slice(0, task.spokenReplies ?? 0).flatMap(({ forVoice }) => forVoice ?? []) ?? [];
+  task.replies?.filter(isSpoken).flatMap(({ forVoice }) => forVoice ?? []) ?? [];
 
 /**
  * The notes that nobody has been given: no reply already told to the call carried them, and the
@@ -754,7 +763,14 @@ const SEND_BACK = {
 } as const;
 type TerminalOutput =
   | { status: "completed"; summary?: string }
-  | { status: "failed"; code: string; message: string; retryable: boolean }
+  | {
+      status: "failed";
+      code: string;
+      message: string;
+      retryable: boolean;
+      /** What had come in before that and was not told yet. */
+      finishedParts?: string;
+    }
   | { status: "cancelled"; reason?: string };
 
 export type OperatorRuntimeOptions = Omit<
@@ -1823,24 +1839,28 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   let service: ReturnType<typeof createControlService>;
   const seenListeners: SeenListeners = new Set();
   /**
-   * For a task whose earlier parts were spoken as they came in, the replies not yet spoken. Kept
-   * until the call was given its end, which can be held back and handed over again.
+   * The replies of an ended task, if the call was given some as they came in or if the work failed.
+   * Kept until it was given the end, which can be held back and handed over again. Whether a reply
+   * was spoken is only asked then: one that is still on its way can be held back as well.
    */
-  const toldEarlier = new Map<string, Reply[]>();
+  const endedReplies = new Map<string, Reply[]>();
   const terminalOutputForVoice = (event: EventEnvelope, scenes?: VoiceScenes) => {
     if (scenes && event.type === "TaskCompleted") {
       const result = wholeReply(event.payload.summary, event.payload.forVoice);
       const summary = result && scenes.forSpeech(result);
       if (summary !== result) return { status: "completed", summary };
     }
-    const rest = event.taskId ? toldEarlier.get(event.taskId) : undefined;
-    if (rest === undefined || event.type !== "TaskCompleted")
-      return normalizedTerminalOutput(ledger, event);
-    return {
-      status: "completed",
-      summary: voiceSummary(ledger, event.sessionId, forSpeaking(rest)),
-      earlierPartsTold: true,
-    };
+    const output = normalizedTerminalOutput(ledger, event);
+    const replies = (event.taskId && endedReplies.get(event.taskId)) || [];
+    // A second attempt can have said the same again.
+    const told = spokenWords(replies.filter(isSpoken));
+    const rest = [...new Set(spokenWords(replies))]
+      .filter((one) => !told.includes(one))
+      .join("\n\n");
+    const summary = voiceSummary(ledger, event.sessionId, scenes?.forSpeech(rest) ?? rest);
+    if (output.status === "failed" && rest) return { ...output, finishedParts: summary };
+    if (output.status !== "completed" || !replies.some(isSpoken)) return output;
+    return { status: "completed", summary, earlierPartsTold: true };
   };
   // Android announces its logical call before the SDP POST. One intent per session
   // lets Hang Up fence delayed requests even before the provider sees the offer.
@@ -3844,7 +3864,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!event.taskId) return;
     // No call is given the rest any more. The note holds what was left for the voice, and the ledger
     // the whole result.
-    toldEarlier.delete(event.taskId);
+    endedReplies.delete(event.taskId);
     showResultNote(event);
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
     const binding = ledger.operatorGeneration(event.sessionId);
@@ -4008,7 +4028,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ledger.releaseDelegationCallback(...callback);
         return;
       }
-      toldEarlier.delete(claimed.taskId);
+      endedReplies.delete(claimed.taskId);
       if (kept) {
         // The owner has left that conversation. It is told nowhere, and holds nothing up.
         ledger.completeDelegationCallback(...callback);
@@ -4026,7 +4046,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       )
         openAi.offer = { id: delegation.commandId, instruction: offered };
     } catch (error) {
-      toldEarlier.delete(claimed.taskId);
+      endedReplies.delete(claimed.taskId);
       ledger.markDelegationCallbackIndeterminate(
         claimed.delegationId,
         claimed.sessionId,
@@ -9489,8 +9509,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       );
     clearTimeout(task.partialTimer);
     // Parts already spoken are not spoken again: the voice gets only the rest.
-    if (task.spokenReplies && task.replies)
-      toldEarlier.set(task.taskId, task.replies.slice(task.spokenReplies));
+    if (task.replies?.some(isSpoken)) endedReplies.set(task.taskId, task.replies);
     // Empty when the whole reply was for the voice.
     const payload = task.replyText ? { summary: task.replyText } : {};
     append(task, { ...base, type: "TaskCompleted", payload }, "completed");
@@ -9600,6 +9619,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   function failTask(task: ActiveTask, base: OperatorEventBase, reason: string) {
+    // The reason already says that a part was stopped.
+    const parts = [...(task.failedReplies ?? []), ...(task.replies ?? [])].filter(
+      ({ text }) => text !== task.stoppedPart,
+    );
+    if (parts.length && listeningCall(task)) endedReplies.set(task.taskId, parts);
     append(
       task,
       {
@@ -9645,10 +9669,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     clearTimeout(task.partialTimer);
     task.partialTimer = setTimeout(() => {
       if (!isActive(task) || task.finishing || !task.replies) return;
-      const before = task.spokenReplies;
-      const fresh = task.replies.slice(before ?? 0);
+      const fresh = task.replies.filter((reply) => !isSpoken(reply));
       if (fresh.length === 0) return;
-      const spoken = (task.spokenReplies = task.replies.length);
+      for (const reply of fresh) spokenReplies.add(reply);
+      const count = task.replies.length;
       // Replies that replaced one another until now are all parts of the result. A reply text
       // that holds more (recovered after a restart) already carries them.
       const all = task.replies
@@ -9660,19 +9684,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       task.accumulate = true;
       void tellVoice(task, { status: "partial", summary: forSpeaking(fresh) }).then((outcome) => {
         const isUntold = outcome === "held_back" || outcome === "failed";
-        if (!isUntold || task.spokenReplies !== spoken) return;
-        // Not spoken after all, so the end result still has to carry them.
-        task.spokenReplies = before;
-        // It ended while this was being sent, as if they had been spoken. If the call has yet to be
-        // told how, it is told these as well.
-        if (toldEarlier.has(task.taskId)) {
-          if (before) toldEarlier.set(task.taskId, task.replies!.slice(before));
-          else toldEarlier.delete(task.taskId);
-        }
+        if (!isUntold) return;
+        // Not spoken after all, so the end still has to carry them, also if it came meanwhile.
+        for (const reply of fresh) spokenReplies.delete(reply);
         if (!isActive(task) && !task.cancelledBy)
           showVoiceNote(
             task.sessionId,
-            `${task.commandId}:${spoken}`,
+            `${task.commandId}:${count}`,
             fresh
               .flatMap(({ forVoice }) =>
                 forVoice && !task.replyText?.includes(forVoice) ? [forVoice] : [],
@@ -9805,8 +9823,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // the request was answered, only the rest is tried again, and that reply stands.
     if (kind === "retry" && !task.askedForRest) {
       task.replyText = undefined;
+      task.failedReplies = task.replies;
       task.replies = undefined;
-      task.spokenReplies = undefined;
       task.voiceNotes = undefined;
       task.narration = undefined;
     }

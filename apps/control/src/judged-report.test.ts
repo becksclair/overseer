@@ -174,7 +174,7 @@ test.each([
     key,
     value,
   ) {
-    if (Array.isArray(value) && value[0]?.text === RESULT) left.add(this);
+    if (Array.isArray(value) && value.some((one) => one?.text === RESULT)) left.add(this);
     return set.call(this, key, value);
   });
   await using c = await call();
@@ -219,6 +219,36 @@ test("a failure that standby kept back is told once it is over", async () => {
   c.push("session.resumed");
   await until(() => c.callback() === "sent");
   expect(c.spoken().filter((text) => text.includes("The calendar is offline."))).toHaveLength(1);
+});
+
+test.each([
+  ["on the first attempt", false],
+  ["again on the second", true],
+])("a part %s that standby kept back is told with the failure", async (_when, isRepeated) => {
+  await using c = await call();
+  const first = "Two couriers come.";
+  operatorReply(c.operator, "first", first);
+  await c.isJudged();
+  c.decide(true);
+  await until(() => c.spoken().length === 1);
+  operatorReply(c.operator, "second", RESULT);
+  await c.isJudged();
+  operatorFail(c.operator, "failed", "The calendar is offline.");
+  await until(() => c.operator.actions.length === 2);
+  if (isRepeated) operatorReply(c.operator, "third", RESULT);
+  operatorFail(c.operator, "failed again", "The calendar is offline.");
+  await until(() => c.callback() === "sending");
+  c.push("session.paused");
+  c.decide();
+  await until(() => c.callback() === "eligible");
+  c.push("session.resumed");
+  await until(() => c.callback() === "sent");
+  expect(c.spoken()).toHaveLength(2);
+  const told = c.spoken()[1]!;
+  expect(told).toContain("The calendar is offline.");
+  expect(told.split(RESULT)).toHaveLength(2);
+  // What she was given before is not among it.
+  expect(told).not.toContain(first);
 });
 
 test("a question that standby kept back is asked once it is over", async () => {

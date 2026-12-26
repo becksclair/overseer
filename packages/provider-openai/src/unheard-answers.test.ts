@@ -1171,6 +1171,20 @@ test("a silence brings up what is sure and what is not with one cue", async () =
   expect([c.cues(), c.lastNotes()].map(({ length }) => length)).toEqual([1, 1]);
 });
 
+test("parts that had come in before a failure are followed with it until they are told", async () => {
+  const c = await call(() => "awaited");
+  await c.result("The shop is closed.", 1_000, {
+    output: { status: "failed", message: "The shop is closed.", finishedParts: TULIPS },
+  });
+  expect(c.contents("commentary")).toEqual([
+    `It failed, and it will not be tried again. The reason given: The shop is closed.\n\nBefore that, this much had come in, which you have not been given yet: ${TULIPS}`,
+  ]);
+  c.owner(2_000, 3_000, "So.");
+  await turnEnds();
+  expect(c.asked[0]!.results).toEqual([{ text: `The shop is closed.\n\n${TULIPS}` }]);
+  expect(c.notes()).toEqual([expect.stringContaining(TULIPS)]);
+});
+
 test("a silence without a verdict leaves it to the next one", async () => {
   let verdictNow: HeardVerdict | undefined;
   const c = await call(() => verdictNow);
