@@ -797,7 +797,8 @@ function findQuotes(
          CASE WHEN json_extract(e.envelope_json, '$.ingestionPolicy') = 'eligible'
            THEN json_extract(e.envelope_json, '$.payload.text') END AS text
        FROM session_events e JOIN operator_thread_bindings b ON b.voice_session_id = e.session_id
-       WHERE e.session_id = ? AND b.status = 'active' AND e.sequence > b.context_start_sequence
+       WHERE e.session_id = ? AND b.lane = 'work' AND b.status = 'active'
+         AND e.sequence > b.context_start_sequence
          AND e.event_id GLOB 'voice:*:user:*' AND e.event_type = 'UserTurnFinal'
          AND json_extract(e.envelope_json, '$.source') = 'openai'
        ORDER BY e.sequence DESC`,

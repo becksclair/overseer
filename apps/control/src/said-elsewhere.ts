@@ -1204,7 +1204,7 @@ export function requestsInThread(database: Database, sessionId: string, since = 
     .query<{ kind: string; taskId: string | null }, [string, string]>(`
       SELECT entry.kind, d.task_id AS taskId
       FROM brain_transcript_entries entry JOIN operator_thread_bindings b
-        ON b.voice_session_id = entry.voice_session_id AND b.status = 'active'
+        ON b.voice_session_id = entry.voice_session_id AND b.lane = 'work' AND b.status = 'active'
           AND b.thread_generation = entry.thread_generation
       LEFT JOIN json_each(CASE entry.kind WHEN 'message' THEN json_array(json(entry.payload))
         ELSE entry.payload -> '$.messages' END) arrived

@@ -14,6 +14,31 @@ import type { OperatorLane } from "@overseer/operator-contract";
  */
 export type ThreadOrigin = "session" | "reset" | "unlock" | "move" | "model" | "chat";
 
+/** Whether a thread continues the conversation of another one. A move had no record to continue. */
+export const GOES_ON = (thread: string) => `(${thread}.origin IN ('model', 'chat') IS 1)`;
+
+/**
+ * The generations of one conversation, from one Reset up to the next. A Reset ends the threads of
+ * both lanes, so they follow each other without a gap.
+ */
+export function generationsSinceReset(
+  database: Database,
+  sessionId: string,
+  generation: number,
+): { from: number; through: number } {
+  const row = database
+    .query<{ start: number | null; next: number | null }, [string, number]>(`
+      SELECT max(thread_generation) FILTER (WHERE thread_generation <= ?2) AS start,
+        min(thread_generation) FILTER (WHERE thread_generation > ?2) AS next
+      FROM operator_thread_bindings b WHERE voice_session_id = ?1 AND NOT ${GOES_ON("b")}
+    `)
+    .get(sessionId, generation);
+  return {
+    from: row?.start ?? generation,
+    through: row?.next ? row.next - 1 : Number.MAX_SAFE_INTEGER,
+  };
+}
+
 const hasColumn = (database: Database, table: string, column: string) =>
   database
     .query<{ name: string }, []>(`PRAGMA table_info(${table})`)
@@ -81,6 +106,9 @@ export type NextThread = {
   origin: ThreadOrigin;
   /** The generation it takes the place of, or began from. */
   predecessor?: number;
-  /** What the session recorded up to here is not part of its conversation. */
-  contextStartSequence: number;
+  /**
+   * What the session recorded up to here is not part of its conversation. All its threads have the
+   * same, since only a Reset or an unlock moves it. Unknown for one from before it was recorded.
+   */
+  contextStartSequence: number | null;
 };

@@ -182,12 +182,15 @@ export const NOTHING: Basis = {};
 const ENDINGS = "'TaskCompleted', 'TaskFailed', 'TaskCancelled'";
 /**
  * The threads that did these tasks, and the last record that each had by the end of one. The thread
- * that was active when a task was asked for did it. One from before a Reset had no part in it.
- * Without a record, or an end, everything that the thread has read counts.
+ * that was active in its lane when a task was asked for did it. One from before a Reset had no part
+ * in it. Without a record, or an end, everything that the thread has read counts.
  */
 const THREADS_OF_TASKS = `
-  WITH task (leg, asked, ended) AS (
+  WITH task (leg, lane, asked, ended) AS (
     SELECT w.value ->> 'sessionId',
+      coalesce((SELECT lane FROM task_dispatches
+        WHERE session_id = w.value ->> 'sessionId' AND task_id = w.value ->> 'taskId'
+        ORDER BY created_at DESC LIMIT 1), 'work'),
       coalesce(
         (SELECT created_at FROM delegations
           WHERE session_id = w.value ->> 'sessionId' AND task_id = w.value ->> 'taskId'),
@@ -200,7 +203,8 @@ const THREADS_OF_TASKS = `
     FROM json_each(?) w
   ), work (leg, generation, ended) AS (
     SELECT leg, (SELECT max(b.thread_generation) FROM operator_thread_bindings b
-      WHERE b.voice_session_id = leg AND b.created_at <= asked), ended FROM task
+      WHERE b.voice_session_id = leg AND b.lane = task.lane AND b.created_at <= asked), ended
+    FROM task
   )
   SELECT leg || '/' || generation AS thread, iif(ended IS NULL, NULL, coalesce((
     SELECT sequence FROM brain_transcript_entries

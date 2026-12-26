@@ -107,7 +107,7 @@ export function readFailedRequests(
         WHERE e.session_id = ?1 AND (e.event_type = 'TaskFailed' OR ${STOPPED("e")})
           AND e.sequence > max(
             coalesce((SELECT context_start_sequence FROM operator_thread_bindings
-              WHERE voice_session_id = ?1 AND status = 'active'), 0),
+              WHERE voice_session_id = ?1 AND lane = 'work' AND status = 'active'), 0),
             coalesce((SELECT answered.sequence
               FROM session_events answered INDEXED BY session_events_type
               WHERE answered.session_id = ?1 AND answered.event_type = 'TaskCompleted'

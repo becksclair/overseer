@@ -138,11 +138,11 @@ const stateOf = (column: string, states: Record<string, ContextPointerState>) =>
     .join(" ")} END`;
 
 /**
- * Legs with work whose pointer is missing or no longer says how the work stands. The database works
+ * Threads of legs with work whose pointer is missing or no longer says how the work stands. The database works
  * that out alone, so the cost of a start does not grow with the sessions that have nothing to do.
  */
 const LAGGING_LEGS = `
-  SELECT DISTINCT work.session_id FROM (
+  SELECT DISTINCT work.session_id AS sessionId, work.thread_generation AS threadGeneration FROM (
     SELECT voice_session_id AS session_id, thread_generation, 'subagent' AS kind,
       agent_id AS ref_id, ${stateOf("status", agentStates)} AS state, updated_at AS changed_at
     FROM brain_subagents WHERE agent_type = 'general' AND plugins_json = '[]'
@@ -169,16 +169,14 @@ const LAGGING_LEGS = `
  */
 export function refreshOpenPointers(ledger: Ledger) {
   if (!ledger.conversation.id) return;
-  const legs = ledger.database.query<{ session_id: string }, []>(LAGGING_LEGS).all();
-  if (legs.length === 0) return;
+  const threads = ledger.database
+    .query<{ sessionId: string; threadGeneration: number }, []>(LAGGING_LEGS)
+    .all();
+  if (threads.length === 0) return;
   // The first start after an update can find thousands of them. One commit writes them all.
   inOneTransaction(ledger.database, () => {
-    for (const { session_id: sessionId } of legs)
-      refreshScopedPointers(
-        ledger,
-        sessionId,
-        ledger.operatorGeneration(sessionId)!.threadGeneration,
-      );
+    for (const { sessionId, threadGeneration } of threads)
+      refreshScopedPointers(ledger, sessionId, threadGeneration);
   });
 }
 
@@ -193,7 +191,7 @@ export function brainPointerIndex(
     reset: () => tracker.reset(threadId),
     consume() {
       const { voiceSessionId: id, threadGeneration } = parseThreadId(threadId);
-      if (!allowed(id) || ledger.operatorGeneration(id)?.threadGeneration !== threadGeneration) {
+      if (!allowed(id) || !ledger.isCurrentGeneration(id, threadGeneration)) {
         tracker.reset(threadId);
         return;
       }

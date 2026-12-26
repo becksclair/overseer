@@ -62,10 +62,9 @@ export function startLedgerCapture(
     database: ledger.database,
     feed: ledger.brainTranscripts,
     hindsight,
-    isCurrent: ({ sessionId, threadGeneration }) => {
-      const generation = ledger.operatorGeneration(sessionId);
-      return generation?.driver === "brain" && generation.threadGeneration === threadGeneration;
-    },
+    isCurrent: ({ sessionId, threadGeneration }) =>
+      ledger.isCurrentGeneration(sessionId, threadGeneration) &&
+      ledger.operatorGenerationDriver(sessionId, threadGeneration) === "brain",
     // The phone line is no leg, and a session that a phone call used is none any more: others can be
     // on it, even once the owner is known there.
     speech: { openCall, maySave: ({ sessionId }) => ledger.conversation.has(sessionId) },

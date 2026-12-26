@@ -3,7 +3,13 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readBtwContextSnapshot } from "./btw-mode.ts";
+import { HindsightSpeech } from "./hindsight-live.ts";
+import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
+import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
+import { isWithheldFromMemory } from "./private-memory.ts";
+import { HEARD, SecretStretches, type StretchedLeg } from "./secret-stretches.ts";
 
 const directories: string[] = [];
 const ledgers: Ledger[] = [];
@@ -37,9 +43,23 @@ function steer(epoch: number, id: string, sessionId = "mac") {
   };
 }
 
+const ended = (id: string) => ({
+  eventId: `ended-${id}`,
+  source: "operator" as const,
+  ingestionPolicy: "eligible" as const,
+  type: "TaskCompleted" as const,
+  payload: { summary: "Done" },
+});
+
 /** A task that waits outside the slot of its lane. */
 const hold = (ledger: Ledger, task: ReturnType<typeof steer>) =>
   ledger.commitCommand(task, () => [], undefined, undefined, undefined, { queued: true });
+
+/** A task that takes the slot of a lane, and the thread that is to do it. */
+function begin(ledger: Ledger, task: ReturnType<typeof steer>, lane: "chat" | "work") {
+  ledger.commitCommand(task, () => [], undefined, undefined, undefined, { lane });
+  return ledger.operatorGeneration(task.sessionId, lane)!.threadGeneration;
+}
 
 const reset = (epoch: number, id: string, generation: number) => ({
   ...steer(epoch, id),
@@ -210,3 +230,154 @@ test("lanes settle on their own, and no number of a thread is used twice", () =>
   });
   expect(threads(ledger).at(-1)).toMatchObject({ lane: "work", origin: "reset", predecessor: 1 });
 });
+
+test("the chat begins with its first request, and again after a Reset, which ends both threads", () => {
+  const ledger = open(databasePath());
+  const epoch = ledger.startSessionConnection("mac", "openai", "desktop");
+  begin(ledger, steer(epoch, "job"), "work");
+  ledger.appendTaskEvent("job", ended("job"), "completed");
+  expect(ledger.operatorGeneration("mac", "chat")).toBeUndefined();
+  // What was before its first request counts too.
+  expect(begin(ledger, steer(epoch, "one"), "chat")).toBe(2);
+  expect(ledger.taskDispatchForCommand("one")).toMatchObject({ lane: "chat", state: "pending" });
+  ledger.appendTaskEvent("one", ended("one"), "completed");
+  expect(begin(ledger, steer(epoch, "two"), "chat")).toBe(2);
+  expect(() => ledger.commitSessionReset(reset(epoch, "early", 1))).toThrow("outstanding");
+  ledger.appendTaskEvent("two", ended("two"), "completed");
+
+  ledger.commitSessionReset(reset(epoch, "reset", 1));
+  expect(ledger.operatorGeneration("mac", "chat")).toBeUndefined();
+  expect(begin(ledger, steer(epoch, "three"), "chat")).toBe(4);
+  expect(
+    ledger.database
+      .query(`
+        SELECT thread_generation AS generation, lane, origin, predecessor, status,
+          context_start_sequence AS start
+        FROM operator_thread_bindings ORDER BY thread_generation
+      `)
+      .all(),
+  ).toEqual([
+    {
+      generation: 1,
+      lane: "work",
+      origin: "session",
+      predecessor: null,
+      status: "superseded",
+      start: 0,
+    },
+    { generation: 2, lane: "chat", origin: "chat", predecessor: 1, status: "superseded", start: 0 },
+    { generation: 3, lane: "work", origin: "reset", predecessor: 1, status: "active", start: 3 },
+    { generation: 4, lane: "chat", origin: "chat", predecessor: 3, status: "active", start: 3 },
+  ]);
+});
+
+test("a held task waits for its own lane alone", () => {
+  const ledger = open(databasePath());
+  const epoch = ledger.startSessionConnection("mac", "openai", "desktop");
+  begin(ledger, steer(epoch, "job"), "work");
+  for (const lane of ["work", "chat"] as const)
+    ledger.commitCommand(steer(epoch, lane), () => [], undefined, undefined, undefined, {
+      queued: true,
+      lane,
+    });
+  expect(ledger.claimTaskDispatch("work")).toBeNull();
+  expect(ledger.claimTaskDispatch("chat")).toMatchObject({ lane: "chat", state: "dispatching" });
+});
+
+test("a session is still known by its thread for work, and stays one session", () => {
+  const ledger = open(databasePath());
+  const epoch = ledger.startSessionConnection("mac", "openai", "desktop");
+  const state = () => ({
+    page: ledger
+      .sessionCatalogPage(undefined, {})
+      .sessions.map(({ sessionId, threadGeneration, contextEpoch, hasOutstandingWork }) => [
+        sessionId,
+        threadGeneration,
+        contextEpoch,
+        hasOutstandingWork,
+      ]),
+    one: ledger.sessionCatalogSession(undefined, "mac")?.threadGeneration,
+    thread: ledger.contextPointers.threadOf("mac"),
+    typed: readBtwContextSnapshot(ledger.database, "mac").length,
+    speech: new HindsightSpeech(new HindsightReceipts(ledger.database)).pending(),
+  });
+  ledger.appendEvent("mac", epoch, {
+    eventId: "voice:call:user:1",
+    source: "openai",
+    ingestionPolicy: "eligible",
+    type: "UserTurnFinal",
+    payload: { turnId: "1", text: "Where is the boathouse?" },
+  });
+  const before = state();
+  expect(before).toMatchObject({
+    page: [["mac", 1, 1, false]],
+    one: 1,
+    thread: "mac/1",
+    typed: 1,
+    speech: [{ sessionId: "mac", threadGeneration: 1 }],
+  });
+
+  begin(ledger, steer(epoch, "typed"), "chat");
+  ledger.appendTaskEvent("typed", ended("typed"), "completed");
+  expect(state()).toEqual(before);
+});
+
+test("a chat that settles keeps its session from being reset, and no other", () => {
+  const ledger = open(databasePath());
+  const epoch = ledger.startSessionConnection("mac", "openai", "desktop");
+  ledger.startSessionConnection("other", "openai", "desktop");
+  const busy = () =>
+    ledger
+      .sessionCatalogPage(undefined, {})
+      .sessions.filter((session) => session.hasOutstandingWork)
+      .map((session) => session.sessionId);
+  ledger.setOperatorSettling("mac", "chat");
+  expect(busy()).toEqual(["mac"]);
+  expect(ledger.sessionCatalogStatus(undefined).deleteAllBlockers).toEqual(["outstanding_work"]);
+  expect(() => ledger.commitSessionReset(reset(epoch, "early", 1))).toThrow("settling");
+  ledger.setOperatorSettling("other");
+  expect(busy().toSorted()).toEqual(["mac", "other"]);
+  ledger.setOperatorSettling(undefined, "chat");
+  expect(busy()).toEqual(["other"]);
+  ledger.commitSessionReset(reset(epoch, "reset", 1));
+});
+
+test.each(["work", "chat"] as const)(
+  "a secret that the thread for %s opened keeps out both until a Reset",
+  (lane) => {
+    const ledger = open(databasePath());
+    const epoch = ledger.startSessionConnection("mac", "openai", "desktop");
+    const generations = {
+      work: 1,
+      chat: begin(ledger, steer(epoch, "typed"), "chat"),
+    };
+    ledger.appendTaskEvent("typed", ended("typed"), "completed");
+    const through = ledger.sessionEventSequence("mac");
+    ledger.database
+      .query(`
+        INSERT INTO brain_transcript_entries
+          (voice_session_id, thread_generation, sequence, kind, payload, committed_at)
+        VALUES ('mac', ?, 1, 'message', ?, '2026-07-27T10:00:00.000Z')
+      `)
+      .run(
+        generations[lane],
+        JSON.stringify({
+          message: { content: [{ type: "toolCall", name: OP_RESOLVE_SECRET_TOOL_NAME }] },
+        }),
+      );
+    ledger.commitSessionReset(reset(epoch, "reset", 1));
+    const after = [3, begin(ledger, steer(epoch, "later"), "chat")];
+
+    const withheld = (threadGeneration: number) =>
+      isWithheldFromMemory(ledger, { sessionId: "mac", threadGeneration });
+    expect([generations.work, generations.chat].map(withheld)).toEqual([true, true]);
+    expect(after.map(withheld)).toEqual([false, false]);
+
+    const { heard } = ledger.database
+      .query<Pick<StretchedLeg, "heard">, []>(`SELECT ${HEARD("'mac'")}`)
+      .get()!;
+    expect(
+      new SecretStretches(ledger.database).of({ sessionId: "mac", withheld: 0, cleared: 0, heard }),
+    ).toEqual([expect.objectContaining({ after: 0, through })]);
+  },
+);
