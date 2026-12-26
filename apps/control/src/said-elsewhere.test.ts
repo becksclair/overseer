@@ -26,6 +26,7 @@ import {
   readSaidElsewhere,
   readTypedElsewhere,
   SAID_BYTES,
+  type SaidReader,
 } from "./said-elsewhere.ts";
 import { clearTurn, recordSources } from "./source-labels.ts";
 
@@ -118,7 +119,7 @@ const record = (sessionId: string, kind: string, payload: object) =>
 const long = (words: string, size: number) => words + " ".padEnd(size - words.length, "la ");
 
 /** The thread of a session, which keeps what is recorded with each of its prompts. */
-const threadOf = (sessionId: string, options: { withoutOwnCalls?: boolean } = {}) => {
+const threadOf = (sessionId: string, options: Partial<SaidReader> = {}) => {
   const marks: unknown[] = [];
   const read = () =>
     readSaidElsewhere(
@@ -333,6 +334,33 @@ describe("words of the owner that are not shown leave a sign", () => {
     record(MAC, "compaction", {});
     expect(mac.read()!.text).toContain(`15:01 Owner: ${text} ${SIGN}`);
   });
+
+  test.each([{}, { withoutOwnCalls: true }])(
+    "and not again with a request that said so itself: %p",
+    (reader) => {
+      connect(MAC, "own");
+      const mac = threadOf(MAC);
+      exchange(MAC, "The paint is in locker lilac.", "Lilac, noted.");
+      const turnId = sayHidden(MAC, "own", "No, it is in locker nine.");
+      limitCall(ledger.database, MAC, "own", { turnId });
+      const { sequence } = ledger.database
+        .query<{ sequence: number }, [string]>(
+          "SELECT sequence FROM session_events WHERE event_id = ?",
+        )
+        .get(turnId)!;
+      mac.marks.push(threadOf(MAC, { ...reader, signed: [sequence] }).read()!.told);
+      expect(mac.lines()).toEqual([]);
+
+      // Once they may be told, they are.
+      clearTurn(ledger.database, MAC, "own", turnId);
+      ledger.setEventIngestionPolicy(turnId, "eligible");
+      recordSources(ledger.database, MAC, turnId, []);
+      expect(mac.lines()).toEqual([
+        "[Call on the computer, Fri, 20 Nov 2026]",
+        "15:00 Owner: No, it is in locker nine.",
+      ]);
+    },
+  );
 });
 
 describe("what is not shared is not told", () => {

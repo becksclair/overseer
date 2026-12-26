@@ -611,6 +611,8 @@ export type SaidReader = {
   threadId: string;
   /** Leaves out the calls of the session itself, as while one is up and says what is in it. */
   withoutOwnCalls?: boolean;
+  /** Words that are not shown, of which the request already says that they followed it. */
+  signed?: readonly number[] | undefined;
   timeZone?: string | undefined;
 };
 
@@ -622,7 +624,7 @@ export type SaidReader = {
  */
 export function readSaidElsewhere(
   database: Database,
-  { sessionId: readerId, threadId, withoutOwnCalls = false, timeZone }: SaidReader,
+  { sessionId: readerId, threadId, withoutOwnCalls = false, signed = [], timeZone }: SaidReader,
   told: readonly unknown[],
 ): LateBackground | undefined {
   const conversationId = conversationOf(database, readerId);
@@ -636,7 +638,16 @@ export function readSaidElsewhere(
   for (const leg of readLegs(database, conversationId)) {
     const { sessionId } = leg;
     const isOwn = sessionId === readerId;
-    if (withoutOwnCalls && isOwn) continue;
+    // Noted even if nothing is told, or the next request would bring this one again for them.
+    if (isOwn && signed.length > 0) isIdle = false;
+    if (withoutOwnCalls && isOwn) {
+      if (signed.length > 0)
+        said[sessionId] = {
+          spans: signed.map((sequence) => [sequence - 1, sequence]),
+          open: [...signed],
+        };
+      continue;
+    }
     const { spans: known = [], open = new Set<number>() } = heard.get(sessionId) ?? {};
     const gaps = gapsBetween(known, leg);
     const watched = sortWatched(

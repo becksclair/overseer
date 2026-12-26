@@ -2198,7 +2198,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     !task.transcriptTail &&
     !ledger.delegationForTask(task.sessionId, task.taskId);
   /** For a request that the owner typed: what was said on other devices and on calls meanwhile. */
-  const saidElsewhere = ({ sessionId, taskId: asked }: TaskDispatch) => {
+  const saidElsewhere = (
+    { sessionId, taskId: asked }: TaskDispatch,
+    signed: readonly number[] | undefined,
+  ) => {
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!generation || ledger.delegationForTask(sessionId, asked) || !canPeekContext(sessionId))
       return;
@@ -2211,6 +2214,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             threadId: `${sessionId}/${generation}`,
             // The request brings what is said on a call that is up here.
             withoutOwnCalls: liveCallId(sessionId) !== undefined,
+            signed,
             timeZone: options.ownerClock?.timeZone,
           },
           told,
@@ -5544,7 +5548,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               : undefined;
           const isTold =
             driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup;
-          const hostNote = [pluginDeltaCue, isTold && waitOf(claimed)].filter(Boolean).join("\n\n");
+          const wait = isTold ? waitOf(claimed) : undefined;
+          const hostNote = [pluginDeltaCue, wait?.text].filter(Boolean).join("\n\n");
           const cued =
             hostNote && baseAction.kind === "prompt" ? { ...baseAction, hostNote } : baseAction;
           // Outside `background`, whose presence also decides how the task is prepared above.
@@ -5553,7 +5558,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             driverOf(operator.target) === "brain" && foregroundTools && !lookup
               ? () => (news = newsForOperator(claimed.sessionId, currentTrustTier === "owner"))
               : undefined;
-          const readSaid = isTold ? saidElsewhere(claimed) : undefined;
+          const readSaid = isTold ? saidElsewhere(claimed, wait?.hidden) : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
               ? inline

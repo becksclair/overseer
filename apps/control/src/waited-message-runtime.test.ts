@@ -165,6 +165,22 @@ const sayHidden = (ledger: Ledger, session: string) => {
   });
 };
 
+test("a request that was sent with the sign for hidden words is not brought again for them", async () => {
+  const { owner, start, leave, answered, newest, ledger } = await busy();
+  const mac = await owner("mac");
+  const finish = await start(mac, "mac", "first");
+  await leave(mac, "second", "No, the other one");
+  sayHidden(ledger, "mac");
+  finish();
+  await answered("mac", 2);
+  expect(newest(1)).toContain(`${WAITED}. When they wrote it, your last reply here`);
+  expect(newest(1)).toContain(LATER_WORDS_NOT_SHOWN);
+
+  await mac.say("third", "Thank you", [], []);
+  expect(newest(2)).not.toContain("No, the other one");
+  expect(newest(2)).not.toContain(LATER_WORDS_NOT_SHOWN);
+});
+
 test("a request that failed before it was sent is brought whole, as the thread never had it", async () => {
   const { work, owner, newest, ledger, keyFile, state } = await busy();
   const mac = await owner("mac");

@@ -35,7 +35,7 @@ const type = () => {
       ledger.database,
       { sessionId: MAC, taskId, createdAt },
       { withElsewhere: true, timeZone: "Europe/Madrid" },
-    );
+    )?.text;
 };
 const sayHidden = () =>
   append(ledger, MAC, {

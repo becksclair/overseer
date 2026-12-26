@@ -5,7 +5,7 @@ import type { TaskDispatch } from "./ledger.ts";
 import { EVENT_TASK, HISTORY_EVENT_TYPES } from "./main-conversation.ts";
 import { clockIn, conversationOf, isShared } from "./said-elsewhere.ts";
 import { callOf, LATER_WORDS_NOT_SHOWN } from "./source-labels.ts";
-import { ownerTurnsBeforeHidden, voiceStarts } from "./spoken-order.ts";
+import { shownTurns, voiceStarts } from "./spoken-order.ts";
 
 /** The requests that this thread answered after this one was made. */
 const answeredHere = (database: Database, sessionId: string, asked: number) => {
@@ -47,7 +47,6 @@ function countElsewhere(
         AND ${isShared(database)}
     `)
     .all(since, conversationId);
-  if (replies.length === 0) return 0;
 
   const askedOn = database.query<{ leg: string }, [string, string]>(
     "SELECT provider_session_id AS leg FROM delegations WHERE session_id = ? AND task_id = ?",
@@ -80,29 +79,41 @@ function countElsewhere(
     if (spokenOn === undefined) call.written.add(task!);
     else call.spoken += 1;
   }
-  return [...calls.values()].reduce(
+  const onCalls = [...calls.values()].reduce(
     (count, { isHere, spoken, written }) =>
       count + (isHere ? Math.max(0, spoken - written.size) : Math.max(spoken, written.size)),
-    typed.size,
+    0,
   );
+  return typed.size + onCalls;
 }
 
-const last = (count: number) => (count === 1 ? "last reply" : `last ${count} replies`);
+/** The owner's words that no model is shown and that followed this request before other words did. */
+function hiddenAfterTurn(database: Database, sessionId: string, asked: { sequence: number }) {
+  const cleared = readCleared(database, sessionId);
+  for (const { sequence, hiddenAfter } of shownTurns(database, sessionId, {
+    cleared,
+    withTyped: true,
+  }))
+    if (sequence === asked.sequence) return hiddenAfter;
+  return [];
+}
+
+const last = (count: number) => (count === 1 ? "your last reply" : `your last ${count} replies`);
 
 /**
  * For a message that the owner typed and that had to wait: when they wrote it, and which replies
  * came only after that. The thread reads it behind those replies, as if it were an answer to them.
  * It also says if words that are not shown followed the message. Undefined if there was neither.
- * Everything is in the ledger, so a restart changes nothing.
+ * `hidden` names those words. Everything is in the ledger, so a restart changes nothing.
  */
 export function describeWait(
   database: Database,
   { sessionId, taskId, createdAt }: Pick<TaskDispatch, "sessionId" | "taskId" | "createdAt">,
   { withElsewhere, timeZone }: { withElsewhere: boolean; timeZone: string | undefined },
-): string | undefined {
+): { text: string; hidden: readonly number[] } | undefined {
   const asked = database
-    .query<{ sequence: number; eventId: string }, [string, string]>(`
-      SELECT sequence, event_id AS eventId FROM session_events e
+    .query<{ sequence: number }, [string, string]>(`
+      SELECT sequence FROM session_events e
         INDEXED BY session_events_task_projection
       WHERE session_id = ? AND event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?
       ORDER BY sequence LIMIT 1
@@ -112,22 +123,19 @@ export function describeWait(
   const answered = answeredHere(database, sessionId, asked.sequence);
   const here = answered.size;
   const elsewhere = withElsewhere ? countElsewhere(database, sessionId, createdAt, answered) : 0;
-  const isFollowed =
-    ownerTurnsBeforeHidden(database, sessionId, [asked.eventId], {
-      cleared: readCleared(database, sessionId),
-      withTyped: true,
-    }).size > 0;
+  const hidden = hiddenAfterTurn(database, sessionId, asked);
   const count = here + elsewhere;
-  if (count === 0 && !isFollowed) return;
+  if (count === 0 && hidden.length === 0) return;
   const replies = [
-    here > 0 && `your ${last(here)} here`,
-    elsewhere > 0 && `your ${last(elsewhere)} on a call or another device`,
+    here > 0 && `${last(here)} here`,
+    elsewhere > 0 && `${last(elsewhere)} on a call or another device`,
   ];
   const clock = clockIn(timeZone);
   const missing = `When they wrote it, ${replies.filter(Boolean).join(" and ")} ${count === 1 ? "was" : "were"} not finished yet.`;
-  return [
+  const text = [
     `The owner wrote this message on ${clock.day(createdAt)} at ${clock.time(createdAt)} (${clock.zone}), and it waited until now.`,
     ...(count > 0 ? [missing] : []),
-    ...(isFollowed ? [LATER_WORDS_NOT_SHOWN] : []),
+    ...(hidden.length > 0 ? [LATER_WORDS_NOT_SHOWN] : []),
   ].join(" ");
+  return { text, hidden };
 }
