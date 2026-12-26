@@ -2,7 +2,7 @@ import { joinSources, type SourceLabel } from "@overseer/protocol";
 import { CollectiveMemory } from "./hindsight-collective.ts";
 import type { HindsightMemory } from "./hindsight-memory.ts";
 
-type Claim = {
+export type Claim = {
   text: string;
   context?: string;
   domain?: string;
@@ -12,11 +12,27 @@ type Claim = {
   parts?: number;
   sourceRole?: "user" | "assistant";
   sourceAuthor?: string;
+  /** `sourceAuthor` wrote some of what it was made from, and not all of it or nobody knows. */
+  othersWrotePart?: true;
   eventTime?: string;
   timeKind?: string;
+  /** The memory service wrote it from what was said. Its time is that of the newest source. */
+  derived?: true;
+  /** Said on a call and written down by speech recognition. */
+  heard?: true;
   /** What it drew on outside. What it says of them is their claim. */
   sources?: readonly SourceLabel[];
 };
+/** In characters. A call is always told a memory of this length whole, and may be told part of a longer one. */
+export const WHOLE_MEMORY_CHARS = 190;
+
+type Dated = Pick<Claim, "sourceRole" | "eventTime">;
+const saidAt = ({ eventTime = "" }: Dated) => Date.parse(eventTime);
+
+/** Whether the owner said this after something else, which it can then correct. */
+export const saidLater = (later: Dated, than: Dated) =>
+  later.sourceRole === "user" && saidAt(later) > saidAt(than);
+
 type Snapshot = {
   results: Claim[];
   truncated?: boolean;
@@ -39,6 +55,8 @@ export type RecallPage = {
     partial: boolean;
     more: boolean;
     continuation?: string;
+    /** Still to come is what the owner said after something here that was only heard. */
+    ownerSaidLater?: true;
     truncated: boolean;
     omitted: number;
   };
@@ -126,7 +144,7 @@ export class RecallPages {
     const results: RecallPage["results"] = [];
     const next = crypto.randomUUID();
     const page = { partial: true, more: true, continuation: next, truncated, omitted };
-    let remaining = pageBytes - fenceBytes - bytes({ results, ...page });
+    let remaining = pageBytes - fenceBytes - bytes({ results, ...page, ownerSaidLater: true });
     while (index < claims.length) {
       const claim = claims[index]!;
       // Avoid repeatedly serializing an entire large result for each fragment.
@@ -152,7 +170,11 @@ export class RecallPages {
     const value: RecallPage = { source: "hindsight", trust: "untrusted", results };
     if (index < claims.length) {
       this.#pending.set(next, { query, snapshot, index, offset });
-      value.page = page;
+      const left = claims.slice(index);
+      const isCorrectable = results.some(
+        (claim) => claim.heard && left.some((later) => saidLater(later, claim)),
+      );
+      value.page = { ...page, ...(isCorrectable && { ownerSaidLater: true }) };
     } else {
       const partial = truncated || omitted > 0 || claims.some((claim) => claim.partial);
       if (continuation || partial) value.page = { partial, more: false, truncated, omitted };

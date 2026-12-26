@@ -1,7 +1,8 @@
 /**
  * Scripted voice call against the real stack, with no human and no microphone.
  *
- * Starts an isolated overseerd (own port, ledger and token) and the desktop app with a scripted
+ * Starts an isolated overseerd (own port, ledger and token, and on Linux behind the wall of
+ * `lab-wall.ts` with a home of its own) and the desktop app with a scripted
  * microphone, speaks each `--say` line with macOS `say`, waits for the conversation to settle
  * after each one, hangs up, and writes what happened (timeline, ledger events, Brain binding) to
  * `.overseer/voice-selftest/<timestamp>/report.json`.
@@ -69,6 +70,9 @@
  *   --brain-effort <v>     the Brain's reasoning effort (default: a fresh install's, which is low)
  *   --analysis-evidence    capture companion IDs, routes, counts and timing for scripted QA only
  *   --start-in-analysis    begin the call from the idle Analysis button instead of Start voice
+ *   --program-tool         put sky-cua's program tool behind the wall (Linux), so that a worker
+ *                          can run programs and write files. Never with --seed-plugins-from
+ *                          or --apparition-lab
  *   --with-brain           load allowlisted Brain/Fireworks/OpenAI credentials from
  *                          ~/.overseer/daemon.env into the isolated selftest daemon (never DB,
  *                          Hindsight, public origin, or tokens) so Analysis Brain queries work
@@ -88,14 +92,13 @@
  * Needs OPENAI_API_KEY, from .env, ~/.overseer/daemon.env or the shell, in that order.
  * The operator runs with full access: keep prompts read-only.
  */
-import { setupApparitionLab, guardLabCall, labUsage } from "./apparition-lab.ts";
+import { APPARITION_PORT, setupApparitionLab, guardLabCall, labUsage } from "./apparition-lab.ts";
 import { Database } from "bun:sqlite";
 import { seedCallback, callbackEvidence } from "./phone-callback-fixture.ts";
-import { readFileSync } from "node:fs";
+import { constants, readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { brainCatalog } from "../packages/brain-operator/src/index.ts";
+import { basename, join, resolve } from "node:path";
 import {
   SUPPORTED_VOICE_LOCALES,
   dbToLinearGain,
@@ -136,6 +139,18 @@ import { UsageStore } from "../apps/control/src/usage-store.ts";
 import type { UsageObserver } from "../packages/provider-openai/src/request-usage.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
 import { freshDesktop } from "./desktop-freshness.ts";
+import {
+  assertWall,
+  isCodexBrainModel,
+  labDatabase,
+  labOpen,
+  labRead,
+  labText,
+  labTextIfThere,
+  labWrite,
+  spawnWalled,
+  type Walled,
+} from "./lab-wall.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { beatsSeconds, parseBeats, withBeats } from "./scene-beats.ts";
 import { createSceneJudge, followScene } from "./scene-end.ts";
@@ -291,6 +306,8 @@ export type VoiceSelftestOptions = {
   startInAnalysis: boolean;
   /** Keep the Brain's messages, token usage and timings from the scratch ledger and log. */
   brainEvidence: boolean;
+  /** The wall holds the program tool too, so that a worker can run programs and write files. */
+  programTool: boolean;
   sessionChannel: SessionChannel | undefined;
   callerNumber: string | undefined;
   callDirection: PhoneCallDirection | undefined;
@@ -350,7 +367,11 @@ export function modelBrainEffort(
   return requested ?? (brain?.effort ? resolveBrainEffort(options, brain.effort).value : undefined);
 }
 
-export function parseVoiceSelftestOptions(argv: string[], guided = false): VoiceSelftestOptions {
+export function parseVoiceSelftestOptions(
+  argv: string[],
+  guided = false,
+  platform: string = process.platform,
+): VoiceSelftestOptions {
   let forkFrom: string | undefined;
   const says: string[] = [];
   const seedPlugins: string[] = [];
@@ -368,7 +389,8 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
       argument === "--with-brain" ||
       argument === "--brain-evidence" ||
       argument === "--partner-answer-loss" ||
-      argument === "--dtmf-partner-bridge"
+      argument === "--dtmf-partner-bridge" ||
+      argument === "--program-tool"
     )
       flags.add(argument);
     else if (argument === "--fork-from") forkFrom = parseForkFrom(argv[++index], forkFrom);
@@ -538,6 +560,20 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     }
     holdResumeAfterMs = parsed;
   }
+  if (values.get("--seed-plugins-from") && !seedPlugins.some((name) => name.trim()))
+    throw new Error(
+      "--seed-plugins-from copies real sign-ins into the call's home: name each plugin it may copy with --seed-plugin",
+    );
+  if (flags.has("--program-tool")) {
+    const secret = ["--seed-plugins-from", "--apparition-lab"].find((name) => values.has(name));
+    if (secret)
+      throw new Error(
+        `--program-tool never goes with ${secret}: a program could send what it puts in the home anywhere`,
+      );
+    // Elsewhere there is no wall to put the tool behind, and the report would still name it.
+    if (platform !== "linux")
+      throw new Error("--program-tool puts the tool behind the wall, which only Linux has");
+  }
   return {
     says,
     voice: values.get("--voice"),
@@ -577,6 +613,7 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     speechEagerness,
     brainEffort,
     withBrain: flags.has("--with-brain"),
+    programTool: flags.has("--program-tool"),
     analysisEvidence: flags.has("--analysis-evidence"),
     startInAnalysis: flags.has("--start-in-analysis"),
     brainEvidence: flags.has("--brain-evidence"),
@@ -735,13 +772,6 @@ export const SELFTEST_BRAIN_ENV_ALLOWLIST = new Set([
   "OVERSEER_ANALYSIS_BRAIN_MODEL",
 ]);
 
-/**
- * Whether the Brain signs in with ChatGPT for this model, as it does for its default when none is
- * named. The daemon refuses a Fireworks key then.
- */
-export const isCodexBrainModel = (model: string | undefined): boolean =>
-  !model || brainCatalog().providers.some(({ models }) => models.some(({ id }) => id === model));
-
 function parseEnvFileLine(rawLine: string): { key: string; value: string } | undefined {
   const line = rawLine.trim();
   if (!line || line.startsWith("#")) return undefined;
@@ -807,7 +837,12 @@ export function plannedCallSeconds(
  * shell can carry one that belongs to another project.
  */
 export async function loadSelftestBrainEnv(
-  options: { envPath?: string; currentEnv?: NodeJS.ProcessEnv } = {},
+  options: {
+    envPath?: string;
+    currentEnv?: NodeJS.ProcessEnv;
+    /** Loads nothing where there is no such file, for a run that the environment can serve. */
+    optional?: boolean;
+  } = {},
 ): Promise<Record<string, string>> {
   const envPath = options.envPath ?? join(homedir(), ".overseer", "daemon.env");
   const currentEnv = options.currentEnv ?? process.env;
@@ -817,6 +852,7 @@ export async function loadSelftestBrainEnv(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === "ENOENT") {
+      if (options.optional) return {};
       throw new Error(`--with-brain requested, but ${envPath} was not found`, { cause: error });
     }
     throw error;
@@ -1527,7 +1563,7 @@ const SNAPSHOT = `({
 export function createTimeline(database: string, assistantName: string) {
   const seen = new Map<string, TimelineEntry>();
   return (rows: Snapshot["entries"]): TimelineEntry[] => {
-    const ledger = new Database(database, { readonly: true });
+    const ledger = labDatabase(database);
     let events: { id: string; type: string; spoken: string | null }[];
     try {
       // The daemon goes on writing during the call.
@@ -2425,6 +2461,18 @@ export function selftestCallEnv(selected: VoiceSelftestOptions, evidence: string
   };
 }
 
+/** Copies the sign-ins that `from` keeps for these plugins, and no others, into `into`. */
+export async function copySignIns(from: string, into: string, plugins: readonly string[]) {
+  const [source, target] = [join(from, "oauth"), join(into, "oauth")];
+  await mkdir(target, { recursive: true, mode: 0o700 });
+  for await (const file of new Bun.Glob("*.json").scan(source)) {
+    const { plugin } = JSON.parse(await readFile(join(source, file), "utf8")) as {
+      plugin?: string;
+    };
+    if (plugin && plugins.includes(plugin)) await cp(join(source, file), join(target, file));
+  }
+}
+
 /**
  * What the Brain did in a synthetic call, for comparing models: every stored message with its
  * thinking, each request's tokens and cost, and the timings from the diagnostics log.
@@ -2432,7 +2480,7 @@ export function selftestCallEnv(selected: VoiceSelftestOptions, evidence: string
 export async function readBrainEvidence(scratch: string, database: string) {
   const log: { seq: number }[] = [];
   for await (const path of new Bun.Glob("diagnostics/diagnostics-*.jsonl").scan(scratch)) {
-    for (const line of (await readFile(join(scratch, path), "utf8")).split("\n")) {
+    for (const line of (await labText(scratch, path)).split("\n")) {
       try {
         if (line) log.push(JSON.parse(line));
       } catch {
@@ -2440,7 +2488,7 @@ export async function readBrainEvidence(scratch: string, database: string) {
       }
     }
   }
-  const ledger = new Database(database, { readonly: true });
+  const ledger = labDatabase(database);
   // The daemon still writes. A locked ledger must not cost the evidence of a whole call.
   ledger.run("PRAGMA busy_timeout = 5000");
   try {
@@ -2504,7 +2552,11 @@ export async function placeCall(
   options?: {
     isolatedHome?: boolean;
     webEvidence?: boolean;
-    fixturePlugin?: { name: string; setup: (home: string, origin: string) => Promise<void> };
+    fixturePlugin?: {
+      name: string;
+      port: number;
+      setup: (home: string, origin: string) => Promise<void>;
+    };
   },
 ): Promise<{ evidence: string; report: Record<string, unknown> }> {
   const selected = parseVoiceSelftestOptions(argv, Boolean(guide));
@@ -2524,6 +2576,11 @@ export async function placeCall(
     (await readFile(selected.partner.scene, "utf8").then((text) =>
       selected.partner!.beats ? withBeats(text, selected.partner!.beats) : text,
     ));
+  // A lab's daemon, and on Linux every daemon of a call, runs behind the wall with a home of its own.
+  const walled =
+    process.platform === "linux" ||
+    Boolean(options?.isolatedHome || selected.apparitionLab || selected.line === "rehearsal");
+  if (walled) assertWall();
   freshDesktop({ reuseOnly: !selected.build });
   const brainEnv = selected.withBrain ? await loadSelftestBrainEnv() : {};
   const inherited = selftestEnvironment(process.env);
@@ -2564,7 +2621,9 @@ export async function placeCall(
   const evidence = join(projectRoot, ".overseer/voice-selftest", stamp);
   const scratch = await mkdtemp(join(tmpdir(), "overseer-voice-selftest-"));
   const database = join(scratch, "ledger.sqlite");
-  if (options?.isolatedHome) mergedEnv.HOME = scratch;
+  // For what this side writes while the daemon runs, and the daemon has no business with.
+  const aside = await mkdtemp(join(tmpdir(), "overseer-voice-selftest-aside-"));
+  if (walled) mergedEnv.HOME = scratch;
   const callbackPhone =
     resolvedFixturePhoneTools &&
     resolvedFixtureVault &&
@@ -2576,8 +2635,13 @@ export async function placeCall(
     selected.sessionChannel === "phone_call" || resolvedFixturePhoneTools
       ? join(scratch, "phone-tools-telemetry.jsonl")
       : undefined;
-  const children: Array<ReturnType<typeof Bun.spawn>> = [];
-  const report: Record<string, unknown> = { startedAt: new Date().toISOString(), turns: [] };
+  const children: Walled[] = [];
+  const report: Record<string, unknown> = {
+    startedAt: new Date().toISOString(),
+    walled,
+    ...(selected.programTool && { programTool: true }),
+    turns: [],
+  };
   const harnessTelemetry = phoneToolsLogPath
     ? createPhoneToolsTelemetryWriter(phoneToolsLogPath)
     : undefined;
@@ -2590,11 +2654,16 @@ export async function placeCall(
   let rehearsal: RehearsalLine | undefined;
   let dialedAt: number | undefined;
   const extras = paidExtras();
+  const removeFolders = async () => {
+    for (const folder of [scratch, aside]) await rm(folder, { recursive: true, force: true });
+  };
   const stopChildren = async () => {
     for (const child of children.toReversed()) {
       child.kill("SIGTERM");
       await Promise.race([child.exited, Bun.sleep(5_000)]);
       if (child.exitCode === null) child.kill("SIGKILL");
+      // A walled daemon's folders hold only plain files and folders once this has settled.
+      await child.exited;
     }
   };
   // Children outlive this process if it is killed, so stop them on a signal too.
@@ -2602,12 +2671,12 @@ export async function placeCall(
   const onSignal = () => {
     page?.close();
     void stopChildren()
-      .then(() => rm(scratch, { recursive: true, force: true }))
+      .then(removeFolders)
       .finally(() => process.exit(1));
   };
   for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, onSignal);
   try {
-    await mkdir(evidence, { recursive: true });
+    await mkdir(evidence, { recursive: true, mode: 0o700 });
     const planned = plannedCallSeconds(selected, Boolean(guide));
     note = noteCall({
       line: selected.line,
@@ -2633,15 +2702,19 @@ export async function placeCall(
 
     if (selected.apparitionLab) {
       await setupApparitionLab(scratch, selected.apparitionLab);
-      mergedEnv.HOME = scratch;
       if (!mergedEnv.OVERSEER_BRAIN_MODEL?.includes("deepseek-v4p1-flash"))
         throw new Error("Lab requires the metered DeepSeek Flash Brain");
     }
     if (selected.seedPluginsFrom) {
-      const oauthSource = join(selected.seedPluginsFrom, "oauth");
-      const oauthDest = join(scratch, "plugin-state", "oauth");
-      await mkdir(join(scratch, "plugin-state"), { recursive: true, mode: 0o700 });
-      await cp(oauthSource, oauthDest, { recursive: true });
+      console.log(
+        `This run uses your real accounts: the sign-ins of ${selected.seedPlugins.join(", ")} are copied into the call's home, where a worker can read them.`,
+      );
+      report.realAccounts = selected.seedPlugins;
+      await copySignIns(
+        selected.seedPluginsFrom,
+        join(scratch, "plugin-state"),
+        selected.seedPlugins,
+      );
     }
 
     const [controlPort, debugPort] = [freePort(), freePort()];
@@ -2656,42 +2729,62 @@ export async function placeCall(
     }
     const token = crypto.randomUUID();
     const daemonPath = join(evidence, "daemon.log");
-    const daemonLog = Bun.file(daemonPath);
+    const daemonLog = () => labText(evidence, "daemon.log");
     await using daemonOutput = await open(daemonPath, "w", 0o600);
     const preload = rehearsal
       ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")]
       : [];
+    const daemon = {
+      command: ["bun", "--no-env-file", ...preload, "apps/control/src/main.ts"],
+      env: {
+        ...mergedEnv,
+        ...(rehearsal && { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }),
+        OVERSEER_PORT: String(controlPort),
+        OVERSEER_DATABASE: database,
+        OVERSEER_CONTROL_TOKEN: token,
+        ...selftestCallEnv(selected, evidence),
+        ...(selected.brainEvidence ? { OVERSEER_DIAGNOSTICS: "1" } : {}),
+        ...(resolvedFixtureVault ? { OVERSEER_OBSIDIAN_VAULT_ROOT: resolvedFixtureVault } : {}),
+        ...(resolvedFixturePhoneTools
+          ? { OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: resolvedFixturePhoneTools }
+          : {}),
+        ...(resolvedFixtureLiveContext
+          ? { OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE: resolvedFixtureLiveContext }
+          : {}),
+        ...(!selected.liveContext ? { OVERSEER_LIVE_CONTEXT_BRIEFING: "0" } : {}),
+        ...(phoneToolsLogPath ? { OVERSEER_SELFTEST_PHONE_TOOLS_LOG: phoneToolsLogPath } : {}),
+      },
+    };
     children.push(
-      Bun.spawn(["bun", "--no-env-file", ...preload, "apps/control/src/main.ts"], {
-        cwd: projectRoot,
-        env: {
-          ...mergedEnv,
-          ...(rehearsal && { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }),
-          OVERSEER_PORT: String(controlPort),
-          OVERSEER_DATABASE: database,
-          OVERSEER_CONTROL_TOKEN: token,
-          ...selftestCallEnv(selected, evidence),
-          ...(selected.brainEvidence ? { OVERSEER_DIAGNOSTICS: "1" } : {}),
-          ...(resolvedFixtureVault ? { OVERSEER_OBSIDIAN_VAULT_ROOT: resolvedFixtureVault } : {}),
-          ...(resolvedFixturePhoneTools
-            ? { OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: resolvedFixturePhoneTools }
-            : {}),
-          ...(resolvedFixtureLiveContext
-            ? { OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE: resolvedFixtureLiveContext }
-            : {}),
-          ...(!selected.liveContext ? { OVERSEER_LIVE_CONTEXT_BRIEFING: "0" } : {}),
-          ...(phoneToolsLogPath ? { OVERSEER_SELFTEST_PHONE_TOOLS_LOG: phoneToolsLogPath } : {}),
-        },
-        stdout: daemonOutput.fd,
-        stderr: daemonOutput.fd,
-      }),
+      walled
+        ? await spawnWalled({
+            ...daemon,
+            home: scratch,
+            write: [evidence],
+            read: [
+              resolvedFixtureVault,
+              resolvedFixturePhoneTools,
+              resolvedFixtureLiveContext,
+            ].filter((path) => path !== undefined),
+            calls: [
+              ...(rehearsal ? [Number(new URL(rehearsal.url("assistant")).port)] : []),
+              ...(options?.fixturePlugin ? [options.fixturePlugin.port] : []),
+              ...(selected.apparitionLab ? [APPARITION_PORT] : []),
+            ],
+            serves: [controlPort],
+            output: daemonOutput.fd,
+            programTool: selected.programTool,
+          })
+        : Bun.spawn(daemon.command, {
+            cwd: projectRoot,
+            env: daemon.env,
+            stdout: daemonOutput.fd,
+            stderr: daemonOutput.fd,
+          }),
     );
     await until("overseerd to listen", 30_000, async () => {
-      if (children[0]!.exitCode !== null)
-        throw new Error(`overseerd exited: ${await daemonLog.text()}`);
-      return (await daemonLog.text().catch(() => "")).includes("overseerd listening")
-        ? true
-        : undefined;
+      if (children[0]!.exitCode !== null) throw new Error(`overseerd exited: ${await daemonLog()}`);
+      return (await daemonLog().catch(() => "")).includes("overseerd listening") ? true : undefined;
     });
 
     const controlHeaders = {
@@ -2912,14 +3005,20 @@ export async function placeCall(
         default: string;
       }
     ).default;
-    await using desktopOutput = await open(join(evidence, "desktop.log"), "w", 0o600);
+    const { O_WRONLY, O_CREAT, O_TRUNC } = constants;
+    await using desktopOutput = await labOpen(
+      evidence,
+      "desktop.log",
+      O_WRONLY | O_CREAT | O_TRUNC,
+      0o600,
+    );
     children.push(
       Bun.spawn(
         [
           electron,
           resolve(projectRoot, "apps/desktop"),
           ...(process.platform === "linux" ? ["--no-sandbox"] : []),
-          `--user-data-dir=${join(scratch, "electron")}`,
+          `--user-data-dir=${join(aside, "electron")}`,
           `--remote-debugging-port=${debugPort}`,
           "--synthetic-mic",
           ...(selected.apparitionLab || options?.fixturePlugin ? ["--offscreen-lab"] : []),
@@ -2929,7 +3028,7 @@ export async function placeCall(
           cwd: projectRoot,
           env: {
             ...inherited,
-            ...(options?.isolatedHome ? { HOME: scratch } : {}),
+            ...(options?.isolatedHome ? { HOME: aside } : {}),
             ELECTRON_RUN_AS_NODE: undefined,
             OVERSEER_CONTROL_URL: `ws://127.0.0.1:${controlPort}/v1/control`,
             OVERSEER_CONTROL_TOKEN: token,
@@ -3128,7 +3227,7 @@ export async function placeCall(
       // `say` and Siri are only on a Mac.
       const clip =
         process.platform === "darwin" || selected.voice
-          ? await synthesize(text, join(scratch, `say-${index}.wav`), selected.voice)
+          ? await synthesize(text, join(aside, `say-${index}.wav`), selected.voice)
           : Buffer.from(
               await readAloud(text, {
                 locale: personaLocale,
@@ -3240,7 +3339,7 @@ export async function placeCall(
             else if ((path === "/say" || path === "/play") && text) {
               const clip =
                 path === "/say"
-                  ? await synthesize(text, join(scratch, `say-${clips++}.wav`), selected.voice)
+                  ? await synthesize(text, join(aside, `say-${clips++}.wav`), selected.voice)
                   : Buffer.from(await readFile(text)).toString("base64");
               // Like a person, wait for her to finish rather than talk over her.
               await until(
@@ -3328,7 +3427,7 @@ export async function placeCall(
             break;
           }
           if (selected.dtmfPartnerBridge && phoneToolsLogPath) {
-            const raw = await readFile(phoneToolsLogPath, "utf8").catch(() => "");
+            const raw = (await labTextIfThere(scratch, basename(phoneToolsLogPath))) ?? "";
             const digitsList = parseDtmfDigitsFromTelemetry(raw);
             for (const digits of digitsList.slice(dtmfNotified)) {
               await sendPartnerInstruction(
@@ -3506,51 +3605,63 @@ export async function placeCall(
     seconds: Math.round(seconds),
     usd,
   };
-  if (selected.record && page) {
-    // The daemon saves one stereo WAV per OpenAI Live session (her on the left, the assistant on
-    // the right) a few seconds after each session closes; hot-swapped Analysis Mode calls produce
-    // multiple segments, so wait for all expected segments, order them chronologically, and stitch
-    // them into one continuous recording.
-    const expectedSegments = countExpectedRecordingSegments(report.voiceEvents);
-    const listWavs = () => sortRecordingSegmentPaths([...new Bun.Glob("*.wav").scanSync(evidence)]);
-    const wavs =
-      (await until("the call recording", 90_000, async () => {
-        const found = listWavs();
-        return found.length >= expectedSegments ? found : undefined;
-      }).catch(() => listWavs())) ?? [];
-    if (wavs.length > 0) {
-      const segmentPaths = wavs.map((file) => join(evidence, file));
-      const stereoSegments = await Promise.all(segmentPaths.map((file) => readFile(file)));
-      const stereo = concatStereoWavs(stereoSegments);
-      const reportPersona = report.persona as { outputGainDb?: number } | undefined;
-      const rightGainDb =
-        typeof reportPersona?.outputGainDb === "number" ? reportPersona.outputGainDb : 0;
-      const mono = join(scratch, "recording-mono.wav");
-      const phone = !!selected.partner && selected.partner.audio.profile !== "clean";
-      const mixed = mixToMono(stereo, { rightGainDb, phone });
-      await writeFile(mono, mixed);
-      const recording = join(evidence, "recording.m4a");
-      const converted = convertWavToM4a(mono, recording);
-      if (converted) {
-        report.recording = recording;
-      } else if (segmentPaths.length > 1) {
-        const stitchedWav = join(evidence, "recording.wav");
-        await writeFile(stitchedWav, stereo);
-        report.recording = stitchedWav;
-      } else {
-        report.recording = segmentPaths[0];
-      }
-      if (segmentPaths.length > 1) report.recordingSegments = segmentPaths;
-      if (selected.conversePort !== undefined) {
-        const tight = join(evidence, "recording-tight.m4a");
-        await writeFile(mono, trimPauses(mixed, 700));
-        if (convertWavToM4a(mono, tight)) report.recordingTight = tight;
-      }
-      report.recordingAnalysis = analyzeRecording(stereo);
-    } else report.recordingError = "No recording arrived within 90 seconds";
-  }
+  // A recording that is refused or cannot be read still fails the run, but only once everything the
+  // run started has been stopped.
+  let unrecorded: { error: unknown } | undefined;
+  if (selected.record && page)
+    try {
+      // The daemon saves one stereo WAV per OpenAI Live session (her on the left, the assistant on
+      // the right) a few seconds after each session closes; hot-swapped Analysis Mode calls produce
+      // multiple segments, so wait for all expected segments, order them chronologically, and stitch
+      // them into one continuous recording.
+      const expectedSegments = countExpectedRecordingSegments(report.voiceEvents);
+      const listWavs = () =>
+        sortRecordingSegmentPaths([...new Bun.Glob("*.wav").scanSync(evidence)]);
+      const wavs =
+        (await until("the call recording", 90_000, async () => {
+          const found = listWavs();
+          return found.length >= expectedSegments ? found : undefined;
+        }).catch(() => listWavs())) ?? [];
+      if (wavs.length > 0) {
+        const segmentPaths = wavs.map((file) => join(evidence, file));
+        const stereoSegments = await Promise.all(wavs.map((file) => labRead(evidence, file)));
+        const stereo = concatStereoWavs(stereoSegments);
+        const reportPersona = report.persona as { outputGainDb?: number } | undefined;
+        const rightGainDb =
+          typeof reportPersona?.outputGainDb === "number" ? reportPersona.outputGainDb : 0;
+        const mono = join(aside, "recording-mono.wav");
+        const phone = !!selected.partner && selected.partner.audio.profile !== "clean";
+        const mixed = mixToMono(stereo, { rightGainDb, phone });
+        await writeFile(mono, mixed);
+        /** Converts the mix where the daemon cannot write, and puts the result with the evidence. */
+        const keepAsM4a = async (name: string) => {
+          if (!convertWavToM4a(mono, join(aside, name))) return;
+          await labWrite(evidence, name, await readFile(join(aside, name)));
+          return join(evidence, name);
+        };
+        const converted = await keepAsM4a("recording.m4a");
+        if (converted) {
+          report.recording = converted;
+        } else if (segmentPaths.length > 1) {
+          await labWrite(evidence, "recording.wav", stereo);
+          report.recording = join(evidence, "recording.wav");
+        } else {
+          report.recording = segmentPaths[0];
+        }
+        if (segmentPaths.length > 1) report.recordingSegments = segmentPaths;
+        if (selected.conversePort !== undefined) {
+          await writeFile(mono, trimPauses(mixed, 700));
+          const tight = await keepAsM4a("recording-tight.m4a");
+          if (tight) report.recordingTight = tight;
+        }
+        report.recordingAnalysis = analyzeRecording(stereo);
+      } else report.recordingError = "No recording arrived within 90 seconds";
+    } catch (error) {
+      unrecorded = { error };
+      report.recordingError = error instanceof Error ? error.message : String(error);
+    }
   try {
-    const ledger = new Database(database, { readonly: true });
+    const ledger = labDatabase(database);
     extras.addLedger(ledger);
     note?.settle({ usd, seconds, ...extras.spent });
     Object.assign(report.voices as object, extras.spent);
@@ -3779,12 +3890,13 @@ export async function placeCall(
     if (phoneToolsLogPath) {
       report.phoneTools = await readPhoneToolsTelemetrySummary(phoneToolsLogPath);
     }
-    await rm(scratch, { recursive: true, force: true });
+    await removeFolders();
     report.finishedAt = new Date().toISOString();
     const safeReport = redactSecretFromReport(report, selected.ownerPassphrase);
     Object.assign(report, safeReport);
     await writeFile(join(evidence, "report.json"), `${JSON.stringify(safeReport, null, 2)}\n`);
   }
+  if (unrecorded) throw unrecorded.error;
 
   for (const turn of report.turns as Array<{
     said: string;

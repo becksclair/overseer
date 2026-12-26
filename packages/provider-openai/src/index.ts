@@ -204,8 +204,8 @@ const MAX_WATCH_KEY_CHARS = 256;
 /** Watched things whose latest update is kept for the call. */
 const MAX_WATCH_FACTS = 16;
 /**
- * Results kept to restate after a compaction. The re-seed must fit one append (MAX_APPEND_CHARS),
- * so its header, work line, results and two watch lines are each clipped to fit together.
+ * Results kept to restate after a compaction. They must fit one append (MAX_APPEND_CHARS) with its
+ * header and work line, so each is clipped. Updates go in one of their own.
  */
 const MAX_RESULTS_KEPT = 2;
 
@@ -889,6 +889,8 @@ type WatchFact = {
   toSay?: () => string | undefined;
   /** About the connection it was told to. One that takes its place does not get it from here. */
   thisConnectionOnly?: boolean;
+  /** About what comes right after it, so it is over once that was given. It is not restated. */
+  isPassing?: boolean;
 };
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
@@ -1236,6 +1238,8 @@ type ActiveCall = {
   watchFacts: Map<string, WatchFact>;
   watchPending: Set<string>;
   watchTimer?: Timer;
+  /** She read them again after a compaction. That stays in force until another block replaces it. */
+  isWatchRestated?: true;
   /** Last time any transcript delta arrived, used to gate idle-beat nudges. */
   lastTranscriptAt: number;
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
@@ -1552,6 +1556,31 @@ function splitText(text: string, maxBytes: number): string[] {
     rest = rest.slice(cut);
   }
   return [...parts, rest];
+}
+
+/**
+ * Splits a brief between its lines, so that no entry goes on in the next part without its label.
+ * An entry that is longer than a part has its label, as in "- (memory; written by Morgan) ", on
+ * each piece.
+ */
+function splitBrief(brief: string, maxBytes: number): string[] {
+  const parts: string[] = [];
+  let part = "";
+  for (const line of brief.split(/(?<=\n)/u)) {
+    if (byteLength(part + line) <= maxBytes) {
+      part += line;
+      continue;
+    }
+    if (part) parts.push(part);
+    part = line;
+    if (byteLength(line) <= maxBytes) continue;
+    const found = /^- \([^)\n]*\) /u.exec(line)?.[0] ?? "";
+    const label = byteLength(found) < maxBytes / 2 ? found : "";
+    const pieces = splitText(line.slice(label.length), maxBytes - byteLength(label));
+    part = label + pieces.pop()!;
+    parts.push(...pieces.map((piece) => label + piece));
+  }
+  return [...parts, part];
 }
 
 /** Quotes the start of untrusted text. Its size is fixed, so a label leaves room for its report. */
@@ -3170,14 +3199,11 @@ export class OpenAiLiveGateway {
               ? prompts.compactionResultUnheard(index, worded(text))
               : prompts.compactionResultTold(index, worded(text)),
           ),
-          ...[...call.watchFacts.values()]
-            .filter(({ standing }) => !standing)
-            .slice(-2)
-            .map(({ brief }) => prompts.compactionWatchUpdate(clip(brief, 150, prompts.cutShort))),
         ]);
       const spoken = state((result) => withSpokenCodes(result, call.locale));
       return byteLength(spoken) <= MAX_APPEND_CHARS ? spoken : state((result) => result);
     });
+    call.background.push(() => this.restatedUpdates(call));
     this.flushBackground(call);
     // The camera/screen-video note may be gone too. The next frame or capability sync says it again.
     if (call.camera === "on") call.camera = undefined;
@@ -3187,6 +3213,45 @@ export class OpenAiLiveGateway {
       providerSessionId: call.providerSessionId,
       ...compaction,
     });
+  }
+
+  /**
+   * The updates she was given, for after a compaction: whole, as far as one append can carry them.
+   * An earlier card can still matter for what she says of a later one. What does not fit is given by
+   * its start or, if that does not fit either, counted, so that she knows that there is more. What
+   * Overseer itself states, such as what came of a card, goes ahead of news from outside, and what is
+   * newer ahead of what is older. A passing one is over by then.
+   */
+  private restatedUpdates(call: ActiveCall): string {
+    const prompts = openAiPrompts(call.locale);
+    const facts = [...call.watchFacts.values()].filter(
+      ({ standing, isPassing }) => !standing && !isPassing,
+    );
+    if (!facts.length && !call.isWatchRestated) return "";
+    call.isWatchRestated = true;
+    const kept = new Map<WatchFact, string>();
+    const write = () =>
+      prompts.compactionUpdates(
+        facts.flatMap((fact) => kept.get(fact) ?? []),
+        facts.length - kept.size,
+      );
+    const fits = (fact: WatchFact, brief: string) => {
+      kept.set(fact, brief);
+      if (byteLength(write()) <= MAX_APPEND_CHARS) return true;
+      kept.delete(fact);
+      return false;
+    };
+    for (const isOwn of [true, false])
+      // Nothing older is given in place of one that does not fit at all.
+      facts
+        .filter(({ bare }) => Boolean(bare) === isOwn)
+        .toReversed()
+        .every((fact) => {
+          // On a line of its own, so that none can pass for another.
+          const brief = fact.brief.replace(/\s+/gu, " ");
+          return fits(fact, brief) || fits(fact, clip(brief, 150, prompts.cutShort));
+        });
+    return write();
   }
 
   private setStandby(call: ActiveCall, standby: boolean, eventId: unknown): void {
@@ -7203,7 +7268,7 @@ export class OpenAiLiveGateway {
     const safe = input.volatile
       ? brief.replace(/(facts|memory)>{3,}/giu, "$1>")
       : brief.replace(/>{3,}/gu, ">");
-    const parts = splitText(safe, room);
+    const parts = splitBrief(safe, room);
     for (const [index, part] of parts.entries()) {
       call.background.push({
         content: header + part + end,
@@ -7270,6 +7335,11 @@ export class OpenAiLiveGateway {
       const next = call.background[0]!;
       const content =
         typeof next === "function" ? next() : typeof next === "string" ? next : next.content;
+      // By now there can be nothing left to restate.
+      if (!content) {
+        call.background.shift();
+        continue;
+      }
       const redactDiagnostic =
         typeof next === "object" && next !== null && next.redactDiagnostic === true;
       // A restatement holds what she was told before, and updates that may still wait to be told.
@@ -7676,6 +7746,7 @@ export class OpenAiLiveGateway {
     bare?: boolean;
     toSay?: () => string | undefined;
     thisConnectionOnly?: boolean;
+    isPassing?: boolean;
   }): boolean {
     const live = this.calls.get(input.voiceSessionId);
     // Between two connections of a call, it is kept for the next one.
@@ -7696,6 +7767,7 @@ export class OpenAiLiveGateway {
       ...(input.bare && { bare: true }),
       ...(input.toSay && { toSay: input.toSay }),
       ...(input.thisConnectionOnly && { thisConnectionOnly: true }),
+      ...(input.isPassing && { isPassing: true }),
     });
     for (;;) {
       // What she still has to say is no history, so it takes no room there and is not pushed out.

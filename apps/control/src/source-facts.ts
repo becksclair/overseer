@@ -121,6 +121,14 @@ export function withoutSources(tools: ReadonlySet<string>): ReadonlySet<string> 
 /** What a turn without tools cannot do. It names no source, so any persona may hear it. */
 export const NO_TOOLS =
   "This turn has no tools, so it cannot look anything up, start or ask a worker, or act.";
+/** Goes with words of the owner that were spoken. What they typed goes without it. */
+export const HEARD =
+  "The owner said this on a call and speech recognition wrote it down, so a name in it is spelled by its sound. A spelling that they typed, or that a contact, chat or note has, is how it is written. Whoever later reads what you save or send can tell that a name was only heard if the text says so.";
+/** For what is added to a request that already said the rest. */
+export const HEARD_TOO = "This was said on the call too.";
+/** The same where others may be listening. It does not say where the owner keeps names. */
+export const HEARD_IN_PUBLIC =
+  "This was said on a call and speech recognition wrote it down, so a name in it is spelled by its sound. Whoever later reads what you save can tell that a name was only heard if the text says so.";
 const ONLY_FOLLOWS =
   "Another app has this conversation now, so the tools of this turn can follow what was already started, but look up or begin nothing new.";
 

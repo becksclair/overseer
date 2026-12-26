@@ -415,7 +415,8 @@ recording can diagnose a problem but cannot prove a new voice performance.
 
 `bun run voice:awareness --persona sky|marta --scenario <id>` rehearses a call while the
 owner's calendar, notes or WhatsApp change (`--list` shows the scenarios, `--file` runs one kept
-outside the repository). It runs on Linux and macOS without the desktop app: an isolated daemon,
+outside the repository). It runs on Linux without the desktop app: a daemon
+[behind a wall](../../../docs/testing/README.md#the-wall-round-a-lab),
 an enrolled synthetic phone in a headless browser and a simulated caller. Add `--line live` for a
 call that can be heard. Each run is one call or two,
 about two minutes each. `past-midnight` picks the time zone in which midnight comes next and

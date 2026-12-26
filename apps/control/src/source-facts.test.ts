@@ -40,7 +40,7 @@ import {
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
 import { showInConversation } from "./show-files.ts";
-import { placeOf } from "./source-facts.ts";
+import { HEARD, placeOf } from "./source-facts.ts";
 import { standingTools } from "./standing-instructions.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
 import { voicePlaces } from "./voice-places.ts";
@@ -370,7 +370,7 @@ describe("what a turn knows about the sources it has", () => {
     ].join(" ");
 
     test("on a call, it hears of each place it can look in, and which it cannot", async () => {
-      expect((await asked("call", { plugins })).facts).toBe(byWorker);
+      expect((await asked("call", { plugins })).facts).toBe(`${byWorker}\n\n${HEARD}`);
     });
 
     test("typed on the phone, it hears the same", async () => {

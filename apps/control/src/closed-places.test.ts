@@ -201,6 +201,11 @@ describe("what is closed", () => {
     await expectOpen(put("projects/kate/oak.txt"), { ledger });
   });
 
+  test("also if the folder in the project is written with other capitals", async () => {
+    const ledger = put("projects/kate/.Overseer/overseer.sqlite", "");
+    await expectClosed(put("projects/kate/.Overseer/added-later.json"), { ledger });
+  });
+
   test.each([
     "Projects/oak",
     "Projects/overseer",
@@ -280,6 +285,15 @@ describe("what is closed", () => {
     ])
       await expectOpen(put(join("keep", name)), { environment });
     await expectOpen(put("keep/one"));
+  });
+
+  test("a sign-in that is being written under another name", async () => {
+    const environment = { OVERSEER_BRAIN_CREDENTIALS: join(home, "keep/brain.json") };
+    const id = crypto.randomUUID();
+    await expectClosed(put(`keep/.brain.json.${id}.tmp`), { environment });
+    // Neighbours, one of them with a name that begins the same way.
+    for (const name of [`.oak.json.${id}.tmp`, ".brain.json.notes.tmp", ".brain.json"])
+      await expectOpen(put(join("keep", name)), { environment });
   });
 
   test("the folders that the settings move", async () => {
@@ -393,6 +407,19 @@ describe("other ways to a closed place", () => {
   test("by another name for the same file", async () => {
     linkSync(put(".netrc"), join(home, "same.txt"));
     await expectClosed(join(home, "same.txt"));
+  });
+
+  test("by another name for a token beside the ledger", async () => {
+    const ledger = put("projects/kate/ledger.sqlite", "");
+    linkSync(put("projects/kate/my-account.token"), join(home, "same.txt"));
+    await expectClosed(join(home, "same.txt"), { ledger });
+    // A link with such a name can lead to a file, but an ordinary folder stays open.
+    symlinkSync(put("dotfiles/account"), join(home, "projects/kate/other.token"));
+    await expectClosed(join(home, "dotfiles/account"), { ledger });
+    const plan = put("Documents/plan.txt");
+    symlinkSync(dirname(plan), join(home, "projects/kate/papers.token"));
+    await expectOpen(plan, { ledger });
+    await expectOpen(put("projects/kate/oak.txt"), { ledger });
   });
 
   test("by another spelling, or by the volume that macOS shows", async () => {

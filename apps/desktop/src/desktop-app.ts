@@ -4724,6 +4724,8 @@ const draft = createDraft({
   key: "overseer.desktop.unsent",
   text: () => taskInput.value,
   files: () => Array.from(composerAttachments.values(), ({ filename }) => filename),
+  // The main process has them until the app is closed, also when this window opens again.
+  filesAreReferences: true,
 });
 let isDraftKept = true;
 function keepDraft(unstored: Unstored) {
@@ -4747,15 +4749,20 @@ async function restoreUnsent() {
   const missing = left.lostFiles.map(missingFile);
   missing.forEach(addToComposer);
   const restored = outbox.restore(overseer, left);
+  holdFiles(left.messages);
   if (isDraftKept) localStorage.removeItem(EARLIER_DRAFT_KEY);
   renderAttachments();
   const stored = await restored;
-  for (const { taskId, files } of stored)
-    if (files.length && outbox.has(taskId)) sendingFiles.add(taskId);
+  holdFiles(stored);
   if (!draft.dropSent(stored)) return;
   setComposerText("");
   for (const { uploadId } of missing) composerAttachments.delete(uploadId);
   renderAttachments();
+}
+/** An update of the app would lose them, so it waits for these messages. */
+function holdFiles(messages: readonly UnsentMessage[]) {
+  for (const { taskId, files } of messages)
+    if (files.length && outbox.has(taskId)) sendingFiles.add(taskId);
 }
 function setComposerText(text: string) {
   taskInput.value = text;

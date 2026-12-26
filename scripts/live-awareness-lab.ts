@@ -1,7 +1,8 @@
 /**
  * An isolated Overseer for calls in which the owner's day changes while she talks.
  *
- * It runs the real daemon on its production paths, in a home, ledger, port and token of its own:
+ * It runs the real daemon on its production paths, in a home, ledger, port and token of its own,
+ * behind the wall of `lab-wall.ts`:
  *
  * - `OVERSEER_AMBIENT_VAULT_ROOT` is a synthetic vault. Notes change by an atomic replace, as a sync
  *   tool does it.
@@ -17,18 +18,27 @@
  * Nothing is simulated inside the daemon, and no fixture replaces a live source. A preload
  * (`live-awareness-tap.ts`) only copies out what it sends to the live session.
  */
-import { Database } from "bun:sqlite";
-import { cp, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, open, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
+import { createDesktopCommand } from "../apps/desktop/src/desktop-state.ts";
 import { CallRecords } from "../apps/control/src/call-records.ts";
 import { resolveSharpModulePath } from "../apps/control/src/image-fit.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "../apps/control/src/now-followup-tool.ts";
 import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-reference-tool.ts";
 import type { OpenAiSpeechEagerness, VoiceLocale } from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
+import {
+  assertWall,
+  labDatabase,
+  labText,
+  labTextIfThere,
+  labWrite,
+  spawnWalled,
+  type Walled,
+} from "./lab-wall.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
 import { drawPaper, type Paper } from "./live-awareness-papers.ts";
@@ -44,8 +54,6 @@ import {
   startPartner,
   until,
 } from "./voice-selftest.ts";
-
-const projectRoot = resolve(import.meta.dir, "..");
 
 export const NOTES = {
   home: "Home.md",
@@ -253,6 +261,7 @@ async function collective(home: string, memories: readonly LabMemory[]) {
   });
   return {
     queries,
+    port: server.port!,
     stop: () => server.stop(true),
     env: {
       NODE_EXTRA_CA_CERTS: cert,
@@ -267,12 +276,68 @@ async function collective(home: string, memories: readonly LabMemory[]) {
 /** What the owner types outside a call, with what they attach. */
 export type TypedTurn = {
   text: string;
+  /** Something that happens outside the chat before this message is sent. */
+  before?: (lab: Lab) => unknown;
   files?: readonly Paper[];
-  /** They approve the card that this brings up, if one does. */
+  /**
+   * With this they give their okay, and tap the card that this brings up, if one does. Any other
+   * card is declined.
+   */
   approve?: true;
   /** Every reminder that stands once she has answered this. */
   leaves?: readonly Standing[];
 };
+
+/** The connection of an app that the owner types in, as far as one message needs it. */
+type TypedApp = {
+  control: readonly { message: Record<string, unknown> }[];
+  newestCard():
+    | { approvalId: string; shown: Record<string, unknown>; approve(): void; decline(): void }
+    | undefined;
+  awaited<T>(what: string, found: () => T | undefined): Promise<T>;
+};
+
+/** How her work on a message has ended, if the daemon has said. */
+function endOf({ control }: Pick<TypedApp, "control">, taskId: string) {
+  for (const { message } of control) {
+    const { type, event } = message as { type: string; event: { type: string; taskId?: string } };
+    if (type !== "event" || event.taskId !== taskId) continue;
+    if (/^Task(Completed|Failed|Cancelled)$/u.test(event.type)) return event.type;
+  }
+}
+
+/** A card their okay was not for: all that it showed, and when they declined it. */
+export type DeclinedCard = { at: number; shown: Record<string, unknown> };
+
+/**
+ * Waits until her work on a typed message has ended. A card holds it, and every message after it,
+ * until someone answers, so each is answered: the first to a message that gives their okay is
+ * tapped, and any other is declined, as by someone who has not okayed anything.
+ */
+export async function typedOutcome(
+  app: TypedApp,
+  taskId: string,
+  approve: true | undefined,
+  answered: Set<string>,
+) {
+  let okay = approve;
+  const declined: DeclinedCard[] = [];
+  for (;;) {
+    const next = await app.awaited("a card or her answer", () => {
+      const card = app.newestCard();
+      // It stays the newest until the daemon says otherwise.
+      return card && !answered.has(card.approvalId) ? card : endOf(app, taskId);
+    });
+    if (typeof next === "string") return { outcome: next, declined };
+    answered.add(next.approvalId);
+    if (okay) next.approve();
+    else {
+      declined.push({ at: Date.now(), shown: next.shown });
+      next.decline();
+    }
+    okay = undefined;
+  }
+}
 
 export type LabCaller = {
   brief: string;
@@ -283,8 +348,45 @@ export type LabCaller = {
   /** The app that calls shows approval cards. Without it no screen is connected. */
   screen?: true;
 };
+/** What the owner has in their hand. A computer's app gets tools that a phone's does not. */
+export type LabDevice = "phone" | "computer";
 export type LabCall = Awaited<ReturnType<Lab["call"]>>;
 export type Lab = Awaited<ReturnType<typeof openLab>>;
+
+/** What was put on running work, and the call records the chat draws its cards from. */
+export function requestsAndCalls(database: string, sessionId: string) {
+  // The daemon writes this ledger. Its tables are made by the time anything is asked of it.
+  using ledger = labDatabase(database);
+  ledger.run("PRAGMA busy_timeout = 5000");
+  return {
+    tasks: ledger
+      .query<{ instruction: string; created_at: string }, [string]>(
+        "SELECT instruction, created_at FROM task_dispatches WHERE session_id = ? ORDER BY created_at",
+      )
+      .all(sessionId)
+      .map(({ instruction, created_at }) => ({ instruction, at: Date.parse(created_at) })),
+    additions: ledger
+      .query<{ instruction: string; state: string; task_id: string; created_at: string }, [string]>(
+        "SELECT instruction, state, task_id, created_at FROM delegation_steers WHERE session_id = ? ORDER BY created_at",
+      )
+      .all(sessionId)
+      .map(({ instruction, state, task_id, created_at }) => ({
+        instruction,
+        state,
+        taskId: task_id,
+        at: Date.parse(created_at),
+      })),
+    calls: new CallRecords(ledger).list(sessionId, { writing: () => false, canWrite: false }),
+  };
+}
+
+/** Runs what closes a lab, the last opened first, and fails where the wall could not clean up. */
+export async function closeAll(closers: (() => unknown)[], daemon?: Pick<Walled, "exited">) {
+  for (const end of closers.splice(0).toReversed())
+    await Promise.resolve(end()).catch((error: unknown) => console.error("Cleanup:", error));
+  // With folders left unclean the run stops here, and nothing of it is read.
+  await daemon?.exited;
+}
 
 export async function openLab(options: {
   root: string;
@@ -300,18 +402,19 @@ export async function openLab(options: {
   connectors?: readonly SyntheticConnector[];
   /** How far the daemon's date is from today's. The caller shifts its own clock with `shiftClock`. */
   clockOffsetMs?: number | undefined;
+  /** Her worker may run programs and write files, behind the wall. */
+  programTool?: boolean | undefined;
 }) {
-  const { root, evidence, personaId, zone, day, rehearsal, speechEagerness } = options;
+  const { root, evidence, personaId, zone, day, rehearsal, speechEagerness, programTool } = options;
   const { connectors = [], clockOffsetMs } = options;
+  assertWall();
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
   const vault = join(home, "vault");
   const database = join(home, "ledger.sqlite");
   const changes: LabChange[] = [];
   const closers: (() => unknown)[] = [];
-  const close = async () => {
-    for (const end of closers.splice(0).toReversed())
-      await Promise.resolve(end()).catch((error: unknown) => console.error("Cleanup:", error));
-  };
+  let walled: Walled | undefined;
+  const close = () => closeAll(closers, walled);
   /** Noted before it happens, so that nothing can seem to arrive ahead of its cause. */
   const changed = (
     source: string,
@@ -324,21 +427,17 @@ export async function openLab(options: {
 
   try {
     await mkdir(home, { recursive: true, mode: 0o700 });
-    await mkdir(evidence, { recursive: true });
+    await mkdir(evidence, { recursive: true, mode: 0o700 });
     closers.push(() => rm(home, { recursive: true, force: true }));
 
     const written = {} as Record<Note, string>;
     const writeNote = async (note: Note, text: string) => {
-      const path = join(vault, NOTES[note]);
-      await mkdir(dirname(path), { recursive: true });
-      const temporary = join(dirname(path), `.sync-${crypto.randomUUID()}.tmp`);
-      await writeFile(temporary, text);
-      await rename(temporary, path);
+      await labWrite(home, join("vault", NOTES[note]), text);
       written[note] = text;
     };
     for (const [note, text] of Object.entries(day.notes)) await writeNote(note as Note, text);
     for (const [name, text] of Object.entries(day.otherNotes ?? {}))
-      await writeFile(join(vault, `${name}.md`), text);
+      await labWrite(home, join("vault", `${name}.md`), text);
 
     const messages: LabMessage[] = day.messages.map(({ chat, text, minutesAgo, read }) => ({
       id: crypto.randomUUID(),
@@ -400,16 +499,22 @@ export async function openLab(options: {
       ...(rehearsal ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")] : []),
       "apps/control/src/main.ts",
     ];
-    const daemon = Bun.spawn(command, {
-      cwd: projectRoot,
+    const daemon = await spawnWalled({
+      command,
+      home,
+      write: [evidence],
+      calls: [
+        whatsapp.plugin.port,
+        memory.port,
+        ...connectors.map((connector) => connector.port),
+        ...(rehearsal ? [Number(new URL(rehearsal.url("assistant")).port)] : []),
+      ],
+      serves: [port],
+      output: log.fd,
+      programTool,
       env: {
         ...environment,
         ...memory.env,
-        HOME: home,
-        TMPDIR: home,
-        // The daemon borrows its image library from Sky CUA under the owner's home, which the lab
-        // hides. Without it she can be sent a picture and cannot look at it.
-        SKY_CUA_ROOT: process.env.SKY_CUA_ROOT || join(homedir(), ".local", "share", "sky-cua"),
         TZ: zone,
         OVERSEER_PORT: String(port),
         OVERSEER_DATABASE: database,
@@ -429,19 +534,20 @@ export async function openLab(options: {
         OVERSEER_FCM_PROJECT_ID: "overseer-lab",
         GOOGLE_APPLICATION_CREDENTIALS: join(home, "no-credentials.json"),
       },
-      stdout: log.fd,
-      stderr: log.fd,
     });
+    walled = daemon;
     closers.push(async () => {
       daemon.kill("SIGTERM");
       await Promise.race([daemon.exited, Bun.sleep(8_000)]);
       if (daemon.exitCode === null) daemon.kill("SIGKILL");
+      // By now the folders hold only plain files and folders.
+      await daemon.exited;
       // Synthetic throughout, and the log already leaves out the credentials of its environment.
       await cp(join(home, "diagnostics"), join(evidence, "diagnostics"), { recursive: true });
     });
     // A busy disk can hold up the first migrations for a minute.
     await until("overseerd to listen", 120_000, async () => {
-      const text = await readFile(logPath, "utf8");
+      const text = await labText(evidence, "daemon.log");
       if (daemon.exitCode !== null) throw new Error("overseerd exited: " + text);
       return text.includes("overseerd listening") || undefined;
     });
@@ -551,10 +657,25 @@ export async function openLab(options: {
       return shown;
     };
 
-    /** The app's control socket, opened by the lab's phone with its first message. */
-    async function connectPhone(sessionId: string, hello: Record<string, unknown>) {
+    /**
+     * What an app authenticates with: the phone its own credential, the computer's app the daemon's
+     * token and a name. On a Mac the app also proves it runs beside the daemon, which the lab does
+     * not, so what needs that proof is not offered.
+     */
+    const headersOf = (device: LabDevice): Record<string, string> =>
+      device === "phone"
+        ? { authorization: `Bearer ${credential}` }
+        : { authorization: `Bearer ${token}`, "x-client-id": "lab-computer" };
+
+    /** The app's control socket, opened with its first message. */
+    async function connectApp(
+      sessionId: string,
+      hello: Record<string, unknown>,
+      device: LabDevice = "phone",
+    ) {
+      const envelope = device === "phone" ? createAndroidCommand : createDesktopCommand;
       const socket = new WebSocket(`ws://127.0.0.1:${port}/v1/control`, {
-        headers: { authorization: `Bearer ${credential}` },
+        headers: headersOf(device),
       } as never);
       const control: { at: number; message: Record<string, unknown> }[] = [];
       socket.addEventListener("message", ({ data }) =>
@@ -567,7 +688,7 @@ export async function openLab(options: {
       socket.send(
         JSON.stringify({
           type: "start",
-          owner: "android",
+          owner: device === "phone" ? "android" : "desktop",
           provider: "openai",
           sessionId,
           ...hello,
@@ -599,16 +720,13 @@ export async function openLab(options: {
         } | null;
         if (!approval) return undefined;
         const { approvalId, taskId } = approval;
-        const decision = { approvalId, decision: "approve" };
-        return {
-          approvalId,
-          approve: () =>
-            socket.send(
-              JSON.stringify(createAndroidCommand(identity, "ApprovalRespond", decision, taskId)),
-            ),
-        };
+        const answer = (decision: "approve" | "deny") => () =>
+          socket.send(
+            JSON.stringify(envelope(identity, "ApprovalRespond", { approvalId, decision }, taskId)),
+          );
+        return { approvalId, shown: approval, approve: answer("approve"), decline: answer("deny") };
       };
-      return { socket, control, awaited, identity, session, newestCard };
+      return { socket, control, awaited, identity, session, newestCard, envelope };
     }
 
     const cards = {
@@ -625,6 +743,9 @@ export async function openLab(options: {
       recallQueries: memory.queries,
       close,
       drafts: whatsapp.drafts,
+      /** WhatsApp stops answering, or answers again. */
+      reachWhatsApp: whatsapp.reach,
+      refusedWhatsApp: whatsapp.refused,
 
       /** Waits until a card is on the owner's screen. */
       card,
@@ -687,16 +808,16 @@ export async function openLab(options: {
       async foreignEdits() {
         const edited: string[] = [];
         for (const [note, text] of Object.entries(written)) {
-          const now = await readFile(join(vault, NOTES[note as Note]), "utf8").catch(() => null);
+          const now = await labText(home, join("vault", NOTES[note as Note])).catch(() => null);
           if (now !== text) edited.push(NOTES[note as Note]);
         }
         return edited;
       },
       /** A note of `otherNotes` as it stands now. */
-      otherNote: (name: string) => readFile(join(vault, `${name}.md`), "utf8"),
+      otherNote: (name: string) => labText(home, join("vault", `${name}.md`)),
       /** Every message the daemon wrote for the owner, in any session, and every phone alert. */
       forTheOwner() {
-        using ledger = new Database(database, { readonly: true });
+        using ledger = labDatabase(database);
         ledger.run("PRAGMA busy_timeout = 5000");
         const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
         return {
@@ -714,7 +835,7 @@ export async function openLab(options: {
       },
       /** What passed between the daemon and the live session since a moment. */
       async sideband(since: number) {
-        const text = await readFile(tap, "utf8").catch(() => "");
+        const text = (await labTextIfThere(evidence, "appended.jsonl")) ?? "";
         const appended: Appended[] = [];
         const received: Record<string, number> = {};
         for (const line of text.split("\n").filter(Boolean)) {
@@ -727,7 +848,7 @@ export async function openLab(options: {
       },
       /** Her saved reminders, the phone inbox and the jobs whose outcome she has not been given. */
       leftForHer() {
-        using ledger = new Database(database, { readonly: true });
+        using ledger = labDatabase(database);
         ledger.run("PRAGMA busy_timeout = 5000");
         const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
         return {
@@ -744,7 +865,7 @@ export async function openLab(options: {
        */
       slowSearchShowing: lookups.hold,
       ledgerEvents(sessionId: string) {
-        using ledger = new Database(database, { readonly: true });
+        using ledger = labDatabase(database);
         // The daemon still writes. A locked ledger must not cost the evidence of a paid call.
         ledger.run("PRAGMA busy_timeout = 5000");
         return ledger
@@ -776,7 +897,7 @@ export async function openLab(options: {
        * failed to is a result too: then the chat keeps every answer.
        */
       async callRead(sessionId: string) {
-        using ledger = new Database(database, { readonly: true });
+        using ledger = labDatabase(database);
         ledger.run("PRAGMA busy_timeout = 5000");
         const unread = ledger.query<unknown, [string]>(
           "SELECT 1 FROM call_records WHERE voice_session_id = ? AND brief IS NULL",
@@ -787,38 +908,7 @@ export async function openLab(options: {
           () => !unread.get(sessionId) || undefined,
         ).catch((error: unknown) => console.warn(String(error)));
       },
-      /** What was put on running work, and the call records the chat draws its cards from. */
-      requestsAndCalls(sessionId: string) {
-        // Not read-only: the store of call records creates its own table.
-        using ledger = new Database(database);
-        ledger.run("PRAGMA busy_timeout = 5000");
-        return {
-          tasks: ledger
-            .query<{ instruction: string; created_at: string }, [string]>(
-              "SELECT instruction, created_at FROM task_dispatches WHERE session_id = ? ORDER BY created_at",
-            )
-            .all(sessionId)
-            .map(({ instruction, created_at }) => ({ instruction, at: Date.parse(created_at) })),
-          additions: ledger
-            .query<
-              { instruction: string; state: string; task_id: string; created_at: string },
-              [string]
-            >(
-              "SELECT instruction, state, task_id, created_at FROM delegation_steers WHERE session_id = ? ORDER BY created_at",
-            )
-            .all(sessionId)
-            .map(({ instruction, state, task_id, created_at }) => ({
-              instruction,
-              state,
-              taskId: task_id,
-              at: Date.parse(created_at),
-            })),
-          calls: new CallRecords(ledger).list(sessionId, {
-            writing: () => false,
-            canWrite: false,
-          }),
-        };
-      },
+      requestsAndCalls: (sessionId: string) => requestsAndCalls(database, sessionId),
 
       /** The owner long-presses on the call to share what is on the phone's screen. */
       showScreen(text: string) {
@@ -833,7 +923,7 @@ export async function openLab(options: {
       },
       /** The tools her own runs called in a session, in order. */
       toolCalls(sessionId: string) {
-        using ledger = new Database(database, { readonly: true });
+        using ledger = labDatabase(database);
         ledger.run("PRAGMA busy_timeout = 5000");
         return ledger
           .query<{ payload: string }, [string]>(
@@ -850,10 +940,10 @@ export async function openLab(options: {
           });
       },
 
-      /** The owner types to her on the phone, with no call up. */
-      async chat() {
+      /** The owner types to her, with no call up. */
+      async chat(device: LabDevice = "phone") {
         const sessionId: string = crypto.randomUUID();
-        const phone = await connectPhone(sessionId, cards);
+        const app = await connectApp(sessionId, cards, device);
         const page = await browser.newPage();
         const attach = async (paper: Paper) => {
           // A run without it would blame her for a fault of this machine.
@@ -864,8 +954,8 @@ export async function openLab(options: {
           const response = await fetch(`${origin}/v1/sessions/${sessionId}/attachments`, {
             method: "POST",
             headers: {
-              authorization: `Bearer ${credential}`,
-              "x-connection-epoch": String(phone.identity.connectionEpoch),
+              ...headersOf(device),
+              "x-connection-epoch": String(app.identity.connectionEpoch),
               "x-filename": paper.name,
             },
             body: new Uint8Array(await drawPaper(page, paper)),
@@ -875,6 +965,7 @@ export async function openLab(options: {
             throw new Error(`Attaching ${paper.name}: HTTP ${response.status} ${text}`);
           return (JSON.parse(text) as { attachment: { id: string } }).attachment.id;
         };
+        const answered = new Set<string>();
         return {
           sessionId,
           /** Sends one message and waits until her work on it has ended. */
@@ -882,41 +973,21 @@ export async function openLab(options: {
             const attachmentIds: string[] = [];
             for (const paper of files) attachmentIds.push(await attach(paper));
             const taskId: string = crypto.randomUUID();
-            const before = phone.newestCard()?.approvalId;
             const askedAt = Date.now();
-            phone.socket.send(
+            app.socket.send(
               JSON.stringify(
-                createAndroidCommand(
-                  phone.identity,
+                app.envelope(
+                  app.identity,
                   "TaskSteer",
                   { instruction: text, attachmentIds },
                   taskId,
                 ),
               ),
             );
-            const ended = (message: any) =>
-              message.type === "event" &&
-              message.event.taskId === taskId &&
-              /^Task(Completed|Failed|Cancelled)$/u.test(message.event.type)
-                ? (message.event.type as string)
-                : undefined;
-            const newCard = () => {
-              const newest = phone.newestCard();
-              return newest && newest.approvalId !== before ? newest : undefined;
-            };
-            if (approve) {
-              // She may answer without ever bringing up a card, which the checks then report.
-              const shown = await phone.awaited(
-                "a card or her answer",
-                (message) => newCard() ?? (ended(message) ? null : undefined),
-              );
-              shown?.approve();
-            }
-            const outcome = await phone.awaited("her answer", ended);
-            return { taskId, askedAt, outcome };
+            return { taskId, askedAt, ...(await typedOutcome(app, taskId, approve, answered)) };
           },
           async close() {
-            phone.socket.close();
+            app.socket.close();
             await page.close();
           },
         };
@@ -933,7 +1004,7 @@ export async function openLab(options: {
         await page.goto(pages.url.href);
         await page.addScriptTag({ content: script });
 
-        const phone = await connectPhone(sessionId, {
+        const phone = await connectApp(sessionId, {
           voiceCallId,
           callCalendar: 1,
           ...(caller.screen && cards),
@@ -988,7 +1059,7 @@ export async function openLab(options: {
         });
         pendingCard = phone.newestCard;
 
-        await writeFile(opening, JSON.stringify(caller.opening ?? []));
+        await labWrite(home, "opening.json", JSON.stringify(caller.opening ?? []));
         const startedAt = Date.now();
         const { answerSdp, providerSessionId } = await request<{
           answerSdp: string;
@@ -1067,7 +1138,7 @@ export async function openLab(options: {
       },
     };
   } catch (error) {
-    await close();
+    await close().catch(console.error);
     throw error;
   }
 }
