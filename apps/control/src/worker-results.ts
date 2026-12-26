@@ -108,7 +108,7 @@ type WorkerUse = z.infer<typeof workerUsesSchema>[number];
 export type WorkerOutcome = WorkerReport["outcome"] | "unfiled" | "failed" | "cancelled";
 export type PendingDraft = { number: number; state: "saved" | "open" };
 export type WorkerResult = {
-  /** Live facts for a call, kept out of a worker's own report. */
+  /** Live facts from the coordinator, kept out of a worker's own report. */
   drafts?: readonly PendingDraft[];
   handle: string;
   taskName: string;
@@ -300,7 +300,10 @@ function settledState({ state, status }: RunRow): WorkerOutcome | undefined {
 export class WorkerResultStore {
   #ready = false;
 
-  constructor(private readonly database: Database) {}
+  constructor(
+    private readonly database: Database,
+    private readonly pendingDrafts?: (agentId: string) => readonly PendingDraft[] | undefined,
+  ) {}
 
   #db() {
     if (!this.#ready) {
@@ -877,6 +880,7 @@ export class WorkerResultStore {
         run.used_revision ??
         runs.findLast(({ seq, used_revision }) => seq < run.seq && used_revision)?.used_revision;
       const asked = cards.get(run.agent_id);
+      const drafts = this.pendingDrafts?.(run.agent_id);
       const used = filed(outcome) && usesOf(run, runs);
       const result: WorkerResult = {
         handle: run.agent_id,
@@ -889,6 +893,7 @@ export class WorkerResultStore {
           : helperWorkSources(this.#db(), voiceSessionId, run.agent_id),
         ...(used && { used }),
         ...(asked && { cards: [...asked.values()] }),
+        ...(drafts?.length && { drafts }),
         ...(run.decision && { decision: run.decision }),
         ...(run.reference && { reference: run.reference }),
         ...(run.uncertain && { uncertain: run.uncertain }),
@@ -1295,15 +1300,13 @@ export function workerResultState(
     locale?: VoiceLocale;
     isCurrent?: () => boolean;
     onTheirWay?: ReadonlySet<string>;
-    drafts?: (agentId: string) => readonly PendingDraft[] | undefined;
     told?: readonly ResultItem[];
   } = {},
 ): AmbientState & { items: readonly ResultItem[] } {
   const { locale = "en", isCurrent, onTheirWay, told = [] } = options;
   const items = (results ?? []).flatMap((result) => {
     if (onTheirWay?.has(result.handle)) return told.filter(({ key }) => key === result.handle);
-    const drafts = !result.isHidden && options.drafts?.(result.handle);
-    return [workerResultItem(drafts && drafts.length ? { ...result, drafts } : result, locale)];
+    return [workerResultItem(result, locale)];
   });
   return {
     source: "results",

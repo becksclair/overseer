@@ -12,6 +12,7 @@ import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 function startMessenger() {
   const received: string[] = [];
   const calls: string[] = [];
+  const savedProofs = new Map<string, string>();
   /** What the answers to its messages and notes wait for. */
   let mayAnswer: Promise<void> | undefined;
   const done = (name: string, text = "") => {
@@ -100,6 +101,7 @@ function startMessenger() {
         async ({ text }) => {
           done("save_draft", text);
           const draft = { text, proof: "v1", status: "awaiting_confirmation" };
+          savedProofs.set(text, draft.proof);
           return {
             structuredContent: draft,
             content: [{ type: "text", text: JSON.stringify(draft) }],
@@ -118,7 +120,7 @@ function startMessenger() {
             [review]: {
               version: 1,
               kind: "chat",
-              digest: proof,
+              digest: savedProofs.get(text) ?? proof,
               service: "Messenger",
               recipient: { kind: "person", name: "Nora", number: "+12025550101" },
               text,

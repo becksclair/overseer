@@ -4,6 +4,7 @@ import { until } from "@overseer/test-support";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { WorkerResultStore } from "./worker-results.ts";
 import { CARDS, startTypedWork, write, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -235,3 +236,175 @@ test("a filed result changes as the card opens and closes, without a second fili
     finish.resolve();
   }
 });
+
+/** Save during the request, then file after its reply, so the report goes through the feed. */
+async function typedDraft(away = false, send?: Promise<void>) {
+  const work = await startTypedWork(
+    {
+      judgeJob: async () => ({ told: !away, stands: "needs_decision" }),
+      jobAlertTiming: { startDelayMs: 0, seenWaitMs: 0 },
+    },
+    { isOn: true },
+  );
+  const owner = await work.owner("desk", undefined, cards);
+  const savedIt = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const filed = Promise.withResolvers<void>();
+  work.helpWith(async (tools) => {
+    await tools.invoke("codemode", { code: saveFirst }, { toolCallId: "save" });
+    savedIt.resolve();
+    await finish.promise;
+    await tools.invoke(
+      "report_result",
+      { outcome: "answered", decision: "Pending approval.", reference: saved, uncertain: question },
+      { toolCallId: "file", sources: [] },
+    );
+    filed.resolve();
+    if (send) {
+      await send;
+      await tools.invoke("codemode", { code: sendFirst }, { toolCallId: "send" });
+    }
+    return "Finished.";
+  });
+  const [name, args] = write(saved);
+  await owner.say(
+    "start",
+    "Thank Nora for the samples.",
+    [],
+    [
+      [name, { ...args, wait: false }],
+      () => {
+        void savedIt.promise.then(work.keepBusy());
+        return ["list_plugins"];
+      },
+      "answers",
+    ],
+  );
+  expect(work.notes).toEqual(["save_draft " + saved]);
+  const thread = "desk/" + work.ledger.operatorGeneration("desk", "chat")!.threadGeneration;
+  const told = () => new WorkerResultStore(work.ledger.database).told(thread)[0];
+  return { work, owner, finish: finish.resolve, filed: filed.promise, told, thread };
+}
+
+test("typed chat gets changes to a filed draft as the card opens and closes", async () => {
+  const send = Promise.withResolvers<void>();
+  const { work, owner, finish, filed, told } = await typedDraft(false, send.promise);
+  finish();
+  try {
+    await filed;
+    const [first] = await owner.say("saved", "What have you written?", [], ["answers"]);
+    expect(first!.text).toContain("BEGIN WORKER RESULTS");
+    expect(first!.text).toContain(question);
+    expect(first!.text).toContain(noCard);
+    const before = told()!;
+    expect(before.text).toContain(noCard);
+    send.resolve();
+    const card = await owner.card();
+    await owner.say("open", "Can I see it yet?", [], ["answers"]);
+    const opened = told()!;
+    expect(opened.text).toContain("The send card for draft 1 is open.");
+    expect(opened.text).not.toContain(noCard);
+    expect(opened.version).not.toBe(before.version);
+    owner.approve(card, "deny");
+    await until(() => work.ledger.subagents.listForSession("desk")[0]?.status === "completed");
+    await owner.say("closed", "Did that go?", [], ["answers"]);
+    const closed = told()!;
+    expect(closed.version).not.toBe(opened.version);
+    expect(closed.text).toContain("declined");
+    expect(closed.text).not.toContain("The send card for draft 1 is open.");
+    expect(work.notes).toEqual(["save_draft " + saved]);
+  } finally {
+    send.resolve();
+  }
+});
+
+test("a writing turn gets the draft fact with the worker's question, also on the other thread", async () => {
+  const { work, owner, finish, thread, told } = await typedDraft(true);
+  owner.socket.close();
+  await until(() => !work.runtime.appConnected("desk"));
+  work.follow([["write_to_owner", { message: saved + " " + question, covers: ["task-start"] }]]);
+  finish();
+  const post = () =>
+    work.ledger.replay("desk", 0).events.find((e) => e.eventId.startsWith("own-post:"));
+  await until(post);
+  expect(post()?.payload).toMatchObject({ text: saved + " " + question });
+  const writing = work.requests.find(({ tools }) => tools.includes("write_to_owner"))!.text;
+  expect(writing).toContain("BEGIN ENDED WORK");
+  expect(writing).toContain(question);
+  expect(writing).toContain(noCard);
+  const other = new WorkerResultStore(work.ledger.database).forOtherThread.told(thread)[0]!;
+  expect(other.text).toContain(noCard);
+  expect(told()).toBeUndefined();
+  const desk = await work.owner("desk", undefined, cards);
+  await desk.say("again", "What did you write?", [], ["answers"]);
+  expect(told()?.version).toBe(other.version);
+});
+
+for (const state of ["saved", "open"] as const) {
+  test(`a restart drops the live ${state} label without inventing a card or sending`, async () => {
+    const { work, owner, finish, told } = await typedDraft(
+      false,
+      state === "open" ? Promise.resolve() : undefined,
+    );
+    finish();
+    if (state === "open") await owner.card();
+    else await until(() => work.ledger.subagents.listForSession("desk")[0]?.status === "completed");
+    await owner.say("before", "What have you written?", [], ["answers"]);
+    expect(told()?.text).toContain(
+      state === "open" ? "The send card for draft 1 is open." : noCard,
+    );
+    const previous = told()!.version;
+    await work.kill();
+    const again = await work.owner("desk", undefined, cards);
+    const [next] = await again.say("again", "Where is that draft?", [], ["answers"]);
+    expect(next!.text).toContain("BEGIN WORKER RESULTS");
+    expect(told()?.version).not.toBe(previous);
+    expect(told()?.text).toContain(question);
+    expect(told()?.text).not.toContain(noCard);
+    expect(told()?.text).not.toContain("The send card for draft 1 is open.");
+    expect(work.notes).toEqual(["save_draft " + saved]);
+  });
+}
+
+for (const why of ["stale", "too long"] as const) {
+  test(`a draft stays saved when review fails before asking (${why})`, async () => {
+    const work = await startTypedWork({}, { isOn: true });
+    const owner = await work.owner("desk", undefined, cards);
+    let result: unknown;
+    work.helpWith(async (tools) => {
+      const text = why === "too long" ? '"a".repeat(200001)' : JSON.stringify(saved);
+      const proof = why === "stale" ? "old" : "v1";
+      result = await tools.invoke(
+        "codemode",
+        {
+          code: `
+            const text = ${text};
+            await tools.messenger.save_draft({ text });
+            await tools.messenger.send_message({ text, proof: "${proof}" });
+          `,
+        },
+        { toolCallId: "review" },
+      );
+      await tools.invoke(
+        "report_result",
+        { outcome: "answered", decision: "Could not send", reference: "review" },
+        { toolCallId: "file", sources: [] },
+      );
+      return "Could not send.";
+    });
+    const requests = await owner.say(
+      "try",
+      "Send a thank-you to Nora.",
+      [],
+      [write(saved), "answers"],
+    );
+    expect(JSON.stringify(result)).toContain(
+      why === "stale" ? "changed since it was last read" : "too long to show",
+    );
+    expect(JSON.stringify(result)).toContain(noCard);
+    expect(requests.at(-1)!.text).toContain(noCard);
+    const [check] = await owner.say("check", "What happened?", [], ["answers"]);
+    expect(check!.text).not.toContain("BEGIN WORKER RESULTS");
+    expect(work.notes.map((note) => note.split(" ")[0])).toEqual(["save_draft"]);
+  });
+}

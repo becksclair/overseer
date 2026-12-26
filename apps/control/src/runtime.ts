@@ -13947,7 +13947,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const state = workerResultState(results, {
       locale,
       onTheirWay,
-      drafts: (id) => workers.pendingDrafts(id),
       told: ambient.results,
       ...(results && { isCurrent: () => canPeekContext(sessionId) }),
     });

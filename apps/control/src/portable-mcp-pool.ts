@@ -1308,10 +1308,13 @@ export class PortableMcpPool {
       );
     }
 
-    if (options.onDraft && canSendMessage(rawTool["_meta"])) {
+    // A failed review (e.g. a stale digest) never reached the approval step. The draft
+    // stays saved until a successful review, or until a call without approval goes out.
+    const takeDraft = () => {
+      if (!options.onDraft) return;
       const subject = draftSubject(rawTool["_meta"], args.sent);
       if (subject) options.onDraft(fingerprint([id.plugin, id.server, ...subject]), "requested");
-    }
+    };
     const otherHints = hintsWithoutSending(rawTool["_meta"], args.sent);
     const tool = otherHints
       ? { ...cachedTool, annotations: { ...cachedTool.annotations, ...otherHints } }
@@ -1357,6 +1360,7 @@ export class PortableMcpPool {
         // The owner may take minutes to answer, and the approved call needs this connection.
         allowed = await this.#use(conn, "cards", async () => {
           card = await readCard(conn);
+          if (needsApproval) takeDraft();
           const approved = await options.authorize!({
             plugin: id.plugin,
             server: id.server,
@@ -1507,6 +1511,7 @@ export class PortableMcpPool {
     const signal = card.reviewed ? undefined : options.signal;
     const timeoutMs = card.reviewed ? MAX_CALL_TIMEOUT_MS : limitMs;
     const started = performance.now();
+    if (!needsApproval) takeDraft();
     cameTo = "unknown";
     const owner = isAsked ? "The owner asked for this message" : "The owner approved this message";
     const maySend = card.reviewed
