@@ -1460,15 +1460,22 @@ describe("the profile card", () => {
   });
 });
 
-test("a new media connection starts from what is true now and repeats nothing", async () => {
+test("a new media connection starts from what is true now and has nothing to say again", async () => {
   const day = await startDay({
     card: [fact("Photographs birds")],
   });
   await day.call();
   await day.settled();
   day.write("Groceries.md", "## Need Soon\n- [ ] Eggs\n");
+  day.shareCalendar(day.world.google.slice(0, 1));
+  day.world.google.pop();
+  setSystemTime(morning + 5 * 60_000);
+  await day.settled(1_000);
   await day.speak();
+  await day.settled();
+  const cancelled = "Cancelled or taken off the calendar: ";
   expect(day.given()).toContain("Done or removed");
+  expect(day.given().split(cancelled)).toHaveLength(2);
   await day.hangUp("media-recovery");
   await day.connectCall("recovery");
   await day.settled();
@@ -1481,6 +1488,13 @@ test("a new media connection starts from what is true now and repeats nothing", 
     expect(told.split(known)).toHaveLength(2);
   expect(told).not.toContain("Oat milk");
   expect(words(later)).not.toContain("Changed since");
+  // The plan that went is only for her to know. Nothing of it is for her to say aloud.
+  const again = later.filter(({ content }) => content?.includes(cancelled));
+  expect(again.map(({ type }) => type)).toEqual(["session.thinking.append"]);
+  expect(again[0]!.content).toMatch(
+    /as you were already told in this call\. .*\n- Cancelled or taken off the calendar: .*Budget review/u,
+  );
+  expect(again[0]!.content).not.toContain("may not know yet");
 });
 
 test("what changes while she is in Analysis waits until she is back", async () => {
