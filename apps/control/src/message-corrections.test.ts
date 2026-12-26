@@ -540,3 +540,47 @@ test("only a draft that was sent counts as a message before, not one that was ca
   ]);
   expect(work.notes.slice(4)).toEqual(["save_draft Noon is fine."]);
 });
+
+test.each([
+  [
+    "is not taken for a request after it",
+    `Actually, tell ${to} noon works for me.`,
+    "Noon works for me.",
+    true,
+  ],
+  ["still goes if it is something else", `And tell ${to} I'll be late.`, "I'll be late.", false],
+])("what was queued before a message went out %s", async (_what, next, says, asks) => {
+  const checks: { text: string; before: unknown; saidSince: unknown }[] = [];
+  const work = await startTypedWork({
+    // It does as it is told: a request after the last message is new, and so is another subject.
+    judgeAskedMessage: async ({ arguments: given, sentBefore, saidSince }) => {
+      const { text: proposed } = JSON.parse(given);
+      checks.push({ text: proposed, before: sentBefore?.map((one) => one.text), saidSince });
+      return !sentBefore || saidSince || proposed.includes("late") ? "aligned" : "confirm";
+    },
+  });
+  const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
+  const release = work.holdWorkers();
+  work.follow([stated(text), "answers", stated(says), "answers"]);
+  owner.socket.send(task(mac, owner.socket.epoch, "request", request));
+  await until(() => work.workers[0]?.task);
+  await owner.leave("next", next, []);
+  release();
+  await until(() => checks.length > 1);
+  const isOver = () => work.state("next") === "completed";
+  const card = await Promise.race([owner.card(), until(isOver)]);
+  // The first check had both turns, so neither came after the message.
+  expect(checks).toEqual([
+    { text, before: undefined, saidSince: undefined },
+    { text: says, before: [text], saidSince: "" },
+  ]);
+  expect(typeof card === "object").toBe(asks);
+  if (typeof card === "object") owner.approve(card, "deny");
+  await until(isOver);
+  expect(work.notes).toEqual(["send_message " + text, ...(asks ? [] : ["send_message " + says])]);
+
+  // The same words count once they really come later.
+  await owner.say("later", next, [], [stated(says + " Yes.")]);
+  expect(checks.at(-1)?.saidSince).toBe(next);
+  expect(work.notes.at(-1)).toBe(`send_message ${says} Yes.`);
+});

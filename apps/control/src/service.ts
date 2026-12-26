@@ -8163,11 +8163,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 !ledger.conversation.isWithheld(from) &&
                 !isKeptOutTask(ledger.database, from, taskId),
             );
-          /** A typed request is not the one that led to a message of another request. A call goes on. */
-          const saidSince = (all: string) =>
-            dispatch && before.every(({ taskId }) => taskId !== expected.taskId)
-              ? all
-              : (wordsToJudge(before.at(-1)?.since)?.instruction ?? "");
           const changed = "You have added something since.";
           for (let attempt = 0; attempt < 2; attempt++) {
             // The judge's timeout starts only once the owner has finished speaking. A normal
@@ -8181,6 +8176,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!words) return "Nobody could check that you asked for it.";
             let earlier: EarlierSaid[] | undefined;
             const sentBefore = readSent();
+            // Words that waited their turn can have been in the check of an earlier message already.
+            const lastSent = Math.max(...before.map(({ since }) => since));
             const stillCurrent = () => {
               if (speechPending()) return false;
               // What was said before can leave memory, and then nothing may rest on it.
@@ -8234,7 +8231,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ...(earlier.length && { earlier: earlierToJudge(earlier, ownerClock.timeZone) }),
               ...(sentBefore.length && {
                 sentBefore,
-                saidSince: saidSince(words.instruction),
+                saidSince: words.said
+                  .filter(({ at }) => at > lastSent)
+                  .map(({ text }) => text)
+                  .join("\n"),
               }),
               signal,
             });

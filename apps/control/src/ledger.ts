@@ -8452,6 +8452,7 @@ export class Ledger {
    * What the owner asked, then everything they have said or typed since, even if a different
    * device or lane is holding it in a queue. Only the original call contributes earlier words.
    * If a correction is private or does not fit, we cannot check the request without it.
+   * `said` holds the same words by turn, with the time of each.
    */
   messageRequest(commandId: string, maxChars: number, typed?: TaskDispatch, after?: number) {
     return this.transaction(() => {
@@ -8498,23 +8499,25 @@ export class Ledger {
       `)
         .iterate(sessionId, start?.sequence ?? null, since, conversation ?? null);
       const turns: string[] = [];
+      const said: { at: number; text: string }[] = [];
       let instruction = "";
-      const include = (id: string, text: string | null) => {
+      const include = (id: string, text: string | null, at: string) => {
         if (!text) return false;
         const whole = instruction ? text + "\n" + instruction : text;
         if (whole.length > maxChars) return false;
         turns.push(id);
+        said.unshift({ at: Date.parse(at), text });
         instruction = whole;
         return true;
       };
       const cleared = readCleared(db, sessionId, from?.callId);
       for (const row of later) {
         if (row.sessionId === sessionId && cleared.hides(row)) return;
-        if (!include(row.eventId, row.text)) return;
+        if (!include(row.eventId, row.text, row.createdAt)) return;
       }
       const hasNewSpeech = turns.length > 0;
       if (typed) {
-        if (!include(commandId, typed.instruction)) return;
+        if (!include(commandId, typed.instruction, since)) return;
       } else if (from && start) {
         const rows = db
           .query<Words, [string, number, number]>(`
@@ -8531,11 +8534,11 @@ export class Ledger {
           if (!leg) continue;
           if ((this.usage.logicalCallForLeg(sessionId, leg) ?? leg) !== from.callId) break;
           if (after !== undefined && Date.parse(row.createdAt) <= after) break;
-          if (cleared.hides(row) || !include(row.eventId, row.text)) break;
+          if (cleared.hides(row) || !include(row.eventId, row.text, row.createdAt)) break;
         }
         if (turns.length === before) return;
       }
-      return { instruction, revision: JSON.stringify([turns, instruction]), hasNewSpeech };
+      return { instruction, said, revision: JSON.stringify([turns, instruction]), hasNewSpeech };
     });
   }
 
