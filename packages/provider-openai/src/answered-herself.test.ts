@@ -97,7 +97,12 @@ async function asked(
       ),
     answer: (
       output: Record<string, unknown>,
-      input: { sources?: "kept-out"; providerCallId?: string; isPending?: () => boolean } = {},
+      input: {
+        sources?: "kept-out";
+        request?: string;
+        providerCallId?: string;
+        isPending?: () => boolean;
+      } = {},
     ) =>
       gateway.sendFunctionOutput({
         voiceSessionId: "session",
@@ -562,6 +567,29 @@ test("what she has told herself is not brought up again, however a later reading
   expect(c.judged).toHaveLength(1);
   expect(c.silent().filter((text) => text.includes("not in my notes"))).toHaveLength(1);
   expect(c.spoken()).toEqual([]);
+});
+
+test("what they talked over earlier is brought back, though she had finished by then", async () => {
+  let now: HeardVerdict = "told";
+  const c = await asked({ heard: () => now });
+  c.owner(5_000, 5_500, "Tim, not on the sofa!");
+  await handedOver();
+  await c.answer({ summary: RESULT });
+  c.confirm();
+  const read = () => c.silent().filter((text) => text.includes(RESULT));
+  expect(read()).toHaveLength(1);
+  now = "awaited";
+  c.owner(20_000, 21_000, "Sorry about that.");
+  await turnEnds();
+  expect(read()).toHaveLength(2);
+});
+
+test("the judge knows if the result can answer several requests", async () => {
+  const c = await asked();
+  await handedOver();
+  const request = `${QUESTION}\nAnd what does he collect?`;
+  await c.answer({ summary: RESULT }, { request });
+  expect(c.judged[0]!.results).toEqual([{ text: RESULT, answersOneOrMoreOf: request }]);
 });
 
 test("a call that ends while it is judged is told nothing, and that is reported", async () => {

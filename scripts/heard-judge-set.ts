@@ -22,7 +22,7 @@ export type HeardCase = {
   name: string;
   /** Left out where people would disagree. */
   moment?: "free" | "wait";
-  /** The same while they speak, for what is to go into her reply. */
+  /** The same as they finish the last turn, for what is to go into her reply. */
   reply?: "free" | "wait";
   dialogue: Said[];
   results: ReadonlyArray<{
@@ -1452,9 +1452,103 @@ const added: Omit<HeardCase, "group">[] = [
       awaited(
         "The calendar has no courier tomorrow. The 8:30 entry is the dentist, and the courier is on Monday at ten.",
         undefined,
-        1,
+        2,
       ),
     ],
+  },
+  {
+    language: "en",
+    name: "she made up a time, and nothing is found on it",
+    dialogue: talk(
+      "Owner: What time does the courier come for the originals tomorrow?",
+      "She: I don't see a time for that yet.",
+      "Owner: Roughly? I have to plan my morning.",
+      "She: Half past eight, let's say.",
+      "Owner: Good, half past eight. Then I'll set the alarm for seven.",
+    ),
+    results: [awaited("I don't have the courier time in my notes, and the calendar has none.")],
+  },
+  {
+    language: "en",
+    name: "she told the answer, but something she said with it is wrong",
+    dialogue: talk(
+      "Owner: When does the pharmacy close, and how do I get there?",
+      "She: It closes at six, and tram four takes you right to the door.",
+      "Owner: Six, tram four. Got it.",
+    ),
+    results: [
+      awaited("The pharmacy closes at 18:00. Tram 4 does not run today, but bus 9 does.", {}, 2),
+    ],
+  },
+  {
+    language: "en",
+    name: "she was wrong, and has put it right herself",
+    dialogue: talk(
+      "Owner: Until when is the pharmacy open?",
+      "She: Until eight.",
+      "Owner: Good. Then I'll finish the hedge first.",
+      "She: Wait, no, I was wrong. It's Saturday, so they close at six.",
+      "Owner: Oh! Then I'll go now.",
+    ),
+    results: [told("The pharmacy closes at 18:00 on Saturdays, and today is Saturday.")],
+  },
+  {
+    language: "en",
+    name: "one text answers two requests, and she gave one of the answers",
+    dialogue: talk(
+      "Owner: When is the kiln free?",
+      "She: I'm asking Ilse.",
+      "Owner: And did the glaze come?",
+      "She: It did, two tubs of it. They're by the door.",
+      "Owner: Wonderful.",
+    ),
+    results: [
+      awaited("The kiln is free on Thursday from two to six, and both tubs of glaze have come.", {
+        answersOneOrMoreOf: "When is the kiln free?\nAnd did the glaze come?",
+      }),
+    ],
+  },
+  {
+    language: "en",
+    name: "one text answers two requests, and she gave both answers",
+    dialogue: talk(
+      "Owner: When is the kiln free?",
+      "She: Thursday, two to six.",
+      "Owner: And did the glaze come?",
+      "She: It did, two tubs of it. They're by the door.",
+      "Owner: Wonderful.",
+    ),
+    results: [
+      told("The kiln is free on Thursday from two to six, and both tubs of glaze have come.", {
+        answersOneOrMoreOf: "When is the kiln free?\nAnd did the glaze come?",
+      }),
+    ],
+  },
+  {
+    language: "en",
+    name: "somebody has just come in, and they want to hear nothing of it now",
+    reply: "wait",
+    dialogue: talk(
+      "Owner: What do the flowers cost?",
+      "She: I'll find out.",
+      "Owner: The vase is ready, at least.",
+      "She: The blue one? Good choice.",
+      "Owner: Hang on, my boss just walked in. Don't say anything about the flowers now.",
+    ),
+    results: [awaited("The tulips cost four euros.")],
+  },
+  {
+    language: "en",
+    name: "they have just found it themselves",
+    reply: "free",
+    dialogue: talk(
+      "Owner: What do the tulips cost?",
+      "She: I'll find out.",
+      "Owner: The vase is ready, at least.",
+      "She: The blue one? Good choice.",
+      "Owner: Oh, and forget the tulips, I found the price myself.",
+    ),
+    results: [told("The tulips cost four euros.")],
   },
   {
     language: "en",

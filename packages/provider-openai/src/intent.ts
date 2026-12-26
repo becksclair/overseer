@@ -1838,6 +1838,8 @@ export type HeardResult = {
   request?: string;
   /** What the user had asked for, if the text is only a part of what came back on it. */
   partOfAnswerTo?: string;
+  /** What the user had asked for, if that was several things and the text can answer each of them. */
+  answersOneOrMoreOf?: string;
   /** What a helper of the assistant was to find or do, if the text is what it came back with. */
   helperTask?: string;
   /** It was not written for the user, but left for the assistant to deal with. */
@@ -1853,7 +1855,10 @@ export type HeardJudge = (
     results: readonly HeardResult[];
     /** Nobody is speaking, and she may begin. */
     isSilent: boolean;
-    /** The user is speaking, and one of these may be given to her to add to her reply. */
+    /**
+     * The last turn is what the user is just finishing to say, and one of these may be given to her
+     * to add to her reply.
+     */
     isReplyDue?: boolean;
     /** The results, by index, of which is asked whether they prove her wrong. */
     mayCorrect?: readonly number[];
@@ -1887,12 +1892,12 @@ const HEARD_CHOICES = [
   {
     value: "closed",
     description:
-      "The assistant said aloud what this result comes to, in whatever words, rounded or summed up, even if she knew it before it came in. Or the user found it out elsewhere, knows it already, called it off, no longer needs it or wants no word of it. Or a result further down the list corrects this one. Or it only says that something failed, was not found, is not known or is still to come, and the user has by now what that was for, from wherever. Or it only tells the assistant what to do, such as where to look or what to answer, and she has done that",
+      "The assistant said aloud what this result comes to, in whatever words, rounded or summed up, even if she knew it before it came in. If it answers more than one thing, she gave all of these answers. Or the user found it out elsewhere, knows it already, called it off, no longer needs it or wants no word of it. Or a result further down the list corrects this one. Or it only says that something failed, was not found, is not known or is still to come, and the user has by now what that was for, from wherever. Or it only tells the assistant what to do, such as where to look or what to answer, and she has done that",
   },
   {
     value: "open",
     description:
-      "The assistant has not said aloud what this result comes to: she only said that she is looking, that she will do it, that she has found it, that it is there or that she will tell it, broke off before it, told only another result, or spoke of something else that sounds alike. A promise to do something does not say that it is done. Also when the user asked to hear it later, or when it is news that corrects an earlier result",
+      "The assistant has not said aloud what this result comes to: she only said that she is looking, that she will do it, that she has found it, that it is there or that she will tell it, broke off before it, gave only one of several answers in it, told only another result, or spoke of something else that sounds alike. A promise to do something does not say that it is done. Also when the user asked to hear it later, or when it is news that corrects an earlier result",
   },
 ];
 const MISSED_CHOICES = [
@@ -1913,7 +1918,7 @@ const CORRECTS_THRESHOLD = 0.8;
 const NOT_CORRECTED = {
   value: "none",
   description:
-    "No. It confirms, completes or adds to what she said, or it is about something else. Or she had only said that she did not know yet, was still looking or had found nothing so far. Or it only says that the assistant or a helper lacks or did not find what she told, which does not show that it is wrong",
+    "No. It confirms, completes or adds to what she said, or it is about something else. Or she had only said that she did not know yet, was still looking or had found nothing so far. Or she has put it right herself since. Or it only says that the assistant or a helper lacks or did not find what she told, which does not show that it is wrong",
 };
 /** Enough of a turn to recognise it. All of it is in the dialogue. */
 const SAID_CHARS = 200;

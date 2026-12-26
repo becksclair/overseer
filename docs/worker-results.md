@@ -106,16 +106,21 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   - She reads whether they asked for it and still want to know. She also reads that it came after her
     last words, as long as she has not spoken since. Until then nothing counts as perhaps told, and
     only a clear verdict closes it.
-  - A result that says what she had already told them by herself is given to her silently. If they had
-    heard her to the end, it is closed with that, and no later reading opens it again. One in several
-    parts stays open until each part is found told.
+  - A result that says what she had already told them by herself is given to her silently. If she had
+    finished and they had not talked over her, it is closed with that, and no later reading opens it
+    again. One in several parts stays open until each part is found told, and one text that answers
+    several requests until she has given each answer in it.
   - Silent notes come before her replies. If she has read two and somebody waits for it, the third is
-    given to her to say as the owner finishes, unless something keeps them from listening. That happens
-    once.
+    given to her to say as the owner finishes. The judge first reads the words that they are
+    finishing, in the pause that ends the turn. If these settle it, it is closed. If something keeps
+    them from listening, or the judge is unsure or late, the third note is silent as well. So it is
+    if the words may be for the camera or, with Computer Use on, for the computer. There is one such
+    cue, and no silence is broken for it after that.
   - A note that the operator left for her (`notesToHer`) is a part of its own. She reads that it is
-    still hers to deal with, not that the owner has not heard it.
-  - If a result shows that something she said is wrong, she reads what she had said ahead of it. An
-    unsure judge says nothing of that.
+    still hers to deal with, not that the owner has not heard it. It is never given to her to say.
+  - If a result shows that something she said is wrong, she reads all that she had said in that turn
+    ahead of it, once for all results that show it. Until then it does not count as perhaps told,
+    since it was her wrong words that sounded like it. An unsure judge says nothing of that.
   - The log event `unheard` names the parts of an answer by number, with the probabilities that the
     judge gave for each, and holds none of their words.
 - **What the owner has heard.** `WorkerResultStore.saidOnCall(sessionId, agentId)` says `yes`,

@@ -62,6 +62,14 @@ export function noteDue(answer: UnheardAnswer): "soon" | "late" | undefined {
   if (sinceNote >= TURNS_BETWEEN_NOTES * (lateNotes + 1)) return "late";
 }
 
+/** A turn of hers that a result proves wrong. All results that do share it. */
+export type Correction = {
+  /** What she said there, as long as it may be used. */
+  words: () => string | undefined;
+  /** She has read once that it was wrong, and still has that. */
+  isQuoted?: boolean;
+};
+
 /** An answer that was sent to be said and that, as far as is known, the owner has not heard. */
 export type UnheardAnswer = {
   /** Names one that is not sent as an answer, so that it is followed only once. */
@@ -122,8 +130,8 @@ export type UnheardAnswer = {
   isFresh?: boolean;
   /** On the last reading they still lacked it, for sure or perhaps. */
   wanted?: "surely" | "perhaps" | undefined;
-  /** What she had told them that it proves wrong, as long as her words may be used. */
-  corrects?: () => string | undefined;
+  /** What she had told them that it proves wrong. */
+  corrects?: Correction;
   /** She has read all of it in a note that says so. */
   isNoted?: true;
   /** She had told it before it came. It is settled once Live has confirmed these appends with it. */
@@ -339,7 +347,8 @@ const shortened = (text: string) =>
 /**
  * What the judge reads of an answer to recognise it. The words of one that is kept out, such as an
  * opened password, stay out of it. Without a request to name it by it cannot be judged. A part of a
- * result, or what one worker found, can be understood only with what was asked for.
+ * result, or what one worker found, can be understood only with what was asked for. One that can
+ * answer several requests is told once she has given each answer in it.
  */
 export function forJudge({
   about,
@@ -353,12 +362,14 @@ export function forJudge({
   UnheardAnswer,
   "about" | "sources" | "request" | "task" | "whole" | "isForHer" | "isFresh"
 >): HeardResult | undefined {
+  const isPart = Boolean(whole || task);
   const isAfterHer = isFresh ? { cameAfterHerLastWords: true as const } : {};
   if (sources === "kept-out")
     return request ? { request: shortened(request), text: "(private)", ...isAfterHer } : undefined;
   return {
     text: shortened(about),
-    ...((whole || task) && request && { partOfAnswerTo: shortened(request) }),
+    ...(isPart && request && { partOfAnswerTo: shortened(request) }),
+    ...(!isPart && request?.includes("\n") && { answersOneOrMoreOf: shortened(request) }),
     ...(task && { helperTask: shortened(task) }),
     ...(isForHer && { isNoteToAssistant: true as const }),
     ...isAfterHer,
@@ -416,6 +427,7 @@ function forgetNote(answer: UnheardAnswer): void {
   delete answer.notes;
   delete answer.isRaised;
   delete answer.isLeftToHer;
+  if (answer.corrects) answer.corrects.isQuoted = false;
 }
 
 /** Whether she spoke from `fromMs` to `toMs` with none of their words over hers: they heard that. */
@@ -444,6 +456,8 @@ export class UnheardAnswers {
   readonly #answers = new Set<UnheardAnswer>();
   /** What was said while a result waited for its place among it. */
   #heard: Utterance[] = [];
+  /** By the turn of hers. */
+  #corrections = new Map<object, Correction>();
 
   /** The parts of one that is kept out are told apart by nothing, and a question is one thing. */
   sent(id: string | undefined, answer: UnheardAnswer): void {
@@ -645,7 +659,8 @@ export class UnheardAnswers {
   /**
    * Those that reached her before `ms`, that somebody may be waiting for, and for which every turn
    * was read or is among the `visible` last ones. A silence is broken once for each, and never for
-   * one that is kept out: nobody should hear a password read out into a quiet room.
+   * one that is kept out: nobody should hear a password read out into a quiet room. What was left
+   * for her to deal with is not theirs to hear either.
    */
   before(ms: number, visible: number, at: "turn" | "silence"): UnheardAnswer[] {
     return [...this.#answers].filter(
@@ -657,6 +672,7 @@ export class UnheardAnswers {
           (!answer.isRaised &&
             !answer.isLeftToHer &&
             !answer.isLikelyTold &&
+            !answer.isForHer &&
             answer.sources !== "kept-out")) &&
         !answer.isRefused &&
         !answer.isPassing &&
@@ -682,6 +698,18 @@ export class UnheardAnswers {
     delete answer.notes;
     delete answer.isRaised;
     delete answer.wasNoted;
+  }
+
+  /**
+   * It proves this turn of hers wrong. That it sounds like something she has told says nothing then,
+   * until she has read that those words were wrong and may have put them right.
+   */
+  provesWrong(answer: UnheardAnswer, turn: object, words: Correction["words"]): void {
+    const correction = this.#corrections.get(turn) ?? { words };
+    this.#corrections.set(turn, correction);
+    answer.corrects = correction;
+    delete answer.isLikelyTold;
+    if (!correction.isQuoted) delete answer.isUnclear;
   }
 
   /** A judge has read the first `turns` of those since it came, and found it told in none. */
@@ -710,6 +738,7 @@ export class UnheardAnswers {
   clear(): void {
     for (const answer of this.#answers) this.letGo(answer);
     this.#heard = [];
+    this.#corrections.clear();
   }
 
   /**
@@ -719,16 +748,19 @@ export class UnheardAnswers {
   forgetNotes(): void {
     for (const answer of this.#answers) {
       delete answer.unread;
+      delete answer.toRead;
       delete answer.note;
       delete answer.isNoted;
       delete answer.refusals;
       answer.isLost = true;
     }
+    for (const correction of this.#corrections.values()) correction.isQuoted = false;
   }
 
   /** For a new connection of the same call, whose clock is another one and which has read nothing. */
   carried(): UnheardAnswers {
     const next = new UnheardAnswers();
+    next.#corrections = this.#corrections;
     const copies = new Map<UnheardAnswer, UnheardAnswer>();
     for (const answer of this.#answers) {
       if (answer.isPassing) continue;
