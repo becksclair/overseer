@@ -121,6 +121,11 @@ test("without a word on what it may accept, everything that costs more comes bac
         "What the goal says. Every price, fee and replacement comes back to you first.",
       Replacements: "Each one comes back to you first, also these:\nAlmond cake\nLemon cake",
     });
+  // Without a mandate to act, the check of an offer leaves each one to the owner.
+  const { standingPreferences: _, ...permitted } = POLICY;
+  expect(card(permitted, { action: undefined })).toMatchObject({
+    "May agree to": "What the goal says. Every price, fee and replacement comes back to you first.",
+  });
   // An amount that is not set counts as none there.
   expect(card({ permittedActions: ["purchase"] })["Spend at most"]).toStartWith("Nothing.");
 });

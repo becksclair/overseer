@@ -47,9 +47,10 @@ const moment = (iso: string, timeZone?: string) =>
   });
 
 /** The limits and the replacements of a purchase or booking, as the check of an offer reads them. */
-function terms(policy: PhoneErrandPolicy) {
+function terms(policy: PhoneErrandPolicy, action?: PhoneErrandMandate["action"]) {
   const { permittedActions = [], approvedSubstitutions = [], standingPreferences } = policy;
-  const decides = permittedActions.length > 0 && !standingPreferences?.length;
+  const decides =
+    action === "transaction" && permittedActions.length > 0 && !standingPreferences?.length;
   const limit = (amount: number | undefined) =>
     amount !== undefined
       ? euros(amount)
@@ -105,7 +106,7 @@ export function errandCard(
       ? { "May agree to": "Nothing. It only asks." }
       : mandate?.action === "status"
         ? { "May agree to": "Nothing. It only asks how something stands." }
-        : terms(policy)),
+        : terms(policy, mandate?.action)),
     [`May call instead, if they decline${callsAgain ? " or nobody answers" : ""}`]:
       others?.join("\n"),
     "Order and notes": orderOrDetails !== goal && orderOrDetails,
