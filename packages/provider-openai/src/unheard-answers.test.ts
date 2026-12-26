@@ -509,28 +509,39 @@ const judge = (respond: (body: any) => Response) =>
     fetch: (async (_url, init) => respond(JSON.parse(String(init?.body)))) as typeof fetch,
   });
 
+/** Its two answers about one result. */
+const answers = (closed: number, missed: number) => [
+  { choice: "closed", confidence: 0.1, probabilities: [{ value: "closed", probability: closed }] },
+  { choice: "missed", confidence: 0.1, probabilities: [{ value: "missed", probability: missed }] },
+];
+
 test("the judge is asked once about all results, and an unsure answer is no verdict", async () => {
   let body: any;
   const verdicts = await judge((asked) => {
     body = asked;
     return Response.json({
       answers: [
-        { choice: "told", confidence: 0.95 },
-        { choice: "awaited", confidence: 0.5 },
-        { choice: "minor", confidence: 0.9 },
+        ...answers(0.9, 0.9),
+        ...answers(0.1, 0.9),
+        ...answers(0.6, 0.9),
+        ...answers(0.1, 0.1),
       ],
     });
   })({
     dialogue: [{ role: "assistant", text: "The tulips are four euros." }],
-    results: [TULIPS, ROSES, "Done."],
+    results: [TULIPS, ROSES, "Perhaps.", "Done."],
   });
-  expect(verdicts).toEqual(["told", undefined, "minor"]);
-  expect(body.questions.map(({ name }: { name: string }) => name)).toEqual([
-    "result_1",
-    "result_2",
-    "result_3",
-  ]);
+  expect(verdicts).toEqual(["told", "awaited", undefined, "minor"]);
+  expect(body.questions).toHaveLength(8);
   expect(body.input.at(-1).content).toContain(`{"result":2,"text":"${ROSES}"}`);
+});
+
+test("a result that the judge left out has no verdict", async () => {
+  const verdicts = await judge(() => Response.json({ answers: answers(0.1, 0.9) }))({
+    dialogue: [],
+    results: [TULIPS, ROSES],
+  });
+  expect(verdicts).toEqual(["awaited", undefined]);
 });
 
 test("a judge that cannot be reached knows nothing of any result", async () => {

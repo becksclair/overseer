@@ -20,7 +20,7 @@ import { meterCalls } from "./voice-spend.ts";
 /** What one judgement can come to, rounded up. */
 const TOKENS = { inputTokens: 2_000, outputTokens: 50 };
 
-type Answer = { choice?: string; confidence?: number };
+type Answer = { probabilities?: Array<{ value: string; probability: number }> };
 
 if (import.meta.main) {
   const { values } = parseArgs({
@@ -81,25 +81,25 @@ if (import.meta.main) {
                   ? "REPEATED"
                   : "open, but as the other kind";
         judged.push({ group, stands, effect });
-        const { choice, confidence } = given[index] ?? {};
+        const sure = ["closed", "missed"].map((wanted, offset) =>
+          given[index * 2 + offset]?.probabilities
+            ?.find(({ value }) => value === wanted)
+            ?.probability.toFixed(2),
+        );
         console.log(
-          `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, judged ${choice} ${confidence?.toFixed(2)}`,
+          `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, closed ${sure[0]}, missed ${sure[1]}`,
         );
       });
     }
     const effects = ["right", "unsure", "LOST", "REPEATED", "open, but as the other kind"];
-    console.table(
-      Object.fromEntries(
-        Object.entries(Object.groupBy(judged, ({ group, stands }) => `${group} ${stands}`)).map(
-          ([which, all = []]) => [
-            which,
-            Object.fromEntries(
-              effects.map((effect) => [effect, all.filter((one) => one.effect === effect).length]),
-            ),
-          ],
-        ),
-      ),
-    );
+    const table: Record<string, Record<string, number>> = {};
+    for (const { group, stands, effect } of judged) {
+      const row = (table[`${group} ${stands}`] ??= Object.fromEntries(
+        effects.map((one) => [one, 0]),
+      ));
+      row[effect]!++;
+    }
+    console.table(table);
     const sorted = took.toSorted((a, b) => a - b);
     const at = (share: number) => Math.round(sorted[Math.floor((sorted.length - 1) * share)]!);
     console.log(`Took ${at(0.5)} ms in the middle, ${at(0.95)} ms at 95%, ${at(1)} ms at most`);
