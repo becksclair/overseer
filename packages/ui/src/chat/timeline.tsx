@@ -49,6 +49,7 @@ import { createRange } from "./range.ts";
 import { createRecords } from "./records.ts";
 import { SubagentRow } from "./subagent.tsx";
 import type { Findable } from "./search.tsx";
+import { leavesNoFocus } from "../leaving-focus.ts";
 import { createTableEdits } from "../table-edits.ts";
 import "./timeline.css";
 
@@ -761,6 +762,11 @@ function isFreshRow(createdAt?: string): boolean {
   return !Number.isFinite(parsed) || Math.abs(Date.now() - parsed) < FRESH_ENTRY_WINDOW_MS;
 }
 
+/** Closing a view by hand also returns a focus that is nowhere, as after a tap in WebKit. */
+function returnsFocus(view: Element, byHand: boolean) {
+  return byHand ? leavesNoFocus(view) : view.contains(document.activeElement);
+}
+
 export function mountChatTimeline(container: HTMLElement, options: ChatTimelineOptions = {}) {
   const root = createRoot(container);
   const records = createRecords();
@@ -967,13 +973,14 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     if (searching) return searching.querySelector("input")?.focus();
     removeCallView();
     found = undefined;
-    searching = cover("chat-search", "Search", closeSearch);
+    searching = cover("chat-search", "Search", leaveSearch);
     reportPinned();
     render();
   }
-  function closeSearch() {
+  const leaveSearch = () => closeSearch(true);
+  function closeSearch(byHand = false) {
     if (!searching) return;
-    if (searching.contains(document.activeElement)) options.searchButton?.focus();
+    if (returnsFocus(searching, byHand)) options.searchButton?.focus();
     searching.remove();
     searching = undefined;
     uncover();
@@ -981,7 +988,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     render();
   }
   function goTo({ id, call, inTranscript }: Findable, terms: readonly string[]) {
-    closeSearch();
+    leaveSearch();
     found = { id, terms };
     if (inTranscript) openCall(call!.callId);
     else range.around((item) => showsRow(item, id));
@@ -995,7 +1002,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     const call = findCall(callId);
     if (!call || reading()) return;
     removeCallView();
-    const host = cover("", "Call transcript", closeCall);
+    const host = cover("", "Call transcript", leaveCall);
     const bar = document.createElement("header");
     bar.className = "chat-call-bar";
     const scroller = document.createElement("div");
@@ -1008,10 +1015,11 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     reportPinned();
     render();
   }
-  function closeCall() {
+  const leaveCall = () => closeCall(true);
+  function closeCall(byHand = false) {
     const view = reading();
     if (!view) return;
-    const hadFocus = view.host.contains(document.activeElement);
+    const isLost = returnsFocus(view.host, byHand);
     view.host.inert = true;
     view.host.dataset.leaving = "true";
     view.leaving = setTimeout(() => {
@@ -1020,7 +1028,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     }, CALL_VIEW_LEAVE_MS);
     found = undefined;
     uncover();
-    if (hadFocus)
+    if (isLost)
       container
         .querySelector<HTMLElement>(`[data-call-id="${CSS.escape(view.callId)}"] .chat-call-open`)
         ?.focus({ preventScroll: true });
@@ -1119,7 +1127,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
                 }}
                 onChoose={goTo}
                 onRetry={() => options.onOlder?.(true)}
-                onClose={closeSearch}
+                onClose={leaveSearch}
               />
             </Suspense>,
             searching,
@@ -1127,7 +1135,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
         {opened && call && (
           <>
             {createPortal(
-              <CallBar key={opened.callId} call={call} autoFocus={!found} onBack={closeCall} />,
+              <CallBar key={opened.callId} call={call} autoFocus={!found} onBack={leaveCall} />,
               opened.bar,
             )}
             {createPortal(

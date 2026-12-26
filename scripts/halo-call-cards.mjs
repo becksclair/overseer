@@ -259,6 +259,10 @@ export async function proveChatSearch(page, { press, picture, theme }) {
 
   await press(open);
   assert(await field.evaluate((element) => element === document.activeElement));
+  await press(view.getByRole("button", { name: "Back to the chat" }));
+  await view.waitFor({ state: "detached" });
+  assert(await open.evaluate((element) => element === document.activeElement), "The focus is back");
+  await press(open);
   await field.fill("LIGHTHOUSE");
   await results.nth(2).waitFor();
   assert.deepEqual(
@@ -303,6 +307,19 @@ export async function proveChatSearch(page, { press, picture, theme }) {
   await view.getByText("Nothing found in the messages and calls of this conversation.").waitFor();
   await page.keyboard.press("Escape");
   await view.waitFor({ state: "detached" });
+
+  // A message sent beside an open view closes it, which does not move the focus to its opener.
+  const openCall = page.locator('[data-call-id="search"] .chat-call-open');
+  for (const [index, opener] of [open, openCall].entries()) {
+    await press(opener);
+    await view.waitFor();
+    // The stand-in daemon dates the next event a minute later than this one, which is now.
+    await event(conversation().typed("Noted.", 239 + index / 100, "assistant"));
+    await page.locator("#task-form textarea").fill("Thank you.");
+    await press(page.locator('#task-form button[type="submit"]'));
+    await view.waitFor({ state: "detached" });
+    assert(await opener.evaluate((element) => element !== document.activeElement));
+  }
 }
 
 const QUESTION_ID = "owner-msg:turn:escalation:esc_1";

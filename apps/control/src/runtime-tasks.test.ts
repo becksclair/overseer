@@ -35,7 +35,7 @@ import {
   type AllowedCallOutcome,
   type PortableMcpCallAuthorization,
 } from "./portable-mcp-pool.ts";
-import { startBoundSession, t3Ledger } from "./test-support.ts";
+import { refuseCancels, startBoundSession, t3Ledger } from "./test-support.ts";
 import { AcknowledgementFailed } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
@@ -7221,6 +7221,30 @@ describe("queueing work while T3 is down", () => {
 
       voice.operator.available = true;
       await Bun.sleep(100);
+      expect(voice.operator.actions).toEqual([]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request whose Cancel could not be saved is dropped when its turn comes", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      const held = () => voice.dispatches().at(-1)!;
+      expect(held().state).toBe("queued");
+      const saveAgain = refuseCancels(voice.runtime.ledger);
+      voice.inbox.socket.send(
+        JSON.stringify({
+          ...cancelTask(voice.session.connectionEpoch),
+          taskId: held().task_id,
+        }),
+      );
+      expect((await voice.inbox.type("error")).error.code).toBe("cancel_not_saved");
+      saveAgain();
+      voice.operator.available = true;
+      await until(() => held().state === "cancelled");
       expect(voice.operator.actions).toEqual([]);
     } finally {
       await voice.close();

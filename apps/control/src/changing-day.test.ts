@@ -1337,6 +1337,68 @@ test("work she hands over hears of no calendar once it is not shared", async () 
   expect(await day.delegate("Is my class still on?")).not.toContain("device shares");
 });
 
+const lookedAgain = async (day: Awaited<ReturnType<typeof startDay>>, minutes: number) => {
+  setSystemTime(morning + minutes * 60_000);
+  await day.speak();
+  await day.settled();
+  return words(day.take());
+};
+
+describe.each(["new media", "Analysis"])("a plan she had told of, over %s", (what) => {
+  /** The connection goes, and `meanwhile` happens before the next one starts. */
+  const reopen = async (
+    day: Awaited<ReturnType<typeof startDay>>,
+    meanwhile: () => void = () => {},
+  ) => {
+    if (what === "Analysis") await day.connectCall("enter");
+    else await day.hangUp("media-recovery");
+    meanwhile();
+    // A phone's calendar is taken once a second.
+    await day.settled(1_000);
+    await day.connectCall(what === "Analysis" ? "exit" : "recovery");
+    await day.settled();
+  };
+  test.each([
+    ["is told as cancelled once the calendar can be read again", false],
+    ["is no news if it still stands", true],
+  ])("%s", async (_, stands) => {
+    const day = await startDay({ calendarShared: false });
+    await day.call();
+    await day.settled();
+    expect(day.given()).toContain("Lunch with Nora");
+    day.world.isGoogleAway = true;
+    await lookedAgain(day, 22);
+    await reopen(day);
+    expect(words(day.take())).not.toContain("Lunch with Nora");
+
+    day.world.isGoogleAway = false;
+    if (!stands) day.world.google = [];
+    const found = await lookedAgain(day, 28);
+    if (stands) {
+      expect(found).toMatch(/^- Wed 2:00.*Lunch with Nora$/mu);
+      expect(found).not.toMatch(/New:|may not know yet/u);
+    } else expect(found).toMatch(lunchCancelled);
+    expect(await lookedAgain(day, 34)).not.toContain("Lunch with Nora");
+  });
+
+  test("is told as cancelled if the calendar already says so at the start", async () => {
+    const day = await startDay();
+    await day.call();
+    await day.settled();
+    expect(day.given()).toContain("Lunch with Nora");
+    await reopen(day, () => {
+      setSystemTime(morning + 5 * 60_000);
+      day.world.google = [];
+      day.shareCalendar([]);
+    });
+    await day.speak();
+    await day.settled();
+    const told = words(day.take());
+    expect(told).toMatch(lunchCancelled);
+    expect(told.split("Lunch with Nora")).toHaveLength(2);
+  });
+});
+
 describe("the profile card", () => {
   test("a cached one opens the call while its refresh runs, and only its changes follow", async () => {
     const answer = Promise.withResolvers<OwnerCardRefresh>();
@@ -1398,15 +1460,22 @@ describe("the profile card", () => {
   });
 });
 
-test("a new media connection starts from what is true now and repeats nothing", async () => {
+test("a new media connection starts from what is true now and has nothing to say again", async () => {
   const day = await startDay({
     card: [fact("Photographs birds")],
   });
   await day.call();
   await day.settled();
   day.write("Groceries.md", "## Need Soon\n- [ ] Eggs\n");
+  day.shareCalendar(day.world.google.slice(0, 1));
+  day.world.google.pop();
+  setSystemTime(morning + 5 * 60_000);
+  await day.settled(1_000);
   await day.speak();
+  await day.settled();
+  const cancelled = "Cancelled or taken off the calendar: ";
   expect(day.given()).toContain("Done or removed");
+  expect(day.given().split(cancelled)).toHaveLength(2);
   await day.hangUp("media-recovery");
   await day.connectCall("recovery");
   await day.settled();
@@ -1419,6 +1488,13 @@ test("a new media connection starts from what is true now and repeats nothing", 
     expect(told.split(known)).toHaveLength(2);
   expect(told).not.toContain("Oat milk");
   expect(words(later)).not.toContain("Changed since");
+  // The plan that went is only for her to know. Nothing of it is for her to say aloud.
+  const again = later.filter(({ content }) => content?.includes(cancelled));
+  expect(again.map(({ type }) => type)).toEqual(["session.thinking.append"]);
+  expect(again[0]!.content).toMatch(
+    /as you were already told in this call\. .*\n- Cancelled or taken off the calendar: .*Budget review/u,
+  );
+  expect(again[0]!.content).not.toContain("may not know yet");
 });
 
 test("what changes while she is in Analysis waits until she is back", async () => {

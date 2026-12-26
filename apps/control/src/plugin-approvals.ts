@@ -146,12 +146,32 @@ const OWN_BECAME: Partial<typeof BECAME> = {
   unknown: "How it ended is not known, so it may or may not have been done.",
 };
 
-/** For the operator, which cannot see the cards and hears of a tap only from the owner. */
-export function ownerCardBrief(card: OwnerCard, isCutOff: boolean): string {
-  const { at, plugin, tool, sendsMessage, to, state } = card;
-  const what = sendsMessage
+const askedOn = ({
+  plugin,
+  tool,
+  sendsMessage,
+  to,
+}: Pick<OwnerCard, "plugin" | "tool" | "sendsMessage" | "to">) =>
+  sendsMessage
     ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
     : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+
+/** What the card for a call asks, in the words the operator hears it in. */
+export const callAsks = (
+  { plugin, tool, message }: Parameters<PortableMcpCallAuthorization>[0],
+  isNamed: boolean,
+) =>
+  askedOn({
+    plugin,
+    tool: tool.name,
+    sendsMessage: Boolean(message),
+    to: isNamed && message ? recipients(message) : undefined,
+  });
+
+/** For the operator, which cannot see the cards and hears of a tap only from the owner. */
+export function ownerCardBrief(card: OwnerCard, isCutOff: boolean): string {
+  const { at, state } = card;
+  const what = askedOn(card);
   const time = new Date(at).toISOString();
   if (state === "waiting")
     return `Since ${time} a card with ${what} has waited for the owner on their devices. They have not answered it: Overseer knows at once when they do, so a tap they speak of was on another card.`;
