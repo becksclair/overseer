@@ -509,14 +509,19 @@ export class WorkerResultStore {
   /**
    * Counts one worker's item as told. It is kept on the worker's first run. The same filing in other
    * words was told when it was told first. A line without the words tells nothing of the answer.
+   * `at` is when the item was put together. What was told after that is newer. What the worker filed
+   * after that was not told, so the time must not cover it.
    */
-  tell(item: ResultItem) {
+  tell(item: ResultItem, at = new Date().toISOString()) {
     const isLine = item.isHidden && !item.whole;
     this.#db()
       .query(
         `UPDATE brain_worker_runs SET told_json = $told,
-           told_at = CASE WHEN $isLine OR ${TOLD_SAME} THEN told_at ELSE $now END
-         WHERE told_json IS NOT $told
+           told_at = CASE WHEN $isLine OR ${TOLD_SAME} THEN told_at
+             WHEN EXISTS (SELECT 1 FROM brain_worker_runs AS run
+               WHERE run.agent_id = $agent AND run.finished_at > $at) THEN $at
+             ELSE $now END
+         WHERE told_json IS NOT $told AND (told_at IS NULL OR told_at <= $at)
            AND seq = (SELECT MIN(seq) FROM brain_worker_runs WHERE agent_id = $agent)`,
       )
       .run({
@@ -524,8 +529,18 @@ export class WorkerResultStore {
         $told: toldJson(item),
         $isLine: isLine ? 1 : 0,
         $agent: item.key,
+        $at: at,
         $now: new Date().toISOString(),
       });
+  }
+
+  /** What tool calls told since `at` never reached the thread. */
+  withhold(thread: string, at: string) {
+    this.#db().run(
+      `UPDATE brain_worker_runs SET told_at = NULL
+       WHERE voice_session_id = ? AND thread_generation = ? AND told_at >= ?`,
+      [...threadParts(thread), at],
+    );
   }
 
   /** When the Brain thread was told this result as its worker last filed it, if it was. */
@@ -556,8 +571,11 @@ export class WorkerResultStore {
       .all(voiceSessionId, threadGeneration, taskId);
   }
 
-  /** The thread was told these items, and what it knew of the workers in `gone` no longer counts. */
-  setTold(thread: string, gone: readonly string[], items: readonly AmbientItem[]) {
+  /**
+   * The thread was told these items as they were at `at`, and what it knew of the workers in `gone`
+   * no longer counts.
+   */
+  setTold(thread: string, gone: readonly string[], items: readonly AmbientItem[], at?: string) {
     const database = this.#db();
     database.transaction(() => {
       database.run(
@@ -566,7 +584,7 @@ export class WorkerResultStore {
            AND agent_id IN (SELECT value FROM json_each(?))`,
         [...threadParts(thread), JSON.stringify(gone)],
       );
-      for (const item of items) this.tell(item);
+      for (const item of items) this.tell(item, at);
     })();
   }
 
@@ -953,6 +971,7 @@ export class WorkerResultFeed {
   constructor(private readonly store: Pick<WorkerResultStore, "told" | "tell" | "setTold">) {}
 
   next(thread: string, results: readonly WorkerResult[] | undefined) {
+    const at = new Date().toISOString();
     const state = workerResultState(results);
     let message: AmbientMessage | undefined;
     const slots = new AmbientSlots({ locale: "en", send: (sent) => (message = sent) });
@@ -980,6 +999,7 @@ export class WorkerResultFeed {
           thread,
           gone,
           state.items.filter(({ text }) => stated.has(text)),
+          at,
         ),
     };
   }
