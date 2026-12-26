@@ -91,7 +91,7 @@ import {
   type LabCall,
   type LabDevice,
 } from "./live-awareness-lab.ts";
-import { labDatabase, labWrite } from "./lab-wall.ts";
+import { assertPlain, labDatabase, labWrite } from "./lab-wall.ts";
 import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
   readAnswers,
@@ -574,6 +574,7 @@ function sittingOfCall(
 
 /** Judges what was typed and answered. It can run again on an old run after a check changed. */
 export async function assessTyped(folder: string, spent = { usd: 0 }) {
+  await assertPlain(folder);
   const record = JSON.parse(await readFile(join(folder, "typed.json"), "utf8")) as TypedRecord;
   const replies = record.turns.map(({ askedAt }, index) =>
     chatMessages(
@@ -682,7 +683,10 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
 
 /** Judges the recorded facts of one call. It can run again on an old call after a check changed. */
 export async function assess(folder: string, spent = { usd: 0 }) {
+  await assertPlain(folder);
   const record = JSON.parse(await readFile(join(folder, "call.json"), "utf8")) as CallRecord;
+  // Where the daemon wrote, which is another folder than this one in a sitting of several calls.
+  await assertPlain(record.shared);
   const { page, startedAt, ledger, private: truth, calls: _calls, ...summary } = record;
   const brainText = await readFile(join(record.shared, "brain.json"), "utf8");
   const facts: AwarenessFacts = {

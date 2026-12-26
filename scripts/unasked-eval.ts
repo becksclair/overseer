@@ -14,7 +14,7 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { shiftClock } from "./lab-clock.ts";
-import { labDatabase } from "./lab-wall.ts";
+import { assertPlain, labDatabase } from "./lab-wall.ts";
 import { openLab, type LabDay } from "./live-awareness-lab.ts";
 import { checklist } from "./live-awareness-scenarios.ts";
 import { syntheticConnector } from "./synthetic-connector.ts";
@@ -248,7 +248,9 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
 }
 
 /** Writes the report and the judge's packet of a saved run, and says whether a check failed. */
-async function assess(folder: string) {
+export async function assess(folder: string) {
+  // The daemon wrote this folder, and a lab that was killed did not clean it.
+  await assertPlain(folder);
   const saved = JSON.parse(await readFile(join(folder, "run.json"), "utf8")) as {
     scene: string;
     run: Run;

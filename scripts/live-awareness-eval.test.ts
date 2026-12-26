@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { ownClock } from "../packages/test-support/src/clock.ts";
-import { assessTyped, converse, typeIt } from "./live-awareness-eval.ts";
+import { assess, assessTyped, converse, typeIt } from "./live-awareness-eval.ts";
+import { assess as assessUnasked } from "./unasked-eval.ts";
 
 ownClock();
 
@@ -62,6 +63,32 @@ async function typedChecks(sitting: Record<string, unknown>) {
   };
   return new Map(checks.map((check) => [check.id, check]));
 }
+
+test("what a killed lab left with a link in it is not graded again", async () => {
+  const elsewhere = await freshTestDirectory("elsewhere-");
+  const theirs = join(elsewhere, "theirs");
+  await writeFile(theirs, "not a record");
+  const holding = async (name: string) => {
+    const folder = await freshTestDirectory("left-");
+    await symlink(theirs, join(folder, name));
+    return folder;
+  };
+  await expect(assessTyped(await holding("typed.json"))).rejects.toThrow("is not followed");
+  await expect(assessUnasked(await holding("run.json"))).rejects.toThrow("is not followed");
+
+  // In a sitting of several calls a call's own folder is not the one the daemon wrote.
+  const call = await freshTestDirectory("call-");
+  const shared = await holding("brain.json");
+  await writeFile(join(call, "call.json"), JSON.stringify({ shared }));
+  await expect(assess(call)).rejects.toThrow("is not followed");
+
+  // A reading is kept in the call's folder, and would be written through a link left there.
+  const planted = await holding("answers.json");
+  const clean = await freshTestDirectory("clean-");
+  await writeFile(join(planted, "call.json"), JSON.stringify({ shared: clean }));
+  await expect(assess(planted)).rejects.toThrow("is not followed");
+  expect(await readFile(theirs, "utf8")).toBe("not a record");
+});
 
 const outageMet = async (refused: number) =>
   (await typedChecks({ grading: { outage: true, questions: [] }, refused })).get("outage-met")
