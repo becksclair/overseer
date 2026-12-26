@@ -8,7 +8,7 @@ import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-
 import { stoppedClock } from "../packages/test-support/src/clock.ts";
 import { until } from "../packages/test-support/src/index.ts";
 import { assess, assessTyped, run } from "./live-awareness-eval.ts";
-import { CANARY, type Step } from "./live-awareness-scenarios.ts";
+import { callerRole, CANARY, type Step } from "./live-awareness-scenarios.ts";
 import { liveUsd, meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
 
 /** Each answers one request to a judge. */
@@ -471,7 +471,10 @@ test("a call keeps the waits for her work that were in vain, and none from befor
   ]);
   await clock.over(ran);
 
-  expect((await saved(home, "runs/*/private/call.json")).workWentOn).toEqual([wait(began)]);
+  const kept = await saved(home, "runs/*/private/call.json");
+  expect(kept.workWentOn).toEqual([wait(began)]);
+  // Whoever reads the caller's lines needs what they were told to play.
+  expect(kept.brief).toBe(`Call her.\n\n${callerRole((english) => english)}`);
 });
 
 test("a booking that holds up a call says so, and no other does", async () => {

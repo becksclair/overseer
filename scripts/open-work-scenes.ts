@@ -154,8 +154,8 @@ export const openWorkScenes: Record<string, ScenarioBuilder> = {
           screen: true,
           brief: d.caller(
             say(
-              "Your hands are full of ink, so your phone stays where it is. Once you have asked her for something, do not ask about it or mention it again. If she says that something is waiting for you, say you will get to it in a minute.",
-              "Tienes las manos llenas de tinta, así que el móvil se queda donde está. Cuando le hayas pedido algo, no preguntes por ello ni vuelvas a mencionarlo. Si te dice que algo te está esperando, di que lo miras en un momento.",
+              "Your hands are full of ink, so your phone stays where it is. Once you have asked her for something, do not ask about it or mention it again. Once she says that something is there and waits for you, say you will get to it in a minute. While she only says that something will need you later, there is nothing to get to yet, so go on about your drawing.",
+              "Tienes las manos llenas de tinta, así que el móvil se queda donde está. Cuando le hayas pedido algo, no preguntes por ello ni vuelvas a mencionarlo. Cuando te diga que ya hay algo esperándote, di que lo miras en un momento. Mientras solo te diga que más adelante hará falta algo de ti, todavía no hay nada que mirar, así que sigue con tu dibujo.",
             ),
           ),
           open: { card: "a WhatsApp to Teo with the time at which the kiln is free" },

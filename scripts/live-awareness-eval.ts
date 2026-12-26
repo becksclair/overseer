@@ -359,7 +359,7 @@ export async function converse(
       const cardSeen = step.tap ? card !== undefined : lab.cardSeen();
       const { text, words } = cueTold(step, cues[cue++], cardSeen);
       Object.assign(moments.at(-1)!, {
-        step: `cue: ${text}`,
+        step: CUE + text,
         words,
         ...(step.takesStock && { takesStock: true }),
       });
@@ -525,6 +525,8 @@ type CallRecord = Omit<
   persona: string;
   call: number;
   startedAt: number;
+  /** What the caller was told before it. Older records do not say. */
+  brief?: string;
   /** What both sides knew was said before the call began. */
   opening?: Turn[];
   sessionId: string;
@@ -1025,6 +1027,10 @@ const writtenFor = ({ ledger, leftForHer }: CallRecord) => [
 ];
 
 const TYPED = "type: ";
+const CUE = "cue: ";
+/** What the caller was told during the call. */
+const cuesOf = (moments: readonly Moment[]) =>
+  moments.flatMap(({ step }) => (step.startsWith(CUE) ? step.slice(CUE.length) : []));
 
 /** Tells the tasks that came of what was spoken from those of what was typed. */
 const spokenTask = (moments: readonly Moment[]) => {
@@ -1156,7 +1162,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   const sitting = sittingOfCall(record, lines);
   const asCaller = () => callerLines(page.trace, record.assistantName);
   const slips = await readOnce<CallerSlip[]>(join(folder, "caller.json"), () =>
-    readCaller(key(), asCaller(), spent),
+    readCaller(key(), asCaller(), { brief: record.brief, cues: cuesOf(record.moments) }, spent),
   );
   const toSay = record.grading?.callerSays;
   // What is said once the line is gone never reaches her, whether she hung up or it was lost.
@@ -1787,8 +1793,9 @@ export async function run(
       const draftsBefore = lab.drafts().length;
       const end = ends[index];
       upSince = Date.now();
+      const brief = `${plan.brief}\n\n${callerRole(sayIn(language))}`;
       const connecting = lab.call({
-        brief: `${plan.brief}\n\n${callerRole(sayIn(language))}`,
+        brief,
         language,
         voice: FEMALE_PARTNER_VOICES[language],
         opening: take?.opening,
@@ -1852,6 +1859,7 @@ export async function run(
       ).length;
       const record = {
         line,
+        brief,
         opening: take?.opening ?? [],
         scenario: id,
         persona: personaId,

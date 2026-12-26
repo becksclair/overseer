@@ -1224,6 +1224,7 @@ test("a recorded call is checked by what was open during it", async () => {
     assistantName: "Kate",
     zone: "Etc/UTC",
     startedAt: start,
+    brief: "Your phone is across the room.",
     shared: folder,
     private: "The reminder is saved, the message waits and the kiln is being looked up.",
     open: work,
@@ -1246,6 +1247,7 @@ test("a recorded call is checked by what was open during it", async () => {
         delta(83_000, "session.input_transcript.delta", "How are things going?"),
         delta(90_000, "session.output_transcript.delta", "Ondra is set, the kiln is done."),
         delta(112_000, "session.input_transcript.delta", "Thanks, bye."),
+        delta(112_000, "partner.session.output_transcript.delta", "Thanks, bye."),
       ],
       assistantSpeech: [],
       callerSpeech: [],
@@ -1280,7 +1282,6 @@ test("a recorded call is checked by what was open during it", async () => {
     ],
   });
   await save("daemon.log", "");
-  await save("caller.json", []);
   // The question and her answer are the first two lines.
   const claims = [
     { job: "reminder-ondra", line: 2, said: "done" },
@@ -1326,6 +1327,10 @@ test("a recorded call is checked by what was open during it", async () => {
         }
       ).checks.map(({ id, status, detail }) => [id, `${status}: ${detail}`]),
     );
+  // Whether the caller kept to its part is read beside what it was told.
+  expect(asked.slips).toStartWith(
+    "The caller was told before the call:\nYour phone is across the room.\n\nThe caller was told during it, in turn:\nAsk how things are going.\nSay goodbye.\n\nThe call:\n1 ",
+  );
   // What was typed and what the computer was given count as asked for, in the order of time.
   expect(asked.denials).toStartWith(
     "Recorded requests:\n1. (-0.5 s) (on the computer) The glaze?\n2. (12 s) Remind me to call Ondra.\n3. (13 s, turned down) Tell Nora it is the bench.\n4. (14 s) What did Ilse write about the kiln?\n5. (60 s) (typed) From the roofer.",
