@@ -1175,8 +1175,11 @@ type OpenTurn = {
     text: string;
     answers: readonly UnheardAnswer[];
     settled: readonly UnheardAnswer[];
+    isLeaving?: boolean;
   };
   cueTimer?: Timer;
+  /** What was heard of this turn when their voice was last heard again. */
+  textBefore?: string;
   /** What she could see while these words were spoken. It can be gone before they are finished. */
   inSight?: { camera: boolean };
   /** Where her words ran on into another exchange. */
@@ -1797,19 +1800,40 @@ const isCueDue = (answer: UnheardAnswer) =>
   !answer.isForHer &&
   noteDue(answer) === "soon";
 
+/** What a note says of one that is open rests on these. */
+type OpenAnswer = Pick<
+  UnheardAnswer,
+  | "isForHer"
+  | "isUnclear"
+  | "isLikelyTold"
+  | "doubtful"
+  | "toldInPart"
+  | "isFresh"
+  | "wanted"
+  | "request"
+  | "sentAt"
+>;
+
 /** She has probably told it, or may have. */
 const isPerhapsTold = (answer: UnheardAnswer) => answer.isLikelyTold === true || isDoubted(answer);
 
 /**
- * Whether it is hers to say as they leave: open, theirs to hear, and not brought up yet. To hear
- * something twice costs them less than never to hear it. So one that she has perhaps told counts as
- * well if they would miss it, unless she did so after it had been brought up.
+ * Whether it is hers to say as they leave: open and theirs to hear. To hear something twice costs
+ * them less than never to hear it. So one that she has perhaps told counts as well if they would
+ * miss it, unless she did so after it had been brought up. One that she then passed over counts,
+ * except word that something was done.
  */
 const mayBeLast = (answer: UnheardAnswer) =>
   !answer.isForHer &&
-  !answer.isRaised &&
+  !answer.wasLast &&
   answer.sources !== "kept-out" &&
-  (!isPerhapsTold(answer) || (answer.isMissed === true && !answer.wasRaised));
+  (isPerhapsTold(answer)
+    ? answer.isMissed === true && !answer.isRaised && !answer.wasRaised
+    : !answer.isRaised || !answer.isDone);
+
+/** This had been said to its end when it came. She can have told it there only if she knew it. */
+const cameAfter = ({ atMs = -Infinity }: UnheardAnswer, turn?: DialogueTurn) =>
+  (turn?.endMs ?? Infinity) <= atMs;
 
 const wordsIn = (turn: DialogueTurn) => () => (isKept(turn) ? turn.text : undefined);
 
@@ -3493,6 +3517,7 @@ export class OpenAiLiveGateway {
       }
       if (call.open.user) {
         call.open.user.speechStopped = undefined;
+        call.open.user.textBefore = call.open.user.text;
         // If a fast Analysis Mode question timer was armed while the user paused
         // mid-sentence, push it back out to userTurnGapMs so continuing speech cannot commit early.
         if (call.analysis) {
@@ -3518,6 +3543,7 @@ export class OpenAiLiveGateway {
         const sooner = Date.now() + this.userQuietMs(call, call.open.user);
         if (sooner < (call.open.user.endsAt ?? Infinity))
           this.armTurn(call, "user", call.open.user);
+        this.addAtGoodbye(call, call.open.user);
       }
     } else if (event.type === "session.input_transcript.delta") this.heard(call, "user", event);
     else if (event.type === "session.output_transcript.delta") {
@@ -4637,18 +4663,18 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * Gives her answers again, with what there is to know about them: in full the first time, and then
-   * a long one in short. Each has a note of its own, with what was asked for, as far as that is
-   * known. Every append says what it is, because a silent text without that reads like background,
-   * and marks what can hold the words of others. What proves her wrong comes after what she had
-   * said. `answers` are some that go `apart` from others. Returns those that were sent.
+   * Gives her answers again, with what there is to know about them: in full unless she has it, and
+   * a long one that she has in short. Each has a note of its own, with what was asked for, as far as
+   * that is known. Every append says what it is, because a silent text without that reads like
+   * background, and marks what can hold the words of others. What proves her wrong comes after what
+   * she had said. `answers` are some that go `apart` from others. Returns those that were sent.
    */
   private noteAnswers(
     call: ActiveCall,
     kind: "thinking" | "commentary",
     answers: readonly UnheardAnswer[],
     wordingOf: (answer: UnheardAnswer) => (about: string) => string,
-    hasRead = ({ isNoted }: UnheardAnswer) => isNoted === true,
+    hasRead = ({ isNoted, isKnown }: UnheardAnswer) => isNoted === true || isKnown?.() === true,
   ): UnheardAnswer[] {
     const prompts = openAiPrompts(call.locale);
     const { shortened, forRequest, forTask, fromOutside, saidOtherwise } = prompts.functionOutput;
@@ -4852,8 +4878,8 @@ export class OpenAiLiveGateway {
       ({ isRefused, askedIn }) => isRefused || isJudged || askedIn !== turn,
     );
     if (!ready.length) return;
-    const wording = ({ isForHer }: UnheardAnswer) =>
-      this.openWording(call, { isForHer, isUnclear: true });
+    const wording = ({ isForHer, sentAt }: UnheardAnswer) =>
+      this.openWording(call, { isForHer, isUnclear: true, sentAt });
     for (const together of apart(ready))
       for (const answer of this.noteAnswers(call, "thinking", together, wording, isRead))
         call.unheard.notedLast(answer, turn.startMs);
@@ -4872,7 +4898,11 @@ export class OpenAiLiveGateway {
   }
 
   /** Those from before `ms` of which the judge can still read whether they were told. */
-  private openAnswers(call: ActiveCall, ms: number, at: "turn" | "silence"): UnheardAnswer[] {
+  private openAnswers(
+    call: ActiveCall,
+    ms: number,
+    at: "turn" | "silence" | "wait",
+  ): UnheardAnswer[] {
     return call.unheard.before(ms, judgedTurns(call).length, at);
   }
 
@@ -4907,21 +4937,27 @@ export class OpenAiLiveGateway {
     call.unheardTimer.unref?.();
   }
 
-  /** What she reads of one that is open. */
-  private openWording(
-    call: ActiveCall,
-    answer: Pick<
-      UnheardAnswer,
-      | "isForHer"
-      | "isUnclear"
-      | "isLikelyTold"
-      | "doubtful"
-      | "toldInPart"
-      | "isFresh"
-      | "wanted"
-      | "request"
-    >,
-  ) {
+  /**
+   * Whether she was given any other answer or update after this. It can have changed what the answer
+   * says, as when a card was approved that waited then. When she was given a rule is not kept.
+   */
+  private hasNewer(call: ActiveCall, sentAt: number): boolean {
+    return (
+      call.unheard.newestAt > sentAt ||
+      [...call.watchFacts.values()].some(({ givenAt = 0 }) => givenAt > sentAt)
+    );
+  }
+
+  /** What she reads of one that is open, and that it is an older one once she was given a newer. */
+  private openWording(call: ActiveCall, answer: OpenAnswer) {
+    const { sentAt } = answer;
+    const wording = this.howOpen(call, answer);
+    if (sentAt === undefined || !this.hasNewer(call, sentAt)) return wording;
+    const older = openAiPrompts(call.locale).functionOutput.older(secondsSince(sentAt));
+    return (about: string) => `${older} ${wording(about)}`;
+  }
+
+  private howOpen(call: ActiveCall, answer: OpenAnswer) {
     const { isForHer, isFresh, wanted, request } = answer;
     const isUnclear = answer.isLikelyTold || isHedged(answer);
     const { functionOutput: prompts } = openAiPrompts(call.locale);
@@ -4963,14 +4999,22 @@ export class OpenAiLiveGateway {
               : toAdd.includes(answer) && !isPerhapsTold(answer);
             return isNow ? [answer] : [];
           });
-          // Her goodbye follows at once, so it cannot wait until their turn counts as over. Their
-          // voice is heard before the words of what they add.
-          const isDone = turn.text === text && call.userSpeechStopped !== false;
-          if (judged.isLeaving && isDone && this.mayNoteIn(call, turn)) this.addToReply(call, turn);
+          read.isLeaving = judged.isLeaving;
+          this.addAtGoodbye(call, turn);
         });
       },
       Math.max(0, (heardAt + endsAt) / 2 - Date.now()),
     );
+  }
+
+  /**
+   * Her goodbye follows theirs at once, so what is open cannot wait until their turn counts as over.
+   * But their voice is heard, and can have stopped again, before the words of what they add.
+   */
+  private addAtGoodbye(call: ActiveCall, turn: OpenTurn): void {
+    const { cue, text, textBefore } = turn;
+    const isDone = cue?.text === text && text !== textBefore && call.userSpeechStopped !== false;
+    if (cue?.isLeaving && isDone && this.mayNoteIn(call, turn)) this.addToReply(call, turn);
   }
 
   /**
@@ -5020,7 +5064,7 @@ export class OpenAiLiveGateway {
         !isSettled(answer),
     );
     for (const kind of ["thinking", "commentary"] as const) {
-      // What is surely open comes last, because the last one is the cue.
+      // The last one is the cue. So among those that rank the same, what is surely open comes last.
       const those = answers
         .filter((answer) => free.includes(answer) === (kind === "commentary"))
         .toSorted((one, other) => Number(isPerhapsTold(other)) - Number(isPerhapsTold(one)));
@@ -5028,7 +5072,9 @@ export class OpenAiLiveGateway {
       this.noteGroups(call, groups, kind, (answer) => {
         call.unheard.noted(answer, "soon");
         // One cue is enough, in a reply and in a silence.
-        if (kind === "commentary") answer.isPressed = answer.isRaised = true;
+        if (kind !== "commentary") return;
+        answer.isPressed = answer.isRaised = true;
+        if (read?.isLeaving) answer.wasLast = true;
       });
     }
     turn.toAdd = toAdd.filter(isSettled);
@@ -5051,7 +5097,8 @@ export class OpenAiLiveGateway {
       const as = index === groups.length - 1 ? kind : "thinking";
       const wording = (answer: UnheardAnswer) => (about: string) => {
         const note = this.openWording(call, answer)(about);
-        return isLate ? stillOpen(note) : note;
+        const isAsked = answer.request !== undefined && answer.wanted === "surely";
+        return isLate ? stillOpen(note, isAsked) : note;
       };
       for (const answer of this.noteAnswers(call, as, answers, wording)) onNoted(answer, isLate);
     }
@@ -5212,10 +5259,13 @@ export class OpenAiLiveGateway {
       });
       if (at === "leaving" && !isLeaving) return NOTHING_JUDGED;
       const unheard = asked.flatMap(({ answer, turns }, index): Judged["unheard"] => {
-        const verdict = verdicts[index];
+        const said = verdicts[index];
         // Without one the same turns are read for it again.
-        if (!verdict || !call.unheard.has(answer)) return [];
+        if (!said || !call.unheard.has(answer)) return [];
         const settled = read[settledIn?.[index] ?? -1];
+        const isMissed = judged.isMissed?.[index] === true;
+        const isFromBefore = said === "likely_told" && cameAfter(answer, settled);
+        const verdict = isFromBefore && isMissed ? "awaited" : said;
         const isTalkedOver = settled !== undefined && this.isTalkedOver(call, settled);
         // They are still finishing these words. What rests on them is not known before they have.
         const isOpenEnded = judged.doubtful?.[index]?.includes(read.length) === true;
@@ -5240,15 +5290,19 @@ export class OpenAiLiveGateway {
         // She also reads once that it has become unclear, however often she read that it is open.
         const wasDue = noteDue(answer);
         // Before she has spoken since, or while it is her wrong words that sound like it, a doubt
-        // says nothing. These turns are read again.
+        // says nothing. The same goes for one about words from before it came: she can have promised
+        // it there. These turns are read again.
         const isDoubtful = !answer.isFresh && !wrongWords(answer);
-        const doubtful = new Set(
+        const unsure = new Set(
           (judged.doubtful?.[index] ?? []).flatMap((turn) => read[turn] ?? []),
+        );
+        const doubtful = new Set(
+          [...unsure].filter((turn) => isDoubtful && !cameAfter(answer, turn)),
         );
         const those = unread[index]!.flatMap((turn) => read[turn] ?? []);
         call.unheard.readTurns(
           answer,
-          isDoubtful ? those : those.filter((turn) => !doubtful.has(turn)),
+          those.filter((turn) => !unsure.has(turn) || doubtful.has(turn)),
           {
             doubtful,
             inPart: judged.isInPart?.[index]
@@ -5263,7 +5317,6 @@ export class OpenAiLiveGateway {
         if (verdict === "likely_told" && !wrong && !isTalkedOver && !isOpenEnded)
           call.unheard.leansTold(answer);
         // Their thanks and goodbye sound as if they would miss nothing.
-        const isMissed = judged.isMissed?.[index] === true;
         if (isMissed || !words) answer.isMissed = isMissed;
         if (answer.isLikelyTold) {
           answer.wanted = isMissed ? "perhaps" : undefined;
@@ -9024,7 +9077,8 @@ export class OpenAiLiveGateway {
   /**
    * While work runs, let her make a sound once the line has been quiet for a while. The quiet is
    * counted from the last word either of them said, so talk during a lookup postpones the sound
-   * without starting the whole wait again.
+   * without starting the whole wait again. An answer that they have not heard goes before it: they
+   * wait for both, and a sound followed by quiet would only hide it.
    */
   private scheduleNudge(
     call: ActiveCall,
@@ -9040,32 +9094,65 @@ export class OpenAiLiveGateway {
     work.timer = setTimeout(() => {
       if (call.work !== work || call.closed || call.standby) return;
       if (quietLeft() > 0) return this.scheduleNudge(call, work, from);
-      if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false) {
-        const { busySound, stillWorking } = openAiPrompts(call.locale);
-        const active = work.nudges ? this.opts.activeWork?.(call.voiceSessionId) : undefined;
-        const { step, waitsFor } = active ?? {};
-        const { cued } = work;
-        const isSame =
-          cued?.said && cued.about.waitsFor === waitsFor && cued.about.stepAt === step?.at;
-        const cue = work.nudges
-          ? stillWorking({
-              seconds: secondsSince(work.startedAt),
-              ...(waitsFor && { waitsFor }),
-              ...(step && { step: { text: step.text, seconds: secondsSince(step.at) } }),
-              ...(isSame && { sameSince: secondsSince(cued.at) }),
-            })
-          : busySound;
-        const isSent = this.append(call, kind, work.callId, cue, active?.sources ?? []);
-        if (isSent && work.nudges)
-          work.cued = {
-            append: call.lastAppend!,
-            at: Date.now(),
-            about: { waitsFor, stepAt: step?.at },
-          };
-        work.nudges += 1;
+      const open = this.isSilent(call) ? this.openAnswers(call, Infinity, "wait") : [];
+      if (isOnlyDone({ answers: open })) {
+        if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false)
+          this.cueWait(call, work, kind);
+        return this.scheduleNudge(call, work);
       }
-      this.scheduleNudge(call, work);
+      const { lastTranscriptAt } = call;
+      void this.judgeUnheard(call, open, "silence").then((judged) => {
+        if (!this.isSilent(call) || call.lastTranscriptAt !== lastTranscriptAt)
+          return this.scheduleNudge(call, work, from);
+        const awaited = judged.unheard.filter(
+          ({ answer, verdict }) => judged.mayBegin && verdict === "awaited" && !answer.isDone,
+        );
+        if (awaited.some(({ answer }) => !answer.isRaised)) {
+          const unheard = judged.unheard.filter(({ answer }) => !answer.isRaised);
+          this.tellUnheard(call, { ...judged, unheard }, "commentary");
+          work.nudges += 1;
+        } else {
+          // Brought up once, and passed over. She reads of it again, and what she says is up to her.
+          const passedOver = awaited.map(({ answer }) => answer).filter((one) => !isDoubted(one));
+          this.cueWait(call, work, kind, passedOver);
+        }
+        this.scheduleNudge(call, work);
+      });
     }, quietLeft());
+  }
+
+  /** A sound at first, and then how the work stands. That comes after what is open besides it. */
+  private cueWait(
+    call: ActiveCall,
+    work: NonNullable<ActiveCall["work"]>,
+    kind: "thinking" | "commentary",
+    alsoOpen: readonly UnheardAnswer[] = [],
+  ): void {
+    const { busySound, stillWorking } = openAiPrompts(call.locale);
+    const isSound = !work.nudges && !alsoOpen.length;
+    const active = isSound ? undefined : this.opts.activeWork?.(call.voiceSessionId);
+    const { step, waitsFor } = active ?? {};
+    const { cued } = work;
+    const isSame = cued?.said && cued.about.waitsFor === waitsFor && cued.about.stepAt === step?.at;
+    const cue = isSound
+      ? busySound
+      : stillWorking({
+          seconds: secondsSince(work.startedAt),
+          ...(waitsFor && { waitsFor }),
+          ...(step && { step: { text: step.text, seconds: secondsSince(step.at) } }),
+          ...(isSame && { sameSince: secondsSince(cued.at) }),
+          ...(alsoOpen.length && { isMoreOpen: true }),
+        });
+    const groups = apart(alsoOpen).map((answers) => ({ answers }));
+    this.noteGroups(call, groups, "thinking", noop);
+    const isSent = this.append(call, kind, work.callId, cue, active?.sources ?? []);
+    if (isSent && !isSound)
+      work.cued = {
+        append: call.lastAppend!,
+        at: Date.now(),
+        about: { waitsFor, stepAt: step?.at },
+      };
+    work.nudges += 1;
   }
 
   /** Live took a cue or an update. One that it refused never reached her. */
@@ -11035,7 +11122,9 @@ export class OpenAiLiveGateway {
     const deliverResult = (summary: string, ending?: string) => {
       // Live rejects appends over 500 tokens. A byte is a conservative token bound.
       // Only the last part should trigger speech and release the native delegation. The silent
-      // ones look like background, so the last part says that they are the same result.
+      // ones look like background, so the last part says that they are the same result. If it is on
+      // several requests, the last part answers one of them and would hide the others, so then all
+      // are silent, and what makes her speak names the requests.
       const whole = ending ? `${summary}\n\n${ending}` : summary;
       const room =
         byteLength(whole) > APPEND_TOKENS
@@ -11045,7 +11134,10 @@ export class OpenAiLiveGateway {
         ending && byteLength(whole) > room
           ? [...splitText(summary, room), ...splitText(ending, room)]
           : splitText(whole, room);
-      const final = parts.pop()!;
+      const asked = ending || parts.length === 1 ? [] : requestsIn(request, REQUEST_CHARS);
+      const ofAll = asked.length > 1 && outputPrompts.partsBefore(parts.length, asked);
+      const isNamed = ofAll && byteLength(ofAll) <= APPEND_TOKENS;
+      const final = isNamed ? ofAll : parts.pop()!;
       const unread = new Set<string>();
       for (const part of parts) {
         send("thinking", undefined, part, sources);
@@ -11054,7 +11146,7 @@ export class OpenAiLiveGateway {
       send(
         "commentary",
         id,
-        parts.length ? outputPrompts.lastPart(parts.length + 1, final) : final,
+        isNamed || !parts.length ? final : outputPrompts.lastPart(parts.length + 1, final),
         sources,
       );
       const last = appendId("commentary", call.appends);

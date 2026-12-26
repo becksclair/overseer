@@ -19,15 +19,25 @@ export type KeptResult = {
 
 /**
  * What is known of whether they have heard an answer. None of these means that she was given it, and
- * nothing more. "settled" ends it: they have heard it or need no word of it. "unsure" means that she
- * may have told it where nobody can read that again, and has yet to read that.
+ * nothing more. "settled" ends it: they have heard it or need no word of it. "raised" means that she
+ * probably told it after it was given to her to say again. "unsure" means that she may have told it
+ * where nobody can read that again, and has yet to read that.
  */
-export type HeardState = "settled" | "likely" | "unclear" | "noted" | "unsure";
+export type HeardState = "settled" | "likely" | "unclear" | "raised" | "noted" | "unsure";
 
 /** An answer that this gateway did not send, or of which it has nothing in memory any more. */
 export type StoredAnswer = Pick<
   UnheardAnswer,
-  "id" | "about" | "sources" | "request" | "task" | "notesToHer" | "isPending" | "onTold"
+  | "id"
+  | "about"
+  | "sources"
+  | "request"
+  | "task"
+  | "notesToHer"
+  | "isPending"
+  | "isKnown"
+  | "onTold"
+  | "sentAt"
 > & {
   turns: number;
   states: readonly HeardState[];
@@ -106,10 +116,12 @@ export type UnheardAnswer = {
    * well, or an early result that nobody has taken back.
    */
   isPending?: (() => boolean) | undefined;
+  /** Whether she has all of it among what she knows right now, besides any note about it. */
+  isKnown?: (() => boolean) | undefined;
   /** It asks them something, or is about a question that still waits for its answer. */
   isQuestion?: boolean;
   result?: KeptResult;
-  /** When it was sent to her, unless that was on an earlier connection that left no more of it. */
+  /** When it was sent to her, on whichever connection of the call. */
   sentAt?: number;
   /** Where Live put it on the session clock. Without that it has not reached her yet. */
   atMs?: number;
@@ -178,6 +190,8 @@ export type UnheardAnswer = {
   wasRaised?: true;
   /** It was brought up in a silence, which is done once. */
   isRaised?: true | undefined;
+  /** It was hers to say as they were leaving, which it is once. */
+  wasLast?: true;
   /** Settles it on the later connection that goes on with it. */
   settleCopy?: () => void;
   /** Nothing waits on it and she knows of it, so it is hers to say or not. */
@@ -419,6 +433,7 @@ function statesOf(answer: UnheardAnswer): HeardState[] {
   return [
     ...(answer.isLikelyTold ? (["likely"] as const) : []),
     ...(isHedged(answer) ? (["unclear"] as const) : []),
+    ...(answer.wasRaised ? (["raised"] as const) : []),
     ...(answer.wasNoted ? (["noted"] as const) : []),
     ...(answer.turns === Infinity ? (["unsure"] as const) : []),
   ];
@@ -433,6 +448,7 @@ function statesOfParts({ open, told }: SplitAnswer): HeardState[] {
   return [
     ...(all("likely") ? (["likely"] as const) : []),
     ...(told.size || any("unclear") || any("likely") ? (["unclear"] as const) : []),
+    ...(all("raised") ? (["raised"] as const) : []),
     ...(all("noted") ? (["noted"] as const) : []),
     ...(any("unsure") ? (["unsure"] as const) : []),
   ];
@@ -454,6 +470,7 @@ function forgetNote(answer: UnheardAnswer): void {
   delete answer.isNoteLast;
   delete answer.notes;
   delete answer.isRaised;
+  delete answer.wasLast;
   delete answer.isLeftToHer;
   if (answer.corrects) answer.corrects.isQuoted = false;
 }
@@ -486,10 +503,13 @@ export class UnheardAnswers {
   #heard: Utterance[] = [];
   /** By the turn of hers. */
   #corrections = new Map<object, Correction>();
+  /** When she was last given one, also if they have heard that by now. */
+  newestAt = 0;
 
   /** The parts of one that is kept out are told apart by nothing, and a question is one thing. */
   sent(id: string | undefined, answer: UnheardAnswer): void {
     answer.sentAt ??= Date.now();
+    this.newestAt = Math.max(this.newestAt, answer.sentAt);
     answer.sentAs = id;
     const { about, sources, isQuestion, isPassing, notesToHer } = answer;
     const isWhole = isPassing || isQuestion || sources === "kept-out";
@@ -688,16 +708,17 @@ export class UnheardAnswers {
    * Those that reached her before `ms`, that somebody may be waiting for, and for which every turn
    * was read or is among the `visible` last ones. A silence is broken once for each, and never for
    * one that is kept out: nobody should hear a password read out into a quiet room. What was left
-   * for her to deal with is not theirs to hear either.
+   * for her to deal with is not theirs to hear either. While they `wait` for something else the
+   * silence is broken anyway, so there it is no matter if one was brought up before.
    */
-  before(ms: number, visible: number, at: "turn" | "silence"): UnheardAnswer[] {
+  before(ms: number, visible: number, at: "turn" | "silence" | "wait"): UnheardAnswer[] {
     return [...this.#answers].filter(
       (answer) =>
         answer.atMs !== undefined &&
         answer.atMs < ms &&
         (answer.turns ?? 0) <= visible &&
         (at === "turn" ||
-          (!answer.isRaised &&
+          ((at === "wait" || !answer.isRaised) &&
             !answer.isLeftToHer &&
             !answer.isLikelyTold &&
             !answer.isForHer &&
@@ -822,6 +843,7 @@ export class UnheardAnswers {
   carried(): UnheardAnswers {
     const next = new UnheardAnswers();
     next.#corrections = this.#corrections;
+    next.newestAt = this.newestAt;
     const copies = new Map<UnheardAnswer, UnheardAnswer>();
     for (const answer of this.#answers) {
       if (answer.isPassing) continue;
@@ -862,6 +884,8 @@ export class UnheardAnswers {
   static restored(answers: readonly StoredAnswer[]): UnheardAnswers {
     const next = new UnheardAnswers();
     for (const answer of answers) next.follow(answer, -Infinity);
+    // What else she was given until then is not known here.
+    next.newestAt = Date.now();
     return next;
   }
 
@@ -876,6 +900,7 @@ export class UnheardAnswers {
       reported: states.join(),
       ...(states.includes("likely") && { isLikelyTold: true }),
       ...(states.includes("unclear") && { isUnclear: true }),
+      ...(states.includes("raised") && { wasRaised: true }),
       ...(isNoted && { notes: 1, isRaised: true }),
     });
   }

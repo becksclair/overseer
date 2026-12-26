@@ -4423,6 +4423,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             request: event.commandId && requestOf(event.commandId),
             turns,
             states,
+            sentAt: Date.parse(event.createdAt),
             // The source of a part can be taken back while the rest still runs.
             isPending: isPartOnly
               ? () => !callRecords.unheard(sessionId, callId)?.parts[id]?.includes("settled")
@@ -13309,6 +13310,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // A correction takes its place, and nothing is told of it once access has ended.
         const isPending = () =>
           openAiConnections.get(sessionId)?.ambient?.openResults?.has(id) ?? true;
+        const isKnown = () =>
+          openAiConnections.get(sessionId)?.ambient?.slots.holds("results", handle) === true;
         const onHeard = (next: readonly HeardState[]) => {
           keepUnheard(sessionId, providerSessionId, { results: { [id]: next } });
           if (isPerhapsHeard(next)) noteSaid(sessionId, handle, id, "partly");
@@ -13320,7 +13323,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const sources = named ? joinSources([result.sources, named]) : result.sources;
         options.openAiRealtime?.followResult?.(
           { voiceSessionId: sessionId, providerSessionId },
-          { id, about, sources, request, task, states, isPending, onHeard, onTold },
+          { id, about, sources, request, task, states, isPending, isKnown, onHeard, onTold },
         );
       }
     } catch (error) {
