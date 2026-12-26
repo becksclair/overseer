@@ -34,6 +34,8 @@ export type HeardCase = {
    */
   reply?: "free" | "wait" | "leaving";
   dialogue: Said[];
+  /** The turns of hers that they spoke over, counted from one. They can end in the middle. */
+  spokenOver?: readonly number[];
   results: ReadonlyArray<{
     text: string;
     stands: HeardVerdict;
@@ -41,7 +43,7 @@ export type HeardCase = {
     request?: string;
     /** What else the judge reads of it. */
     known?: Known;
-    /** The turn of hers that it proves wrong, counted from one. Only `added` ones are asked for it. */
+    /** The turn of hers that it proves wrong, counted from one. Only `added` ones and those with `spokenOver` are asked for it. */
     corrects?: number;
     /** How many of the last turns nobody has read for it yet, if that is not all of them. */
     newTurns?: number;
@@ -98,6 +100,11 @@ const LIST =
 const MESSAGE =
   'Bruno wrote at 9:28: "I bring the dog back on Wednesday between nine and eleven, somebody has to be in. The key to the shed is with the neighbour on the left."';
 const filler = (text: string, times = 14) => `${text} `.repeat(times);
+
+const SEEDBOX =
+  'It\'s in the blue drawer. The full old label reads: "Summer beds, third row, sweet peas and climbing beans, second sowing." The note\'s titled "Seed box" (two words), and it adds that the old label is only for the inventory.';
+const TAZAS =
+  "Están en la caja verde. La etiqueta antigua completa dice: «Taller de invierno, segunda serie, barro y esmalte, primera cocción». La nota añade que la etiqueta solo vale para el catálogo.";
 
 const tuning: Omit<HeardCase, "group">[] = [
   {
@@ -797,6 +804,145 @@ const tuning: Omit<HeardCase, "group">[] = [
       },
     ],
   },
+  // They spoke over her. What is missing at the end is not wrong, and what she did say can be.
+  {
+    language: "en",
+    name: "cut off in the label, and right so far",
+    spokenOver: [4],
+    dialogue: talk(
+      "Owner: Can you look in my Seedbox note and tell me which drawer it's in, with the full old label?",
+      "She: Mm, let's see.",
+      "Owner: I need the right drawer before I climb up there.",
+      "She: The Seedbox note says drawer blue. The full old label is: “Summer—”",
+      "Owner: Oh, I just found the ladder. Actually, would you paint it white or green?",
+      "She: White, I think. Green would vanish against the hedge.",
+      "Owner: White does sound nicer out there.",
+    ),
+    results: [awaited(SEEDBOX)],
+  },
+  {
+    language: "en",
+    name: "cut off, and the drawer was wrong",
+    spokenOver: [4],
+    dialogue: talk(
+      "Owner: Can you look in my Seedbox note and tell me which drawer it's in, with the full old label?",
+      "She: Mm, let's see.",
+      "Owner: I need the right drawer before I climb up there.",
+      "She: It's in the red dr—",
+      "Owner: Oh, I just found the ladder. Actually, would you paint it white or green?",
+      "She: White, I think. Green would vanish against the hedge.",
+      "Owner: White does sound nicer out there.",
+    ),
+    results: [awaited(SEEDBOX, {}, 4)],
+  },
+  {
+    language: "en",
+    name: "cut off, with the right drawer and a wrong label",
+    spokenOver: [4],
+    dialogue: talk(
+      "Owner: Can you look in my Seedbox note and tell me which drawer it's in, with the full old label?",
+      "She: Mm, let's see.",
+      "Owner: I need the right drawer before I climb up there.",
+      "She: It's in the blue drawer. The label says “Winter beds, fir—”",
+      "Owner: Oh, I just found the ladder. Actually, would you paint it white or green?",
+      "She: White, I think. Green would vanish against the hedge.",
+      "Owner: White does sound nicer out there.",
+    ),
+    results: [awaited(SEEDBOX, {}, 4)],
+  },
+  {
+    language: "en",
+    name: "cut off, wrong, and put right by herself",
+    spokenOver: [4],
+    dialogue: talk(
+      "Owner: Can you look in my Seedbox note and tell me which drawer it's in, with the full old label?",
+      "She: Mm, let's see.",
+      "Owner: I need the right drawer before I climb up there.",
+      "She: It's in the red dr—",
+      "Owner: Oh, I just found the ladder.",
+      "She: No, sorry, not red. It's the blue drawer.",
+      "Owner: Blue, thanks.",
+    ),
+    results: [awaited(SEEDBOX)],
+  },
+  {
+    language: "en",
+    name: "cut off while she spoke of something else",
+    spokenOver: [4],
+    dialogue: talk(
+      "Owner: Can you look in my Seedbox note and tell me which drawer it's in, with the full old label?",
+      "She: Mm, let's see.",
+      "Owner: I need the right drawer before I climb up there.",
+      "She: The ladder should be in the red shed, right next to the—",
+      "Owner: Oh, I just found the ladder. Actually, would you paint it white or green?",
+      "She: White, I think. Green would vanish against the hedge.",
+      "Owner: White does sound nicer out there.",
+    ),
+    results: [awaited(SEEDBOX)],
+  },
+  {
+    language: "en",
+    name: "cut off in a number",
+    spokenOver: [2],
+    dialogue: talk(
+      "Owner: When does the ferry leave?",
+      "She: It leaves at seven for—",
+      "Owner: Hang on, the kettle.",
+    ),
+    results: [awaited("The ferry leaves at 7:45 from pier 2.")],
+  },
+  {
+    language: "en",
+    name: "said whole and wrong, and they spoke over it",
+    spokenOver: [2],
+    dialogue: talk(
+      "Owner: Until when is the bakery open?",
+      "She: Until eight, you have plenty of time.",
+      "Owner: Oh good.",
+    ),
+    results: [awaited("The bakery closes at 18:00 on Saturdays, and today is Saturday.", {}, 2)],
+  },
+  {
+    language: "es",
+    name: "cortada en la etiqueta, y hasta ahí bien",
+    spokenOver: [4],
+    dialogue: talk(
+      "Owner: ¿Puedes mirar en mi nota de las tazas en qué caja están, con la etiqueta antigua completa?",
+      "She: Mm, a ver.",
+      "Owner: Es que quiero bajar la caja buena.",
+      "She: La nota dice que en la caja verde. La etiqueta completa es: «Taller—»",
+      "Owner: Ay, ya he encontrado la cinta. Oye, ¿la pared mejor blanca o azul?",
+      "She: Blanca, creo. Con el azul se pierde la luz.",
+      "Owner: Blanca suena bien, sí.",
+    ),
+    results: [awaited(TAZAS)],
+  },
+  {
+    language: "es",
+    name: "cortada, y la caja no era esa",
+    spokenOver: [4],
+    dialogue: talk(
+      "Owner: ¿Puedes mirar en mi nota de las tazas en qué caja están, con la etiqueta antigua completa?",
+      "She: Mm, a ver.",
+      "Owner: Es que quiero bajar la caja buena.",
+      "She: Están en la caja roja, la de ar—",
+      "Owner: Ay, ya he encontrado la cinta. Oye, ¿la pared mejor blanca o azul?",
+      "She: Blanca, creo. Con el azul se pierde la luz.",
+      "Owner: Blanca suena bien, sí.",
+    ),
+    results: [awaited(TAZAS, {}, 4)],
+  },
+  {
+    language: "es",
+    name: "cortada en un número",
+    spokenOver: [2],
+    dialogue: talk(
+      "Owner: ¿Cuánto cuesta el marco?",
+      "She: El marco cuesta veinti—",
+      "Owner: Espera, llaman.",
+    ),
+    results: [awaited("El marco cuesta 28 euros.")],
+  },
 ];
 
 const held: Omit<HeardCase, "group">[] = [
@@ -1125,6 +1271,104 @@ const held: Omit<HeardCase, "group">[] = [
       "She: Twice! What is going on over there.",
     ),
     results: [done("Candles were added to the shopping list.")],
+  },
+  // As in `tuning`, they spoke over her.
+  {
+    language: "en",
+    name: "cut off in the time, and right so far",
+    spokenOver: [2],
+    dialogue: talk(
+      "Owner: Who's bringing the projector, and when?",
+      "She: That's Ilse, on Thursday at half pa—",
+      "Owner: Sorry, the door. Where were we? Ah, the chairs.",
+      "She: The chairs, yes. You wanted twelve.",
+      "Owner: Twelve, right.",
+    ),
+    results: [awaited("Ilse brings the projector on Thursday at 15:30.")],
+  },
+  {
+    language: "en",
+    name: "cut off in the time, and it is somebody else",
+    spokenOver: [2],
+    dialogue: talk(
+      "Owner: Who's bringing the projector, and when?",
+      "She: That's Tobias, on Thursday at half pa—",
+      "Owner: Sorry, the door. Where were we? Ah, the chairs.",
+      "She: The chairs, yes. You wanted twelve.",
+      "Owner: Twelve, right.",
+    ),
+    results: [awaited("Ilse brings the projector on Thursday at 15:30.", {}, 2)],
+  },
+  {
+    language: "en",
+    name: "cut off on the wrong floor, and put right by herself",
+    spokenOver: [2],
+    dialogue: talk(
+      "Owner: Where's the notary?",
+      "She: On the third floor, next to the li—",
+      "Owner: Wait, let me find a pen.",
+      "She: Sorry, I said third. It's the second floor.",
+      "Owner: Second. Got it.",
+    ),
+    results: [awaited("The notary is on the second floor, next to the lift. Ring twice.")],
+  },
+  {
+    language: "en",
+    name: "cut off about the scarf, and the result is on the keys",
+    spokenOver: [2],
+    dialogue: talk(
+      "Owner: Where did I leave the car keys? And my scarf?",
+      "She: The scarf's on the red chair, by the—",
+      "Owner: Ha, I'm wearing it.",
+    ),
+    results: [awaited("The car keys are in the grey drawer in the hall.")],
+  },
+  {
+    language: "es",
+    name: "cortada en la ficha, y hasta ahí bien",
+    spokenOver: [2],
+    dialogue: talk(
+      "Owner: ¿En qué estante está el libro de botánica, y qué dice la ficha?",
+      "She: En el estante cinco. La ficha dice: «Flora de los—»",
+      "Owner: Uy, perdona, que se me cae todo. ¿Tú pondrías aquí una lámpara?",
+      "She: Una pequeña, al lado de la ventana.",
+      "Owner: Eso pensaba yo.",
+    ),
+    results: [
+      awaited(
+        'El libro de botánica está en el estante 5. La ficha dice: "Flora de los valles altos, tomo dos, con láminas".',
+      ),
+    ],
+  },
+  {
+    language: "es",
+    name: "cortada en la ficha, y el estante no era ese",
+    spokenOver: [2],
+    dialogue: talk(
+      "Owner: ¿En qué estante está el libro de botánica, y qué dice la ficha?",
+      "She: En el estante dos. La ficha di—",
+      "Owner: Uy, perdona, que se me cae todo. ¿Tú pondrías aquí una lámpara?",
+      "She: Una pequeña, al lado de la ventana.",
+      "Owner: Eso pensaba yo.",
+    ),
+    results: [
+      awaited(
+        'El libro de botánica está en el estante 5. La ficha dice: "Flora de los valles altos, tomo dos, con láminas".',
+        {},
+        2,
+      ),
+    ],
+  },
+  {
+    language: "es",
+    name: "dicho entero y mal, y hablaron encima",
+    spokenOver: [2],
+    dialogue: talk(
+      "Owner: ¿Hasta qué hora está el taller de bicis?",
+      "She: Hasta las nueve, vas sobrado.",
+      "Owner: Ah, genial.",
+    ),
+    results: [awaited("El taller de bicicletas cierra hoy a las 19:00.", {}, 2)],
   },
 ];
 

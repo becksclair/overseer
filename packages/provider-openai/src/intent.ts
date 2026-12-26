@@ -2174,7 +2174,10 @@ export type HeardJudge = (
      * the rest is there to understand them. Left out, it can be any.
      */
     unread?: readonly (readonly number[])[];
-    /** The turns of hers that they spoke over. They may not have heard these, so none closes one. */
+    /**
+     * The turns of hers that they spoke over. They may not have heard these, so none closes one, and
+     * what is missing at the end of one is no mistake of hers.
+     */
     spokenOver?: readonly number[];
     /** By result, the requests of which it is asked which one it answers. */
     requests?: readonly (readonly string[])[];
@@ -2208,7 +2211,9 @@ export type HeardJudge = (
   mayCorrect?: ReadonlyArray<readonly number[] | undefined>;
   /** By result, what the judge gave for each question, for the log. */
   readings?: ReadonlyArray<
-    Partial<Record<"closed" | "inPart" | "promised" | "missed" | "done" | "corrects", number>>
+    Partial<
+      Record<"closed" | "inPart" | "promised" | "missed" | "done" | "corrects" | "cutOff", number>
+    >
   >;
   /** In a silence, whether the user would not mind if she did. */
   mayBegin: boolean;
@@ -2367,6 +2372,41 @@ const NOT_CORRECTED = [
       "It shows that something she told was wrong, but she has put that right herself since",
   },
 ];
+/**
+ * Whether it proves a turn wrong that they spoke over, which can end in the middle. Each such turn
+ * has a question of its own that quotes it. Among the others the judge took what was missing there
+ * for wrong, and was unsure of what was wrong. `scripts/heard-judge-eval.ts` measures it.
+ */
+const CUT_OFF_CHOICES = [
+  {
+    value: "right",
+    description: "They fit the result as far as they go, and only the rest of it is missing",
+  },
+  {
+    value: "nothing",
+    description:
+      "They are about something else than the result, or only announce or begin something. Or the result only says that something was not found or is not known",
+  },
+  {
+    value: "wrong",
+    description:
+      "At least one thing in them is something else than in the result, such as another place, color, number, time or name",
+  },
+];
+const CUT_OFF_WRONG_THRESHOLD = 0.6;
+/** Asked by itself, because as one more choice it made the judge less sure of the others. */
+const PUT_RIGHT_CHOICES = [
+  {
+    value: "yes",
+    description: "Yes. In a later turn she said that it was wrong or said it differently",
+  },
+  {
+    value: "no",
+    description:
+      "No. She has not come back to it, or only went on with it, or spoke of something else",
+  },
+];
+const PUT_RIGHT_THRESHOLD = 0.5;
 /** Enough of a turn to recognise it. All of it is in the dialogue. */
 const SAID_CHARS = 200;
 
@@ -2454,10 +2494,14 @@ export function createHeardJudge({
       const mayBe = input.unread?.[index];
       return mayBe ? turns.filter(({ turn }) => mayBe.includes(turn)) : turns;
     });
-    const compared = results.map((_, index) => {
+    const isSpokenOver = ({ turn }: { turn: number }) => input.spokenOver?.includes(turn) === true;
+    const toCompare = results.map((_, index) => {
       const those = input.compare?.[index] ?? [];
       return turns.filter(({ turn }) => those.includes(turn));
     });
+    const compared = toCompare.map((those) => those.filter((one) => !isSpokenOver(one)));
+    const cutOff = toCompare.map((those) => those.filter(isSpokenOver));
+    const herLast = dialogue.findLastIndex(({ role }) => role === "assistant");
     const requests = results.map((_, index) => input.requests?.[index] ?? []);
     const questions = [
       ...results.flatMap(({ changedSince, askedByUser }, index) => [
@@ -2521,6 +2565,20 @@ export function createHeardJudge({
             ]
           : [],
       ),
+      ...cutOff.flatMap((those, index) =>
+        those.map(({ value, quoted }) => ({
+          name: `cut_off_${index + 1}_${value}`,
+          instructions: `The assistant was cut off in ${quoted}. Going by result ${index + 1}, what is true of the words that she did say?`,
+          choices: CUT_OFF_CHOICES,
+        })),
+      ),
+      ...[...new Set(cutOff.flat())]
+        .filter(({ turn }) => turn < herLast)
+        .map(({ value, quoted }) => ({
+          name: `put_right_${value}`,
+          instructions: `The assistant said this: ${quoted}. Has she taken it back or put it right herself since?`,
+          choices: PUT_RIGHT_CHOICES,
+        })),
       ...requests.flatMap((those, index) =>
         those.length
           ? [
@@ -2594,11 +2652,22 @@ export function createHeardJudge({
         const contradicted = byName.get(`corrects_${index + 1}`)
           ? likely(`corrects_${index + 1}`, compared[index]!)
           : undefined;
+        const inCutOff = cutOff[index]!.flatMap(({ value, turn }) => {
+          const wrong = byName.get(`cut_off_${index + 1}_${value}`)?.wrong;
+          const putRight = turn < herLast ? byName.get(`put_right_${value}`)?.yes : 0;
+          if (wrong === undefined || putRight === undefined) return [];
+          return [{ turn, share: putRight < PUT_RIGHT_THRESHOLD ? wrong : 0 }];
+        }).toSorted((one, other) => other.share - one.share);
+        const wrongInCutOff = inCutOff.filter(({ share }) => share >= CUT_OFF_WRONG_THRESHOLD);
         const corrects = contradicted && shareOf(contradicted);
-        const wrongTurn =
-          corrects !== undefined && corrects >= CORRECTS_THRESHOLD
-            ? contradicted![0]!.turn
-            : undefined;
+        const [wrongTurn] = [
+          ...(corrects !== undefined && corrects >= CORRECTS_THRESHOLD ? contradicted! : []),
+          ...wrongInCutOff,
+        ].map(({ turn }) => turn);
+        const isCompared =
+          toCompare[index]!.length > 0 &&
+          (contradicted !== undefined || !compared[index]!.length) &&
+          inCutOff.length === cutOff[index]!.length;
         // What the result proves wrong was not it, and the user only knows what she told them. She
         // can have put it right later.
         const isHeard = ({ turn }: { turn: number }) =>
@@ -2638,9 +2707,13 @@ export function createHeardJudge({
           isInPart: (settled?.part ?? 0) > OPEN_THRESHOLD,
           answersRequest: request && request.share >= CLOSED_THRESHOLD ? request.turn : undefined,
           corrects: wrongTurn,
-          mayCorrect: contradicted
-            ?.filter(({ share }) => share > UNTOLD_THRESHOLD)
-            .map(({ turn }) => turn),
+          // What a turn that was cut off says of it does not change as they talk on.
+          mayCorrect: isCompared
+            ? [
+                ...(contradicted ?? []).filter(({ share }) => share > UNTOLD_THRESHOLD),
+                ...wrongInCutOff,
+              ].map(({ turn }) => turn)
+            : undefined,
           reading: {
             closed: settled && closed,
             inPart: settled?.part,
@@ -2648,6 +2721,7 @@ export function createHeardJudge({
             missed,
             done,
             corrects,
+            cutOff: inCutOff[0]?.share,
           },
         };
       });

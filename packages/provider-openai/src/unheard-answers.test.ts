@@ -5309,6 +5309,80 @@ describe("whether a result proves her wrong", () => {
     expect(questions).toHaveLength(3);
   });
 
+  /** Her first turn was spoken over. By the name of the question, what the judge gave for it. */
+  const cutOff = async (
+    found: Record<string, Record<string, number>>,
+    input: Partial<Asked> = {},
+  ) => {
+    let questions: { name: string; instructions: string; choices: { value: string }[] }[] = [];
+    const judged = await judge((body) => {
+      ({ questions } = body);
+      return Response.json({
+        answers: questions.map(({ name }) => likely(found[name] ?? { none: 1, missed: 0.9 })),
+      });
+    })({ ...asked(TULIPS), dialogue, compare: [[0, 2]], spokenOver: [0], ...input });
+    return { ...judged, questions, names: questions.map(({ name }) => name).slice(3) };
+  };
+
+  describe("in a turn that they spoke over", () => {
+    test("is asked of what she did say there, and not among her other turns", async () => {
+      const { questions, names } = await cutOff({});
+      expect(names).toEqual(["corrects_1", "cut_off_1_turn_1", "put_right_turn_1"]);
+      expect(questions[3]!.choices.map(({ value }) => value)).not.toContain("turn_1");
+      expect(questions[4]!.instructions).toContain('cut off in "The tulips are sold out."');
+    });
+
+    test("is asked once of each result, and only of a turn that is to be compared", async () => {
+      const { names } = await cutOff(
+        {},
+        { ...asked(TULIPS, ROSES, "Closed."), dialogue, compare: [[0], [0], [2]] },
+      );
+      expect(names.filter((name) => /^(?:cut|put)/u.test(name))).toEqual([
+        "cut_off_1_turn_1",
+        "cut_off_2_turn_1",
+        "put_right_turn_1",
+      ]);
+    });
+
+    test.each([
+      ["is found in what she did say", 0.6, 0.4, 0],
+      ["stays unsaid if the judge is unsure of it", 0.59, 0, undefined],
+      ["stays unsaid if she has put it right since", 0.9, 0.5, undefined],
+    ])("%s", async (_, wrong, yes, turn) => {
+      const { corrects, mayCorrect, readings } = await cutOff({
+        corrects_1: { agrees: 1 },
+        cut_off_1_turn_1: { wrong },
+        put_right_turn_1: { yes },
+      });
+      expect(corrects).toEqual([turn]);
+      // Unless it was wrong, nothing that follows on the call makes it so.
+      expect(mayCorrect).toEqual([turn === undefined ? [] : [turn]]);
+      expect(readings![0]!.cutOff).toBe(yes < 0.5 ? wrong : 0);
+    });
+
+    test("cannot be put right before she has spoken again", async () => {
+      const { corrects, names } = await cutOff(
+        { cut_off_1_turn_1: { wrong: 0.9 } },
+        { dialogue: dialogue.slice(0, 2), compare: [[0]] },
+      );
+      expect(names).toEqual(["cut_off_1_turn_1"]);
+      expect(corrects).toEqual([0]);
+    });
+
+    test.each(["cut_off_1_turn_1", "put_right_turn_1"])(
+      "stays unsaid and is asked again if the judge left out %s",
+      async (name) => {
+        const found = {
+          corrects_1: { agrees: 1 },
+          cut_off_1_turn_1: { wrong: 0.9 },
+          put_right_turn_1: { yes: 0 },
+        };
+        const { corrects, mayCorrect } = await cutOff({ ...found, [name]: {} });
+        expect([corrects, mayCorrect]).toEqual([[undefined], [undefined]]);
+      },
+    );
+  });
+
   test("stays unsaid if the judge left it out, and the rest counts", async () => {
     const { corrects, mayCorrect, verdicts } = await judge(() =>
       Response.json({ answers: answers(0.1, 0.9) }),

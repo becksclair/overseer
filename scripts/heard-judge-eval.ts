@@ -8,10 +8,10 @@
  * Results with the wording of the night of 26 December 2026. A second run gives the same:
  *
  *                      right   unsure   perhaps repeated   repeated   lost
- *   tuning  awaited    36      0        0                  0          0
+ *   tuning  awaited    46      0        0                  0          0
  *           told       17      4        0                  0          0
  *           done       2       1        0                  0          0
- *   held    awaited    19      0        0                  0          0
+ *   held    awaited    25      1        0                  0          0
  *           told       2       5        1                  0          0
  *           done       1       0        0                  0          0
  *   unseen  told       0       0        0                  2          0
@@ -37,7 +37,10 @@
  *
  * Of the silences and replies she would have disturbed 0 of 12 in `tuning`, 2 of 9 in `held` and 2
  * of 5 in `added` that she should not have, and kept 2 of 40, 0 of 18 and 0 of 12 that were free.
- * All 6 results that prove her wrong were found with the right turn, and none of the 80 others.
+ * All 6 results that prove her wrong were found with the right turn, and none of the 80 others. Of
+ * those that came after a turn that was spoken over, it is 7 of 7 and none of 10. In `tuning` the
+ * share of a wrong one was 0.77 or more, and that of the others 0.28 or less. Asked among her other
+ * turns, a label that was cut off after its first word had come to 0.84 on a recorded call.
  *
  * Before, the judge was asked for the turn alone, and the rules stood after the call. That gave the
  * turns up to 0.79 in what she had not told at all: 41 of the 108 awaited ones were unsure and 3
@@ -121,7 +124,9 @@ if (import.meta.main) {
     const corrections: Array<{ expected: string; effect: string }> = [];
     const took: number[] = [];
     // One after the other, as on a call, or the times would say nothing.
-    for (const { group, language, name, today, moment, reply, dialogue, results } of asks) {
+    for (const asked of asks) {
+      const { group, language, name, today, moment, reply, dialogue, results, spokenOver } = asked;
+      const isCompared = group === "added" || spokenOver !== undefined;
       const release = await meter.hold(costUsd);
       if (!release) throw new Error(meter.refusal());
       given = new Map();
@@ -142,10 +147,11 @@ if (import.meta.main) {
         isSilent: group !== "later" && group !== "added",
         isReplyDue: reply !== undefined,
         compare: results.map(({ known }) =>
-          group === "added" && !known?.askedByUser
+          isCompared && !known?.askedByUser
             ? dialogue.flatMap(({ role }, turn) => (role === "assistant" ? [turn] : []))
             : [],
         ),
+        spokenOver: spokenOver?.map((turn) => turn - 1),
       });
       const { verdicts, settledIn, doubtful, corrects, readings, mayBegin, mayAdd, isLeaving } =
         judgement;
@@ -192,15 +198,19 @@ if (import.meta.main) {
           `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, closed ${closed?.toFixed(2)} by turn ${(settledIn?.[index] ?? -1) + 1 || "none"}, in part ${inPart?.toFixed(2)}, promised ${promised?.toFixed(2)}, missed ${missed?.toFixed(2)}`,
         );
       });
-      if (group === "added")
+      if (isCompared)
         results.forEach(({ corrects: wanted }, index) => {
           const found = corrects?.[index];
           const turn = found === undefined ? undefined : found + 1;
           let effect = turn === undefined ? "left unsaid" : wanted ? "OTHER TURN" : "UNFOUNDED";
           if (turn === wanted) effect = "right";
-          corrections.push({ expected: wanted ? "proves her wrong" : "does not", effect });
+          const of = spokenOver ? "spoken over, " : "";
+          corrections.push({
+            expected: `${of}${wanted ? "proves her wrong" : "does not"}`,
+            effect,
+          });
           console.log(
-            `${effect}: ${group} ${language} ${name}, result ${index + 1}: corrects ${wanted ?? "nothing"}, found ${turn ?? "nothing"}, ${readings?.[index]?.corrects?.toFixed(2)}`,
+            `${effect}: ${group} ${language} ${name}, result ${index + 1}: corrects ${wanted ?? "nothing"}, found ${turn ?? "nothing"}, ${readings?.[index]?.corrects?.toFixed(2)}, cut off ${readings?.[index]?.cutOff?.toFixed(2)}`,
           );
         });
     }
