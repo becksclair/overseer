@@ -119,6 +119,15 @@ function conversation(ledger = new Ledger(":memory:"), session = SESSION) {
 const never = new Promise<never>(() => {});
 const size = (card: PluginMcpApproval) => Buffer.byteLength(JSON.stringify(card));
 
+test("another plugin call cannot bypass an open decision about the same action", async () => {
+  const at = conversation().start();
+  const action = { arguments: { id: "archive-item" } };
+  const open = await at.ask(action);
+  expect(await at.request({ ...action, decision: "allow" })).toBe(false);
+  expect(await at.request({ arguments: { id: "different-item" }, decision: "allow" })).toBe(true);
+  await open.tap();
+});
+
 test("a message under way when the daemon ends has an unknown outcome", async () => {
   const at = conversation();
   const { approvalId: id } = await at.start().send(never);
@@ -414,14 +423,24 @@ describe("a card for what the owner approved before", () => {
   });
 
   test("is refused if it fits only without the warning, which can become due later", async () => {
-    const { approvals, seen, request, send } = conversation().start();
-    const first = await send(never);
-    const again = await send(never);
-    expect(isRepeat(again)).toEqual([true, true]);
-    const warning = size(again) - size(first);
-    // Of this length, a card with the warning is as large as one may be.
-    const longest = TEXT.length + MAX_CARD_BYTES - size(again);
+    const at = conversation();
+    const pocket = conversation(at.ledger, "pocket").start();
+    const { approvals, seen, request, send } = at.start(pocket.approvals);
+    // The longest version reports both a delivery of this text while the card was up
+    // and a different message to the same person that is still in flight.
+    const waiting = await pocket.ask(message(never));
+    await send(never, "Another message.");
+    const earlier = pocket.seen.at(-1)!;
+    expect(earlier.reason).toContain('An earlier message to "Nora"');
+    await send(Promise.resolve("done"));
+    await until(() => approvals.cards(SESSION, 1).at(-1)?.state === "done");
+    const both = pocket.seen.at(-1)!;
+    expect(both.reason).toContain(DONE);
+    expect(both.reason).toContain('An earlier message to "Nora"');
+    const warning = size(both) - size(earlier);
+    const longest = TEXT.length + MAX_CARD_BYTES - size(both);
     expect(size(await send(never, "x".repeat(longest)))).toBe(MAX_CARD_BYTES - warning);
+    await waiting.tap();
 
     const shown = seen.length;
     const said: string[] = [];

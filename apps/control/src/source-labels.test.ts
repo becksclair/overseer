@@ -17,7 +17,8 @@ import {
 import { linkWork } from "./main-conversation.ts";
 import {
   ambientSources,
-  arePublic,
+  areOnly,
+  PUBLIC_KINDS,
   clearTurn,
   hiddenReplies,
   isHiddenReply,
@@ -500,7 +501,7 @@ test.each([
 ] satisfies [string, Sources, boolean, Sources | undefined][])(
   "whether a text is public, and what is not the owner's own in it: %s",
   (_, sources, isPublic, rest) => {
-    expect(arePublic(sources)).toBe(isPublic);
+    expect(areOnly(sources, PUBLIC_KINDS)).toBe(isPublic);
     expect(withoutOwn(sources)).toEqual(rest ?? sources);
   },
 );
