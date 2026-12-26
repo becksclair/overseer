@@ -3883,7 +3883,7 @@ describe("sending work back to the operator", () => {
       expect(told()).toEqual([
         onTime,
         delayed,
-        `${onTime} (You were told this before. It was found again just now.)`,
+        `${onTime} (You were told this before. It came up again just now.)`,
         "The harbour is open (mail)",
       ]);
     } finally {

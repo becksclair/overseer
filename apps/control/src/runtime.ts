@@ -1585,8 +1585,8 @@ type PendingQuietContext = {
 type MemoryRequest = { call: FunctionCall; lines: readonly string[]; current: () => boolean };
 /** So that she can tell what is still the case from news, and need not say it twice. */
 const FOUND_AGAIN: Record<VoiceLocale, string> = {
-  en: "(You were told this before. It was found again just now.)",
-  "es-ES": "(Ya te lo habían dicho. Se ha vuelto a encontrar ahora mismo.)",
+  en: "(You were told this before. It came up again just now.)",
+  "es-ES": "(Ya te lo habían dicho. Ha vuelto a salir ahora mismo.)",
 };
 /** What was looked up for the conversation of a call. */
 type QuietTalk = {
