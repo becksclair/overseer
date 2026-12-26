@@ -110,4 +110,48 @@ describe("a request that is typed during a call", () => {
       await c.close();
     }
   });
+
+  test("reaches her once if it ends while a new call is starting", async () => {
+    const c = await typing();
+    const calls = (method: "POST" | "DELETE") =>
+      fetch(`http://127.0.0.1:${c.runtime.port}/v1/openai/calls`, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: c.session.connectionEpoch,
+          ...(method === "POST" && { sdp: "v=0\r\n" }),
+        }),
+      });
+    try {
+      expect((await calls("DELETE")).ok).toBe(true);
+      const { openAiRealtime } = c;
+      const createCall = openAiRealtime.createCall.bind(openAiRealtime);
+      const connected = Promise.withResolvers<void>();
+      let listed: string | undefined;
+      openAiRealtime.createCall = async (input) => {
+        listed = input.contextSnapshot.tasks.find(
+          ({ title }) => title === "Find the ferry",
+        )?.status;
+        await connected.promise;
+        return createCall(input);
+      };
+      const answer = calls("POST");
+      await until(() => listed !== undefined);
+      // What the call starts with has been put together, and still lists it as open.
+      expect(listed).toBe("accepted");
+      operatorReply(c.operator, "reply", "The ferry leaves at nine.");
+      operatorFinish(c.operator, "end");
+      await c.ended();
+      expect(c.given()).toEqual([]);
+      connected.resolve();
+      expect((await answer).status).toBe(200);
+      await until(() => c.given().length > 0);
+      expect(c.given()).toEqual([
+        expect.objectContaining({ brief: expect.stringContaining("The ferry leaves at nine.") }),
+      ]);
+    } finally {
+      await c.close();
+    }
+  });
 });

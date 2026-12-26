@@ -1106,6 +1106,7 @@ export type OperatorRuntimeOptions = Omit<
       sources?: Sources;
       standing?: { whenSending?: string };
       bare?: boolean;
+      isMinor?: boolean;
       toSay?: () => string | undefined;
       thisConnectionOnly?: boolean;
       isPassing?: boolean;
@@ -2063,6 +2064,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     drained: Promise<void>;
     retryHangup?: () => Promise<void>;
     startedAtIso: string;
+    /** What the owner typed and what ended while the call was being set up. */
+    typedEndings?: { task: ActiveTask; event: EventEnvelope }[];
   };
   const creatingOpenAiCalls = new Map<string, OpenAiCreation>();
   // A final DELETE can overtake a POST whose body is still arriving. A resume
@@ -4392,9 +4395,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const noteTypedEnding = (task: ActiveTask, event: EventEnvelope): void => {
     const { sessionId } = task;
+    if (!isOwnersSession(sessionId) || !ledger.isTyped(task.commandId)) return;
     const connection = openAiConnections.get(sessionId);
-    if (!takesNews(connection) || !isOwnersSession(sessionId) || !ledger.isTyped(task.commandId))
+    if (!takesNews(connection)) {
+      // A call that starts may have taken its context before this, and then lists it as open.
+      const creation = creatingOpenAiCalls.get(sessionId);
+      if (creation) (creation.typedEndings ??= []).push({ task, event });
       return;
+    }
     const sources = recordedSources(ledger.database, sessionId, task.taskId);
     const isPrivate =
       !areNamed(sources) ||
@@ -4412,6 +4420,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sources: isPrivate ? [] : sources,
       restsOn: isPrivate ? NOTHING : { tasks: [task.taskId] },
       bare: true,
+      isMinor: true,
     });
   };
 
@@ -9250,6 +9259,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               if (!analysisSwap && !recoveringMediaConnection)
                 recallApprovalCards(sessionId, connection);
+              for (const { task, event } of creation.typedEndings ?? [])
+                if (event.sequence > captured.snapshot.capturedThroughSequence)
+                  noteTypedEnding(task, event);
               if (
                 rules &&
                 (analysisSwap === "exit" || call.forkedFrom || rules !== liveRules(sessionId))

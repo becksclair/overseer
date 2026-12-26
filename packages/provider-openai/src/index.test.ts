@@ -712,7 +712,12 @@ const blocked = async () => {
 
 /** What she reads of updates after a compaction, given these before it. */
 const restatedUpdates = async (
-  updates: ReadonlyArray<{ brief: string; bare?: boolean; isPassing?: boolean }>,
+  updates: ReadonlyArray<{
+    brief: string;
+    bare?: boolean;
+    isMinor?: boolean;
+    isPassing?: boolean;
+  }>,
   language: "en" | "es-ES" = "en",
 ) => {
   const live = harness({ language });
@@ -735,6 +740,11 @@ const restatedUpdates = async (
 const aCard = (name: string) => ({
   brief: `${name}: ${"the card is under way. ".repeat(15)}End of ${name}.`,
   bare: true,
+});
+const aMinorOne = (name: string) => ({
+  brief: `${name}: ${"the ferry leaves at nine. ".repeat(20)}`,
+  bare: true,
+  isMinor: true,
 });
 const someNews = (name: string) => ({ brief: `${name}: ${"the parcel moves on. ".repeat(15)}` });
 
@@ -2176,6 +2186,17 @@ describe("OpenAiLiveGateway", () => {
       expect(text).not.toContain("News");
       expect(Number(leftOut.exec(text)?.[1])).toBe(updates.length - lines.length);
     });
+
+  test("minor updates take no room from what became of a card", async () => {
+    const card = aCard("Card 1");
+    // More of them than she keeps of one kind, and all newer than the card.
+    const many = Array.from({ length: 17 }, (_, index) => aMinorOne(`Typed ${index}`));
+    const text = (await restatedUpdates([someNews("News"), card, ...many]))[1]!;
+    expect(text).toContain("End of Card 1.");
+    expect(text).toContain("Typed 16");
+    expect(text).not.toContain("News");
+    expect(text).toContain("more left out");
+  });
 
   test("no newer card is left out while an older one stays", async () => {
     // What is newest fills the append, up to less than the start of another long one.

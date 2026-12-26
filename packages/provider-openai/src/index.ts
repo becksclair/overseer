@@ -937,6 +937,8 @@ type WatchFact = {
   standing?: StandingRule;
   toldWhenSending?: true;
   bare?: boolean;
+  /** Of less weight than what became of a card, so it takes no room from one. */
+  isMinor?: true;
   /** Still to be said once they are not speaking, as it holds by then. */
   toSay?: () => string | undefined;
   /** About the connection it was told to. One that takes its place does not get it from here. */
@@ -3519,8 +3521,8 @@ export class OpenAiLiveGateway {
    * The updates she was given, for after a compaction: whole, as far as one append can carry them.
    * An earlier card can still matter for what she says of a later one. What does not fit is given by
    * its start or, if that does not fit either, counted, so that she knows that there is more. What
-   * Overseer itself states, such as what came of a card, goes ahead of news from outside, and what is
-   * newer ahead of what is older. A passing one is over by then.
+   * Overseer itself states goes ahead of news from outside, and there what came of a card ahead of
+   * what is minor. Of each kind the newer goes ahead of the older. A passing one is over by then.
    */
   private restatedUpdates(call: ActiveCall): string {
     const prompts = openAiPrompts(call.locale);
@@ -3541,10 +3543,11 @@ export class OpenAiLiveGateway {
       kept.delete(fact);
       return false;
     };
-    for (const isOwn of [true, false])
+    const rank = ({ bare, isMinor }: WatchFact) => (!bare ? 2 : isMinor ? 1 : 0);
+    for (const kind of [0, 1, 2])
       // Nothing older is given in place of one that does not fit at all.
       facts
-        .filter(({ bare }) => Boolean(bare) === isOwn)
+        .filter((fact) => rank(fact) === kind)
         .toReversed()
         .every((fact) => {
           // On a line of its own, so that none can pass for another.
@@ -8514,7 +8517,7 @@ export class OpenAiLiveGateway {
    * outside data, and it stays through a compaction. `bare` is for a fact Overseer itself states
    * about what is happening: it goes as it is, with no word on what to do with it. `toSay` is for
    * one she should not keep to herself: she has it silently at once, and is given this once they
-   * are not speaking.
+   * are not speaking. `isMinor` ones have a limit of their own, so that they push out nothing else.
    */
   noteWatch(input: {
     voiceSessionId: string;
@@ -8525,6 +8528,7 @@ export class OpenAiLiveGateway {
     sources?: Sources;
     standing?: StandingRule;
     bare?: boolean;
+    isMinor?: boolean;
     toSay?: () => string | undefined;
     thisConnectionOnly?: boolean;
     isPassing?: boolean;
@@ -8546,13 +8550,16 @@ export class OpenAiLiveGateway {
       sources: input.standing ? [] : (input.sources ?? "unknown"),
       ...(input.standing && { standing: input.standing }),
       ...(input.bare && { bare: true }),
+      ...(input.isMinor && { isMinor: true }),
       ...(input.toSay && { toSay: input.toSay }),
       ...(input.thisConnectionOnly && { thisConnectionOnly: true }),
       ...(input.isPassing && { isPassing: true }),
     });
     for (;;) {
       // What she still has to say is no history, so it takes no room there and is not pushed out.
-      const history = [...call.watchFacts].filter(([, { toSay }]) => !toSay);
+      const history = [...call.watchFacts].filter(
+        ([, { toSay, isMinor }]) => !toSay && Boolean(isMinor) === Boolean(input.isMinor),
+      );
       if (history.length <= MAX_WATCH_FACTS) break;
       // A rule in force outlasts news: it may still wait to be told, and is not sent again.
       const [oldest] = history.find(([, { standing }]) => !standing) ?? history[0]!;
