@@ -351,32 +351,42 @@ test.skipIf(!canWall)(
 );
 
 test.skipIf(!canWall)(
-  "a daemon behind the wall is given what a lab needs to have its memory saved, and no other",
+  "a daemon behind the wall saves what is said to the lab's own stand-in, and to no other bank",
   async () => {
     const folder = await scratch(tmpdir(), "lab-wall-memory-");
     const home = join(folder, "home");
     await mkdir(home);
-    const log = join(folder, "said.log");
-    await using said = await open(log, "w");
-    const walled = await spawnWalled({
-      command: ["bun", "--no-env-file", "-e", "console.log(Object.keys(process.env).join())"],
-      home,
-      write: [],
-      env: {
-        OVERSEER_HINDSIGHT_DEV_CAPTURE: "1",
-        OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN: "lab",
-        OVERSEER_HINDSIGHT_PRODUCTION_CAPTURE_TOKEN: "owner",
-      },
-      calls: [],
-      serves: [],
-      output: said.fd,
-    });
-    await walled.exited;
+    const port = await freePort();
+    /** The names it has of those a shell can hold that bear on saving. */
+    const given = async (bank: string) => {
+      const log = join(folder, "said.log");
+      await using said = await open(log, "w");
+      const walled = await spawnWalled({
+        command: ["bun", "--no-env-file", "-e", "console.log(Object.keys(process.env).join())"],
+        home,
+        write: [],
+        env: {
+          OVERSEER_HINDSIGHT_DEV_BASE_URL: bank,
+          OVERSEER_HINDSIGHT_DEV_CAPTURE: "1",
+          OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN: "lab",
+          OVERSEER_HINDSIGHT_PRODUCTION_CAPTURE_TOKEN: "owner",
+        },
+        calls: [port],
+        serves: [],
+        output: said.fd,
+      });
+      await walled.exited;
+      const names = (await readFile(log, "utf8")).trim().split("\n").at(-1)!.split(",");
+      return names.filter((name) => name.includes("CAPTURE")).toSorted();
+    };
 
-    const names = (await readFile(log, "utf8")).trim().split(",");
-    expect(names).toContain("OVERSEER_HINDSIGHT_DEV_CAPTURE");
-    expect(names).toContain("OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN");
-    expect(names).not.toContain("OVERSEER_HINDSIGHT_PRODUCTION_CAPTURE_TOKEN");
+    expect(await given(`https://127.0.0.1:${port}`)).toEqual([
+      "OVERSEER_HINDSIGHT_DEV_CAPTURE",
+      "OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN",
+    ]);
+    // A bank on another machine, and one here that the lab does not serve.
+    expect(await given(`https://memory.example.test:${port}`)).toEqual([]);
+    expect(await given(`https://127.0.0.1:${port === 1 ? 2 : port - 1}`)).toEqual([]);
   },
   120_000,
 );
