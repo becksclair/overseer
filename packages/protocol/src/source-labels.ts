@@ -52,6 +52,15 @@ export type Sources = readonly SourceLabel[] | Exclude<z.infer<typeof sourcesSch
 export const areNamed = (sources: Sources): sources is readonly SourceLabel[] =>
   typeof sources !== "string";
 
+/** What is the owner's own. */
+export const OWN_KINDS: readonly SourceKind[] = ["memory", "session"];
+/**
+ * Whether its labels say that it can hold the words of someone other than the owner. Their memory
+ * and their other sessions are the owner's own. What someone else wrote there has `outside` too.
+ */
+export const holdsOutsideText = (sources: Sources): boolean =>
+  areNamed(sources) && sources.some(({ kind }) => !OWN_KINDS.includes(kind));
+
 /**
  * For labels that were stored. Before there was `outside`, a memory that someone else wrote was a
  * memory with their name. The owner's own never had one.

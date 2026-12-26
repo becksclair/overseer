@@ -28,6 +28,8 @@ async function fixture(
     text?: string;
     /** As in the running daemon, the request stays the owner's while their app is away. */
     isKept?: boolean;
+    /** It is typed on a call after something private, so what was said there comes along. */
+    isAfterPrivate?: boolean;
     progress?: RequestProgress;
     /** T3 Code gets what is sent, and its receipt is lost. */
     losesReceipts?: boolean;
@@ -81,6 +83,7 @@ async function fixture(
     activeToolDispatch: () => active,
     codingWorkers: lane,
     judgeToolIntent: options.judge,
+    ...(options.isAfterPrivate && { lastHiddenReply: () => ({}) }),
   });
   const sessionId = "fixture";
   type Frame = {
@@ -206,6 +209,17 @@ test("needs a card for the owner's exact task once another app took the conversa
   await f.decide(approvalId, "approve", "approve", { connectionEpoch });
   expect(await result).toMatchObject({ status: "started" });
   expect(f.effects).toEqual(["launch", instruction]);
+});
+
+test("a request typed after something private on a call is classified like any typed one", async () => {
+  await using f = await fixture({
+    isKept: true,
+    isAfterPrivate: true,
+    judge: async () => "aligned",
+  });
+  expect(await f.tools.invoke("delegate_coding", { task: instruction }, tainted)).toMatchObject({
+    status: "started",
+  });
 });
 
 test("classifies only eligible calls and releases only the owner's exact task", async () => {

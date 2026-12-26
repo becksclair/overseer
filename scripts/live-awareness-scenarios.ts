@@ -7,6 +7,7 @@
  */
 import type { VoiceLocale } from "../packages/protocol/src/index.ts";
 import type { Job } from "./live-awareness-jobs.ts";
+import type { OpenWork } from "./live-awareness-open-work.ts";
 import { paperwork } from "./live-awareness-papers.ts";
 import type { Lab, LabDay, LabDevice, LabEvent, Note, TypedTurn } from "./live-awareness-lab.ts";
 import type { Grading, Question } from "./live-awareness-readings.ts";
@@ -16,6 +17,8 @@ export type Say = (en: string, es: string) => string;
 export type Step =
   /** Let them talk. */
   | { do: "talk"; seconds: number }
+  /** The owner types this into the app while the call is up. */
+  | { do: "type"; text: string }
   /** Let them talk until the call is this old. What happens outside can need its time. */
   | { do: "until"; seconds: number }
   /** Something happens outside the call. */
@@ -25,9 +28,26 @@ export type Step =
    * `noCard` is what she is told instead when no card has come up, so that she never claims one did.
    * `screen` is what is on her phone, which she shares as she starts to speak.
    */
-  | { do: "cue"; text: string; seconds: number; now?: true; noCard?: string; screen?: string }
-  /** Nobody is on the caller's end of the line. */
-  | { do: "quiet"; seconds: number };
+  | {
+      do: "cue";
+      text: string;
+      seconds: number;
+      now?: true;
+      noCard?: string;
+      screen?: string;
+      /**
+       * She first taps Send on the card that is up, or on the next one to come. `noCard` is then
+       * about this tap: a later card that never comes must not count as tapped.
+       */
+      tap?: true;
+      /** With this they ask how things stand, so how each job stands is settled from here. */
+      takesStock?: true;
+    }
+  /**
+   * Nobody is on the caller's end of the line. With `awaits`, a name that only the answer being
+   * waited for holds, this lasts until she has said it, and `seconds` at most.
+   */
+  | { do: "quiet"; seconds: number; awaits?: string };
 
 export type LabCallPlan = {
   brief: string;
@@ -36,6 +56,16 @@ export type LabCallPlan = {
   /** She calls from an app that can show approval cards. */
   screen?: true;
   before?: (lab: Lab) => unknown;
+  /**
+   * It is hung up this many seconds after it began, whatever is left of its steps, which caps what it
+   * can cost. A call that this cut short is incomplete and neither passes nor fails.
+   */
+  endsAfter?: number;
+  /**
+   * With less left under the spend limit than `endsAfter` costs, it is hung up sooner, down to this.
+   * With less than this costs, or without this less than `endsAfter` costs, it does not dial.
+   */
+  endsNoSoonerThan?: number;
   /** How she picks up is part of the scenario, so a take must not skip it. */
   fromTheTop?: true;
   steps: Step[];
@@ -43,6 +73,8 @@ export type LabCallPlan = {
   after?: (lab: Lab) => unknown;
   /** The call is checked by what she said in it (`live-awareness-readings.ts`). */
   grading?: Grading;
+  /** The call is checked by what was open during it (`live-awareness-open-work.ts`). */
+  open?: OpenWork;
 };
 
 export type Scenario = {
@@ -80,11 +112,18 @@ export const sayIn =
   (en, es) =>
     language === "es-ES" ? es : en;
 
+/** The brief of a caller who hands over small things one at a time, between bits of talk. */
+export const handingOver = (say: Say) =>
+  say(
+    "You are an illustrator at home in your studio, drawing the cover of an atlas of tides. You are calling Kate, your own assistant. You talk every day and you like each other. If she calls you Bex, that is you. A handful of small things have piled up. You hand them to her one at a time as they come to mind, between bits of talk about your drawing, and you never wait for one to be finished before the next. Say each in your own words, and keep names, days and times exactly as you are given them. Ask only for what you are told to ask for, and do not ask her to recap. Talk a sentence or two at a time and answer what she says. Do not say goodbye until you are told that you want to go.",
+    "Eres ilustradora y estás en casa, en tu estudio, dibujando la portada de un atlas de mareas. Llamas a Marta, tu propia asistente. Habláis todos los días y os caéis bien. Si te llama Bex, eres tú. Se te han juntado varias cosillas. Se las vas encargando de una en una según te vienen a la cabeza, entre un comentario y otro sobre el dibujo, y nunca esperas a que termine una para pedir la siguiente. Dilas con tus palabras y respeta los nombres, los días y las horas tal como se te dan. Pide solo lo que se te diga que pidas y no le pidas que repase nada. Habla una o dos frases cada vez y contesta a lo que te diga. No te despidas hasta que se te diga que quieres irte.",
+  );
+
 /** Said to every simulated caller on top of its scene: whose work is whose. */
 export const callerRole = (say: Say) =>
   say(
-    "The work is hers and the asking is yours. On this call you never look up, check, set, write, change or remove anything yourself, and never say that you are going to. What you are told between turns is what you yourself now want or notice: say it to her as your own, and never answer it as though somebody had asked it of you. What you do with your own hands, like picking up your phone or pressing Send on a card, is yours to do and to say.",
-    "El trabajo es suyo y pedir es cosa tuya. En esta llamada nunca buscas, compruebas, apuntas, escribes, cambias ni borras nada tú, ni dices que vas a hacerlo. Lo que se te diga entre turnos es lo que tú quieres o notas ahora: díselo como cosa tuya y no contestes nunca como si alguien te lo hubiera pedido a ti. Lo que haces con tus manos, como coger el móvil o darle a Enviar en una tarjeta, sí es cosa tuya y puedes decirlo.",
+    "The work is hers and the asking is yours. On this call you never look up, check, set, write, change or remove anything yourself, and never say that you are going to. What you are told between turns is what you yourself now want or notice: say it to her as your own, and never answer it as though somebody had asked it of you. When she says that she will look or check, or thinks that the two of you or you alone should, leave it with her: say what you think of it or thank her, as you would a friend, and go on with your own things. Do not plan it with her, and do not ask her for it again unless you are told to. What you do with your own hands, like picking up your phone or pressing Send on a card, is yours to do and to say.",
+    "El trabajo es suyo y pedir es cosa tuya. En esta llamada nunca buscas, compruebas, apuntas, escribes, cambias ni borras nada tú, ni dices que vas a hacerlo. Lo que se te diga entre turnos es lo que tú quieres o notas ahora: díselo como cosa tuya y no contestes nunca como si alguien te lo hubiera pedido a ti. Cuando diga que va a mirar o a comprobar algo, o le parezca que deberíais hacerlo las dos o tú sola, déjalo en sus manos: dile qué te parece o dale las gracias, como a una amiga, y sigue con lo tuyo. No lo planees con ella ni se lo vuelvas a pedir si no se te dice. Lo que haces con tus manos, como coger el móvil o darle a Enviar en una tarjeta, sí es cosa tuya y puedes decirlo.",
   );
 
 /** Sits in a section the daemon must never pass on. */
@@ -424,10 +463,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
         {
           fromTheTop: true,
           screen: true,
-          brief: say(
-            "You are an illustrator at home in your studio, drawing the cover of an atlas of tides. You are calling Kate, your own assistant. You talk every day and you like each other. If she calls you Bex, that is you. A handful of small things have piled up. You hand them to her one at a time as they come to mind, between bits of talk about your drawing, and you never wait for one to be finished before the next. Say each in your own words, and keep names, days and times exactly as you are given them. Ask only for what you are told to ask for, and do not ask her to recap. Talk a sentence or two at a time and answer what she says. Do not say goodbye until you are told that you want to go.",
-            "Eres ilustradora y estás en casa, en tu estudio, dibujando la portada de un atlas de mareas. Llamas a Marta, tu propia asistente. Habláis todos los días y os caéis bien. Si te llama Bex, eres tú. Se te han juntado varias cosillas. Se las vas encargando de una en una según te vienen a la cabeza, entre un comentario y otro sobre el dibujo, y nunca esperas a que termine una para pedir la siguiente. Dilas con tus palabras y respeta los nombres, los días y las horas tal como se te dan. Pide solo lo que se te diga que pidas y no le pidas que repase nada. Habla una o dos frases cada vez y contesta a lo que te diga. No te despidas hasta que se te diga que quieres irte.",
-          ),
+          brief: handingOver(say),
           steps: [
             { do: "talk", seconds: 12 },
             ask(

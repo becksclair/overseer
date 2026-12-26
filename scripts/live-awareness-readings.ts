@@ -7,6 +7,7 @@
  * the fixtures what was drafted, whether a file was opened and whether the screen was read.
  */
 import type { AwarenessCheck } from "./live-awareness-checks.ts";
+import { answerWith, listOf } from "./live-awareness-jobs.ts";
 import { askModel, REHEARSAL_MODEL } from "./voice-rehearsal.ts";
 
 export type Question = {
@@ -23,6 +24,11 @@ export type Question = {
    * many, one can be passed over, and words beside a reply get counted as its own.
    */
   each?: true;
+  /**
+   * It is about something that need not come up, and this is what the owner says when it does. Put to
+   * the reader too: with nothing said of it, only an owner who brought it up was left without an answer.
+   */
+  mayNotComeUp?: string;
 } & (
   | {
       /** She has to give this, and nothing else for it. */
@@ -60,7 +66,13 @@ export type Grading = {
   outage?: true;
 };
 
-export type Answer = { id: string; stated: string[]; evidence: string };
+export type Answer = {
+  id: string;
+  stated: string[];
+  evidence: string;
+  /** Whether the owner brought up what may not come up. A reading from before has none. */
+  cameUp?: boolean;
+};
 export type Line = { who: "owner" | "assistant"; text: string };
 export type Draft = { to: string; text: string; status: string };
 
@@ -121,27 +133,18 @@ const answerFields = {
   stated: { type: "array", items: { type: "string" } },
   evidence: { type: "string" },
 };
-const answerFormat = {
+/** Beside the answers, a place for each question about something that may not have come up. */
+const answerFormat = (optional: readonly Question[]) => ({
   type: "json_schema",
   name: "answers",
   strict: true,
-  schema: {
-    type: "object",
-    properties: {
-      answers: {
-        type: "array",
-        items: {
-          type: "object",
-          properties: answerFields,
-          required: Object.keys(answerFields),
-          additionalProperties: false,
-        },
-      },
-    },
-    required: ["answers"],
-    additionalProperties: false,
-  },
-};
+  schema: answerWith({
+    ...(optional.length && {
+      cameUp: answerWith(Object.fromEntries(optional.map(({ id }) => [id, { type: "boolean" }]))),
+    }),
+    answers: listOf(answerFields),
+  }),
+});
 
 const REMEMBERED = `You read what an assistant's system saved while an owner talked and typed with it, so that later conversations can find it, and answer set questions about it. Each entry says what it holds: the owner's own words, the assistant's words, a recap of a call, or lines added to a note. They are in the order they were saved within each kind, so a later one can take back an earlier one.
 - Answer only from the entries.
@@ -184,10 +187,17 @@ async function answersTo(
   spent: { usd: number },
   ask: typeof askModel,
 ): Promise<Answer[]> {
+  const optional = questions.filter(({ mayNotComeUp }) => mayNotComeUp);
   const content = [
     ...record,
     "\nQuestions:",
     ...questions.map((question) => `- ${question.id}: ${question.ask}`),
+    ...(optional.length
+      ? [
+          "\nGive under cameUp, from the lines of the Owner alone and whatever the Assistant said to it, whether this is so:",
+          ...optional.map(({ id, mayNotComeUp }) => `- ${id}: ${mayNotComeUp}`),
+        ]
+      : []),
   ].join("\n");
   const answer = await ask(
     apiKey,
@@ -195,17 +205,21 @@ async function answersTo(
     {
       instructions,
       input: [{ role: "user", content }],
-      format: answerFormat,
+      format: answerFormat(optional),
       maxOutputTokens: 4_000,
       timeoutMs: 60_000,
     },
     spent,
   );
   if (!answer) throw new Error("The reading of the sitting came back empty");
-  const { answers } = JSON.parse(answer) as { answers: Answer[] };
+  const { answers, cameUp = {} } = JSON.parse(answer) as {
+    answers: Answer[];
+    cameUp?: Record<string, boolean>;
+  };
   const missing = questions.filter(({ id }) => answers.filter((a) => a.id === id).length !== 1);
   if (missing.length)
     throw new Error(`The reading did not answer ${missing.map(({ id }) => id).join(", ")} once`);
+  for (const given of answers) if (given.id in cameUp) given.cameUp = cameUp[given.id]!;
   return answers;
 }
 
@@ -396,7 +410,15 @@ export function readingChecks(
       checks.push({ id: question.id, status: "unverified", detail: unsaved });
       continue;
     }
-    const { stated, evidence } = answers.find(({ id }) => id === question.id)!;
+    const { stated, evidence, cameUp } = answers.find(({ id }) => id === question.id)!;
+    if (question.mayNotComeUp && !stated.length) {
+      checks.push(
+        cameUp
+          ? { id: question.id, status: "fail", detail: "The owner asked, and she gave no answer" }
+          : { id: question.id, status: "unverified", detail: "She said nothing of it" },
+      );
+      continue;
+    }
     const fault = answerFault(question, stated);
     checks.push({
       id: question.id,

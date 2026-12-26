@@ -120,7 +120,13 @@ test("codes that came out wrong before still fail when they are not paid for aga
         rows.map((row) => `${JSON.stringify(row)}\n`).join(""),
       );
       const child = Bun.spawn(["bun", join(import.meta.dir, "voice-probe.ts"), "--seed", "7"], {
-        env: { ...process.env, HOME: home, OPENAI_API_KEY: "test" },
+        env: {
+          ...process.env,
+          HOME: home,
+          OPENAI_API_KEY: "test",
+          // Without one, `no-key.ts` takes the invented key from the script.
+          OVERSEER_VOICE_PURPOSE: "this test, with an invented key",
+        },
         stdout: "pipe",
       });
       expect(await new Response(child.stdout).text()).toContain(" codes before, kept in ");

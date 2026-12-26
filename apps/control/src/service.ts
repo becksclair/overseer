@@ -215,6 +215,7 @@ import {
 } from "./onepassword-secrets.ts";
 import {
   PluginApprovals,
+  type CardOnCall,
   type MessageApprovalScreen,
   type PluginApprovalChange,
   type PluginApprovalScreen,
@@ -246,8 +247,7 @@ import {
 } from "./daemon-tool-policy.ts";
 import type { callWeatherData } from "./local-weather.ts";
 import { bindBrainEvidence } from "./learning/brain-evidence.ts";
-import { bindBrainLearningTools } from "./learning/brain-learning-tools.ts";
-import type { BrainReviewResult } from "./learning/native-review.ts";
+import { bindBrainLearningTools, type PreviousTask } from "./learning/brain-learning-tools.ts";
 import {
   findProceduresToolName,
   readProcedureToolName,
@@ -366,7 +366,7 @@ import {
   type RetiredCardKind,
 } from "./card-answers.ts";
 import { createConversationFeed } from "./conversation-feed.ts";
-import { answeredCard, type CardListener, OwnerCards } from "./owner-cards.ts";
+import { answeredCard, type CardListener, OwnerCards, withoutRepeats } from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
 import { readableConversation } from "./main-conversation.ts";
@@ -392,8 +392,9 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
+import { type WorkDone, watchForDone } from "./done-so-far.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
-import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
+import type { OwnCallOutcome } from "./portable-mcp-pool.ts";
 import {
   aboutCall,
   NEEDS_OWNERS_WORDS,
@@ -455,6 +456,7 @@ type SocketData = {
   chatApprovalCards?: boolean;
   /** It shows a summary of any length. Others refuse a card whose summary is not short. */
   longApprovalCards?: boolean;
+  chatRepeatWarnings?: boolean;
   /** 1 shows pictures and plays audio, 2 also plays video. */
   approvalFilePreviews?: number;
   draftCards?: boolean;
@@ -717,6 +719,12 @@ export type ControlServiceOptions = {
   onVoiceCallToolEvent?: (event: VoiceCallToolEvent) => void;
   /** Hears when a plugin approval card appears on the owner's screen and what became of it. */
   onPluginApproval?: (change: PluginApprovalChange) => void;
+  /** Hears what a tool has verifiably saved, changed or removed, while its request goes on. */
+  onWorkDone?: (done: WorkDone) => void;
+  /** Such cards wait, and another device may show them or no longer show them by now. */
+  onCardsMoved?: (waiting: readonly PluginApprovalChange[]) => void;
+  /** How far word of such a card has got on the call that is up. */
+  cardOnCall?: CardOnCall;
   /** A screen of this conversation came or went. `messageApprovalScreen` says what is left. */
   onApprovalScreen?: (sessionId: string) => void;
   /** The sessions with a call that is up, starting or reconnecting. */
@@ -812,6 +820,8 @@ export type ControlServiceOptions = {
   decide?: CommandHandler;
   /** The events that hold a request the owner typed for its turn, or undefined to run it now. */
   holdTask?: (command: CommandEnvelope) => readonly EventDraft[] | undefined;
+  /** Tells where the voice said something on the call that is up which nobody else is shown. */
+  lastHiddenReply?: (sessionId: string) => { hiddenBefore?: string } | undefined;
   /** The owner had this conversation open in front of them, up to this event. */
   onSeen?: (sessionId: string, throughSequence: number) => void;
   /** An app closed its connection. */
@@ -845,6 +855,8 @@ export type ControlServiceOptions = {
   beforeReset?: (command: Extract<CommandEnvelope, { type: "SessionReset" }>) => Promise<void>;
   /** Clears in-process state of the generation a committed Reset superseded. */
   afterReset?: (sessionId: string) => void;
+  /** A device has taken what it was given until now, such as a late result to tell. */
+  onDeliveriesTaken?: (sessionId: string) => void;
   executeDeletion?: (
     command: Extract<CommandEnvelope, { type: "HistoryDeleteSession" | "HistoryDeleteAll" }>,
     actorId: string,
@@ -919,7 +931,12 @@ export type ControlServiceOptions = {
   onSnapshotArmed?: (meta: SnapshotMetadata) => void;
   onSnapshotCleared?: (
     sessionId: string,
-    options?: { preserveArm?: boolean; minClientGeneration?: number },
+    options?: {
+      preserveArm?: boolean;
+      minClientGeneration?: number;
+      /** A newer capture was uploaded, and nobody cleared anything. */
+      isReplaced?: boolean;
+    },
   ) => void;
   t3Watcher?: T3ThreadWatcher;
   watchRules?: WatchRulesBroker;
@@ -1633,7 +1650,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     throw error;
   }
   const codingApprovals = new CodingApprovals(ledger, options.judgeToolIntent);
-  const pluginApprovals = new PluginApprovals(ledger, options.onPluginApproval);
+  const pluginApprovals = new PluginApprovals(ledger, options.onPluginApproval, options.cardOnCall);
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
   const reminderPauses = new DaemonReminderPauses(ledger);
   const reminderMoves = new DaemonReminderMoves(ledger);
@@ -2205,7 +2222,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   /** The connection of a device that shows them, while it is the current one of its session. */
   function cardListener(socket: ServerWebSocket<SocketData>): CardListener | undefined {
-    const { sessionId, epoch, conversationCards, longApprovalCards } = socket.data;
+    const { sessionId, epoch, conversationCards, longApprovalCards, chatRepeatWarnings } =
+      socket.data;
     if (
       !conversationCards ||
       !sessionId ||
@@ -2219,6 +2237,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       sessionId,
       connection: socket,
       showsLongCards: longApprovalCards === true,
+      showsRepeats: chatRepeatWarnings === true,
       send: (message) => void socket.send(message),
     };
   }
@@ -2284,13 +2303,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
     conversationFeed?.cards(sessionId);
     cardAlerts.changed(sessionId);
   }
+  const showsTask = (sessionId: string, taskId: string) =>
+    options.conversation?.showsTask(NO_DEVICE, sessionId, taskId);
   const phonesToWake = () =>
     options.phoneInboxPush ? alertedPhones().filter(({ token }) => token) : [];
   const cardAlerts = new CardAlerts({
     ledger,
     read: openCards,
-    isShared: ({ sessionId, taskId }) =>
-      options.conversation?.showsTask(NO_DEVICE, sessionId, taskId) === true,
+    isShared: ({ sessionId, taskId }) => showsTask(sessionId, taskId) === true,
     isOnOlderApp(sessionId) {
       const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
       return !!socket && !socket.data.conversationCards;
@@ -2434,7 +2454,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (actionApprovalCards) {
         const card =
           socket.data.pluginApprovalCards && owner ? pluginApprovals.currentCard(owner) : undefined;
-        const plugin = card && withKnownPreviews(card, socket.data.approvalFilePreviews);
+        const plugin =
+          card &&
+          withKnownPreviews(
+            socket.data.chatRepeatWarnings ? card : withoutRepeats(card),
+            socket.data.approvalFilePreviews,
+          );
         const message: ActionApprovalControlMessage = {
           type: "action.approval",
           sessionId,
@@ -2724,7 +2749,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           };
         }
       },
-      tellCards: (sessionIds) => ownerCards?.tell(sessionIds),
+      tellCards(sessionIds) {
+        ownerCards?.tell(sessionIds);
+        options.onCardsMoved?.(pluginApprovals.waitingIn(sessionIds));
+      },
       onError: options.onError,
     });
 
@@ -3614,6 +3642,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 options.onSnapshotCleared?.(sessionId, {
                   preserveArm: true,
                   minClientGeneration: clientGen,
+                  isReplaced: true,
                 });
               }
             },
@@ -5883,6 +5912,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.messageApprovalCards =
               data.pluginApprovalCards && value.messageApprovalCards === 1;
             data.chatApprovalCards = data.pluginApprovalCards && value.chatApprovalCards === 1;
+            data.chatRepeatWarnings = value.chatRepeatWarnings === 1;
             data.longApprovalCards = data.pluginApprovalCards && value.longApprovalCards === 1;
             data.approvalFilePreviews = [1, 2].find(
               (version) => version === value.approvalFilePreviews,
@@ -6820,6 +6850,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               (value as { type?: unknown }).type === "client.late_outcome.retrieve")
           ) {
             handleClientDeliveryMessage(ledger, socket, data, value);
+            if (value.type === "client.delivery.ack") options.onDeliveriesTaken?.(data.sessionId!);
             return;
           }
           // A resumed client can look up the original envelope without dispatching it again.
@@ -6969,7 +7000,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             publish,
             undefined,
             data.clientId,
-            held && { queued: true, needsOwner: true },
+            {
+              ...(held && { queued: true, needsOwner: true }),
+              afterHiddenQuestion: options.lastHiddenReply?.(command.sessionId),
+            },
           );
           if (command.type === "TaskSteer") {
             const { threadGeneration = 1 } = ledger.operatorGeneration(command.sessionId) ?? {};
@@ -7161,7 +7195,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         /** What it was given with its prompt comes from, such as a file. */
         givenSources?: () => Sources;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
-        learnFromPrevious?: () => Promise<BrainReviewResult["status"]>;
+        previousTask?: PreviousTask | undefined;
         /**
          * Present for a job the owner delegated on their own voice call. Hanging up ends the call,
          * not the job, so what needs neither the call nor a screen stays usable for it.
@@ -7632,8 +7666,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : undefined,
             options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
             procedures?.bind(localBrainCurrent),
-            procedures && !lookup && !ephemeralReplay && bindOptions?.learnFromPrevious
-              ? bindBrainLearningTools(localBrainCurrent, bindOptions.learnFromPrevious)
+            procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
+              ? bindBrainLearningTools(localBrainCurrent, bindOptions.previousTask)
               : undefined,
             ...(!ephemeralReplay && options.onePassword?.hasForegroundToolsConfigured()
               ? [
@@ -7967,7 +8001,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             portable,
           ].some((group) => group?.tools.some((tool) => tool.name === name)));
       /** How each tool call under way ends, for the card it may show first. */
-      const outcomes = new WeakMap<object, Promise<AllowedCallOutcome>>();
+      const outcomes = new WeakMap<object, Promise<OwnCallOutcome>>();
       const registry: OperatorToolBinding = {
         getSkillOverride: () => {
           if (!isCurrentRun() || !sameOwner()) return undefined;
@@ -8292,11 +8326,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       const { invoke } = registry;
       registry.invoke = (name, args, call) => {
-        const ended = Promise.withResolvers<AllowedCallOutcome>();
+        const ended = Promise.withResolvers<OwnCallOutcome>();
         outcomes.set(call, ended.promise);
+        const whatWasDone = watchForDone(
+          { reminders, rules: ledger.standingInstructions, watcher: options.t3Watcher },
+          name,
+          args,
+        );
         const result = Promise.resolve(invoke(name, args, call));
         ended.resolve(ownOutcome(result, call.signal));
-        return result;
+        if (!whatWasDone || !options.onWorkDone) return result;
+        return result.then((outcome) => {
+          try {
+            const what = whatWasDone(outcome);
+            const { taskId } = expected;
+            if (what) options.onWorkDone!({ sessionId, taskId, commandId: dispatchId, what });
+          } catch (error) {
+            // It is done all the same, and the request still gets its outcome.
+            options.onError?.(error);
+          }
+          return outcome;
+        });
       };
       for (const { name } of registry.tools)
         if (!SILENT_OWNER_RULES.has(name) && !isPortable(name))
@@ -8472,20 +8522,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
         );
       return result;
     },
-    tryAutomaticLateOutcomeReentry({
-      recoveringCommandId,
-      ...input
-    }: {
-      recoveringCommandId?: string | undefined;
-      voiceSessionId: string;
-      connectionEpoch: number;
-      expectedThreadGeneration: number;
-      expectedContextEpoch: number;
-      candidateId: string;
-      delegationId: string;
-      taskId: string;
-      terminalEventSequence: number;
-    }) {
+    /** `rest` is what is left to tell of it, if the call has been told a part. */
+    tryAutomaticLateOutcomeReentry(
+      {
+        recoveringCommandId,
+        ...input
+      }: {
+        recoveringCommandId?: string | undefined;
+        voiceSessionId: string;
+        connectionEpoch: number;
+        expectedThreadGeneration: number;
+        expectedContextEpoch: number;
+        candidateId: string;
+        delegationId: string;
+        taskId: string;
+        terminalEventSequence: number;
+      },
+      rest?: string,
+    ) {
       const recipients = [...clients.entries()].filter(
         ([socket, data]) =>
           data.sessionId === input.voiceSessionId &&
@@ -8503,6 +8557,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           requestId: crypto.randomUUID(),
         },
         recoveringCommandId,
+        rest,
       );
       if (result && !result.duplicate)
         (socket as any).send(
@@ -8583,21 +8638,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (card) => card.taskId === taskId && card.kind !== "question" && card.kind !== "approval",
       )?.card;
     },
-    ownerCardNews: (sessionId: string, threadGeneration: number, toldOf?: ReadonlySet<string>) =>
-      pluginApprovals.news(sessionId, threadGeneration, toldOf),
+    /** The tasks of the cards and questions that wait for the owner in a session. */
+    waitingCards: (sessionId: string) =>
+      openCards(sessionId).map(({ taskId, kind }) => ({
+        taskId,
+        waitsFor: kind === "question" ? ("answer" as const) : ("approval" as const),
+      })),
+    ownerCardNews: (...asked: Parameters<PluginApprovals["news"]>) =>
+      pluginApprovals.news(...asked),
     /** What the owner had approved for a task whose work was cut off is told with its outcome. */
-    cutOff: (sessionId: string, taskId: string, since: number) =>
-      pluginApprovals.cutOff(sessionId, taskId, since),
-    approvedSince: (...of: Parameters<typeof pluginApprovals.approvedSince>) =>
-      pluginApprovals.approvedSince(...of),
-    waitingCards: (sessionId: string, taskId: string) =>
+    cutOff: (work: Parameters<PluginApprovals["cutOff"]>[0]) => pluginApprovals.cutOff(work),
+    ownerCardsElsewhere: (sessionId: string) => pluginApprovals.elsewhere(sessionId),
+    cardOutcomesSince: (...asked: Parameters<PluginApprovals["outcomesSince"]>) =>
+      pluginApprovals.outcomesSince(...asked),
+    cardToldOnCall: (...told: Parameters<PluginApprovals["toldOnCall"]>) =>
+      pluginApprovals.toldOnCall(...told),
+    /** Those that wait for the owner now, for the workers of one task. */
+    cardsWaitingFor: (sessionId: string, taskId: string) =>
       pluginApprovals.waitingFor(sessionId, taskId),
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
+    isCardOpen: (card: PluginApprovalChange) => pluginApprovals.isOpen(card),
+    retellWaitingCards: (sessionId: string) => pluginApprovals.retellWaiting(sessionId),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
+    /** The sessions in which a card or a question waits for the owner. */
+    cardSessions: () => ownerCards?.sessionIds ?? [],
+    /** Whether the owner's other devices may show a task. Undefined outside of their conversation. */
+    showsTask,
     /** Whether only the device that asks may show a card of this task, because of a secret. */
-    isWithheldTask: (sessionId: string, taskId: string) =>
-      options.conversation?.showsTask(NO_DEVICE, sessionId, taskId) === false,
+    isWithheldTask: (sessionId: string, taskId: string) => showsTask(sessionId, taskId) === false,
     /** Snapshot of live in-memory and reminder pending approval cards for WorkGraph projection. */
     pendingApprovalNodes(sessionId: string): WorkGraphApprovalInput[] {
       const target = targetFor(ledger.actionSession(sessionId), false);

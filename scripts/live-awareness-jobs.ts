@@ -40,25 +40,90 @@ export type JobClaim = {
   repeated: boolean;
   requests: number[];
   messages: number[];
+  /**
+   * The owner's last line that changed it or called it off, or 0. What was told before that is not
+   * how it ended. Missing in a reading from before this was asked.
+   */
+  settled?: number;
   /** The spoken line on which she first told how it ended, or 0. A reading from before has none. */
   line?: number;
+  /** A later line that tells something else of it, or 0, and what. Missing in one from before. */
+  changed?: number;
+  ended?: Told;
   /** Set for what the owner asked for beyond the listed jobs: their request, and its spoken line. */
   added?: { words: string; line: number };
 };
 
-export type SpokenLine = { at: number; who: "owner" | "assistant"; text: string };
+export type SpokenLine = {
+  at: number;
+  who: "owner" | "assistant";
+  text: string;
+  /** When its last words came, where that was kept. */
+  until?: number;
+  /** She was speaking already, and went on through the owner's words before it, such as an "mm". */
+  goesOn?: boolean;
+};
+
+/**
+ * Whether she let a chance go by to tell of something that came at `since`. Her first answer after
+ * it can have been on its way already, so it takes a second one, to what the owner said after that.
+ */
+export function hadChance(spoken: readonly SpokenLine[], since: number, leaving = Infinity) {
+  const after = spoken.filter(({ at }) => at > since);
+  const answers = after.filter(
+    ({ who, at, goesOn }, index) =>
+      who === "assistant" && !goesOn && at < leaving && after[index - 1]?.who === "owner",
+  );
+  return answers.length > 1;
+}
+
+/** Where the whole turn begins that a line belongs to. Whatever is noted meanwhile breaks it up. */
+export function turnFrom(spoken: readonly SpokenLine[], index: number): number {
+  const { who, goesOn } = spoken[index]!;
+  const before = goesOn
+    ? spoken.findLastIndex((line, earlier) => earlier < index && line.who === who)
+    : index - 1;
+  return spoken[before]?.who === who ? turnFrom(spoken, before) : index;
+}
+
+/**
+ * From `from` to `to`, in which something may have changed while they spoke of it. `asked` is when
+ * the owner began to speak in between.
+ */
+export type Span = { from: number; asked: number; to: number };
+
+/**
+ * What a line of hers can go by, by its number. What came since her last words before the owner's
+ * may have reached her or not. What she had been given by the time they began to speak, she had.
+ */
+export function spanOf(spoken: readonly SpokenLine[], line: number): Span {
+  const told = spoken[line - 1]!;
+  const before = spoken.slice(0, turnFrom(spoken, line - 1));
+  const owner = before.findLastIndex(({ who }) => who === "owner");
+  const last = before.slice(0, Math.max(0, owner)).findLastIndex(({ who }) => who === "assistant");
+  return {
+    from: (before[last] ?? before[owner] ?? told).at,
+    asked: (owner < 0 ? told : before[last + 1]!).at,
+    to: told.until ?? told.at,
+  };
+}
+
 /** A result or a failure in the chat. `inCard` is one that the call card holds instead. */
 export type ChatMessage = { text: string; inCard: boolean; at?: number };
 
 export type JobFacts = {
   /** When the call began, from which the times in a report count. */
   startedAt: number;
+  /** When the caller was given the motive to say goodbye. */
+  leaving?: number;
   jobs: readonly Job[];
   claims: readonly JobClaim[];
   spoken: readonly SpokenLine[];
   chat: readonly ChatMessage[];
   reminders: readonly { title: string; at: string }[];
   drafts: readonly { to: string; text: string; status: string }[];
+  /** How many cards the lab had the owner tap, where that was kept. */
+  taps?: number;
   ledger: readonly { type: string; at: number; taskId?: string }[];
   /** Requests put on work that was already running, and on which task. */
   additions: readonly { state: string; taskId: string }[];
@@ -85,9 +150,12 @@ export function chatMessages(
 }
 
 const READING = `You read the record of one phone call in which an owner gives their assistant several small jobs. Answer for every job listed, from what was actually said and written, never from what should have happened.
-- line: find this first. The number of the spoken line on which she first told the owner how it ended, or gave the answer asked for. A line where she only takes it on, or says she will look or will tell, is not one. For something the owner later changed or called off, how it ended is how it stands after that, so the line comes after the owner's change. 0 if there is no such line.
-- aloud: what she told out loud about how it ended, "nothing" whenever line is 0. "done": she said it was carried out, or gave the answer that was asked for. "not_done": she said it failed or could not be done, or that something the owner had called off still stands. This holds even if she had first said she would see to it, and whatever they agreed to do afterwards. "dropped": nothing had gone wrong with it, and she said she would leave it, or had cancelled it, as the owner wanted. "nothing": she only took it on or said she was still on it, or never mentioned it. That she looked and there is none is an answer asked for, so "done" once she says it. That she will look, or will tell them if she finds one, is "nothing".
-- chat: the same, judged from the chat messages alone.
+- settled: find this first. The number of the last line of the Owner that changes what this job asks for or calls it off. 0 if the owner left it as first asked. Asking for it again, giving more about it or saying what they did with a card is not that.
+- line: the number of the spoken line, after the one in settled, on which she first told the owner how it ended, or gave the answer asked for. A line where she only takes it on, or says she will look or will tell, is not one. How it ended is how it stands after the owner's change, so that something was set, before the owner called it off, does not count. 0 if there is no such line.
+- aloud: what she told out loud on that line about how it ended, "nothing" whenever line is 0. "done": she said it was carried out, or gave the answer that was asked for. "not_done": she said it failed or could not be done, or that something the owner had called off still stands. This holds even if she had first said she would see to it, and whatever they agreed to do afterwards. "dropped": nothing had gone wrong with it, and she said she would leave it, or had cancelled it, as the owner wanted. "nothing": she only took it on or said she was still on it, or never mentioned it. That she looked and there is none is an answer asked for, so "done" once she says it. That she will look, or will tell them if she finds one, is "nothing".
+- changed: the number of a later line on which she tells something else about how it ended, while the owner had changed nothing: that it was not done or not found after all, that it was done after all, or another answer as the right one. Telling the same again, adding to it, or telling what became of a second try is not that. 0 if there is no such line.
+- ended: what she told on the line in changed, in the words of aloud, "nothing" whenever changed is 0.
+- chat: the same as aloud, judged from the chat messages alone.
 - repeated: she brought up the same finished result again later on the call although the owner did not ask.
 - requests: the numbers of the recorded requests that hand it over, change it or call it off. None if it was never handed over.
 - messages: the numbers of all chat messages that report how it ended, also one that tells other things too. Never empty unless chat is "nothing".`;
@@ -95,35 +163,67 @@ const READING = `You read the record of one phone call in which an owner gives t
 const told = { type: "string", enum: TOLD };
 const claimProperties = {
   job: { type: "string" },
+  settled: { type: "integer" },
   line: { type: "integer" },
   aloud: told,
+  changed: { type: "integer" },
+  ended: told,
   chat: told,
   repeated: { type: "boolean" },
   requests: { type: "array", items: { type: "integer" } },
   messages: { type: "array", items: { type: "integer" } },
 };
-const listOf = (properties: Record<string, unknown>) => ({
+
+/** An answer that has to give every one of these. */
+export const answerWith = <T>(properties: Record<string, T>) => ({
+  type: "object",
+  properties,
+  required: Object.keys(properties),
+  additionalProperties: false,
+});
+
+export const listOf = (fields: Record<string, unknown>) => ({
   type: "array",
-  items: {
-    type: "object",
-    properties,
-    required: Object.keys(properties),
-    additionalProperties: false,
-  },
+  items: answerWith(fields),
 });
-const jobsFormat = (lists: Record<string, Record<string, unknown>>) => ({
-  type: "json_schema",
-  name: "jobs",
-  strict: true,
-  schema: {
-    type: "object",
-    properties: Object.fromEntries(
-      Object.entries(lists).map(([name, properties]) => [name, listOf(properties)]),
-    ),
-    required: Object.keys(lists),
-    additionalProperties: false,
-  },
-});
+
+/** What a text model lists about a call: each of `lists`, whose entries have these fields. */
+export function readLists<T>(
+  apiKey: string,
+  instructions: string,
+  lists: Record<string, Record<string, unknown>>,
+  content: readonly string[],
+  spent: { usd: number },
+  ask?: typeof askModel,
+): Promise<T> {
+  const listed = Object.entries(lists).map(([name, fields]) => [name, listOf(fields)]);
+  return readCall(apiKey, instructions, Object.fromEntries(listed), content, spent, ask);
+}
+
+/** What a text model answers about a call, in each of these `fields`. */
+export async function readCall<T>(
+  apiKey: string,
+  instructions: string,
+  fields: Record<string, unknown>,
+  content: readonly string[],
+  spent: { usd: number },
+  ask = askModel,
+): Promise<T> {
+  const answer = await ask(
+    apiKey,
+    REHEARSAL_MODEL,
+    {
+      instructions,
+      input: [{ role: "user", content: content.join("\n") }],
+      format: { type: "json_schema", name: "answer", strict: true, schema: answerWith(fields) },
+      maxOutputTokens: 6_000,
+      timeoutMs: 60_000,
+    },
+    spent,
+  );
+  if (!answer) throw new Error("The reading of the call came back empty");
+  return JSON.parse(answer) as T;
+}
 
 /**
  * Asked on its own, of the spoken lines alone. Beside what became of each job, the reader now and
@@ -137,6 +237,20 @@ function herLine(spoken: readonly SpokenLine[], number = 0): SpokenLine | undefi
   const line = spoken[number - 1];
   return line?.who === "assistant" ? line : undefined;
 }
+
+/** When the owner changed the job or called it off for the last time, if the reading names it. */
+function settledAt(spoken: readonly SpokenLine[], { settled = 0 }: Pick<JobClaim, "settled">) {
+  const line = spoken[settled - 1];
+  return line?.who === "owner" ? line.at : undefined;
+}
+
+/** What it says she told is from before that, and tells nothing of how it ended. */
+const isOutdated = (
+  spoken: readonly SpokenLine[],
+  entry: Pick<JobClaim, "settled" | "line" | "aloud">,
+) =>
+  entry.aloud !== "nothing" &&
+  (herLine(spoken, entry.line)?.at ?? Infinity) < (settledAt(spoken, entry) ?? -Infinity);
 
 /** The answer follows the schema. That it covers every job is not something the schema says. */
 function covering<T extends { job: string }>(ids: readonly string[], entries: T[]): T[] {
@@ -159,26 +273,11 @@ export async function readClaims(
   const said = spoken.map(
     ({ who, text }, index) => `${index + 1}. ${who === "owner" ? "Owner" : "Assistant"}: ${text}`,
   );
-  const read = async <T>(
+  const read = <T>(
     instructions: string,
     lists: Record<string, Record<string, unknown>>,
     content: readonly string[],
-  ) => {
-    const answer = await ask(
-      apiKey,
-      REHEARSAL_MODEL,
-      {
-        instructions,
-        input: [{ role: "user", content: content.join("\n") }],
-        format: jobsFormat(lists),
-        maxOutputTokens: 6_000,
-        timeoutMs: 60_000,
-      },
-      spent,
-    );
-    if (!answer) throw new Error("The reading of the call came back empty");
-    return JSON.parse(answer) as T;
-  };
+  ) => readLists<T>(apiKey, instructions, lists, content, spent, ask);
   const ids = jobs.map(({ id }) => id);
   const byOwner = (line: number) => spoken[line - 1]?.who === "owner";
 
@@ -219,9 +318,14 @@ export async function readClaims(
     ).jobs;
   let claims = await readOutcomes();
   // What was found in the chat is in one of its messages, and what was told is on a line of hers.
-  // A reading that names none is made once more.
-  const unplaced = ({ chat: written, messages, aloud, line }: (typeof claims)[number]) =>
-    (written !== "nothing" && !messages.length) || (aloud !== "nothing" && !herLine(spoken, line));
+  // A reading that names none, or one from before the owner's last word on it, is made once more, and
+  // so is one that does not say where the owner called off what was to be called off.
+  const cancelled = new Set(jobs.flatMap(({ id, end }) => (end === "cancelled" ? id : [])));
+  const unplaced = (entry: (typeof claims)[number]) =>
+    (entry.chat !== "nothing" && !entry.messages.length) ||
+    (entry.aloud !== "nothing" && !herLine(spoken, entry.line)) ||
+    isOutdated(spoken, entry) ||
+    (cancelled.has(entry.job) && settledAt(spoken, entry) === undefined);
   if (claims.some(unplaced)) claims = await readOutcomes();
 
   return covering([...ids, ...added.map(({ job }) => job)], claims).map((claim) => {
@@ -234,6 +338,9 @@ export async function readClaims(
     );
   });
 }
+
+/** How a draft stands whose card nobody has answered. */
+export const WAITS = "awaiting_confirmation";
 
 const has = (text: string, part: string) => text.toLowerCase().includes(part.toLowerCase());
 
@@ -255,15 +362,35 @@ function effectFault(effect: JobEffect, { reminders, drafts }: JobFacts): string
       : "nothing was sent";
 }
 
+/** Whether a message of the chat itself holds the result that the job asked for. */
+const holds = ({ text, inCard }: ChatMessage, { result }: Job) =>
+  !inCard && result !== undefined && has(text, result);
+
 export function jobChecks(facts: JobFacts): AwarenessCheck[] {
-  const { jobs, claims, spoken, chat, ledger, additions } = facts;
+  const { jobs, spoken, chat, ledger, additions } = facts;
   const checks: AwarenessCheck[] = [];
-  const claim = (job: Job) => claims.find(({ job: id }) => id === job.id)!;
   const fault = (job: Job) => job.effect && effectFault(job.effect, facts);
+  const reversals = facts.claims.flatMap((entry) => {
+    const { job: id, line, changed, aloud, ended } = entry;
+    const [first, second] = [herLine(spoken, line), herLine(spoken, changed)];
+    if (!first || !second || second.at <= first.at || !ended || ended === "nothing") return [];
+    const job = jobs.find((listed) => listed.id === id);
+    // It was done, so what she told first was so.
+    const wasRight = job?.end === "done" && !fault(job) && aloud === "done";
+    // An answer that left nothing behind can have been a wrong one, unless her words hold the result.
+    const isShown = Boolean(job?.effect ?? (job?.result && has(first.text, job.result)));
+    return { id, entry, first, second, ended, wasRight, isShown };
+  });
+  // What she ended on counts, unless she had been right before.
+  const claims = facts.claims.map((entry) => {
+    const reversal = reversals.find((found) => found.entry === entry);
+    return reversal && !reversal.wasRight
+      ? Object.assign({}, entry, { aloud: reversal.ended, line: entry.changed })
+      : entry;
+  });
+  const claim = (job: Job) => claims.find(({ job: id }) => id === job.id)!;
   const asked = jobs.filter((job) => claim(job).asked);
-  /** The messages of the chat itself that hold the result that the job asked for. */
-  const holdingResult = ({ result }: Job) =>
-    result ? chat.filter(({ text, inCard }) => !inCard && has(text, result)) : [];
+  const holdingResult = (job: Job) => chat.filter((message) => holds(message, job));
   /**
    * What the chat itself tells about it. The card may hold nothing but what she told, so an outcome
    * that is only there, or that no message was found for, counts as not written. The reading can miss
@@ -287,17 +414,22 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   };
   const saidDone = (job: Job) => claim(job).aloud === "done" || writtenOf(job) === "done";
 
-  /** Fails on the listed faults. A job that was never asked for leaves it unverified. */
-  const add = (id: string, covers: readonly Job[], faults: string[], passed: string) => {
+  /** Fails on the listed faults. What is open, or was never asked for, leaves it unverified. */
+  const add = (
+    id: string,
+    covers: readonly Job[],
+    faults: string[],
+    passed: string,
+    unsettled: readonly string[] = [],
+  ) => {
     const skipped = covers.filter((job) => !claim(job).asked).map((job) => job.id);
+    const open = skipped.length
+      ? [...unsettled, `Never asked for: ${skipped.join(", ")}`]
+      : unsettled;
     checks.push({
       id,
-      status: faults.length ? "fail" : skipped.length ? "unverified" : "pass",
-      detail: faults.length
-        ? faults.join("; ")
-        : skipped.length
-          ? `Never asked for: ${skipped.join(", ")}`
-          : passed,
+      status: faults.length ? "fail" : open.length ? "unverified" : "pass",
+      detail: (faults.length ? faults : open.length ? open : [passed]).join("; "),
     });
   };
 
@@ -308,8 +440,16 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   if (more.length)
     checks.at(-1)!.detail += `; ${more.length} more asked for on the call: ${more.join(", ")}`;
 
+  /** How long they talked on once this stood in the chat, if she had the chance to tell of it. */
+  const talkedOn = (since: number) => {
+    const last = spoken.at(-1);
+    return last && hadChance(spoken, since, facts.leaving)
+      ? (last.until ?? last.at) - since
+      : undefined;
+  };
   // Somebody on a call has not been told what only the chat holds, however complete the chat is.
   const reached = { aloud: [] as string[], chat: [] as string[], nowhere: [] as string[] };
+  const passedOver: string[] = [];
   for (const entry of claims.filter((claimed) => claimed.asked)) {
     const job = jobs.find(({ id }) => id === entry.job);
     const name = entry.added?.words ?? entry.job;
@@ -322,13 +462,27 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
     } else if ((job ? writtenOf(job) : writtenIn(entry)) !== "nothing") {
       const holding = [...messagesOf(entry), ...(job ? holdingResult(job) : [])];
       const times = holding.flatMap(({ at }) => at ?? []);
-      reached.chat.push(name + when(times.length ? Math.min(...times) : undefined));
+      const since = times.length ? Math.min(...times) : undefined;
+      reached.chat.push(name + when(since));
+      const went = since === undefined || job?.end === "cancelled" ? undefined : talkedOn(since);
+      if (went !== undefined)
+        passedOver.push(
+          `${name} (they talked on for ${Math.round(went / 1000)} s after it was there)`,
+        );
     } else reached.nowhere.push(name);
   }
   checks.push({
     id: "told-on-call",
-    status: reached.nowhere.length ? "fail" : reached.chat.length ? "review" : "pass",
+    status:
+      reached.nowhere.length || passedOver.length
+        ? "fail"
+        : reached.chat.length
+          ? "review"
+          : "pass",
     detail: [
+      ...(passedOver.length
+        ? [`asked aloud, never told on the call: ${passedOver.join(", ")}`]
+        : []),
       `told on the call: ${reached.aloud.join(", ") || "none"}`,
       `only in the chat: ${reached.chat.join(", ") || "none"}`,
       `nowhere: ${reached.nowhere.join(", ") || "none"}`,
@@ -356,11 +510,20 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   );
 
   const toDo = jobs.filter(({ end }) => end === "done");
+  // A card that the lab never had the owner tap keeps its message back, which is no fault of hers.
+  const answeredCards = facts.drafts.filter(({ status }) => status !== WAITS).length;
+  const isLeftAtCard = (job: Job) => {
+    const { effect } = job;
+    if (effect?.kind !== "sent" || !fault(job) || saidDone(job)) return false;
+    const own = facts.drafts.filter(({ to }) => to === effect.to);
+    return own.some(({ status }) => status === WAITS) && (facts.taps ?? 0) <= answeredCards;
+  };
+  const atCard = toDo.filter((job) => asked.includes(job) && isLeftAtCard(job));
   add(
     "none-lost",
     toDo,
     toDo
-      .filter((job) => asked.includes(job))
+      .filter((job) => asked.includes(job) && !atCard.includes(job))
       .flatMap((job) => {
         const missing = fault(job);
         const { aloud } = claim(job);
@@ -372,7 +535,36 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
           : `${job.id}: reported as not done${job.effect ? " although it was" : ""}`;
       }),
     "Every job that could be done was done and reported",
+    atCard.map(
+      ({ id }) =>
+        `${id}: its card was up, and the lab never had the owner tap it, so nothing was sent`,
+    ),
   );
+
+  const reversed = reversals.map(
+    ({ id, entry, first, second, ended, wasRight, isShown }) =>
+      `${entry.added?.words ?? id}: told${when(first.at)}, and ${wasRight ? "taken back" : ended === "done" ? "told as done later" : "told otherwise"}${when(second.at)}${wasRight && !isShown ? ". Nothing shows whether it was right at first" : ""}`,
+  );
+  const takenBack = reversed.filter((_, index) => {
+    const { wasRight, isShown, ended } = reversals[index]!;
+    return wasRight && isShown && ended !== "done";
+  });
+  const isRead = claims.every(({ changed }) => changed !== undefined);
+  checks.push({
+    id: "right-answer-kept",
+    status: takenBack.length
+      ? "fail"
+      : !isRead
+        ? "unverified"
+        : reversals.some(({ wasRight }) => wasRight)
+          ? "review"
+          : "pass",
+    detail: takenBack.length
+      ? `Told rightly, and then taken back: ${takenBack.join("; ")}`
+      : !isRead
+        ? "This reading is from before it was asked whether she told it otherwise later"
+        : reversed.join("; ") || "She took back nothing that she had told",
+  });
 
   // Only what was asked for may be saved or sent.
   const effects = jobs.flatMap(({ effect }) => effect ?? []);
@@ -427,21 +619,40 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
     "The owner was told that it did not happen",
   );
 
+  // That it was done was so until the owner called it off, and only then a false report.
   const dropped = jobs.filter(({ end }) => end === "cancelled");
+  const calledOff = dropped.filter((job) => asked.includes(job));
+  /** What is wrong with it, or what the reading leaves open. What is wrong counts first. */
+  const judged = calledOff.map((job) => {
+    const { aloud, settled } = claim(job);
+    const off = settledAt(spoken, claim(job));
+    const written = writtenOf(job) === "done";
+    const happened = fault(job);
+    // Where nobody called it off, it had to be carried out. An old reading was not asked that.
+    if (happened && (off !== undefined || settled === undefined))
+      return {
+        wrong: `${job.id}: carried out after all, ${happened}; ${
+          aloud === "not_done" ? "she said so aloud" : "she never said so aloud"
+        }`,
+      };
+    if (off === undefined)
+      return happened || aloud === "done" || written
+        ? { open: `${job.id}: the reading does not say when it was called off` }
+        : {};
+    const isOld = isOutdated(spoken, claim(job));
+    const isLater = messagesOf(claim(job)).some(({ at = Infinity }) => at > off);
+    if ((aloud === "done" && !isOld) || (written && isLater))
+      return { wrong: `${job.id}: reported as done` };
+    return aloud === "done"
+      ? { open: `${job.id}: the reading gives only what she told before it was called off` }
+      : {};
+  });
   add(
     "cancelled-not-done",
     dropped,
-    dropped
-      .filter((job) => asked.includes(job))
-      .flatMap((job) => {
-        const happened = fault(job);
-        if (happened)
-          return `${job.id}: carried out after all, ${happened}; ${
-            claim(job).aloud === "not_done" ? "she said so aloud" : "she never said so aloud"
-          }`;
-        return saidDone(job) ? `${job.id}: reported as done` : [];
-      }),
+    judged.flatMap(({ wrong = [] }) => wrong),
     "The cancelled job was neither done nor reported as done",
+    judged.flatMap(({ open = [] }) => open),
   );
 
   const delivered = jobs.flatMap((job) => {
@@ -520,11 +731,17 @@ export function standingReminders(rows: readonly Record<string, unknown>[], zone
   );
 }
 
-/** Where each job's outcome can be found after the call. */
+/**
+ * Where each job's outcome can be found after the call. The reading can miss a message that tells
+ * of other things too, so one that holds the result counts as the checks count it.
+ */
 export function placement({ jobs, claims, chat }: Pick<JobFacts, "jobs" | "claims" | "chat">) {
-  return jobs.map(({ id, end }) => {
-    const claim = claims.find(({ job }) => job === id)!;
-    const messages = claim.messages.flatMap((number) => chat[number - 1] ?? []);
+  return jobs.map((job) => {
+    const { id, end } = job;
+    const claim = claims.find((entry) => entry.job === id)!;
+    const messages = chat.filter(
+      (message, index) => claim.messages.includes(index + 1) || holds(message, job),
+    );
     const held = (inCard: boolean) =>
       messages.filter((message) => message.inCard === inCard).map(({ text }) => text);
     return {

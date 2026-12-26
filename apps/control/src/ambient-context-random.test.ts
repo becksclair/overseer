@@ -9,7 +9,7 @@ import {
 /**
  * Random days with two calendars that share events, and a list. A listener takes every message
  * literally. However updates, withdrawals, compactions and new sessions fall, what the listener
- * believes in the end has to be what is true.
+ * believes in the end has to be what is true, and no change may be told as news twice in a row.
  */
 const sources = ["calendar", "deviceCalendar", "groceries"] as const satisfies AmbientSource[];
 const keys = ["a", "b", "c", "d"];
@@ -52,12 +52,28 @@ function randomDay(seed: number) {
   /** Moves told again as they were told before, whose new time the same message has to take back. */
   const outdated = new Map<string, string>();
   let isToldBefore = false;
+  /** The latest change told as news of each event and errand, and what it left of it. */
+  const news = new Map<string, { change: string; left: string }>();
+  const hearNews = (line: string) => {
+    const [fact, before] = line.match(/[a-d]\d!?/gu)!;
+    const subject = `${fact![0]}${fact! > `${fact![0]}4`}`;
+    const isGone = /^- (?:Cancelled|Done)/u.test(line);
+    const left = isGone ? "" : plain(fact!);
+    if (!isGone && !before) {
+      if (news.get(subject)?.left !== left) news.delete(subject);
+      return;
+    }
+    const change = isGone ? plain(fact!) : `${before} to ${fact}`;
+    if (news.get(subject)?.change === change) problems.push(`told twice: ${line}`);
+    news.set(subject, { change, left });
+  };
   const hear = (source: AmbientSource, line: string) => {
     log.push(`${now} ${source}: ${line}`);
     if (!line.startsWith("- ")) isToldBefore = line.includes("as you were already told");
     if (/This replaces|No longer available|Nothing is left/u.test(line))
       for (const [fact, by] of believed) if (by.delete(source) && !by.size) believed.delete(fact);
     if (!line.startsWith("- ")) return;
+    if (!isToldBefore) hearNews(line);
     const [fact, before] = line.match(/[a-d]\d!?/gu)!;
     if (/^- (?:Cancelled|Done)/u.test(line)) {
       for (const other of believed.keys())

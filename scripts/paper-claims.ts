@@ -76,8 +76,9 @@ export async function judgeClaims(
   apiKey: string,
   { today, paper, said, answer }: PaperAnswer,
   spent: { usd: number },
+  ask = askModel,
 ): Promise<ClaimsVerdict> {
-  const verdict = await askModel(
+  const verdict = await ask(
     apiKey,
     REHEARSAL_MODEL,
     {

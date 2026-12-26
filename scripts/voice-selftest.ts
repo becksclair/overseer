@@ -151,7 +151,7 @@ import {
   spawnWalled,
   type Walled,
 } from "./lab-wall.ts";
-import { projectOpenAiKey } from "./project-env.ts";
+import { NO_PURPOSE, opensKeys, projectOpenAiKey } from "./project-env.ts";
 import { beatsSeconds, parseBeats, withBeats } from "./scene-beats.ts";
 import { createSceneJudge, followScene } from "./scene-end.ts";
 import { readAloud } from "./script-voice.ts";
@@ -844,7 +844,13 @@ export async function loadSelftestBrainEnv(
     optional?: boolean;
   } = {},
 ): Promise<Record<string, string>> {
-  const envPath = options.envPath ?? join(homedir(), ".overseer", "daemon.env");
+  // The installed daemon's file holds its keys.
+  const installed = opensKeys() ? join(homedir(), ".overseer", "daemon.env") : undefined;
+  const envPath = options.envPath ?? installed;
+  if (!envPath) {
+    if (options.optional) return {};
+    throw new Error(NO_PURPOSE);
+  }
   const currentEnv = options.currentEnv ?? process.env;
   let content: string;
   try {
@@ -1062,6 +1068,17 @@ export function redactSecretFromReport<T>(value: T, secret: string | undefined):
   return walk(value) as T;
 }
 
+/** What was waited for did not come in time. */
+export class TimedOut extends Error {}
+
+/** What is waited for, or `late` if it did not come in time. Any other failure is one. */
+export const unlessLate = <T, L>(waiting: Promise<T>, late: L): Promise<T | L> =>
+  waiting.catch((error: unknown) => {
+    if (!(error instanceof TimedOut)) throw error;
+    console.warn(error.message);
+    return late;
+  });
+
 export async function until<T>(
   what: string,
   timeoutMs: number,
@@ -1072,7 +1089,7 @@ export async function until<T>(
   for (;;) {
     const value = await probe();
     if (value !== undefined) return value;
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    if (Date.now() > deadline) throw new TimedOut(`Timed out waiting for ${what}`);
     await Bun.sleep(everyMs);
   }
 }
@@ -1566,8 +1583,6 @@ export function createTimeline(database: string, assistantName: string) {
     const ledger = labDatabase(database);
     let events: { id: string; type: string; spoken: string | null }[];
     try {
-      // The daemon goes on writing during the call.
-      ledger.run("PRAGMA busy_timeout = 5000");
       events = ledger
         .query<(typeof events)[number], []>(`
           SELECT event_id AS id, event_type AS type,
@@ -2473,12 +2488,9 @@ export async function copySignIns(from: string, into: string, plugins: readonly 
   }
 }
 
-/**
- * What the Brain did in a synthetic call, for comparing models: every stored message with its
- * thinking, each request's tokens and cost, and the timings from the diagnostics log.
- */
-export async function readBrainEvidence(scratch: string, database: string) {
-  const log: { seq: number }[] = [];
+/** What the daemon has logged so far, in order. */
+export async function readDiagnostics<T extends { seq: number }>(scratch: string) {
+  const log: T[] = [];
   for await (const path of new Bun.Glob("diagnostics/diagnostics-*.jsonl").scan(scratch)) {
     for (const line of (await labText(scratch, path)).split("\n")) {
       try {
@@ -2488,9 +2500,16 @@ export async function readBrainEvidence(scratch: string, database: string) {
       }
     }
   }
+  return log.toSorted((a, b) => a.seq - b.seq);
+}
+
+/**
+ * What the Brain did in a synthetic call, for comparing models: every stored message with its
+ * thinking, each request's tokens and cost, and the timings from the diagnostics log.
+ */
+export async function readBrainEvidence(scratch: string, database: string) {
+  const log = await readDiagnostics(scratch);
   const ledger = labDatabase(database);
-  // The daemon still writes. A locked ledger must not cost the evidence of a whole call.
-  ledger.run("PRAGMA busy_timeout = 5000");
   try {
     const messages = ledger
       .query<{ kind: string; payload: string; committed_at: string }, []>(
@@ -2503,7 +2522,7 @@ export async function readBrainEvidence(scratch: string, database: string) {
         payload: JSON.parse(payload) as unknown,
       }));
     const usage = ledger.query("SELECT * FROM usage_events ORDER BY id").all();
-    return { messages, usage, log: log.toSorted((a, b) => a.seq - b.seq) };
+    return { messages, usage, log };
   } finally {
     ledger.close();
   }

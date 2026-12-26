@@ -308,7 +308,11 @@ async function main() {
         if (verdict === "wrong")
           console.log(`  ${row.id}${asked ? "" : " (volunteered)"}: ${claim} — ${why}`);
   console.log(`$${meter.usd.toFixed(3)} for the model calls`);
-  if (refused) throw new Error(`${meter.refusal()}. ${refused} questions are not in these counts`);
+  if (refused) {
+    // A judge can find no room while the limit is not reached yet.
+    const why = meter.refusal() ?? "The limit left no room for a judge";
+    throw new Error(`${why}. ${refused} questions are not in these counts`);
+  }
   if (lost) throw new Error(`${lost} answers were lost, so these counts are not complete`);
   process.exit(0);
 }
