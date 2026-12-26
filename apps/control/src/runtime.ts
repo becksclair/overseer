@@ -173,6 +173,7 @@ import {
   joinLate,
   readSaidElsewhere,
   readTypedElsewhere,
+  signedOnly,
 } from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
@@ -2210,9 +2211,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     signed: readonly number[] = [],
   ) => {
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
-    if (!generation || ledger.delegationForTask(sessionId, asked) || !canPeekContext(sessionId))
-      return;
+    if (!generation || ledger.delegationForTask(sessionId, asked)) return;
+    const mayTell = canPeekContext(sessionId);
     return (told: readonly unknown[], failed: ReturnType<typeof readFailedRequests>) => {
+      const allSigned = [...signed, ...(failed?.signed ?? [])];
+      if (!mayTell) return allSigned.length > 0 ? signedOnly(sessionId, allSigned) : undefined;
       try {
         return readSaidElsewhere(
           ledger.database,
@@ -2221,7 +2224,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             threadId: `${sessionId}/${generation}`,
             // The request brings what is said on a call that is up here.
             withoutOwnCalls: liveCallId(sessionId) !== undefined,
-            signed: [...signed, ...(failed?.signed ?? [])],
+            signed: allSigned,
             // More can have been said since the sign was written.
             unsigned: hiddenAfterRequest(ledger.database, { sessionId, taskId: asked }).filter(
               (sequence) => !signed.includes(sequence),

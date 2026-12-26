@@ -182,6 +182,24 @@ test("a request that was sent with the sign for hidden words is not brought agai
   expect(newest(2)).not.toContain(LATER_WORDS_NOT_SHOWN);
 });
 
+test("the sign is given once, also if nothing could be told of other sessions at first", async () => {
+  let isPrivate = true;
+  const { owner, start, leave, answered, newest, ledger } = await busy({
+    isSessionExcludedFromHindsight: () => isPrivate,
+  });
+  const mac = await owner("mac");
+  const finish = await start(mac, "mac", "first");
+  await leave(mac, "second", "No, the other one");
+  sayHidden(ledger, "mac");
+  finish();
+  await answered("mac", 2);
+  expect(newest(1)).toContain(LATER_WORDS_NOT_SHOWN);
+
+  isPrivate = false;
+  await mac.say("third", "Thank you", [], []);
+  expect(newest(2)).not.toContain(LATER_WORDS_NOT_SHOWN);
+});
+
 test("hidden words that come after the sign was decided are signed by the next request", async () => {
   let isDue = false;
   let ledger: Ledger;
@@ -209,7 +227,10 @@ test("hidden words that come after the sign was decided are signed by the next r
   expect(newest(4)).not.toContain(LATER_WORDS_NOT_SHOWN);
 });
 
-test("a request that failed and was followed by hidden words is told once, whole, with its reason and the sign", async () => {
+test.each([
+  ["and was followed by hidden words is told once, whole, with its reason and the sign", true],
+  ["is told once, whole, with its reason", false],
+])("a request that failed before it was sent %s", async (_, isFollowed) => {
   const { work, owner, newest, ledger, keyFile, state } = await busy();
   const mac = await owner("mac");
   await mac.say("before", "Which bakeries are there?", [], []);
@@ -218,15 +239,13 @@ test("a request that failed and was followed by hidden words is told once, whole
   mac.socket.send(task("mac", mac.socket.epoch, "fails", words));
   await until(() => state("fails") === "failed");
   await rename(`${keyFile}.away`, keyFile);
-  sayHidden(ledger, "mac");
+  if (isFollowed) sayHidden(ledger, "mac");
   await mac.say("after", "Did you get that?", [], []);
   expect(work.requests).toHaveLength(2);
   expect(newest(1).split(words)).toHaveLength(2);
-  expect(newest(1).split(LATER_WORDS_NOT_SHOWN)).toHaveLength(2);
+  expect(newest(1).split(LATER_WORDS_NOT_SHOWN)).toHaveLength(isFollowed ? 2 : 1);
   const [, afterwards] = newest(1).split(words);
-  expect(afterwards).toMatch(
-    /^[\\"]+ never reached you\. The chat gave the owner this reason: .+ \(Something was said after this that is not shown here\.\)/u,
-  );
+  expect(afterwards).toMatch(/^[\\"]+ never reached you\. The chat gave the owner this reason: /u);
 
   await mac.say("later", "Thank you", [], []);
   expect(newest(2)).not.toContain("The cake is for Sunday.");

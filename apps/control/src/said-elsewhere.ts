@@ -754,6 +754,19 @@ export type SaidReader = {
   withSeconds?: boolean | undefined;
 };
 
+/** Marks only these words, which the prompt itself says are missing. They can still be told later. */
+const heardSigned = (signed: readonly number[]): Heard => ({
+  spans: signed.map((sequence) => [sequence - 1, sequence]),
+  open: [...signed],
+});
+/** For a prompt that has such a sign and tells nothing of what was said elsewhere. */
+export const signedOnly = (sessionId: string, signed: readonly number[]): LateBackground => ({
+  text: "",
+  sources: [],
+  told: { said: { [sessionId]: heardSigned(signed) } } satisfies SaidMark,
+  untrusted: [],
+});
+
 /**
  * What was said outside this thread since it was last told, for the prompt that is about to be
  * admitted: the messages of the other legs, and what was spoken in its own. Everything is read in
@@ -788,11 +801,7 @@ export function readSaidElsewhere(
     // Noted even if nothing is told, or the next request would bring this one again for them.
     if (isOwn && signed.length > 0) isIdle = false;
     if (withoutOwnCalls && isOwn) {
-      if (signed.length > 0)
-        said[sessionId] = {
-          spans: signed.map((sequence) => [sequence - 1, sequence]),
-          open: [...signed],
-        };
+      if (signed.length > 0) said[sessionId] = heardSigned(signed);
       continue;
     }
     const { spans: known = [], open = new Set<number>() } = heard.get(sessionId) ?? {};
