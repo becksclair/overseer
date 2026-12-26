@@ -600,7 +600,13 @@ function episodeSynthesisSystemPrompt(assistantName: string, locale: VoiceLocale
   ].join("\n");
 }
 
-/** Said with a brief that was written without the results. Its writer puts it in the same language. */
+/**
+ * How long one attempt may take. It only has to end one that hangs: nobody waits on the line, and
+ * after a call with many jobs a model can reason for longer than half a minute.
+ */
+const ATTEMPT_LIMIT_MS = 120_000;
+
+/** Said with a brief that lacks a result. Its writer puts it in the same language. */
 const LEFT_OUT = {
   en: "Details may be missing here, because this was written without the results of the tasks.",
   "es-ES":
@@ -627,9 +633,9 @@ export type RefinedCallEpisode = { episode?: CallEpisodeSummary; ownerBrief?: st
 
 /**
  * Optionally refines a deterministic baseline episode using an ephemeral toolless Brain thread.
- * If that brings no brief with the results of the tasks, it is tried once more without them, and the
- * brief says so. Always fails soft and returns `undefined` on timeout, abort, or invalid JSON so the
- * baseline stands.
+ * If that brings no brief with the results of the tasks, it is tried once more without them. The
+ * brief says so unless the call itself has them all. Always fails soft and returns `undefined` on
+ * timeout, abort, or invalid JSON so the baseline stands.
  * Without a usable recap it returns the brief alone, and the baseline stands too.
  */
 export async function refineCallEpisodeWithBrain(input: {
@@ -641,6 +647,8 @@ export async function refineCallEpisodeWithBrain(input: {
   baseline: CallEpisodeSummary;
   turns: readonly CallEpisodeTurnInput[];
   tasks?: readonly CallEpisodeTaskInput[];
+  /** Whether every result was told on the call, so that the turns alone say what came of it all. */
+  areResultsTold?: () => Promise<boolean>;
   assistantName?: string;
   locale?: VoiceLocale;
   timeoutMs?: number;
@@ -660,17 +668,20 @@ export async function refineCallEpisodeWithBrain(input: {
     );
     return { line: `- [${task.status}] ${title || "task"}`, result };
   });
-  const whole = await writeEpisode(true);
+  const whole = await writeEpisode("with results");
   // A result can be longer than the model can read, or read in time. The titles still tell the call.
   if (whole?.ownerBrief || !tasks.some(({ result }) => result)) return whole;
+  const isTold = await input.areResultsTold?.();
   if (input.signal?.aborted || input.mayAsk?.() === false) return whole;
-  const short = await writeEpisode(false);
+  const short = await writeEpisode(isTold ? "results told" : "results left out");
   return short ? { ...short, episode: whole?.episode ?? short.episode } : whole;
 
-  async function writeEpisode(hasResults: boolean): Promise<RefinedCallEpisode | undefined> {
+  async function writeEpisode(
+    from: "with results" | "results told" | "results left out",
+  ): Promise<RefinedCallEpisode | undefined> {
     // A title is what was heard. The result can have read how a name is written.
     const taskLines = tasks.map(({ line, result }) =>
-      hasResults && result
+      from === "with results" && result
         ? `${line}\n  ${locale === "es-ES" ? "Resultado" : "Result"}: ${result}`
         : line,
     );
@@ -683,7 +694,7 @@ export async function refineCallEpisodeWithBrain(input: {
       `</${tag}>`,
     ].join("\n");
 
-    const deadline = AbortSignal.timeout(input.timeoutMs ?? 30_000);
+    const deadline = AbortSignal.timeout(input.timeoutMs ?? ATTEMPT_LIMIT_MS);
     const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
     try {
       const reply = await brainReply({
@@ -692,7 +703,7 @@ export async function refineCallEpisodeWithBrain(input: {
         childId: `episode-${randomUUID()}`,
         systemPrompt: [
           episodeSynthesisSystemPrompt(assistantName, locale),
-          ...(hasResults ? [] : [leftOutKey(locale)]),
+          ...(from === "results left out" ? [leftOutKey(locale)] : []),
         ].join("\n"),
         prompt,
         signal,
@@ -704,7 +715,7 @@ export async function refineCallEpisodeWithBrain(input: {
       if (!parsed.success) return undefined;
       const { leftOut = LEFT_OUT[locale] } = parsed.data;
       const ownerBrief =
-        parsed.data.ownerBrief && !hasResults
+        parsed.data.ownerBrief && from === "results left out"
           ? `${parsed.data.ownerBrief} ${leftOut}`
           : parsed.data.ownerBrief;
       const recap = cleanLine(parsed.data.summary, MAX_RECAP_CHARS);
