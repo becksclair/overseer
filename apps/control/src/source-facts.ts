@@ -1,4 +1,4 @@
-import type { SourceKind } from "@overseer/protocol";
+import { areNamed, type SourceKind } from "@overseer/protocol";
 import type { AmbientSource } from "./ambient-context.ts";
 import { SPAWN_AGENT_TOOL_NAME } from "./brain-subagents.ts";
 import { fastmailReadToolName } from "./fastmail-read.ts";
@@ -14,11 +14,8 @@ const READERS = {
   notes: obsidianFindNotesToolName,
 } as const satisfies Partial<Record<SourceKind, string>>;
 export type OwnerSource = keyof typeof READERS;
-export const OWNER_SOURCES = Object.keys(READERS) as OwnerSource[];
+const OWNER_SOURCES = Object.keys(READERS) as OwnerSource[];
 
-/** The sources that none of these tools looks through. */
-export const missingSources = (tools: ReadonlySet<string>) =>
-  OWNER_SOURCES.filter((source) => !tools.has(READERS[source]));
 /** The tools without those that look through a source. */
 export function withoutSources(tools: ReadonlySet<string>): ReadonlySet<string> {
   const left = new Set(tools);
@@ -37,17 +34,12 @@ export type TurnSources = {
   tools: ReadonlySet<string>;
   /** It has no use of its tools, except to follow what its request already started. */
   isSuspended?: boolean;
-  /** What the daemon has such a tool for, whether or not this turn got it. */
-  connected: Readonly<Record<OwnerSource, boolean>>;
-  /** Whether a general worker that the turn starts can read the owner's notes. */
-  workerReadsNotes: boolean;
-  /**
-   * What the last turn of this thread lacked. It said so, and that stays in the history. All of
-   * them if nobody knows.
-   */
-  lackedBefore: readonly OwnerSource[];
   /** The last turn of this thread had no use of any tool, or nobody knows. */
   hadNoToolsBefore: boolean;
+  /** What the daemon has such a tool for, whether or not this turn got it. */
+  connected: Readonly<Record<OwnerSource, boolean>>;
+  /** What a general worker that the turn starts can read. */
+  workerReads: { files: boolean; notes: boolean };
   /** Whether Overseer reads the owner's errand lists from the notes. */
   listsInNotes: boolean;
   /** The plugins that a worker can use now, as far as that is known. */
@@ -73,46 +65,59 @@ export function toolFacts({
   return hadNoToolsBefore ? "This turn has tools." : undefined;
 }
 
+/** Each place that the turn can look in, by its own tools or a worker, and how. */
+function withinReach({ tools, workerReads, usablePlugins }: TurnSources) {
+  const reach = new Map<string, string[]>();
+  const add = (place: string, how: string) =>
+    void reach.set(place, [...(reach.get(place) ?? []), how]);
+
+  for (const source of OWNER_SOURCES) if (tools.has(READERS[source])) add(source, "own tool");
+  if (!tools.has(SPAWN_AGENT_TOOL_NAME)) return reach;
+  if (workerReads.files) add("files on Overseer's computer", "general worker");
+  if (workerReads.notes) add("notes", "general worker");
+  for (const plugin of usablePlugins) {
+    const sources = pluginSources(plugin);
+    // A camera, a screen or a password store is no place to look things up.
+    if (!areNamed(sources)) continue;
+    const source = OWNER_SOURCES.find((owned) => sources.some(({ kind }) => kind === owned));
+    if (source) add(source, `plugin worker with ${plugin}`);
+    else add(plugin, "plugin worker");
+  }
+  return reach;
+}
+
 const and = new Intl.ListFormat("en", { type: "conjunction" });
 const or = new Intl.ListFormat("en", { type: "disjunction" });
 
 /**
- * What a turn can and cannot look at, so that a source out of its reach is not taken for an empty
- * one. Facts only. Undefined if it can look at all of them and the turn before could too.
+ * Where a turn can and cannot look. What it can is named with the same weight as what it cannot, or
+ * the few places it hears of would pass for all there are. Facts only, in an order that says
+ * nothing about which place to try.
  */
 export function sourceFacts(turn: TurnSources): string | undefined {
   const { tools, connected } = turn;
-  const mayStartWorker = tools.has(SPAWN_AGENT_TOOL_NAME);
-  const missing = missingSources(tools);
-  const notesByWorker = missing.includes("notes") && mayStartWorker && turn.workerReadsNotes;
-  const unseen = missing.filter(
-    (source) =>
-      !(source === "notes" && notesByWorker) &&
-      !(source === "calendar" && turn.voiceAnswersCalendar),
+  const reach = withinReach(turn);
+  const unseen = OWNER_SOURCES.filter(
+    (source) => !reach.has(source) && !(source === "calendar" && turn.voiceAnswersCalendar),
   );
-  const back = turn.lackedBefore.filter((source) => !missing.includes(source));
   const facts: string[] = [];
 
-  const inGeneral = toolFacts(turn);
-  // Naming a source that is back says as much.
-  if (inGeneral && !(tools.size && back.length)) facts.push(inGeneral);
-  if (!tools.size) {
-    // An earlier turn, or the run that this one finishes, may have read some of it.
-    if (unseen.length)
-      facts.push(
-        `It cannot reach the owner's ${or.format(unseen)}. What this conversation does not already hold of them is unknown here, not empty.`,
-      );
+  if (reach.size) {
+    const places = [...reach]
+      .toSorted(([a], [b]) => (a < b ? -1 : 1))
+      .map(([place, ways]) => `${place} (${or.format(ways)})`);
+    facts.push(`Within reach of this turn, listed alphabetically: ${places.join(", ")}.`);
   } else {
-    if (back.length)
-      facts.push(
-        `This turn has tools, loaded or deferred, that search the owner's ${and.format(back)}.`,
-      );
-    if (unseen.length)
-      facts.push(
-        `This turn has no tool, loaded or deferred, that searches the owner's ${or.format(unseen)}.`,
-        "What is there is unknown here, not empty.",
-      );
+    const inGeneral = toolFacts(turn);
+    if (inGeneral) facts.push(inGeneral);
   }
+  if (unseen.length)
+    facts.push(
+      tools.size
+        ? `Out of its reach: ${and.format(unseen)}. What is there is unknown here, not empty.`
+        : // An earlier turn, or the run that this one finishes, may have read some of it.
+          `It cannot reach the owner's ${or.format(unseen)}. What this conversation does not already hold of them is unknown here, not empty.`,
+    );
 
   const told = new Set(turn.voiceHas.flatMap(ambientKinds));
   const heard = unseen.filter((source) => told.has(source));
@@ -120,15 +125,6 @@ export function sourceFacts(turn: TurnSources): string | undefined {
     facts.push(
       `The voice assistant on this call was given some of the owner's ${and.format(heard)}.`,
     );
-
-  for (const source of mayStartWorker ? unseen : []) {
-    const plugins = turn.usablePlugins.filter((plugin) => {
-      const kinds = pluginSources(plugin);
-      return Array.isArray(kinds) && kinds.some(({ kind }) => kind === source);
-    });
-    if (plugins.length)
-      facts.push(`A plugin worker can reach the ${source} with ${or.format(plugins)}.`);
-  }
 
   const onDesktop = unseen.filter((source) => connected[source]);
   if (onDesktop.length && turn.desktopApp)
@@ -138,14 +134,10 @@ export function sourceFacts(turn: TurnSources): string | undefined {
         : `A request typed in the Overseer desktop app gets tools for the ${and.format(onDesktop)}.`,
     );
 
-  if (notesByWorker)
+  // A turn with a tool of its own finds them by a search.
+  if (turn.listsInNotes && reach.has("notes") && !tools.has(READERS.notes))
     facts.push(
-      `The owner's notes are files on the computer Overseer runs on. This turn has no tool that searches them, but a general worker started with ${SPAWN_AGENT_TOOL_NAME} can.`,
-      ...(turn.listsInNotes
-        ? [
-            `A grocery or shopping list kept for Overseer is ${errandNotes.groceries} or ${errandNotes.shopping} there.`,
-          ]
-        : []),
+      `Overseer's grocery and shopping lists are the notes ${errandNotes.groceries} and ${errandNotes.shopping}.`,
     );
 
   return facts.length ? facts.join(" ") : undefined;

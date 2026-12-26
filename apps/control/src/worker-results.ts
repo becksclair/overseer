@@ -1,6 +1,12 @@
 import type { Database } from "bun:sqlite";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { joinSources, type Sources, type VoiceLocale } from "@overseer/protocol";
+import {
+  areNamed,
+  joinSources,
+  type SourceLabel,
+  type Sources,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import { z } from "zod";
 import {
   AmbientSlots,
@@ -88,6 +94,8 @@ export type WorkerResult = {
   source?: WorkerSource;
   /** What the worker drew on when it filed this, or until now if it filed nothing. */
   sources: Sources;
+  /** The sources its own tools were used on. Undefined if that is not known. */
+  used?: readonly SourceLabel[];
   /** The profile Kate chose, which says how far to trust it. */
   profile?: string;
   /** The project has moved to this revision since. */
@@ -112,6 +120,7 @@ type RunRow = {
   uncertain: string | null;
   error: string | null;
   sources: string | null;
+  used: string | null;
   profile: string | null;
   task_name: string;
   plugins_json: string;
@@ -172,6 +181,8 @@ export class WorkerResultStore {
           error TEXT,
           -- What the worker drew on when it filed the result, as JSON. Null if nobody recorded it.
           sources TEXT,
+          -- Of these, what its own tools read.
+          used TEXT,
           profile TEXT,
           requested_tier TEXT,
           reported_tier TEXT,
@@ -194,7 +205,7 @@ export class WorkerResultStore {
           .all()
           .map(({ name }) => name),
       );
-      for (const column of ["told_at", "task_id", "sources"])
+      for (const column of ["told_at", "task_id", "sources", "used"])
         if (!columns.has(column))
           this.database.exec(`ALTER TABLE brain_worker_runs ADD COLUMN ${column} TEXT`);
       this.#ready = true;
@@ -265,9 +276,10 @@ export class WorkerResultStore {
 
   /**
    * Files what the worker concluded, with what it drew on. Whoever reads the one gets the other.
-   * Returns why not when it belongs to another project.
+   * `used` is only what its own tools read, without what its instruction may repeat. Returns why
+   * not when it belongs to another project.
    */
-  file(seq: number, report: WorkerReport, sources: Sources): string | undefined {
+  file(seq: number, report: WorkerReport, sources: Sources, used: Sources): string | undefined {
     const run = this.#db()
       .query<Pick<RunRow, "state" | "project" | "asked_revision">, [number]>(
         "SELECT state, project, asked_revision FROM brain_worker_runs WHERE seq = ?",
@@ -279,13 +291,14 @@ export class WorkerResultStore {
       return `This job is about project "${run.project}". Records of "${source.project}" cannot answer it.`;
     this.#db().run(
       `UPDATE brain_worker_runs SET state = ?, decision = ?, reference = ?, uncertain = ?,
-         sources = ?, project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
+         sources = ?, used = ?, project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
       [
         report.outcome,
         clean(report.decision),
         clean(report.reference),
         clean(report.uncertain),
         JSON.stringify(sources),
+        JSON.stringify(used),
         run.project ?? source?.project ?? null,
         source?.revision ?? run.asked_revision,
         new Date().toISOString(),
@@ -463,6 +476,7 @@ export class WorkerResultStore {
         run.used_revision ??
         runs.findLast(({ seq, used_revision }) => seq < run.seq && used_revision)?.used_revision;
       const asked = cards.get(run.agent_id);
+      const used = parseSources(run.used);
       const result: WorkerResult = {
         handle: run.agent_id,
         taskName: scrubOwnerPointerText(run.task_name),
@@ -472,6 +486,7 @@ export class WorkerResultStore {
         sources: filed(outcome)
           ? parseSources(run.sources)
           : helperWorkSources(this.#db(), voiceSessionId, run.agent_id),
+        ...(filed(outcome) && areNamed(used) && { used }),
         ...(asked && { cards: [...asked.values()] }),
         ...(run.decision && { decision: run.decision }),
         ...(run.reference && { reference: run.reference }),
@@ -544,6 +559,8 @@ const words = {
     reference: "Decided by: ",
     uncertain: "Still open: ",
     certain: "No open points reported.",
+    used: (sources: readonly string[]) => `Sources it used: ${sources.join(", ") || "none"}.`,
+    files: "files on Overseer's computer",
     source: (project: string, revision?: string) =>
       revision ? `From ${project} at ${revision}.` : `From ${project}, revision not stated.`,
     superseded: (revision: string) =>
@@ -595,6 +612,9 @@ const words = {
     reference: "Lo decide: ",
     uncertain: "Queda abierto: ",
     certain: "No indica dudas.",
+    used: (sources: readonly string[]) =>
+      `Fuentes que ha consultado: ${sources.join(", ") || "ninguna"}.`,
+    files: "archivos del ordenador de Overseer",
     source: (project: string, revision?: string) =>
       revision ? `De ${project}, versión ${revision}.` : `De ${project}, versión sin indicar.`,
     superseded: (revision: string) =>
@@ -614,6 +634,10 @@ const words = {
 
 const sentence = (text: string) => (/[.!?…]$/u.test(text) ? text : text + ".");
 
+/** A plugin by the name it was given to the worker with. Any other reference stays in the daemon. */
+const usedName = ({ kind, ref }: SourceLabel, { plugins }: WorkerResult, files: string) =>
+  ref && plugins.includes(ref) ? ref : kind === "files" ? files : kind;
+
 /** The one line Kate gets for a worker. The same text reaches her by every path. */
 export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en"): string {
   const w = words[locale];
@@ -629,6 +653,9 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
     if (reference) body.push(w.reference + sentence(reference));
     if (uncertain) body.push(w.uncertain + sentence(uncertain));
     else if (outcome === "answered") body.push(w.certain);
+    // An answer has its records. Without one, only this says where nothing was found.
+    if (result.used && outcome !== "answered")
+      body.push(w.used([...new Set(result.used.map((label) => usedName(label, result, w.files)))]));
   }
   if (source) body.push(w.source(source.project, source.revision));
   if (result.profile) body.push(w.profile + sentence(result.profile));

@@ -276,6 +276,45 @@ describe("what a worker delivers", () => {
     expect(stopped?.result).toContain("Stopped before it had an answer.");
   });
 
+  test.each([
+    ["a plugin", { plugins: ["notes"] }, [{ kind: "connector", ref: "notes" }], "notes"],
+    ["files", {}, [{ kind: "files" }], "files on Overseer's computer"],
+    ["nothing", {}, [], "none"],
+    // A reference that was not given to the worker stays in the daemon.
+    ["a chat", {}, [{ kind: "whatsapp", ref: "chat-7" }], "whatsapp"],
+  ] as const)(
+    "one that found nothing says what its tools used, whatever it writes itself (%s)",
+    async (_, given, read, named) => {
+      const { ledger, call, results } = session(async (_id, prompt, _turn, tools) => {
+        const found = prompt.includes("again")
+          ? ({ ...answered, source: undefined } satisfies Partial<WorkerReport>)
+          : ({ outcome: "empty", decision: "Looked everywhere" } as const);
+        await report(tools, found, read);
+        return "done";
+      });
+      // What the owner's job had read before is not what this worker searched.
+      recordSources(ledger.database, SESSION, "job", [{ kind: "calendar" }]);
+      const spawn = (message: string) =>
+        call("spawn_agent", { task_name: "Key", message, ...given }, 1, "job");
+      const spawned = await spawn("Find the spare key");
+      expect(results()![0]!.sources).toContainEqual(expect.objectContaining({ kind: "calendar" }));
+      expect(spawned.data.result).toEndWith(
+        `Looked and found nothing: Looked everywhere. Sources it used: ${named}.`,
+      );
+      expect((await spawn("Find it again")).data.result).not.toContain("Sources it used");
+    },
+  );
+
+  test("one from before that was recorded, or that could not name its sources, says nothing of them", async () => {
+    const { ledger, spawn, results } = session(async (_id, _prompt, _turn, tools) => {
+      await report(tools, { outcome: "empty", decision: "Nothing there" }, "unknown");
+      return "done";
+    });
+    expect((await spawn("Look")).data.result).toEndWith("Looked and found nothing: Nothing there.");
+    ledger.database.run("UPDATE brain_worker_runs SET used = NULL");
+    expect(results()![0]!.used).toBeUndefined();
+  });
+
   test("a report without its evidence or about another project is refused with the reason", async () => {
     const refusals: unknown[] = [];
     const { spawn, results } = session(async (_id, _prompt, _turn, tools) => {

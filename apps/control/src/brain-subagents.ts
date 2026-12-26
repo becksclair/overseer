@@ -626,9 +626,10 @@ export class BrainSubagentCoordinator {
     return !isPhoneCallSession(context) && this.#options.allowResults?.(voiceSessionId) === true;
   }
 
-  /** Whether a general worker of the owner's private session is told where the notes are. */
-  readsNotes(voiceSessionId: string) {
-    return this.#options.notesFolder !== undefined && this.#filesResults(voiceSessionId, {});
+  /** What a general worker of this session can read. It is told where the notes are. */
+  workerReads(voiceSessionId: string) {
+    const files = this.#filesResults(voiceSessionId, {});
+    return { files, notes: files && this.#options.notesFolder !== undefined };
   }
 
   /** What a worker of the owner's private session is told on top of its own prompt. */
@@ -2304,7 +2305,12 @@ export class BrainSubagentCoordinator {
         : withReportTool(this.#reads(live), (report, read) =>
             live.activeAbort === abort && !live.closing
               ? // The instruction may repeat what its task had read.
-                this.results.file(runId, report, joinSources([read, ...this.#instructed(live)]))
+                this.results.file(
+                  runId,
+                  report,
+                  joinSources([read, ...this.#instructed(live)]),
+                  read,
+                )
               : "This turn is over.",
           );
     this.#options.store.updateStatus(live.agentId, "running", { lastError: null });

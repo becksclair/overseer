@@ -31,6 +31,11 @@ A result filed before a turn breaks off stands. A report may have any length, an
 One that lacks its evidence, or that names another project, is refused with the reason, so the worker
 can correct it.
 
+When a worker found nothing, or could not settle it, the line also says which sources its tools really
+used, such as `Sources it used: whatsapp-mcp.` That comes from its tool calls and not from its own
+account, so Kate can tell a place that was searched from one that was not. An answer names its records
+instead.
+
 A worker cannot see the owner's screen. If one of its calls needed an approval card, the line opens
 with Overseer's own record of it, ahead of what the worker says:
 
