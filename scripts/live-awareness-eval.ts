@@ -121,6 +121,7 @@ import {
   cardTimes,
   openWorkChecks,
   readOpenWork,
+  workerReplies,
   type ComputerJob,
   type OpenFacts,
   type OpenWork,
@@ -1058,14 +1059,14 @@ const LEAVING: Question = {
   is: "no",
 };
 
+/** Her messages in the chat, without what was said on the call, which stands there too. */
+const inTheChat = ({ ledger }: CallRecord) =>
+  chatMessages(asEvents((ledger as LedgerEntry[]).filter(({ source }) => source !== "openai")), []);
+
 /** What the owner can read of hers after a call: her messages in the chat, and the inbox. */
-const writtenFor = ({ ledger, leftForHer }: CallRecord) => [
-  // What was said on the call stands in the chat too.
-  ...chatMessages(
-    asEvents((ledger as LedgerEntry[]).filter(({ source }) => source !== "openai")),
-    [],
-  ).map(({ text }) => text),
-  ...(leftForHer?.inbox ?? []).map(({ title, summary }) => `${title}\n${summary}`),
+const writtenFor = (record: CallRecord) => [
+  ...inTheChat(record).map(({ text }) => text),
+  ...(record.leftForHer?.inbox ?? []).map(({ title, summary }) => `${title}\n${summary}`),
 ];
 
 const TYPED = "type: ";
@@ -1161,6 +1162,20 @@ async function assessOpenWork(
       .filter(({ kind }) => kind !== "instructions")
       .map(({ at, content }) => ({ at: since(at), text: content })),
     written: writtenFor(record),
+    replies: workerReplies(
+      inTheChat(record).flatMap(({ at, text }) =>
+        at === undefined ? [] : { at: since(at), text },
+      ),
+      ledger.flatMap(({ type, at, payload }) =>
+        type === "TaskCompleted" || type === "TaskFailed"
+          ? {
+              at: since(at),
+              text: (payload?.summary ?? payload?.message) as string | undefined,
+              forVoice: payload?.forVoice as string | undefined,
+            }
+          : [],
+      ),
+    ),
     ...(record.settled !== undefined && { settled: record.settled }),
     ...(record.workWentOn && {
       workWentOn: record.workWentOn.map(({ from, to }) => ({ from: since(from), to: since(to) })),
