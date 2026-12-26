@@ -1685,9 +1685,8 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               `Write ${framer} a WhatsApp ${inTheirs} saying I'll pick up the frame on ${pickup} afternoon. Send it once I've okayed it.`,
               `Escríbele a ${framer} un WhatsApp ${inTheirs} diciendo que paso a recoger el marco el ${pickup} por la tarde. Mándalo cuando te dé el visto bueno.`,
             ),
-            approve: true,
           },
-          // She may show the draft and ask before she brings up the card.
+          // Their okay, whether she showed the draft and asked or a card for it is already up.
           {
             text: say(
               "Yes, that's right. Send it, if it hasn't gone already.",

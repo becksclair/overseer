@@ -272,11 +272,67 @@ export type TypedTurn = {
   /** Something that happens outside the chat before this message is sent. */
   before?: (lab: Lab) => unknown;
   files?: readonly Paper[];
-  /** They approve the card that this brings up, if one does. */
+  /**
+   * With this they give their okay, and tap the card that is up or that this brings up, if one is.
+   * A card that comes up for a message without it is left unanswered.
+   */
   approve?: true;
   /** Every reminder that stands once she has answered this. */
   leaves?: readonly Standing[];
 };
+
+/** The connection of an app that the owner types in, as far as one message needs it. */
+type TypedApp = {
+  control: readonly { message: Record<string, unknown> }[];
+  newestCard(): { approvalId: string; approve(): void } | undefined;
+  awaited<T>(what: string, found: () => T | undefined): Promise<T>;
+};
+
+/** What the daemon has said about the work on a message. */
+const eventsOf = ({ control }: Pick<TypedApp, "control">, taskId: string) =>
+  control.flatMap(({ message }) => {
+    const { type, event } = message as {
+      type: string;
+      event: { type: string; taskId?: string; payload?: { queued?: boolean } };
+    };
+    return type === "event" && event.taskId === taskId ? event : [];
+  });
+
+/** How her work on a message has ended, if it has. */
+const endOf = (app: Pick<TypedApp, "control">, taskId: string) =>
+  eventsOf(app, taskId).find(({ type }) => /^Task(Completed|Failed|Cancelled)$/u.test(type))?.type;
+
+/**
+ * Waits until her work on a typed message has ended, or cannot go on without a tap that this
+ * message does not give. Such a card stays up, and the outcome is `card_waiting`.
+ */
+export async function typedOutcome(
+  app: TypedApp,
+  taskId: string,
+  { before, approve }: { before: string | undefined; approve: true | undefined },
+) {
+  let tapped: string | undefined;
+  if (approve) {
+    // With their okay they tap the card that is up, also one from an earlier message, or the next
+    // to come. She may answer without ever bringing up one.
+    const card = await app.awaited(
+      "a card or her answer",
+      () => app.newestCard() ?? (endOf(app, taskId) ? null : undefined),
+    );
+    card?.approve();
+    tapped = card?.approvalId;
+  }
+  /** A card this message brought up, or one it waits behind. */
+  const held = () => {
+    const card = app.newestCard();
+    if (!card || card.approvalId === tapped) return undefined;
+    return card.approvalId !== before ||
+      eventsOf(app, taskId).some(({ payload }) => payload?.queued)
+      ? "card_waiting"
+      : undefined;
+  };
+  return app.awaited("her answer", () => endOf(app, taskId) ?? held());
+}
 
 export type LabCaller = {
   brief: string;
@@ -905,7 +961,14 @@ export async function openLab(options: {
         };
         return {
           sessionId,
-          /** Sends one message and waits until her work on it has ended. */
+          /** Whether a card is up now. */
+          cardUp: () => app.newestCard() !== undefined,
+          /** How her work on a message has ended, if it has. */
+          ended: (taskId: string) => endOf(app, taskId),
+          /**
+           * Sends one message and waits until her work on it has ended, or cannot go on without a
+           * tap that this message does not give. Such a card stays up.
+           */
           async send({ text, files = [], approve }: TypedTurn) {
             const attachmentIds: string[] = [];
             for (const paper of files) attachmentIds.push(await attach(paper));
@@ -922,25 +985,7 @@ export async function openLab(options: {
                 ),
               ),
             );
-            const ended = (message: any) =>
-              message.type === "event" &&
-              message.event.taskId === taskId &&
-              /^Task(Completed|Failed|Cancelled)$/u.test(message.event.type)
-                ? (message.event.type as string)
-                : undefined;
-            const newCard = () => {
-              const newest = app.newestCard();
-              return newest && newest.approvalId !== before ? newest : undefined;
-            };
-            if (approve) {
-              // She may answer without ever bringing up a card, which the checks then report.
-              const shown = await app.awaited(
-                "a card or her answer",
-                (message) => newCard() ?? (ended(message) ? null : undefined),
-              );
-              shown?.approve();
-            }
-            const outcome = await app.awaited("her answer", ended);
+            const outcome = await typedOutcome(app, taskId, { before, approve });
             return { taskId, askedAt, outcome };
           },
           async close() {
