@@ -1430,7 +1430,7 @@ export class BrainSubagentCoordinator {
       {
         name: CLOSE_AGENT_TOOL_NAME,
         description:
-          "Close a subagent when it is no longer needed, releasing its sandbox and session resources.",
+          "Close a subagent when it is no longer needed, releasing its sandbox and session resources. Before you answer, close those that your answer makes unnecessary. What still runs after your answer counts as open, and the owner is told what comes of it, also that it failed.",
         inputSchema: closeAgentArgsSchema,
         validateRawArguments: true as const,
       },
