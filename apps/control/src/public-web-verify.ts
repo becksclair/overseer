@@ -1435,6 +1435,14 @@ function isRepeated(address: string, foldedQueries: string[]): boolean {
 /** Behind the `#` stands what a page's own scripts can read, though the request leaves it out. */
 const hashOf = (address: string) => URL.parse(address)?.hash ?? "";
 const pageOf = (address: string) => pageAddress(address) ?? address;
+/** A page, whatever a query adds to it, after every page above it on its site. */
+function pagesDownTo(address: string): string[] {
+  const { host = "", pathname = "", username, password } = URL.parse(pageOf(address)) ?? {};
+  if (!host || username || password) return [];
+  const parts = pathname.replace(/\/$/u, "").split("/");
+  return parts.map((_, at) => host + parts.slice(0, at + 1).join("/"));
+}
+const barePageOf = (address: string) => pagesDownTo(address).at(-1) ?? address;
 /** How a query may name the host: also with accents, or without what stands before its domain. */
 function hostNamesOf(address: string): string[] {
   const { hostname = "" } = URL.parse(address) ?? {};
@@ -1456,6 +1464,8 @@ const lettersOf = (text: string) => foldAddress(text).replace(/[^\p{L}\p{N}]+/gu
 export class WebAddresses {
   /** What a search found, and the addresses on pages that were reached from there. */
   readonly #offered = new Set<string>();
+  /** The same pages and those that the owner typed, whatever a query adds to them. */
+  readonly #pages = new Set<string>();
   /** Every page that was opened, the addresses on it, and those that the owner typed. */
   readonly #linked = new Set<string>();
   /** Those that came with something behind the `#`. */
@@ -1476,6 +1486,11 @@ export class WebAddresses {
     if (hashOf(address)) this.#sections.add(pageOf(address) + hashOf(address));
   }
 
+  #offer(address: string) {
+    this.#offered.add(pageOf(address));
+    this.#pages.add(barePageOf(address));
+  }
+
   searched(query: string) {
     this.#queries.push(foldAddress(query));
   }
@@ -1483,7 +1498,7 @@ export class WebAddresses {
   found(results: PublicWebSearchResultItem[]) {
     for (const { url } of results) {
       if (isRepeated(url, this.#queries)) continue;
-      this.#offered.add(pageOf(url));
+      this.#offer(url);
       // A provider can only repeat words behind the `#` if the query names the page as well.
       const section = lettersOf(hashOf(url));
       const hosts = hostNamesOf(url).map(lettersOf);
@@ -1504,13 +1519,16 @@ export class WebAddresses {
       ...addressesIn(text, MAX_ADDRESSES - linked.length),
     ]) {
       this.#give(address);
-      if (isOffered) this.#offered.add(pageOf(address));
+      if (isOffered) this.#offer(address);
     }
   }
 
   /** The owner typed this. */
   typed(words: string) {
-    for (const address of addressesIn(words)) this.#give(address);
+    for (const address of addressesIn(words)) {
+      this.#give(address);
+      this.#pages.add(barePageOf(address));
+    }
   }
 
   /** She gave this to a tool. What somebody gave her before is not hers. */
@@ -1538,6 +1556,12 @@ export class WebAddresses {
 
   isOffered(url: string) {
     return this.#offered.has(pageOf(url));
+  }
+
+  /** Whether it only adds to the end of a page that a search led to or that the owner named. */
+  addsToPage(url: string, ownerWords: string) {
+    const typed = new Set(addressesIn(ownerWords).map(barePageOf));
+    return pagesDownTo(url).some((page) => this.#pages.has(page) || typed.has(page));
   }
 
   /** Whether it stands, letter by letter, in what she read of the owner's. */
@@ -2083,7 +2107,7 @@ export function createPublicWebVerifyBinding(
       {
         name: PUBLIC_WEB_FETCH_TOOL_NAME,
         description: owner
-          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Once this request has read something private of the owner's, such as mail, messages, notes, the calendar, files or memories, an address that you put together or add to is not opened. Use one from a search, an opened page, what you read or the owner's words, exactly as it stands there. Searching for the address itself does not help. Never send private data." +
+          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Once this request has read something private of the owner's, such as mail, messages, notes, the calendar, files or memories, an address that you put together or add to is not opened. Use one from a search, an opened page, what you read or the owner's words, exactly as it stands there. After only their calendar, notes, reminders or memories you may add to the end of a page that a search led to or that they named, such as the date and time on a booking page. Searching for the address itself does not help. Never send private data." +
             voiceAnswer
           : "Fetch a public HTTPS webpage with zero cookies or authentication and return bounded plain text to verify public facts mid-call. Private networks, local hosts, and personal data in URLs are blocked.",
         inputSchema: fetchSchema,

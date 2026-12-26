@@ -381,7 +381,7 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
-import { arePublic, pluginSources } from "./source-labels.ts";
+import { areOwners, arePublic, pluginSources } from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
@@ -548,7 +548,7 @@ const OWNERS_READING: ReadonlySet<string> = new Set(["fastmail", "google-calenda
 const KEPT_HERE: ReadonlySet<string> = new Set(["reminders", "routines", "now_followup"]);
 const OWN: Sources = [{ kind: "session" }];
 const HER_ADDRESS =
-  "Nothing was opened. This request has read something private of the owner's, and you put this address together yourself, so it could carry that away. Use an address as it was given: by the owner, a search, an opened page or what you read. If you have none, search for the page. If only your addition is missing, open the page as it was given and tell the owner what to choose there. For a place or a route use open_map.";
+  "Nothing was opened. This request has read something private of the owner's, and you put this address together yourself, so it could carry that away. Use an address as it was given: by the owner, a search, an opened page or what you read. If you have none, search for the page. If you read only their calendar, notes, reminders or memories, you may also add to the end of a page that a search led to or that they named, such as a date. Otherwise open the page as it was given and tell the owner what to choose there. For a place or a route use open_map.";
 const LINK_IN_OWN_CHECK =
   "Nothing was opened. The owner has said nothing since the last reply, and opening a link can confirm or cancel something. Until they speak, only a page that a search found or that they named is opened. Search for it, or tell them about it and open it when they ask.";
 
@@ -7375,6 +7375,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       let hasReceipt = false;
       const isTainted = () => turnTainted || hasReceipt;
       let readSources: Sources = [];
+      const drawnOn = () => joinSources([readSources, bindOptions?.givenSources?.() ?? []]);
       const noteRead = (tool: string) => {
         if (RECEIPTS.has(tool)) hasReceipt = true;
         else turnTainted = true;
@@ -7389,8 +7390,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * Whether the request has read something private of the owner's, such as their mail, notes,
        * calendar, files or memories. Its follow-ups keep these tools.
        */
-      const hasReadPrivate = () =>
-        !arePublic(readSources) || !arePublic(bindOptions?.givenSources?.() ?? []);
+      const hasReadPrivate = () => !arePublic(drawnOn());
       const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
       /** The request as the owner typed it. A call passes on their words in its own. */
       const typedWords = () =>
@@ -7416,7 +7416,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return isGiven && (webAddresses.isOffered(url) || isTypedIn(words, url))
             ? undefined
             : LINK_IN_OWN_CHECK;
-        return isGiven || webAddresses.isRead(url) || !hasReadPrivate() ? undefined : HER_ADDRESS;
+        if (isGiven || webAddresses.isRead(url) || !hasReadPrivate()) return;
+        // The evening that is free goes into the booking page, unless she read what strangers write.
+        if (areOwners(drawnOn()) && webAddresses.addsToPage(url, words)) return;
+        return HER_ADDRESS;
       };
       /** Outside content was read, so nothing after it counts as the owner's own rule. */
       const mayChangeStanding = ({
@@ -8381,8 +8384,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (isUntrustedToolResult(result)) {
             noteRead(name);
             const { source } = result;
-            const drawnOn = KEPT_HERE.has(source) ? OWN : outsideSources(result);
-            readSources = joinSources([readSources, drawnOn]);
+            const sources = KEPT_HERE.has(source) ? OWN : outsideSources(result);
+            readSources = joinSources([readSources, sources]);
           }
           return result;
         },

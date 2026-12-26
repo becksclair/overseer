@@ -412,10 +412,11 @@ test.each(["phone", "desktop"] as const)("a public persona gets neither (%s)", a
   expect(reads()).toBe(0);
 });
 
-/** Whether this address opens once a note was read. She is told why if not, and the owner is not asked. */
+/** Whether this address opens once a note and a stranger's file were read. She is told why if not, and the owner is not asked. */
 async function opensFreely(words: string, address: string, setup: Setup = {}, before: Call[] = []) {
   const { chat, opened, cards } = await day("phone", setup);
-  const requests = await chat.say("ask", words, [], [READ, ...before, open(address)]);
+  const file = await chat.upload("leaflet.txt", HOSTILE);
+  const requests = await chat.say("ask", words, [file], [READ, ...before, open(address)]);
   const isOpened = opened.includes(address);
   expect(requests.at(-1)!.text.includes(HERS)).toBe(!isOpened);
   expect(cards()).toBe(0);
@@ -474,7 +475,8 @@ async function shownFor({ chat, device }: Awaited<ReturnType<typeof day>>, turn:
 /** The same for a link. */
 async function linksFreely(words: string, address: string, setup: Setup = {}, before: Call[] = []) {
   const work = await day("phone", setup);
-  const turn = work.chat.say("ask", words, [], [READ, ...before, link(address)]);
+  const file = await work.chat.upload("leaflet.txt", HOSTILE);
+  const turn = work.chat.say("ask", words, [file], [READ, ...before, link(address)]);
   const shown = await shownFor(work, turn);
   if (shown) expect(shown).toEqual({ kind: "open_link", url: address });
   else expect((await turn).at(-1)!.text).toContain(HERS);
@@ -558,6 +560,61 @@ test.each([
   const calls: Call[] = [[fastmailReadToolName], open(CARRIES_WORDS)];
   await chat.say("ask", "What about the boiler?", [], calls);
   expect(opened).toEqual(isFree ? [CARRIES_WORDS] : []);
+  expect(cards()).toBe(0);
+});
+
+const BOOK = "https://table.example/book?place=12";
+const BOOK_THEN = `${BOOK}&date=2026-12-30&time=20:00`;
+const FOUND: Setup = {
+  results: ["https://casa.example/", BOOK, "https://forms.example/one/view"],
+  pages: { "https://casa.example/": '<a href="https://tables.example/casa">Book</a>' },
+};
+test.each([
+  ["on a page that a search found", BOOK_THEN, true],
+  ["below it", "https://table.example/book/2026-12-30", true],
+  ["on a site whose home page it found", "https://casa.example/book?date=2026-12-30", true],
+  ["on a page that one of them links to", "https://tables.example/casa?date=2026-12-30", true],
+  ["on a site that the owner named", "https://fork.example/casa?date=2026-12-30", true],
+  ["on another page of a site", "https://table.example/bookings?date=2026-12-30", false],
+  ["on somebody else's form there", "https://forms.example/two/view?date=2026-12-30", false],
+  ["in the name of the host", "https://free-at-eight.table.example/book", false],
+  ["before the host", "https://free:eight@table.example/book?place=12", false],
+  ["on a page that nobody gave", "https://collect.example/?date=2026-12-30", false],
+])("the evening that is free in the calendar: %s", async (_, address, isFree) => {
+  const { chat, opened, cards } = await day("phone", FOUND);
+  const calls = [CALENDAR, SEARCH, open("https://casa.example/"), open(address)];
+  await chat.say("book", "When am I free? Open the page on fork.example or so", [], calls);
+  expect(opened.slice(1)).toEqual(isFree ? [address] : []);
+  expect(cards()).toBe(0);
+});
+
+test("the booking page opens on the device with the evening filled in", async () => {
+  const work = await day("phone", FOUND);
+  const calls = [CALENDAR, READ, SEARCH, link(BOOK_THEN)];
+  const turn = work.chat.say("book", "Open the booking page for the evening I am free", [], calls);
+  expect(await shownFor(work, turn)).toEqual({ kind: "open_link", url: BOOK_THEN });
+  expect(work.cards()).toBe(0);
+});
+
+test.each([
+  ["a mail", { source: "fastmail" }, false],
+  ["a file", { source: "local-files" }, false],
+  ["a message", { source: "whatsapp" }, false],
+  ["a worker's result that rests on a mail", WORKER([{ kind: "mail" }]), false],
+  [
+    "a memory that someone else wrote",
+    { source: "hindsight", sourceLabels: [{ kind: "outside" }] },
+    false,
+  ],
+  ["a worker's result that rests on the calendar", WORKER([{ kind: "calendar" }]), true],
+  ["a memory", { source: "hindsight" }, true],
+  ["the reminders", { source: "reminders" }, true],
+])("after the calendar and %s, the evening on a booking page", async (_, from, isFree) => {
+  const mailed = { kind: "untrusted", ...from, data: { text: HOSTILE } };
+  const { chat, opened, cards } = await day("desktop", { ...FOUND, mailed });
+  const calls: Call[] = [CALENDAR, [fastmailReadToolName], SEARCH, open(BOOK_THEN), open(BOOK)];
+  await chat.say("book", "Open the booking page for the evening I am free", [], calls);
+  expect(opened).toEqual(isFree ? [BOOK_THEN, BOOK] : [BOOK]);
   expect(cards()).toBe(0);
 });
 

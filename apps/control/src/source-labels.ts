@@ -84,6 +84,15 @@ const PUBLIC_KINDS: ReadonlySet<SourceKind> = new Set(["web", "location"]);
 /** Whether they hold nothing private of the owner's, such as public pages and the places around them. */
 export const arePublic = (sources: Sources): boolean =>
   areNamed(sources) && sources.every(({ kind }) => PUBLIC_KINDS.has(kind));
+const OWNERS_KINDS: ReadonlySet<SourceKind> = new Set([
+  ...PUBLIC_KINDS,
+  ...OWN_KINDS,
+  "calendar",
+  "notes",
+]);
+/** Whether all that they hold beside that is what the owner keeps for themselves. */
+export const areOwners = (sources: Sources): boolean =>
+  areNamed(sources) && sources.every(({ kind }) => OWNERS_KINDS.has(kind));
 /**
  * The labels of a text whose trust says that it is outside text. Whoever is given the text gets only
  * these, so they say it too.
