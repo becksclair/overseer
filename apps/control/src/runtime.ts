@@ -290,6 +290,7 @@ import {
   NO_TOOLS,
   OWNER_SOURCES,
   sourceFacts,
+  toolFacts,
   type OwnerSource,
   withoutSources,
 } from "./source-facts.ts";
@@ -3622,14 +3623,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     string,
     { generation: number; sources: readonly OwnerSource[]; hadNoTools: boolean }
   >();
-  /** What a turn of the owner's own conversation can look at with the tools it can use. */
+  /**
+   * What a turn that the owner started can look at with the tools it can use. A public persona hears
+   * only whether it has tools, and nothing of the owner's sources.
+   */
   const turnSourceFacts = (
     sessionId: string,
     bound: ReadonlySet<string>,
     trigger: DaemonToolTrigger | undefined,
     isSuspended = false,
   ) => {
-    if (!isPrivateConversation(sessionId)) return;
+    if (isPhoneCallSessionId(sessionId)) return;
     const slots = currentVoice(sessionId)?.ambient?.slots;
     const { complete = [], partial = [] } = slots?.knowledge() ?? {};
     const isDesktopChat =
@@ -3644,11 +3648,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const scope = { voiceSessionId: sessionId, threadGeneration: generation };
     // After a restart nobody knows what the turns before it had.
     const isUnknown = !last && ledger.brainTranscripts.hasTurns(scope);
+    const hasTools = { tools, isSuspended, hadNoToolsBefore: last?.hadNoTools ?? isUnknown };
+    const accepted = () =>
+      void lackedSources.set(sessionId, {
+        generation,
+        sources: missingSources(tools),
+        hadNoTools: !tools.size,
+      });
+    if (!isPrivateConversation(sessionId)) return { text: toolFacts(hasTools), accepted };
     const text = sourceFacts({
-      tools,
-      isSuspended,
+      ...hasTools,
       lackedBefore: last?.sources ?? (isUnknown ? OWNER_SOURCES : []),
-      hadNoToolsBefore: last?.hadNoTools ?? isUnknown,
       connected: {
         calendar: !!options.googleCalendarRead,
         mail: !!options.fastmailRead,
@@ -3665,15 +3675,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       voiceAnswersCalendar: complete.includes("deviceCalendar"),
       ...(isDesktopChat ? isAway && { desktopApp: "away" } : { desktopApp: "elsewhere" }),
     });
-    return {
-      text,
-      accepted: () =>
-        void lackedSources.set(sessionId, {
-          generation,
-          sources: missingSources(tools),
-          hadNoTools: !tools.size,
-        }),
-    };
+    return { text, accepted };
   };
 
   const assertOpenAiCall = (call: FunctionCall) => {
@@ -9142,7 +9144,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   }
 
+  void options.brainSubagents?.lookAtPlugins();
   const unsubscribePlugins = options.plugins?.onChange((snapshot, brief) => {
+    void options.brainSubagents?.lookAtPlugins();
     service.broadcastPluginsChanged(snapshot.fingerprint);
     for (const [voiceSessionId, connection] of openAiConnections) {
       if (connection.state !== "ready" || sessionTrustTier(voiceSessionId) !== "owner") continue;

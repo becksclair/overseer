@@ -26,7 +26,7 @@ export function withoutSources(tools: ReadonlySet<string>): ReadonlySet<string> 
   return left;
 }
 
-/** What a turn without tools cannot do, for whoever asks. */
+/** What a turn without tools cannot do. It names no source, so any persona may hear it. */
 export const NO_TOOLS =
   "This turn has no tools, so it cannot look anything up, start or ask a worker, or act.";
 const ONLY_FOLLOWS =
@@ -63,6 +63,16 @@ export type TurnSources = {
   desktopApp?: "elsewhere" | "away";
 };
 
+/** What a turn has to know of its tools as a whole, if anything. Any persona may hear it. */
+export function toolFacts({
+  tools,
+  isSuspended,
+  hadNoToolsBefore,
+}: Pick<TurnSources, "tools" | "isSuspended" | "hadNoToolsBefore">): string | undefined {
+  if (!tools.size) return isSuspended ? ONLY_FOLLOWS : NO_TOOLS;
+  return hadNoToolsBefore ? "This turn has tools." : undefined;
+}
+
 const and = new Intl.ListFormat("en", { type: "conjunction" });
 const or = new Intl.ListFormat("en", { type: "disjunction" });
 
@@ -83,8 +93,10 @@ export function sourceFacts(turn: TurnSources): string | undefined {
   const back = turn.lackedBefore.filter((source) => !missing.includes(source));
   const facts: string[] = [];
 
+  const inGeneral = toolFacts(turn);
+  // Naming a source that is back says as much.
+  if (inGeneral && !(tools.size && back.length)) facts.push(inGeneral);
   if (!tools.size) {
-    facts.push(turn.isSuspended ? ONLY_FOLLOWS : NO_TOOLS);
     // An earlier turn, or the run that this one finishes, may have read some of it.
     if (unseen.length)
       facts.push(
@@ -95,7 +107,6 @@ export function sourceFacts(turn: TurnSources): string | undefined {
       facts.push(
         `This turn has tools, loaded or deferred, that search the owner's ${and.format(back)}.`,
       );
-    else if (turn.hadNoToolsBefore) facts.push("This turn has tools.");
     if (unseen.length)
       facts.push(
         `This turn has no tool, loaded or deferred, that searches the owner's ${or.format(unseen)}.`,

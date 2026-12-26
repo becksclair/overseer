@@ -1,6 +1,6 @@
 import { until } from "@overseer/test-support";
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   connect,
@@ -78,7 +78,8 @@ async function daemon(asker: "phone" | "desktop", setup: { without?: readonly Pa
     deferredTools: new DeferredToolRegistry(),
     ...(brainSubagents && { brainSubagents }),
   } satisfies Partial<OperatorRuntimeOptions>;
-  const open = () => start(ledger, new RecordingT3(), true, undefined, undefined, options);
+  const open = (more: Partial<OperatorRuntimeOptions> = {}) =>
+    start(ledger, new RecordingT3(), true, undefined, undefined, { ...options, ...more });
   /** Starts a daemon on the ledger as it is now, as if this one had ended without a word. */
   async function openAfterCrash() {
     const path = join(directory, "crashed.sqlite");
@@ -96,7 +97,7 @@ async function daemon(asker: "phone" | "desktop", setup: { without?: readonly Pa
   return { directory, fixture, ledger, open, openAfterCrash, brainSubagents };
 }
 
-function workers(ledger: Ledger, directory: string, notesFolder?: string) {
+function workers(ledger: Ledger, directory: string, notesFolder?: string, now?: () => number) {
   const stateDirectory = join(directory, "plugin-state");
   return new BrainSubagentCoordinator({
     brain: {
@@ -117,6 +118,7 @@ function workers(ledger: Ledger, directory: string, notesFolder?: string) {
     resolveModel: () => ({ instanceId: "test", model: "test-model", options: [] }),
     allowResults: () => true,
     notesFolder,
+    ...(now && { now }),
   });
 }
 
@@ -126,7 +128,7 @@ type SignIn = "connected" | "expired" | "disconnected";
 async function installPlugin(
   { directory, ledger }: Pick<Awaited<ReturnType<typeof daemon>>, "directory" | "ledger">,
   plugin: string,
-  signIn: SignIn,
+  signIn: SignIn | { expires_in: number },
 ) {
   const root = join(directory, "plugins", plugin);
   mkdirSync(root, { recursive: true });
@@ -162,7 +164,11 @@ async function installPlugin(
     }).saveTokens({
       access_token: "fixture",
       token_type: "Bearer",
-      ...(signIn === "connected" ? { refresh_token: "fixture" } : { expires_in: 0 }),
+      ...(signIn === "connected"
+        ? { refresh_token: "fixture" }
+        : signIn === "expired"
+          ? { expires_in: 0 }
+          : signIn),
     });
   ledger.plugins.upsertInstallation({ plugin, enabled: true });
 }
@@ -204,6 +210,24 @@ async function typed(
     await runtime.close();
     ledger.close();
   }
+}
+
+/** Workers that have found the plugin gmail, by a clock that the test can move. */
+async function inventory(signIn: SignIn | { expires_in: number }) {
+  const parts = await daemon("phone", { without: ["workers"] });
+  onCleanup(() => parts.ledger.close());
+  await installPlugin(parts, "gmail", signIn);
+  const clock = { ahead: 0, read: () => {} };
+  const coordinator = workers(parts.ledger, parts.directory, undefined, () => {
+    clock.read();
+    return Date.now() + clock.ahead;
+  });
+  onCleanup(() => coordinator.close());
+  await coordinator.lookAtPlugins();
+  expect(coordinator.usablePlugins()).toEqual(["gmail"]);
+  // That started a look of its own.
+  await coordinator.lookAtPlugins();
+  return { ...parts, clock, coordinator };
 }
 
 describe("what a turn knows about the sources it has", () => {
@@ -261,12 +285,27 @@ describe("what a turn knows about the sources it has", () => {
     expect(facts).not.toMatch(/gmail|fastmail|media-mcp|reach the mail/u);
   });
 
-  test("a plugin is named only once its package was found, and no turn waits for that", async () => {
+  test("a plugin is named from the first request on, and after each change", async () => {
     const parts = await daemon("phone");
-    const { fixture, ledger, open, brainSubagents } = parts;
+    const { fixture, ledger, open } = parts;
+    const brainSubagents = parts.brainSubagents!;
+    const looks: Promise<void>[] = [];
+    const look = brainSubagents.lookAtPlugins.bind(brainSubagents);
+    brainSubagents.lookAtPlugins = () => {
+      looks.push(look());
+      return looks.at(-1)!;
+    };
+    const listeners: ((...args: unknown[]) => void)[] = [];
+    const plugins = {
+      onChange: (listener: (typeof listeners)[number]) => (listeners.push(listener), () => {}),
+    };
+    await installPlugin(parts, "google-calendar", "connected");
     // Enabled, but there is no package for it.
-    ledger.plugins.upsertInstallation({ plugin: "google-calendar", enabled: true });
-    const { runtime } = await open();
+    ledger.plugins.upsertInstallation({ plugin: "gmail", enabled: true });
+    const { runtime } = await open({ plugins: plugins as never });
+    expect(looks).toHaveLength(1);
+    await looks[0];
+
     const control = await connect(runtime.port!, "chat", { type: "start", owner: "android" });
     const ask = async (id: string) => {
       const count = outcomes(ledger, "chat").length;
@@ -275,20 +314,65 @@ describe("what a turn knows about the sources it has", () => {
       return factsOf(fixture.requests.at(-1)!.deviceContext);
     };
     try {
-      await brainSubagents!.listPlugins();
-      expect(await ask("absent")).not.toContain("plugin worker");
+      const first = await ask("first");
+      expect(first).toContain("can reach the calendar with google-calendar.");
+      expect(first).not.toContain("gmail");
 
-      await installPlugin(parts, "google-calendar", "connected");
-      brainSubagents!.invalidatePluginInventory();
-      // Nobody has looked since. This turn starts the look and goes on without it.
-      expect(await ask("unknown")).not.toContain("plugin worker");
-      await brainSubagents!.listPlugins();
-      expect(await ask("found")).toContain("can reach the calendar with google-calendar.");
+      await Promise.all(looks);
+      await installPlugin(parts, "gmail", "connected");
+      const before = looks.length;
+      for (const changed of listeners) changed({ fingerprint: "" }, "");
+      expect(looks).toHaveLength(before + 1);
+      await looks.at(-1);
+      expect(await ask("installed")).toContain("can reach the mail with gmail.");
+
+      // No turn waits for a look.
+      brainSubagents.lookAtPlugins = () => new Promise(() => {});
+      void brainSubagents.invalidatePluginInventory();
+      expect(await ask("meanwhile")).not.toContain("plugin worker");
     } finally {
       control.close();
       await runtime.close();
       ledger.close();
     }
+  });
+
+  describe("the plugins that a worker can use", () => {
+    test("are known after a change, before anyone asks", async () => {
+      const { ledger, directory, coordinator } = await inventory("connected");
+      await installPlugin({ ledger, directory }, "fastmail", "connected");
+      await coordinator.invalidatePluginInventory();
+      expect(coordinator.usablePlugins()).toEqual(["fastmail", "gmail"]);
+      // What the owner turned off is off at once.
+      ledger.plugins.setEnabled("gmail", false);
+      expect(coordinator.usablePlugins()).toEqual(["fastmail"]);
+    });
+
+    test("do not include one whose sign-in has ended since the last look", async () => {
+      const { clock, coordinator } = await inventory({ expires_in: 3_600 });
+      clock.ahead = 3_600_000;
+      expect(coordinator.usablePlugins()).toEqual([]);
+    });
+
+    test.each(["fails", "finds things still changing"])(
+      "do not come from an earlier look once a later one %s",
+      async (what) => {
+        const { ledger, directory, clock, coordinator } = await inventory("connected");
+        const root = join(directory, "plugins");
+        rmSync(join(root, "gmail"), { recursive: true });
+        if (what === "fails")
+          ledger.plugins.stateFingerprint = () => {
+            throw new Error("Not now");
+          };
+        else {
+          let changes = 0;
+          clock.read = () => mkdirSync(join(root, `new-${changes++}`));
+        }
+        await coordinator.lookAtPlugins();
+        clock.read = () => {};
+        expect(coordinator.usablePlugins()).toEqual([]);
+      },
+    );
   });
 
   test("typed on the computer with everything there, it hears nothing about sources", async () => {
@@ -483,7 +567,7 @@ describe("what a follow-up knows about the sources", () => {
     },
   );
 
-  test("a public persona hears that it has no tools, and nothing of the owner's things", async () => {
+  test("a public persona hears that it has no tools, then that it has, and nothing of the owner's things", async () => {
     const { fixture, ledger: before, open, openAfterCrash } = await daemon("desktop");
     const settings = { ...SETTINGS, persona_id: "kate-public" };
     before.startSessionConnection("chat", "openai", "desktop", settings);
@@ -492,7 +576,7 @@ describe("what a follow-up knows about the sources", () => {
     fixture.pause({ after: 0 });
     gone.send(task("chat", gone.epoch, "c1", "Is anything on this afternoon?"));
     await fixture.paused();
-    const { ledger } = await openAfterCrash();
+    const { ledger, runtime } = await openAfterCrash();
     gone.close();
     await crashes.close();
     before.close();
@@ -501,5 +585,19 @@ describe("what a follow-up knows about the sources", () => {
     await until(() => outcomes(ledger, "chat").length === 1);
     expect(recorded(ledger, "c1:retry")).toContain(NO_TOOLS);
     expect(recorded(ledger, "c1:retry")).not.toContain("the owner's calendar");
+
+    const control = await connect(runtime.port!, "chat", { type: "resume", owner: "desktop" });
+    onCleanup(() => control.close());
+    for (const [id, told] of [
+      ["next", "This turn has tools."],
+      ["later", ""],
+    ] as const) {
+      const count = outcomes(ledger, "chat").length;
+      control.send(task("chat", control.epoch, id, `Question ${id}`));
+      await until(() => outcomes(ledger, "chat").length === count + 1);
+      const { deviceContext, tools } = fixture.requests.at(-1)!;
+      expect(tools).not.toEqual([]);
+      expect(factsOf(deviceContext)).toBe(told);
+    }
   });
 });

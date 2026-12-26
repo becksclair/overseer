@@ -32,7 +32,7 @@ import {
   type PluginSubagentRuntime,
   type PluginSubagentRuntimeOptions,
 } from "./plugin-subagent-runtime.ts";
-import { getPortableMcpOAuthStatus, type PortableMcpOAuthStatus } from "./portable-mcp-oauth.ts";
+import { readPortableMcpSignIn, type PortableMcpOAuthStatus } from "./portable-mcp-oauth.ts";
 import {
   awaitWithAbort,
   type PortableMcpCallAuthorization,
@@ -274,6 +274,8 @@ type CachedPluginInventoryEntry = {
   enabled: boolean;
   permissionTier: PluginPermissionTier;
   oauthStatus: PortableMcpOAuthStatus;
+  /** When the first of its sign-ins ends that cannot renew itself. */
+  signInEndsAtMs: number;
   skills: readonly { name: string; description?: string }[];
   mcpServers: readonly {
     name: string;
@@ -816,13 +818,26 @@ export class BrainSubagentCoordinator {
 
   /**
    * Explicitly invalidate the read-only `listPlugins()` inventory cache (e.g. after plugin
-   * install/uninstall/enable/permission or OAuth state mutation). Never affects execution-time
-   * authorization, which always reads fresh state directly.
+   * install/uninstall/enable/permission or OAuth state mutation), and look again. Never affects
+   * execution-time authorization, which always reads fresh state directly.
    */
-  invalidatePluginInventory(): void {
+  invalidatePluginInventory(): Promise<void> {
     this.#pluginInventoryEpoch += 1;
     this.#pluginInventoryCache = undefined;
     this.#pluginInventoryInflight = undefined;
+    return this.lookAtPlugins();
+  }
+
+  /** Looks at the plugins in the background, so that the next turn finds them known. Never fails. */
+  async lookAtPlugins(): Promise<void> {
+    if (this.#closed) return;
+    const epoch = this.#pluginInventoryEpoch;
+    try {
+      await this.#resolvePluginInventory();
+    } catch {
+      // What an earlier look found may be over, and nothing would correct it.
+      if (epoch === this.#pluginInventoryEpoch) this.#pluginInventoryCache = undefined;
+    }
   }
 
   async #resolvePluginInventory(): Promise<readonly CachedPluginInventoryEntry[]> {
@@ -902,18 +917,20 @@ export class BrainSubagentCoordinator {
             const enabled = pluginEnabled(pkg, install);
             const permissionTier = install?.permissionTier ?? "allow_low_risk";
 
+            let signInEndsAtMs = Infinity;
             const servers = await Promise.all(
               pkg.components.mcpServers.map(async (server) => {
-                let oauthStatus: PortableMcpOAuthStatus = "none";
-                if (server.declaration.type === "streamable-http") {
-                  oauthStatus = await getPortableMcpOAuthStatus(
-                    this.#options.stateDirectory,
-                    { plugin: pkg.name, server: server.name },
-                    server.declaration.url,
-                    Boolean(server.declaration.auth),
-                    loadedAtMs,
-                  );
-                }
+                const { status: oauthStatus, endsAtMs = Infinity } =
+                  server.declaration.type === "streamable-http"
+                    ? await readPortableMcpSignIn(
+                        this.#options.stateDirectory,
+                        { plugin: pkg.name, server: server.name },
+                        server.declaration.url,
+                        Boolean(server.declaration.auth),
+                        loadedAtMs,
+                      )
+                    : { status: "none" as const };
+                signInEndsAtMs = Math.min(signInEndsAtMs, endsAtMs);
                 return {
                   name: server.name,
                   transport: server.declaration.type,
@@ -927,6 +944,7 @@ export class BrainSubagentCoordinator {
               enabled,
               permissionTier,
               oauthStatus: summarizeOAuthStatus(servers.map((s) => s.oauthStatus)),
+              signInEndsAtMs,
               skills: pkg.components.skills.map((s) =>
                 s.description ? { name: s.name, description: s.description } : { name: s.name },
               ),
@@ -961,9 +979,9 @@ export class BrainSubagentCoordinator {
           invalidationEpoch: preEpoch,
           entries,
         };
-        if (stable && ttlMs > 0) {
-          this.#pluginInventoryCache = snapshot;
-        }
+        // Something changed during this look, so an earlier one is out of date as well.
+        if (this.#pluginInventoryEpoch === preEpoch)
+          this.#pluginInventoryCache = stable && ttlMs > 0 ? snapshot : undefined;
         return snapshot;
       }
 
@@ -984,24 +1002,19 @@ export class BrainSubagentCoordinator {
 
   /**
    * The plugins that a worker started from the owner's conversation can use: installed, enabled,
-   * and signed in where they need it. It never waits. It answers from the last inventory, or with
-   * none if there is no valid one, and looks again for the next time.
+   * and signed in where they need it. It never waits. It takes the packages and sign-ins from the
+   * last look, or names none if there is no valid one, and looks again for the next time.
    */
   usablePlugins(): string[] {
-    void this.#resolvePluginInventory().catch(() => undefined);
-    const known = this.#pluginInventoryCache;
-    if (
-      known?.invalidationEpoch !== this.#pluginInventoryEpoch ||
-      known.stateFingerprint !== this.#options.stateStore.stateFingerprint()
-    )
-      return [];
-    return known.entries
+    void this.lookAtPlugins();
+    const now = this.#options.now?.() ?? Date.now();
+    return (this.#pluginInventoryCache?.entries ?? [])
       .filter(
-        ({ pkg, enabled, oauthStatus }) =>
-          enabled &&
+        ({ pkg, oauthStatus, signInEndsAtMs }) =>
+          pluginEnabled(pkg, this.#options.stateStore.getInstallation(pkg.name)) &&
           portablePluginAvailableInSession(pkg) &&
           oauthStatus !== "disconnected" &&
-          oauthStatus !== "expired",
+          signInEndsAtMs > now,
       )
       .map(({ pkg }) => pkg.name);
   }
@@ -1170,7 +1183,7 @@ export class BrainSubagentCoordinator {
   }
 
   async closeForPlugin(pluginName: string): Promise<void> {
-    this.invalidatePluginInventory();
+    void this.invalidatePluginInventory();
     this.#pluginCloseEpoch.set(pluginName, (this.#pluginCloseEpoch.get(pluginName) ?? 0) + 1);
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.includes(pluginName));
     await Promise.all(matching.map((entry) => this.#closeLive(entry)));
@@ -1178,7 +1191,7 @@ export class BrainSubagentCoordinator {
   }
 
   async closeAllPluginSubagents(): Promise<void> {
-    this.invalidatePluginInventory();
+    void this.invalidatePluginInventory();
     this.#allPluginsCloseEpoch += 1;
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.length > 0);
     await Promise.all(matching.map((entry) => this.#closeLive(entry)));
@@ -1189,7 +1202,7 @@ export class BrainSubagentCoordinator {
     if (this.#closed) return;
     this.#closed = true;
     this.#unsubscribe();
-    this.invalidatePluginInventory();
+    void this.invalidatePluginInventory();
     const all = [...this.#live.values()];
     // The daemon stops, not the workers' jobs. After a restart their handles open again.
     await Promise.all(all.map((entry) => this.#closeLive(entry, true)));
