@@ -9,6 +9,7 @@ import {
 import type { JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { Ledger } from "./ledger.ts";
+import type { EndedWork } from "./own-posts.ts";
 import { reset } from "./main-conversation-fixture.ts";
 import {
   cancelTask,
@@ -511,7 +512,7 @@ describe("a delegated job", () => {
 });
 
 /** A finished job in the ledger, without a call, and workers the test controls. */
-async function handedOn(mayBeSeen = () => false) {
+async function handedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => void) {
   const { runtime, hangUp, finish, taskId, settled } = await delegated();
   await hangUp();
   await finish();
@@ -521,6 +522,7 @@ async function handedOn(mayBeSeen = () => false) {
   ledger.phoneErrands.removeInboxItem(item!.itemId);
   const workers: { -readonly [K in keyof JobWorkers]: JobWorkers[K] } = {
     running: true,
+    waiting: [],
     finished: [],
   };
   const said: string[][] = [];
@@ -534,6 +536,7 @@ async function handedOn(mayBeSeen = () => false) {
     mayBeSeen,
     workers: () => workers,
     leftForCall: (_sessionId, note) => note,
+    ...(tell && { tell }),
     onError: (error) => {
       throw error;
     },
@@ -613,9 +616,9 @@ describe("a job that left work to background workers", () => {
 
     workers.running = false;
     workers.finished = [
-      { at: later(-9), toldAt: later(-9), text: "Already in her answer." },
+      { at: later(-9), toldAt: later(-9), text: "Already in her answer.", sources: [] },
       // Done before the job ended, but too late for its answer.
-      { at: later(-8), text: "Hotel Luna has no rooms." },
+      { at: later(-8), text: "Hotel Luna has no rooms.", sources: [] },
     ];
     alerts.changed("voice-1");
     alerts.changed("voice-1");
@@ -630,11 +633,44 @@ describe("a job that left work to background workers", () => {
   test("says so when a long result had to be cut", async () => {
     const { ledger, workers, alerts } = await handedOn();
     workers.running = false;
-    workers.finished = [{ at: later(1), text: "🏨".repeat(30_000) }];
+    workers.finished = [{ at: later(1), text: "🏨".repeat(30_000), sources: [] }];
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
     const [item] = jobs(ledger);
     expect(item!.summary.length).toBeLessThanOrEqual(PHONE_INBOX_SUMMARY_MAX);
     expect(item!.summary).toEndWith("The rest is in the conversation.");
   });
+
+  test.each(["something is said on a call", "a Reset"])(
+    "is offered to her as it stood, which ends with %s",
+    async (what) => {
+      const offered: EndedWork[] = [];
+      const { ledger, workers, alerts } = await handedOn(undefined, (work) => offered.push(work));
+      workers.running = false;
+      workers.finished = [{ at: later(1), text: "Hotel Luna has no rooms.", sources: [] }];
+      alerts.changed("voice-1");
+      await until(() => offered.length === 1);
+      const [work] = offered;
+      expect(work).toMatchObject({ outcome: "Hotel Luna has no rooms.", status: "finished" });
+      expect(work!.isUntold()).toBeTrue();
+
+      if (what === "a Reset") reset(ledger, "voice-1");
+      else {
+        const { connectionEpoch } = ledger.currentSessionConnection("voice-1")!;
+        ledger.appendEvent("voice-1", connectionEpoch, {
+          eventId: "told",
+          source: "openai",
+          ingestionPolicy: "eligible",
+          type: "AssistantTurnFinal",
+          payload: { turnId: "told", text: "Luna is full, by the way." },
+        });
+      }
+      expect(work!.isUntold()).toBeFalse();
+      // Nothing is lost by it: the next check offers it again, or alerts the owner as it is.
+      expect(open(ledger)).toBe(1);
+      alerts.changed("voice-1");
+      await until(() => offered.length === 2 || jobs(ledger).length === 1);
+      expect(offered).toHaveLength(what === "a Reset" ? 1 : 2);
+    },
+  );
 });

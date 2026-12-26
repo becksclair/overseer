@@ -141,6 +141,9 @@ enum DeviceAPI {
         "personaId": try call.required("personaId"),
         "voice": try call.required("voice"),
       ]
+    case "getOwnWriting", "putOwnWriting":
+      path = "/v1/settings/own-writing"
+      if call.methodName == "putOwnWriting" { method = "PUT" }
     case "getStandingInstructions", "changeStandingInstruction":
       path = "/v1/settings/standing-instructions"
       if call.methodName == "changeStandingInstruction" { method = "PUT" }

@@ -14,11 +14,20 @@ import type { OperatorResult } from "@overseer/operator-contract";
  *   and the slot stays held after its task ends, until T3 answers the interrupt for certain, so it
  *   cannot land on the next task's run.
  * - `settling`: an accepted interrupt's turn has not ended yet; the next task waits for it.
+ * - `writing`: no task, but she uses a thread to write to the owner unasked. Whatever they ask for
+ *   ends that turn, and starts once it has ended.
  *
  * The state follows from what the slot holds, in that order of precedence: interrupts, then
  * sends, then the task, then the settling turn. Each method is one transition.
  */
-export type SlotState = "idle" | "claiming" | "sending" | "running" | "aborting" | "settling";
+export type SlotState =
+  | "idle"
+  | "claiming"
+  | "sending"
+  | "running"
+  | "aborting"
+  | "settling"
+  | "writing";
 
 type SlotTask = { commandId: string; sessionId: string };
 
@@ -55,6 +64,7 @@ export class OperatorSlot<Task extends SlotTask> {
   readonly #aborts = new Map<string, PendingAbort>();
   /** Settling: the task whose cancelled turn it waits on, or null when an earlier process set it. */
   #settlingFor: string | null | undefined;
+  #isWriting = false;
 
   constructor(options: OperatorSlotOptions) {
     this.#options = options;
@@ -65,6 +75,7 @@ export class OperatorSlot<Task extends SlotTask> {
     if (this.#sends) return "sending";
     if (this.#task) return this.#begun ? "running" : "claiming";
     if (this.#settlingFor !== undefined) return "settling";
+    if (this.#isWriting) return "writing";
     return "idle";
   }
 
@@ -108,6 +119,20 @@ export class OperatorSlot<Task extends SlotTask> {
     this.#task = task;
     this.#begun = false;
     this.#sessionId = task.sessionId;
+  }
+
+  /** idle → writing, on the thread of this session. The returned function ends it. */
+  beginWriting(sessionId: string): () => void {
+    if (!this.free) throw new Error(`The operator slot is ${this.state}; she cannot write now`);
+    this.#sessionId = sessionId;
+    this.#isWriting = true;
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      this.#isWriting = false;
+      this.#changed();
+    };
   }
 
   /**

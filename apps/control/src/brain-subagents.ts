@@ -519,10 +519,19 @@ function openCards(live: LiveSubagent | undefined) {
   return { named: asks(true), unnamed: asks(false) };
 }
 
+/** The workers of one job, or only one of them. */
+type WorkersOfJob = [
+  voiceSessionId: string,
+  threadGeneration: number,
+  taskId: string,
+  agentId?: string,
+];
+
 /** Passes a worker's calls to the turn it works for, and counts the ones waiting for the owner. */
 function authorizeWorker(
   live: () => LiveSubagent | undefined,
   spawnedWith: PortableMcpCallAuthorization | undefined,
+  onWaiting: () => void,
 ): PortableMcpCallAuthorization {
   const authorize: PortableMcpCallAuthorization = async (invocation) => {
     const worker = live();
@@ -530,6 +539,7 @@ function authorizeWorker(
     if (!delegate) return invocation.decision === "allow";
     if (!worker || invocation.decision === "allow") return delegate(invocation);
     worker.awaitingApproval.add(invocation);
+    onWaiting();
     try {
       return await delegate(invocation);
     } finally {
@@ -829,33 +839,50 @@ export class BrainSubagentCoordinator {
     );
   }
 
-  /** What the workers of one job have done, for the owner to read. */
-  jobWorkers(voiceSessionId: string, threadGeneration: number, taskId: string): JobWorkers {
-    const workers = this.results.forJob(voiceSessionId, threadGeneration, taskId);
-    const results = this.workerResults(voiceSessionId, threadGeneration) ?? [];
+  /** What the workers of one job have done, or one of them, for the owner to read. */
+  jobWorkers(...job: WorkersOfJob): JobWorkers {
+    const running = this.#ofJob(...job).filter((worker) => worker.running);
+    const waiting = running.filter(({ agentId }) => this.isAwaitingApproval(agentId));
     return {
-      running: workers.some(({ running }) => running),
-      finished: workers
-        .flatMap(({ agentId }) => {
-          const result = results.find(({ handle }) => handle === agentId);
-          const record = this.#options.store.get(agentId);
-          if (!result || !record || result.outcome === "cancelled") return [];
-          const { updatedAt, summary } = record;
+      running: running.length > waiting.length,
+      waiting: waiting.map(({ agentId }) => agentId),
+      finished: this.#jobResults(...job)
+        .map(({ result, record: { updatedAt, summary } }) => {
           const text = [
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
             result.uncertain,
             result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
           ];
-          return [
-            {
-              at: updatedAt,
-              toldAt: this.results.toldAt(result),
-              text: text.filter(Boolean).join("\n"),
-            },
-          ];
+          return {
+            at: updatedAt,
+            toldAt: this.results.toldAt(result),
+            text: text.filter(Boolean).join("\n"),
+            sources: result.sources,
+          };
         })
         .toSorted((a, b) => a.at.localeCompare(b.at)),
     };
+  }
+
+  /** The Brain thread has what `jobWorkers` says of this job. */
+  jobGiven(...job: WorkersOfJob) {
+    for (const { result } of this.#jobResults(...job)) this.#feed.told(result);
+  }
+
+  #ofJob(...[voiceSessionId, threadGeneration, taskId, only]: WorkersOfJob) {
+    const workers = this.results.forJob(voiceSessionId, threadGeneration, taskId);
+    return only ? workers.filter(({ agentId }) => agentId === only) : workers;
+  }
+
+  /** What the workers of one job have filed, without those that were stopped on purpose. */
+  #jobResults(...job: WorkersOfJob) {
+    const [voiceSessionId, threadGeneration] = job;
+    const results = this.workerResults(voiceSessionId, threadGeneration) ?? [];
+    return this.#ofJob(...job).flatMap(({ agentId }) => {
+      const result = results.find(({ handle }) => handle === agentId);
+      const record = this.#options.store.get(agentId);
+      return result && record && result.outcome !== "cancelled" ? { result, record } : [];
+    });
   }
 
   /** What this Brain thread has not been told. Call `accepted` once it has taken the turn. */
@@ -1862,7 +1889,11 @@ export class BrainSubagentCoordinator {
           pool: this.#options.pool,
           cameraSource: this.#options.cameraSource,
           store: this.#options.store,
-          authorize: authorizeWorker(() => liveRef, authorizePluginCall),
+          authorize: authorizeWorker(
+            () => liveRef,
+            authorizePluginCall,
+            () => this.#notifyChanged(sessionId),
+          ),
           noteUse: this.#notePluginUse(() => liveRef),
           files: handed,
         });
@@ -2317,7 +2348,11 @@ export class BrainSubagentCoordinator {
           pool: this.#options.pool,
           cameraSource: this.#options.cameraSource,
           store: this.#options.store,
-          authorize: authorizeWorker(() => liveRef, authorizePluginCall),
+          authorize: authorizeWorker(
+            () => liveRef,
+            authorizePluginCall,
+            () => this.#notifyChanged(sessionId),
+          ),
           noteUse: this.#notePluginUse(() => liveRef),
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),

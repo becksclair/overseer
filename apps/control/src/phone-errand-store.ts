@@ -1985,6 +1985,16 @@ export class PhoneErrandStore {
     return rows.map(rowToInboxItem);
   }
 
+  /** The item with this key, unless the owner has read it or it has expired. */
+  unreadInboxItem(dedupeKey: string): PhoneInboxItem | undefined {
+    const row = this.#database
+      .query<PhoneInboxItemRow, [string, string]>(
+        "SELECT * FROM phone_inbox_items WHERE dedupe_key = ? AND state = 'unread' AND expires_at > ?",
+      )
+      .get(dedupeKey, toCanonicalUtcIso(new Date().toISOString()));
+    return row ? rowToInboxItem(row) : undefined;
+  }
+
   /**
    * WhatsApp items still waiting for a transcript, newest first. Includes audio saved before
    * attachments were recorded, which only has the summary "audio".

@@ -288,6 +288,7 @@ import {
   operatorModelChoiceSchema,
   sessionModelUpdateSchema,
   cameraSettingsUpdateSchema,
+  ownWritingUpdateSchema,
   phoneLineSettingsSchema,
   phoneDecisionReplyRequestSchema,
   deviceHealthReportSchema,
@@ -880,6 +881,10 @@ export type ControlServiceOptions = {
   recordCallConnectLatency?: (sample: CallConnectLatencySample) => CallConnectLatencySample;
   getCallConnectLatency?: (surface?: CallConnectSurface) => CallConnectLatencyReportResponse;
   onStandingInstructionsChanged?: () => void;
+  /** The owner chose whether she may write to them unasked. */
+  onOwnWritingChanged?: () => void;
+  /** A card appeared, was answered or is gone. */
+  onCardsChanged?: () => void;
   onSettingsChanged?: (affectedSessionIds?: readonly string[]) => void | Promise<void>;
   onAndroidDeviceRevoked?: (deviceId: string) => void | Promise<void>;
   onDeletionPreviewCreated?: (
@@ -2312,6 +2317,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function cardsMoved(sessionId: string): void {
     conversationFeed?.cards(sessionId);
     cardAlerts.changed(sessionId);
+    options.onCardsChanged?.();
   }
   const showsTask = (sessionId: string, taskId: string) =>
     options.conversation?.showsTask(NO_DEVICE, sessionId, taskId);
@@ -4627,6 +4633,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const result = store.change(change, "owner");
         if (!result.conflict) standingChanged();
         return privateJson(result);
+      }
+      if (url.pathname === "/v1/settings/own-writing") {
+        if (request.method === "GET") return privateJson(ledger.ownWriting());
+        if (request.method !== "PUT")
+          return errorResponse("method_not_allowed", "Use GET or PUT", 405);
+        let update;
+        try {
+          update = ownWritingUpdateSchema.parse(
+            JSON.parse(await readBoundedRequestBody(request, 1024)),
+          );
+        } catch {
+          return settingsErrorResponse("invalid_request", "Invalid setting", 400);
+        }
+        try {
+          const saved = ledger.setOwnWriting(update.expectedRevision, update.enabled);
+          options.onOwnWritingChanged?.();
+          return privateJson(saved);
+        } catch (error) {
+          if (busy(error)) return ledgerBusy();
+          if (errorCode(error) !== "revision_conflict") throw error;
+          return settingsErrorResponse(
+            "revision_conflict",
+            safeMessage(error),
+            409,
+            ledger.ownWriting(),
+          );
+        }
       }
       if (url.pathname === "/v1/settings/voice-preview" && request.method === "POST") {
         if (!previewVoice) return errorResponse("unavailable", "Voice previews unavailable", 503);

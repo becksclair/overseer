@@ -555,6 +555,15 @@ export function helperWorkSources(database: Database, sessionId: string, agentId
   ]);
 }
 
+/** The same for a coding job, by its T3 Code thread. */
+export const codingWorkSources = (database: Database, sessionId: string, threadId: string) => {
+  const instructed = contributedSources(database, sessionId, "t3_thread", threadId);
+  return joinSources([
+    ...(instructed.length ? instructed : ["unknown" as const]),
+    [{ kind: "coding", ref: threadId }],
+  ]);
+};
+
 /**
  * Writes to the pointer of a piece of work what that work drew on. That stays unknown while a task
  * or turn behind it is from before labels.
@@ -570,9 +579,10 @@ export function labelPointer(
   const known =
     kind === "subagent"
       ? [helperWorkSources(database, sessionId, refId)]
-      : contributedSources(database, sessionId, kind, refId);
+      : kind === "t3_thread"
+        ? [codingWorkSources(database, sessionId, refId)]
+        : contributedSources(database, sessionId, kind, refId);
   if (!known.length) known.push("unknown");
-  if (kind === "t3_thread") known.push([{ kind: "coding", ref: refId }]);
   const sources = joinSources(known);
   const labelled = database
     .query<{ id: string }, [string, string, string, string]>(`

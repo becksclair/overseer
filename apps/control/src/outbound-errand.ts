@@ -457,6 +457,12 @@ export type OutboundErrandOrchestratorOptions = {
   /** How long a finished call waits for a save it had started. */
   calendarSaveWaitMs?: number;
   deliverOwnerChat?: (input: OwnerChatDeliveryInput) => Promise<OwnerChatDeliveryResult>;
+  /** She tells the owner herself how an errand ended, if she may write to them unasked now. */
+  ownPosts?: {
+    mayTell: (sessionId: string, threadGeneration: number | undefined) => boolean;
+    /** Takes the inbox item with this key over. */
+    tell: (sessionId: string, dedupeKey: string) => void;
+  };
   /** Whether a saved decision alerts the owner's companion phone. */
   reachesOwnerPhone?: () => boolean;
   /** Whether a session runs on the phone that carries the public line. */
@@ -1505,6 +1511,9 @@ function standingAfterCall(
   if (earlier === "possible" && review?.commitment !== "none") return "possible";
   return standing ?? earlier;
 }
+
+/** In place of the session of a chat message, for an outcome that she writes about herself. */
+const OWN_POST = "own-post";
 
 /** A high priority notifies the owner. Skip that while the errand carries on by itself. */
 const resultPriority = ({ state }: PhoneErrandRecord) =>
@@ -5227,43 +5236,21 @@ export class OutboundErrandOrchestrator {
 
       let allEffectsComplete = true;
 
+      // An open decision or a failed alternate call has already notified the owner.
+      const priority =
+        alternateReported || this.#store.getPendingDecisionCardForErrand(active.errandId)
+          ? "normal"
+          : resultPriority(persistedErrand);
+
       // 1. Post concise structured outcome summary to Bex's originating Overseer chat (idempotent).
-      let ownerChatPosted = false;
-      if (this.#options.deliverOwnerChat) {
-        const chatKey = `owner_chat_notify:${attemptKey}`;
-        const chatPayload = formatOwnerSummaryMessage(outcome);
-        const claim = this.#store.claimEffect(
-          chatKey,
-          active.errandId,
-          "owner_chat_notify",
-          hashPayload(chatPayload),
-          nowIso,
-        );
-        if (claim.claimed) {
-          try {
-            const delivery = await this.#options.deliverOwnerChat({
-              sessionId: active.originatingSessionId,
-              text: chatPayload,
-              turnId: callOutcomeTurnId("summary", active.errandId, active.phoneSessionId),
-              urgency: outcome.status === "escalated" ? "high" : "normal",
-              offFullLine: true,
-            });
-            ownerChatPosted = delivery.persisted || delivery.delivered;
-            if (ownerChatPosted || delivery.inboxOnly) {
-              this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
-            } else {
-              this.#store.failEffect(chatKey);
-              allEffectsComplete = false;
-            }
-          } catch (error) {
-            this.#store.failEffect(chatKey);
-            allEffectsComplete = false;
-            this.#options.onError?.(error);
-          }
-        } else if (claim.status !== "completed") {
-          allEffectsComplete = false;
-        }
-      }
+      const chat = await this.#tellInChat(persistedErrand, attemptKey, {
+        text: formatOwnerSummaryMessage(outcome),
+        turnId: callOutcomeTurnId("summary", active.errandId, active.phoneSessionId),
+        urgency: outcome.status === "escalated" ? "high" : "normal",
+        hasEnded: priority === "high" && outcome.classification !== "escalated",
+      });
+      const ownerChatPosted = chat.posted;
+      if (!chat.complete) allEffectsComplete = false;
 
       // 2. Tracked `00 System/Now.md` upsert (deduplicated by errandId) or exact closure when resolved.
       let nowFollowupAppended = false;
@@ -5309,11 +5296,8 @@ export class OutboundErrandOrchestrator {
       const agreed = agreedTerms(outcome);
       const inboxResult = await this.#upsertInboxItemIdempotent(persistedErrand, attemptKey, {
         kind: outcome.classification === "escalated" ? "owner_decision" : "call_summary",
-        // An open decision or a failed alternate call has already notified the owner.
-        priority:
-          alternateReported || this.#store.getPendingDecisionCardForErrand(active.errandId)
-            ? "normal"
-            : resultPriority(persistedErrand),
+        priority,
+        isHers: chat.isHers,
         callSessionId: active.phoneSessionId,
         title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
         summary: truncateChars(
@@ -5740,6 +5724,30 @@ export class OutboundErrandOrchestrator {
         if (!updated.complete) allEffectsComplete = false;
       }
 
+      const priority = resultPriority(updatedErrand);
+      // Incomplete callbacks update the tracked item and private inbox, not
+      // the owner chat. Send one resolution when the remaining answers arrive.
+      const isSettling = isResolved && !legacyReplay;
+      const chat =
+        outcome.classification === "pending_callback"
+          ? undefined
+          : await this.#tellInChat(
+              updatedErrand,
+              isSettling ? `resolution:${updatedErrand.errandId}` : effectSuffix,
+              {
+                text: formatOwnerSummaryMessage(outcome, { isCallback: true }),
+                turnId: callOutcomeTurnId(
+                  "callback",
+                  updatedErrand.errandId,
+                  isSettling ? "resolved" : input.phoneSessionId,
+                ),
+                urgency: isResolved ? "normal" : "high",
+                hasEnded: priority === "high",
+              },
+            );
+      const ownerChatPosted = chat?.posted === true;
+      if (chat && !chat.complete) allEffectsComplete = false;
+
       // Upsert Phone Inbox callback update item.
       const scrubbedTranscript = buildScrubbedTranscriptEntries(
         events,
@@ -5754,7 +5762,8 @@ export class OutboundErrandOrchestrator {
       const agreed = agreedTerms(outcome);
       const inboxRes = await this.#upsertInboxItemIdempotent(updatedErrand, effectSuffix, {
         kind: "callback_update",
-        priority: resultPriority(updatedErrand),
+        priority,
+        isHers: chat?.isHers,
         callSessionId: input.phoneSessionId,
         title: truncateChars(`${updatedErrand.venueName} called back`, 160),
         summary: truncateChars(
@@ -5770,52 +5779,6 @@ export class OutboundErrandOrchestrator {
         scrubbedTranscript,
       });
       if (!inboxRes.complete) allEffectsComplete = false;
-
-      // Incomplete callbacks update the tracked item and private inbox, not
-      // the owner chat. Send one resolution when the remaining answers arrive.
-      let ownerChatPosted = false;
-      if (this.#options.deliverOwnerChat && outcome.classification !== "pending_callback") {
-        const chatKey =
-          isResolved && !legacyReplay
-            ? `owner_chat_notify:resolution:${updatedErrand.errandId}`
-            : `owner_chat_notify:${effectSuffix}`;
-        const chatText = formatOwnerSummaryMessage(outcome, { isCallback: true });
-        const claim = this.#store.claimEffect(
-          chatKey,
-          updatedErrand.errandId,
-          "owner_chat_notify",
-          hashPayload(chatText),
-          nowIso,
-        );
-        if (claim.claimed) {
-          try {
-            const delivery = await this.#options.deliverOwnerChat({
-              sessionId: updatedErrand.originatingSessionId,
-              text: chatText,
-              turnId: callOutcomeTurnId(
-                "callback",
-                updatedErrand.errandId,
-                isResolved && !legacyReplay ? "resolved" : input.phoneSessionId,
-              ),
-              urgency: isResolved ? "normal" : "high",
-              offFullLine: true,
-            });
-            ownerChatPosted = delivery.persisted || delivery.delivered;
-            if (ownerChatPosted || delivery.inboxOnly) {
-              this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
-            } else {
-              this.#store.failEffect(chatKey);
-              allEffectsComplete = false;
-            }
-          } catch (error) {
-            this.#store.failEffect(chatKey);
-            allEffectsComplete = false;
-            this.#options.onError?.(error);
-          }
-        } else if (claim.status !== "completed") {
-          allEffectsComplete = false;
-        }
-      }
 
       // Safe Hindsight retention ONLY when confirmed with venue evidence (idempotent).
       let hindsightRetained = false;
@@ -6029,50 +5992,27 @@ export class OutboundErrandOrchestrator {
         "Needs review",
         `${errand.venueName}: Missed callback deadline — goal: ${errand.goal}`,
       );
+      const { isHers } = await this.#tellInChat(escalated, `missed-callback:${errand.errandId}`, {
+        text: [
+          `Missed callback — ${errand.venueName} (Needs review)`,
+          `- Goal: ${errand.goal}`,
+          `- Number: ${errand.normalizedPhone}`,
+          "- Notes: Venue did not call back within the expected window.",
+        ].join("\n"),
+        turnId: `errand-missed-callback:${errand.errandId}`,
+        urgency: "high",
+        hasEnded: !dialReported,
+      });
       await this.#upsertInboxItemIdempotent(escalated, `missed-callback:${errand.errandId}`, {
         kind: "errand_update",
         priority: dialReported ? "normal" : "high",
+        isHers,
         title: `${errand.venueName} — Missed callback`,
         summary: `${errand.venueName} did not call back within the expected window for "${errand.goal}". Needs review.`,
         lockScreenSummary: "Venue missed callback deadline",
         agreements: [],
         openItems: ["Missed venue callback deadline — review or retry"],
       });
-      if (this.#options.deliverOwnerChat) {
-        const chatKey = `owner_chat_notify:missed-callback:${errand.errandId}`;
-        const text = [
-          `Missed callback — ${errand.venueName} (Needs review)`,
-          `- Goal: ${errand.goal}`,
-          `- Number: ${errand.normalizedPhone}`,
-          "- Notes: Venue did not call back within the expected window.",
-        ].join("\n");
-        const claim = this.#store.claimEffect(
-          chatKey,
-          errand.errandId,
-          "owner_chat_notify",
-          hashPayload(text),
-          nowIso,
-        );
-        if (claim.claimed) {
-          try {
-            const delivery = await this.#options.deliverOwnerChat({
-              sessionId: errand.originatingSessionId,
-              text,
-              turnId: `errand-missed-callback:${errand.errandId}`,
-              urgency: "high",
-              offFullLine: true,
-            });
-            if (delivery.persisted || delivery.delivered || delivery.inboxOnly) {
-              this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
-            } else {
-              this.#store.failEffect(chatKey);
-            }
-          } catch (error) {
-            this.#store.failEffect(chatKey);
-            this.#options.onError?.(error);
-          }
-        }
-      }
       escalatedErrandIds.push(errand.errandId);
     }
 
@@ -6131,6 +6071,7 @@ export class OutboundErrandOrchestrator {
         await this.#upsertInboxItemIdempotent(exhausted, `retry-exhausted:${errand.errandId}`, {
           kind: "errand_update",
           priority: alternateReported ? "normal" : "high",
+          isHers: !alternateReported && this.#isHers(exhausted),
           title: truncateChars(`${errand.venueName} — Nobody answered`, 160),
           summary: truncateChars(
             `No answer from ${errand.venueName} after ${maxRetries} retries. Goal: ${errand.goal}`,
@@ -6571,12 +6512,68 @@ export class OutboundErrandOrchestrator {
     }
   }
 
+  /** Whether she tells the owner of this errand herself, now that it is over. */
+  #isHers = ({ originatingSessionId, brief }: PhoneErrandRecord) =>
+    this.#options.ownPosts?.mayTell(originatingSessionId, brief?.originatingGeneration) === true;
+
+  /**
+   * Posts an outcome in the owner's chat once, unless the errand has ended and she writes to them
+   * about it herself. The inbox item then carries the facts.
+   */
+  async #tellInChat(
+    errand: PhoneErrandRecord,
+    effectSuffix: string,
+    {
+      hasEnded,
+      ...message
+    }: Pick<OwnerChatDeliveryInput, "text" | "turnId" | "urgency"> & { hasEnded: boolean },
+  ): Promise<{ posted: boolean; isHers: boolean; complete: boolean }> {
+    if (!this.#options.deliverOwnerChat) return { posted: false, isHers: false, complete: true };
+    const chatKey = `owner_chat_notify:${effectSuffix}`;
+    const nowIso = this.#now().toISOString();
+    const claim = this.#store.claimEffect(
+      chatKey,
+      errand.errandId,
+      "owner_chat_notify",
+      hashPayload(message.text),
+      nowIso,
+    );
+    if (!claim.claimed)
+      return {
+        posted: false,
+        isHers: claim.externalRef === OWN_POST,
+        complete: claim.status === "completed",
+      };
+    if (hasEnded && this.#isHers(errand)) {
+      this.#store.completeEffect(chatKey, OWN_POST, nowIso);
+      return { posted: false, isHers: true, complete: true };
+    }
+    try {
+      const delivery = await this.#options.deliverOwnerChat({
+        sessionId: errand.originatingSessionId,
+        ...message,
+        offFullLine: true,
+      });
+      const posted = delivery.persisted || delivery.delivered;
+      const complete = posted || delivery.inboxOnly === true;
+      if (complete) this.#store.completeEffect(chatKey, delivery.sessionId, nowIso);
+      else this.#store.failEffect(chatKey);
+      return { posted, isHers: false, complete };
+    } catch (error) {
+      this.#store.failEffect(chatKey);
+      this.#options.onError?.(error);
+      return { posted: false, isHers: false, complete: false };
+    }
+  }
+
   async #upsertInboxItemIdempotent(
     errand: PhoneErrandRecord,
     dedupeSuffix: string,
     input: {
       kind: PhoneInboxItem["kind"];
       priority: PhoneInboxItem["priority"];
+      /** She writes to the owner about it, which alerts them. */
+      isHers?: boolean | undefined;
       callSessionId?: string;
       title: string;
       summary: string;
@@ -6610,7 +6607,7 @@ export class OutboundErrandOrchestrator {
       const item = this.#store.upsertInboxItem({
         itemId,
         kind: input.kind,
-        priority: input.priority,
+        priority: input.isHers ? "normal" : input.priority,
         state: "unread",
         errandId: errand.errandId,
         ...(input.callSessionId ? { callSessionId: input.callSessionId } : {}),
@@ -6631,6 +6628,7 @@ export class OutboundErrandOrchestrator {
         expiresAt,
         dedupeKey: `phone-inbox:${dedupeSuffix}`,
       });
+      if (input.isHers) this.#options.ownPosts?.tell(errand.originatingSessionId, item.dedupeKey);
       this.#store.completeEffect(effectKey, item.itemId, nowIso);
       return { executed: true, complete: true };
     } catch (error) {
@@ -6961,6 +6959,7 @@ export class OutboundErrandOrchestrator {
     await this.#upsertInboxItemIdempotent(errand, `not-called:${effectKey}`, {
       kind: "errand_update",
       priority: "high",
+      isHers: this.#isHers(errand),
       title: truncateChars(`${errand.venueName} — ${title}`, 160),
       summary: truncateChars(reason, 1_100),
       lockScreenSummary: "Phone errand was not called",

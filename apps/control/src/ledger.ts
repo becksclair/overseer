@@ -111,6 +111,7 @@ import {
   attachmentMimeSchema,
   resolveVoiceLocale,
   type EnrolledAndroidDevice,
+  type OwnWriting,
 } from "@overseer/protocol";
 import {
   latestSessionOwner,
@@ -167,6 +168,7 @@ import {
 } from "./phone-line-settings.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migrateJobAlerts } from "./job-alerts.ts";
+import { migrateOwnWriting, readOwnWriting, writeOwnWriting } from "./own-writing.ts";
 import {
   addCodingSendTask,
   dropCancelledSends,
@@ -1193,6 +1195,7 @@ export class Ledger {
     });
     this.migrate(path);
     this.addSteerColumn();
+    migrateOwnWriting(this.database);
     markOutsideRecaps(this.database);
     this.conversation = new MainConversation(this.database);
     this.objectives = new ObjectiveStore(this.database);
@@ -3104,6 +3107,15 @@ export class Ledger {
         }),
       },
     };
+  }
+
+  /** Whether she may write to the owner unasked outside a call. */
+  ownWriting(): OwnWriting {
+    return readOwnWriting(this.database);
+  }
+
+  setOwnWriting(expectedRevision: number, enabled: boolean): OwnWriting {
+    return this.transaction(() => writeOwnWriting(this.database, expectedRevision, enabled));
   }
 
   /** Daemon-persisted live camera toggle (defaults to on). */

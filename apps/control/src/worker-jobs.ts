@@ -1,5 +1,8 @@
 import type { Database } from "bun:sqlite";
+import { itemAlert } from "./job-alerts.ts";
+import { saveJobItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
+import type { Ledger } from "./ledger.ts";
 import { settleDelivery, tableExists } from "./main-conversation.ts";
 
 /**
@@ -82,6 +85,89 @@ export const sessionsWithCodingJobs = (database: Database): string[] =>
     )
     .all()
     .map(({ sessionId }) => sessionId);
+
+type StartedJob = { job_id: string; session_id: string; thread_id: string };
+
+/**
+ * The end of the job's work, by the ID of its T3 thread and run. The owner has to hear of it once,
+ * so a row of `job_alerts` waits for it from when the worker has its instruction.
+ */
+const awaited = (jobId: string) => `coding:${jobId}`;
+const endedKey = (threadId: string, runId: string) => `coding:${threadId}:${runId}`;
+export const codingThreadOf = (dedupeKey: string) => /^coding:(.+):[^:]*$/su.exec(dedupeKey)?.[1];
+
+export function awaitCodingEnd(database: Database, job: StartedJob): void {
+  database.run(
+    "INSERT OR IGNORE INTO job_alerts (task_id, session_id, created_at) VALUES (?, ?, ?)",
+    [awaited(job.job_id), job.session_id, new Date().toISOString()],
+  );
+}
+
+export const awaitsCodingEnd = (database: Database, jobId: string): boolean =>
+  database.query("SELECT 1 FROM job_alerts WHERE task_id = ?").get(awaited(jobId)) !== null;
+
+/** They stopped it themselves, or it started nothing. */
+export function forgetCodingEnd(database: Database, jobId: string): void {
+  database.run("DELETE FROM job_alerts WHERE task_id = ?", [awaited(jobId)]);
+}
+
+/** Puts how the job ended into the inbox, for `JobAlerts` to see that the owner hears of it. */
+export function saveCodingEnd(
+  ledger: Ledger,
+  job: StartedJob,
+  { status, latest, runId }: { status: string; latest?: string; runId?: string },
+): void {
+  const { database } = ledger;
+  const { session_id: sessionId, thread_id: threadId } = job;
+  const request = database
+    .query<{ instruction: string }, [string, string]>(
+      `SELECT task.instruction FROM work_sources link
+       JOIN task_dispatches task ON task.session_id = link.session_id AND task.task_id = link.source
+       WHERE link.session_id = ? AND link.kind = 't3_thread' AND link.ref_id = ?
+       ORDER BY task.created_at DESC LIMIT 1`,
+    )
+    .get(sessionId, threadId);
+  const dedupeKey = endedKey(threadId, runId ?? status);
+  inOneTransaction(database, () => {
+    forgetCodingEnd(database, job.job_id);
+    saveJobItem(ledger.phoneErrands, {
+      sessionId,
+      dedupeKey,
+      title: request?.instruction.trim() || "A coding job",
+      text: [CODING_END[status] ?? `It ended as ${status}.`, latest].filter(Boolean).join("\n\n"),
+      status: status === "completed" ? "finished" : status === MANUAL ? "needs_decision" : "failed",
+      priority: "normal",
+    });
+    database.run(
+      "INSERT OR IGNORE INTO job_alerts (task_id, session_id, created_at) VALUES (?, ?, ?)",
+      [itemAlert(dedupeKey), sessionId, new Date().toISOString()],
+    );
+  });
+}
+
+const MANUAL = "manual";
+const CODING_END: Record<string, string> = {
+  completed: "The coding job is done.",
+  failed: "The coding job failed.",
+  interrupted: "The coding job was interrupted.",
+  cancelled: "The coding job was cancelled in T3 Code.",
+  rolled_back: "The coding job was rolled back.",
+  [MANUAL]:
+    "The coding job can no longer be followed from here, so how it ended is not known. It is in T3 Code.",
+};
+
+/** The jobs that were handed to the owner before they ended. */
+export function saveHandedOffJobs(ledger: Ledger): string[] {
+  const jobs = ledger.database
+    .query<StartedJob, []>(
+      `SELECT job.* FROM coding_worker_jobs job
+       JOIN job_alerts alert ON alert.task_id = 'coding:' || job.job_id
+       WHERE job.state = '${MANUAL}'`,
+    )
+    .all();
+  for (const job of jobs) saveCodingEnd(ledger, job, { status: MANUAL });
+  return jobs.map((job) => job.session_id);
+}
 
 type PendingSend = { job_id: string; session_id: string; thread_id: string | null };
 

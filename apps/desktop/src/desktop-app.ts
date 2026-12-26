@@ -1832,7 +1832,15 @@ function renderCallState() {
   callState.textContent = states.join(" · ");
   callState.hidden = states.length === 0;
 }
-mountChatPreferences(element("#chat-preferences"));
+const settingBody = async (response: ReturnType<typeof window.overseer.settings.ownWriting>) => {
+  const result = await response;
+  if (!result.available) throw new Error(result.reason);
+  return result.body;
+};
+mountChatPreferences(element("#chat-preferences"), {
+  get: () => settingBody(window.overseer.settings.ownWriting()),
+  put: (update) => settingBody(window.overseer.settings.updateOwnWriting(update)),
+});
 mountSettingsWorkspace(settingsPanel, () => running);
 async function readOperatorCapabilities(search?: string) {
   const result = await window.overseer.settings.capabilities(search, true);

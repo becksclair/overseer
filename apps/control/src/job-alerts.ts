@@ -1,10 +1,17 @@
 import type { Database } from "bun:sqlite";
-import type { EventEnvelope, PhoneInboxItem } from "@overseer/protocol";
+import {
+  type EventEnvelope,
+  joinSources,
+  type PhoneErrandRecord,
+  type PhoneInboxItem,
+  type Sources,
+} from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
 import { saveJobItem } from "./job-items.ts";
 import { isHiddenReply, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import type { Ledger } from "./ledger.ts";
+import type { EndedWork } from "./own-posts.ts";
 import { wholeReply } from "./voice-note.ts";
 
 /**
@@ -41,15 +48,44 @@ type JobRow = {
 
 /** What the background workers of a job have done. */
 export type JobWorkers = {
+  /** At work, and not waiting for the owner. */
   running: boolean;
+  /** Those that go on once the owner has answered their approval card, which can take days. */
+  waiting: readonly string[];
   /** Oldest first. Workers that were stopped on purpose are left out. */
   finished: ReadonlyArray<{
     at: string;
     /** When the job itself received this result, if it did. */
     toldAt?: string;
     text: string;
+    sources: Sources;
   }>;
 };
+
+/** A message that she wrote to the owner unasked, which they may not have seen yet. */
+const POST = "post:";
+/** An outcome that waits in the inbox, by its key there, until she has written to them about it. */
+const ITEM = "item:";
+export const itemAlert = (dedupeKey: string) => `${ITEM}${dedupeKey}`;
+/** A worker that still waited for the owner when they were told what the rest of its job found. */
+const WORKER = "worker:";
+const workerKey = (agentId: string, taskId: string) => `${WORKER}${agentId}:${taskId}`;
+/** The job of a row, and its worker if the row is for one alone. */
+function jobOf(key: string): [taskId: string, agentId?: string] {
+  if (!key.startsWith(WORKER)) return [key];
+  const end = key.indexOf(":", WORKER.length);
+  return [key.slice(end + 1), key.slice(WORKER.length, end)];
+}
+
+const statusOf = (errand: PhoneErrandRecord | undefined): EndedWork["status"] =>
+  errand?.pendingQuestion
+    ? "needs_decision"
+    : errand?.state === "failed" || errand?.state === "unanswered"
+      ? "failed"
+      : "finished";
+
+const textsOf = (finished: JobWorkers["finished"]) =>
+  JSON.stringify(finished.map(({ text }) => text));
 
 type JobAlertsOptions = {
   ledger: Ledger;
@@ -58,9 +94,17 @@ type JobAlertsOptions = {
   callActive: (sessionId: string) => boolean;
   /** Whether an open app shows this conversation, so that it can still report it as seen. */
   mayBeSeen: (sessionId: string) => boolean;
-  workers: (sessionId: string, taskId: string) => JobWorkers;
+  workers: (sessionId: string, taskId: string, agentId?: string) => JobWorkers;
   /** Shows the owner what was left for the voice, which may not have come to it. */
   leftForCall: (sessionId: string, note: string) => string;
+  /** What her answer cannot have told, for her to write to the owner. Without it they get it raw. */
+  tell?: (work: EndedWork) => void;
+  /** Whether the owner is on any call, where they are not written to. */
+  ownerOnCall?: () => boolean;
+  /** Where an inbox item has its outcome from. Left out if no model may read it. */
+  itemSources?: (item: PhoneInboxItem) => Sources | undefined;
+  /** The thread of the job has what its workers found now. */
+  given?: (sessionId: string, taskId: string, agentId?: string) => void;
   /** Decides which devices the saved outcome alerts, before any of them is woken. */
   onSaved?: (sessionId: string, dedupeKey: string) => void;
   onError?: (error: unknown) => void;
@@ -107,6 +151,22 @@ export class JobAlerts {
     );
   }
 
+  /** She is to tell the owner of this inbox item, which alerts nobody until then. */
+  tellItem(sessionId: string, dedupeKey: string): void {
+    this.track(sessionId, itemAlert(dedupeKey));
+    this.changed(sessionId, itemAlert(dedupeKey));
+  }
+
+  /** The owner is on a call now, for as long as they like. What waits in the inbox alerts them. */
+  callStarted(): void {
+    const sessions = this.#database
+      .query<{ session_id: string }, [string]>(
+        "SELECT DISTINCT session_id FROM job_alerts WHERE task_id GLOB ? || '*'",
+      )
+      .all(ITEM);
+    for (const { session_id } of sessions) this.changed(session_id);
+  }
+
   /** What the owner asked for as they hung up is not known to have worked, and nobody could say so. */
   notStarted(sessionId: string, request: string, requestId: string): void {
     this.#save(
@@ -122,7 +182,35 @@ export class JobAlerts {
     const rows = this.#database
       .query<JobRow, [string]>("SELECT * FROM job_alerts WHERE session_id = ?")
       .all(sessionId);
-    for (const row of rows) if (!taskId || row.task_id === taskId) void this.#run(row.task_id);
+    for (const { task_id: key } of rows)
+      if (!taskId || key === taskId || jobOf(key)[0] === taskId) void this.#run(key);
+  }
+
+  /**
+   * She wrote this to the owner in the chat, as the event `sequence`. It is in their inbox from now
+   * on. Call the returned function once that is committed: it alerts them if they do not see it.
+   */
+  posted(
+    sessionId: string,
+    { eventId, sequence }: Pick<EventEnvelope, "eventId" | "sequence">,
+    text: string,
+    works: readonly EndedWork[],
+  ): () => void {
+    const key = `${POST}${eventId}`;
+    const status = (["needs_decision", "failed"] as const).find((worst) =>
+      works.some((work) => work.status === worst),
+    );
+    saveJobItem(this.options.ledger.phoneErrands, {
+      sessionId,
+      dedupeKey: key,
+      title: works.map(({ about }) => about).join("; "),
+      text,
+      status: status ?? "finished",
+      eventSequence: sequence,
+      priority: "normal",
+    });
+    this.track(sessionId, key);
+    return () => this.changed(sessionId, key);
   }
 
   /** The owner had this conversation open in front of them, up to this event. */
@@ -177,13 +265,16 @@ export class JobAlerts {
     }
   }
 
-  async #check(taskId: string): Promise<void> {
+  async #check(key: string): Promise<void> {
     const { ledger, callActive } = this.options;
     const row = this.#database
       .query<JobRow, [string]>("SELECT * FROM job_alerts WHERE task_id = ?")
-      .get(taskId);
+      .get(key);
     if (!row) return;
+    if (key.startsWith(POST)) return this.#checkPost(row);
+    if (key.startsWith(ITEM)) return this.#checkItem(row);
     const { session_id: sessionId, created_at: since } = row;
+    const [taskId, onlyWorker] = jobOf(key);
 
     const job =
       ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId);
@@ -191,29 +282,39 @@ export class JobAlerts {
     const { terminalEventSequence: terminalSequence, commandId } = job;
     if (!terminalSequence || callActive(sessionId)) return;
     const terminal = this.#event(sessionId, terminalSequence);
+    let waiting: readonly string[] = [];
     const settle = (item?: () => void) =>
       this.#database.transaction(() => {
-        this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [taskId]);
+        this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [key]);
+        for (const agentId of waiting) this.track(sessionId, workerKey(agentId, taskId));
         item?.();
       })();
     // What the owner cancelled is no news to them. Work that stopped by itself says why.
     const stopped = terminal?.type === "TaskCancelled" && terminal.payload.reason;
     if (!terminal || (terminal.type === "TaskCancelled" && !stopped)) return settle();
 
-    const hasFailed = !!stopped || terminal.type === "TaskFailed";
-
-    const workers = this.options.workers(sessionId, taskId);
+    const readWorkers = () => this.options.workers(sessionId, taskId, onlyWorker);
+    const workers = readWorkers();
     // The answer is not complete while they work, and their end brings this back here.
     if (workers.running) return;
     // The answer can only cover what the job had received by then.
     const later = workers.finished.filter(({ toldAt }) => !toldAt || toldAt > terminal.createdAt);
+    // The owner's answer to a card can take days, which holds back nothing that the others found.
+    ({ waiting } = workers);
+    if (!later.length && waiting.length) return;
+    // The rest of the job was told before, and this worker was stopped.
+    if (!later.length && onlyWorker) return settle();
+
+    const hasFailed = !onlyWorker && (!!stopped || terminal.type === "TaskFailed");
     const answer =
       stopped ||
       (terminal.type === "TaskFailed" ? terminal.payload.message : undefined) ||
       (terminal.type === "TaskCompleted" ? terminal.payload.summary : undefined);
     const forVoice = "forVoice" in terminal.payload ? terminal.payload.forVoice : undefined;
     const withNote = (note: string | undefined) =>
-      [wholeReply(answer, note), ...later.map(({ text }) => text)].filter(Boolean).join("\n\n");
+      [!onlyWorker && wholeReply(answer, note), ...later.map(({ text }) => text)]
+        .filter(Boolean)
+        .join("\n\n");
 
     if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();
     const cleared = readCleared(this.#database, sessionId);
@@ -245,19 +346,122 @@ export class JobAlerts {
     // An errand reports its own outcome.
     if ((verdict?.told && !isReasonOwed) || verdict?.stands === "calling") return settle();
     // They may have read it meanwhile.
-    if (!later.length && this.#seenThrough(taskId) >= terminalSequence) return settle();
+    if (!later.length && this.#seenThrough(key) >= terminalSequence) return settle();
     const status =
       verdict?.stands === "needs_decision" ? "needs_decision" : hasFailed ? "failed" : "finished";
-    settle(() =>
+    const save = (priority?: "normal") =>
       this.#save(
         this.#subject(row),
         status,
         withNote(forVoice && this.options.leftForCall(sessionId, forVoice)) ||
           "The job finished without a written result.",
         later.length ? undefined : terminalSequence,
-      ),
-    );
+        priority,
+      );
+    // The chat does not show what came in after her answer. After a Reset no model may read it.
+    if (!later.length || !this.options.tell || this.#isCleared(row)) return settle(save);
+    const isReadable = later.every(({ sources }) => sources !== "kept-out");
+    this.options.tell({
+      id: key,
+      sessionId,
+      about: this.#request(row),
+      status,
+      ...(waiting.length && {
+        stillOpen: "Another part of it waits for the owner to answer a card.",
+      }),
+      // Her answer is in the chat already. Why a job stopped or failed she may not have been told.
+      outcome: [hasFailed && wholeReply(answer, forVoice), ...later.map(({ text }) => text)]
+        .filter(Boolean)
+        .join("\n\n"),
+      ...(isReadable && { sources: joinSources(later.map(({ sources }) => sources)) }),
+      isUntold: () => {
+        const now = readWorkers();
+        return (
+          !now.running &&
+          !callActive(sessionId) &&
+          textsOf(now.finished) === textsOf(workers.finished) &&
+          `${now.waiting}` === `${waiting}` &&
+          // What was said on a call since then may have told it, which the next check finds out.
+          this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared).length === said.length &&
+          this.#isOpen(row)
+        );
+      },
+      given: () => this.options.given?.(sessionId, taskId, onlyWorker),
+      settle: (as) =>
+        settle(as === "told" ? undefined : () => save(as === "inbox" ? "normal" : undefined)),
+    });
   }
+
+  /** An errand or a coding job is over, which the inbox has all of. */
+  #checkItem(row: JobRow): void {
+    const { task_id: key, session_id: sessionId } = row;
+    const { ledger, tell, onSaved } = this.options;
+    const store = ledger.phoneErrands;
+    const dedupeKey = key.slice(ITEM.length);
+    const settle: EndedWork["settle"] = (as) => {
+      const item = store.unreadInboxItem(dedupeKey);
+      this.#database.transaction(() => {
+        this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [key]);
+        if (!item || as === "inbox") return;
+        // It keeps its time in the inbox, where a call has its transcript.
+        const reviewedAt = new Date().toISOString();
+        store.upsertInboxItem({
+          ...item,
+          ...(as === "told" ? { state: "read", reviewedAt } : { priority: "high" }),
+        });
+      })();
+      if (item?.job && as === "alert") onSaved?.(sessionId, dedupeKey);
+    };
+    const item = store.unreadInboxItem(dedupeKey);
+    // They have read it there, or it expired.
+    if (!item) return settle("inbox");
+    if (!tell || this.#isCleared(row) || this.options.ownerOnCall?.()) return settle("alert");
+
+    const { summary, title, openItems = [] } = item;
+    const errand = item.errandId ? store.getErrand(item.errandId) : undefined;
+    const sources = this.options.itemSources?.(item);
+    tell({
+      id: key,
+      sessionId,
+      about: errand?.goal ?? title,
+      status: item.job?.status ?? statusOf(errand),
+      outcome: [
+        errand && title,
+        summary,
+        ...openItems.filter((open) => !summary.includes(open)).map((open) => `Still open: ${open}`),
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      ...(sources && sources !== "kept-out" && { sources }),
+      isUntold: () => this.#isOpen(row) && store.unreadInboxItem(dedupeKey)?.summary === summary,
+      settle,
+    });
+  }
+
+  /** The post is in the inbox. Unless the owner has it in front of them, it alerts them as well. */
+  async #checkPost(row: JobRow): Promise<void> {
+    const { task_id: key, session_id: sessionId } = row;
+    if (this.options.callActive(sessionId)) return;
+    const find = () => this.options.ledger.phoneErrands.unreadInboxItem(key);
+    const sequence = find()?.job?.eventSequence;
+    const wasSeen = !sequence || (await this.#wasSeen(row, sequence));
+    if (this.#closed || this.options.callActive(sessionId)) return;
+    const item = wasSeen ? undefined : find();
+    this.#database.transaction(() => {
+      this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [key]);
+      if (item) this.options.ledger.phoneErrands.upsertInboxItem({ ...item, priority: "high" });
+    })();
+    if (item) this.options.onSaved?.(sessionId, key);
+  }
+
+  /** After a Reset no model reads the outcome of what came before it. */
+  #isCleared = ({ session_id: sessionId, created_at: since }: JobRow) =>
+    readCleared(this.#database, sessionId).at >= since;
+
+  /** Whether she may still tell the owner of it. */
+  #isOpen = (row: JobRow) =>
+    !this.#isCleared(row) &&
+    this.#database.query("SELECT 1 FROM job_alerts WHERE task_id = ?").get(row.task_id) !== null;
 
   #subject(row: JobRow) {
     return { sessionId: row.session_id, key: row.task_id, title: this.#request(row) };
@@ -268,6 +472,7 @@ export class JobAlerts {
     status: NonNullable<PhoneInboxItem["job"]>["status"],
     text: string,
     eventSequence?: number,
+    priority?: "normal",
   ) {
     const dedupeKey = `job:${key}:${eventSequence ?? "workers"}`;
     saveJobItem(this.options.ledger.phoneErrands, {
@@ -277,8 +482,9 @@ export class JobAlerts {
       text,
       status,
       ...(eventSequence && { eventSequence }),
+      ...(priority && { priority }),
     });
-    this.options.onSaved?.(sessionId, dedupeKey);
+    if (!priority) this.options.onSaved?.(sessionId, dedupeKey);
   }
 
   #unread(sessionId: string) {
@@ -294,10 +500,11 @@ export class JobAlerts {
   }
 
   /** The job in the owner's own words. */
-  #request({ session_id, task_id }: JobRow): string {
+  #request({ session_id, task_id: key }: JobRow): string {
     const { ledger } = this.options;
+    const [taskId] = jobOf(key);
     const job =
-      ledger.delegationForTask(session_id, task_id) ?? ledger.taskOutcome(session_id, task_id);
+      ledger.delegationForTask(session_id, taskId) ?? ledger.taskOutcome(session_id, taskId);
     const dispatch = job && ledger.taskDispatchForCommand(job.commandId);
     return dispatch?.instruction.trim() || "Your request";
   }

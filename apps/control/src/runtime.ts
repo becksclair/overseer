@@ -347,6 +347,7 @@ import {
   ambientSources,
   lentSources,
   clearTurn,
+  codingWorkSources,
   recordedSources,
   recordSources,
   snapshotSources,
@@ -372,6 +373,8 @@ import {
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
+import { type MayWrite, OwnPosts } from "./own-posts.ts";
+import { codingThreadOf } from "./worker-jobs.ts";
 import {
   type ResultItem,
   answerId,
@@ -910,6 +913,8 @@ export type OperatorRuntimeOptions = Omit<
   | "onDeletionPreviewCreated"
   | "desktopAccess"
   | "onDesktopEdge"
+  | "onOwnWritingChanged"
+  | "onCardsChanged"
   | "camera"
   | "canStartCamera"
   | "setAnalysisMode"
@@ -1262,6 +1267,8 @@ export type OperatorRuntimeOptions = Omit<
   slowToolCallMs?: number;
   /** How long a Reset waits for the turn it cancelled to end. */
   resetWaitMs?: number;
+  /** How long work that has ended waits for the operator before it goes out as it is. */
+  ownPostPatienceMs?: number;
   /** Short-lived, isolated Brain reads. There is no foreground operator fallback. */
   backgroundReads?: {
     unread: boolean;
@@ -3804,7 +3811,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * On whose behalf a task runs. Its session no longer counts as a phone call once the caller has
    * hung up, but what they asked for on it never becomes a request of the owner's.
    */
-  const taskTrustTier = ({ sessionId, commandId }: TaskDispatch): TrustTier =>
+  const taskTrustTier = ({
+    sessionId,
+    commandId,
+  }: Pick<TaskDispatch, "sessionId" | "commandId">): TrustTier =>
     ledger.isAskedByCaller(commandId) ? "external_phone" : sessionTrustTier(sessionId);
   const ownerRules = (sessionId: string) =>
     sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId)
@@ -5105,6 +5115,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const beforeReset: ControlServiceOptions["beforeReset"] = async (command) => {
     const { sessionId, connectionEpoch } = command;
+    await ownPosts.stop();
     const task = slot.task;
     if (
       task?.sessionId !== sessionId ||
@@ -5216,6 +5227,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return duplicate ? { ...finalized, duplicate: true } : finalized;
     }
     const sessionIds = ledger.deletionSessionIds(operation.deletionOperationId);
+    await ownPosts.stop();
     if (
       subscribedOperator &&
       operation.targets.some(
@@ -5374,7 +5386,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /** The thread of the task's session, created on its first use. */
-  const sessionThread = async (task: TaskDispatch): Promise<OperatorContract> => {
+  const sessionThread = async (
+    task: Pick<TaskDispatch, "sessionId" | "commandId">,
+  ): Promise<OperatorContract> => {
     const { sessionId } = task;
     const trustTier = taskTrustTier(task);
     ledger.assertSessionNotQuarantined(sessionId);
@@ -5413,7 +5427,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (command.type !== "TaskSteer") return;
     endDeadLine(command.sessionId);
     const isCallersNow = sessionTrustTier(command.sessionId) !== "owner";
-    if (ledger.operatorGeneration(command.sessionId)?.driver !== "brain") return;
+    if (
+      ledger.operatorGeneration(command.sessionId)?.driver !== "brain" &&
+      slot.state !== "writing"
+    )
+      return;
     const waits = ({ sessionId, needsOwner }: TaskDispatch) =>
       needsOwner && sessionId === command.sessionId;
     if (!isCallersNow && slot.free && !ledger.queuedTaskDispatches().some(waits)) return;
@@ -5553,15 +5571,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * while its thread was resolved leaves the subscription with the task after it, and
    * canStillSend refuses to send for it.
    */
-  const subscribeForTask = async (task: TaskDispatch): Promise<OperatorContract> => {
+  const subscribeForTask = async (
+    task: Pick<TaskDispatch, "sessionId" | "commandId">,
+    holds: () => boolean,
+  ): Promise<OperatorContract> => {
     // A fresh subscription would skip the recovered run's events, so recovery subscribes first.
     if (recovery?.sessionId === task.sessionId) await recoverOperator();
     const operator = await sessionThread(task);
     if (subscribedOperator?.target.threadId === operator.target.threadId) return subscribedOperator;
-    if (!isActive(task)) return operator;
+    if (!holds()) return operator;
     const abort = new AbortController();
     const events = await operator.events(abort.signal);
-    await moveSubscription(operator, events, abort, () => isActive(task));
+    await moveSubscription(operator, events, abort, holds);
     return operator;
   };
 
@@ -5570,7 +5591,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const operatorForSession = (task: TaskDispatch): Promise<OperatorContract> => {
     const opening = subscriptionsOpening.get(task.commandId);
     if (opening) return opening;
-    const ready = subscribeForTask(task).finally(() => subscriptionsOpening.delete(task.commandId));
+    const ready = subscribeForTask(task, () => isActive(task)).finally(() =>
+      subscriptionsOpening.delete(task.commandId),
+    );
     subscriptionsOpening.set(task.commandId, ready);
     return ready;
   };
@@ -5701,7 +5724,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   }
 
-  /** Hang-up (call end or release): optionally settle the session's T3 thread once idle. */
+  const isOwnerOnCall = () => callSessions().some((id) => isOwnersSession(id) && isCallUp(id));
+
   const jobAlerts = new JobAlerts({
     ledger,
     judge: options.judgeJob
@@ -5712,11 +5736,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : undefined,
     callActive: isCallUp,
     mayBeSeen: (sessionId) => service.mayBeSeen(sessionId),
-    workers: (sessionId, jobId) => {
+    workers: (sessionId, ...job) => {
       const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
       return generation !== undefined && options.brainSubagents
-        ? options.brainSubagents.jobWorkers(sessionId, generation, jobId)
-        : { running: false, finished: [] };
+        ? options.brainSubagents.jobWorkers(sessionId, generation, ...job)
+        : { running: false, waiting: [], finished: [] };
+    },
+    tell: (work) => ownPosts.offer(work),
+    ownerOnCall: isOwnerOnCall,
+    itemSources: ({ errandId, dedupeKey, sessionId }) => {
+      if (errandId) return from("phone");
+      const threadId = codingThreadOf(dedupeKey);
+      return threadId && sessionId
+        ? codingWorkSources(ledger.database, sessionId, threadId)
+        : undefined;
+    },
+    given: (sessionId, ...job) => {
+      const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+      if (generation) options.brainSubagents?.jobGiven(sessionId, generation, ...job);
     },
     leftForCall: (sessionId, unsaid) =>
       controlPrompts(sessionLocale(sessionId)).leftForCall(unsaid),
@@ -5725,12 +5762,65 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ...options.jobAlertTiming,
   });
 
+  /** Whether she may write to the owner unasked in this session now. */
+  const mayWriteUnasked = (sessionId: string): MayWrite => {
+    if (closing) return "wait";
+    if (!ledger.ownWriting().enabled) return { no: "The owner has turned this off" };
+    if (ledger.operatorGeneration(sessionId)?.driver !== "brain")
+      return { no: "The Brain does not hold this conversation" };
+    if (!isPrivateConversation(sessionId)) return { no: "It is not the owner's own conversation" };
+    // Many calls are short, and she writes once they have hung up. They do not wait longer for it.
+    return isOwnerOnCall() ? "wait" : "yes";
+  };
+
+  /** What she writes to the owner by herself once work has ended. */
+  const ownPosts = new OwnPosts({
+    mayWrite: mayWriteUnasked,
+    hold: (sessionId) => slot.beginWriting(sessionId),
+    open: (sessionId, commandId, isCurrent) =>
+      subscribeForTask({ sessionId, commandId }, isCurrent),
+    context: (sessionId) => ({
+      isChat: true,
+      standingInstructions: () => ownerRules(sessionId),
+    }),
+    transaction: (work) => ledger.database.transaction(work)(),
+    post(sessionId, text, sources, works) {
+      const { connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
+      const turnId = `own-post:${crypto.randomUUID()}`;
+      const isNamed = areNamed(sources);
+      recordSources(ledger.database, sessionId, turnId, sources);
+      const event = ledger.appendEvent(sessionId, connectionEpoch, {
+        eventId: turnId,
+        source: "system",
+        // Nothing hides a message without a task from a later reader, so one that may repeat what
+        // stays out of memory is kept out as a whole.
+        ingestionPolicy: isNamed ? "eligible" : "exclude",
+        type: "AssistantTurnFinal",
+        payload: { turnId, text },
+      });
+      const alert = jobAlerts.posted(sessionId, event, text, works);
+      return () => {
+        service.publish(event);
+        alert();
+      };
+    },
+    recheck: (sessionId) => jobAlerts.changed(sessionId),
+    whenFree: () => drainSoon(),
+    onAbort: (abortId, commandId) => void idleAborts.set(idleAbortEventId(abortId), commandId),
+    stopWaitMs: options.resetWaitMs ?? 5_000,
+    patienceMs: options.ownPostPatienceMs,
+    onError: options.onError,
+  });
+
+  /** Hang-up (call end or release): optionally settle the session's T3 thread once idle. */
   const settleOnHangup = (sessionId: string) => {
     closeQuietLane(sessionId);
     // The caller finishes closing first, so the call no longer counts as up.
     queueMicrotask(() => {
       jobAlerts.changed(sessionId);
       service.callEnded(sessionId);
+      // What ended elsewhere meanwhile has waited for this.
+      drainSoon();
     });
     const connection = openAiConnections.get(sessionId);
     if (connection) delete connection.surroundings;
@@ -8339,6 +8429,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         for (const tell of seenListeners) tell(sessionId, throughSequence);
       },
       onAppLeft: () => jobAlerts.appLeft(),
+      // One that is under way posts nothing once this is off, and what it was to tell goes out raw.
+      onOwnWritingChanged() {
+        void ownPosts.stop();
+        drainSoon();
+      },
+      // Work that has ended does not wait with a card, whichever of them came first.
+      onCardsChanged: () => drainSoon(),
       showFiles,
       onStandingInstructionsChanged() {
         for (const [id, connection] of openAiConnections) {
@@ -9153,6 +9250,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               startedAtIso: new Date().toISOString(),
             };
             creatingOpenAiCalls.set(sessionId, creation);
+            // The call comes first, and she may tell them there. It does not wait for this.
+            if (isOwnersSession(sessionId)) {
+              void ownPosts.stop();
+              jobAlerts.callStarted();
+            }
             // The passphrase opened one call. Whoever is on the line after it has to give it again.
             // A gate that is still locked stays, with the attempts already made.
             if (
@@ -10598,6 +10700,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       bookingCalendar: (phoneSessionId, isAuthorized) =>
         options.phoneCalendar?.(phoneSessionId, ledger.phoneLineSettings(), isAuthorized),
       deliverOwnerChat: (input) => service.deliverOwnerChatMessage(input),
+      ownPosts: {
+        mayTell: (sessionId, generation) =>
+          mayWriteUnasked(sessionId) === "yes" &&
+          !heldByApproval() &&
+          generation === ledger.operatorGeneration(sessionId)?.threadGeneration &&
+          !service.onFullLinePhone(sessionId),
+        tell: (sessionId, dedupeKey) => jobAlerts.tellItem(sessionId, dedupeKey),
+      },
       reachesOwnerPhone: () => service.reachesPhone(),
       onFullLinePhone: (sessionId) => service.onFullLinePhone(sessionId),
       nowFollowup: () => options.nowFollowup?.(),
@@ -10900,6 +11010,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * until the run is over, so it knows what came of that.
    */
   async function makeWay(): Promise<void> {
+    await ownPosts.stop();
     const task = slot.task;
     if (!task || !isOwnCheck(task)) return;
     const operator = await resolveOperator(task);
@@ -10959,6 +11070,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** The same for a request on a call, which cannot wait in the queue. */
   async function makeWayForCall(): Promise<void> {
+    await ownPosts.stop();
     if (!isOwnCheck(slot.task)) return;
     await makeWay();
     if (!ledger.operatorSettling()) return;
@@ -11494,6 +11606,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   function handleOperatorEvent(event: OperatorEvent, operatorSessionId: string) {
+    if (ownPosts.takes(event)) return;
     const task = slot.task;
     const aborted = event.kind === "cancelled" ? idleAborts.get(event.eventId) : undefined;
     if (aborted !== undefined) {
@@ -12080,10 +12193,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return head;
   }
 
+  /** Requests on calls that are on their way to the operator. */
+  let requestsOnCalls = 0;
+
   /** Probe only the head. A different head need never wait for an old probe to finish. */
   async function drainQueue(): Promise<void> {
-    if (closing || !slot.free) return;
-    const head = queueLedgerAccess(currentQueueHead);
+    if (closing) return;
+    const head = slot.free ? queueLedgerAccess(currentQueueHead) : undefined;
+    // A request on a call takes the operator in a moment and cannot wait for her to have written.
+    if (slot.free && !head && !requestsOnCalls) return ownPosts.next();
+    ownPosts.heldUp(() => heldByApproval() !== undefined);
     if (!head || head.probing) return;
     head.probing = true;
     let failure: { error: unknown } | undefined;
@@ -14152,18 +14271,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {
+    if (call.name !== "delegate_to_operator")
+      return call.afterHangUp
+        ? handleLastWords({ ...call, afterHangUp: true })
+        : actOnFunctionCall(call, assertOpenAiCall(call));
     let isLastWords = call.afterHangUp;
-    if (call.name === "delegate_to_operator" && isPrivateConversation(call.voiceSessionId)) {
-      if (!isLastWords) assertOpenAiCall(call);
-      if (isOwnCheck(slot.task)) {
+    if (!isLastWords) assertOpenAiCall(call);
+    requestsOnCalls += 1;
+    try {
+      // Whoever is on the line comes before what she writes. Her check of a reply is the owner's.
+      if (
+        (slot.state === "writing" && sessionAuthState(call.voiceSessionId) !== "owner_locked") ||
+        (isOwnCheck(slot.task) && isPrivateConversation(call.voiceSessionId))
+      ) {
         await makeWayForCall();
         // If they hung up meanwhile, this was their last request on that call.
         if (hungUpCalls.has(call.providerSessionId)) isLastWords = true;
       }
+      await (isLastWords
+        ? handleLastWords({ ...call, afterHangUp: true })
+        : actOnFunctionCall(call, assertOpenAiCall(call)));
+    } finally {
+      requestsOnCalls -= 1;
+      drainSoon();
     }
-    return isLastWords
-      ? handleLastWords({ ...call, afterHangUp: true })
-      : actOnFunctionCall(call, assertOpenAiCall(call));
   };
 
   /** Requests of callers that are not saved yet, some until a goodbye is over. A stop waits for them. */
@@ -15888,6 +16019,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     canHoldWorkerResults: canPeekContext,
     readUpload: (sessionId: string, id: string) =>
       service.attachments.submitted(sessionId, id, true),
+    codingJobEnded: (sessionId: string) => jobAlerts.changed(sessionId),
     /** A worker finished, was corrected or lost access to what it read. */
     workerResultsChanged(sessionId: string) {
       // A call that is still starting holds it and says it once she can be told.
@@ -15910,6 +16042,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     async close() {
       closing = true;
       jobAlerts.close();
+      ownPosts.close();
       clearTimeout(cutShortTimer);
       episodeRefinerAbort.abort();
       await Promise.allSettled(pendingEpisodeRefines.keys());

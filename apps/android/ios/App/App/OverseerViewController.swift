@@ -149,7 +149,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "previewHistoryDeletion", "retryHistoryDeletion", "getOperatorModel", "setOperatorModel",
     "getSessionPlan", "replaceSessionPlan", "patchSessionPlanItem",
     "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings", "previewVoice",
-    "getStandingInstructions", "changeStandingInstruction",
+    "getOwnWriting", "putOwnWriting", "getStandingInstructions", "changeStandingInstruction",
     "getWorkerProfiles", "putWorkerProfiles",
     "getPhoneLineSettings", "putPhoneLineSettings", "getReminders",
     "ackReminderItem", "resumeReminder", "createOpenAiCall", "endOpenAiCall",
@@ -361,6 +361,8 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func previewVoice(_ call: CAPPluginCall) { execute(call) }
   @objc func getWorkerProfiles(_ call: CAPPluginCall) { execute(call) }
   @objc func putWorkerProfiles(_ call: CAPPluginCall) { execute(call) }
+  @objc func getOwnWriting(_ call: CAPPluginCall) { execute(call) }
+  @objc func putOwnWriting(_ call: CAPPluginCall) { execute(call) }
   @objc func getStandingInstructions(_ call: CAPPluginCall) { execute(call) }
   @objc func changeStandingInstruction(_ call: CAPPluginCall) { execute(call) }
   @objc func getPhoneLineSettings(_ call: CAPPluginCall) { execute(call) }

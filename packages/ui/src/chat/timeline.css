@@ -1655,11 +1655,11 @@ summary.chat-agent-heading::-webkit-details-marker {
   outline: 2px solid var(--t3-focus);
   outline-offset: 2px;
 }
-.chat-preferences input[type="checkbox"]:disabled {
+.chat-preferences input[type="checkbox"]:is(:disabled, [aria-disabled="true"]) {
   opacity: 0.45;
   cursor: not-allowed;
 }
-.chat-preferences label:has(input:disabled) {
+.chat-preferences label:has(input:is(:disabled, [aria-disabled="true"])) {
   color: var(--t3-foreground-muted);
   cursor: not-allowed;
 }
