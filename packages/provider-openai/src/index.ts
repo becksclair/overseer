@@ -80,6 +80,7 @@ import {
   openAiPrompts,
   type DesktopHostLabelInput,
   type OpenAiLivePrompts,
+  type OpenWorkLine,
 } from "./prompts/index.ts";
 import type { DesktopPhrase } from "./desktop-phrases.ts";
 export type { DesktopPhrase } from "./desktop-phrases.ts";
@@ -662,6 +663,8 @@ export type LiveGatewayOptions = {
   activeTask?: (voiceSessionId: string) => string | undefined;
   /** How it stands with that work, as far as the operator has said. */
   activeWork?: (voiceSessionId: string) => ActiveWork | undefined;
+  /** All that the owner asked for and that is not over for them. Undefined if that is not known. */
+  openWork?: (voiceSessionId: string) => readonly OpenWork[] | undefined;
   /** The request that could not start, awaiting consent or held for a later attempt. */
   waitingTask?: (voiceSessionId: string) => WaitingTask | undefined;
   /** She talked past the offer `offerId`, so her later turns no longer answer it. */
@@ -930,6 +933,15 @@ export type ActiveWork = {
   waitsFor?: "answer" | "approval";
   sources: Sources;
 };
+export type { OpenWorkState } from "./prompts/index.ts";
+/** One thing the owner asked for. `sources` are those of all its words. */
+export type OpenWork = Omit<OpenWorkLine, "seconds" | "step"> & {
+  at?: number;
+  step?: ActiveWork["step"];
+  sources: Sources;
+};
+/** What a held-back handoff is told. How things stand is looked up when it is sent, and sent once. */
+type HeldNote = { text: string; saysState?: boolean };
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
 const lastQuestion = (text = "") =>
@@ -1237,11 +1249,11 @@ type ActiveCall = {
   /** User turns already acted on, so a late delegation does not act on them again. */
   claimed: WeakSet<DialogueTurn>;
   /** Claimed user turns that were held back, with what their delegation was told. */
-  heldBack: WeakMap<DialogueTurn, string>;
+  heldBack: WeakMap<DialogueTurn, string | HeldNote>;
   /** What held-back delegations must still be told, once the sideband is back. */
   untold: Array<{
     delegationId: string;
-    note: string;
+    note: string | HeldNote;
     kind: "conclude" | "commentary";
     analysis?: boolean;
     scene?: boolean;
@@ -5419,9 +5431,61 @@ export class OpenAiLiveGateway {
   }
 
   /** What a handoff that needs no work comes back with. */
-  private answerYourself({ locale }: ActiveCall, turn: DialogueTurn) {
+  private answerYourself({ locale }: ActiveCall, turn: DialogueTurn): HeldNote {
     const { knownPlans, notWork } = openAiPrompts(locale);
-    return turn.knownPlans ? knownPlans : notWork;
+    return turn.knownPlans ? { text: knownPlans } : { text: notWork, saysState: true };
+  }
+
+  /**
+   * How all stands that the owner asked for, for an answer that she gives herself. `room` is what
+   * one append still holds. What does not fit is counted.
+   */
+  private openWorkNote(
+    call: ActiveCall,
+    room: number,
+  ): { text: string; sources: Sources } | undefined {
+    if (!this.opts.openWork || !this.isOwnersCall(call)) return;
+    const { openWork, openWorkUnknown, cutShort } = openAiPrompts(call.locale);
+    let open: readonly OpenWork[] | undefined;
+    try {
+      open = this.opts.openWork(call.voiceSessionId);
+    } catch (error) {
+      this.opts.onError?.(error);
+    }
+    if (!open) return { text: openWorkUnknown, sources: [] };
+    const works: OpenWork[] = [
+      ...call.unheard.awaited().map(({ request, about, sources, sentAt, unread }): OpenWork => {
+        const isNamed = request !== undefined || sources === "kept-out";
+        return {
+          what: isNamed ? request : about,
+          sources: isNamed ? [] : asCarried(sources),
+          // Live has not taken all of it.
+          state: unread?.size ? "arriving" : "unheard",
+          at: unread?.size ? undefined : sentAt,
+        };
+      }),
+      ...open,
+    ];
+    const write = (limit: number, count = works.length) =>
+      openWork(
+        works.slice(0, count).map(({ what, at, step, question, by, state }) => ({
+          by,
+          state,
+          what: what && clip(what, limit, cutShort),
+          question: question && clip(question, limit, cutShort),
+          seconds: at === undefined ? undefined : secondsSince(at),
+          step: step && {
+            text: clip(step.text, limit, cutShort),
+            seconds: secondsSince(step.at),
+          },
+        })),
+        works.length - count,
+      );
+    let count = works.length;
+    let text = write(250);
+    if (byteLength(text) > room) text = write(80);
+    while (byteLength(text) > room && count > 1) text = write(80, (count -= 1));
+    return { text, sources: joinSources(works.slice(0, count).map(({ sources }) => sources)) };
   }
 
   private async judgeOnce(call: ActiveCall, turn: DialogueTurn, input: TurnIntentRequest) {
@@ -6256,12 +6320,13 @@ export class OpenAiLiveGateway {
                 ? "interrupted"
                 : "completed",
         });
+      const held = call.heldBack.get(turn);
       this.diagnose(call, "turn.routed", {
         startMs: turn.startMs,
         // Analysis Mode reads what is noted from now on.
         ...(!this.isForgotten(call, turn) && { text: turn.text }),
         acted: call.claimed.has(turn),
-        heldBack: call.heldBack.get(turn),
+        heldBack: typeof held === "object" ? held.text : held,
         screen: !!turn.visual,
         phrase: turn.desktopPhrase?.kind,
         handedOff: delegationId !== undefined,
@@ -6453,15 +6518,11 @@ export class OpenAiLiveGateway {
         if (delegationId)
           this.recordRoute(request.turn, intent === "offer" ? "NOT_ASKED" : "NOT_WORK", "withheld");
         else this.recordRoute(request.turn, "no_handoff", "conversation");
-        if (delegationId)
-          for (const id of [delegationId, ...folded])
-            this.tell(
-              call,
-              id,
-              intent === "offer"
-                ? openAiPrompts(call.locale).notAsked
-                : this.answerYourself(call, request.turn),
-            );
+        const note =
+          intent === "offer"
+            ? openAiPrompts(call.locale).notAsked
+            : this.answerYourself(call, request.turn);
+        if (delegationId) for (const id of [delegationId, ...folded]) this.tell(call, id, note);
         return;
       }
       if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
@@ -9672,15 +9733,22 @@ export class OpenAiLiveGateway {
   private tell(
     call: ActiveCall,
     delegationId: string,
-    note: string,
+    note: string | HeldNote,
     kind: "conclude" | "commentary" = "conclude",
     analysis = call.analysis === true,
     scene = false,
     isNews = false,
   ): void {
-    if (!this.append(call, kind, delegationId, note, [], scene, analysis))
+    const held = typeof note === "string" ? { text: note } : note;
+    const state =
+      held.saysState && this.openWorkNote(call, MAX_APPEND_CHARS - byteLength(held.text) - 1);
+    const text = state ? `${held.text}\n${state.text}` : held.text;
+    if (!this.append(call, kind, delegationId, text, state ? state.sources : [], scene, analysis))
       call.untold.push({ delegationId, note, kind, analysis, scene, isNews });
-    else if (isNews) this.followNews(call, note);
+    else {
+      held.saysState = false;
+      if (isNews) this.followNews(call, text);
+    }
   }
 
   /**

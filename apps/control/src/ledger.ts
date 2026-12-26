@@ -5851,6 +5851,26 @@ export class Ledger {
       .map((row) => this.mapDelegation(row));
   }
 
+  /**
+   * The spoken requests of a session that have ended and whose outcome no call has been given yet,
+   * oldest first. What is left of an earlier run of the daemon is told as a late outcome instead.
+   */
+  untoldEndings(sessionId: string): Pick<TaskDispatch, "taskId" | "instruction" | "completedAt">[] {
+    return this.database
+      .query<{ command_id: string }, [string]>(
+        `SELECT command_id FROM delegations d
+         WHERE session_id = ? AND callback_state IN ('eligible', 'sending')
+           AND NOT EXISTS (
+             SELECT 1 FROM late_outcome_candidates c
+             WHERE c.session_id = d.session_id AND c.delegation_id = d.delegation_id
+               AND c.task_id = d.task_id
+           )
+         ORDER BY updated_at`,
+      )
+      .all(sessionId)
+      .flatMap(({ command_id: commandId }) => this.taskDispatch(commandId) ?? []);
+  }
+
   issueCoordinatorWorkerTask(input: unknown): CoordinatorWorkerTaskIssueResult {
     const issue = coordinatorWorkerTaskIssueSchema.parse(input);
     return this.transaction(() => {

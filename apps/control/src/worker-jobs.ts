@@ -44,6 +44,20 @@ export function addCodingSendTask(database: Database): void {
   if (!marked) database.exec("ALTER TABLE coding_worker_jobs ADD COLUMN send_task TEXT");
 }
 
+/** The coding jobs of a session that have not been stopped, oldest first. */
+export function openCodingJobs(database: Database, sessionId: string, generation: number) {
+  return database
+    .query<
+      { project: string; state: "launching" | "open" | "cancelling"; createdAt: number },
+      [string, number]
+    >(
+      `SELECT project_id AS project, state, created_at AS createdAt FROM coding_worker_jobs
+       WHERE session_id = ? AND thread_generation = ? AND state IN ('launching', 'open', 'cancelling')
+       ORDER BY created_at`,
+    )
+    .all(sessionId, generation);
+}
+
 type PendingSend = { job_id: string; session_id: string; thread_id: string | null };
 
 /**

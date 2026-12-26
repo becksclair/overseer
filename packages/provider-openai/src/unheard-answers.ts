@@ -43,6 +43,8 @@ export type UnheardAnswer = {
   /** Whether a question still waits for its answer, which can be given on a card as well. */
   isPending?: (() => boolean) | undefined;
   result?: KeptResult;
+  /** When it was sent to her, unless that was on an earlier connection that left no more of it. */
+  sentAt?: number;
   /** Where Live put it on the session clock. Without that it has not reached her yet. */
   atMs?: number;
   /** How many turns have ended since then. Endless once she may have told it out of sight. */
@@ -172,6 +174,7 @@ export class UnheardAnswers {
   #heard: Utterance[] = [];
 
   sent(id: string, answer: UnheardAnswer): void {
+    answer.sentAt ??= Date.now();
     this.#answers.set(id, answer);
     report(answer, answer.isPassing ? ["settled"] : undefined);
   }
@@ -238,6 +241,13 @@ export class UnheardAnswers {
   unreminded(visible: number): UnheardAnswer[] {
     return [...this.#answers.values()].filter(
       (answer) => (answer.turns ?? 0) > visible && !isReminded(answer),
+    );
+  }
+
+  /** What, as far as is known, somebody still waits to hear, oldest first. */
+  awaited(): UnheardAnswer[] {
+    return [...this.#answers.values()].filter(
+      (answer) => !answer.isPassing && !answer.isLikelyTold && !isAnswered(answer),
     );
   }
 

@@ -832,6 +832,11 @@ export class BrainSubagentCoordinator {
     return [...agentIds].some((id) => this.#live.get(id)?.activeRun) ? new Set() : agentIds;
   }
 
+  /** Whether a worker has an approval card out that the owner has not answered. */
+  isAwaitingApproval(agentId: string): boolean {
+    return Boolean(this.#live.get(agentId)?.awaitingApproval);
+  }
+
   /** The request does something else first, or is over. Returns whether it had waited for any. */
   goesOn(taskId: string): boolean {
     return this.#awaited.delete(taskId);

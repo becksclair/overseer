@@ -16,6 +16,8 @@ export type {
   FileChangeCounts,
   FunctionOutputPrompts,
   OpenAiLivePrompts,
+  OpenWorkLine,
+  OpenWorkState,
   WaitingStatus,
   WorkState,
 } from "./en.ts";

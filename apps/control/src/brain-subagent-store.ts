@@ -471,6 +471,24 @@ export class BrainSubagentStore {
       .map(mapSubagent);
   }
 
+  /** The workers that are at work, oldest first, and since when each has been at its last job. */
+  atWork(
+    voiceSessionId: string,
+    threadGeneration: number,
+  ): { agentId: string; taskName: string; since: string }[] {
+    return this.#ready()
+      .query<{ agentId: string; taskName: string; since: string }, [string, number]>(
+        `SELECT agent_id AS agentId, task_name AS taskName, coalesce(
+           (SELECT max(created_at) FROM brain_subagent_events event
+            WHERE event.agent_id = brain_subagents.agent_id AND event_type IN ('spawn', 'input')),
+           created_at) AS since
+         FROM brain_subagents
+         WHERE voice_session_id = ? AND thread_generation = ? AND status = 'running'
+         ORDER BY since`,
+      )
+      .all(voiceSessionId, threadGeneration);
+  }
+
   updateStatus(
     agentId: string,
     status: BrainSubagentStatus,

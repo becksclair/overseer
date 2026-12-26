@@ -6920,6 +6920,9 @@ describe("queueing work while T3 is down", () => {
         instruction: "Fix the failing build",
         offerId: expect.any(String),
       });
+      expect(voice.runtime.openWork("voice-1")).toEqual([
+        { what: "Fix the failing build", state: "offered", sources: [] },
+      ]);
       expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed"]);
       expect(voice.operator.actions).toEqual([]);
     } finally {

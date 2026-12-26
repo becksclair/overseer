@@ -8576,6 +8576,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (card) => card.taskId === taskId && card.kind !== "question" && card.kind !== "approval",
       )?.card;
     },
+    /** The tasks of the cards and questions that wait for the owner in a session. */
+    waitingCards: (sessionId: string) =>
+      openCards(sessionId).map(({ taskId, kind }) => ({
+        taskId,
+        waitsFor: kind === "question" ? ("answer" as const) : ("approval" as const),
+      })),
     ownerCardNews: (sessionId: string, threadGeneration: number) =>
       pluginApprovals.news(sessionId, threadGeneration),
     /** What the owner had approved for a task whose work was cut off is told with its outcome. */
