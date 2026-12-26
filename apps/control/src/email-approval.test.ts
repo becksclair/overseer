@@ -1427,7 +1427,11 @@ const OUTCOMES = [
   "unreadable",
   "unknown",
 ] as const;
-const TWICE = { en: "it could happen twice", "es-ES": "podría hacerse dos veces" };
+/** What could repeat something whose outcome is unknown, and what cannot. */
+const REPEATS = {
+  en: /Only a new card could send it (?:twice|again), not another tap on this\./u,
+  "es-ES": /Solo otra tarjeta podría enviarlo (?:dos veces|otra vez), no otro toque en esta\./u,
+};
 const EARLIER = { en: "approved an earlier card", "es-ES": "aprobó antes otra tarjeta" };
 
 for (const locale of ["en", "es-ES"] as const) {
@@ -1497,7 +1501,7 @@ for (const locale of ["en", "es-ES"] as const) {
             expect(long).toContain('…"');
             // She is asked to speak of what could be done, so she has to know that as well.
             const isUnsure = state === "unknown" || state === "unreadable";
-            expect(long.includes(TWICE[locale])).toBe(isUnsure);
+            expect(REPEATS[locale].test(long)).toBe(isUnsure);
             // Whatever became of this one, it says what the owner had approved before.
             expect(long.includes(EARLIER[locale])).toBe(earlier !== undefined);
             // A plugin's name is what gives way before a shorter name of the owner's people.

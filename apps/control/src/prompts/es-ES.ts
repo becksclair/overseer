@@ -131,10 +131,10 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         ? ` Ya aprobó antes otra tarjeta para lo mismo, y ${became}${canBeRepeat(change) ? ", así que esta puede ser una repetición" : ""}.`
         : "";
       const say = toSay
-        ? `${toSay === "new card" ? " Después ha salido otra tarjeta, aún sin responder." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, ahora le sirve saberlo, con lo que se podría hacer, en tus propias palabras.`
+        ? `${toSay === "new card" ? " Ahora hay otra tarjeta, sin responder." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, ahora le sirve saberlo, con lo que se podría hacer, en tus propias palabras.`
         : "";
       const rest = (more: string) => say || `${unseen} ${more}`;
-      const twice = " No se vuelve a intentar solo: podría hacerse dos veces.";
+      const repeats = ` Solo otra tarjeta podría ${sendsMessage ? "enviarlo" : "hacerlo"} ${canBeRepeat(change) ? "otra vez" : "dos veces"}, no otro toque en esta.`;
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
@@ -149,7 +149,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           return `Lo ha aprobado y el plugin ha respondido con un error: ${subject}.${before}${rest("Lo que dijo el plugin está en el resultado de la tarea.")}`;
         case "unreadable":
         case "unknown":
-          return `No se sabe si ${sendsMessage ? "se ha enviado" : "se ha hecho"}, aunque lo había aprobado: ${subject}. ${state === "unknown" ? "No llegó respuesta del plugin." : "La respuesta del plugin es ilegible."}${before}${twice}${say || unseen}`;
+          return `No se sabe si ${sendsMessage ? "se ha enviado" : "se ha hecho"}, aunque lo había aprobado: ${subject}. ${state === "unknown" ? "No llegó respuesta del plugin." : "La respuesta del plugin es ilegible."}${before}${repeats}${say || unseen}`;
         case "declined":
           return `Ha rechazado la tarjeta con ${subject}. ${nothing}.${before}`;
         case "unanswered":

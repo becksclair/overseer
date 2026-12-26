@@ -991,9 +991,7 @@ describe("sending work back to the operator", () => {
             note.brief.startsWith("You have not seen what the message"),
           );
           expect(isUnseen).toBe(isKeptOut);
-          expect(toSay!()).toMatch(
-            /^Nothing was sent through this card.*new card.*not answered yet/u,
-          );
+          expect(toSay!()).toMatch(/^Nothing was sent through this card.*new card.*unanswered/u);
           let again = await card();
           while (again.approvalId === shown.approvalId) again = await card();
           approve(again);

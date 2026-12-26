@@ -350,12 +350,13 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         ? ` They approved an earlier card for the same, and ${became}${canBeRepeat(change) ? ", so this one can be a repeat" : ""}.`
         : "";
       const say = toSay
-        ? `${toSay === "new card" ? " A new card is up, not answered yet." : " No card waits for them now."} Unless they heard it from you, it is of use to them now, with what could be done, in your own words.`
+        ? `${toSay === "new card" ? " A new card is up, unanswered." : " No card waits for them now."} Unless they heard it from you, it is of use to them now, with what could be done, in your own words.`
         : "";
       // What she is to say comes after the same note without it, which has all of this.
       const rest = (more: string) => say || `${unseen} ${more}`;
-      // She needs this one again there, since she then speaks of what could be done.
-      const twice = " It is not tried again by itself: it could happen twice.";
+      // She may remember only this note, so it says for itself what can and cannot repeat it. The
+      // one that she is to say has it as well, since she then speaks of what could be done.
+      const repeats = ` Only a new card could ${sendsMessage ? "send" : "do"} it ${canBeRepeat(change) ? "again" : "twice"}, not another tap on this.`;
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
@@ -370,7 +371,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           return `The owner approved it and the plugin answered with an error: ${subject}.${before}${rest("What the plugin said is in the task's result.")}`;
         case "unreadable":
         case "unknown":
-          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."}${before}${twice}${say || unseen}`;
+          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."}${before}${repeats}${say || unseen}`;
         case "declined":
           return `The owner declined the card with ${subject}. ${nothing}.${before}`;
         case "unanswered":
