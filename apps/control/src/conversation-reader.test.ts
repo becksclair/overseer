@@ -949,6 +949,16 @@ test("a scene follows its message when part of a leg is withheld or the leg is d
     });
     return { eventId, id };
   };
+  const reportId = crypto.randomUUID();
+  const report = append(ledger, sessionId, {
+    type: "AssistantTurnFinal",
+    source: "system",
+    payload: {
+      turnId: crypto.randomUUID(),
+      displayed: true,
+      text: `Caller said [[apparition:${reportId}]]`,
+    },
+  });
   const shared = reply(crypto.randomUUID());
   const hidden = reply(crypto.randomUUID());
   recordSources(ledger.database, sessionId, shared.eventId, []);
@@ -957,6 +967,7 @@ test("a scene follows its message when part of a leg is withheld or the leg is d
   const conversation = conversationReader(ledger);
   const sees = ({ eventId, id }: typeof shared, who = PHONE_READER) =>
     conversation.showsScene(who, sessionId, eventId, id);
+  expect(sees({ eventId: report.eventId, id: reportId }, DESKTOP)).toBe(false);
   expect(sees(shared)).toBe(true);
   expect(sees(hidden)).toBe(false);
   expect(sees({ ...shared, id: hidden.id })).toBe(false);

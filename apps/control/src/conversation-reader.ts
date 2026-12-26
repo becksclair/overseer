@@ -845,7 +845,7 @@ export class ConversationReader {
       let text: string | undefined;
       switch (event.type) {
         case "AssistantTurnFinal":
-          if (event.payload.displayed && event.source !== "system") return false;
+          if (event.payload.displayed) return false;
           text = event.payload.text;
           break;
         case "TaskDisplay":
