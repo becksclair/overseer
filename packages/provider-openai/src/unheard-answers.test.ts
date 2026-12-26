@@ -3332,6 +3332,10 @@ describe("only a turn that says it settles an answer", () => {
   });
 });
 
+/** What she reads of a change ahead of a note. */
+const ahead = (texts: readonly string[]) =>
+  texts.filter((text) => text.includes("was written before this"));
+
 describe("what may no longer hold", () => {
   const BYE = "That's all I need. Bye!";
   const WAITING = "The message to Nora is waiting for your approval on the card.";
@@ -3419,6 +3423,54 @@ describe("what may no longer hold", () => {
     await exchange(c, 4, "I see.");
     expect(c.notes()).toHaveLength(1);
     expect(older(c.notes())).toHaveLength(1);
+  });
+
+  describe("because a card has changed since it was written", () => {
+    const APPROVED = "An approval card has changed since then: the owner approved it.";
+
+    test("is with the judge, and she reads it ahead of the note", async () => {
+      let change: string | undefined;
+      const c = await call(() => "awaited");
+      await c.result(WAITING, 1_000, { changedSince: () => change });
+      await exchange(c, 4, "I see.");
+      expect(c.asked.at(-1)!.results).toEqual([{ text: WAITING, cameAfterHerLastWords: true }]);
+      expect(ahead(c.contents("thinking"))).toEqual([]);
+
+      change = APPROVED;
+      await exchange(c, 8, "And now?");
+      expect(c.asked.at(-1)!.results).toMatchObject([{ text: WAITING, changedSince: APPROVED }]);
+      const said = c.contents("thinking");
+      expect(said.at(-2)).toBe(
+        `The result that follows was written before this: ${APPROVED} Where it says otherwise, this is what holds.`,
+      );
+      expect(said.at(-1)).toBe(c.notes().at(-1)!);
+    });
+
+    test("is said once of a result in several parts", async () => {
+      const c = await call(() => "awaited");
+      await c.result(`${TULIPS}\n\n${WAITING}`, 1_000, { changedSince: () => APPROVED });
+      await c.result(ROSES, 2_000);
+      await exchange(c, 4, "I see.");
+      const said = c.contents("thinking");
+      expect(ahead(said)).toHaveLength(1);
+      const at = (words: string) =>
+        said.findLastIndex((text) => text.includes(words) && text.includes("have not heard"));
+      expect([TULIPS, WAITING, ROSES].map(at)).toEqual([0, 1, 2].map((n) => at(TULIPS) + n));
+      expect(said.indexOf(ahead(said)[0]!)).toBe(at(TULIPS) - 1);
+    });
+
+    test("is kept from a caller who is not the owner", async () => {
+      const c = await call(() => "awaited", {
+        channel: "phone_call",
+        isExternalPhoneSession: () => true,
+      });
+      c.owner(0, 900, "I would like ");
+      await c.result(WAITING, 500, { changedSince: () => APPROVED });
+      c.owner(1_000, 1_900, "to know more.");
+      await turnEnds();
+      expect(c.contents("thinking").join()).toContain("while they were still talking");
+      expect(c.contents("thinking").join()).not.toContain(APPROVED);
+    });
   });
 
   test("a card fact counts also once others have taken its place", async () => {
@@ -4431,6 +4483,31 @@ describe("which turn settles a result", () => {
     expect(replaced).toMatchObject({
       verdicts: ["told", "awaited"],
       settledIn: [undefined, undefined],
+    });
+  });
+
+  describe("or what has changed since it was written", () => {
+    const results = [
+      { text: "The card waits.", changedSince: "The owner approved it." },
+      { text: ROSES },
+    ];
+    const overtaken = (replaced: number, input: Partial<Asked> = {}) =>
+      settled({ result_1: { replaced, none: 1 - replaced } }, { results, ...input });
+
+    test("settles it if the judge is sure, also if no turn is new to it", async () => {
+      const last = { results: results.slice(0, 1), unread: [[]] };
+      const judged = await overtaken(0.9, last);
+      expect(judged.choices("result_1")).toEqual(["none", "replaced"]);
+      expect(judged.messages).toContain("The owner approved it.");
+      expect(judged).toMatchObject({ verdicts: ["told"], settledIn: [undefined] });
+      expect(await overtaken(0.9)).toMatchObject({ verdicts: ["told", "awaited"] });
+    });
+
+    test("leaves it open otherwise", async () => {
+      expect(await overtaken(0.7)).toMatchObject({ verdicts: ["awaited", "awaited"] });
+      // Only that a later result corrects it can make it likely.
+      const plain = { results: results.map(({ text }) => ({ text })) };
+      expect(await overtaken(0.7, plain)).toMatchObject({ verdicts: ["likely_told", "awaited"] });
     });
   });
 

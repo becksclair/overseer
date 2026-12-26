@@ -141,6 +141,20 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier" | "messag
   isUntracked?: true;
 };
 
+/** What has moved on about the cards that were open when a text was written. */
+export type CardsChanged = {
+  /** How each of them stands now, the latest change last. */
+  now: readonly (OwnerCard["state"] | PluginApprovalOutcome)[];
+  /** Another one that was up then, and one that came later, still waits for the owner. */
+  waits: { sameOne: boolean; newOne: boolean };
+};
+
+/** One that is over without an approval. Nothing else needs to know of it any more. */
+type ClosedCard = Pick<OwnerCard, "threadGeneration" | "since"> & {
+  state: PluginApprovalOutcome;
+  upAt: number;
+};
+
 /** Whether the owner approved something that did not come about, or may not have. */
 export const cameToNothing = (
   state: PluginApprovalChange["state"] | OwnerCard["state"],
@@ -424,6 +438,9 @@ function describeAction(
 export class PluginApprovals {
   readonly #pending = new Map<string, Pending>();
   readonly #cards = new Map<string, OwnerCard[]>();
+  readonly #closed = new Map<string, ClosedCard[]>();
+  /** When a card that was approved since went up. After a restart that is not known. */
+  readonly #upAt = new WeakMap<OwnerCard, number>();
   /** The time of the last approval. No two have the same, so it is known which came first. */
   #approvedAt = 0;
   readonly #store: ApprovedCardStore;
@@ -636,6 +653,34 @@ export class PluginApprovals {
       if (since > writtenAt) return true;
       return state !== "done" && !(told?.state === state && told.at <= writtenAt);
     });
+  }
+
+  /** What a text of this conversation cannot say of the cards that were open when it was written. */
+  changedSince(
+    sessionId: string,
+    threadGeneration: number,
+    writtenAt: number,
+  ): CardsChanged | undefined {
+    const cards = this.cards(sessionId, threadGeneration);
+    const waiting = cards.filter(({ state }) => state === "waiting");
+    const closed = (this.#closed.get(sessionId) ?? []).filter(
+      (card) => card.threadGeneration === threadGeneration && card.upAt <= writtenAt,
+    );
+    const answered = cards.filter(
+      (card) => card.state !== "waiting" && (this.#upAt.get(card) ?? 0) <= writtenAt,
+    );
+    const now = [...closed, ...answered]
+      .filter(({ since }) => since > writtenAt)
+      .toSorted((one, other) => one.since - other.since)
+      .map(({ state }) => state);
+    if (!now.length) return;
+    return {
+      now,
+      waits: {
+        sameOne: waiting.some(({ since }) => since <= writtenAt),
+        newOne: waiting.some(({ since }) => since > writtenAt),
+      },
+    };
   }
 
   /**
@@ -966,13 +1011,21 @@ export class PluginApprovals {
             this.#approvedAt = Math.max(now, this.#approvedAt + 1);
             // Without an outcome to wait for, the operator makes the call itself and sees it.
             const isOwn = !callOutcome;
+            this.#upAt.set(shown, since);
             Object.assign(shown, { state: result, at: this.#approvedAt, since: now });
             if (isOwn) shown.isOwnTool = true;
             if (isOwn && !ownOutcome) shown.isUntracked = true;
             if (isOwn && !shown.cutOff) shown.told = { state: result, at: now };
             // Before the call can start, so that a stop from here on cannot lose it.
             this.#save(shown, "add");
-          } else this.#cards.set(session, [...others]);
+          } else {
+            this.#cards.set(session, [...others]);
+            const closed = (this.#closed.get(session) ?? []).filter(
+              (card) => card.threadGeneration === threadGeneration,
+            );
+            const last = { threadGeneration, state: result, since: Date.now(), upAt: since };
+            this.#closed.set(session, [...closed, last]);
+          }
           resolve(result);
           if (this.#shutdown.signal.aborted) return;
           refresh();

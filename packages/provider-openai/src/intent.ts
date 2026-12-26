@@ -1924,6 +1924,8 @@ export type HeardResult = {
   cameAfterHerLastWords?: true;
   /** What she had said when she gave a part of it. */
   toldInPart?: readonly string[];
+  /** What has happened since it was written and it does not know of. */
+  changedSince?: string;
 };
 
 export type HeardJudge = (
@@ -2011,10 +2013,13 @@ const ONLY_PROMISED = {
   description:
     "None of these turns. In one of them the assistant only said that she will do it, is doing it or is looking for it, and the result says that it is done or what came of it",
 };
-const REPLACED = {
-  value: "replaced",
-  description: "None of these turns, but a result further down the list corrects this one",
-};
+const CORRECTED = "a result further down the list corrects this one";
+const OVERTAKEN =
+  "`changedSince` shows that what it says no longer holds, and it says nothing else that the user still has to hear";
+const replacedBy = (reasons: readonly string[]) =>
+  reasons.length
+    ? [{ value: "replaced", description: `None of these turns, but ${reasons.join(", or ")}` }]
+    : [];
 const MISSED_CHOICES = [
   {
     value: "missed",
@@ -2140,8 +2145,8 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
     });
     const requests = results.map((_, index) => input.requests?.[index] ?? []);
     const questions = [
-      ...results.flatMap((_, index) => [
-        ...(unread[index]!.length
+      ...results.flatMap(({ changedSince }, index) => [
+        ...(unread[index]!.length || changedSince
           ? [
               {
                 name: `result_${index + 1}`,
@@ -2155,7 +2160,10 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
                     value,
                     description: `The ${role} said: ${quoted}`,
                   })),
-                  ...(index < results.length - 1 ? [REPLACED] : []),
+                  ...replacedBy([
+                    ...(index < results.length - 1 ? [CORRECTED] : []),
+                    ...(changedSince ? [OVERTAKEN] : []),
+                  ]),
                 ],
               },
             ]
@@ -2245,7 +2253,9 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
         // settled, these words say nothing of a result that they may not even know of.
         const isGoodbye = ({ turn }: { turn: number }) =>
           isLeaving && !isTold && turn === dialogue.length - 1;
-        const leansTo = closed - shareOf(inTurns.filter(isGoodbye));
+        // If it is not sure that it was overtaken, she reads it with what has changed since.
+        const perhapsOvertaken = result.changedSince ? replaced : 0;
+        const leansTo = closed - perhapsOvertaken - shareOf(inTurns.filter(isGoodbye));
         const isAnswered = settled !== undefined || !unread[index]!.length;
         const isMissed = missed !== undefined && missed >= 0.5;
         let verdict: HeardVerdict | undefined;

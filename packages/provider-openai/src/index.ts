@@ -4677,7 +4677,8 @@ export class OpenAiLiveGateway {
     hasRead = ({ isNoted, isKnown }: UnheardAnswer) => isNoted === true || isKnown?.() === true,
   ): UnheardAnswer[] {
     const prompts = openAiPrompts(call.locale);
-    const { shortened, forRequest, forTask, fromOutside, saidOtherwise } = prompts.functionOutput;
+    const { shortened, forRequest, forTask, fromOutside, saidOtherwise, overtaken } =
+      prompts.functionOutput;
     const about = (answer: UnheardAnswer, isRestOfIt: boolean) => {
       const { task, about: text } = answer;
       const isShort = hasRead(answer) && text.length > REMINDER_CHARS;
@@ -4702,7 +4703,16 @@ export class OpenAiLiveGateway {
     }
     const sent: UnheardAnswer[] = [];
     for (const [index, { answer, text }] of notes.entries()) {
-      const { sources, id } = answer;
+      const { sources, id, whole = answer } = answer;
+      const before = notes[index - 1]?.answer;
+      const isNext = whole !== (before?.whole ?? before);
+      const note = new Set(ahead);
+      // Only the owner may learn of their cards.
+      const change = isNext && this.isOwnersCall(call) ? answer.changedSince?.() : undefined;
+      if (change) {
+        if (!this.append(call, "thinking", undefined, overtaken(change), [])) return sent;
+        note.add(appendId("thinking", call.appends));
+      }
       const wording = wordingOf(answer);
       // What a worker found is always marked, as it is where she has it first.
       const isMarked = holdsOutsideText(sources) || id !== undefined;
@@ -4710,7 +4720,6 @@ export class OpenAiLiveGateway {
         isMarked ? fromOutside(wording(`<<<facts\n${part}\nfacts>>>`)) : wording(part);
       const plain = isMarked ? text.replace(/>{3,}/gu, ">") : text;
       const parts = splitText(plain, APPEND_TOKENS - byteLength(worded("")));
-      const note = new Set(ahead);
       for (const [at, part] of parts.entries()) {
         const isLast = index === notes.length - 1 && at === parts.length - 1;
         const as = isLast ? kind : "thinking";
@@ -11077,6 +11086,8 @@ export class OpenAiLiveGateway {
      * was refused, and a part while what it rests on stands.
      */
     isPending?: () => boolean;
+    /** What has changed since it was written that it does not know of, if anything has. */
+    changedSince?: (() => string | undefined) | undefined;
     /** Gives what has to come right before it, once nothing holds it back any more. */
     beforeTold?: () => void;
     /**
@@ -11151,6 +11162,7 @@ export class OpenAiLiveGateway {
         request,
         notesToHer,
         isPending: input.isPending,
+        changedSince: input.changedSince,
         isQuestion: output.status === "question",
         unread: unread.add(last),
         isPassing: !this.opts.judgeHeard || !this.isOwnersCall(call),

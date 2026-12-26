@@ -36,6 +36,7 @@ export type StoredAnswer = Pick<
   | "notesToHer"
   | "isPending"
   | "isKnown"
+  | "changedSince"
   | "onTold"
   | "sentAt"
 > & {
@@ -118,6 +119,8 @@ export type UnheardAnswer = {
   isPending?: (() => boolean) | undefined;
   /** Whether she has all of it among what she knows right now, besides any note about it. */
   isKnown?: (() => boolean) | undefined;
+  /** What has changed since it was written that it does not know of, if anything has. */
+  changedSince?: (() => string | undefined) | undefined;
   /** It asks them something, or is about a question that still waits for its answer. */
   isQuestion?: boolean;
   result?: KeptResult;
@@ -398,9 +401,18 @@ export function forJudge({
   isForHer,
   isFresh,
   toldInPart = [],
+  changedSince,
 }: Pick<
   UnheardAnswer,
-  "about" | "sources" | "request" | "task" | "whole" | "isForHer" | "isFresh" | "toldInPart"
+  | "about"
+  | "sources"
+  | "request"
+  | "task"
+  | "whole"
+  | "isForHer"
+  | "isFresh"
+  | "toldInPart"
+  | "changedSince"
 >): HeardResult | undefined {
   const isPart = Boolean(whole || task);
   const isAfterHer = isFresh ? { cameAfterHerLastWords: true as const } : {};
@@ -408,6 +420,7 @@ export function forJudge({
   const known = { ...isAfterHer, ...(inPart.length && { toldInPart: inPart }) };
   if (sources === "kept-out")
     return request ? { request: shortened(request), text: "(private)", ...known } : undefined;
+  const change = changedSince?.();
   return {
     text: shortened(about),
     ...(isPart && request && { partOfAnswerTo: shortened(request) }),
@@ -415,6 +428,7 @@ export function forJudge({
     ...(task && { helperTask: shortened(task) }),
     ...(isForHer && { isNoteToAssistant: true as const }),
     ...known,
+    ...(change && { changedSince: change }),
   };
 }
 

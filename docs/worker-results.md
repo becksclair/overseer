@@ -150,6 +150,12 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     It then counts from when the answer was written, which can be earlier than when she was given it.
     What a worker brought by itself is followed anew, so its note says it only once something newer
     came. Whether the part still holds is hers to judge.
+  - What has become of the approval cards that were open when a result was written is looked up anew
+    each time (`PluginApprovals.changedSince`), without a name or a word of what they said. The judge
+    sees it beside the result. If it is sure that the result no longer holds and says nothing else
+    that they still have to hear, it closes it. Otherwise the part stays open, and she reads what has
+    changed right ahead of its note. A card that closed without an approval is known only until a
+    restart. Other news that overtakes a result has only the age of the result to show for it.
   - A result that says what she had already told them by herself is given to her silently. If she had
     finished and they had not talked over her, it is closed with that, and no later reading opens it
     again. One in several parts stays open until each part is found told, and one text that answers

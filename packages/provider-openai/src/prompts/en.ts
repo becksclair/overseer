@@ -104,6 +104,8 @@ export type FunctionOutputPrompts = {
   readonly stillOpen: (note: string, isAsked: boolean) => string;
   /** Goes ahead of any of these once she was given something newer. */
   readonly older: (seconds: number) => string;
+  /** Goes ahead of a result that does not know of this yet. */
+  readonly overtaken: (change: string) => string;
   /** Goes ahead of several notes that she is given to say something of. */
   readonly severalOpen: (count: number) => string;
   /** Goes ahead of a result that proves wrong what she had said. */
@@ -751,6 +753,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       `This came a while ago, and you have read it before. It is still open${isAsked ? "" : ", and nothing hurries it"}. ${note}`,
     older: (seconds) =>
       `You were given this ${ago("en", seconds)}. Where something that you were given later says otherwise, the later one holds.`,
+    overtaken: (change) =>
+      `The result that follows was written before this: ${change} Where it says otherwise, this is what holds.`,
     severalOpen: (count) =>
       `The next ${count} notes are on things that they may still be missing. They are for you to choose from, not to read out. What matters now and how you say it is up to you.`,
     saidOtherwise: (said) =>

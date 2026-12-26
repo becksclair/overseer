@@ -35,7 +35,7 @@ const WHICH = "Which courier do you mean?";
 const SESSION = "voice-1";
 
 /** She has answered a question herself, and the operator looks into it all the same. */
-async function call(timing: GatewayOptions["timing"] = {}) {
+async function call(timing: GatewayOptions["timing"] = {}, partialReplyDelayMs = 0) {
   const operator = new FakeOperator();
   const ledger = t3Ledger(":memory:");
   const waiting: ((verdict: "awaited") => void)[] = [];
@@ -62,7 +62,7 @@ async function call(timing: GatewayOptions["timing"] = {}) {
     operators: managerFor(operator),
     openAiRealtime: gateway,
     authenticate: authenticateDesktop,
-    partialReplyDelayMs: 0,
+    partialReplyDelayMs,
     onError: (error) => void errors.push(error),
   });
   // Live can send something before the daemon has taken a new connection up.
@@ -98,6 +98,7 @@ async function call(timing: GatewayOptions["timing"] = {}) {
       .get()!.state;
   return {
     operator,
+    gateway,
     ledger,
     messages,
     desktop,
@@ -105,6 +106,7 @@ async function call(timing: GatewayOptions["timing"] = {}) {
     errors,
     push,
     callback,
+    isRecorded,
     /** She has not told what is with the judge now nor, unless `isOnlyNow`, anything after it. */
     decide(isOnlyNow = false) {
       isDecided = !isOnlyNow;
@@ -196,6 +198,38 @@ test("that a result is older than what came of its card is said right before it,
   const at = (words: string) => given.findIndex((content) => content.includes(words));
   expect(at("before its author knew the latest")).toBeGreaterThanOrEqual(0);
   expect(at("before its author knew the latest")).toBeLessThan(at(RESULT));
+});
+
+test.each([
+  ["a part", 0],
+  ["the whole", 2 ** 30],
+])("%s is asked what it does not know of the cards by when it was written", async (_, delayMs) => {
+  const askedOf: number[] = [];
+  using changed = spyOn(PluginApprovals.prototype, "changedSince").mockImplementation(
+    (_session, _generation, writtenAt) => {
+      askedOf.push(writtenAt);
+      return { now: ["declined"], waits: { sameOne: false, newOne: false } };
+    },
+  );
+  await using c = await call({}, delayMs);
+  const given: (() => string | undefined)[] = [];
+  const give = c.gateway.sendFunctionOutput.bind(c.gateway);
+  c.gateway.sendFunctionOutput = async (input) => {
+    given.push(input.changedSince!);
+    return give(input);
+  };
+  const from = Date.now();
+  operatorReply(c.operator, "reply", RESULT);
+  await until(() => c.isRecorded("AssistantTurnFinal"));
+  const writtenBy = Date.now();
+  await until(() => Date.now() > writtenBy);
+  if (delayMs) operatorFinish(c.operator, "done");
+  await until(() => given.length === 1);
+  // Only once somebody wants to know, since it can change as long as the text is open.
+  expect(changed).not.toHaveBeenCalled();
+  expect(given[0]!()).toContain("the owner said no to it");
+  expect(askedOf[0]).toBeWithin(from, writtenBy + 1);
+  c.decide();
 });
 
 test("what was told before that is not told again", async () => {

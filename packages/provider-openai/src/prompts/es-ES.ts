@@ -428,6 +428,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       `Esto llegó hace un rato y ya lo has leído. Sigue pendiente${isAsked ? "" : " y no corre prisa"}. ${note}`,
     older: (seconds) =>
       `Esto se te dio ${ago("es-ES", seconds)}. Si algo que se te dio después dice otra cosa, vale lo posterior.`,
+    overtaken: (change) =>
+      `El resultado que sigue se escribió antes de esto: ${change} Si dice otra cosa, vale esto.`,
     severalOpen: (count) =>
       `Las próximas ${count} notas son sobre cosas que quizá todavía le falten. Son para que elijas, no para leerlas en voz alta. Qué importa ahora y cómo lo dices es cosa tuya.`,
     saidOtherwise: (said) =>
