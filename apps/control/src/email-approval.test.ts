@@ -783,7 +783,18 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
 
 /** A worker whose email waits on its card, and a way to use the helper tools on it. */
 async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>) {
-  const coordinator = mail.coordinator(async (_id, _prompt, turn, tools) => {
+  const found = `<untrusted_data_${"a".repeat(32)} source="portable-mcp">"Found"`;
+  const read = {
+    role: "toolResult",
+    content: [{ type: "text", text: found }],
+    details: { sourceLabels: [{ kind: "connector", ref: "mail" }] },
+  };
+  const coordinator = mail.coordinator(async (id, _prompt, turn, tools) => {
+    // What it has read, which its results have to say.
+    mail.ledger.subagents.transcripts.commit(`subagent:${id}`, {
+      kind: "message",
+      payload: JSON.stringify({ message: read }),
+    });
     if (turn === 1) await tools!.invoke("codemode", { code: send }, { toolCallId: "send" });
     return "done";
   });
@@ -792,6 +803,7 @@ async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>) {
     (await binding.invoke(name, args, { toolCallId: crypto.randomUUID() })) as {
       kind: string;
       reason?: string;
+      sourceLabels?: unknown;
       data?: { agentId: string; status: string; card?: string };
     };
   const spawned = await call("spawn_agent", {
@@ -810,8 +822,10 @@ test("tidying up does not take away a card that waits for the owner", async () =
   try {
     const refused = await call("close_agent", { target });
     expect(refused.kind).toBe("denied");
-    for (const said of ["Not closed", "the message", "Mara", "withdraw_card"])
+    for (const said of ["Not closed", "the message", "withdraw_card"])
       expect(refused.reason).toContain(said);
+    // The worker chose that name, and a refusal cannot say what it had read.
+    expect(refused.reason).not.toContain("Mara");
     expect(mail.changes.map((change) => change.state)).toEqual(["waiting"]);
 
     mail.answer(card.approvalId, "approve");
@@ -827,6 +841,43 @@ test("tidying up does not take away a card that waits for the owner", async () =
   }
 });
 
+test("a card that takes the place of one taken away is not reported as unsent", async () => {
+  await using mail = await mailbox();
+  const coordinator = mail.coordinator(async (_id, _prompt, turn, tools) => {
+    await tools!.invoke("codemode", { code: send }, { toolCallId: crypto.randomUUID() });
+    // The fake would end the next turn with what an aborted one returns.
+    return turn === 1 ? new Promise<string>(() => {}) : "done";
+  });
+  const binding = coordinator.bind(mail.binding);
+  try {
+    const spawned = (await binding.invoke(
+      "spawn_agent",
+      {
+        agent_type: "plugin",
+        task_name: "Send",
+        message: "Send it",
+        plugins: ["mail"],
+        wait: false,
+      },
+      { toolCallId: "spawn" },
+    )) as { data: { agentId: string } };
+    await mail.card();
+    const changing = binding.invoke(
+      "send_input",
+      { target: spawned.data.agentId, message: "Add dessert", interrupt: true },
+      { toolCallId: "change" },
+    ) as Promise<{ data: { card: string } }>;
+    await until(() => mail.changes.length > 2, "the next card");
+    mail.answer((await mail.card()).approvalId, "approve");
+    const { card } = (await changing).data;
+    expect(mail.state.sent).toEqual(["v1"]);
+    expect(card).toContain("Nothing was sent or done on that earlier card");
+    expect(card).not.toContain("Nothing was sent or done for it");
+  } finally {
+    await coordinator.close();
+  }
+});
+
 test.each([
   ["closing it says so", "close_agent", { withdraw_card: true }],
   ["interrupting it says so", "send_input", { message: "Add dessert", interrupt: true }],
@@ -835,11 +886,40 @@ test.each([
   const { coordinator, call, target, card } = await waitingSender(mail);
   try {
     const result = await call(name, { target, ...args });
-    expect(result.data?.card).toContain("withdrawn");
+    expect(result.data?.card).toContain("before the owner answered");
     expect(result.data?.card).toContain("Mara");
+    // The name came from the worker, so the result says what it had read.
+    expect(result.sourceLabels).toEqual([{ kind: "connector", ref: "mail" }]);
     expect(mail.changes.map((change) => change.state)).toEqual(["waiting", "withdrawn"]);
     expect(() => mail.answer(card.approvalId, "approve")).toThrow("stale");
     expect(mail.state.sent).toEqual([]);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("a call that took the card away and then could not go on still says that it did", async () => {
+  await using mail = await mailbox();
+  const { coordinator, target } = await waitingSender(mail);
+  const stopped = new AbortController();
+  const push = mail.changes.push.bind(mail.changes);
+  // Its own request ends at the moment the card goes.
+  mail.changes.push = (...changes) => {
+    stopped.abort();
+    return push(...changes);
+  };
+  try {
+    const result = (await coordinator
+      .bind(mail.binding)
+      .invoke(
+        "send_input",
+        { target, message: "Add dessert", interrupt: true },
+        { toolCallId: "change", signal: stopped.signal },
+      )) as { kind: string; reason: string };
+    expect(result.kind).toBe("denied");
+    expect(result.reason).toContain("no longer active");
+    expect(result.reason).toContain("was withdrawn before the owner answered");
+    expect(result.reason).not.toContain("Mara");
   } finally {
     await coordinator.close();
   }

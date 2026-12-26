@@ -497,16 +497,13 @@ const forWorker = (authorize: PortableMcpCallAuthorization | undefined) =>
   authorize?.forThisRun?.() ?? authorize;
 
 /** What a worker's unanswered cards ask, for the model that would take them away. */
-const openCards = (live: LiveSubagent | undefined) =>
-  live?.awaitingApproval.size ? [...live.awaitingApproval].map(callAsks).join(" and ") : undefined;
-
-/** For the result of a call that took those cards away. */
-const withdrawnCards = (asked: string | undefined) =>
-  asked
-    ? {
-        card: `The card for ${asked} was withdrawn before the owner answered. Nothing was sent or done for it.`,
-      }
-    : undefined;
+function openCards(live: LiveSubagent | undefined) {
+  if (!live?.awaitingApproval.size) return undefined;
+  const cards = [...live.awaitingApproval];
+  const asks = (isNamed: boolean) => cards.map((card) => callAsks(card, isNamed)).join(" and ");
+  // The worker chose the names. They go only where the result also says what it had read.
+  return { named: asks(true), unnamed: asks(false) };
+}
 
 /** Passes a worker's calls to the turn it works for, and counts the ones waiting for the owner. */
 function authorizeWorker(
@@ -1492,12 +1489,12 @@ export class BrainSubagentCoordinator {
             return this.#phoneCallOnlyDenied(parsed.data.target);
           }
           const live = this.#live.get(parsed.data.target);
-          const asked = openCards(live);
+          const open = openCards(live);
           // Tidying up must not take away what the owner is about to answer.
-          if (asked && !parsed.data.withdraw_card)
+          if (open && !parsed.data.withdraw_card)
             return {
               kind: "denied",
-              reason: `Not closed. Subagent "${record.agentId}" is waiting for the owner to answer the card for ${asked}. Closing it would take the card away, and what it asks would not be done. Leave it open: it goes on by itself once they answer. Only if the owner has called this off, close it with withdraw_card: true.`,
+              reason: `Not closed. Subagent "${record.agentId}" is waiting for the owner to answer the card for ${open.unnamed}. Closing it would take the card away, and what it asks would not be done. Leave it open: it goes on by itself once they answer. Only if the owner has called this off, close it with withdraw_card: true.`,
             };
           if (live) {
             await this.#closeLive(live);
@@ -1509,11 +1506,13 @@ export class BrainSubagentCoordinator {
           return {
             kind: "untrusted",
             source: "portable-mcp",
-            sourceLabels: [],
+            sourceLabels: open ? this.#labels([record]) : [],
             data: {
               agentId: record.agentId,
               status: "closed",
-              ...withdrawnCards(asked),
+              ...(open && {
+                card: `The card for ${open.named} was withdrawn before the owner answered. Nothing was sent or done for it.`,
+              }),
             },
           };
         }
@@ -1974,7 +1973,12 @@ export class BrainSubagentCoordinator {
     await previousLock;
 
     let runPromise: Promise<void>;
-    let asked: string | undefined;
+    let open: ReturnType<typeof openCards>;
+    // It goes on after this call, and may put up a card like the one taken away.
+    const withdrawn = () =>
+      open && {
+        card: `This call took away the card for ${open.named} that was open when it was made, before the owner answered it. Nothing was sent or done on that earlier card. This says nothing about what the subagent has done since, a new card included.`,
+      };
     try {
       if (
         this.#closed ||
@@ -2000,7 +2004,7 @@ export class BrainSubagentCoordinator {
         // Dispatch operator abort WITHOUT closing the event stream first, so the prior turn's
         // #startTurn consumes its terminal cancelled/completed event cleanly before turn 2 starts.
         const run = live.activeRun;
-        asked = openCards(live);
+        open = openCards(live);
         await this.#abortTurn(live);
         await run.catch(() => undefined);
       }
@@ -2012,9 +2016,12 @@ export class BrainSubagentCoordinator {
         live.activeRun ||
         this.#live.get(live.agentId) !== live
       ) {
+        const gone = open
+          ? ` The card for ${open.unnamed} that it had open was withdrawn before the owner answered it.`
+          : "";
         return {
           kind: "denied" as const,
-          reason: `Subagent "${input.target}" is no longer active.`,
+          reason: `Subagent "${input.target}" is no longer active.${gone}`,
         };
       }
 
@@ -2049,7 +2056,7 @@ export class BrainSubagentCoordinator {
         sourceLabels: this.#labels([record]),
         data: {
           ...this.#summary(record, sessionContext, callId, parentSignal?.aborted),
-          ...withdrawnCards(asked),
+          ...withdrawn(),
         },
       };
     }
@@ -2067,7 +2074,7 @@ export class BrainSubagentCoordinator {
       sourceLabels: this.#labels([record]),
       data: {
         ...this.#summary(record, sessionContext, callId, parentSignal?.aborted),
-        ...withdrawnCards(asked),
+        ...withdrawn(),
       },
     };
   }

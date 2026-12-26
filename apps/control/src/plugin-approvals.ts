@@ -157,12 +157,15 @@ const askedOn = ({
     : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
 
 /** What the card for a call asks, in the words the operator hears it in. */
-export const callAsks = ({ plugin, tool, message }: Parameters<PortableMcpCallAuthorization>[0]) =>
+export const callAsks = (
+  { plugin, tool, message }: Parameters<PortableMcpCallAuthorization>[0],
+  isNamed: boolean,
+) =>
   askedOn({
     plugin,
     tool: tool.name,
     sendsMessage: Boolean(message),
-    to: message && recipients(message),
+    to: isNamed && message ? recipients(message) : undefined,
   });
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
