@@ -317,6 +317,8 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **Who knows the report.** She writes on the work thread, which receives the full reports it may
   read, including references and corrections. Only those reports count as given to that thread.
   When the chat has its own thread, it keeps its own record of which reports it has received.
+  If a typed request interrupts her, she answers it first. When she resumes, she gets a reference
+  to any unchanged report her thread still holds.
 - **Told once.** Whether each outcome is still untold is asked again in the transaction that posts. If
   the owner heard or read it while she wrote, or if it changed, nothing is posted and she is told so.
   An outcome that changed is offered again. The post, its inbox item and the end of the row are one

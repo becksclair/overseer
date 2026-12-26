@@ -866,8 +866,8 @@ test.each(["before", "while she writes"])(
 );
 
 /** She has begun and the model has not answered yet. */
-async function writing(options: Partial<OperatorRuntimeOptions> = {}) {
-  const all = await asked(options);
+async function writing(options: Partial<OperatorRuntimeOptions> = {}, chatLane = false) {
+  const all = await asked(options, [NOTE], chatLane);
   const pocket = await all.work.owner("pocket", "phone");
   const goOn = all.work.keepBusy();
   all.work.follow([writes("The bakery opens at nine.")]);
@@ -1098,6 +1098,37 @@ describe("during a call on another device", () => {
 });
 
 describe("the owner comes first while she writes", () => {
+  test("a typed request reaches its own lane while the writing thread is still waiting for a reply", async () => {
+    const { work, desk, goOn, posts, open, turns } = await writing({}, true);
+    work.follow(["answers", writes("The bakery opens at nine.")]);
+    desk.socket.send(task("mac", desk.socket.epoch, "next", "And the market?"));
+    // The first reply is still held. The chat must reach its model without that reply.
+    await until(() => work.requests.some(({ text }) => text.includes("And the market?")));
+    expect(work.ledger.laneOf("next")).toBe("chat");
+    expect(posts()).toEqual([]);
+    goOn();
+    await until(() => work.state("next") === "completed" && open().length === 0);
+    expect(posts()).toEqual(["The bakery opens at nine."]);
+    const events = work.ledger.replay("mac", 0).events;
+    const done = events.find(
+      (event) => event.type === "TaskCompleted" && event.taskId === "task-next",
+    )!;
+    expect(events.find((event) => event.eventId.startsWith("own-post:"))!.sequence).toBeGreaterThan(
+      done.sequence,
+    );
+    const latest = turns().at(-1)!.text;
+    expect(latest.split("] Look it up. Finished")).toHaveLength(2);
+    const written = work.ledger.database
+      .query(`
+        SELECT DISTINCT thread_generation FROM brain_transcript_entries
+        WHERE voice_session_id = 'mac' AND instr(payload, 'BEGIN ENDED WORK') > 0
+      `)
+      .all();
+    expect(written).toEqual([
+      { thread_generation: work.ledger.operatorGeneration("mac", "work")!.threadGeneration },
+    ]);
+  });
+
   test("a message is answered at once, and she writes after it", async () => {
     const { work, desk, goOn, posts, open, turns } = await writing();
     desk.socket.send(task("mac", desk.socket.epoch, "next", "And the market?"));
