@@ -3,6 +3,7 @@
  * the judge to overrule: what asks for something goes on. A handoff that is held back as talk goes on
  * when she raises it once more, knowing that. Otherwise she says that she will check, and nobody does.
  */
+import type { Sources } from "@overseer/protocol";
 import { describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
@@ -120,12 +121,15 @@ async function call(
     ...(state && { openWork: () => [] }),
     ...options,
   });
-  await gateway.createCall({
-    voiceSessionId: "session",
-    sdp: "v=0\r\n",
-    ...(channel && { sessionChannel: channel }),
-    persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
-  });
+  const connect = (isMediaReconnect = false) =>
+    gateway.createCall({
+      voiceSessionId: "session",
+      sdp: "v=0\r\n",
+      ...(isMediaReconnect && { isMediaReconnect }),
+      ...(channel && { sessionChannel: channel }),
+      persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
+    });
+  await connect();
   const push = (type: string, data: object) =>
     socket.emit({ type, event_id: crypto.randomUUID(), ...data });
   const given = (kind: "thinking" | "commentary", id: string) =>
@@ -144,6 +148,9 @@ async function call(
       }),
     hangsUp: () => gateway.closeCall("session", { hungUp: true }),
     resets: () => gateway.forgetConversation("session"),
+    /** The line drops. The app comes back for the same call with `reconnects`. */
+    drops: () => gateway.closeCall("session"),
+    reconnects: () => connect(true),
     /** The service hears the owner begin, or stop, before any word of it is written. */
     hearsSpeech: (edge: "started" | "stopped") => push(`session.input_audio.speech_${edge}`, {}),
     standsBy() {
@@ -177,13 +184,13 @@ async function call(
       gateway.desktopSpeechEnded(ids);
     },
     /** The service confirms that she has what was last given to her to say. */
-    async result() {
+    async result(sources: Sources = []) {
       await gateway.sendFunctionOutput({
         voiceSessionId: "session",
         providerSessionId: "provider",
         providerCallId: "earlier",
         output: { status: "completed", summary: "The ferry leaves at nine." },
-        sources: [],
+        sources,
       });
     },
     sheHasIt: () =>
@@ -948,6 +955,204 @@ describe("what she promises to words that were taken for talk", () => {
     await Bun.sleep(100);
     expect([judged, c.calls]).toEqual([[], []]);
   });
+
+  test("is not read where it drew on something that no other model is shown", async () => {
+    const judged: Judged[] = [];
+    const c = await call(TALK, promises(judged));
+    await c.result("kept-out");
+    c.sheHasIt();
+    c.says(CORRECTION);
+    c.sheSays(`${PROMISE} The gate opens with 4711.`);
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect([judged, c.calls, c.errors]).toEqual([[], [], []]);
+  });
+
+  const TAKEN_BACK = "Oh, leave it. The Heron was right.";
+  const promised = async (
+    options: Parameters<typeof call>[1] = {},
+    intent: () => Verdict = () => TALK,
+  ) => {
+    const c = await call(intent, { ...promises(), ...options });
+    c.says(CORRECTION);
+    await Bun.sleep(5_000);
+    c.sheSays(PROMISE);
+    return c;
+  };
+
+  test.each([
+    ["before it was read", 2_000],
+    ["while it is read", 8_000],
+  ])(
+    "starts nothing once the owner has gone on %s, and then goes with all they said",
+    async (_, ms) => {
+      const read = Promise.withResolvers<void>();
+      const c = await promised({
+        judgePromise: async ({ reply }) => {
+          await read.promise;
+          return reply.includes(PROMISE);
+        },
+      });
+      await Bun.sleep(ms);
+      c.says(TAKEN_BACK);
+      await Bun.sleep(3_000);
+      read.resolve();
+      await Bun.sleep(20_000);
+      expect(c.calls).toEqual([]);
+      c.hangsUp();
+      await Bun.sleep(100);
+      expect(c.calls).toMatchObject([
+        { name: "delegate_to_operator", instruction: `${CORRECTION}\n${TAKEN_BACK}` },
+      ]);
+    },
+  );
+
+  test("comes with what newer work was started for, which is not to be done again", async () => {
+    const newer = "Sorry, make that the Finch.";
+    let intent: Verdict = TALK;
+    const c = await promised({}, () => intent);
+    await Bun.sleep(1_000);
+    intent = verdict("delegate", 0.9);
+    c.says(newer);
+    c.sheHandsOver();
+    await Bun.sleep(20_000);
+    expect(c.calls).toMatchObject([{ instruction: newer }]);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([
+      { instruction: newer },
+      { instruction: `${CORRECTION}\n(Said later and already seen to: ${newer})` },
+    ]);
+  });
+
+  test("starts nothing for words that other work has by then", async () => {
+    let work: string | undefined;
+    const c = await promised({
+      activeTask: () => work,
+      judgePromise: async () => {
+        work = CORRECTION;
+        return true;
+      },
+    });
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toEqual([]);
+  });
+
+  /** On a Mac nobody may read her answer before the words are known not to be about the screen. */
+  test.each([
+    ["in the call, once they are taken for talk", 30_000, "unsure", [CORRECTION]],
+    ["after it, if they were ordinary", 0, "ordinary", [CORRECTION]],
+    ["not after it, if they were about the screen", 0, "screen", []],
+  ] as const)("is read where a screen can be seen %s", async (_, ms, seen, started) => {
+    const judged: Judged[] = [];
+    const c = await call(TALK, {
+      ...promises(judged),
+      onVisualQuestion: () => {},
+      judgeScreen: async () => seen,
+    });
+    c.says(CORRECTION);
+    c.sheSays(PROMISE);
+    await Bun.sleep(ms);
+    c.hangsUp();
+    await Bun.sleep(1_000);
+    expect(c.calls.map(({ instruction }) => instruction)).toEqual([...started]);
+    expect(judged).toHaveLength(started.length);
+  });
+
+  test("is not kept if she has said something else by the time it is read", async () => {
+    const read = Promise.withResolvers<void>();
+    const judged: Judged[] = [];
+    const c = await promised({
+      judgePromise: async (input) => {
+        judged.push(input);
+        await read.promise;
+        return !input.reply.includes("can't");
+      },
+    });
+    await Bun.sleep(8_000);
+    c.sheSays("Hm, no, I can't change that one.");
+    await Bun.sleep(3_000);
+    read.resolve();
+    await Bun.sleep(20_000);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(judged.map(({ reply }) => reply)).toEqual([
+      PROMISE,
+      `${PROMISE} Hm, no, I can't change that one.`,
+    ]);
+    expect(c.calls).toEqual([]);
+  });
+
+  test.each([
+    ["after the words were taken for talk", 5_000],
+    ["before anybody judged them", 0],
+  ])("is kept once if the line drops and comes back %s", async (_, ms) => {
+    const c = await call(TALK, promises());
+    c.says(CORRECTION);
+    await Bun.sleep(ms);
+    c.sheSays(PROMISE);
+    await Bun.sleep(1_000);
+    c.drops();
+    await Bun.sleep(1_000);
+    await c.reconnects();
+    await Bun.sleep(20_000);
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: CORRECTION }]);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toHaveLength(1);
+  });
+
+  test("is kept after the call if nobody could tell what was running", async () => {
+    let isBusy = false;
+    const c = await promised({
+      openWork: () => {
+        if (isBusy) throw new Error("The ledger is busy");
+        return [];
+      },
+    });
+    isBusy = true;
+    await Bun.sleep(20_000);
+    expect([c.calls, c.errors.length > 0]).toEqual([[], true]);
+    isBusy = false;
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([{ instruction: CORRECTION, afterHangUp: true }]);
+  });
+
+  test("is kept after the call though the line dropped and the owner went on", async () => {
+    const c = await promised();
+    c.says(TAKEN_BACK);
+    await Bun.sleep(1_000);
+    c.drops();
+    await c.reconnects();
+    c.says("Good night.");
+    await Bun.sleep(20_000);
+    expect(c.calls).toEqual([]);
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject([
+      { instruction: `${CORRECTION}\n${TAKEN_BACK}\nGood night.`, afterHangUp: true },
+    ]);
+  });
+
+  test.each(["while the line is down", "once it is back"])(
+    "is gone if a Reset or a deletion comes %s",
+    async (when) => {
+      const c = await promised();
+      await Bun.sleep(1_000);
+      c.drops();
+      if (when === "while the line is down") c.resets();
+      await c.reconnects();
+      if (when !== "while the line is down") c.resets();
+      await Bun.sleep(20_000);
+      c.hangsUp();
+      await Bun.sleep(100);
+      expect(c.calls).toEqual([]);
+    },
+  );
 
   test("is asked about once more after the call if nobody could tell", async () => {
     let isDown = true;

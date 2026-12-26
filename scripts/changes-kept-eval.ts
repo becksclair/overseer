@@ -85,7 +85,7 @@ report(
     RULE_CHANGES.filter(inGroup).map(async (change) => ({
       wanted: change.isOwners,
       got: (await isOwners(change)) === true,
-      line: `${change.before} -> ${change.after}, after "${change.dialogue.at(-1)!.text}"`,
+      line: `${change.before} -> ${change.after}, after ${JSON.stringify(change.dialogue.at(-1))}`,
     })),
   ),
 );

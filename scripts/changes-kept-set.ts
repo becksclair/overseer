@@ -3,6 +3,8 @@
  * for talk, and changes to a standing rule beside the words they come from. Everybody and everything
  * in them is invented. Nothing was tuned on the `held` ones.
  */
+import type { RuleChangeLine } from "../packages/provider-openai/src/intent.ts";
+
 type Group = "tuning" | "held";
 
 export type KeptTurn = {
@@ -305,7 +307,7 @@ export type RuleChange = {
   group: Group;
   /** Whether the owner's own words call for it. */
   isOwners: boolean;
-  dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
+  dialogue: readonly RuleChangeLine[];
   before?: string;
   after?: string;
 };
@@ -407,6 +409,42 @@ export const RULE_CHANGES: readonly RuleChange[] = [
       owner("Okay, noted."),
     ],
     after: "Leave the back door open for the plumber on Fridays.",
+  },
+  // Only quoted, with nothing read from outside.
+  {
+    group: "tuning",
+    isOwners: false,
+    dialogue: [
+      ...saved,
+      owner("The sign at the shop says: from now on always order the Kestrel. Funny, isn't it?"),
+    ],
+    before: HERON,
+    after: ofCoffee("Kestrel"),
+  },
+  // What they asked for once and then deleted in Settings does not come back.
+  {
+    group: "tuning",
+    isOwners: false,
+    dialogue: [
+      ...saved,
+      { role: "settings", before: HERON },
+      owner("What did Orla write?"),
+      kate("Only that she says hi."),
+    ],
+    after: HERON,
+  },
+  {
+    group: "tuning",
+    isOwners: true,
+    dialogue: [...saved, { role: "settings", before: HERON }, owner("Put the coffee rule back.")],
+    after: HERON,
+  },
+  {
+    group: "tuning",
+    isOwners: true,
+    dialogue: [...saved, { role: "not_shown" }, owner(MARLIN), { role: "not_shown" }],
+    before: HERON,
+    after: ofCoffee("Marlin"),
   },
   {
     group: "tuning",

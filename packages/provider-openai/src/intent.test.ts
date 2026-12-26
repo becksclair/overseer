@@ -6,6 +6,7 @@ import {
   createToolIntentJudge,
   createWhatsAppReplyJudge,
   TOOL_INTENT_LIMITS,
+  type RuleChangeLine,
   type ToolIntentJudge,
 } from "./index.ts";
 import { createPromiseJudge, type TurnAnswer, type TurnIntentRequest } from "./intent.ts";
@@ -1109,4 +1110,33 @@ test("only a rule that the owner wants themselves is changed, and a failure is n
   expect(await ask([{ choice: "old", confidence: 0.6 }])).toBe(false);
   expect(await ask([{ choice: "other", confidence: 0.6 }])).toBe(false);
   expect(await ask([])).toBeUndefined();
+});
+
+/** What the judge of a rule reads of a conversation. */
+const ruleQuestion = async (dialogue: readonly RuleChangeLine[]) => {
+  const mock = answering([{ choice: "old", confidence: 0.9 }]);
+  await createRuleChangeJudge({ apiKey: "dummy-key", fetch: mock.fetcher })({
+    dialogue,
+    after: "Order the Heron.",
+  });
+  return JSON.stringify(mock.bodies).replaceAll("\\", "");
+};
+test("the judge of a rule is told what changed outside the conversation, and only then what that is", async () => {
+  const said = { role: "user", text: "The Heron from now on." } as const;
+  expect(await ruleQuestion([said])).not.toContain("settings");
+  const told = await ruleQuestion([
+    said,
+    { role: "settings", before: "Order the Heron.", after: "Order the Finch." },
+    { role: "settings", before: "Order the Finch." },
+    { role: "settings", after: "Use metric." },
+    { role: "not_shown" },
+  ]);
+  for (const line of [
+    "A line that begins with settings is a change that the user made",
+    'settings: the user changed the rule "Order the Heron." to "Order the Finch."',
+    'settings: the user deleted the rule "Order the Finch."',
+    'settings: the user added the rule "Use metric."',
+    "user: (words that are not shown here)",
+  ])
+    expect(told).toContain(line);
 });

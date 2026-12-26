@@ -1500,6 +1500,38 @@ describe("the conversation as a judge reads it", () => {
     ]);
   });
 
+  test("tells what the owner changed in Settings since, and where their words are not shown", () => {
+    const store = ledger.standingInstructions;
+    store.change({ action: "add", text: "Use metric." }, "owner");
+    minutes(1);
+    connect(MAC, "call");
+    say(MAC, "call", "user", "Order the Heron from now on.");
+    const [, { id }] = store.change({ action: "add", text: "Order the Heron." }, "assistant")
+      .instructions as [unknown, { id: string }];
+    minutes(1);
+    store.change({ action: "update", id, revision: 1, text: "Order the Finch." }, "owner");
+    minutes(1);
+    say(MAC, "call", "user", "Good morning.");
+    minutes(1);
+    store.change({ action: "delete", id, revision: 2 }, "owner");
+    minutes(1);
+    exchange(PHONE, "No coffee for me.", "Fine.");
+    // A secret was opened there, so no other session is shown what was said in it.
+    ledger.conversation.withhold(PHONE);
+    sayHidden(MAC, "call", "What is on my screen?");
+    expect(readConversation(ledger.database, MAC)).toEqual([
+      { role: "user", text: "Order the Heron from now on." },
+      { role: "settings", before: "Order the Heron.", after: "Order the Finch." },
+      { role: "user", text: "Good morning." },
+      { role: "settings", before: "Order the Finch.", after: undefined },
+      { role: "not_shown" },
+    ]);
+    // What a Reset cleared is not even hinted at.
+    reset(ledger, PHONE);
+    reset(ledger, MAC);
+    expect(readConversation(ledger.database, MAC)).toEqual([]);
+  });
+
   test("leaves out what no model is shown, and of too much what is oldest", () => {
     connect(MAC, "call");
     sayHidden(MAC, "call", "What is on my screen?");
@@ -1507,7 +1539,9 @@ describe("the conversation as a judge reads it", () => {
       minutes(1);
       say(index % 2 ? MAC : PHONE, "call", "user", long(`Words ${index}`, 4_000));
     }
-    const read = readConversation(ledger.database, MAC).map(({ text }) => text.trim().slice(0, 8));
+    const read = readConversation(ledger.database, MAC).map((line) =>
+      "text" in line ? line.text.trim().slice(0, 8) : line.role,
+    );
     expect(read).toEqual(
       Array.from({ length: SAID_BYTES / 4_000 }, (_, index) => `Words ${index + 18}`),
     );

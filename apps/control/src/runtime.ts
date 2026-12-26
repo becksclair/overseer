@@ -5447,6 +5447,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.camera?.closeSession(sessionId);
       androidCallIntents.delete(sessionId);
       options.openAiRealtime?.closeCall(sessionId);
+      options.openAiRealtime?.forgetConversation?.(sessionId);
       snapshots.clear(sessionId);
       bookmarks.clear(sessionId);
       closeQuietLane(sessionId);

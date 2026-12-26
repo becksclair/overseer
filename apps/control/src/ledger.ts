@@ -1,7 +1,7 @@
 import { wasSent } from "./said-elsewhere.ts";
 import { mayHaveActed } from "./work-on-record.ts";
 import { inSpokenOrder, isTypedMessage, ownerTurnsBeforeHidden } from "./spoken-order.ts";
-import { StandingInstructionStore } from "./standing-instructions.ts";
+import { createOwnerEdits, StandingInstructionStore } from "./standing-instructions.ts";
 import {
   operatorTargetSchema,
   type OperatorLane,
@@ -1740,6 +1740,8 @@ export class Ledger {
     // anything at all.
     if (version < 84) this.transaction(() => addCodingSendTask(this.database));
     if (version < 90) this.transaction(() => addOperatorLanes(this.database));
+    // Before the move too, as Settings writes it on any ledger.
+    if (version < 91) this.transaction(() => createOwnerEdits(this.database));
     if (version < 81 && !this.moveToMainConversation(version)) return;
     // Add later versions below. They never run on a ledger whose move failed.
     if (version < 82)
@@ -1784,7 +1786,7 @@ export class Ledger {
         settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
-    if (version < 90) this.database.exec("PRAGMA user_version = 90");
+    if (version < 91) this.database.exec("PRAGMA user_version = 91");
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */
