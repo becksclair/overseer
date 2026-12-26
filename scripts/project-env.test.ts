@@ -84,6 +84,32 @@ test("a key is opened only for a run that says what it is for, and never for a t
   }
 });
 
+test("Bun's own reading of `.env` leaves a script with no purpose no key that costs money", async () => {
+  const root = await mkdtemp(join(tmpdir(), "no-key-"));
+  try {
+    const keys = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FIREWORKS_API_KEY"];
+    await mkdir(join(root, "scripts"));
+    // The checkout's own configuration, so that what it preloads is what is tried.
+    await copyFile(join(import.meta.dir, "../bunfig.toml"), join(root, "bunfig.toml"));
+    await copyFile(join(import.meta.dir, "no-key.ts"), join(root, "scripts/no-key.ts"));
+    await Bun.write(join(root, ".env"), keys.map((name) => `${name}=invented\n`).join(""));
+    // How many of them it holds, never what they are.
+    const probe = `console.log(${JSON.stringify(keys)}.filter((name) => process.env[name]).length);`;
+    await Bun.write(join(root, "scripts/probe.ts"), probe);
+    await Bun.write(join(root, "server.ts"), probe);
+    const held = async (args: string[], env: Record<string, string> = {}) =>
+      (await run(args, { HOME: root, ...env }, root)).out;
+
+    expect(await held(["scripts/probe.ts"])).toBe("0");
+    expect(await held(["run", "scripts/probe.ts"], { OPENAI_API_KEY: "of-the-shell" })).toBe("0");
+    expect(await held(["scripts/probe.ts"], purpose)).toBe("3");
+    // What is not a script keeps them, as the headless server does.
+    expect(await held(["server.ts"])).toBe("3");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("the scripts that read a key file themselves need a purpose too", async () => {
   const root = await inventedKeys();
   try {
