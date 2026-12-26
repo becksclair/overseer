@@ -1,5 +1,6 @@
 /**
- * What her voice knows of a job that goes on: what its tools have verifiably done so far. Real
+ * What her voice knows of a job that goes on, as what its tools have verifiably done so far, and of
+ * one from another device that ends during the call. Real
  * sockets against the real daemon, with scripted models, a real worker and a made-up plugin.
  */
 import { describe, expect, test } from "bun:test";
@@ -257,6 +258,152 @@ const doing = (
 const saved = (action: string) => ({ action, saved: true });
 const has = { rules: [RULE], watches: [THREAD] };
 const thread = (isWatched: boolean) => ({ kind: "untrusted", data: { isWatched } });
+
+describe("a request from another device that ends during a call", () => {
+  const FERRY = "Find the ferry";
+  const ANSWER = "The ferry leaves at nine.";
+
+  /** The owner is on a call at the Mac, unless it `starts` later, and has a phone as well. */
+  async function withPhone() {
+    const at = await onCall();
+    enrollPhone(at.work.ledger, "phone");
+    const pocket = await at.work.owner("pocket", "phone", CARDS);
+    const { epoch } = pocket.socket;
+    const spokenThere = () =>
+      at.work.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "pocket",
+        providerSessionId: "rtc_pocket",
+        providerCallId: "far",
+        name: "delegate_to_operator",
+        instruction: FERRY,
+      });
+    return {
+      ...at,
+      pocket,
+      spokenThere,
+      typesThere: () =>
+        pocket.socket.send({ ...task("pocket", epoch, "far", FERRY), source: "android" }),
+      isAccepted: () =>
+        at.work.ledger.replay("pocket", 0).events.some(({ type }) => type === "TaskAccepted"),
+      over: () => until(() => outcomes(at.work.ledger, "pocket").length > 0),
+      told: () => at.voice.noted.filter(({ key }) => /^(typed|ended):/u.test(key)),
+    };
+  }
+
+  test("is known to her silently, once and with its answer", async () => {
+    const { work, voice, typesThere, over, told } = await withPhone();
+    work.follow([{ says: ANSWER }]);
+    typesThere();
+    await over();
+    expect(told()).toMatchObject([
+      { voiceSessionId: "mac", providerSessionId: "rtc_mac", bare: true, isMinor: true },
+    ]);
+    const [{ brief, toSay }] = told() as [Voice["noted"][number]];
+    expect(brief).toBe(
+      `This is only for you to know, for when they come to it. The request "${FERRY}", typed by the owner on "Fixture", has been answered there, where they can read it. The answer: ${ANSWER}`,
+    );
+    expect(toSay).toBeUndefined();
+    expect(voice.outputs).toEqual([]);
+  });
+
+  /** It is asked for on a call there, which is over when it ends. */
+  async function saidThere(isCaller = false) {
+    const at = await withPhone();
+    const { work, pocket, spokenThere, isAccepted, over, told } = at;
+    const { epoch } = pocket.socket;
+    await openCall(work.runtime, "pocket", epoch, { sessionChannel: "standard" });
+    const release = work.holdRequests();
+    work.follow([{ says: ANSWER }]);
+    const handedOver = spokenThere();
+    await until(isAccepted);
+    // Whose request it was outlasts the call, which leaves the session to the owner again.
+    if (isCaller) work.ledger.isAskedByCaller = () => true;
+    await openAiCall(work.runtime, "DELETE", { sessionId: "pocket", connectionEpoch: epoch });
+    release();
+    await handedOver;
+    await over();
+    return told().map(({ brief }) => brief);
+  }
+
+  test("is known if it was said on a call there that is over", async () => {
+    expect(await saidThere()).toEqual([
+      `This is only for you to know, for when they come to it. The request "${FERRY}", said by the owner on a call on "Fixture", has been answered. Nobody knows whether they have heard that. The answer: ${ANSWER}`,
+    ]);
+  });
+
+  test("is not told if somebody else asked for it on that call", async () => {
+    expect(await saidThere(true)).toEqual([]);
+  });
+
+  test("is told without its words if it is private", async () => {
+    const { work, typesThere, over, told } = await withPhone();
+    work.follow([
+      () => {
+        recordTaskSources(work.ledger.database, "pocket", "task-far", "kept-out");
+        return ["list_reminders"];
+      },
+      { says: ANSWER },
+    ]);
+    typesThere();
+    await over();
+    expect(told()).toMatchObject([{ sources: [] }]);
+    expect(told()[0]!.brief).toEndWith(
+      'A request, typed by the owner on "Fixture", about something private, has been answered there, where they can read it.',
+    );
+  });
+
+  test("tells nobody else who is on a call", async () => {
+    const { work, desk, typesThere, over, told, hangUp } = await withPhone();
+    await hangUp();
+    await work.phoneCall("mac", desk.socket.epoch);
+    work.follow([{ says: ANSWER }]);
+    typesThere();
+    await over();
+    expect(told()).toEqual([]);
+  });
+
+  // What the call starts with can be read again right before the offer.
+  test.each([
+    ["and she has it once", "after its context was read"],
+    ["and is in what the call starts with", "before its context is read again"],
+  ])("can end while the call is starting, %s", async (_how, when) => {
+    const { work, voice, starts, typesThere, over, told, hangUp } = await withPhone();
+    await hangUp();
+    const connected = Promise.withResolvers<void>();
+    const createCall = voice.createCall.bind(voice);
+    let isStarting = false;
+    let read: string | undefined;
+    voice.createCall = async (input) => {
+      isStarting = true;
+      await connected.promise;
+      if (when.startsWith("before")) read = JSON.stringify(input.current?.());
+      return createCall(input);
+    };
+    const release = work.holdRequests();
+    work.follow([{ says: ANSWER }]);
+    typesThere();
+    const started = starts();
+    await until(() => isStarting);
+    release();
+    await over();
+    expect(told()).toEqual([]);
+    connected.resolve();
+    await started;
+    if (read) expect(read).toContain(ANSWER);
+    expect(told().map(({ brief }) => brief.includes(ANSWER))).toEqual(read ? [] : [true]);
+  });
+
+  test.each([
+    ["en", { kind: "desktop" }, "typed by the owner on their computer, was cancelled. The chat"],
+    ["en", {}, "typed by the owner on another device, was cancelled. The chat"],
+    ["es-ES", { kind: "watch" }, 'por escrito en su reloj, "Find the ferry", se ha cancelado.'],
+  ] as const)("names the device it came from (%s, %j)", (locale, device, words) => {
+    const askedOn = { ...device, isSpoken: false };
+    expect(
+      controlPrompts(locale).endingBrief({ askedOn, request: FERRY, status: "cancelled" }),
+    ).toContain(words);
+  });
+});
 
 describe("what a tool has done", () => {
   test.each<[string, object, object, Parameters<typeof doing>[3], DoneThing | undefined]>([

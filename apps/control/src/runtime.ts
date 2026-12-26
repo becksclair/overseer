@@ -2209,8 +2209,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     drained: Promise<void>;
     retryHangup?: () => Promise<void>;
     startedAtIso: string;
-    /** What the owner typed and what ended while the call was being set up. */
-    typedEndings?: { task: ActiveTask; event: EventEnvelope }[];
+    /** What ended while the call was being set up: typed there, or asked for on another device. */
+    endings?: { task: ActiveTask; event: EventEnvelope }[];
   };
   const creatingOpenAiCalls = new Map<string, OpenAiCreation>();
   // A final DELETE can overtake a POST whose body is still arriving. A resume
@@ -4668,17 +4668,31 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
-   * What was typed is answered in the chat, and the call hears nothing of that. She gets it
-   * silently, so that she knows what they have just read. The words of what is private stay out.
+   * What was typed is answered in the chat, and the call hears nothing of that. Nor does a call hear
+   * of what they had asked for on another device. She gets both silently, so that she knows what
+   * they can read there, and that it is not under way any more. The words of what is private stay
+   * out.
    */
-  const noteTypedEnding = (task: ActiveTask, event: EventEnvelope): void => {
-    const { sessionId } = task;
-    if (!isOwnersSession(sessionId) || !ledger.isTyped(task.commandId)) return;
-    const connection = openAiConnections.get(sessionId);
+  const noteEnding = (task: ActiveTask, event: EventEnvelope): void => {
+    for (const id of new Set([...openAiConnections.keys(), ...creatingOpenAiCalls.keys()]))
+      noteEndingOn(id, task, event);
+  };
+  const noteEndingOn = (voiceSessionId: string, task: ActiveTask, event: EventEnvelope): void => {
+    const { sessionId, commandId } = task;
+    const isHere = voiceSessionId === sessionId;
+    const isTyped = ledger.isTyped(commandId);
+    const wasSaid = () =>
+      !ledger.isAskedByCaller(commandId) && !!ledger.delegationForTask(sessionId, task.taskId);
+    // What was said here is told as the result that the call waits for.
+    const mayKnow = isHere
+      ? isTyped && isOwnersSession(sessionId)
+      : isOwnersPart(sessionId) && isOwnersPart(voiceSessionId) && (isTyped || wasSaid());
+    if (!mayKnow) return;
+    const connection = openAiConnections.get(voiceSessionId);
     if (!takesNews(connection)) {
       // A call that starts may have taken its context before this, and then lists it as open.
-      const creation = creatingOpenAiCalls.get(sessionId);
-      if (creation) (creation.typedEndings ??= []).push({ task, event });
+      const creation = creatingOpenAiCalls.get(voiceSessionId);
+      if (creation) (creation.endings ??= []).push({ task, event });
       return;
     }
     const sources = recordedSources(ledger.database, sessionId, task.taskId);
@@ -4686,23 +4700,28 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !areNamed(sources) ||
       isVisualTask(task) ||
       task.ingestionPolicy === "exclude" ||
-      service.isWithheldTask(sessionId, task.taskId);
-    const prompts = controlPrompts(sessionLocale(sessionId));
+      (isHere
+        ? service.isWithheldTask(sessionId, task.taskId)
+        : service.showsTask(sessionId, task.taskId) !== true);
+    const prompts = controlPrompts(sessionLocale(voiceSessionId));
     const outcome = normalizedTerminalOutput(ledger, event, prompts.leftToVoice);
     const leftToHer = [...(task.notesInChat ?? [])]
       .map((left) => voiceSummary(ledger, sessionId, left))
       .filter((left) => outcome.status === "completed" && outcome.summary?.includes(left));
     options.openAiRealtime?.noteWatch?.({
-      voiceSessionId: sessionId,
+      voiceSessionId,
       providerSessionId: connection.providerSessionId,
-      key: `typed:${task.commandId}`,
-      brief: prompts.typedEndingBrief(
-        isPrivate
+      key: `${isTyped ? "typed" : "ended"}:${commandId}`,
+      brief: prompts.endingBrief({
+        ...(isPrivate
           ? { status: outcome.status }
-          : { ...outcome, request: task.instruction, leftToHer },
-      ),
-      sources: isPrivate ? [] : sources,
-      restsOn: isPrivate ? NOTHING : { tasks: [task.taskId] },
+          : { ...outcome, request: task.instruction, leftToHer }),
+        ...(!isHere && {
+          askedOn: { ...conversationReader.devices([sessionId])[0], isSpoken: !isTyped },
+        }),
+      }),
+      sources: isPrivate ? [] : isHere ? sources : lentSources(sources),
+      restsOn: isPrivate ? NOTHING : cardWork(task, voiceSessionId),
       bare: true,
       isMinor: true,
     });
@@ -5013,7 +5032,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // A result too long for a later call must not stop the job from settling.
       deliverTerminalCallback(committed).catch((error: unknown) => options.onError?.(error));
       try {
-        noteTypedEnding(task, committed);
+        noteEnding(task, committed);
       } catch (error) {
         options.onError?.(error);
       }
@@ -9439,6 +9458,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               const readTyped = (allowOutside: boolean) => {
                 if (!ambient || analysisSwap || !canPeekContext(sessionId)) return;
+                // This reads what was typed elsewhere as it is now, with the answers so far.
+                creation.endings = creation.endings?.filter(
+                  ({ task }) => task.sessionId === sessionId || !ledger.isTyped(task.commandId),
+                );
                 try {
                   return readTypedElsewhere(ledger.database, {
                     sessionId,
@@ -9912,9 +9935,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (!analysisSwap) for (const done of doneSoFar.values()) noteWorkDone(done);
               // A card can have come up before the call, or on the connection before this one.
               if (analysisSwap !== "enter") service.retellWaitingCards(sessionId);
-              for (const { task, event } of creation.typedEndings ?? [])
-                if (event.sequence > captured.snapshot.capturedThroughSequence)
-                  noteTypedEnding(task, event);
+              for (const { task, event } of creation.endings ?? [])
+                if (
+                  task.sessionId !== sessionId ||
+                  event.sequence > captured.snapshot.capturedThroughSequence
+                )
+                  noteEndingOn(sessionId, task, event);
               if (
                 rules &&
                 (analysisSwap === "exit" || call.forkedFrom || rules !== liveRules(sessionId))

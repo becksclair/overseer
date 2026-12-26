@@ -192,23 +192,35 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       (_, name) =>
         `Ya está hecho con seguridad, mientras seguía en marcha la petición a la que pertenece: ${doneInWords(done, name)}. Esto no dice nada del resto de esa petición. Su resultado puede volver a nombrarlo: si para entonces ya se lo has contado, no es una novedad.`,
     ),
-  typedEndingBrief: ({ request, status, summary, message, reason = message, leftToHer = [] }) => {
-    const what =
-      request === undefined
-        ? "Lo que ha pedido por escrito en este chat, sobre algo privado,"
-        : withQuotedNames(
-            ["", request],
-            (_, quoted) => `Lo que ha pedido por escrito en este chat, ${quoted},`,
-          );
+  endingBrief: ({
+    askedOn,
+    request,
+    status,
+    summary,
+    message,
+    reason = message,
+    leftToHer = [],
+  }) => {
+    const { isSpoken = false, name, kind } = askedOn ?? {};
+    const devices = { desktop: "ordenador", phone: "teléfono", watch: "reloj", ipad: "iPad" };
+    const asked = isSpoken ? "de viva voz en una llamada" : "por escrito";
+    const what = withQuotedNames([name ?? "", request ?? ""], (device, quoted) => {
+      const where = !askedOn
+        ? "en este chat"
+        : `en ${name ? device : kind ? `su ${devices[kind]}` : "otro dispositivo"}`;
+      return `Lo que ha pedido ${asked} ${where}, ${request === undefined ? "sobre algo privado" : quoted},`;
+    });
+    const isRead = isSpoken ? "No se sabe si lo ha oído." : "El chat se lo muestra.";
     const became = {
-      completed: `ya tiene respuesta allí, donde puede leerla.${summary ? ` La respuesta: ${summary}` : ""}`,
-      failed: `ha fallado. El chat se lo muestra.${reason ? ` El motivo: ${reason}` : ""}`,
-      cancelled: `se ha cancelado. El chat se lo muestra.${reason ? ` El motivo: ${reason}` : ""}`,
+      completed: `ya tiene respuesta${isSpoken ? `. ${isRead}` : " allí, donde puede leerla."}${summary ? ` La respuesta: ${summary}` : ""}`,
+      failed: `ha fallado. ${isRead}${reason ? ` El motivo: ${reason}` : ""}`,
+      cancelled: `se ha cancelado. ${isRead}${reason ? ` El motivo: ${reason}` : ""}`,
     }[status];
+    const forHer = askedOn ? "Esto es solo para que lo sepas, por si sale el tema. " : "";
     const left = leftToHer.length
       ? ` De eso, esto se escribió para que te ocupes tú, y no le responde: «${leftToHer.join("\n\n")}»`
       : "";
-    return `${what} ${became}${left}`;
+    return `${forHer}${what} ${became}${left}`;
   },
   approvalCardText: ({ plugin, to }, message) =>
     [

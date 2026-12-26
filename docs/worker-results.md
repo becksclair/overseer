@@ -96,6 +96,11 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   of the daemon. The result of the request can name the same again. The note says so, and that it is
   no news to an owner who has it from her. Something typed that is private is not noted, nor is a
   secret on another device. What waits for a card is told with that card instead.
+- **Asked for on another device.** If such a request ends during a call, typed or said on a call that
+  is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
+  It is only for her to know, and corrects what the call had as still open. Of something private she
+  learns only that it has ended. What a caller asked for is not told, nor does a caller hear of the
+  owner's requests. A coding job that ends later than the request that started it is not in this.
 - **More than one worker.** The request says with `about` what a worker is to look up, and gives those
   the same words that look for the same thing in different places. A worker that found nothing
   is interim while another may still find it. One for something else, or one that waits for the owner's

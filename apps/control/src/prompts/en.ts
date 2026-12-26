@@ -1,5 +1,5 @@
 import type { BRAIN_FAILURES } from "@overseer/brain-operator";
-import { APPEND_TOKENS } from "@overseer/provider-openai";
+import { APPEND_TOKENS, type AskedOn } from "@overseer/provider-openai";
 import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
@@ -68,7 +68,9 @@ export interface ControlPrompts {
     toSay?: "no card" | "new card",
   ) => string;
   /** What came of a request from the chat. Without `request` its words are private. */
-  readonly typedEndingBrief: (ending: {
+  readonly endingBrief: (ending: {
+    /** Set if it was asked for on another device. */
+    askedOn?: AskedOn & { isSpoken: boolean };
     request?: string;
     status: "completed" | "failed" | "cancelled";
     summary?: string;
@@ -434,23 +436,40 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           return `The card with ${subject} is no longer on screen and the owner had not answered it. ${nothing}. ${none}${before}`;
       }
     }),
-  typedEndingBrief: ({ request, status, summary, message, reason = message, leftToHer = [] }) => {
-    const what =
-      request === undefined
-        ? "A request that the owner typed in this chat, about something private,"
-        : withQuotedNames(
-            ["", request],
-            (_, quoted) => `The request ${quoted}, typed by the owner in this chat,`,
-          );
+  endingBrief: ({
+    askedOn,
+    request,
+    status,
+    summary,
+    message,
+    reason = message,
+    leftToHer = [],
+  }) => {
+    const { isSpoken = false, name, kind } = askedOn ?? {};
+    const devices = { desktop: "computer", phone: "phone", watch: "watch", ipad: "iPad" };
+    const asked = isSpoken ? "said by the owner on a call" : "typed by the owner";
+    const what = withQuotedNames([name ?? "", request ?? ""], (device, quoted) => {
+      const where = !askedOn
+        ? "in this chat"
+        : `on ${name ? device : kind ? `their ${devices[kind]}` : "another device"}`;
+      return request === undefined
+        ? `A request, ${asked} ${where}, about something private,`
+        : `The request ${quoted}, ${asked} ${where},`;
+    });
+    // What was said on another call has no answer in its chat that they surely saw.
+    const isRead = isSpoken
+      ? "Nobody knows whether they have heard that."
+      : "The chat shows them that.";
     const became = {
-      completed: `has been answered there, where they can read it.${summary ? ` The answer: ${summary}` : ""}`,
-      failed: `has failed. The chat shows them that.${reason ? ` The reason: ${reason}` : ""}`,
-      cancelled: `was cancelled. The chat shows them that.${reason ? ` The reason: ${reason}` : ""}`,
+      completed: `has been answered${isSpoken ? `. ${isRead}` : " there, where they can read it."}${summary ? ` The answer: ${summary}` : ""}`,
+      failed: `has failed. ${isRead}${reason ? ` The reason: ${reason}` : ""}`,
+      cancelled: `was cancelled. ${isRead}${reason ? ` The reason: ${reason}` : ""}`,
     }[status];
+    const forHer = askedOn ? "This is only for you to know, for when they come to it. " : "";
     const left = leftToHer.length
       ? ` Of that, this was written for you to deal with, and does not answer them: “${leftToHer.join("\n\n")}”`
       : "";
-    return `${what} ${became}${left}`;
+    return `${forHer}${what} ${became}${left}`;
   },
   workDoneBrief: (done) =>
     withQuotedNames(

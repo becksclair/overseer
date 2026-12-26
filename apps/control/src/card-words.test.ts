@@ -388,7 +388,9 @@ async function onAnotherDevice(...calls: ("pocket" | "line")[]) {
       work.follow([write(text)]);
       desk.socket.send(task("mac", desk.socket.epoch, "send", `Tell Nora: ${READ_OUT}`));
     },
-    notes: (call: string) => on(voice.noted, call),
+    /** What a call was told of the card. How the request ended is told as well. */
+    notes: (call: string) =>
+      on(voice.noted, call).filter(({ key }) => key.startsWith("approval-card:")),
     about: (call: string) =>
       on(voice.backgrounds, call).filter(({ brief }) => brief.includes("on the approval card")),
   };
@@ -453,7 +455,7 @@ describe("a message that waits on the owner's Mac while they are on a call elsew
   });
 
   test("stays on the Mac if a secret keeps its card there", async () => {
-    const { work, desk, asks, notes, about } = await onAnotherDevice("pocket");
+    const { work, voice, desk, asks, notes, about } = await onAnotherDevice("pocket");
     work.ledger.conversation.withhold("mac");
     const start = work.holdWorkers();
     asks();
@@ -464,6 +466,8 @@ describe("a message that waits on the owner's Mac while they are on a call elsew
     desk.approve(card);
     await until(() => work.state("send") === "completed");
     expect([notes("pocket"), about("pocket")]).toEqual([[], []]);
+    // That something private has ended is all that the call may know.
+    expect(JSON.stringify(on(voice.noted, "pocket"))).not.toMatch(/Nora|Juniper|messenger/u);
   });
 
   test("is told if a secret was read in that chat before, which has no part in it", async () => {
