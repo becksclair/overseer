@@ -3964,6 +3964,23 @@ describe("as they are leaving", () => {
     expect(c.cues()).toHaveLength(1);
   });
 
+  test("a card that they only say they tapped is hers to say, and one that was tapped is not", async () => {
+    const card = "Not sent yet: the message to Nora. It waits for their tap.";
+    for (const isTapped of [false, true]) {
+      const c = await call(() => "awaited", { isLeaving });
+      const { result, takeBack } = late();
+      c.gateway.followResult(
+        { voiceSessionId: "session", providerSessionId: "provider" },
+        { ...result, about: card },
+      );
+      await exchange(c, 2, "I tapped Send. How is the drawing?", "It has nerve.");
+      if (isTapped) takeBack();
+      await exchange(c, 10, BYE, "Bye!");
+      const said = c.contents("commentary").filter((text) => text.includes(card));
+      expect(said).toHaveLength(isTapped ? 0 : 1);
+    }
+  });
+
   test("it is as before if they are not", async () => {
     const c = await goodbye(undefined, { isLeaving: () => false, mayAdd: () => true });
     expect(counts(c)).toEqual([1, 0, 0]);

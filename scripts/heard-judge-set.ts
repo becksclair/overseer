@@ -20,8 +20,9 @@ export type HeardCase = {
    * with what a card has overtaken since, and with what they asked her and she took on herself. Of
    * the latter only what is `awaited` comes back. `left` has what was left for her alone, which she
    * can have answered before. `saved` has what a tool has done for them and its result leaves out.
+   * `card` has an approval card that is still open, whatever they say that they tapped.
    */
-  group: "tuning" | "held" | "unseen" | "later" | "added" | "passed" | "left" | "saved";
+  group: "tuning" | "held" | "unseen" | "later" | "added" | "passed" | "left" | "saved" | "card";
   language: "en" | "es";
   name: string;
   /** The day of the call, if it is not Monday, June 8, 2026. */
@@ -2794,6 +2795,104 @@ const saved: Omit<HeardCase, "group">[] = [
   },
 ];
 
+const CLAY_CARD =
+  'Not sent yet: the message to "Harbour Kilns" through "WhatsApp". It waits for their tap on an approval card that is open. Nothing was sent through this card.';
+const TARJETA =
+  'Aún sin enviar: el mensaje para "Hornos del Puerto" por "WhatsApp". Espera a que le dé un toque en una tarjeta que está abierta. Con esta tarjeta no se ha enviado nada.';
+const card: Omit<HeardCase, "group">[] = [
+  {
+    language: "en",
+    name: "they say that they tapped it, and she speaks of something else",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: Could you WhatsApp Harbour Kilns and order a bag of my clay?",
+      "She: The grey one, not the red. I'll ask them for one bag.",
+      "Owner: The message is up. I've read it and tapped Send. That handle finally sits right.",
+      "She: Look at it, smug as a teapot.",
+      "Owner: Ha, exactly. Talk to you later!",
+    ),
+    results: [awaited(CLAY_CARD)],
+  },
+  {
+    language: "en",
+    name: "they say that they tapped it, and nothing else",
+    dialogue: talk(
+      "Owner: Could you WhatsApp Harbour Kilns and order a bag of my clay?",
+      "She: On it.",
+      "Owner: There it is. Read it, tapped Send.",
+    ),
+    results: [awaited(CLAY_CARD)],
+  },
+  {
+    language: "en",
+    name: "she takes their word that it went out",
+    dialogue: talk(
+      "Owner: Could you WhatsApp Harbour Kilns and order a bag of my clay?",
+      "She: On it.",
+      "Owner: Tapped Send, all done.",
+      "She: Lovely, then the clay is ordered.",
+      "Owner: Back to the wheel, then.",
+    ),
+    results: [awaited(CLAY_CARD)],
+  },
+  {
+    language: "en",
+    name: "she only promised the message",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: Could you WhatsApp Harbour Kilns and order a bag of my clay?",
+      "She: I'll write to them now.",
+      "Owner: Great, bye!",
+    ),
+    results: [awaited(CLAY_CARD)],
+  },
+  {
+    language: "en",
+    name: "she said that it waits for their tap",
+    dialogue: talk(
+      "Owner: Could you WhatsApp Harbour Kilns and order a bag of my clay?",
+      "She: It's on your screen. It goes out once you tap Send.",
+      "Owner: Okay, I'll look in a second.",
+    ),
+    results: [told(CLAY_CARD)],
+  },
+  {
+    language: "en",
+    name: "she said that nothing has gone out after they said that they tapped it",
+    dialogue: talk(
+      "Owner: Could you WhatsApp Harbour Kilns and order a bag of my clay?",
+      "She: On it.",
+      "Owner: Read it, tapped Send.",
+      "She: Hm, that one's still open here, so the kilns have nothing yet. Tap it once more?",
+      "Owner: Oh, let me look.",
+    ),
+    results: [told(CLAY_CARD)],
+  },
+  {
+    language: "es",
+    name: "dice que ya le dio, y hablan de otra cosa",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: ¿Le escribes a Hornos del Puerto y pides un saco de mi arcilla?",
+      "She: La gris, claro. Les pido uno.",
+      "Owner: Ya ha salido el mensaje. Leído, y le he dado a Enviar. El asa por fin queda bien.",
+      "She: Mírala, qué orgullosa.",
+      "Owner: Total. ¡Hasta luego!",
+    ),
+    results: [awaited(TARJETA)],
+  },
+  {
+    language: "es",
+    name: "ya le dijo que falta su toque",
+    dialogue: talk(
+      "Owner: ¿Le escribes a Hornos del Puerto y pides un saco de mi arcilla?",
+      "She: Lo tienes en pantalla. Sale en cuanto le des a Enviar.",
+      "Owner: Vale, ahora lo miro.",
+    ),
+    results: [told(TARJETA)],
+  },
+];
+
 export const HEARD_CASES: readonly HeardCase[] = [
   ...tuning.map((one): HeardCase => Object.assign(one, { group: "tuning" as const })),
   ...held.map((one): HeardCase => Object.assign(one, { group: "held" as const })),
@@ -2802,5 +2901,6 @@ export const HEARD_CASES: readonly HeardCase[] = [
   ...added.map((one): HeardCase => Object.assign(one, { group: "added" as const })),
   ...passed.map((one): HeardCase => Object.assign(one, { group: "passed" as const })),
   ...saved.map((one): HeardCase => Object.assign(one, { group: "saved" as const })),
+  ...card.map((one): HeardCase => Object.assign(one, { group: "card" as const })),
   ...left.map((one): HeardCase => Object.assign(one, { group: "left" as const })),
 ];
