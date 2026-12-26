@@ -360,6 +360,17 @@ function hasAuthorizationHeader(headers: Record<string, string>): boolean {
  */
 export type AllowedCallOutcome = "done" | "refused" | "not_run" | "unreadable" | "unknown";
 
+/**
+ * What a phone answers when an action has not come about yet: the owner has to tap its notification,
+ * the request went on to another app, or it is due after the call.
+ */
+export type PhoneActionOpen = "awaiting_tap" | "requested" | "after_call";
+
+/** How a tool of Overseer's own ended. */
+export type OwnCallOutcome =
+  | Extract<AllowedCallOutcome, "done" | "refused" | "unknown">
+  | PhoneActionOpen;
+
 /** What the owner answered, or why not. `says` tells it to the model whose call it was. */
 export type OwnerAnswer = { outcome: PluginApprovalOutcome; to?: string; says: string };
 
@@ -393,7 +404,7 @@ export type PortableMcpCallAuthorization = ((invocation: {
   /** Settles when the call is over, and never rejects. */
   outcome?: Promise<AllowedCallOutcome>;
   /** The same for a call whose result the operator reads itself, so it hears of it only if cut off. */
-  ownOutcome?: Promise<AllowedCallOutcome>;
+  ownOutcome?: Promise<OwnCallOutcome>;
   signal?: AbortSignal;
 }) => Promise<boolean> | boolean) & {
   /**

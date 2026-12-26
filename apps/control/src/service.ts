@@ -393,7 +393,7 @@ import {
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
-import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
+import type { OwnCallOutcome } from "./portable-mcp-pool.ts";
 import {
   aboutCall,
   NEEDS_OWNERS_WORDS,
@@ -7910,7 +7910,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             group?.tools.some((tool) => tool.name === name),
           ));
       /** How each tool call under way ends, for the card it may show first. */
-      const outcomes = new WeakMap<object, Promise<AllowedCallOutcome>>();
+      const outcomes = new WeakMap<object, Promise<OwnCallOutcome>>();
       const registry: OperatorToolBinding = {
         getSkillOverride: () => {
           if (!isCurrentRun() || !sameOwner()) return undefined;
@@ -8268,7 +8268,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       const { invoke } = registry;
       registry.invoke = (name, args, call) => {
-        const ended = Promise.withResolvers<AllowedCallOutcome>();
+        const ended = Promise.withResolvers<OwnCallOutcome>();
         outcomes.set(call, ended.promise);
         const result = Promise.resolve(invoke(name, args, call));
         ended.resolve(ownOutcome(result, call.signal));
