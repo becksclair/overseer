@@ -2574,9 +2574,11 @@ test("two workers at once cannot both use what was stated once before anything w
 });
 
 /** One call is being checked, and another worker comes with one for the same statement. */
-async function whileChecked(second: string) {
+async function whileChecked(
+  second: string,
+  single = event({ arguments: { title: "Dentist" }, worker_fills: ["calendar", "start"] }),
+) {
   const at = await owner("Put the date from Ilse's message into my calendar");
-  const single = event({ arguments: { title: "Dentist" }, worker_fills: ["calendar", "start"] });
   at.state.givenSources = [{ kind: "mail" }];
   const hold = Promise.withResolvers<void>();
   at.state.whileJudging = () => hold.promise;
@@ -2630,6 +2632,36 @@ test.each(["a no", "an error", "a stopped worker"] as const)(
     expect(at.chat.calendar).toHaveLength(isStopped ? 1 : 0);
   },
 );
+
+test("a call that can be either of two waits while one of them is checked", async () => {
+  // The shorter hour is not the one that was stated, so nothing tells for which of them it is.
+  const either = adds({ start: "2026-12-29T10:00" });
+  const { at, first, hold } = await whileChecked(either, event({}, { arguments: EYES }));
+  hold.resolve();
+  await first;
+  expect(at.chat.calendar).toEqual([ADDED]);
+});
+
+test("what they asked for twice is checked twice at once, and a third call waits", async () => {
+  const at = await owner("Put the dentist into both my calendars, Tuesday at ten");
+  const twice = event({}, {});
+  at.state.givenSources = [{ kind: "mail" }];
+  const hold = Promise.withResolvers<void>();
+  at.state.whileJudging = () => hold.promise;
+  const adding = [];
+  for (const [nth, calendar] of ["own", "work"].entries()) {
+    at.state.script = adds({ calendar });
+    adding.push(at.handOver(twice));
+    await until(() => at.state.judged.length > nth, "the check");
+  }
+  at.state.script = adds({ calendar: "third" });
+  await at.goes(twice);
+  expect(JSON.stringify(at.state.replies)).toContain("can be tried again");
+  hold.resolve();
+  await Promise.all(adding);
+  expect(at.shown()).toBe(0);
+  expect(at.chat.calendar.toSorted()).toEqual([ADDED, ADDED.replace("own", "work")]);
+});
 
 test("the same hour as something for others is checked, and the same calendar gets a card", async () => {
   const workshop = { arguments: { title: "Workshop", calendar: "own" }, worker_fills: ["start"] };

@@ -1121,15 +1121,16 @@ export class PluginApprovals {
         })),
       );
       /** For each statement that the call can belong to, the first of its times that is still free. */
-      const freeClaims = () => {
+      const firstFree = () => {
         const held = new Set([
           ...this.#beingChecked,
           ...this.#everywhere(session).flatMap(({ state, matches: of }) =>
             state === "not_run" ? [] : of,
           ),
         ]);
-        return claims.flatMap((times) => times.find(({ id }) => !held.has(id)) ?? []);
+        return claims.map((times) => times.find(({ id }) => !held.has(id)));
       };
+      const freeClaims = () => firstFree().flatMap((claim) => claim ?? []);
       const withClaims = () => [...freeClaims().map(({ id }) => id), ...matches];
       /** The card tells the owner for whom this person was taken, and nothing else is in doubt. */
       let settlesRecipient = false;
@@ -1240,7 +1241,9 @@ export class PluginApprovals {
       }
 
       // A card for this one would not stop the other, and the owner would get both for one request.
-      if (!freeClaims().length && claims.flat().some(({ id }) => this.#beingChecked.has(id)))
+      const free = firstFree();
+      const isChecking = ({ id }: { id: string }) => this.#beingChecked.has(id);
+      if (claims.some((times, one) => !free[one] && times.some(isChecking)))
         return settle("busy", undefined, undefined, BEING_CHECKED);
 
       const { threadGeneration } = scope;
