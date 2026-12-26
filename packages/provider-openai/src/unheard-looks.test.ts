@@ -18,6 +18,7 @@ const KINDS = ["camera", "capture", "phone screen", "Mac window", "Mac task"] as
 type Kind = (typeof KINDS)[number];
 const isMac = (kind: Kind) => kind.startsWith("Mac");
 
+type Talk = readonly [who: "she" | "they", startMs: number, endMs: number];
 type Said = readonly [startMs: number, endMs: number, words: string];
 
 const open: OpenAiLiveGateway[] = [];
@@ -97,6 +98,7 @@ async function call(
     });
   const owner = speaks("input");
   const she = speaks("output");
+  const talkOf = { she, they: owner };
   const placed = new Set<unknown>();
   const arm = () =>
     gateway.armVisualSnapshot({
@@ -136,6 +138,17 @@ async function call(
         she(at, at + 200, "Rosenweg ");
       }
       for (const said of left) owner(...said);
+    },
+    /** Who speaks from when to when, in pieces as short as those of Live. */
+    exchange(said: readonly Talk[]) {
+      const pieces = said.flatMap(([who, from, to]) =>
+        Array.from({ length: Math.ceil((to - from) / 200) }, (_, index) => {
+          const at = from + index * 200;
+          return { who, at, until: Math.min(at + 200, to) };
+        }),
+      );
+      for (const { who, at, until } of pieces.toSorted((a, b) => a.at - b.at))
+        talkOf[who](at, until, "Rosenweg ");
     },
     /** They ask about a second capture. */
     asksAgain(startMs: number, endMs: number, question: string) {
@@ -310,7 +323,7 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     expect(c.notes()).toHaveLength(1);
   });
 
-  test.each<[string, readonly (readonly ["she" | "they", number, number])[]]>([
+  test.each<[string, readonly Talk[]]>([
     [
       "thank her and ask on without a word over hers",
       [
@@ -327,6 +340,15 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
         ["they", 6_900, 7_700],
         ["she", 7_900, 8_500],
         ["they", 8_700, 10_000],
+      ],
+    ],
+    [
+      "speak in her short pauses",
+      [
+        ["she", 5_000, 5_600],
+        ["they", 5_620, 5_740],
+        ["she", 5_760, 6_000],
+        ["they", 6_020, 6_300],
       ],
     ],
     [
@@ -348,9 +370,7 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     ],
   ])("is not noted if they %s", async (_how, said) => {
     const c = await call(kind);
-    for (const [who, from, to] of said)
-      for (let at = from; at < to; at += 200)
-        (who === "she" ? c.she : c.owner)(at, Math.min(at + 200, to), "Rosenweg ");
+    c.exchange(said);
     await turnEnds();
     expect(c.notes()).toEqual([]);
     c.she(13_000, 14_000, "The dentist is at half past nine.");
@@ -363,12 +383,115 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     expect(next[0]!.visual).toBeFalsy();
   });
 
+  test.each<[string, readonly Talk[]]>([
+    [
+      "a few words and a pause",
+      [
+        ["she", 5_000, 6_000],
+        ["she", 7_400, 9_600],
+        ["they", 9_100, 12_000],
+      ],
+    ],
+    [
+      "a few words and a long pause",
+      [
+        ["she", 5_000, 6_000],
+        ["she", 9_000, 11_000],
+        ["they", 9_400, 12_000],
+      ],
+    ],
+    [
+      "a few words that they answered",
+      [
+        ["she", 5_000, 6_000],
+        ["they", 6_300, 6_700],
+        ["she", 7_000, 9_600],
+        ["they", 9_100, 12_000],
+      ],
+    ],
+    [
+      "its beginning and a word of theirs",
+      [
+        ["she", 5_000, 5_500],
+        ["they", 5_700, 6_100],
+        ["she", 6_300, 8_500],
+        ["they", 8_000, 11_000],
+      ],
+    ],
+    [
+      "several remarks",
+      [
+        ["she", 5_000, 5_600],
+        ["they", 5_800, 6_200],
+        ["she", 6_400, 7_000],
+        ["they", 7_200, 7_600],
+        ["she", 7_800, 10_000],
+        ["they", 9_500, 12_000],
+      ],
+    ],
+  ])("is noted if she got to it after %s and was cut off", async (_what, said) => {
+    const c = await call(kind);
+    c.exchange(said);
+    await turnEnds();
+    c.owner(20_000, 21_000, "So.");
+    await turnEnds();
+    expect(c.notes()).toHaveLength(1);
+  });
+
+  // There, what they ask next takes the place of the look.
+  test.if(kind !== "Mac window")(
+    "is noted if she first replied to something else and was then cut off",
+    async () => {
+      const c = await call(kind, { answersLate: false });
+      c.owner(2_000, 3_500, "And when is the dentist?");
+      await turnEnds();
+      c.answer();
+      c.place(5_000);
+      c.exchange([
+        ["she", 5_200, 8_000],
+        ["she", 9_500, 11_500],
+        ["they", 11_000, 13_000],
+      ]);
+      await turnEnds();
+      c.owner(20_000, 21_000, "So.");
+      await turnEnds();
+      expect(c.notes()).toHaveLength(1);
+    },
+  );
+
+  test("is not decided while she has said only a few words", async () => {
+    const c = await call(kind);
+    c.she(5_000, 6_000, "Hm, let me see.");
+    await turnEnds();
+    c.owner(7_000, 7_400, "Okay.");
+    expect(c.notes()).toEqual([]);
+    await turnEnds();
+    c.exchange([
+      ["she", 8_500, 10_500],
+      ["they", 10_000, 12_000],
+    ]);
+    await turnEnds();
+    c.owner(20_000, 21_000, "So.");
+    await turnEnds();
+    expect(c.notes()).toHaveLength(1);
+  });
+
+  test("is said to be open on a new connection if she had said only a few words", async () => {
+    const c = await call(kind);
+    c.she(5_500, 6_500, "Hm, let me see.");
+    await turnEnds();
+    await c.replace();
+    c.owner(100, 900, "Can you hear me?");
+    await turnEnds();
+    expect(c.notes()).toHaveLength(1);
+  });
+
   test("is not taken for told by the end of what she was saying when it reached her", async () => {
     const c = await call(kind, { answersLate: false });
     c.answer();
-    c.talk(4_600, 5_400, []);
+    c.talk(4_600, 7_200, []);
     c.place(5_000);
-    c.talk(6_800, 8_800, [[7_200, 9_500, "Nora wrote about lunch."]]);
+    c.talk(8_600, 10_600, [[9_000, 11_500, "Nora wrote about lunch."]]);
     await turnEnds();
     c.owner(20_000, 21_000, "So.");
     await turnEnds();
@@ -489,7 +612,7 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
 
   test("is not said to be open there if she told it before", async () => {
     const c = await call(kind);
-    c.she(5_500, 7_000, "It is 4711 Rosenweg.");
+    c.she(5_500, 7_500, "It is 4711 Rosenweg, on the top line.");
     await turnEnds();
     await c.replace();
     c.owner(100, 900, "Can you hear me?");

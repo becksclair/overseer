@@ -7311,6 +7311,7 @@ export class OpenAiLiveGateway {
       call.looks.sent(call.lastAppend!, {
         kind: state.desktopMode ? "mac" : "look",
         question: state.question,
+        askedMs: state.askedUntilMs ?? Infinity,
         generation: state.snapshotGeneration,
       });
     if (call.desktopWork === state) {
