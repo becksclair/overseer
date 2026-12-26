@@ -310,6 +310,7 @@ import {
   recordedSources,
   recordSources,
   snapshotSources,
+  tellsOutsideRecap,
   hiddenReplies,
   isHiddenTask,
   askedSources,
@@ -8134,6 +8135,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               const privateStartup = Boolean(
                 surroundings.location ||
                 ownerBriefing?.hasUntrustedExternal ||
+                tellsOutsideRecap(ledger.database, ownerBriefing?.included.get("episodes")) ||
                 (typed && drawsOnOutside(typed.sources)) ||
                 existingConnection?.privateStartup ||
                 recoveringMediaConnection?.privateStartup ||
@@ -11373,7 +11375,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             if (isCurrent()) {
               // Only now is it sure to be sent, and a limit holds for the whole call.
               if (isUnrecorded) limitUnrecorded(sessionId, providerSessionId);
-              if (!withdraws && message.trust !== "owner_memory") connection.privateStartup = true;
+              if (
+                !withdraws &&
+                (message.trust !== "owner_memory" ||
+                  (source === "episodes" && tellsOutsideRecap(ledger.database, items)))
+              )
+                connection.privateStartup = true;
               return true;
             }
             // What it was made from is outdated, perhaps only in part.

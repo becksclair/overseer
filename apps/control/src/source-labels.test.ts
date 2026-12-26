@@ -91,6 +91,57 @@ test("a recap has the sources of everything it was written from, also of what is
   expect(other.sources).toBe("kept-out");
 });
 
+test("a recap that can hold the words of someone else is outside text from then on", () => {
+  const { ledger } = openLedger();
+  startSession(ledger, "today");
+  const { database } = ledger;
+  const task = exchange(ledger, "today", "What do I have to buy?", "Rope.");
+  // The owner's own memory and other sessions are theirs too.
+  recordSources(database, "today", task, [{ kind: "memory" }, { kind: "session" }]);
+  const { pointerId } = recapOf(ledger, "today", "shopping", [task]);
+  const recap = () => ledger.contextPointers.getPointer(pointerId)!;
+  expect(recap()).toMatchObject({ trust: "owner_memory", sources: [{}, {}] });
+
+  // A verdict of what she had read can come after the recap.
+  recordSources(database, "today", task, [{ ...chat, isCarried: true }]);
+  expect(recap().trust).toBe("untrusted_external");
+  const { sources: _, ...written } = recap();
+  ledger.contextPointers.upsertPointer({ ...written, trust: "owner_memory" });
+  expect(recap().trust).toBe("untrusted_external");
+});
+
+test("a recap saved before its labels decided its trust is marked once the ledger is opened", () => {
+  const opened = openLedger();
+  startSession(opened.ledger, "today");
+  const saved = {
+    drawn: saveCall(opened.ledger, "today", "climbing", { sources: [{ kind: "memory" }, chat] }),
+    own: saveCall(opened.ledger, "today", "shopping", {
+      sources: [{ kind: "memory" }, { kind: "session" }],
+    }),
+    plain: saveCall(opened.ledger, "today", "kayaking", { sources: [] }),
+    keptOut: saveCall(opened.ledger, "today", "passwords", { sources: null }),
+    old: saveCall(opened.ledger, "today", "beekeeping"),
+  };
+  const { ledger } = opened;
+  ledger.database.run("UPDATE context_pointers SET forkable = 1");
+  const states = () =>
+    Object.entries(saved).map(([name, { pointerId }]) => {
+      const { trust, forkable } = opened.ledger.contextPointers.getPointer(pointerId)!;
+      return [name, trust, forkable];
+    });
+  // A later start changes nothing more.
+  for (const _ of [1, 2]) {
+    opened.reopen("SELECT 1");
+    expect(states()).toEqual([
+      ["drawn", "untrusted_external", false],
+      ["own", "owner_memory", true],
+      ["plain", "owner_memory", true],
+      ["keptOut", "owner_memory", true],
+      ["old", "owner_memory", true],
+    ]);
+  }
+});
+
 test("a reply and its recap are kept out from the limit of the call on, and only as long as it holds", () => {
   const { ledger } = openLedger();
   const { database } = ledger;

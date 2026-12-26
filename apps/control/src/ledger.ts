@@ -219,6 +219,7 @@ import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import {
   createSourceLabels,
+  markOutsideRecaps,
   eventSources,
   isHiddenReply,
   isHiddenTask,
@@ -1116,6 +1117,7 @@ export class Ledger {
       calls: (...withdrawal) => withdrawFromCalls(this.database, ...withdrawal),
     });
     this.migrate(path);
+    markOutsideRecaps(this.database);
     this.conversation = new MainConversation(this.database);
     this.objectives = new ObjectiveStore(this.database);
     this.standingInstructions = new StandingInstructionStore(this.database);

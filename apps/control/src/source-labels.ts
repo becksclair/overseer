@@ -68,6 +68,37 @@ export const lentSources = (sources: Sources): Sources =>
       ])
     : sources;
 
+const OWN_KINDS: readonly SourceKind[] = ["memory", "session"];
+/**
+ * Whether its labels say that it can hold the words of someone other than the owner. Their memory
+ * and their other sessions are the owner's own. What someone else wrote there is not always named,
+ * so a text without such labels is the owner's own only if its trust says so too.
+ */
+export const holdsOutsideText = (sources: Sources): boolean =>
+  areNamed(sources) && sources.some(({ kind }) => !OWN_KINDS.includes(kind));
+
+/** Recaps of calls with the owner that turn out to hold the words of someone else. */
+const MARK_OUTSIDE = `
+  UPDATE context_pointers SET trust = 'untrusted_external', forkable = 0
+  WHERE kind IN ('episode', 'live_fork') AND trust = 'owner_memory'
+`;
+/**
+ * For recaps saved with their labels but before those decided their trust. Each start asks again,
+ * which finds nothing once they are marked.
+ */
+export function markOutsideRecaps(database: Database): void {
+  if (!hasSourceLabels(database)) return;
+  database
+    .query(`
+      ${MARK_OUTSIDE} AND EXISTS (
+        SELECT 1 FROM json_each(sources) AS label
+        WHERE json_extract(sources, label.fullkey || '.kind')
+          NOT IN (SELECT value FROM json_each(?))
+      )
+    `)
+    .run(JSON.stringify(OWN_KINDS));
+}
+
 /** What a briefing about these items draws on. Memories, recaps and reports bring what they were made from. */
 export function ambientSources(
   database: Database,
@@ -98,6 +129,22 @@ export function ambientSources(
     ...items.map(({ sources }) => sources ?? []),
   ]);
 }
+
+/**
+ * Whether a briefing with these recaps tells someone else's words. That goes by the trust of each
+ * recap, because its labels do not always say so: a memory that someone else wrote is a memory.
+ */
+export const tellsOutsideRecap = (
+  database: Database,
+  items: readonly Pick<AmbientItem, "key">[] = [],
+): boolean =>
+  database
+    .query(`
+      SELECT 1 FROM context_pointers
+      WHERE kind IN ('episode', 'live_fork') AND trust != 'owner_memory'
+        AND ref_id IN (SELECT value FROM json_each(?)) LIMIT 1
+    `)
+    .get(JSON.stringify(items.map(({ key }) => key))) !== null;
 
 /**
  * The outside sources behind each task, spoken turn, helper and saved Brain message. Pointers keep
@@ -485,6 +532,11 @@ export function labelPointer(
       RETURNING pointer_id AS id
     `)
     .all(sessionId, kind, refId, JSON.stringify(sources));
+  // It can repeat what its call was told, however the call began.
+  if (kind === "episode" && holdsOutsideText(sources))
+    database
+      .query(`${MARK_OUTSIDE} AND parent_session_id = ? AND ref_id = ?`)
+      .run(sessionId, refId);
   // A recap that is kept out is closed to its own session too, so what any thread has of it goes.
   if (kind === "episode" && sources === "kept-out")
     for (const { id } of labelled) withdrawPointer(database, id);

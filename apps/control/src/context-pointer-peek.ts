@@ -13,8 +13,10 @@ import {
   contextPointerKindSchema,
   extractFtsTerms,
   foldPointerSearchText,
+  isNamedRecap,
   isUntrustedPointerTrust,
   pointerSources,
+  recapOrigin,
   scorePointerRelationshipBoost,
   scoreRecentTurnsAgainstPointer,
   scrubOwnerPointerText,
@@ -544,7 +546,8 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
       }
     }
     const isLent = pointer.parentSessionId !== input.parentSessionId;
-    if ((isLent || !allowUntrusted) && isUntrustedPointerTrust(trust)) continue;
+    if (((isLent && !isNamedRecap(pointer)) || !allowUntrusted) && isUntrustedPointerTrust(trust))
+      continue;
     const salience = computePointerSalience(pointer, nowMs, salienceConfig);
     const match = scoreUtteranceAgainstPointer(utterance, pointer, salience.tier);
     const matchedFields = new Set(match.matchedFields);
@@ -641,7 +644,7 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
 
     const loops =
       pointer.openLoops.length > 0 ? ` Open loops: ${pointer.openLoops.join("; ")}.` : "";
-    const rawExcerpt = `[${pointer.pointerId} · ${pointer.kind} · ${pointer.state}] ${pointer.title} — ${pointer.summary}${loops}`;
+    const rawExcerpt = `[${pointer.pointerId} · ${pointer.kind} · ${pointer.state}]${recapOrigin(pointer)} ${pointer.title} — ${pointer.summary}${loops}`;
 
     let excerpt: string;
     let fenceNonce: string | undefined;
@@ -698,7 +701,8 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
 }
 
 /** Look only for details missing from a directly matched call summary. Never fall back
- * to a time window or the session as a whole when the provider leg is unknown. */
+ * to a time window or the session as a whole when the provider leg is unknown. What it gives are the
+ * owner's own words alone, so it does not matter what else the call heard. */
 export function recallVoiceTurns(
   database: Database,
   store: ContextPointerStore,
@@ -712,7 +716,7 @@ export function recallVoiceTurns(
   const leg = pointer?.providerSessionId;
   if (
     !pointer ||
-    pointer.trust !== "owner_memory" ||
+    pointer.trust === "fenced_phone_caller" ||
     !leg ||
     leg.includes(":") ||
     leg === current?.providerSessionId ||
