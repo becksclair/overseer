@@ -11,7 +11,7 @@ import { toolService } from "./control-service-fixture.ts";
 import type { OutboundErrandToolBindingFactory } from "./outbound-errand.ts";
 import type { RequestProgress } from "./request-progress.ts";
 
-const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1 };
+const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, longApprovalCards: 1 };
 const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1 };
 const errand = { venueName: "Bakery", phoneNumber: "+34910000000", goal: "Order a cake" };
 
@@ -117,6 +117,34 @@ test.each(["deny", "approve"] as const)("a script needs a card (%s)", async (dec
   expect(at.reached).toEqual(decision === "deny" ? [] : ["js"]);
 });
 
+test("a card shows every line of a long script, and what a reader cannot see", async () => {
+  await using at = await owner("desktop");
+  const lines = Array.from({ length: 400 }, (_, line) => `await step(${line});`);
+  const call = at.invoke("js", { code: ["// First\u202e", ...lines].join("\n"), title: "Steps" });
+  const { args } = (await at.card()) as unknown as { args: { summary: string } };
+  expect(args.summary.split("\n")).toEqual([
+    "Script:",
+    "  // First\\u202e",
+    ...lines.map((line) => `  ${line}`),
+    'Also: {"title":"Steps"}',
+  ]);
+  at.answer((await at.card()) as never, "deny");
+  expect(await call).toMatchObject(DENIED);
+});
+
+test.each([
+  ["too long", { code: "é".repeat(120_000) }],
+  ["too deeply nested", { code: "1", data: JSON.parse(`${'{"a":'.repeat(30)}1${"}".repeat(30)}`) }],
+  ["too many values", { code: "1", data: Array.from({ length: 60_000 }, () => 1) }],
+])("what is %s to show in full is refused with that reason", async (_, args) => {
+  await using at = await owner("desktop");
+  expect(await at.invoke("js", args)).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("too long or too deeply nested to show them all of it"),
+  });
+  expect(at.reached).toEqual([]);
+});
+
 test("the owner's word lets it run", async () => {
   await using at = await owner("desktop");
   at.progress.isOwnerSilent = false;
@@ -204,6 +232,7 @@ test("keypad tones on a phone call need a card too", async () => {
   expect(at.offers("send_dtmf")).toBeTrue();
   const call = at.invoke("send_dtmf", { digits: "1" });
   const card = await at.card();
+  expect(JSON.stringify(card)).toContain("Keypad tones: 1");
   at.answer(card, "deny");
   expect(await call).toMatchObject(DENIED);
   expect(at.reached).toEqual([]);

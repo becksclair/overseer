@@ -470,7 +470,7 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
       }),
     ).toBe(false);
 
-    // Subagent AbortSignal clears the approval card immediately and strips hidden/control chars.
+    // Subagent AbortSignal clears the approval card immediately. What a reader cannot see is written out.
     const abortCtrl = new AbortController();
     const abortedCall = authorize({
       plugin: "tidal-connector\u200B",
@@ -485,7 +485,10 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
       decision: "require_approval",
       signal: abortCtrl.signal,
     });
-    expect(approvals.currentCard(scope)?.args.plugin).toBe("tidal-connector");
+    expect(approvals.currentCard(scope)?.args).toMatchObject({
+      plugin: "tidal-connector\\u200b",
+      summary: '{"note":"bad\\u0000text\\u202e"}',
+    });
     abortCtrl.abort();
     expect(await abortedCall).toBe(false);
     expect(approvals.currentCard(scope)).toBeUndefined();

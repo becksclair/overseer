@@ -139,6 +139,7 @@ export {
   approvalFileRequestSchema,
   approvalFileResponseSchema,
   codingInstructionSchema,
+  SHORT_APPROVAL_SUMMARY,
   isDaemonApprovalId,
   outgoingMessageSchema,
   pluginMcpApprovalSchema,

@@ -531,6 +531,7 @@ const words = {
         over: notAsked,
         no_screen: notAsked,
         outdated_app: notAsked,
+        unshowable: notAsked,
         busy: notAsked,
       }[state];
       return `Overseer's own record, not the worker's: on ${minute(at)} ${how}.`;
@@ -582,6 +583,7 @@ const words = {
         over: notAsked,
         no_screen: notAsked,
         outdated_app: notAsked,
+        unshowable: notAsked,
         busy: notAsked,
       }[state];
       return `Registro de Overseer, no del trabajo: el ${minute(at)} ${how}.`;

@@ -171,6 +171,7 @@ async function createServiceHarness(
         owner: "desktop",
         actionApprovalCards: 1,
         pluginApprovalCards: options.pluginApprovalCards === false ? undefined : 1,
+        longApprovalCards: 1,
       }),
     ),
   );
@@ -1526,7 +1527,7 @@ test("R1 security hardening: DeferredToolRegistry tool_search taint, mid-approva
     );
     expect(searchPortable).toMatchObject({ kind: "untrusted", source: "portable-mcp" });
 
-    // S5: Large arguments (> 1,800 chars) still preserve deliveryAction, hydrationMode, and instructions on the approval card.
+    // S5: The approval card shows all arguments, however long, after the security-critical controls.
     const largePad = "z".repeat(2_000);
     const taintedSubPromise = deferredTurn.invoke(
       SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME,
@@ -1546,6 +1547,7 @@ test("R1 security hardening: DeferredToolRegistry tool_search taint, mid-approva
     expect(card.args.summary).toContain("CRITICAL_VISIBLE_INSTRUCTION");
     expect(card.args.summary).toContain("read_only_summary");
     expect(card.args.summary).toContain("nudge");
+    expect(card.args.summary).toContain(largePad);
     await h.respondApproval(card.approvalId, "approve", "cmd-deferred-tainted-approve");
 
     // S4: Oversized remoteSubscriptionId (> 256 chars) is clamped cleanly without throwing ZodError.

@@ -135,6 +135,9 @@ const outgoingChatSchema = z.strictObject({
 /** The exact message an approved send delivers. Nothing in it may be shortened: a longer one is refused. */
 export const outgoingMessageSchema = z.union([outgoingEmailSchema, outgoingChatSchema]);
 
+/** The longest summary that every app shows. A longer one needs `longApprovalCards`. */
+export const SHORT_APPROVAL_SUMMARY = 2_000;
+
 export const pluginMcpApprovalSchema = z.strictObject({
   state: z.literal("pending"),
   taskId: z.string().min(1),
@@ -146,7 +149,8 @@ export const pluginMcpApprovalSchema = z.strictObject({
     plugin: approvalLine,
     server: approvalLine,
     mcpTool: approvalLine,
-    summary: approvalText.max(2_000),
+    /** All of what is approved, unless it is a message. A line that starts with a space goes on. */
+    summary: approvalText,
     destructive: z.boolean(),
     /**
      * Only sent to a client that says it can show it: an email needs `messageApprovalCards` and a

@@ -8,6 +8,7 @@
  */
 import { currentModelToolName } from "@overseer/operator-contract";
 import type { ActionDetails } from "./action-review.ts";
+import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import {
   CLOSE_AGENT_TOOL_NAME,
   LIST_AGENTS_TOOL_NAME,
@@ -172,9 +173,9 @@ export function aboutCall(
   covers: string[],
   lines: Record<string, unknown>,
 ): ActionDetails | undefined {
-  const details = Object.entries(lines).flatMap(([label, value]) =>
-    typeof value === "string" ? { label, value } : [],
-  );
+  const known = Object.entries(lines).filter(([, value]) => typeof value === "string");
+  const { shown } = sanitize({ shown: known }, environmentSecrets(process.env));
+  const details = (shown as [string, string][]).map(([label, value]) => ({ label, value }));
   return details.length === Object.keys(lines).length ? { details, covers } : undefined;
 }
 

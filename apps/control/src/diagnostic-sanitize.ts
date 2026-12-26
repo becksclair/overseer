@@ -6,6 +6,8 @@ export const FIELD_CHARS = 256 * 1024;
 const EVENT_CHARS = 2 * 1024 * 1024;
 const EVENT_VALUES = 50_000;
 const MAX_DEPTH = 24;
+/** Stands for what is nested deeper than this. */
+export const TOO_DEEP = "[omitted: nested too deeply]";
 
 const sensitiveKey =
   /^(?:(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|ticket|pairing[-_]?code|dtmf[-_]?digits|digits|blendshapes|owner[-_]?embedding|observable[-_]?cues|facial[-_]?cues|cue[-_]?text|perceived[-_]?state|[\w-]*(?:(?:api|access|private)[-_]?key|password|passwd|passphrase|secret|credentials?|capability|sdp|token))$/iu;
@@ -161,7 +163,7 @@ export function sanitize(fields: Record<string, unknown>, secrets: Iterable<stri
     if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer)
       return `[omitted ${value.byteLength} bytes]`;
     if (open.has(value)) return "[circular]";
-    if (depth >= MAX_DEPTH) return "[omitted: nested too deeply]";
+    if (depth >= MAX_DEPTH) return TOO_DEEP;
     open.add(value);
     try {
       if (Array.isArray(value)) {

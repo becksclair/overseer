@@ -1,5 +1,6 @@
 import {
   pluginMcpApprovalSchema,
+  SHORT_APPROVAL_SUMMARY,
   type OutgoingMessage,
   type PluginMcpApproval,
 } from "@overseer/protocol";
@@ -12,7 +13,7 @@ import {
 } from "./daemon-tool-approvals.ts";
 import { keepsDelivery } from "@overseer/brain-operator";
 import { isDeepStrictEqual } from "node:util";
-import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import { environmentSecrets, sanitize, TOO_DEEP } from "./diagnostic-sanitize.ts";
 import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import type { ActionDetails } from "./action-review.ts";
@@ -27,8 +28,10 @@ import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 export const pluginApprovalPrefix = "daemon:plugin:";
 
 const APPROVAL_TTL_MS = 2 * 60_000;
-/** A message takes longer to read than an action does. */
-const MESSAGE_APPROVAL_TTL_MS = 10 * 60_000;
+/** A message, or a long action, takes longer to read. */
+const LONG_APPROVAL_TTL_MS = 10 * 60_000;
+/** A phone closes its connection on a frame over 256 KiB, and a card is most of one. */
+const MAX_CARD_BYTES = 200_000;
 
 /** What became of a request for approval. The model is told which, so it never has to guess. */
 export type PluginApprovalOutcome =
@@ -41,6 +44,7 @@ export type PluginApprovalOutcome =
   | "screen_lost"
   | "no_screen"
   | "outdated_app"
+  | "unshowable"
   | "busy";
 
 const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
@@ -54,9 +58,14 @@ const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
   screen_lost: "The screen showing the approval card went away before the owner answered.",
   no_screen: "The owner was not asked: no connected screen can show an approval card right now.",
   outdated_app:
-    "The owner was not asked: the Overseer app they are using is an older version that cannot show a message for approval, so that app needs an update. The plugin and its connection are fine.",
+    "The owner was not asked: the Overseer app they are using is an older version that cannot show all of what they would approve, so that app needs an update. The plugin and its connection are fine.",
+  unshowable:
+    "The owner was not asked: this is too long or too deeply nested to show them all of it on a card, and they approve nothing that they cannot read. It can be asked for in a shorter form or in parts.",
   busy: "The owner was not asked: another approval card is already waiting for an answer.",
 };
+
+/** What a card shows of a call. Not every app can show a message or a long summary. */
+export type ShownCall = Pick<PluginMcpApproval["args"], "message" | "summary">;
 
 /** Whether the owner's screen can show a card now or, if not, why the owner cannot be asked. */
 export type PluginApprovalScreen = "ready" | "no_screen" | "outdated_app" | "busy";
@@ -202,49 +211,44 @@ type Pending = {
   finish(outcome: PluginApprovalOutcome): void;
 };
 
-function sanitizeApprovalLine(text: string, fallback = "unknown", most = 160): string {
-  const cleaned = text
-    .replace(HIDDEN_CONTROL_CHARS, "")
-    .replace(LINE_BREAK_CHARS, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  const points = Array.from(cleaned);
-  const sliced = (points.length > most ? `${points.slice(0, most - 1).join("")}…` : cleaned).trim();
-  return sliced && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(sliced) ? sliced : fallback;
-}
+/** The secrets of the daemon's own environment, which no card shows. */
+const secrets = () => environmentSecrets(process.env);
 
-function summarizeArgs(args: Record<string, unknown>, most = 1_800): string {
-  const keys = Object.keys(args);
-  if (keys.length === 0) return "(no arguments)";
-  try {
-    const secrets = new Set(environmentSecrets(process.env));
-    const scrubbed = sanitize(args, secrets);
-    const raw = JSON.stringify(scrubbed)
-      .replace(HIDDEN_CONTROL_CHARS, "")
-      .replace(/[\p{Zl}\p{Zp}]/gu, " ");
-    const points = Array.from(raw);
-    const truncated = points.length > most ? `${points.slice(0, most - 3).join("")}...` : raw;
-    const trimmed = truncated.trim();
-    return trimmed && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(trimmed)
-      ? trimmed
-      : `(${keys.length} arguments)`;
-  } catch {
-    return `(${keys.length} arguments)`;
-  }
+/** Writes out what a reader cannot see, so that nothing of it goes unnoticed. */
+const visible = (text: string, unseen = HIDDEN_CONTROL_CHARS) =>
+  text.replace(unseen, (hidden) =>
+    hidden.replace(/[^]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`),
+  );
+
+const shownLine = (text: string, fallback: string) =>
+  visible(text).replace(LINE_BREAK_CHARS, " ").replace(/\s+/g, " ").trim() || fallback;
+
+/** The arguments as JSON, or nothing if a part of them would be missing from it. */
+function shownArguments(args: Record<string, unknown>): string | undefined {
+  if (Object.keys(args).length === 0) return "(no arguments)";
+  const scrubbed = sanitize(args, secrets());
+  const text = JSON.stringify(scrubbed);
+  if (text.includes(TOO_DEEP) || ("truncated" in scrubbed && !("truncated" in args))) return;
+  return visible(visible(text), /[\p{Zl}\p{Zp}]/gu);
 }
 
 /**
- * One line for each detail, so that a value cannot pass for another one, and then the arguments the
- * details leave out. They share the card's room, so a long value cannot push a line off it.
+ * All details, each on lines of its own, and then the arguments that they leave out. The further
+ * lines of a value are set in, so that none of them can pass for another detail.
  */
-function describeAction({ details, covers }: ActionDetails, args: Record<string, unknown>): string {
+function describeAction(
+  { details, covers }: ActionDetails,
+  args: Record<string, unknown>,
+): string | undefined {
   const others = Object.entries(args).filter(([name]) => !covers.includes(name));
-  const rest = others.length ? [`Also: ${summarizeArgs(Object.fromEntries(others), 600)}`] : [];
-  const room = Math.floor((1_800 - rest.join().length) / details.length);
-  const lines = details.map(({ label, value }) =>
-    sanitizeApprovalLine(`${label}: ${value.trim() || "(none)"}`, label, room),
-  );
-  return [...lines, ...rest].join("\n");
+  const rest = others.length ? shownArguments(Object.fromEntries(others)) : "";
+  if (rest === undefined) return;
+  const shown = details.map(({ label, value }) => {
+    const lines = visible(value.trim() || "(none)").split(/\r\n|[\r\n\p{Zl}\p{Zp}]/u);
+    const text = lines.length > 1 ? ["", ...lines].join("\n  ") : ` ${lines[0]}`;
+    return `${shownLine(label, "Detail")}:${text}`;
+  });
+  return [...shown, ...(rest ? [`Also: ${rest}`] : [])].join("\n");
 }
 
 /**
@@ -367,7 +371,7 @@ export class PluginApprovals {
   bind(
     scope: DaemonToolScope,
     current: () => boolean,
-    screen: (message: OutgoingMessage | undefined) => PluginApprovalScreen,
+    screen: (shown: ShownCall) => PluginApprovalScreen,
     refresh: () => void,
     options: {
       signal?: AbortSignal;
@@ -489,8 +493,14 @@ export class PluginApprovals {
       }
       if (decision === "allow")
         return settle(valid() || (!signal.aborted && options.goesOn?.()) ? "approved" : "over");
+      const summary = message
+        ? "(shown as a message)"
+        : details
+          ? describeAction(details, toolArgs)
+          : shownArguments(toolArgs);
+      const display: ShownCall = { summary: summary ?? "", ...(message && { message }) };
       const look = (): PluginApprovalScreen => {
-        const now = screen(message);
+        const now = screen(display);
         return now === "no_screen" && options.ownerReturns?.() ? "ready" : now;
       };
       const ready = this.#pending.has(session) ? "busy" : look();
@@ -498,10 +508,9 @@ export class PluginApprovals {
       if (!signal.aborted && ready !== "ready") return settle(ready);
       if (!valid()) return settle("over");
 
-      const safePlugin = sanitizeApprovalLine(plugin, "plugin");
-      const safeServer = sanitizeApprovalLine(server, "server");
-      const safeTool = sanitizeApprovalLine(tool.name, "tool");
-      const safeSummary = details ? describeAction(details, toolArgs) : summarizeArgs(toolArgs);
+      const safePlugin = shownLine(plugin, "plugin");
+      const safeServer = shownLine(server, "server");
+      const safeTool = shownLine(tool.name, "tool");
       const candidate: PluginMcpApproval = {
         state: "pending",
         taskId: scope.taskId,
@@ -510,17 +519,16 @@ export class PluginApprovals {
           Date.now() +
           (options.ownerReturns?.()
             ? RETURN_APPROVAL_LIFETIME_MS
-            : message
-              ? MESSAGE_APPROVAL_TTL_MS
+            : message || display.summary.length > SHORT_APPROVAL_SUMMARY
+              ? LONG_APPROVAL_TTL_MS
               : APPROVAL_TTL_MS),
         tool: "plugin_mcp_call",
         args: {
           plugin: safePlugin,
           server: safeServer,
           mcpTool: safeTool,
-          summary: safeSummary,
           destructive,
-          ...(message && { message }),
+          ...display,
         },
         reason: tainted
           ? destructive
@@ -538,21 +546,9 @@ export class PluginApprovals {
       if (acted.isOwnerSilent)
         candidate.reason +=
           " This comes from a check after the last reply. You have not said anything since.";
-      const parsedCard = pluginMcpApprovalSchema.safeParse(candidate);
-      const card: PluginMcpApproval = parsedCard.success
-        ? parsedCard.data
-        : pluginMcpApprovalSchema.parse({
-            ...candidate,
-            args: {
-              plugin: "plugin",
-              server: "server",
-              mcpTool: "tool",
-              summary: "(arguments redacted for approval display)",
-              destructive,
-              ...(message && { message }),
-            },
-            reason: `Plugin action requires owner approval (permission tier: ${permissionTier}).`,
-          });
+      const card = pluginMcpApprovalSchema.safeParse(candidate).data;
+      if (!card || Buffer.byteLength(JSON.stringify(card)) > MAX_CARD_BYTES)
+        return settle("unshowable");
 
       const { threadGeneration } = scope;
       const about = {
@@ -582,7 +578,7 @@ export class PluginApprovals {
         const lost = (): PluginApprovalOutcome | undefined => {
           if (!valid()) return "withdrawn";
           if (Date.now() >= card.expiresAt)
-            return screen(message) === "no_screen" && options.ownerReturns?.()
+            return screen(display) === "no_screen" && options.ownerReturns?.()
               ? "away"
               : "unanswered";
           const now = look();

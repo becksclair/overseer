@@ -35,7 +35,7 @@ import {
   type AnalysisCompanionControlMessage,
   type AnalysisCompanionView,
   type AnalysisSelectResultControlMessage,
-  type OutgoingMessage,
+  SHORT_APPROVAL_SUMMARY,
   type VoiceLocale,
 } from "@overseer/protocol";
 import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
@@ -187,7 +187,11 @@ import {
   type BrainSubagentCoordinator,
 } from "./brain-subagents.ts";
 import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
-import { nodeReplToolNames, type NodeReplWorkerPool } from "./node-repl-worker.ts";
+import {
+  NODE_REPL_JS_TOOL_NAME,
+  nodeReplToolNames,
+  type NodeReplWorkerPool,
+} from "./node-repl-worker.ts";
 import type { WorkGraphApprovalInput, WorkGraphProjector } from "./work-graph.ts";
 import { PluginManagerError, type PluginManager } from "./plugin-manager.ts";
 import {
@@ -206,6 +210,7 @@ import {
   type MessageApprovalScreen,
   type PluginApprovalChange,
   type PluginApprovalScreen,
+  type ShownCall,
 } from "./plugin-approvals.ts";
 import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
 import {
@@ -374,6 +379,7 @@ import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
   type PhoneCallToolEvent,
+  sendDtmfToolName,
 } from "./phone-call-tools.ts";
 import {
   bindVoiceCallTools,
@@ -441,6 +447,8 @@ type SocketData = {
   pluginApprovalCards?: boolean;
   messageApprovalCards?: boolean;
   chatApprovalCards?: boolean;
+  /** It shows a summary of any length. Others refuse a card whose summary is not short. */
+  longApprovalCards?: boolean;
   /** 1 shows pictures and plays audio, 2 also plays video. */
   approvalFilePreviews?: number;
   draftCards?: boolean;
@@ -1322,12 +1330,15 @@ function readTimeZone(value: unknown): string | undefined {
   }
 }
 
-/** Whether an app can show all of a message. One that cannot is never sent it. */
-function showsMessage(
-  { messageApprovalCards, chatApprovalCards }: SocketData,
-  message: OutgoingMessage | undefined,
+const isLongSummary = ({ summary }: ShownCall) => summary.length > SHORT_APPROVAL_SUMMARY;
+
+/** Whether an app can show all of a call. One that cannot is never sent it. */
+function showsCall(
+  { messageApprovalCards, chatApprovalCards, longApprovalCards }: SocketData,
+  shown: ShownCall,
 ): boolean {
-  if (!message) return true;
+  const { message } = shown;
+  if (!message) return longApprovalCards === true || !isLongSummary(shown);
   return ("kind" in message ? chatApprovalCards : messageApprovalCards) === true;
 }
 
@@ -2135,10 +2146,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     socket: ServerWebSocket<SocketData> | undefined,
     owner: DaemonToolScope,
     active: DaemonToolScope | undefined,
-    message: OutgoingMessage | undefined,
+    shown: ShownCall,
   ): PluginApprovalScreen {
     if (socket && !socket.data.pluginApprovalCards) return "no_screen";
-    if (socket && !showsMessage(socket.data, message) && !anyShowsCards()) return "outdated_app";
+    if (socket && !showsCall(socket.data, shown) && !anyShowsCards(isLongSummary(shown)))
+      return "outdated_app";
     const taken =
       (active && codingApprovals.currentCard(active)) ||
       daemonTools.currentCard(owner, active)?.state === "pending";
@@ -2157,7 +2169,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
 
   type CardScreen = (typeof ANSWERED_BY)[CardAnswer["kind"]];
   /** Whether a device is connected that shows the cards of every part of the conversation. */
-  const anyShowsCards = () => ownerCards !== undefined && cardListeners().next().done !== true;
+  const anyShowsCards = (isLong = false) =>
+    ownerCards !== undefined &&
+    [...cardListeners()].some(({ showsLongCards }) => showsLongCards || !isLong);
   /** Whether a card of this request can reach the owner: on a screen now, or once they are back. */
   function cardsReachOwner(sessionId: string, dispatchId: string, screen: CardScreen): boolean {
     const own = targetFor(ledger.actionSession(sessionId), false)?.socket;
@@ -2168,7 +2182,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   /** The connection of a device that shows them, while it is the current one of its session. */
   function cardListener(socket: ServerWebSocket<SocketData>): CardListener | undefined {
-    const { sessionId, epoch, conversationCards } = socket.data;
+    const { sessionId, epoch, conversationCards, longApprovalCards } = socket.data;
     if (
       !conversationCards ||
       !sessionId ||
@@ -2181,6 +2195,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ...readerOf(socket.data.principal),
       sessionId,
       connection: socket,
+      showsLongCards: longApprovalCards === true,
       send: (message) => void socket.send(message),
     };
   }
@@ -2410,7 +2425,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (socket.data.codingApprovalCards && scope
               ? codingApprovals.currentCard(scope)
               : undefined) ??
-            (showsMessage(socket.data, plugin?.args.message) ? plugin : undefined) ??
+            (plugin && showsCall(socket.data, plugin.args) ? plugin : undefined) ??
             (owner ? daemonTools.currentCard(owner, scope) : null),
         };
         socket.send(JSON.stringify(message));
@@ -3407,7 +3422,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const current = currentScope();
               return !!current && daemonToolScopeKey(current) === daemonToolScopeKey(scope);
             },
-            (message) => approvalScreen(socket, scope, daemonToolScope(sessionId, socket), message),
+            (shown) => approvalScreen(socket, scope, daemonToolScope(sessionId, socket), shown),
             () => {
               sendApprovalCards(socket);
               options.workGraph?.markDirty(sessionId);
@@ -5852,6 +5867,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.messageApprovalCards =
               data.pluginApprovalCards && value.messageApprovalCards === 1;
             data.chatApprovalCards = data.pluginApprovalCards && value.chatApprovalCards === 1;
+            data.longApprovalCards = data.pluginApprovalCards && value.longApprovalCards === 1;
             data.approvalFilePreviews = [1, 2].find(
               (version) => version === value.approvalFilePreviews,
             );
@@ -7668,12 +7684,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? pluginApprovals.bind(
             expected,
             cardsLive,
-            (message) =>
+            (shown) =>
               approvalScreen(
                 targetFor(ledger.actionSession(sessionId), false)?.socket,
                 expected,
                 daemonToolScope(sessionId),
-                message,
+                shown,
               ),
             refreshCards,
             {
@@ -7806,7 +7822,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const saveTool = ownCall ? saveReminderTool : undefined;
       /** What a card says in place of arguments that only have an ID, or that read badly as data. */
       const cardDetails = (tool: string, args: unknown): ActionDetails | undefined => {
-        const { reminderId, id, candidateId, text } = (args ?? {}) as Record<string, unknown>;
+        const { reminderId, id, candidateId, text, code, digits } = (args ?? {}) as Record<
+          string,
+          unknown
+        >;
         switch (tool) {
           case "run_android_intent": {
             const found = foundIntents.get(String(candidateId));
@@ -7819,6 +7838,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               Reminder: all.find((one) => one.id === reminderId)?.title,
             });
           }
+          case NODE_REPL_JS_TOOL_NAME:
+            return aboutCall(["code"], { Script: code });
+          case sendDtmfToolName:
+            return aboutCall(["digits"], { "Keypad tones": digits });
           case "add_standing_instruction":
             return aboutCall(["text"], { "New standing instruction": text });
           case "update_standing_instruction":

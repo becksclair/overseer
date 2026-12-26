@@ -115,8 +115,8 @@ import Foundation
             "owner": "android", "sessionId": sessionId, "provider": provider,
             "afterSequence": cursor,
             "actionApprovalCards": 1, "pluginApprovalCards": 1, "messageApprovalCards": 1,
-            "chatApprovalCards": 1, "approvalFilePreviews": 2, "draftCards": 1,
-            "conversationCards": 1,
+            "chatApprovalCards": 1, "longApprovalCards": 1, "approvalFilePreviews": 2,
+            "draftCards": 1, "conversationCards": 1,
             "callDevice": ["kind": "ipad", "name": name, "timeZone": TimeZone.current.identifier],
           ]
           if isVisit { first["visit"] = true }
