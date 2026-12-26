@@ -78,6 +78,8 @@ export type AmbientItem = {
   label?: string;
   /** What it came from outside, where the source as a whole does not say that. */
   sources?: Sources;
+  /** The whole of it, if the text has only the start. */
+  cutFrom?: string;
 };
 
 export type AmbientState = {

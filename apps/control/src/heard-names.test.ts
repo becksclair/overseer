@@ -11,7 +11,11 @@ import type { HindsightMemory } from "./hindsight-memory.ts";
 import { RecallPages } from "./hindsight-recall.ts";
 import { runningTask, SESSION } from "./interrupted-task-fixture.ts";
 import type { Ledger } from "./ledger.ts";
-import { formatHindsightMemories, normalizeBriefFingerprint } from "./live-context-briefing.ts";
+import {
+  formatHindsightMemories,
+  normalizeBriefFingerprint,
+  noteTold,
+} from "./live-context-briefing.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { HEARD, HEARD_IN_PUBLIC, HEARD_TOO } from "./source-facts.ts";
 
@@ -333,6 +337,31 @@ test("on a call, memories that differ only at the end are two memories", () => {
       {},
     ),
   ).toHaveLength(4);
+});
+
+test("on a call, a memory that was cut comes back whole, once, beside what is new", () => {
+  const chat = "We talked about the shelves, the lamp and the garden for a while. ".repeat(24);
+  const long = (id: string) => ({ text: `${id}. ${chat}The flight moved to ${id}.` });
+  const items = ["Thursday", "Friday", "Monday"].map(long);
+  const told = new Set<string>();
+  const tell = (found: HindsightBackgroundItem[]) => {
+    const lines = formatHindsightMemories(found, { exclude: told });
+    noteTold(told, lines);
+    return lines.map(({ text }) => text);
+  };
+  expect(tell(items).every((text) => text.startsWith("(memory; cut short"))).toBe(true);
+
+  // Two do not fit at once, and what is new keeps its own room.
+  const fresh = long("Sunday");
+  expect(tell([...items, fresh])).toEqual([`(memory) ${items[0]!.text}`, `(memory) ${fresh.text}`]);
+  expect(tell([...items, fresh])).toEqual([`(memory) ${items[1]!.text}`]);
+  expect(tell([items[2]!])).toEqual([`(memory) ${items[2]!.text}`]);
+  expect(tell([...items, fresh])).toEqual([]);
+
+  // However long it is, the best match comes.
+  const longest = { text: `${chat}${chat}The flight moved to Saturday.` };
+  expect(tell([longest])).toMatchObject([expect.stringContaining("; cut short")]);
+  expect(tell([longest])).toEqual([`(memory) ${longest.text}`]);
 });
 
 const readPage = async (results: HindsightBackgroundItem[]) => {

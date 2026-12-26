@@ -155,6 +155,7 @@ import {
   LiveContextBriefingBuilder,
   matchFixtureHindsightRecall,
   normalizeBriefFingerprint,
+  noteTold as noteToldItems,
   READ_TIMEOUT_MS,
   type LiveContextFixture,
   type OwnerBriefingArea,
@@ -11100,10 +11101,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       providerSessionId: call.providerSessionId,
     });
     if (!formatted.length) return;
-    for (const { text } of formatted) {
-      const fp = normalizeBriefFingerprint("- " + text);
-      if (fp) connection?.briefedFingerprints?.add(fp);
-    }
+    if (connection) noteBriefed(connection, formatted);
     const lead =
       locale === "es-ES"
         ? "Recuerdos relevantes sobre algo que Bex ha dicho antes en esta llamada:"
@@ -11290,8 +11288,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const connection = openAiConnections.get(sessionId);
         if (connection?.ambient?.slots !== slots) return;
         const { providerSessionId } = connection;
-        noteBriefed(connection, message.texts);
         const { source, items, isNews } = message;
+        const cutFrom = new Map(items.map((item) => [item.text, item.cutFrom]));
+        noteBriefed(
+          connection,
+          message.texts.map((text) => ({ text, cutFrom: cutFrom.get(text) })),
+        );
         const found = ambientSources(ledger.database, sessionId, source, items);
         // A recap that says it is unknown is told as at the start of a call.
         const isUnrecorded = !withdraws && source === "episodes" && found === "unknown";
@@ -11438,11 +11440,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   /** Mid-call lookups skip what she knows or is about to be told. */
-  function noteBriefed({ briefedFingerprints }: OpenAiConnection, texts: Iterable<string>) {
-    for (const text of texts) {
-      const fp = normalizeBriefFingerprint("- " + text);
-      if (fp) briefedFingerprints?.add(fp);
-    }
+  function noteBriefed(
+    { briefedFingerprints }: OpenAiConnection,
+    items: Parameters<typeof noteToldItems>[1],
+  ) {
+    if (briefedFingerprints) noteToldItems(briefedFingerprints, items);
   }
 
   /** Delegation follows what she can already answer from. */
@@ -11464,11 +11466,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     included: OwnerBriefing["included"] = new Map(),
     speaking: boolean,
   ) {
-    for (const items of included.values())
-      noteBriefed(
-        connection,
-        items.map(({ text }) => text),
-      );
+    for (const items of included.values()) noteBriefed(connection, items);
     const { ambient } = connection;
     ambient?.slots.started(included, speaking);
     if (ambient) pruneAmbient(ambient);

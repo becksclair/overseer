@@ -534,6 +534,19 @@ export function normalizeBriefFingerprint(text: string): string {
     .trim();
 }
 
+const CUT = "…";
+/** Notes what a call is told, for `exclude` of a later look-up. A start alone is not the whole. */
+export function noteTold(
+  told: Set<string>,
+  items: Iterable<Pick<AmbientItem, "text" | "cutFrom">>,
+): void {
+  for (const { text, cutFrom } of items) {
+    const fp = normalizeBriefFingerprint("- " + text);
+    if (fp) told.add(fp);
+    if (cutFrom) told.add(CUT + normalizeBriefFingerprint(cutFrom));
+  }
+}
+
 type BriefingLine = {
   text: string;
   source?: AmbientSource;
@@ -787,7 +800,7 @@ export function formatHindsightMemories(
     maxBytes?: number;
     /** The room up to which long memories stay whole, if it is not `maxBytes`. */
     wholeBytes?: number;
-    /** What she was told already. */
+    /** What she was told already, by `noteTold`. What was cut then is told again, whole. */
     exclude?: ReadonlySet<string>;
     locale?: VoiceLocale;
     timeZone?: string;
@@ -797,7 +810,8 @@ export function formatHindsightMemories(
   const maxBytes = options.maxBytes ?? 1_800;
   const isEs = options.locale === "es-ES";
   // A search always finds something, so being found says little and only the rank counts.
-  const close = new Map<string, HindsightBackgroundItem & { body: string; domainTag: string }>();
+  type Close = HindsightBackgroundItem & { body: string; domainTag: string };
+  const close = new Map<string, Close>();
   for (const item of items) {
     const body = clean(item.text, item.text.length);
     const fp = normalizeBriefFingerprint(body);
@@ -806,25 +820,36 @@ export function formatHindsightMemories(
     if (fp && (same ? saidLater(item, same) : close.size < maxItems))
       close.set(fp, { ...item, body, domainTag: domainTagOf(item.domain, isEs) });
   }
-  for (const told of options.exclude ?? []) close.delete(told);
-  const ordered = [...close.values()].toSorted(
-    (a, b) => domainPriority(a.domain) - domainPriority(b.domain),
-  );
+  const { exclude = new Set<string>() } = options;
+  const left: Close[] = [];
+  const isAgain = (fp: string) => exclude.has(CUT + fp);
+  const untold = [...close].filter(([fp]) => !exclude.has(fp));
+  // These have the same room once more, and the best match always comes. Each comes back only once.
+  const whole = new Set<Close>();
+  let wholeBytes = 0;
+  for (const [, item] of untold.filter(([fp]) => isAgain(fp))) {
+    wholeBytes += Buffer.byteLength(item.body);
+    if (whole.size && wholeBytes > maxBytes) break;
+    whole.add(item);
+  }
+  const ordered = untold
+    .flatMap(([fp, item]) => (isAgain(fp) && !whole.has(item) ? [] : item))
+    .toSorted((a, b) => domainPriority(a.domain) - domainPriority(b.domain));
+  const fresh = ordered.filter((item) => !whole.has(item));
   // The room is for memories. What a tag adds must not push one out.
-  let maxChars = Math.max(WHOLE_MEMORY_CHARS, ...ordered.map(({ body }) => body.length));
-  const sizeOf = ({ domainTag, body }: (typeof ordered)[number]) =>
+  let maxChars = Math.max(WHOLE_MEMORY_CHARS, ...fresh.map(({ body }) => body.length));
+  const sizeOf = ({ domainTag, body }: Close) =>
     Buffer.byteLength(`- (${domainTag}) ${clean(body, maxChars)}\n`);
   const isOver = () =>
-    ordered.reduce((total, item) => total + sizeOf(item), 0) > (options.wholeBytes ?? maxBytes) + 1;
+    fresh.reduce((total, item) => total + sizeOf(item), 0) > (options.wholeBytes ?? maxBytes) + 1;
   // Only the longest are cut, and no more than it takes.
   while (maxChars > WHOLE_MEMORY_CHARS && isOver())
     maxChars = Math.max(WHOLE_MEMORY_CHARS, Math.floor(maxChars * 0.95));
-  const kept: typeof ordered = [];
-  const left: typeof ordered = [];
+  const kept: Close[] = [];
   let bytes = 0;
   for (const item of ordered) {
-    const size = sizeOf(item);
-    if (left.length || bytes + size > maxBytes + 1) {
+    const size = whole.has(item) ? 0 : sizeOf(item);
+    if (size && (left.length || bytes + size > maxBytes + 1)) {
       left.push(item);
       continue;
     }
@@ -833,7 +858,7 @@ export function formatHindsightMemories(
   }
   return kept.map((item) => {
     const { sources, domainTag, eventTime = "" } = item;
-    const body = clean(item.body, maxChars);
+    const body = whole.has(item) ? item.body : clean(item.body, maxChars);
     // The name comes from outside, and a bracket would end the tags.
     const author = clean((item.sourceAuthor ?? "").replaceAll(/[();]/gu, " "), 60);
     const kinds = (isCarried: boolean) => [
@@ -878,6 +903,7 @@ export function formatHindsightMemories(
       ),
     };
     if (sources) told.sources = sources;
+    if (body !== item.body) told.cutFrom = item.body;
     return told;
   });
 }

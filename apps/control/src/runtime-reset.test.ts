@@ -309,3 +309,36 @@ test.each(["a Reset", "a hangup"])(
     }
   },
 );
+
+test("the end of a memory that was cut at the start of a call is told when it is asked about", async () => {
+  const chat = "We talked about the shelves, the lamp and the garden for a while. ".repeat(20);
+  const long = ["Thursday", "Friday", "Monday"].map((day) => ({
+    text: `${day}. ${chat}The flight moved to ${day}.`,
+    domain: "private:kate-dev",
+  }));
+  let atStart = "";
+  const told: string[] = [];
+  const daemon = await liveCalls(ledger, HOME, {
+    recallBackground: async (query) =>
+      query === STARTUP_HINDSIGHT_DOSSIER_QUERY ? long : [long[0]!],
+    async createCall({ current }) {
+      atStart = JSON.stringify(current!());
+      return { answerSdp: "v=0\r\nanswer", providerSessionId: "live-leg" };
+    },
+    addBackground: ({ brief }) => void told.push(brief),
+  });
+  try {
+    expect((await daemon.start()).status).toBe(200);
+    const heard = () => [atStart, ...told].join("\n");
+    await until(() => heard().includes("cut short, there is more) Monday."));
+    expect(heard()).not.toContain("The flight moved to Thursday.");
+    daemon.runtime.handleOpenAiMemoryRecall({
+      voiceSessionId: HOME,
+      providerSessionId: "live-leg",
+      conversation: "Her: When is my flight?",
+    });
+    await until(() => heard().includes("The flight moved to Thursday."));
+  } finally {
+    await daemon.close();
+  }
+});
