@@ -465,6 +465,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * rest of the request, so that alone never makes a call of it a repeat.
    */
   forThisRun?: ((asked?: OwnerAsked) => PortableMcpCallAuthorization) | undefined;
+  /** Tells that a worker has taken the job that this is for, and which plugins it may use. */
+  jobBegan?: ((plugins: readonly string[]) => void) | undefined;
   /** Whether what the owner asked for themselves can go without a card, if a worker is told so. */
   takesAsked?: boolean | undefined;
   /** What the owner asked for in the job that this is for. */

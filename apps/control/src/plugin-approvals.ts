@@ -30,7 +30,7 @@ import {
   recipientKeys,
   type StatedAction,
   statementKey,
-  type AskedDoubt,
+  type AskedCheck,
   type OwnerAsked,
   type StatedMessage,
   statedValues,
@@ -952,7 +952,7 @@ export class PluginApprovals {
        * Given if a message can go without a card because the owner asked for it. It is called as the
        * job is handed over, and says later what the request itself leaves in doubt.
        */
-      ownerAsks?: (asked: OwnerAsked) => AskedDoubt;
+      ownerAsks?: (asked: OwnerAsked) => AskedCheck;
       spanish?: boolean;
       onDecision?: (entry: {
         plugin: string;
@@ -1652,21 +1652,18 @@ export class PluginApprovals {
     return Object.assign(authorize, {
       takesAsked: options.ownerAsks !== undefined,
       askedByOwner: () => asked,
-      forThisRun: (stated?: OwnerAsked) =>
-        this.bind(
-          scope,
-          current,
-          screen,
-          refresh,
-          options,
-          acted.forThisRun(),
-          options.ownerAsks &&
-            new AskedByOwner(
-              stated ?? {},
-              options.ownerAsks(stated ?? {}),
-              this.ledger.plugins.knownRecipients,
-            ),
-        ),
+      forThisRun: (stated: OwnerAsked = {}) => {
+        const ofRun = acted.forThisRun();
+        const check = options.ownerAsks?.(stated);
+        const own =
+          check && new AskedByOwner(stated, check.doubt, this.ledger.plugins.knownRecipients);
+        return Object.assign(this.bind(scope, current, screen, refresh, options, ofRun, own), {
+          jobBegan(plugins: readonly string[]) {
+            // Nothing that this run sends goes without a card, whatever the check says.
+            if (!ofRun.isOwnerSilent) check?.begin?.(plugins);
+          },
+        });
+      },
       handOver({ approvalId, from, to }: { approvalId: string; from?: string; to?: string }) {
         const held = acted
           .all()
