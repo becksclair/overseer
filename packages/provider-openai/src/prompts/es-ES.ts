@@ -83,6 +83,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   visualFailedNote: "La inspección visual ha fallado y ya no está activa.",
   visualAlreadyAnswered:
     "Esa pregunta visual ya la atendió la vía de inspección de pantalla. No la repitas.",
+  spokenSinceAsked: "Has hablado desde que lo preguntaron, así que quizá ya lo has respondido.",
   lookMissed: (question) =>
     `Ha llegado algo de la cámara, de la pantalla o del Mac sobre «${question}». Solo por los tiempos, quizá no te lo han oído decir. Se puede volver a mirar.`,
   lookLeft: (isMac) =>

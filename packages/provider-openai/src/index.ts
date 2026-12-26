@@ -915,8 +915,12 @@ type VisualTurnState = {
   request?: string;
   /** The same for every look, to say that its answer may not have been heard. */
   question?: string;
+  /** Where those words ended on the session clock. */
+  askedUntilMs?: number;
   /** What led to a look at the computer screen without Computer Use. */
   asked?: DialogueTurn;
+  /** The judge reads whether she has answered that herself, before it is told what was seen. */
+  settling?: "judged" | "open" | "answered";
   /** Why that look saw nothing, until it is settled whether to say so. */
   missed?: string;
   /** Nobody waits for it any more: she answered these words without it, or a Reset cleared them. */
@@ -1224,6 +1228,8 @@ type ActiveCall = {
   /** The answers she was given to say that the owner may not have heard. */
   unheard: UnheardAnswers;
   looks: UnheardLooks;
+  /** Where her last words ended on the session clock. */
+  lastSpokeMs?: number;
   /** The turn of theirs in which these were last judged, which is done once a turn. */
   unheardJudgedIn?: OpenTurn;
   unheardTimer?: Timer;
@@ -3680,6 +3686,7 @@ export class OpenAiLiveGateway {
     };
     call.unheard.heard(said);
     call.looks.heard(said);
+    if (role === "assistant") call.lastSpokeMs = said.endMs;
     const startsTurn = role === "user" && event.delta.trim() && !call.open.user?.text.trim();
     // Take the hold before waking Live can flush a pending desktop result.
     const speech = startsTurn ? this.beginDesktopSpeech(call) : undefined;
@@ -6619,6 +6626,7 @@ export class OpenAiLiveGateway {
       desktopMode,
       desktopAction: route === "desktop",
       ...(desktopMode && { request: turn.text }),
+      askedUntilMs: turn.endMs,
       question: turn.text,
       ...(!desktopMode && !camera && !androidScreen && { asked: turn }),
       connectionEpoch,
@@ -7100,12 +7108,54 @@ export class OpenAiLiveGateway {
       void this.settleMissedLook(call, state);
       return false;
     }
+    if (state.asked && !state.settling) void this.settleAnsweredLook(call, state, state.asked);
     if (this.sendVisualAnswer(call, state, input.summary, false, input.hostLabel)) return true;
     if (state.cleared) return false;
     // Keep it revocable until the sideband is back and Live is awake.
     state.pendingSummary = input.summary;
     state.pendingHostLabel = input.hostLabel;
     return false;
+  }
+
+  /** What she has said to these words, also if she is still saying it. */
+  private repliedTo(call: ActiveCall, asked: DialogueTurn): string {
+    const { assistant } = call.open;
+    const isReplying = assistant?.exchanges?.some(({ question }) => question === asked);
+    return [
+      ...(this.exchanges.get(asked) ?? []).flatMap(({ answers }) =>
+        answers.map(({ text }) => text),
+      ),
+      ...(isReplying ? [assistant!.text] : []),
+    ]
+      .join(" ")
+      .trim();
+  }
+
+  /**
+   * If she has answered these words herself, what the look saw is hers to add or not. The judge
+   * reads her answer and never what was seen.
+   */
+  private async settleAnsweredLook(
+    call: ActiveCall,
+    state: VisualTurnState,
+    asked: DialogueTurn,
+  ): Promise<void> {
+    const reply = this.repliedTo(call, asked);
+    // What a Reset cleared goes to no model again.
+    if (!reply || this.isForgotten(call, asked)) return;
+    state.settling = "judged";
+    const { voiceSessionId, providerSessionId } = call;
+    let timer: Timer | undefined;
+    const late = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), this.timing.answeredHerselfMs);
+    });
+    const isOpen = await Promise.race([
+      this.judgeOpenTurn({ said: asked.text, reply }, { voiceSessionId, providerSessionId }),
+      late,
+    ]).catch((error: unknown) => (this.opts.onError?.(error), true));
+    clearTimeout(timer);
+    state.settling = isOpen ? "open" : "answered";
+    this.flushPendingVisualAnswers(call);
   }
 
   /**
@@ -7144,14 +7194,15 @@ export class OpenAiLiveGateway {
       state.missed = missed;
       return this.settleMissedLook(call, state);
     }
-    if (isOpen && !isForgotten())
+    if (isOpen && !isForgotten()) {
+      state.settling = "open";
       this.deliverVisualAnswer({
         voiceSessionId,
         providerSessionId,
         turnId,
         summary: openAiPrompts(call.locale).lookFailed(asked.text, missed),
       });
-    else {
+    } else {
       state.unneeded = true;
       this.dropVisualTurn(call, state);
     }
@@ -7192,6 +7243,7 @@ export class OpenAiLiveGateway {
   ): boolean {
     if (call.closed || call.standby || state.cleared || state.answered || state.failed)
       return false;
+    if (state.settling === "judged") return false;
     // What comes while they speak is easily passed over. `finishTurn` comes back for it.
     if (!state.desktopMode && call.open.user?.text.trim()) return false;
     let report: DesktopReport | undefined;
@@ -7206,13 +7258,21 @@ export class OpenAiLiveGateway {
     const ids = [...state.delegationIds];
     const primaryId = ids[0];
     const delegationId = partial ? undefined : primaryId;
-    const label = partial
-      ? openAiPrompts(call.locale).desktopProgressLabel
-      : openAiPrompts(call.locale).desktopResultLabel;
+    const prompts = openAiPrompts(call.locale);
+    const isAnswered = state.settling === "answered";
+    // She knows what she said. Here only the time is known.
+    const spokenSince =
+      !partial && !state.asked && (call.lastSpokeMs ?? 0) > (state.askedUntilMs ?? Infinity)
+        ? [prompts.spokenSinceAsked]
+        : [];
+    const label = partial ? prompts.desktopProgressLabel : prompts.desktopResultLabel;
+    const { answeredMeanwhile } = prompts.functionOutput;
     if (
       !(report
-        ? this.appendDesktopReport(call, label, report, delegationId)
-        : this.append(call, "commentary", delegationId, summary))
+        ? this.appendDesktopReport(call, [label, ...spokenSince].join(" "), report, delegationId)
+        : isAnswered
+          ? this.append(call, "thinking", undefined, answeredMeanwhile(summary), undefined, true)
+          : this.append(call, "commentary", delegationId, [...spokenSince, summary].join("\n\n")))
     )
       return false;
     // The answer may be spoken in a turn already open (an acknowledgement) or the next one, so
@@ -7224,7 +7284,7 @@ export class OpenAiLiveGateway {
       return true;
     }
     state.answered = true;
-    if (state.question)
+    if (state.question && !isAnswered)
       call.looks.sent(call.lastAppend!, {
         kind: state.desktopMode ? "mac" : "look",
         question: state.question,
@@ -7241,8 +7301,9 @@ export class OpenAiLiveGateway {
     }
     state.androidScreen?.finish();
     this.clearVisualData(state);
-    for (const extraId of ids.slice(1)) {
-      if (state.camera) this.releaseAfterAnswer(call, extraId);
+    for (const extraId of ids.slice(isAnswered ? 0 : 1)) {
+      if (isAnswered) this.tell(call, extraId, prompts.desktopRetired);
+      else if (state.camera) this.releaseAfterAnswer(call, extraId);
       else
         this.append(
           call,

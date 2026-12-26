@@ -22,7 +22,13 @@ afterEach(() => {
   for (const gateway of open.splice(0)) gateway.closeAll();
 });
 
-async function call(kind: Kind, { answersLate = true } = {}) {
+async function call(
+  kind: Kind,
+  {
+    answersLate = true,
+    isOpen = () => true,
+  }: { answersLate?: boolean; isOpen?: () => boolean | Promise<boolean> } = {},
+) {
   const sockets: FakeSocket[] = [];
   const questions: VisualQuestion[] = [];
   const judged: unknown[] = [];
@@ -33,7 +39,7 @@ async function call(kind: Kind, { answersLate = true } = {}) {
     apiKey: "fixture",
     classify: async () => (!isLook ? "none" : kind === "Mac task" ? "desktop" : "visual"),
     judgeScreen: async () => "screen",
-    judgeOpenTurn: async (input) => (judged.push(input), true),
+    judgeOpenTurn: async (input) => (judged.push(input), isOpen()),
     judgeHeard: async (input) => {
       judged.push(input);
       return { verdicts: input.results.map(() => "awaited" as const), mayBegin: true };
@@ -139,6 +145,8 @@ async function call(kind: Kind, { answersLate = true } = {}) {
       await connect(false, "exit");
     },
     given: () => contents("commentary").filter((text) => text.includes(SEEN)),
+    said: () => contents("commentary"),
+    silent: () => contents("thinking").filter((text) => text.includes(SEEN)),
     notes: () => contents("thinking").filter((text) => /may not have heard/u.test(text)),
   };
   if (!answersLate) return c;
@@ -280,5 +288,63 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     c.owner(100, 900, "Can you hear me?");
     await turnEnds();
     expect(c.notes()).toEqual([]);
+  });
+
+  test("says that she may have answered already only if she has spoken since", async () => {
+    const quiet = await call(kind);
+    expect(quiet.given()[0]).not.toContain("may already have answered");
+    const c = await call(kind, { answersLate: false });
+    c.she(1_500, 3_000, "Let me look.");
+    c.answer();
+    await turnEnds();
+    expect(c.given()).toHaveLength(1);
+    // For a look at the screen of the computer, a judge has read her words by then.
+    if (kind === "capture") expect(c.given()[0]).toBe(SEEN);
+    else expect(c.given()[0]).toContain("may already have answered");
+  });
+});
+
+describe("what a look at the computer screen saw, once she has answered the question herself", () => {
+  const HERS = "It says 4711 Rosenweg, as far as I know.";
+
+  test("is hers to add, and no judge reads it", async () => {
+    const c = await call("capture", { answersLate: false, isOpen: () => false });
+    c.she(1_500, 3_000, HERS);
+    c.answer();
+    await turnEnds();
+    expect(c.given()).toEqual([]);
+    expect(c.silent()).toEqual([expect.stringContaining("already spoken about this")]);
+    // The handoff has to close, and that is heard.
+    expect(c.said()).toEqual(["Mm."]);
+    expect(c.judged).toEqual([{ said: ASKED, reply: HERS }]);
+    c.owner(10_000, 11_000, "Thank you.");
+    await turnEnds();
+    expect(c.notes()).toEqual([]);
+    // The log says that it was given, not what it says.
+    expect(JSON.stringify(c.log)).not.toContain(SEEN);
+  });
+
+  test.each<[string, () => boolean | Promise<boolean>]>([
+    ["finds the question open", () => true],
+    ["fails", () => Promise.reject(new Error("offline"))],
+    ["does not answer", () => new Promise(() => {})],
+  ])("is told if the judge %s", async (_what, isOpen) => {
+    const c = await call("capture", { answersLate: false, isOpen });
+    c.she(1_500, 3_000, HERS);
+    c.answer();
+    await longSilence();
+    expect(c.given()).toHaveLength(1);
+    expect(c.silent()).toEqual([]);
+  });
+
+  test("is not told after a clear that came while the judge read", async () => {
+    const verdict = Promise.withResolvers<boolean>();
+    const c = await call("capture", { answersLate: false, isOpen: () => verdict.promise });
+    c.she(1_500, 3_000, HERS);
+    c.answer();
+    c.gateway.clearVisualSnapshot({ voiceSessionId: SESSION });
+    verdict.resolve(true);
+    await turnEnds();
+    expect([...c.given(), ...c.silent()]).toEqual([]);
   });
 });

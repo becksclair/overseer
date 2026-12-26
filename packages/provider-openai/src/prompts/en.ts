@@ -147,6 +147,8 @@ export type OpenAiLivePrompts = {
   readonly visualAlreadyAnswered: string;
   /** `asked` is what the caller said that led to the look. */
   readonly lookFailed: (asked: string, reason: string) => string;
+  /** Comes with the answer to a look. */
+  readonly spokenSinceAsked: string;
   /** She was given the answer to a look, and the owner may not have heard it. */
   readonly lookMissed: (question: string) => string;
   /** The same for one that an earlier connection left open. */
@@ -332,6 +334,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   visualFailedNote: "Visual inspection failed and is no longer active.",
   visualAlreadyAnswered:
     "That visual question was already handled by the screen inspection lane. Do not repeat it.",
+  spokenSinceAsked: "You have spoken since they asked this, so you may already have answered it.",
   lookMissed: (question) =>
     `Something came back from the camera, the screen or the Mac on “${question}”. Going by the times alone, they may not have heard it from you. It can be looked at again.`,
   lookLeft: (isMac) =>
