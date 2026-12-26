@@ -90,6 +90,31 @@ test("the most a request can cost takes its input at the dearer of the two rates
   expect(mostUsd({ ...ask, bytes: 1_000_000 })).toBeCloseTo(0.25);
 });
 
+test("an image counts for the most a provider bills one, not for its bytes", async () => {
+  // As the responses, chat completions and messages services are each sent one.
+  const bytes = "A".repeat(1_000_000);
+  const url = `data:image/png;base64,${bytes}`;
+  const { desk, sent, ask } = lab(0.05, () => Response.json({}));
+
+  const response = await ask("https://api.openai.com/v1/responses", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "gpt-6-luna",
+      max_output_tokens: 100,
+      input: [
+        { type: "input_image", image_url: url },
+        { type: "image_url", image_url: { url } },
+        { type: "image", source: { type: "base64", media_type: "image/png", data: bytes } },
+      ],
+    }),
+  });
+  await response.text();
+
+  expect(sent).toHaveLength(1);
+  // No usage came back, so it is booked at its most: 36,000 tokens an image at $0.125 a million.
+  expect(desk.spent.openaiUsd).toBeCloseTo(0.0136, 3);
+});
+
 test("the desk looks at what is left and books a request in one go", async () => {
   let alone = false;
   const looked: boolean[] = [];

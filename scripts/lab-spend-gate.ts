@@ -19,12 +19,20 @@ const LOCAL = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const SEARCHED_TOKENS = 32_000;
 /** A recording of a few words, which has no tokens to count. */
 const TRANSCRIPTION_USD = 0.01;
+/**
+ * The most one image is billed as, whatever its size: 30,000 patches at 1.2 tokens, past which
+ * OpenAI refuses it. Anthropic stops at 4,784, and Fireworks names no number.
+ */
+const IMAGE_TOKENS = 36_000;
+const IMAGE_PARTS = new Set(["input_image", "image_url", "image"]);
 
 type Priced = {
   provider: Provider;
   model: string;
   serviceTier?: string | undefined;
+  /** Of the request without its images. */
   bytes: number;
+  images?: number;
   maxOutput: number;
   searches: number;
 };
@@ -58,11 +66,19 @@ function askFor(url: URL, text: string | undefined): Ask | undefined {
     : 0;
   if (typeof searches !== "number")
     return { unpriced: `A request to ${path} names no cap on its searches` };
+  // An image is billed by its pixels, which are far fewer tokens than its bytes.
+  let images = 0;
+  const words = JSON.stringify(sent, (_key, part) => {
+    if (!IMAGE_PARTS.has(part?.type)) return part;
+    images++;
+    return { type: part.type };
+  });
   return {
     provider,
     model: sent.model,
     serviceTier: sent.service_tier,
-    bytes: Buffer.byteLength(text!),
+    bytes: Buffer.byteLength(words),
+    images,
     maxOutput,
     searches,
   };
@@ -174,7 +190,7 @@ export function gated(inner: typeof fetch, desk: string): typeof fetch {
  * On some models input that is written to the cache costs more than the rest of it.
  */
 export function mostUsd(ask: Priced) {
-  const tokens = ask.bytes + ask.searches * SEARCHED_TOKENS;
+  const tokens = ask.bytes + (ask.images ?? 0) * IMAGE_TOKENS + ask.searches * SEARCHED_TOKENS;
   const [plain, written] = [{ inputTokens: tokens }, { cacheWriteTokens: tokens }].map((input) =>
     priceLlmUsage({
       ...ask,
