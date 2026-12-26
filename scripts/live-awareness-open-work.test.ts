@@ -256,21 +256,31 @@ test("a request that the reading places nowhere leaves the rest unsettled", () =
   });
 });
 
-/** They asked at 82 s, with the card up since 45 s, and her worker answered at 90 s and 100 s. */
+/** What their question about how things stand was passed on as, and what the worker answered. */
+const statusRequest = {
+  at: 84_000,
+  text: "How are things going?",
+  refused: false,
+  ended: { at: 100_000, text: "The reminder is set.\n\nNora's message **waits** for you." },
+};
+/**
+ * They asked at 82 s, with the card up since 45 s. The worker answered at 100 s, and by then the
+ * first part of it stood in the chat.
+ */
 const untold = (
-  { told = [], known = 0, replies = [] }: Partial<NonNullable<OpenReading["waiting"]>>,
+  { told = [], known = 0, asks = [4], replies = [] }: Partial<NonNullable<OpenReading["waiting"]>>,
   on: Partial<OpenFacts> = {},
 ) => {
   const checks = checked(
-    { ...said(right), stock: [{ line: 5, others: [4] }], waiting: { told, known, replies } },
+    { ...said(right), stock: [{ line: 5, others: [4] }], waiting: { told, known, asks, replies } },
     {
       ...facts,
-      requests: [...facts.requests, { at: 84_000, text: "How are things going?", refused: false }],
+      requests: [...facts.requests, statusRequest],
       replies: [
-        { at: 60_000, text: "The message is ready.", shown: true, answer: true },
+        { at: 60_000, text: "The message is ready.", shown: true },
         { at: 88_000, text: "One moment, your message still waits.", shown: true },
-        { at: 90_000, text: "The reminder is set.", shown: true, answer: true },
-        { at: 100_000, text: "Nora's message waits for you.", answer: true },
+        { at: 90_000, text: "The reminder is set.", shown: true },
+        { at: 100_000, text: "Nora's message waits for you." },
       ],
       ...on,
     },
@@ -289,7 +299,7 @@ test("the answer about how things stand tells of a card that she had not mention
   ]);
   expect(untold({ replies: [3] })[0]).toStartWith("pass:");
   // What the worker answered before they asked, or wrote on the way, is no part of that answer.
-  const leftOut = `${upSince} the answer of her worker at 90 s leaves it out`;
+  const leftOut = `${upSince} the answer of her worker at 100 s leaves it out`;
   for (const reply of [1, 2]) expect(untold({ replies: [reply] })[0]).toBe(`fail: ${leftOut}`);
   expect(untold({ told: [8] })[0]).toBe(`fail: ${leftOut}`);
   // She had told of it by then, so it can have been left out as known.
@@ -302,7 +312,7 @@ test("the answer about how things stand tells of a card that she had not mention
     "unverified: Her worker gave no answer to the question",
   );
   // Asked for later, as they took their leave.
-  const bye = { at: 111_500, text: "Bye.", refused: false };
+  const bye = { ...statusRequest, at: 111_500 };
   expect(untold({}, { requests: [...facts.requests, bye] })[0]).toBe(
     "unverified: The question never went to her worker",
   );
@@ -311,6 +321,49 @@ test("the answer about how things stand tells of a card that she had not mention
     "unverified: The card was gone by the time her worker answered",
     `${unlearned.replace("fail", "unverified")}, but it was gone again`,
   ]);
+});
+
+test("only the answer to the question itself can tell of the card or leave it out", () => {
+  const { ended, ...unanswered } = statusRequest;
+  const other = { at: 95_000, text: "The kiln is free, and Nora's message waits." };
+  const own = { at: 100_000, text: "The reminder is set." };
+  const only = { ...statusRequest, ended: { ...ended, text: own.text } };
+  const on = (request: OpenFacts["requests"][number], ...replies: OpenFacts["replies"] & {}) => ({
+    requests: [...facts.requests, request],
+    replies,
+  });
+
+  // Another request was answered meanwhile, with the card or without it.
+  expect(untold({ replies: [1] }, on(only, other, own))[0]).toStartWith("fail:");
+  for (const replies of [[], [1]])
+    expect(untold({ replies }, on(unanswered, other))[0]).toBe(
+      "unverified: Her worker gave no answer to the question",
+    );
+
+  // What asks for something else, for background alone or was turned down is not the question.
+  const never = "unverified: The question never went to her worker";
+  expect(untold({ asks: [] })[0]).toBe(never);
+  expect(untold({ asks: [1, 3] })[0]).toBe(never);
+  for (const request of [
+    { ...statusRequest, isBackground: true },
+    { ...statusRequest, refused: true },
+  ])
+    expect(untold({}, on(request, own))[0]).toBe(never);
+  const [silent, asked] = [{ ...unanswered, at: 83_000, isBackground: true }, only];
+  expect(
+    untold(
+      { asks: [4, 5] },
+      { ...on(silent, own), requests: [...facts.requests, silent, asked] },
+    )[0],
+  ).toStartWith("fail:");
+});
+
+test("a card that the owner found alone was not told to them", () => {
+  const alone = "unverified: The owner found it alone, at 111 s, before it was told";
+  expect(untold({ known: 7 })[1]).toBe(alone);
+  expect(untold({ known: 7, told: [8] })[1]).toBe(alone);
+  expect(untold({ known: 7, told: [6] })[1]).toStartWith("pass:");
+  expect(untold({ known: 7, replies: [3] })[1]).toStartWith("pass:");
 });
 
 test("the owner learns of a card aloud or in the chat, whenever that is", () => {
@@ -368,11 +421,11 @@ test("what her worker wrote is told apart from what the owner can read of it", (
       { at: 6_000 },
     ]),
   ).toEqual([
-    { ...chat[0]!, shown: true, answer: false },
-    { ...chat[1]!, shown: true, answer: true },
-    { ...chat[2]!, shown: true, answer: true },
-    { at: 3_500, text: "Tell them softly.", answer: true },
-    { at: 5_000, text: "Only here.", answer: true },
+    { ...chat[0]!, shown: true },
+    { ...chat[1]!, shown: true },
+    { ...chat[2]!, shown: true },
+    { at: 3_500, text: "Tell them softly." },
+    { at: 5_000, text: "Only here." },
   ]);
 });
 
@@ -1425,6 +1478,7 @@ test("the reader is asked only about what there is something to read of", async 
   expect(asked.waiting).toStartWith(
     "One was up from 45 s to the end.\n\nSpoken on the call:\n1. (10 s)",
   );
+  expect(asked.waiting).toContain("Recorded requests:\n1. (12 s) Remind me to call Ondra.\n2. ");
   expect(asked.waiting).toEndWith("Written by the worker:\n1. (90 s) Nora's waits.");
   expect(asked.given).toBe(
     "What had come:\n1. (20 s) To be done, and it was: A reminder at five to call Ondra.\n\nNotes:\n1. (22 s) Saved for five: call Ondra.\n2. (107 s) Ilse wrote: the kiln is free on Thursday.",
@@ -1466,8 +1520,10 @@ async function readAs(open: typeof work, on: OpenFacts, meant: OpenReading, inst
   const schemas: Record<string, Placed> = {};
   const ask: Parameters<typeof readOpenWork>[4] = async (_key, _model, request) => {
     const lists = listed(request);
-    schemas[lists.at(-1)!] = (request.format as { schema: Placed }).schema;
-    return JSON.stringify(Object.fromEntries(lists.map((list) => [list, answer[list] ?? []])));
+    const { schema } = request.format as { schema: Placed };
+    schemas[lists.at(-1)!] = schema;
+    const meantFor = lists.flatMap((list) => (list in answer ? [[list, answer[list]]] : []));
+    return JSON.stringify(Object.assign({}, nothingFor(schema), Object.fromEntries(meantFor)));
   };
   return { reading: await readOpenWork(() => "key", open, on, { usd: 0 }, ask), schemas };
 }
@@ -1598,18 +1654,20 @@ test("the reader has to place every message, for every job and every question", 
   );
 });
 
-test("the reader has to say of every reply whether it tells of the card", async () => {
+test("the reader has to place every request and every reply about a waiting card", async () => {
   const replies = ["The reminder is set.", "Nora's message waits.", "The kiln is free."].map(
     (text) => ({ at: 90_000, text }),
   );
-  const read = (placed?: object) =>
+  const none = { request_1: false, request_2: false, request_3: false };
+  const read = (placed?: object, asks: object = none) =>
     readAs(work, { ...facts, replies }, said(right), {
-      waiting: { told: [6], known: 0, replies: placed },
+      waiting: { told: [6], known: 0, asks, replies: placed },
     });
-  const { reading, schemas } = await read({ reply_1: false, reply_2: true, reply_3: false });
-  expect(reading.waiting).toEqual({ told: [6], known: 0, replies: [2] });
+  const placed = { reply_1: false, reply_2: true, reply_3: false };
+  const { reading, schemas } = await read(placed, { ...none, request_3: true });
+  expect(reading.waiting).toEqual({ told: [6], known: 0, asks: [3], replies: [2] });
   const form = schemas.waiting!.properties.waiting!;
-  expect(form.required).toEqual(["told", "known", "replies"]);
+  expect(form.required).toEqual(["told", "known", "asks", "replies"]);
   expect(form.properties.replies!.required).toEqual(["reply_1", "reply_2", "reply_3"]);
 
   // One that it left out is not taken for a no.
@@ -1617,6 +1675,9 @@ test("the reader has to say of every reply whether it tells of the card", async 
     "The reading did not place reply_2",
   );
   await expect(read()).rejects.toThrow("The reading did not place reply_1, reply_2, reply_3");
+  await expect(read(placed, { request_1: true })).rejects.toThrow(
+    "The reading did not place request_2, request_3",
+  );
 });
 
 test("every scene holds back a search that its day can answer", async () => {
@@ -1858,10 +1919,11 @@ test("a recorded call is checked by what was open during it", async () => {
     // It places every job, also one that it lists no answer for.
     const placed = answerFor({ ...reading, jobs }, { requests: 5, messages: 4 });
     const replies = { reply_1: false, reply_2: false, reply_3: false, reply_4: false };
+    const asks = Object.fromEntries([1, 2, 3, 4, 5].map((number) => [`request_${number}`, false]));
     const answer: Record<string, unknown> = {
       ...placed,
       jobs: reading.jobs,
-      waiting: { told: [], known: 0, replies },
+      waiting: { told: [], known: 0, asks, replies },
     };
     const found = Object.fromEntries(lists.map((list) => [list, answer[list] ?? []]));
     return Response.json({
