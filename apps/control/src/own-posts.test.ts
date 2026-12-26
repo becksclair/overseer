@@ -2,6 +2,7 @@
  * What she writes to the owner by herself once work has ended. Real sockets against the real daemon
  * and Brain, with scripted models and a real worker of a made-up plugin.
  */
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import type {
   OperatorAction,
@@ -20,6 +21,7 @@ import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall, resetCommand } from "./runtime-fixture.ts";
 import { type MayWrite, OwnPosts } from "./own-posts.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { everyCommit } from "./test-support.ts";
 import { helperSource, recordedSources, recordSources } from "./source-labels.ts";
 import {
   type Call,
@@ -418,6 +420,28 @@ describe("an errand that ends while the owner is away", () => {
           .map(({ payload }) => (payload as { text: string }).text),
     };
   }
+
+  test("every commit with a waiting errand also tracks it for restart", async () => {
+    const { work, leaves, ends } = await missed();
+    await leaves();
+    const resume = work.keepBusy();
+    const journal = everyCommit(work.ledger.database);
+    await ends();
+    journal.stop();
+    resume();
+    const tracked = journal.copies.flatMap((copy) => {
+      using db = Database.deserialize(copy);
+      return db
+        .query<{ tracked: number }, []>(`
+          SELECT EXISTS(SELECT 1 FROM job_alerts j WHERE j.task_id = 'item:' || i.dedupe_key) AS tracked
+          FROM phone_inbox_items i
+          WHERE i.errand_id = 'errand-glasses' AND priority = 'normal' AND state = 'unread'
+        `)
+        .all();
+    });
+    expect(tracked.length).toBeGreaterThan(0);
+    expect(tracked.every((row) => row.tracked === 1)).toBeTrue();
+  });
 
   test("is told by her, and alerts them once", async () => {
     const { work, leaves, ends, posts, items, item, raw, open, turns } = await missed();

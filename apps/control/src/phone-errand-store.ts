@@ -1768,7 +1768,11 @@ export class PhoneErrandStore {
     });
   }
 
-  upsertInboxItem(rawItem: PhoneInboxItem): PhoneInboxItem {
+  /** Save any work that depends on the item in the same commit, before notifying readers. */
+  upsertInboxItem(
+    rawItem: PhoneInboxItem,
+    onSave?: (item: PhoneInboxItem) => void,
+  ): PhoneInboxItem {
     const item = phoneInboxItemSchema.parse({
       ...rawItem,
       createdAt: toCanonicalUtcIso(rawItem.createdAt),
@@ -1861,6 +1865,7 @@ export class PhoneErrandStore {
           );
       }
 
+      onSave?.(effectiveItem);
       this.#inboxChanged();
       return effectiveItem;
     });

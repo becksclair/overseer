@@ -6604,7 +6604,7 @@ export class OutboundErrandOrchestrator {
       const expiresAt = new Date(
         nowDate.getTime() + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
       ).toISOString();
-      const item = this.#store.upsertInboxItem({
+      const pending: PhoneInboxItem = {
         itemId,
         kind: input.kind,
         priority: input.isHers ? "normal" : input.priority,
@@ -6627,9 +6627,11 @@ export class OutboundErrandOrchestrator {
         updatedAt: nowIso,
         expiresAt,
         dedupeKey: `phone-inbox:${dedupeSuffix}`,
+      };
+      this.#store.upsertInboxItem(pending, (item) => {
+        if (input.isHers) this.#options.ownPosts?.tell(errand.originatingSessionId, item.dedupeKey);
+        this.#store.completeEffect(effectKey, item.itemId, nowIso);
       });
-      if (input.isHers) this.#options.ownPosts?.tell(errand.originatingSessionId, item.dedupeKey);
-      this.#store.completeEffect(effectKey, item.itemId, nowIso);
       return { executed: true, complete: true };
     } catch (error) {
       this.#store.failEffect(effectKey);
