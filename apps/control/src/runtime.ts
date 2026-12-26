@@ -10280,8 +10280,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const forOwner = (task: ActiveTask, reply: string): Reply => {
     const { sessionId } = task;
-    if (!ledger.delegationForTask(sessionId, task.taskId))
-      return { text: withoutVoiceTags(reply, sessionId) };
+    if (!isFromCall(task)) return { text: withoutVoiceTags(reply, sessionId) };
     const split = splitVoiceNote(reply, sessionId);
     if (!split.forVoice || listeningCall(task)) return split;
     const { leftForCall } = controlPrompts(sessionLocale(sessionId));
