@@ -10,7 +10,16 @@ import { signStandardWebhook } from "../apps/control/src/standard-webhooks.ts";
 export const whatsappPlugin = "whatsapp-mcp";
 export const whatsappActivity = "whatsapp.chat_activity";
 
-export type SyntheticChat = { id: string; kind: string; name: string };
+export type SyntheticChat = {
+  id: string;
+  kind: string;
+  name: string;
+  /**
+   * Shows to whom a message goes. Without it nothing does, so each message to them needs a card, also
+   * one that the owner clearly asked for.
+   */
+  phone?: string;
+};
 type Delivery = { url: string; secret: string };
 type Answer = (tool: string, args: Record<string, unknown>) => unknown;
 type Draft = {
@@ -145,7 +154,11 @@ export function syntheticWhatsApp(
       kind: "chat",
       digest: draft.proof,
       service: "WhatsApp",
-      recipient: { kind: "person", name: draft.chat.name },
+      recipient: {
+        kind: "person",
+        name: draft.chat.name,
+        ...(draft.chat.phone && { number: draft.chat.phone }),
+      },
       text: draft.text,
       attachments: [],
       complete: true,

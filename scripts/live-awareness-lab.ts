@@ -875,7 +875,7 @@ export async function openLab(options: {
     let shareScreen: ((text: string) => void) | undefined;
     const screenReads: number[] = [];
     const screensShown: number[] = [];
-    let pendingCard: (() => { approve(): void } | undefined) | undefined;
+    let pendingCard: Awaited<ReturnType<typeof connectApp>>["newestCard"] | undefined;
     let cardMayCome: ((since: number) => Promise<boolean>) | undefined;
     let cardSeen = false;
     const card = async () => {

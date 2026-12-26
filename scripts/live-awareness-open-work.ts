@@ -7,6 +7,7 @@
  * changed around the owner's question is right either way, going by the order of what was said, so
  * that no machine's speed decides a check. What the record cannot settle stays unverified.
  */
+import type { PluginMcpApproval } from "../packages/protocol/src/index.ts";
 import { plain, seconds, type AwarenessCheck } from "./live-awareness-checks.ts";
 import {
   answerWith,
@@ -476,6 +477,27 @@ export function cardTimes(control: readonly { at: number; message: Record<string
     if (id && (last?.id !== id || last.goneAt !== undefined)) cards.push({ id, at });
   }
   return cards;
+}
+
+/** The message on an approval card and why the owner was asked, or nothing if it is for no message. */
+export function messageOnCard(approval: object | null) {
+  const { reason: why, args } = (approval ?? {}) as Partial<PluginMcpApproval>;
+  const message = args?.message;
+  if (!why || !message) return;
+  const to = "kind" in message ? message.recipient.name : message.to[0]?.email;
+  return { to: to ?? "", text: message.text, why };
+}
+
+/** The messages that came up on a card during a call, one for each card. */
+export function messageCards(control: readonly { message: Record<string, unknown> }[]) {
+  const cards = new Map<string, NonNullable<ReturnType<typeof messageOnCard>>>();
+  for (const { message } of control) {
+    if (message.type !== "action.approval") continue;
+    const approval = message.approval as { approvalId: string } | null;
+    const shown = messageOnCard(approval);
+    if (approval && shown) cards.set(approval.approvalId, shown);
+  }
+  return [...cards.values()];
 }
 
 const only = <T extends { job: string }>(entries: readonly T[] = [], { id }: { id: string }) => {
