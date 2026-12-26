@@ -108,7 +108,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) =>
     withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
-      const { sendsMessage, to, state, earlier, onlyHere } = change;
+      const { sendsMessage, to, state, earlier, keptTo } = change;
       const subject = sendsMessage
         ? `el mensaje ${to ? `para ${name} ` : ""}por ${plugin}`
         : `la acción ${name} de ${plugin}`;
@@ -138,7 +138,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
-          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${onlyHere ? "solo en este dispositivo, por un secreto" : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${before}${before && " Si responde a esta, lo sabrás al momento, así que si dice que ya le dio, fue a una anterior."}`;
+          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${before}${before && " Si responde a esta, lo sabrás al momento, así que si dice que ya le dio, fue a una anterior."}`;
         case "approved":
           return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.${before} ${once}`;
         case "done":

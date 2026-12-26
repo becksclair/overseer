@@ -347,8 +347,8 @@ type Pending = {
   card: PluginMcpApproval;
   files: ReviewedFiles | undefined;
   shown: OwnerCard;
-  /** Says again that this card waits, with what has become of an earlier one by now. */
-  retell(): void;
+  /** That this card waits, with what has become of an earlier one by now. */
+  waiting(): PluginApprovalChange;
   /** Shows the card again if it has to say something else of the tries before it by now. */
   review(): void;
   current(): boolean;
@@ -651,9 +651,19 @@ export class PluginApprovals {
 
   /** Reports the cards that wait for the owner again, for a call here on a new connection. */
   retellWaiting(sessionId: string): void {
-    for (const [other, { retell }] of this.#pending)
-      if (this.#isTogether(sessionId, other)) retell();
+    for (const [other, up] of this.#pending)
+      if (this.#isTogether(sessionId, other)) this.#report(up.waiting());
   }
+
+  #report(change: PluginApprovalChange) {
+    if (!this.#shutdown.signal.aborted) this.onChange?.(change);
+  }
+
+  /** The cards of these sessions that wait for the owner. */
+  waitingIn = (sessionIds: ReadonlySet<string>): PluginApprovalChange[] =>
+    [...this.#pending].flatMap(([sessionId, up]) =>
+      sessionIds.has(sessionId) ? up.waiting() : [],
+    );
 
   /** An attached file of the card this owner has on screen now. */
   file(owner: DaemonToolOwner, approvalId: string, index: number): Uint8Array | undefined {
@@ -889,15 +899,13 @@ export class PluginApprovals {
         if (isDoneSince) return done;
         return mayBeDone(shown, tries) ? repeat : first;
       };
-      const report = (state: PluginApprovalChange["state"]) => {
-        if (this.#shutdown.signal.aborted) return;
-        this.onChange?.({
-          ...about,
-          ...(state === "waiting" && message && { message: messageOnCard(message, author) }),
-          state,
-          ...earlierOf(shown, this.#before(shown)),
-        });
-      };
+      const standing = (state: PluginApprovalChange["state"]): PluginApprovalChange => ({
+        ...about,
+        ...(state === "waiting" && message && { message: messageOnCard(message, author) }),
+        state,
+        ...earlierOf(shown, this.#before(shown)),
+      });
+      const report = (state: PluginApprovalChange["state"]) => this.#report(standing(state));
       // It asks because they had said nothing. Once they do, on a call, the request has to read that
       // instead of waiting here. A worker reads nothing of it, so its card stays.
       const wasSilent = acted.isOwnerSilent;
@@ -953,7 +961,7 @@ export class PluginApprovals {
             report(cameTo);
             for (const up of this.#pending.values())
               if (isSame(up.shown, shown) && this.#everywhere(up.shown.sessionId).includes(shown))
-                up.retell();
+                this.#report(up.waiting());
             this.#reviewWaiting();
           });
         };
@@ -968,7 +976,7 @@ export class PluginApprovals {
           card: version(),
           files,
           shown,
-          retell: () => report("waiting"),
+          waiting: () => standing("waiting"),
           review: () => {
             const card = version();
             if (card === pending.card) return;

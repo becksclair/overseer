@@ -1592,6 +1592,34 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("instructions")).toHaveLength(1);
   });
 
+  test("a compaction restates nothing that waits and may not be told any more", async () => {
+    // It waits until she has acknowledged the request.
+    const live = harness({ timing: { ackWindowMs: 60_000 } });
+    await live.start();
+    live.say("Write to them both.");
+    live.delegate("item_1");
+    let isSecret = false;
+    for (const [key, isCurrent] of [
+      ["Nora", () => !isSecret],
+      ["Mara", () => true],
+    ] as const)
+      live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        key,
+        brief: `A card to ${key} is open.`,
+        bare: true,
+        isCurrent,
+      });
+    expect(live.appends("thinking")).toEqual([]);
+    isSecret = true;
+    for (const ratio of [0.92, 0.31])
+      live.push({ type: "session.usage.updated", context_window: { usage_ratio: ratio } });
+    const restated = JSON.stringify(live.appends("instructions"));
+    expect(restated).toContain("A card to Mara is open.");
+    expect(restated).not.toContain("Nora");
+  });
+
   test("compaction distinguishes an open offer from a request held with consent", async () => {
     const live = harness();
     await live.start();

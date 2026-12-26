@@ -33,9 +33,17 @@ class Voice extends FakePhoneRealtime {
   readonly noted: Parameters<
     NonNullable<NonNullable<OperatorRuntimeOptions["openAiRealtime"]>["noteWatch"]>
   >[0][] = [];
+  /** Whether what it is told from now on waits, as in Analysis Mode. */
+  isHeldBack = false;
+  readonly #reached = new Map<string, "waiting" | "sent">();
   noteWatch(input: Voice["noted"][number]) {
     this.noted.push(input);
+    this.#reached.set(input.key, this.isHeldBack ? "waiting" : "sent");
     return true;
+  }
+  reachOf(_voiceSessionId: string, key: string) {
+    const state = this.#reached.get(key);
+    return state && { state };
   }
 }
 
@@ -367,6 +375,7 @@ async function onAnotherDevice(...calls: ("pocket" | "line")[]) {
   };
   for (const call of calls) await starts(call);
   return {
+    voice,
     work,
     desk,
     starts,
@@ -475,16 +484,52 @@ describe("a message that waits on the owner's Mac while they are on a call elsew
   });
 
   test("is not left as waiting if a secret comes in after the call was told of it", async () => {
-    const { work, desk, asks, notes, about } = await onAnotherDevice("pocket");
+    const { voice, work, desk, asks, notes, about } = await onAnotherDevice("pocket");
     asks();
     const card = await desk.card();
     await until(() => about("pocket").length > 0);
+    // What follows waits, but they know of the card and so have to hear what comes of it.
+    voice.isHeldBack = true;
     work.ledger.conversation.withhold("mac");
     recordTaskSources(work.ledger.database, "mac", "task-send", "kept-out");
     expect(about("pocket")[0]!.isCurrent!()).toBe(false);
+    // Their phone does not show it any more, so the call must not send them there.
+    await until(() => notes("pocket").length === 2);
+    const [open, moved] = notes("pocket");
+    expect(open!.brief).toContain("is open wherever they have Overseer open.");
+    expect(moved!.brief).toContain("is open only on the device that asked, because of a secret.");
+    expect([moved!.key, moved!.isCurrent!()]).toEqual([open!.key, true]);
     desk.approve(card, "deny");
     await until(() => work.state("send") === "completed");
+    expect(notes("pocket")).toHaveLength(3);
     expect(notes("pocket").at(-1)!.brief).toStartWith("The owner declined the card");
+  });
+
+  test("is not known to that call if a secret comes in while word of it still waits", async () => {
+    const { voice, work, desk, asks, notes, about } = await onAnotherDevice("pocket");
+    voice.isHeldBack = true;
+    asks();
+    const card = await desk.card();
+    await until(() => about("pocket").length > 0);
+    const waiting = [...notes("pocket"), ...about("pocket")];
+    expect(waiting.map((told) => told.isCurrent!())).toEqual([true, true]);
+    work.ledger.conversation.withhold("mac");
+    recordTaskSources(work.ledger.database, "mac", "task-send", "kept-out");
+    expect(waiting.map((told) => told.isCurrent!())).toEqual([false, false]);
+    desk.approve(card, "deny");
+    await until(() => work.state("send") === "completed");
+    expect([...notes("pocket"), ...about("pocket")]).toEqual(waiting);
+  });
+
+  test("is known to a call on the Mac itself as open there alone, once a secret comes in", async () => {
+    const { voice, work, desk, asks, waits } = await onCall();
+    asks(WRITTEN);
+    await desk.card();
+    await waits();
+    work.ledger.conversation.withhold("mac");
+    recordTaskSources(work.ledger.database, "mac", "task-send", "kept-out");
+    await until(() => voice.noted.length === 2);
+    expect(voice.noted[1]!.brief).toContain("is open only on this device, because of a secret.");
   });
 
   test("is not left as waiting if a Reset of the Mac takes its card away", async () => {

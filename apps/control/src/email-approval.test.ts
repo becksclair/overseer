@@ -1479,8 +1479,13 @@ for (const locale of ["en", "es-ES"] as const) {
     ] as const) {
       for (const earlier of [undefined, ...OUTCOMES]) {
         for (const toSay of [undefined, "no card", "new card"] as const) {
-          for (const onlyHere of [false, true]) {
-            const about = { ...card, state, onlyHere, ...(earlier && { earlier }) };
+          for (const keptTo of [undefined, "this device", "another device"] as const) {
+            const about = {
+              ...card,
+              state,
+              ...(keptTo && { keptTo }),
+              ...(earlier && { earlier }),
+            };
             // The name stays a label inside its quotes, and a long one is what gets cut.
             const quoted = /"(?:\\.|[^"\\])*"/u.exec(
               told({ ...about, to: "Nora Lind" }, toSay),

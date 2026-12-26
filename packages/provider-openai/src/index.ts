@@ -955,6 +955,8 @@ type WatchFact = {
   isTakenIn?: boolean;
   /** She was given it to say. "heard" once a judge found it in what she said. */
   said?: "unsure" | "heard";
+  /** Whether she may still be given it. Asked right before each time. */
+  isCurrent?: () => boolean;
 };
 /**
  * For a new connection, which has been given none of them. It names its appends from the start
@@ -3525,6 +3527,7 @@ export class OpenAiLiveGateway {
    * what is minor. Of each kind the newer goes ahead of the older. A passing one is over by then.
    */
   private restatedUpdates(call: ActiveCall): string {
+    this.dropOutdated(call);
     const prompts = openAiPrompts(call.locale);
     const facts = [...call.watchFacts.values()].filter(
       ({ standing, isPassing }) => !standing && !isPassing,
@@ -8495,7 +8498,7 @@ export class OpenAiLiveGateway {
     const isAckDue = Date.now() < (call.ackDueUntil ?? 0);
     if (!isAway && !isAckDue && !this.isOwnerSpeaking(call)) {
       const { toSay } = fact;
-      const content = toSay();
+      const content = fact.isCurrent?.() === false ? undefined : toSay();
       const isSent = content && this.append(call, "commentary", undefined, content, fact.sources);
       if (isSent) {
         fact.said = "unsure";
@@ -8518,6 +8521,7 @@ export class OpenAiLiveGateway {
    * about what is happening: it goes as it is, with no word on what to do with it. `toSay` is for
    * one she should not keep to herself: she has it silently at once, and is given this once they
    * are not speaking. `isMinor` ones have a limit of their own, so that they push out nothing else.
+   * One that waits, as in Analysis Mode, is dropped if it is not `isCurrent` once it could go out.
    */
   noteWatch(input: {
     voiceSessionId: string;
@@ -8532,6 +8536,7 @@ export class OpenAiLiveGateway {
     toSay?: () => string | undefined;
     thisConnectionOnly?: boolean;
     isPassing?: boolean;
+    isCurrent?: () => boolean;
   }): boolean {
     const live = this.calls.get(input.voiceSessionId);
     // Between two connections of a call, it is kept for the next one.
@@ -8554,6 +8559,7 @@ export class OpenAiLiveGateway {
       ...(input.toSay && { toSay: input.toSay }),
       ...(input.thisConnectionOnly && { thisConnectionOnly: true }),
       ...(input.isPassing && { isPassing: true }),
+      ...(input.isCurrent && { isCurrent: input.isCurrent }),
     });
     for (;;) {
       // What she still has to say is no history, so it takes no room there and is not pushed out.
@@ -9752,6 +9758,15 @@ export class OpenAiLiveGateway {
     call.idleNudges = call.idleNudges.filter((nudge) => nudge.key !== key);
   }
 
+  /** Forget what waits and may not be told any more. */
+  private dropOutdated(call: ActiveCall): void {
+    for (const key of call.watchPending)
+      if (call.watchFacts.get(key)?.isCurrent?.() === false) {
+        call.watchPending.delete(key);
+        call.watchFacts.delete(key);
+      }
+  }
+
   /**
    * What she had on an earlier connection of this call goes to a new one together and in the order
    * in which she was given it, as what it is and not as news. One that she may never have told is
@@ -9805,6 +9820,7 @@ export class OpenAiLiveGateway {
     call.watchTimer = undefined;
     if (call.closed || call.analysis || call.privateExit || call.watchPending.size === 0) return;
     const ackDue = call.ackDueUntil !== undefined && Date.now() < call.ackDueUntil;
+    if (!ackDue) this.dropOutdated(call);
     if (!ackDue && this.restateTakenIn(call)) {
       const prompts = openAiPrompts(call.locale);
       for (const key of call.watchPending) {

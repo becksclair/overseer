@@ -704,6 +704,8 @@ export type ControlServiceOptions = {
   onVoiceCallToolEvent?: (event: VoiceCallToolEvent) => void;
   /** Hears when a plugin approval card appears on the owner's screen and what became of it. */
   onPluginApproval?: (change: PluginApprovalChange) => void;
+  /** Such cards wait, and another device may show them or no longer show them by now. */
+  onCardsMoved?: (waiting: readonly PluginApprovalChange[]) => void;
   /** How far word of such a card has got on the call that is up. */
   cardOnCall?: CardOnCall;
   /** A screen of this conversation came or went. `messageApprovalScreen` says what is left. */
@@ -2753,7 +2755,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           };
         }
       },
-      tellCards: (sessionIds) => ownerCards?.tell(sessionIds),
+      tellCards(sessionIds) {
+        ownerCards?.tell(sessionIds);
+        options.onCardsMoved?.(pluginApprovals.waitingIn(sessionIds));
+      },
       onError: options.onError,
     });
 
