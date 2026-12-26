@@ -748,6 +748,94 @@ describe("private call context slots", () => {
     });
   });
 
+  describe.each(["deviceCalendar", "groceries"] as const)("once %s fits again", (source) => {
+    const [bread, milk, eggs] = [{ a: "Bread" }, { b: "Milk" }, { c: "Eggs" }];
+    const tooMuch = state(source, {}, { outcome: "overflow" });
+    /** She knew the first two, and then it was too much. */
+    function overfull() {
+      const day = call();
+      for (const next of [state(source, { ...bread, ...milk }), tooMuch]) {
+        day.slots.update(next);
+        day.flush();
+      }
+      expect(day.take()).toContain("Too much to include here");
+      return day;
+    }
+
+    test("all of it is listed again, and nothing of it is news", () => {
+      const { slots, flush, take } = overfull();
+      slots.update(state(source, { ...bread, ...milk }));
+      flush();
+      const said = take();
+      expect(said.match(/^- .*/gmu)).toEqual(["- Bread", "- Milk"]);
+      expect(said).not.toContain("Too much");
+      expect(slots.knowledge().complete).toEqual([source]);
+    });
+
+    test("what changed meanwhile is told", () => {
+      const { slots, flush, take } = overfull();
+      slots.update(state(source, { ...bread, ...eggs }));
+      flush();
+      const said = take();
+      expect(said).toMatch(/^- (Cancelled or taken off the calendar|Done or removed): Milk$/mu);
+      expect(said).toMatch(/^- New: Eggs$/mu);
+      expect(said).not.toContain("Too much");
+    });
+
+    test("an empty one is told as that", () => {
+      const { slots, flush, take } = overfull();
+      slots.update(state(source, {}));
+      flush();
+      expect(take()).toContain("Nothing is left.");
+    });
+
+    test("the next call compares it with what she knew before", () => {
+      const next = call({
+        earlier: overfull().slots.memory() as Map<AmbientSource, AmbientMemory>,
+      });
+      next.slots.update(tooMuch);
+      next.flush();
+      next.take();
+      next.slots.update(state(source, bread));
+      next.flush();
+      const said = next.take();
+      expect(said).toContain("- Bread");
+      expect(said).toMatch(/: Milk$/mu);
+      expect(said).not.toMatch(/New: |Too much/u);
+    });
+  });
+
+  test("a day that never fitted in a call stays known to the one after", () => {
+    const first = call();
+    first.slots.update(phone("13:00"));
+    first.flush();
+    const second = call({ earlier: first.slots.memory() as Map<AmbientSource, AmbientMemory> });
+    second.slots.update(state("deviceCalendar", {}, { outcome: "overflow" }));
+    second.flush();
+    const third = call({ earlier: second.slots.memory() as Map<AmbientSource, AmbientMemory> });
+    third.slots.update(phone("13:00", false));
+    third.flush();
+    const said = third.take();
+    expect(said).toContain("Cancelled or taken off the calendar: 16:00");
+    expect(said).not.toMatch(/New: |Too much/u);
+  });
+
+  test("a plan that moved twice around an overflow is told each time", () => {
+    const first = call();
+    first.slots.update(phone("13:00"));
+    first.flush();
+    const next = call({ earlier: first.slots.memory() as Map<AmbientSource, AmbientMemory> });
+    next.slots.update(phone("14:00"));
+    next.flush();
+    expect(next.take()).toContain("(was: 13:00");
+    next.slots.update(state("deviceCalendar", {}, { outcome: "overflow" }));
+    next.flush();
+    next.take();
+    next.slots.update(phone("15:00"));
+    next.flush();
+    expect(next.take()).toContain("(was: 14:00");
+  });
+
   test("the card counts for a device only when it was sent before the first word", () => {
     const totals: AmbientTotals = {};
     const early = call({ totals });

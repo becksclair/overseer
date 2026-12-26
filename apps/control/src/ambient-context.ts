@@ -270,6 +270,8 @@ type Slot = {
   knownEmpty: boolean;
   /** She was told that what it listed can no longer be used, and nothing of it since. */
   revoked: boolean;
+  /** She was told that it is too much to include, and nothing of it since. */
+  overfull: boolean;
   withdrawnAtMs?: number;
   /** The session instructions carry a copy, which outlives compaction. */
   instructed: boolean;
@@ -590,6 +592,7 @@ export class AmbientSlots implements AmbientContext {
       const { composed = slot.state } = slot;
       slot.composed = undefined;
       this.#abandon(slot);
+      slot.overfull = false;
       this.#setAside(slot);
       slot.partial = false;
       slot.lost = false;
@@ -630,6 +633,7 @@ export class AmbientSlots implements AmbientContext {
     // First forget everything, so that no source counts on another's copy that is also gone.
     for (const slot of this.#slots.values()) {
       this.#abandon(slot);
+      slot.overfull = false;
       this.#setAside(slot);
       slot.delivered = new Map();
       slot.stated = new Set();
@@ -752,8 +756,10 @@ export class AmbientSlots implements AmbientContext {
   }
 
   /** What she knew last, also if the model no longer holds it and no read has confirmed it since. */
-  #known({ delivered, confirmedAtMs, scope, earlier }: Slot): AmbientMemory | undefined {
-    const before = earlier?.inThisCall ? earlier : undefined;
+  #known(slot: Slot): AmbientMemory | undefined {
+    const { delivered, confirmedAtMs, scope, earlier } = slot;
+    // A day too full to be told stays known to the next call as the previous one left it.
+    const before = earlier?.inThisCall || slot.overfull ? earlier : undefined;
     if (confirmedAtMs === undefined)
       return (
         before && {
@@ -838,6 +844,7 @@ export class AmbientSlots implements AmbientContext {
         unsupported: false,
         knownEmpty: false,
         revoked: false,
+        overfull: false,
         instructed: false,
         lost: false,
         waiting: false,
@@ -979,13 +986,7 @@ export class AmbientSlots implements AmbientContext {
     if (state.items.length ? !items.length : !this.#usable(slot)) return;
 
     const overflow = state.outcome === "overflow";
-    const contents = byKey(
-      overflow
-        ? [{ key: "overflow", text: wording[this.options.locale].overflow }]
-        : withdrawn.has(state.outcome)
-          ? []
-          : items,
-    );
+    const contents = byKey(overflow || withdrawn.has(state.outcome) ? [] : items);
     // Some of what it lists is too old to be told again, but not known to be gone.
     const isPart = contents.size < state.items.length && !overflow && !withdrawn.has(state.outcome);
     const since = this.#sinceEarlier(slot, state, contents);
@@ -994,6 +995,7 @@ export class AmbientSlots implements AmbientContext {
       slot.partial ||
       slot.unsupported ||
       hidden ||
+      overflow !== slot.overfull ||
       (slot.lost && (slot.instructed || !contents.size));
     const message =
       restate || since.lines.length || since.earlier.length || !same(slot.delivered, contents)
@@ -1020,10 +1022,15 @@ export class AmbientSlots implements AmbientContext {
         slot.partial = false;
         slot.unsupported = false;
         slot.lost = false;
-        if (!isUnread) {
+        if (overflow) {
+          if (!slot.overfull) {
+            this.#setAside(slot);
+            // Each of these can still change, and that would be news again.
+            for (const value of statedBy(slot.earlier?.contents.values() ?? []))
+              this.#since.delete(value);
+          }
+        } else if (!isUnread) {
           const { earlier } = slot;
-          // A day too full to be told stays known to the next call.
-          if (overflow && earlier?.scope === scope) slot.changes.push(...(earlier?.changes ?? []));
           // Only what was not told of now still waits.
           const rest = [...(earlier?.contents ?? [])].filter(
             ([key, item]) => !contents.has(key) && !since.versions.has(version(item)),
@@ -1047,8 +1054,9 @@ export class AmbientSlots implements AmbientContext {
           state.outcome === "empty" &&
           (slot.knownEmpty || message.brief !== undefined);
         if (message.brief !== undefined) slot.revoked = message.withdraws;
+        slot.overfull = overflow;
         // That a read failed is no list to compare the next one with.
-        const isKnown = !isUnread && isKnownOf(slot.source, [...contents.values()]);
+        const isKnown = !isUnread && !overflow && isKnownOf(slot.source, [...contents.values()]);
         slot.confirmedAtMs = isKnown ? observedAtMs : undefined;
         slot.scope = scope;
         for (const value of since.versions) this.#since.add(value);
@@ -1056,7 +1064,7 @@ export class AmbientSlots implements AmbientContext {
           this.#since.add(gone);
           this.#gone.set(gone, slot.source);
         }
-        slot.metrics.itemsDelivered = overflow ? 0 : contents.size;
+        slot.metrics.itemsDelivered = contents.size;
         slot.metrics.itemsShared += message.shared;
         // Disregarding a source includes what it said was gone, but not what another one said.
         if (!canWait)
@@ -1246,6 +1254,7 @@ export class AmbientSlots implements AmbientContext {
   ): Rendered {
     const words = wording[this.options.locale];
     const title = titles[this.options.locale][slot.source];
+    if (state.outcome === "overflow") return whole(`${title}. ${words.overflow}`);
     if (withdrawn.has(state.outcome) || (!contents.size && (how.hidden || slot.revoked)))
       return {
         ...whole(
@@ -1257,7 +1266,6 @@ export class AmbientSlots implements AmbientContext {
         ),
         withdraws: true,
       };
-    if (state.outcome === "overflow") return whole(`${title}. ${words.overflow}`);
 
     const { delivered, confirmedAtMs = 0, scope } = slot;
     const { since } = how;
