@@ -60,6 +60,11 @@ the next Brain turn carries it in `background`, which is untrusted. Memory captu
 It is read when the turn is admitted, after the sign-in check, so a result withdrawn during that wait
 stays out. It counts as told only after the Brain accepts the turn, and that survives a restart.
 
+- **On a call, the line comes first.** When the request that the call waits for has just been given a
+  result, its answer is about to say it. The call then gets that result among what it knows only after
+  the answer, or Kate would tell it twice. It gets it at once if the request goes on working, still
+  waits for another worker, or never waited for this one. If the answer fails, is stopped or cannot
+  be handed over, the result follows right away. After a hang-up the next call has it.
 - **Correction.** Only the change is sent. The old result is named by handle and number and its text
   is not repeated.
 - **Newer revision.** `source` binds a job to an exact project and revision. A later job on that

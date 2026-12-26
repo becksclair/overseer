@@ -446,6 +446,8 @@ type ActiveTask = TaskDispatch & {
    * leaves none.
    */
   requestTools?: { binding: OperatorToolBinding; trustTier: TrustTier };
+  /** How many of its tool calls are under way. */
+  openToolCalls?: number;
   /** The run is a follow-up of Overseer's own, and the owner has added nothing to it. */
   isSentBack?: boolean;
   /** The latest step the operator described, and when it began. */
@@ -1478,6 +1480,8 @@ async function delivered(status: AcknowledgementFailed["status"], tell: () => Pr
 /** What a private call knows and what it takes to read it again. */
 type CallAmbient = BriefingCall & {
   slots: AmbientSlots;
+  /** The results of background workers as she last got them. */
+  results?: readonly AmbientItem[];
   /** When she was last told the time. */
   clockAtMs: number;
   /** When the sources that cannot announce every change were last asked. */
@@ -3741,7 +3745,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   };
 
+  /** Gives the call the outcome of a task to say. After that, nothing about it is held back. */
   const deliverTerminalCallback = async (event: EventEnvelope): Promise<void> => {
+    try {
+      await handOverTerminal(event);
+    } finally {
+      if (event.taskId && !closing) {
+        const state = ledger.delegationForTask(event.sessionId, event.taskId)?.callbackState;
+        // Until then the call has yet to be given it, as while she is in standby.
+        if (!state || state === "sent" || state === "indeterminate")
+          releaseWorkerResults(event.sessionId, event.taskId);
+      }
+    }
+  };
+
+  const handOverTerminal = async (event: EventEnvelope): Promise<void> => {
     if (!event.taskId) return;
     if (
       event.type !== "TaskCompleted" &&
@@ -5247,9 +5265,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     get tools() {
       return binding.tools;
     },
-    invoke(name, args, call) {
+    async invoke(name, args, call) {
       recordTaskSources(ledger.database, task.sessionId, task.taskId, call.sources ?? "unknown");
-      return binding.invoke(name, args, call);
+      // It works on instead of answering, so what its last step found is not said yet.
+      if (!task.openToolCalls) releaseWorkerResults(task.sessionId, task.taskId);
+      task.openToolCalls = (task.openToolCalls ?? 0) + 1;
+      try {
+        return await binding.invoke(name, args, call);
+      } finally {
+        task.openToolCalls -= 1;
+      }
     },
   });
 
@@ -5683,6 +5708,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           type: "TaskProgress",
           payload: { message: safeFailure(result) },
         });
+        // Nobody knows whether an answer comes.
+        releaseWorkerResults(task.sessionId, task.taskId);
       } else {
         ledger.clearFollowupSend(action.commandId);
         if (result.kind === "accepted") {
@@ -10982,22 +11009,43 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   }
 
-  /** Results of background workers. Only what changed since the last look reaches her. */
-  function noteWorkerResults({ sessionId, locale, slots }: CallAmbient) {
+  /**
+   * Results of background workers. Only what changed since the last look reaches her. A result that
+   * the call is about to be given to say waits for that, or she would tell it twice.
+   */
+  function noteWorkerResults(ambient: CallAmbient) {
+    const { sessionId, locale, slots } = ambient;
     const workers = options.brainSubagents;
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!workers || !generation) return;
     // A call that is still being set up has asked for nothing.
     const connection = openAiConnections.get(sessionId);
+    const call = connection?.ambient === ambient ? connection : undefined;
     const results = workers.workerResults(sessionId, generation, {
-      callId: connection?.ambient?.slots === slots ? callIdForUsage(connection) : undefined,
+      callId: call && callIdForUsage(call),
     });
-    slots.update(
-      workerResultState(results, {
-        locale,
-        ...(results && { isCurrent: () => canPeekContext(sessionId) }),
-      }),
-    );
+    const onTheirWay = new Set<string>();
+    if (call)
+      for (const owed of ledger.tasksOwedTo({
+        sessionId,
+        providerSessionId: call.providerSessionId,
+      }))
+        for (const agentId of workers.awaited(owed)) onTheirWay.add(agentId);
+    const state = workerResultState(results, {
+      locale,
+      onTheirWay,
+      told: ambient.results,
+      ...(results && { isCurrent: () => canPeekContext(sessionId) }),
+    });
+    ambient.results = state.items;
+    slots.update(state);
+  }
+
+  /** What this request waited for is no longer about to be said, so the call may know it. */
+  function releaseWorkerResults(sessionId: string, requestId: string) {
+    if (!options.brainSubagents?.goesOn(requestId)) return;
+    const ambient = openAiConnections.get(sessionId)?.ambient;
+    if (ambient && !closing) noteWorkerResults(ambient);
   }
 
   /** A phone or iPad shares its calendar for the call it is on. */
