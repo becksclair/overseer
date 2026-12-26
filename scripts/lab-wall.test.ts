@@ -42,6 +42,7 @@ const probe = join(import.meta.dir, "lab-wall-probe.ts");
 // The tools on their own, so that a fault in the wall fails these tests and does not skip them.
 const canWall =
   process.platform === "linux" &&
+  process.arch === "x64" &&
   ["/usr/bin/keyctl", "/usr/bin/pasta", "/usr/bin/nft", "/usr/bin/bwrap"].every((tool) =>
     existsSync(tool),
   ) &&
@@ -70,7 +71,8 @@ const serve = (host: string, text: string) =>
 test("a lab does not start where there is no wall", () => {
   expect(() => assertWall("darwin")).toThrow("no wall on macOS");
   expect(() => assertWall("win32")).toThrow("no wall on win32");
-  expect(() => assertWall("linux", () => false)).toThrow("Nothing starts without it");
+  expect(() => assertWall("linux", () => false, "x64")).toThrow("Nothing starts without it");
+  expect(() => assertWall("linux", () => true, "arm64")).toThrow("x86_64 only, not of arm64");
 });
 
 test("a path with a link or a pipe in any part of it is not followed", async () => {
@@ -425,6 +427,18 @@ test.skipIf(!canWall)(
       if (found.success) keyctl("unlink", found.stdout.toString().trim(), "@s");
     };
     expect(keyctl("add", "user", key, "invented", "@s").success).toBe(true);
+    // A user keyring that is not the owner's: that of a user namespace of this test's own, which
+    // holds as long as the process in it does.
+    const ringKey = `${key}-ring`;
+    const stranger = Bun.spawn(
+      // prettier-ignore
+      ["/usr/bin/unshare", "-U", "/bin/sh", "-c",
+        'keyctl add user "$1" invented @u >/dev/null && keyctl id @u && exec sleep 600', "sh", ringKey],
+      { stdout: "pipe" },
+    );
+    const printed = await stranger.stdout.getReader().read();
+    const ring = { number: new TextDecoder().decode(printed.value).trim(), key: ringKey };
+    expect(ring.number).toMatch(/^\d+$/u);
 
     const urls = {
       lab: `http://127.0.0.1:${lab.port}`,
@@ -445,6 +459,7 @@ test.skipIf(!canWall)(
         urls,
         name: hostname(),
         key,
+        ring,
         ...(walled && { serve: port }),
       };
       if (hasRepl)
@@ -512,6 +527,8 @@ test.skipIf(!canWall)(
       expect(unwalled.reached).toMatchObject({ lab: "lab", other: "other" });
       expect(unwalled.resolved).toBe("found");
       expect(unwalled.keyring).toEqual({ askedFor: true, named: "true" });
+      expect(unwalled.stranger).toEqual({ linked: true, read: true });
+      expect(unwalled.foreign).toBe("answered answered");
       // A key added inside lands in that keyring too.
       expect(there(`${key}-inside`)).toBe(true);
       forget(`${key}-inside`);
@@ -519,6 +536,8 @@ test.skipIf(!canWall)(
 
       const { answer, home, evidence, fromLab } = await run(true);
       expect(answer.keyring).toEqual({ askedFor: false, named: "false" });
+      expect(answer.stranger).toEqual({ linked: false, read: false });
+      expect(answer.foreign).toBe("refused refused");
       expect(there(`${key}-inside`)).toBe(false);
       expect(JSON.stringify(answer)).not.toContain(secret);
       for (const { way, readFile: read, findFiles, shell } of answer.tried) {
@@ -583,6 +602,7 @@ test.skipIf(!canWall)(
     } finally {
       forget(`${key}-inside`);
       forget(key);
+      stranger.kill("SIGKILL");
       for (const server of [lab, other, all]) await server.stop(true);
     }
   },

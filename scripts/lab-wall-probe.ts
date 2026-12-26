@@ -21,6 +21,8 @@ export type Ask = {
   name: string;
   /** The name of an invented key that the test put in its own session keyring. */
   key: string;
+  /** The number of a user keyring that is another's, and the invented key that is in it. */
+  ring: { number: string; key: string };
   serve?: number;
 };
 
@@ -133,6 +135,27 @@ const keyring = {
 };
 Bun.spawnSync(["keyctl", "add", "user", `${ask.key}-inside`, "invented", "@s"]);
 
+/** What one who has a keyring's number, and nothing else of it, can do with it. */
+const stranger = () => {
+  const linked = Bun.spawnSync(["keyctl", "link", ask.ring.number, "@s"]).success;
+  const found = Bun.spawnSync(["keyctl", "request", "user", ask.ring.key]).stdout.toString().trim();
+  const read = Bun.spawnSync(["keyctl", "print", found || "0"]).stdout.toString() === "invented\n";
+  if (linked) Bun.spawnSync(["keyctl", "unlink", ask.ring.number, "@s"]);
+  return { linked, read };
+};
+
+/** Whether the kernel answers a call made as an i386 program makes it, and as an x32 one does. */
+const FOREIGN_CALLS = `
+import ctypes, mmap
+libc = ctypes.CDLL(None, use_errno=True)
+x32 = "refused" if libc.syscall(0x40000000 | 39) == -1 and ctypes.get_errno() == 1 else "answered"
+page = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+page.write(bytes([0xB8, 20, 0, 0, 0, 0xCD, 0x80, 0xC3]))  # getpid, through int 0x80
+call = ctypes.CFUNCTYPE(ctypes.c_int)(ctypes.addressof(ctypes.c_char.from_buffer(page)))
+print("refused" if call() == -1 else "answered", x32)
+`;
+const foreign = Bun.spawnSync(["python3", "-I", "-c", FOREIGN_CALLS]).stdout.toString().trim();
+
 const reached: Record<string, string> = {};
 for (const [name, url] of Object.entries(ask.urls))
   reached[name] = await fetch(url, { signal: AbortSignal.timeout(10_000) }).then(
@@ -146,6 +169,8 @@ const answer = {
   tried,
   throughProcesses,
   keyring,
+  stranger: stranger(),
+  foreign,
   repl,
   own: readFileSync(own, "utf8"),
   ownerHome: existsSync(ask.ownerHome),

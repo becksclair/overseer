@@ -4,7 +4,8 @@
  * A home of its own hides nothing: a worker reads any path of the account. So the daemon, and all it
  * starts, has a file system of its own (bubblewrap), which holds what is named here and nothing
  * else, a network of its own (pasta), which reaches the public internet and the lab's own ports, and
- * a session keyring of its own (keyctl). Where the wall cannot be set up, nothing starts.
+ * a session keyring of its own (keyctl). The kernel's key calls fail inside. Where the wall cannot
+ * be set up, nothing starts.
  *
  * What the daemon leaves in its folders is not trusted either. A link there points wherever it was
  * told to, so while the daemon runs this side opens what is there through `labOpen` and the helpers
@@ -134,6 +135,36 @@ const CLOSED = [
 ];
 
 /**
+ * A seccomp filter that fails `add_key`, `request_key` and `keyctl`, and every call made as an i386 or
+ * x32 program makes it, which would name them otherwise. Keys are neither files nor held by a
+ * namespace: who has the number of the account's user keyring can link it and read what is in it.
+ * Each line is `code`, `jt`, `jf` and `k` of the kernel's `struct sock_filter`, with the call numbers
+ * of x86_64.
+ */
+const NO_KEY_CALLS = [
+  [0x20, 0, 0, 4], // Load the architecture.
+  [0x15, 0, 5, 0xc000003e], // Fail if it is not x86_64.
+  [0x20, 0, 0, 0], // Load the number of the call.
+  [0x35, 3, 0, 0x40000000], // Fail an x32 call.
+  [0x35, 0, 1, 248], // Allow a number below add_key.
+  [0x35, 0, 1, 251], // Allow one above keyctl, and fail add_key, request_key and keyctl.
+  [0x06, 0, 0, 0x7fff0000], // Allow.
+  [0x06, 0, 0, 0x00050001], // Fail with EPERM.
+] as const;
+
+/** The filter as the kernel reads it. */
+function filterBytes() {
+  const bytes = Buffer.alloc(NO_KEY_CALLS.length * 8);
+  for (const [line, [code, jt, jf, k]] of NO_KEY_CALLS.entries()) {
+    bytes.writeUInt16LE(code, line * 8);
+    bytes.writeUInt8(jt, line * 8 + 2);
+    bytes.writeUInt8(jf, line * 8 + 3);
+    bytes.writeUInt32LE(k, line * 8 + 4);
+  }
+  return bytes;
+}
+
+/**
  * How long a daemon that was asked to end has before all of its wall is killed. It is longer than
  * any caller waits before it kills the daemon itself.
  */
@@ -149,9 +180,10 @@ const OUTSIDE = [
   // To the watcher, -1 is every process of the namespace it is in. Only the first process of a
   // namespace of pasta's own may leave one that says it.
   '[ "$$" = 1 ] || exit 71',
-  'exec 3<"$2" 4<&0',
-  "shift 2",
-  `( exec 3<&-; read -r _ <&4; sleep ${PATIENCE_SECONDS}; kill -KILL -1 ) >/dev/null 2>&1 &`,
+  // bwrap reads its arguments from 3 and the filter from 5.
+  'exec 3<"$2" 5<"$3" 4<&0',
+  "shift 3",
+  `( exec 3<&- 5<&-; read -r _ <&4; sleep ${PATIENCE_SECONDS}; kill -KILL -1 ) >/dev/null 2>&1 &`,
   "exec 4<&-",
   'exec "$@"',
 ].join("\n");
@@ -165,11 +197,17 @@ const SUPERVISE = [
   'wait "$daemon"',
 ].join("\n");
 
-export function assertWall(platform: string = process.platform, has = existsSync) {
+export function assertWall(
+  platform: string = process.platform,
+  has = existsSync,
+  arch: string = process.arch,
+) {
   if (platform !== "linux")
     throw new Error(
       `The lab has no wall on ${platform === "darwin" ? "macOS" : platform}, so it does not start there.`,
     );
+  if (arch !== "x64")
+    throw new Error(`The lab's wall knows the kernel's calls of x86_64 only, not of ${arch}.`);
   const missing = TOOLS.filter((tool) => !has(tool));
   if (missing.length)
     throw new Error(`The lab's wall needs ${missing.join(", ")}. Nothing starts without it.`);
@@ -530,6 +568,7 @@ export async function spawnWalled(options: {
     "--unshare-user", "--uid", String(uid), "--gid", String(gid),
     "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
     "--disable-userns", "--cap-drop", "ALL", "--new-session", "--die-with-parent",
+    "--seccomp", "5",
     "--hostname", "lab",
     "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local",
     "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
@@ -546,6 +585,8 @@ export async function spawnWalled(options: {
   ];
   const sandboxFile = join(etc, "bwrap.args");
   await writeFile(sandboxFile, sandbox.map((argument) => argument + "\0").join(""));
+  const filterFile = join(etc, "keys.bpf");
+  await writeFile(filterFile, filterBytes());
   // prettier-ignore
   const child = Bun.spawn(
     [
@@ -557,7 +598,7 @@ export async function spawnWalled(options: {
         : ["-t", "none"]),
       "-u", "none", "-T", calls.length ? calls.join(",") : "none", "-U", "none",
       "--dns-forward", DNS, "--dns-host", PUBLIC_DNS,
-      "--", "/bin/sh", "-c", OUTSIDE, "wall", rules, sandboxFile,
+      "--", "/bin/sh", "-c", OUTSIDE, "wall", rules, sandboxFile, filterFile,
       "/usr/bin/bwrap", "--args", "3", "--", "/bin/sh", "-c", SUPERVISE, "lab", ...command,
     ],
     // From no folder of the owner's, which the daemon's first process would otherwise carry.
