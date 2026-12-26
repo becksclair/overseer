@@ -259,7 +259,7 @@ const toldAs = (item: ResultItem) => ({
 /** The error of a run that ended without anyone recording why. */
 const STOPPED = "It stopped before finishing.";
 const clean = (text?: string) => (text ? scrubOwnerPointerText(text) : null);
-const filed = (outcome: string) =>
+export const filed = (outcome: string | undefined) =>
   outcome === "answered" || outcome === "empty" || outcome === "unknown";
 
 /** Whether the owner has heard a result on a call, all of it or some. */
@@ -291,7 +291,10 @@ function threadParts(thread: string): [string, number] {
 }
 
 /** A run whose worker stopped without settling it, as after a restart. */
-function settledState({ state, status }: RunRow): WorkerOutcome | undefined {
+function settledState({
+  state,
+  status,
+}: Pick<RunRow, "state" | "status">): WorkerOutcome | undefined {
   if (state !== "running") return state;
   if (status === "interrupted" || status === "failed") return "failed";
   if (status === "cancelled" || status === "closed") return "cancelled";
@@ -651,6 +654,39 @@ export class WorkerResultStore {
         )
         .get(agentId)?.at ?? undefined
     );
+  }
+
+  /**
+   * Every turn of a worker by itself, oldest first, with the request it was part of. One that is not
+   * over has no outcome, and one that a stopped daemon left has no time.
+   */
+  turns(agentId: string) {
+    type Turn = Pick<RunRow, "state" | "status" | "error"> & {
+      task_id: string | null;
+      finished_at: string | null;
+    };
+    return this.#db()
+      .query<Turn, [string]>(
+        `SELECT r.state, r.error, r.task_id, r.finished_at, s.status
+         FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
+         WHERE r.agent_id = ? ORDER BY r.seq`,
+      )
+      .all(agentId)
+      .map((run) => ({
+        taskId: run.task_id ?? undefined,
+        outcome: settledState(run),
+        error: run.error ?? undefined,
+        at: run.finished_at ?? undefined,
+      }));
+  }
+
+  /** When the Brain thread was last told anything of this worker, if that was no earlier than `at`. */
+  toldSince(agentId: string, at: string): string | undefined {
+    return this.#db()
+      .query<{ told_at: string }, [string, string]>(
+        "SELECT told_at FROM brain_worker_runs WHERE agent_id = ? AND told_at >= ?",
+      )
+      .get(agentId, at)?.told_at;
   }
 
   /** When the Brain thread was told this result as its worker last filed it, if it was. */

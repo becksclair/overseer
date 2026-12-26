@@ -88,7 +88,7 @@ function startMessenger() {
         },
       );
       // The same with the hints of a real browser plugin, which says of neither that it only reads.
-      const inTab = { tab_id: z.string(), url: z.string() };
+      const inTab = { tab_id: z.string(), url: z.string(), timeout: z.number().optional() };
       const browses = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
       server.registerTool(
         "browser_navigate",

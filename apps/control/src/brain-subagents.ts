@@ -79,6 +79,7 @@ import { isTaskStopped } from "./stopped-tasks.ts";
 import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
   draftText,
+  filed,
   forLaterReader,
   WORKER_REPORT_RULE,
   WorkerResultFeed,
@@ -1046,18 +1047,15 @@ export class BrainSubagentCoordinator {
         .flatMap(({ agentId }) => {
           const result = results.find(({ handle }) => handle === agentId);
           const record = this.#options.store.get(agentId);
-          if (!result || !record) return [];
-          // The payment was made all the same, so they are told that its outcome is still open.
-          const isLook = this.#options.store.wasStartedWith(agentId, LOOK_FIELD);
-          if (result.outcome === "cancelled" && !isLook) return [];
+          if (record && this.#options.store.wasStartedWith(agentId, LOOK_FIELD))
+            return this.#endsOfLook(record, taskId, result);
+          if (!result || !record || result.outcome === "cancelled") return [];
           const { updatedAt, summary } = record;
           const text = [
             ...(result.drafts ?? []).map(draftText),
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
             result.uncertain,
-            isLook
-              ? result.error
-              : result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
+            result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
           ];
           const report = workerResultItem(result);
           // When it filed nothing, the worker's own last words are all we have besides its status.
@@ -1066,7 +1064,6 @@ export class BrainSubagentCoordinator {
             // Closing a worker changes its record, but not what it had found.
             at: this.results.finishedAt(result.handle) ?? updatedAt,
             failed: result.outcome === "failed",
-            isOwed: isLook,
             toldAt: this.results.toldAt(result),
             said: this.results.saidOnCall(voiceSessionId, result.handle),
             text: text.filter(Boolean).join("\n"),
@@ -1080,6 +1077,56 @@ export class BrainSubagentCoordinator {
         })
         .toSorted((a, b) => a.at.localeCompare(b.at)),
     };
+  }
+
+  /**
+   * How the turns of a look ended that were for this job. The payment was made all the same, so the
+   * owner is told of each, by its own outcome: one that was stopped or broke off leaves open what
+   * became of the purchase, whatever an earlier one had found. Any other worker is told of by the
+   * last result it filed. Left out is what a later turn took the place of: a finding that was filed
+   * again, and an end without an answer that the look went on after.
+   */
+  #endsOfLook(
+    { agentId, plugins, voiceSessionId, summary, updatedAt }: BrainSubagentRecord,
+    taskId: string,
+    result: WorkerResult | undefined,
+  ): JobWorkers["finished"] {
+    const turns = this.results.turns(agentId);
+    const lastFiled = turns.findLast(({ outcome }) => filed(outcome));
+    const lastAnswer = turns.findLast(({ outcome }) => filed(outcome) || outcome === "unfiled");
+    const last = turns.findLast(({ outcome }) => outcome);
+    const sources = joinSources([
+      result?.sources ?? [],
+      helperWorkSources(this.#options.store.database, voiceSessionId, agentId),
+    ]);
+    return turns.flatMap((turn) => {
+      const { outcome, error, at = updatedAt } = turn;
+      const isFinding = turn === lastFiled || turn === lastAnswer;
+      const isEnd = !isFinding && turn === turns.at(-1) && outcome;
+      if (turn.taskId !== taskId || !(isFinding || isEnd)) return [];
+      // How it ended is Overseer's own sentence, so it is told although the plugin is closed.
+      if (!this.#mayTellOf(agentId, isFinding ? plugins : [])) return [];
+      const isFiled = turn === lastFiled;
+      const text = isFiled
+        ? [result?.decision, result?.uncertain].filter(Boolean).join("\n")
+        : ((isFinding ? summary : error) ?? "");
+      // What the job is given of a worker is its last filed result, or else how its last turn ended.
+      const report = turn === (lastFiled ?? last) && result ? workerResultItem(result) : undefined;
+      if (report && isFinding && !isFiled) report.text += `\n${text}`;
+      return {
+        at,
+        failed: outcome === "failed",
+        isOwed: true,
+        toldAt:
+          turn === last
+            ? result && this.results.toldAt(result)
+            : this.results.toldSince(agentId, at),
+        said: report ? this.results.saidOnCall(voiceSessionId, agentId) : "no",
+        text,
+        report,
+        sources,
+      };
+    });
   }
 
   /**

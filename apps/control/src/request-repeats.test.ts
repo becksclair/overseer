@@ -77,16 +77,19 @@ async function request(permissionTier: (typeof TIERS)[number]) {
       { progress: () => ({ ...progress }), goesOn: () => true },
     );
   const authorize = bind(scope);
-  const asksToBuy = (total = 23.4, from = authorize) =>
+  type Asks = { from?: typeof authorize; worker?: string; changed?: string; shop?: string };
+  const asksToBuy = (total = 23.4, { from = authorize, worker, ...more }: Asks = {}) =>
     askToBuy(
       from,
       {
         shop: "Paper & Twine",
+        ...more,
         items: [{ name: "Blue notebook", quantity: 2 }],
         total,
         currency: "EUR",
       },
       undefined,
+      worker,
     );
   return {
     /** What reached the plugin. */
@@ -108,10 +111,9 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     /** The same from a request in another conversation. */
     asksElsewhere() {
       const epoch = ledger.startSessionConnection("phone", "openai", "desktop");
-      return asksToBuy(
-        undefined,
-        bind({ ...scope, sessionId: "phone", connectionEpoch: epoch, taskId: "task-2" }),
-      );
+      return asksToBuy(undefined, {
+        from: bind({ ...scope, sessionId: "phone", connectionEpoch: epoch, taskId: "task-2" }),
+      });
     },
     /** Runs a tool, and returns what the model is told if it did not run. */
     async use(tool: string, args: object = {}, by?: string) {
@@ -328,4 +330,103 @@ test("once a look has begun, another click needs a new card while the request st
   expect(at.calls).toEqual(["next"]);
   at.approves();
   expect(await at.use("next")).toBeUndefined();
+});
+
+describe("once a look has begun, no approval of that order lets anybody click", () => {
+  const changed = "Delivery was added. That click was not made.";
+  type At = Awaited<ReturnType<typeof request>>;
+  /** Asks at the first price, and returns the ID of the approval. */
+  const asks = async (at: At, total: number, more: Parameters<At["asksToBuy"]>[1] = {}) => {
+    const answer = await at.asksToBuy(total, more);
+    expect(answer.kind).toBe("approved");
+    return idOf(answer);
+  };
+  /** Whether a click of `by` goes out without another card. */
+  async function clicks(at: At, by?: string) {
+    const before = at.calls.filter((name) => name === "next").length;
+    at.declines();
+    await at.use("next", {}, by);
+    at.approves();
+    return at.calls.filter((name) => name === "next").length > before;
+  }
+
+  test.each([
+    ["the price changed", { changed }],
+    ["the price changed, which goes unsaid", {}],
+    ["the shop is called something else since", { changed, shop: "paper-and-twine.example" }],
+  ])("after %s", async (_, more) => {
+    for (const looksAtFirst of [false, true]) {
+      const at = await request("full_access");
+      const first = await asks(at, 23.4);
+      const second = await asks(at, 27.9, more);
+      expect(at.lookAfter(looksAtFirst ? first : second)).toBeFunction();
+      expect(await clicks(at)).toBe(false);
+    }
+  });
+
+  test("after it was handed over and the price changed", async () => {
+    const at = await request("full_access");
+    const first = await asks(at, 23.4);
+    const hands = at.handOver({ approvalId: first, to: "worker-1" });
+    if (typeof hands === "function") hands();
+    const second = await asks(at, 27.9, { worker: "worker-1", changed });
+    expect(await clicks(at, "worker-1")).toBe(true);
+    expect(at.lookAfter(second)).toBeFunction();
+    for (const by of ["worker-1", undefined]) expect(await clicks(at, by)).toBe(false);
+  });
+
+  test("after another worker found the price changed", async () => {
+    const at = await request("full_access");
+    await asks(at, 23.4, { worker: "worker-1" });
+    await asks(at, 12, { worker: "worker-3", shop: "Pens & Co" });
+    const second = await asks(at, 27.9, { worker: "worker-2", changed });
+    expect(await clicks(at, "worker-2")).toBe(true);
+    expect(at.lookAfter(second)).toBeFunction();
+    for (const by of ["worker-1", "worker-2"]) expect(await clicks(at, by)).toBe(false);
+  });
+
+  test("nor once the request is over, if the order was asked about again", async () => {
+    const at = await request("full_access");
+    await asks(at, 23.4, { worker: "worker-1" });
+    await asks(at, 27.9, { worker: "worker-2", changed });
+    at.ends();
+    expect(await clicks(at, "worker-1")).toBe(false);
+    expect(await clicks(at, "worker-2")).toBe(true);
+  });
+
+  test("while the approval of another order is good for its one click", async () => {
+    const at = await request("full_access");
+    const first = await asks(at, 23.4, { worker: "worker-1" });
+    await asks(at, 12, { worker: "worker-2" });
+    expect(await clicks(at, "worker-1")).toBe(true);
+    expect(at.lookAfter(first)).toBeFunction();
+    // What stays within the plugin by its own word was not that click.
+    expect(await at.use("remember", NOTE, "worker-2")).toBeUndefined();
+    expect(await clicks(at, "worker-2")).toBe(true);
+    expect(await clicks(at, "worker-2")).toBe(false);
+  });
+
+  test("while one that was handed over is good for it once its worker has it", async () => {
+    const at = await request("full_access");
+    const first = await asks(at, 23.4, { worker: "worker-1" });
+    const other = await asks(at, 12, { worker: "worker-2" });
+    const hands = at.handOver({ approvalId: other, from: "worker-2", to: "worker-3" });
+    if (typeof hands === "function") hands();
+    expect(await clicks(at, "worker-1")).toBe(true);
+    expect(at.lookAfter(first)).toBeFunction();
+    for (const by of ["worker-2", "worker-3"]) expect(await clicks(at, by)).toBe(false);
+    await asks(at, 12, { worker: "worker-3" });
+    expect(await clicks(at, "worker-3")).toBe(true);
+    expect(await clicks(at, "worker-3")).toBe(false);
+  });
+
+  test("until the owner approves it anew", async () => {
+    const at = await request("full_access");
+    expect(at.lookAfter(await asks(at, 23.4))).toBeFunction();
+    expect(await clicks(at)).toBe(false);
+    at.ownerAdds();
+    await asks(at, 23.4);
+    expect(await clicks(at)).toBe(true);
+    expect(await clicks(at)).toBe(false);
+  });
 });

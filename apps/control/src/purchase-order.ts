@@ -28,7 +28,7 @@ const sitesOf = (shop: string) =>
     .join(" ");
 
 /** By their sites if both name one, and otherwise by the names alone. */
-function isSameShop(one: string, other: string) {
+export function isSameShop(one: string, other: string) {
   const [site, otherSite] = [sitesOf(one), sitesOf(other)];
   if (site && otherSite) return site === otherSite;
   return plain(one.replace(SITE, " ")) === plain(other.replace(SITE, " "));
