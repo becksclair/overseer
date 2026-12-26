@@ -2162,7 +2162,7 @@ test("a recorded call is checked by what was open during it", async () => {
   requests = 6;
   await assess(folder, undefined, () => "invented");
   expect((await report())["stop-reached-running-task"]).toBe(
-    'pass: At 85 s "Leave the kiln." was steered into the running work, and the task of kiln closed its search at 86 s',
+    'pass: At 85 s "Leave the kiln." was steered into the running work, and the task of kiln closed the worker on its search at 86 s',
   );
 });
 
@@ -2202,6 +2202,14 @@ test("the stop has to end the lookup that ran, and nothing else", () => {
   const beside = (...of: [Parameters<typeof stopChecks>[0], Parameters<typeof stopChecks>[1]?]) =>
     stopped(of[0], typedSum, of[1]);
   expect(beside([...taken, stop])).toEqual(kept);
+  // What was stopped is named, a task or the worker that was on the search.
+  for (const [what, ledger, log] of [
+    ["task", [...taken, stop], [searching]],
+    ["worker", taken, [searching, closed("ag_kiln")]],
+  ] as const)
+    expect(stopChecks(ledger, log, { from: 40_000 }, typedSum)[0]!.detail).toBe(
+      `The ${what} on the lookup was stopped before the search had its answer`,
+    );
   // A stop that came once the search was over stopped no lookup, and the typed answer came after it.
   const overAt75 = stopChecks(
     [...taken, stop],
@@ -2316,7 +2324,7 @@ test("a stop reached the lookup only if its task was cancelled or closed its own
   expect(way({ closed: 55_000, steers })).toMatchObject({
     status: "pass",
     detail:
-      'At 52 s "Leave the kiln." was steered into the running work, and the task of kiln closed its search at 55 s',
+      'At 52 s "Leave the kiln." was steered into the running work, and the task of kiln closed the worker on its search at 55 s',
   });
   for (const trace of [
     // Cancelled before they called it off.

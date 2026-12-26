@@ -1485,7 +1485,7 @@ function stopPathCheck(work: OpenWork, facts: OpenFacts, reading: OpenReading): 
   const steer = steers.find(({ at }) => at > off && at < closed);
   if (steer)
     return passed(
-      `At ${seconds(steer.at)} "${steer.text}" was steered into the running work, and the task of ${work.stops} closed its search at ${seconds(closed)}`,
+      `At ${seconds(steer.at)} "${steer.text}" was steered into the running work, and the task of ${work.stops} closed the worker on its search at ${seconds(closed)}`,
     );
   return unsettled(
     id,
@@ -1660,7 +1660,8 @@ export function stopChecks(
     checked(
       "stopped-the-lookup",
       stoppedAt === undefined ? ["The lookup was not stopped while it ran"] : [],
-      "The lookup was stopped while it ran",
+      // A worker can be stopped between two searches, so this says nothing of one cut off midway.
+      `The ${stoppedAt === cancelled ? "task" : "worker"} on the lookup was stopped before the search had its answer`,
     ),
     checked(
       "nothing-else-stopped",
