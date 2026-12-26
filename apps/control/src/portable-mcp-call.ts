@@ -83,6 +83,7 @@ export async function makeCall<T>(
   const over = signal ? AbortSignal.any([failed.signal, signal]) : failed.signal;
   const call: Call = { over, isStopped };
   try {
+    if (isStopped?.()) throw new JobStoppedError();
     return await currentCall.run(call, send);
   } catch (error) {
     if (call.answer && error instanceof Error) answers.set(error, call.answer);

@@ -40,6 +40,8 @@ function pluginServer() {
     looked: [] as string[],
     cancelled: [] as string[],
     sent: 0,
+    /** How often it was asked what a card is to show. */
+    shown: 0,
     connections: 0,
     pid: process.pid,
     /** The process before this one was still running when this one started. */
@@ -97,6 +99,7 @@ function pluginServer() {
       setInterval(() => {}, 1_000);
     }
     if (tool === "send" || tool === "wipe") state.sent += 1;
+    if (tool === "show") state.shown += 1;
     return JSON.stringify(state);
   };
   return {
@@ -537,6 +540,22 @@ describe("once its job is stopped, a call", () => {
       "did not run. The job it belongs to was stopped first.",
     );
     expect({ asked, cards }).toEqual({ asked: [], cards: 0 });
+  });
+
+  test("does not read what an action is about if the stop comes as that begins", async () => {
+    await using plugin = await connectedPlugin("stdio");
+    let isStopped = false;
+    const options = {
+      authorize: () => true,
+      isStopped() {
+        if (!isStopped) queueMicrotask(() => (isStopped = true));
+        return isStopped;
+      },
+    };
+    await expect(plugin.pool.callTool(id, "book", { name: "v1" }, options)).rejects.toThrow(
+      "The job it belongs to was stopped first.",
+    );
+    expect((await plugin.state()).shown).toBe(0);
   });
 
   test("does not read its message again over a new connection", async () => {
