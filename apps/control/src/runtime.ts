@@ -1112,6 +1112,7 @@ export type OperatorRuntimeOptions = Omit<
       thisConnectionOnly?: boolean;
       isPassing?: boolean;
       isCurrent?: () => boolean;
+      onDropped?: () => void;
     }): boolean;
     /** How far one of these has got, if the call has it. */
     reachOf?(voiceSessionId: string, key: string): FactReach | undefined;
@@ -7907,6 +7908,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             return isCurrent;
           },
         }),
+        onDropped() {
+          // What it takes the place of may have been given.
+          if (!cardsNoted.get(noteKey)?.isGiven) cardsNoted.delete(noteKey);
+        },
         // The owner tapped Send and takes it for done.
         ...(cameToNothing(change.state) && {
           toSay: () => {

@@ -746,6 +746,8 @@ const aMinorOne = (name: string) => ({
   bare: true,
   isMinor: true,
 });
+const sixtyLines = (name: string) =>
+  Array.from({ length: 60 }, (_, index) => `${name} ${index}: ${"a".repeat(60)}`).join("\n");
 const someNews = (name: string) => ({ brief: `${name}: ${"the parcel moves on. ".repeat(15)}` });
 
 describe("OpenAiLiveGateway", () => {
@@ -2180,7 +2182,7 @@ describe("OpenAiLiveGateway", () => {
       " They approved an earlier card for the same, and nobody knows whether that went through, so this one can be a repeat.";
     const cards = [
       `The owner approved it and the plugin has answered: the message to "Ada" through "mail". What it said is in the task's result. ${"A card takes one tap and then closes. ".repeat(4)}`,
-      `Nobody knows whether it was sent, although the owner approved it: the message to "Teo" through "mail". ${"No answer came back from the plugin. ".repeat(4)}Only a new card could send it twice, not another tap on this.`,
+      `Nobody knows whether it was sent, though the owner approved it: the message to "Teo" through "mail". ${"No answer came back from the plugin. ".repeat(4)}Only a new card could send it twice, not a tap on this card.`,
       `Waiting for an answer: an approval card with the message to "Teo" through "mail", in full, is open.${repeat}`,
     ];
     const [state, updates, ...more] = await restatedUpdates(
@@ -2432,6 +2434,67 @@ describe("OpenAiLiveGateway", () => {
       await until(() => live.appends("commentary").length > 1);
       expect(live.appends("commentary")[1]!.content).toContain(`<<<watch\n${long}\nwatch>>>`);
     });
+
+  for (const language of ["en", "es-ES"] as const)
+    test(`a very long update keeps its two ends, and the last part says what is missing (${language})`, async () => {
+      const live = harness({ language });
+      await live.start();
+      const update = Array.from(
+        { length: 900 },
+        (_, index) => `Nora · line ${index}: ${"ñandú 🪴 ".repeat(5)}end`,
+      ).join("\n");
+      live.gateway.enqueueIdleNudge({ voiceSessionId: "voice-1", content: update });
+      await until(() => live.appends("commentary").length > 0);
+      const parts = live.sent
+        .map(({ content }) => String(content))
+        .filter((content) => content.includes("<<<watch"));
+      expect(parts).toHaveLength(8);
+      for (const text of parts) expect(Buffer.byteLength(text)).toBeLessThanOrEqual(1_600);
+      const given = parts.map((text) => /<<<watch\n([^]*)\nwatch>>>$/u.exec(text)![1]!);
+      const start = given.slice(0, -1).join("");
+      expect(update).toStartWith(start);
+      expect(update).toEndWith(given.at(-1)!);
+      const missing = update.length - start.length - given.at(-1)!.length;
+      expect(missing).toBeGreaterThan(10_000);
+      expect(parts.at(-1)!.split("<<<watch")[0]).toContain(` ${missing} `);
+      expect(parts.slice(0, -1).join("")).not.toContain(` ${missing} `);
+    });
+
+  test("an update that was begun is finished before a newer one about the same thing", async () => {
+    const live = harness();
+    await live.start();
+    const nudge = (content: string, key = "nora") =>
+      live.gateway.enqueueIdleNudge({ voiceSessionId: "voice-1", content, key });
+    const parts = () =>
+      live.sent
+        .filter(({ content }) => String(content).includes("<<<watch"))
+        .map(({ type, content }) => [
+          type.split(".")[1],
+          /<<<watch\n(\w+)/u.exec(content)![1],
+          /art (\d) of/u.exec(content)?.[1] ?? "last",
+        ]);
+    const { send } = live.socket();
+    let failed = 0;
+    live.socket().send = (data: string) => {
+      if (!JSON.parse(data).content?.startsWith("Part 2 of")) return send(data);
+      failed++;
+      throw new Error("The line broke");
+    };
+    nudge(sixtyLines("old"));
+    await until(() => failed > 0);
+    nudge(sixtyLines("new"));
+    // Nor is it pushed out half told, as the newer one is by these.
+    for (const other of ["b", "c", "d", "e", "f", "g", "h"]) nudge(`${other} came.`, other);
+    live.socket().send = send;
+    await until(() => parts().some(([, name]) => name === "b"));
+    expect(parts()).toEqual([
+      ["thinking", "old", "1"],
+      ["thinking", "old", "2"],
+      ["thinking", "old", "3"],
+      ["commentary", "old", "last"],
+      ["commentary", "b", "last"],
+    ]);
+  });
 
   test("whoever sent an update hears that newer ones took its place in the queue", async () => {
     const live = harness();

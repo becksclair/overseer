@@ -2774,6 +2774,37 @@ test("what she still has to say goes over to a new connection, and is said once"
   gateway.closeAll();
 });
 
+test("whoever noted a fact hears if it is forgotten before she was sent it", async () => {
+  const { sockets, gateway, connect, goToAnalysis } = swappingCall();
+  await connect();
+  await Bun.sleep(10);
+  const dropped: string[] = [];
+  const note = (key: string, providerSessionId: string) =>
+    gateway.noteWatch({
+      voiceSessionId: "sess-say",
+      providerSessionId,
+      key,
+      brief: `Card ${key} is open.`,
+      bare: true,
+      onDropped: () => dropped.push(key),
+    });
+  expect(note("given", "live_1")).toBeTrue();
+  const given = () => sockets[0]!.sent.find(({ content }) => content === "Card given is open.");
+  await until(() => given() !== undefined);
+  sockets[0]!.emit({ type: "session.thinking.appended", client_event_id: given()!.event_id });
+  await goToAnalysis(true, 1);
+  for (const key of ["pushed", "replaced", "replaced"]) note(key, "live_2");
+  for (let other = 0; other < 15; other++) note(`other ${other}`, "live_2");
+  // What she was sent before is history, and one with a newer note is not missing.
+  expect(dropped).toEqual(["pushed"]);
+  gateway.forgetConversation("sess-say");
+  expect(dropped.slice(1)).toEqual([
+    "replaced",
+    ...Array.from({ length: 15 }, (_, other) => `other ${other}`),
+  ]);
+  gateway.closeAll();
+});
+
 test("what waits out Analysis Mode is dropped if it may not be told any more by then", async () => {
   const { sockets, gateway, connect, goToAnalysis } = swappingCall();
   await connect();

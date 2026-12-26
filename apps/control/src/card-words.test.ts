@@ -45,6 +45,11 @@ class Voice extends FakePhoneRealtime {
     const state = this.#reached.get(key);
     return state && { state };
   }
+  /** Newer facts, or a Reset on that call, took it away before it was sent. */
+  forget({ key, onDropped }: Voice["noted"][number]) {
+    this.#reached.delete(key);
+    onDropped?.();
+  }
 }
 
 const isUnseen = ({ brief }: { brief: string }) => brief.startsWith("You have not seen");
@@ -520,6 +525,27 @@ describe("a message that waits on the owner's Mac while they are on a call elsew
     await until(() => work.state("send") === "completed");
     expect([...notes("pocket"), ...about("pocket")]).toEqual(waiting);
   });
+
+  test.each(["never given", "given before"])(
+    "is forgotten by that call while it waits: a card that it was %s",
+    async (how) => {
+      const { voice, work, desk, asks, notes, about } = await onAnotherDevice("pocket");
+      voice.isHeldBack = how === "never given";
+      asks();
+      const card = await desk.card();
+      await until(() => about("pocket").length > 0);
+      voice.isHeldBack = true;
+      work.ledger.conversation.withhold("mac");
+      recordTaskSources(work.ledger.database, "mac", "task-send", "kept-out");
+      if (how === "given before") await until(() => notes("pocket").length === 2);
+      const before = notes("pocket").length;
+      voice.forget(notes("pocket").at(-1)!);
+      desk.approve(card, "deny");
+      await until(() => work.state("send") === "completed");
+      // Only a call that had word of the card hears what came of it.
+      expect(notes("pocket")).toHaveLength(how === "given before" ? before + 1 : before);
+    },
+  );
 
   test("is known to a call on the Mac itself as open there alone, once a secret comes in", async () => {
     const { voice, work, desk, asks, waits } = await onCall();
