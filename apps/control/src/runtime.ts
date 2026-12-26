@@ -8509,10 +8509,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * What the owner asked for on another device, at work or held, if this call can stop it. The phone
    * line leaves the conversation for good, so nothing that a caller asked for is among it.
    */
-  const taskElsewhere = (voiceSessionId: string, taskId: string | undefined) =>
+  const taskElsewhere = (voiceSessionId: string, id: string | undefined) =>
     [...allLines.flatMap(({ slot }) => slot.task ?? []), ...ledger.queuedTaskDispatches()].find(
       (task) =>
-        task.taskId === taskId &&
+        task.taskId === id &&
         task.sessionId !== voiceSessionId &&
         canStopIn(voiceSessionId, task.sessionId),
     );

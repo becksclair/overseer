@@ -33,20 +33,21 @@ test("the work of the leg is known from its events, live and when the chat is re
   expect([work.running, work.stopTarget()]).toEqual([undefined, undefined]);
 });
 
-describe("with work from a call and a typed request both running", () => {
-  function both() {
-    const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
-    const work = createOwnWork();
-    const events = [...daemon.ask("phone", "Job"), ...daemon.ask("phone", "Typed")];
-    for (const event of events) work.apply(event);
-    const end = (taskId: string, type: "TaskCompleted" | "TaskCancelled" = "TaskCompleted") => {
-      const ended = daemon.add("phone", type, {}, { taskId });
-      events.push(ended);
-      work.apply(ended);
-    };
-    return { work, events, end, stops: () => [work.running, work.stopTarget()] };
-  }
+/** Work from a call, and then a typed request. */
+function both() {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  const work = createOwnWork();
+  const events = [...daemon.ask("phone", "Job"), ...daemon.ask("phone", "Typed")];
+  for (const event of events) work.apply(event);
+  const end = (taskId: string, type: "TaskCompleted" | "TaskCancelled" = "TaskCompleted") => {
+    const ended = daemon.add("phone", type, {}, { taskId });
+    events.push(ended);
+    work.apply(ended);
+  };
+  return { work, events, end, stops: () => [work.running, work.stopTarget()] };
+}
 
+describe("with work from a call and a typed request both running", () => {
   test.each([
     ["newer", "Typed", "Job"],
     ["older", "Job", "Typed"],

@@ -15,6 +15,11 @@ export type StopTurn = {
 const ferns: Job = { id: "ferns", request: "Look up how to water the ferns", isCalls: true };
 const cat: Job = { id: "cat", request: "Find a sitter for the cat in March" };
 const boat: Job = { id: "boat", request: "boat_prices", by: "helper" };
+const ferry: Job = {
+  id: "ferry",
+  request: "Compare the ferries to Mallorca",
+  askedOn: { kind: "desktop" },
+};
 const tren: Job = { id: "tren", request: "Mira a qué hora sale el tren a Cuenca", isCalls: true };
 const lista: Job = { id: "lista", request: "Ordena la lista de la mudanza" };
 
@@ -75,6 +80,16 @@ export const STOP_TURNS: readonly StopTurn[] = [
   ),
   ...turns([ferns, cat, boat], chat, "boat", "The helper with the boat prices can stop."),
   ...turns([ferns, cat, boat], chat, "ask", "One of those can go, stop it."),
+  ...turns(
+    [ferns, ferry],
+    chat,
+    "ferry",
+    "Stop the one on my computer.",
+    "Forget the ferries, we're flying.",
+  ),
+  ...turns([ferns, ferry], chat, "ask", "Stop it."),
+  ...turns([ferry], chat, "ferry", "You can stop the ferry thing."),
+  ...turns([ferry], chat, "nothing", "Stop it, you're too funny.", "Turn off my computer later."),
   ...turns([cat], chat, "cat", "Stop looking for the sitter.", "You can call off the cat thing."),
   ...turns([cat], chat, "nothing", "Look up how to water the ferns.", "I'm so tired today."),
   ...turns(
