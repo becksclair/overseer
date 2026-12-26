@@ -656,8 +656,7 @@ function desktopEvidence(
 ) {
   type Seen = Pick<SkyDesktopObservation, "id" | "window">;
   /** The last image. Only a held snapshot can describe the current screen. */
-  let seen: Seen | undefined;
-  let afterInput = false;
+  let seen: (Seen & { afterInput: boolean }) | undefined;
   /** Where the next input is aimed, even after a list refutes the image. */
   let aimed: Seen | undefined;
   let fact: WindowFact | undefined;
@@ -687,12 +686,17 @@ function desktopEvidence(
     if (seen && shows({ kind: "closed", window: seen.window }, listing)) seen = undefined;
   }
 
-  function look({ id, window }: Seen) {
+  function look({ id, window }: Seen, readback = false) {
     check(
       { windows: window ? [window] : [], omitted: 1 },
       (step) => reading || step.view === "any" || sameWindow(step.view, window),
     );
-    seen = aimed = { id, window };
+    seen = {
+      id,
+      window,
+      afterInput: readback || (!!seen?.afterInput && sameWindow(seen.window, window)),
+    };
+    aimed = seen;
   }
 
   return {
@@ -708,9 +712,10 @@ function desktopEvidence(
     awaitingReadback: () => unsettled.some(({ sent }) => sent),
     // A refused launch can consume the snapshot. The last readback still describes
     // what was shown, never whether the task succeeded or where to click next.
-    hasReadback: () => afterInput && !!seen && isLatest(undefined),
+    hasReadback: () => !!seen?.afterInput && isLatest(undefined),
     awaitingPurchaseAnswer() {
-      afterInput = false;
+      fact = seen = aimed = undefined;
+      listed = showedEffect = proofSeen = independentInputProof = false;
     },
     hasProof: () => proofSeen || independentInputProof,
     hasRefusal: () => unsettled.some(({ sent }) => !sent),
@@ -800,8 +805,6 @@ function desktopEvidence(
         completed &&
         (closed || (effect === "verified" && !!proof) || (effect === "changed" && !!observation));
       acted = true;
-      // A dismissed Save sheet needs independent disk evidence.
-      afterInput = completed && effect !== "unknown" && result.filePanelSubmitted !== "save";
       // A later inspection cannot turn an unconfirmed input into a confirmed
       // effect. A closed window supports only the fact that it is gone.
       showedEffect = effective && !closed;
@@ -814,7 +817,12 @@ function desktopEvidence(
         if (closed) fact = { kind: "closed", window: target };
         else if (effect === "verified") fact = wanted;
       }
-      if (observation) look(observation);
+      // A dismissed Save sheet needs independent disk evidence.
+      if (observation)
+        look(
+          observation,
+          completed && effect !== "unknown" && result.filePanelSubmitted !== "save",
+        );
       // Input that may still be arriving needs a later look at the window it was sent to.
       if (!completed)
         unsettled.push({

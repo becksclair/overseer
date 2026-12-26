@@ -3951,6 +3951,15 @@ function checkout(
         accessibility: "complete",
         png: new Uint8Array(pixels),
       } as never;
+      if (name === "desktop_type_text" || name === "desktop_activate_window")
+        return {
+          kind: "action",
+          action: name,
+          completed: true,
+          effect: "verified",
+          proof: proof(name === "desktop_type_text" ? "text" : "window_focused"),
+          observation,
+        };
       return isClick
         ? {
             kind: "action",
@@ -4014,29 +4023,35 @@ describe("the last click of a purchase", () => {
     },
   );
 
-  test.each(["declined", "refused", "unknown", "handed over"] as const)(
-    "a refused launch cannot turn a purchase answer into an order (%s)",
-    async (outcome) => {
-      const { binding, step, shop } = checkout(
-        async (call) => {
-          if (outcome === "handed over")
-            call.answered?.({ outcome: "approved", says: "", handedOver: "Paper & Twine" });
-          return outcome !== "declined";
-        },
-        false,
-        outcome === "refused" ? "refused" : "unknown",
-      );
-      await step(seePage);
-      const answer = await step(askToBuy);
-      if (outcome === "handed over") expect(answer.says).toContain("handed over to you");
-      await step(seePage);
-      if (outcome === "refused" || outcome === "unknown") await step(placeOrder(2));
-      await step(launchFinder);
-      expect(shop.clicks).toBe(outcome === "unknown" ? 1 : 0);
-      expect(binding.desktop!.canReport!("observed")).toBe(false);
-      expect(binding.desktop!.canReport!("effect")).toBe(false);
-    },
-  );
+  for (const prior of [undefined, "typing", "activation"]) {
+    test.each(["declined", "refused", "unknown", "handed over"] as const)(
+      `a refused launch cannot turn a purchase answer into an order after ${prior ?? "a look"} (%s)`,
+      async (outcome) => {
+        const { binding, step, shop } = checkout(
+          async (call) => {
+            if (outcome === "handed over")
+              call.answered?.({ outcome: "approved", says: "", handedOver: "Paper & Twine" });
+            return outcome !== "declined";
+          },
+          false,
+          outcome === "refused" ? "refused" : "unknown",
+        );
+        await step(seePage);
+        if (prior === "typing")
+          await step(["desktop_type_text", { observation: "page-1", text: "Address" }]);
+        if (prior === "activation")
+          await step(["desktop_activate_window", { pid: draft.pid, window_id: draft.window_id }]);
+        const answer = await step(askToBuy);
+        if (outcome === "handed over") expect(answer.says).toContain("handed over to you");
+        await step(seePage);
+        if (outcome === "refused" || outcome === "unknown") await step(placeOrder(prior ? 3 : 2));
+        await step(launchFinder);
+        expect(shop.clicks).toBe(outcome === "unknown" ? 1 : 0);
+        expect(binding.desktop!.canReport!("observed")).toBe(false);
+        expect(binding.desktop!.canReport!("effect")).toBe(false);
+      },
+    );
+  }
 
   test("a checkout view does not cross a new question or a new request", async () => {
     const earlier = checkout(undefined, false, "placed", {
@@ -4060,15 +4075,26 @@ describe("the last click of a purchase", () => {
     }
   });
 
-  test("a later window list can refute the checkout view before a refused launch", async () => {
+  const clicked = press("return", { effect: "changed", observation: frame() });
+  test.each<[string, Scene[]]>([
+    ["window disappeared", [clicked, listing([])]],
+    ["another app after disappearance", [clicked, listing([]), look(other)]],
+    ["another app", [clicked, look(other)]],
+    ["closed without a view, then reopened", [closing, look()]],
+    ["unknown effect with a view", [press("return", { effect: "unknown", observation: frame() })]],
+  ])("a refused launch cannot restore a checkout view (%s)", async (_, scenes) => {
     const { play, state, binding } = evidence();
-    await play([
-      look(),
-      press("return", { effect: "changed", observation: frame() }),
-      listing([]),
-      disabled,
-    ]);
+    await play([look(), ...scenes, disabled]);
     state.latest = undefined;
+    expect(binding.desktop!.canReport!("observed")).toBe(false);
+  });
+
+  test("an external snapshot supersedes the last checkout readback", async () => {
+    const { play, state, binding } = evidence();
+    await play([look(), clicked, look(), disabled]);
+    state.latest = undefined;
+    expect(binding.desktop!.canReport!("observed")).toBe(true);
+    state.latest = "external";
     expect(binding.desktop!.canReport!("observed")).toBe(false);
   });
 
