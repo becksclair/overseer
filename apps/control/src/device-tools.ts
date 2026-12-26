@@ -92,7 +92,7 @@ const describeTools = (owner: ActionOwner) => [
   {
     name: "open_link",
     description:
-      "Open an HTTPS link on the device running this conversation. Take it from a search, an opened page or the user's own words. Once this request has read any text that is not theirs, a link that you put together waits for their approval on a card, and so does every link after the third from their notes, calendar or mail. For directions or a place on the map use open_map instead of writing a map link. On Android, awaiting_tap means the user must tap a notification.",
+      "Open an HTTPS link on the device running this conversation. Take it from a search, an opened page, what you read or the user's own words, exactly as it stands there. Once this request has read something private of theirs, such as mail, messages, notes, the calendar, files or memories, a link that you put together or add to is not opened. For directions or a place on the map use open_map instead of writing a map link. On Android, awaiting_tap means the user must tap a notification.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({ url: z.string().max(4096) }),
   },

@@ -1,15 +1,17 @@
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
 import {
   chosenBrain,
+  joinSources,
+  type Sources,
   standingInstructionChangeSchema,
   workerProfileSettingsSchema,
 } from "@overseer/protocol";
+import { outsideSources } from "@overseer/brain-operator";
 import { bindStandingTools, standingTools } from "./standing-instructions.ts";
 import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
   PUBLIC_WEB_TOOL_NAMES,
-  pageAddress,
-  type PublicWebBinding,
+  isTypedIn,
   WebAddresses,
 } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
@@ -379,7 +381,7 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
-import { pluginSources } from "./source-labels.ts";
+import { arePublic, pluginSources } from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
@@ -542,15 +544,15 @@ const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_lin
  * script or a worker, also one that read a mail or a chat, writes its answer itself.
  */
 const OWNERS_READING: ReadonlySet<string> = new Set(["fastmail", "google-calendar", "obsidian"]);
-/**
- * How many of those addresses one request opens without a card. Which ones she picks says something
- * too, and with an address for every word they could spell out what she read.
- */
-const MAX_READ_ADDRESSES = 3;
-const DECLINED_ADDRESS =
-  "Nothing was done. The owner was asked about this address earlier in this request and chose not to open it. That is their decision, and it stands until they ask for it again.";
+/** What the owner keeps with Overseer itself. No label tells of it, because it is not from outside. */
+const KEPT_HERE: ReadonlySet<string> = new Set(["reminders", "routines", "now_followup"]);
+const OWN: Sources = [{ kind: "session" }];
+const HER_ADDRESS =
+  "Nothing was opened. This request has read something private of the owner's, and you put this address together yourself, so it could carry that away. Use an address as it was given: by the owner, a search, an opened page or what you read. If you have none, search for the page. If only your addition is missing, open the page as it was given and tell the owner what to choose there. For a place or a route use open_map.";
+const LINK_IN_OWN_CHECK =
+  "Nothing was opened. The owner has said nothing since the last reply, and opening a link can confirm or cancel something. Until they speak, only a page that a search found or that they named is opened. Search for it, or tell them about it and open it when they ask.";
 
-function isUntrustedToolResult(value: unknown): boolean {
+function isUntrustedToolResult(value: unknown): value is { kind: "untrusted"; source: string } {
   return (
     value !== null &&
     typeof value === "object" &&
@@ -749,7 +751,7 @@ export type ControlServiceOptions = {
    * A fresh reader per direct owner request, including all its continuations. It keeps the addresses
    * that the public web gave for the requests after it.
    */
-  ownerWeb?: (voiceSessionId: string | undefined, addresses: WebAddresses) => PublicWebBinding;
+  ownerWeb?: (voiceSessionId: string | undefined, addresses: WebAddresses) => OperatorToolBinding;
   /** Optional unprivileged public-web verification tools for `external_phone` calls. */
   publicWebVerify?: OperatorToolBinding | ((sessionId: string) => OperatorToolBinding | undefined);
   /** Safe scrubbed Personal Reference reader (Track 1D) for `external_public` phone calls. */
@@ -7158,8 +7160,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         onBound?: (tools: ReadonlySet<string>, rights: () => RequestRights) => void;
         /** How far the request has come, for what must not be done for it a second time. */
         progress?: () => RequestProgress;
-        /** Whether it was given someone else's text with its prompt, such as a file. */
-        holdsOthersText?: () => boolean;
+        /** What it was given with its prompt comes from, such as a file. */
+        givenSources?: () => Sources;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
         learnFromPrevious?: () => Promise<BrainReviewResult["status"]>;
         /**
@@ -7372,6 +7374,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       let turnTainted = false;
       let hasReceipt = false;
       const isTainted = () => turnTainted || hasReceipt;
+      let readSources: Sources = [];
       const noteRead = (tool: string) => {
         if (RECEIPTS.has(tool)) hasReceipt = true;
         else turnTainted = true;
@@ -7382,24 +7385,39 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !options.isPhoneCallSession?.(sessionId) &&
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins);
-      /** Whether the request holds text that is not the owner's. Its follow-ups keep these tools. */
-      const hasReadOthers = () => turnTainted || bindOptions?.holdsOthersText?.() === true;
       /**
-       * The pages that the owner chose not to open in this request, and how often they had added to
-       * it by then. What they add may be that they want one after all.
+       * Whether the request has read something private of the owner's, such as their mail, notes,
+       * calendar, files or memories. Its follow-ups keep these tools.
        */
-      const declinedPages = new Map<string, number>();
+      const hasReadPrivate = () =>
+        !arePublic(readSources) || !arePublic(bindOptions?.givenSources?.() ?? []);
       const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
-      const openedAsRead = new Set<string>();
-      /** Whether this address is free because she read it in the owner's notes, calendar or mail. */
-      const opensAsRead = (url: string) => {
-        if (!webAddresses.isRead(url)) return false;
-        if (openedAsRead.size < MAX_READ_ADDRESSES) openedAsRead.add(url);
-        return openedAsRead.has(url);
-      };
       /** The request as the owner typed it. A call passes on their words in its own. */
       const typedWords = () =>
         (trigger === "user" && ledger.taskDispatchForCommand(dispatchId)?.instruction) || "";
+      /**
+       * Why this address must not be opened, if so. The owner is never asked about one (ADR 0003).
+       * What a request read may ask her to put it into an address, so then somebody else has to have
+       * given it. In her own check only the public web or the owner can have, because a mail or a note
+       * may link to what cancels a booking. The next part of a page that is already here asks nobody
+       * for anything.
+       */
+      const refusedAddress = (tool: string, args: unknown): string | undefined => {
+        if (!OPENS_ADDRESS.has(tool)) return;
+        const { url: given, offset } = (args ?? {}) as { url?: unknown; offset?: unknown };
+        if (tool === PUBLIC_WEB_FETCH_TOOL_NAME && offset !== undefined) return;
+        const url = String(given);
+        const words = typedWords();
+        const isGiven =
+          tool === "open_link"
+            ? webAddresses.isGivenLink(url, words)
+            : webAddresses.isGiven(url, words);
+        if (progress?.().isOwnerSilent)
+          return isGiven && (webAddresses.isOffered(url) || isTypedIn(words, url))
+            ? undefined
+            : LINK_IN_OWN_CHECK;
+        return isGiven || webAddresses.isRead(url) || !hasReadPrivate() ? undefined : HER_ADDRESS;
+      };
       /** Outside content was read, so nothing after it counts as the owner's own rule. */
       const mayChangeStanding = ({
         untrustedSources = [],
@@ -7895,18 +7913,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       /** What a card says in place of arguments that only have an ID, or that read badly as data. */
       const cardDetails = (tool: string, args: unknown): ActionDetails | undefined => {
         const given = (args ?? {}) as Record<string, unknown>;
-        const { reminderId, id, text, url } = given;
+        const { reminderId, id, text } = given;
         switch (tool) {
-          case "open_link":
-          case PUBLIC_WEB_FETCH_TOOL_NAME: {
-            const written = aboutCall(["url"], { Address: url });
-            // As it will be opened, which can differ from how it was written. That form can also
-            // spell a secret so that nothing recognizes it, so an address with one stays as it was.
-            const opened = URL.parse(String(url))?.href;
-            return written?.details.length === 1 && opened
-              ? aboutCall(["url"], { Address: opened })
-              : written;
-          }
           case deleteReminderTool.name: {
             const { reminders: scheduled, pausedReminders } = reminders.list();
             const all = [...scheduled, ...pausedReminders];
@@ -8004,23 +8012,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const runs = () => (isCurrentRun() && sameOwner()) || outlivesCall(name);
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
-          const isSilent = progress?.().isOwnerSilent;
-          // What was read may ask her to put the owner's own things into an address.
-          const url = OPENS_ADDRESS.has(name)
-            ? String((args as { url?: unknown })?.url)
-            : undefined;
-          const isAfterReading = !isSilent && url !== undefined && hasReadOthers();
-          const page = url && (pageAddress(url) ?? url);
-          const { additions } = progress?.() ?? { additions: 0 };
-          if (page && declinedPages.get(page) === additions)
-            return { kind: "denied", reason: DECLINED_ADDRESS };
-          const isGiven =
-            name === PUBLIC_WEB_FETCH_TOOL_NAME
-              ? (isSilent || isAfterReading) &&
-                (await ownerWeb?.needsNoCard?.(args, isAfterReading ? typedWords() : undefined))
-              : !!url && isAfterReading && webAddresses.isGivenLink(url, typedWords());
-          const needsNoCard = isGiven || (isAfterReading && opensAsRead(url));
-          const rule = (isSilent || isAfterReading) && !needsNoCard ? ruleOf(name) : "free";
+          const refusal = refusedAddress(name, args);
+          if (refusal) return { kind: "denied", reason: refusal };
+          const rule = progress?.().isOwnerSilent ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
           // A change that is refused in any case is not worth a question.
@@ -8030,14 +8024,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const reason = await refusedOnCard(approve, {
               tool: name,
               args,
-              isAfterReading,
               details: cardDetails(name, args),
               signal: call.signal,
               outcome: outcomes.get(call),
-              onDeclined: () => page && declinedPages.set(page, additions),
             });
             if (reason) return { kind: "denied", reason };
-            if (url) webAddresses.approved(url);
             if (call.signal?.aborted || !runs()) return denied;
           }
           if (saveTool && name === saveTool.name) {
@@ -8385,9 +8376,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? { getSkillOverride: () => wrappedBinding.getSkillOverride?.() }
           : {}),
         async invoke(name, args, call) {
-          if (hasReadOthers()) webAddresses.wrote(args);
+          if (hasReadPrivate()) webAddresses.wrote(args);
           const result = await wrappedBinding.invoke(name, args, call);
-          if (isUntrustedToolResult(result)) noteRead(name);
+          if (isUntrustedToolResult(result)) {
+            noteRead(name);
+            const { source } = result;
+            const drawnOn = KEPT_HERE.has(source) ? OWN : outsideSources(result);
+            readSources = joinSources([readSources, drawnOn]);
+          }
           return result;
         },
       };

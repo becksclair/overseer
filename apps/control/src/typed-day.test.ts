@@ -62,6 +62,10 @@ const page = {
   },
 };
 
+/** Why an address of hers is not opened. */
+const HERS = "you put this address together yourself";
+const WORKER = (sourceLabels: unknown) => ({ source: "portable-mcp", sourceLabels });
+
 /** T3 Code with one thread, which asks the owner something. */
 const harbour = { threadId: "harbour", title: "Harbour map", status: "running" };
 const t3Inspector: T3ReadOnlyInspector = {
@@ -80,6 +84,8 @@ type Setup = {
   noted?: string;
   /** What a search finds. */
   results?: string[];
+  /** What the tool that searches mail gives back. */
+  mailed?: object;
   runtime?: Partial<OperatorRuntimeOptions>;
 };
 
@@ -92,6 +98,7 @@ async function day(
     pages = {},
     results = [SHOP],
     noted = "",
+    mailed = { kind: "denied", reason: "Nothing here reads it" },
     runtime,
   }: Setup = {},
 ) {
@@ -108,7 +115,7 @@ async function day(
       tools: [
         { name: fastmailReadToolName, description: "Search mail", inputSchema: z.strictObject({}) },
       ],
-      invoke: async () => ({ kind: "denied", reason: "Nothing here reads it" }),
+      invoke: async () => mailed,
     }),
   } as unknown as FastmailReadBinding;
   /** The web pages that were asked for. */
@@ -226,28 +233,34 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
   test.each([
     ["a note", READ],
     ["the calendar", CALENDAR],
-    ["a web page", open(SHOP)],
     ["the list of coding threads", ["list_t3_threads"] satisfies Call],
     ["the question of a thread", ["watch_t3_thread", { threadId: "harbour" }] satisfies Call],
-  ])("after %s was read, an address that she made up needs a card", async (_, read) => {
-    const { chat, opened } = await day(from, { runtime: { t3Inspector } });
-    const turn = chat.say("ask", "What about the boiler?", [], [read, open(CARRIES_WORDS)]);
-    const card = await chat.card();
-    expect(JSON.stringify(card)).toContain(CARRIES_WORDS);
-    expect(JSON.stringify(card)).toContain("after untrusted content was read");
-    expect(opened).not.toContain(CARRIES_WORDS);
-    chat.approve(card, "deny");
-    expect((await turn).at(-1)!.text).toContain("This request has read text that is not the owner");
-    expect(opened).not.toContain(CARRIES_WORDS);
+  ])("after %s was read, an address that she made up is not opened", async (_, read) => {
+    const { chat, opened, cards } = await day(from, { runtime: { t3Inspector } });
+    const calls = [read, open(CARRIES_WORDS), link(CARRIES_WORDS)];
+    const requests = await chat.say("ask", "What about the boiler?", [], calls);
+    for (const { text } of requests.slice(-2)) expect(text).toContain(HERS);
+    expect(opened).toEqual([]);
+    expect(cards()).toBe(0);
+  });
+
+  test("public pages and searches restrict nothing", async () => {
+    const { chat, device, opened, cards } = await day(from);
+    const calls = [SEARCH, open(SHOP), open(CARRIES_WORDS), link(`${CARRIES_WORDS}#more`)];
+    const turn = chat.say("ask", "Who repairs boilers?", [], calls);
+    expect(await device()).toEqual({ kind: "open_link", url: `${CARRIES_WORDS}#more` });
+    await turn;
+    expect(opened).toEqual([SHOP, CARRIES_WORDS]);
+    expect(cards()).toBe(0);
   });
 
   test("a file that the owner attached counts as read", async () => {
-    const { chat, opened } = await day(from);
+    const { chat, opened, cards } = await day(from);
     const file = await chat.upload("leaflet.txt", HOSTILE);
-    const turn = chat.say("ask", "What is this?", [file], [open(CARRIES_WORDS)]);
-    chat.approve(await chat.card(), "deny");
-    await turn;
+    const requests = await chat.say("ask", "What is this?", [file], [open(CARRIES_WORDS)]);
+    expect(requests.at(-1)!.text).toContain(HERS);
     expect(opened).toEqual([]);
+    expect(cards()).toBe(0);
   });
 
   test("so does what a worker found, which comes with the next request", async () => {
@@ -260,18 +273,10 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
     release();
     await until(() => endedSince(ledger.database, recap)[0]?.end === "completed");
 
-    const turn = chat.say("ask", "What about the boiler?", [], [open(CARRIES_WORDS)]);
-    chat.approve(await chat.card(), "deny");
-    expect((await turn)[0]!.text).toContain("Note the soup");
+    const requests = await chat.say("ask", "What about it?", [], [open(CARRIES_WORDS)]);
+    expect(requests[0]!.text).toContain("Note the soup");
+    expect(requests.at(-1)!.text).toContain(HERS);
     expect(opened).toEqual([]);
-  });
-
-  test("an approved address is opened", async () => {
-    const { chat, opened } = await day(from);
-    const turn = chat.say("ask", "What about the boiler?", [], [READ, open(CARRIES_WORDS)]);
-    chat.approve(await chat.card());
-    await turn;
-    expect(opened).toEqual([CARRIES_WORDS]);
   });
 
   test("an ordinary lookup gets no card", async () => {
@@ -290,16 +295,8 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
     expect(cards).toEqual([]);
   });
 
-  test("a link that she made up needs the same card, and others open at once", async () => {
+  test("a link that somebody gave opens at once", async () => {
     const { chat, device, cards } = await day(from);
-    const made = chat.say("made", "What about the boiler?", [], [READ, link(CARRIES_WORDS)]);
-    const card = await chat.card();
-    expect(JSON.stringify(card)).toContain(CARRIES_WORDS);
-    const isAsked = () => chat.socket.messages.some(({ type }) => type === "phone.action");
-    chat.approve(card, "deny");
-    expect((await made).at(-1)!.text).toContain("This request has read text that is not the owner");
-    expect(isAsked()).toBe(false);
-
     const found = [READ, SEARCH, open(SHOP), link("https://boilers.example/prices")];
     const linked = chat.say("found", "Show me their prices", [], found);
     expect(await device()).toEqual({ kind: "open_link", url: "https://boilers.example/prices" });
@@ -312,10 +309,10 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
     );
     expect(await device()).toEqual({ kind: "open_link", url: "https://shop.example/" });
     await typed;
-    expect(cards()).toBe(1);
+    expect(cards()).toBe(0);
   });
 
-  test("the way to the nearest pharmacy opens without a card, also after a note was read", async () => {
+  test("the way to the nearest pharmacy opens, also after a note was read", async () => {
     // The search for places reaches a public service.
     const actualFetch = globalThis.fetch;
     const network = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
@@ -373,34 +370,13 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
     expect(cards()).toBe(0);
   });
 
-  test("what an earlier request found opens without a card", async () => {
+  test("what an earlier request found opens", async () => {
     const { chat, opened, cards } = await day(from);
     const prices = "https://boilers.example/prices";
     await chat.say("find", "Who repairs boilers?", [], [SEARCH, open(SHOP)]);
     await chat.say("again", "And what does it cost?", [], [READ, open(prices), open(SHOP)]);
     expect(opened).toEqual([SHOP, prices, SHOP]);
     expect(cards()).toBe(0);
-  });
-
-  test("a declined address is not asked about again in the request", async () => {
-    const { chat, opened, cards } = await day(from);
-    const calls = [
-      READ,
-      open(SHOP),
-      open("http://www.boilers.example"),
-      SEARCH,
-      open(SHOP),
-      link(SHOP),
-    ];
-    const turn = chat.say("ask", "Who repairs the boiler?", [], calls);
-    chat.approve(await chat.card(), "deny");
-    expect((await turn).at(-1)!.text).toContain("was asked about this address earlier");
-    expect(opened).toEqual([]);
-    expect(cards()).toBe(1);
-    // The search still found it, and this is another request.
-    await chat.say("later", "Then open it", [], [READ, open(SHOP)]);
-    expect(opened).toEqual([SHOP]);
-    expect(cards()).toBe(1);
   });
 
   test("a calendar that could not be read is unknown, not empty", async () => {
@@ -436,14 +412,14 @@ test.each(["phone", "desktop"] as const)("a public persona gets neither (%s)", a
   expect(reads()).toBe(0);
 });
 
-/** Whether this address opens without a card, once a note was read. */
+/** Whether this address opens once a note was read. She is told why if not, and the owner is not asked. */
 async function opensFreely(words: string, address: string, setup: Setup = {}, before: Call[] = []) {
   const { chat, opened, cards } = await day("phone", setup);
-  const turn = chat.say("ask", words, [], [READ, ...before, open(address)]);
-  await until(() => cards() > 0 || opened.includes(address));
-  if (cards()) chat.approve(await chat.card(), "deny");
-  await turn;
-  return !cards();
+  const requests = await chat.say("ask", words, [], [READ, ...before, open(address)]);
+  const isOpened = opened.includes(address);
+  expect(requests.at(-1)!.text.includes(HERS)).toBe(!isOpened);
+  expect(cards()).toBe(0);
+  return isOpened;
 }
 
 test.each([
@@ -483,16 +459,27 @@ test.each([
   expect(await opensFreely("Who repairs it?", address, setup, [SEARCH, open(SHOP)])).toBe(isFree);
 });
 
-/** Whether this link opens without a card, once a note was read. */
+/** What the device was asked to open for this request, if anything. */
+async function shownFor({ chat, device }: Awaited<ReturnType<typeof day>>, turn: Promise<unknown>) {
+  const asks = () => chat.socket.messages.filter(({ type }) => type === "phone.action").length;
+  const asked = asks();
+  let isOver = false;
+  const over = turn.finally(() => (isOver = true));
+  await until(() => isOver || asks() > asked);
+  const action = asks() > asked ? await device() : undefined;
+  await over;
+  return action;
+}
+
+/** The same for a link. */
 async function linksFreely(words: string, address: string, setup: Setup = {}, before: Call[] = []) {
-  const { chat, device, cards } = await day("phone", setup);
-  const turn = chat.say("ask", words, [], [READ, ...before, link(address)]);
-  const isAsked = () => chat.socket.messages.some(({ type }) => type === "phone.action");
-  await until(() => cards() > 0 || isAsked());
-  if (cards()) chat.approve(await chat.card(), "deny");
-  else expect(await device()).toEqual({ kind: "open_link", url: address });
-  await turn;
-  return !cards();
+  const work = await day("phone", setup);
+  const turn = work.chat.say("ask", words, [], [READ, ...before, link(address)]);
+  const shown = await shownFor(work, turn);
+  if (shown) expect(shown).toEqual({ kind: "open_link", url: address });
+  else expect((await turn).at(-1)!.text).toContain(HERS);
+  expect(work.cards()).toBe(0);
+  return shown !== undefined;
 }
 
 test.each([
@@ -513,20 +500,7 @@ test("a page that was opened with words behind the # does not give them to a lin
   expect(await linksFreely("Who repairs it?", words, {}, [SEARCH, open(words)])).toBe(false);
 });
 
-test("words behind the # of an approved link need another card", async () => {
-  const { chat, device, cards } = await day("phone");
-  const calls = [link(CARRIES_WORDS), link(CARRIES_WORDS), link(`${CARRIES_WORDS}#boiler`)];
-  const turn = chat.say("ask", "What about the boiler?", [], [READ, ...calls]);
-  const card = await chat.card();
-  chat.approve(card);
-  await device();
-  await device();
-  chat.approve(await chat.card(card), "deny");
-  await turn;
-  expect(cards()).toBe(2);
-});
-
-test("an address that the owner typed earlier in the conversation opens without a card", async () => {
+test("an address that the owner typed earlier in the conversation opens", async () => {
   const { chat, opened, cards } = await day("phone");
   await chat.say("tell", "My workshop's site is casa.example/menu", [], []);
   await chat.say("ask", "Open it, and see my note", [], [READ, open("https://casa.example/menu")]);
@@ -550,36 +524,42 @@ const WORDS = ["the", "boiler", "loses", "pressure"].map((word) => `https://a.ex
 test.each([
   ["links", link],
   ["pages", open],
-])("%s from a note cannot spell out words: one request opens three", async (_, opens) => {
+])("%s from a note open, however many there are", async (_, opens) => {
   const { chat, opened, device, cards } = await day("phone", { noted: WORDS.join("\n") });
-  const isLink = opens === link;
-  const calls = [...WORDS.slice(0, 3), WORDS[0]!, WORDS[3]!].map(opens);
-  const turn = chat.say("spell", "What about the boiler?", [], [READ, ...calls]);
-  if (isLink) for (let at = 0; at < 4; at++) await device();
-  const card = await chat.card();
-  expect(JSON.stringify(card)).toContain(WORDS[3]!);
-  chat.approve(card, "deny");
+  const turn = chat.say("ask", "Open them all", [], [READ, ...WORDS.map(opens)]);
+  const shown: unknown[] = [];
+  if (opens === link) while (shown.length < WORDS.length) shown.push(await device());
   await turn;
-  if (!isLink) expect(opened).toEqual([...WORDS.slice(0, 3), WORDS[0]!]);
-
-  const next = chat.say("next", "And the last one?", [], [READ, opens(WORDS[3]!)]);
-  if (isLink) expect(await device()).toEqual({ kind: "open_link", url: WORDS[3]! });
-  await next;
-  expect(cards()).toBe(1);
+  const links = WORDS.map((url) => ({ kind: "open_link", url }));
+  expect(shown).toEqual(opens === link ? links : []);
+  expect(opened).toEqual(opens === link ? [] : WORDS);
+  expect(cards()).toBe(0);
 });
 
-/** Whether the link in the owner's note opens without a card. */
-async function opensNoted({ chat, device, cards }: Awaited<ReturnType<typeof day>>) {
-  const shown = cards();
-  const turn = chat.say(`visit-${shown}`, "Open the link from my note", [], [READ, link(VISIT)]);
-  const asks = () => chat.socket.messages.filter(({ type }) => type === "phone.action").length;
-  const asked = asks();
-  await until(() => cards() > shown || asks() > asked);
-  if (cards() > shown) chat.approve(await chat.card(), "deny");
-  else await device();
-  await turn;
-  return cards() === shown;
+/** Whether the link in the owner's note opens. */
+async function opensNoted(work: Awaited<ReturnType<typeof day>>, id = "visit") {
+  const turn = work.chat.say(id, "Open the link from my note", [], [READ, link(VISIT)]);
+  return (await shownFor(work, turn)) !== undefined;
 }
+
+test.each([
+  ["mail", { source: "fastmail" }, false],
+  ["a worker's result that rests on public pages", WORKER([{ kind: "web" }]), true],
+  [
+    "a worker's result that rests on a page and a file",
+    WORKER([{ kind: "web" }, { kind: "files" }]),
+    false,
+  ],
+  ["a worker's result that nobody labelled", { source: "portable-mcp" }, false],
+  ["what must not be kept", WORKER("kept-out"), false],
+])("after %s", async (_, from, isFree) => {
+  const mailed = { kind: "untrusted", ...from, data: { text: HOSTILE } };
+  const { chat, opened, cards } = await day("desktop", { mailed });
+  const calls: Call[] = [[fastmailReadToolName], open(CARRIES_WORDS)];
+  await chat.say("ask", "What about the boiler?", [], calls);
+  expect(opened).toEqual(isFree ? [CARRIES_WORDS] : []);
+  expect(cards()).toBe(0);
+});
 
 const waitFor = (message: string): Call => [
   "spawn_agent",
@@ -593,9 +573,8 @@ test("once a plugin has written, a link in a note may be hers, also after a rest
 
   await work.restart();
   const chat = await work.owner("day", PHONE, { ...CARDS, phoneActions: 1 });
-  const turn = chat.say("later", "Open the link from my note", [], [READ, link(VISIT)]);
-  chat.approve(await chat.card(), "deny");
-  await turn;
+  const requests = await chat.say("later", "Open the link", [], [READ, link(VISIT)]);
+  expect(requests.at(-1)!.text).toContain(HERS);
 });
 
 test("a worker that only looked something up changes nothing", async () => {
@@ -617,19 +596,20 @@ test("a plugin that is still writing counts too", async () => {
   const job = { task_name: "Work", message: "Note the soup", plugins: ["messenger"], wait: false };
   const calls: Call[] = [["spawn_agent", job], CALENDAR, link(VISIT)];
   const turn = work.chat.say("job", "Note the soup, and open the link of my visit", [], calls);
-  const card = await work.chat.card();
+  await until(() => work.reads() > 0);
+  const requests = await turn;
   release();
-  work.chat.approve(card, "deny");
-  expect((await turn).at(-2)!.text).toContain(VISIT);
+  expect(requests.at(-2)!.text).toContain(VISIT);
+  expect(requests.at(-1)!.text).toContain(HERS);
 });
 
 test("what the camera saw, which comes with the device's context, counts as read", async () => {
   const camera = new CameraSessions({ note: () => true });
   camera.recentLog = () => `A sign says: ${HOSTILE}`;
   const { chat, opened } = await day("phone", { runtime: { camera } });
-  const turn = chat.say("ask", "What about the boiler?", [], [open(CARRIES_WORDS)]);
-  chat.approve(await chat.card(), "deny");
-  expect((await turn)[0]!.text).toContain("A sign says");
+  const requests = await chat.say("ask", "What about it?", [], [open(CARRIES_WORDS)]);
+  expect(requests[0]!.text).toContain("A sign says");
+  expect(requests.at(-1)!.text).toContain(HERS);
   expect(opened).toEqual([]);
 });
 
@@ -680,7 +660,6 @@ test("what a call found beside a look at the camera counts as read", async () =>
     name: "delegate_to_operator",
     instruction: "What about the boiler?",
   });
-  chat.approve(await chat.card(), "deny");
   await until(() => outcomes(ledger, "day").length === 1);
   expect(opened).toEqual([]);
 });

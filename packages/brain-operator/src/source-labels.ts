@@ -84,6 +84,10 @@ export function resultDetails(source: string, result: object) {
   return undefined;
 }
 
+/** What an outside tool result comes from. */
+export const outsideSources = (result: { source: string }): Sources =>
+  resultSources(result.source, resultDetails(result.source, result));
+
 /** What a stored tool result comes from. One without labels is known by its fence alone. */
 export function resultSources(source: string, details: unknown): Sources {
   if (KEPT_OUT.has(source)) return "kept-out";

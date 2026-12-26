@@ -335,6 +335,7 @@ import {
   recordSources,
   snapshotSources,
   tellsOutsideRecap,
+  withoutOwn,
   hiddenReplies,
   isHiddenTask,
   untitledTasks,
@@ -511,8 +512,8 @@ type ActiveTask = TaskDispatch & {
     names: ReadonlySet<string>;
     rights: () => RequestRights;
   };
-  /** It was given text that is not the owner's before it read anything, such as a file or a sign. */
-  holdsOthersText?: boolean;
+  /** What the text that came with it draws on, such as a file or a sign. It read none of it. */
+  givenSources?: Sources;
   /** How many of its tool calls are under way. */
   openToolCalls?: number;
   /** How many of them have been under way for so long that no answer is about to come. */
@@ -1436,9 +1437,18 @@ const watchSources = ({ source }: Pick<WatchEventRecord, "source">) =>
 /** What was found for a request, and where. Without sources, memory must not keep what uses it. */
 type LabelledText = { text: string; sources: Sources };
 
-/** Notes whether what is added to a prompt can hold the words of someone other than the owner. */
-function noteOthersText(task: ActiveTask, added: LateBackground | undefined) {
-  if (added?.text && added.untrusted?.length !== 0) task.holdsOthersText = true;
+/**
+ * Notes what the text that comes with a request draws on. Their memory and other sessions are left
+ * out, because a call is told of those all the time, and even "open that well-known site" would
+ * then need a search.
+ */
+function noteGiven(task: ActiveTask, ...sources: Sources[]) {
+  task.givenSources = joinSources([task.givenSources ?? [], ...sources.map(withoutOwn)]);
+}
+
+/** The same for what is added to a prompt. Only a part that counts as outside text matters. */
+function noteAdded(task: ActiveTask, added: LateBackground | undefined) {
+  if (added?.text && added.untrusted?.length !== 0) noteGiven(task, added.sources);
 }
 
 function promptAction(
@@ -4004,7 +4014,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
     // Only the Brain. A coding thread has no use for what is in the room.
     const scene = driver === "brain" ? options.camera?.recentLog(sessionId) : undefined;
-    if (scene) task.holdsOthersText = true;
+    if (scene) noteGiven(task, "kept-out");
     const calendar = callCalendarContext(
       voice?.ambient?.slots,
       isFromCall(task) ? voiceNoteTag(sessionId) : undefined,
@@ -5903,13 +5913,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               !claimed.cancelledBy &&
               !claimed.foregroundToolsClosed &&
               sessionTrustTier(claimed.sessionId) === currentTrustTier;
-            // Sources without names can be anyone's.
-            if (
-              attachments!.length > 0 ||
-              (background &&
-                (!areNamed(background.sources) || holdsOutsideText(background.sources)))
-            )
-              claimed.holdsOthersText = true;
+            noteGiven(claimed, attachments.length ? from("files") : [], background?.sources ?? []);
             let bound: ReadonlySet<string> = new Set();
             let rights: (() => RequestRights) | undefined;
             const tools =
@@ -5938,7 +5942,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         additions: claimed.additionCount ?? 0,
                         isOwnerSilent: claimed.isOwnerSilent === true,
                       }),
-                      holdsOthersText: () => claimed.holdsOthersText === true,
+                      givenSources: () => claimed.givenSources ?? [],
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
@@ -6058,7 +6062,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       failed,
                       readNews?.(results, failed?.tasksWithCards),
                     );
-                    noteOthersText(claimed, late);
+                    noteAdded(claimed, late);
                     return late;
                   },
                 }),
@@ -6573,7 +6577,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               driverOf(operator.target) === "brain" && {
                 background: () => {
                   news = newsForOperator(task.sessionId, true);
-                  noteOthersText(task, news);
+                  noteAdded(task, news);
                   return news;
                 },
               }),

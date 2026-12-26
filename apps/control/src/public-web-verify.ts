@@ -126,21 +126,6 @@ export type PublicWebVerifyOptions = {
   allowHttpForTests?: boolean;
 };
 
-export type PublicWebBinding = OperatorToolBinding & {
-  /**
-   * Whether a page can be asked for while the owner is silent. Either the public web itself gave
-   * the address in the same conversation: a search found it, or it stands on a page that was
-   * reached from one. The words of a mail or of the assistant count for nothing here, not even when
-   * a search repeats them. Or nothing would leave: the next part of a page that is already loaded,
-   * or an address that is refused in any case.
-   *
-   * With `ownerWords`, the owner has spoken, and the request has read text that is not theirs. An
-   * address that the assistant put together could then carry some of it away. One that the owner
-   * typed there is free too, and so is every address on a page that this conversation opened.
-   */
-  needsNoCard?(fetchArguments: unknown, ownerWords?: string): Promise<boolean>;
-};
-
 const publicWebSearchInputSchema = z.strictObject({
   query: z.string().trim().min(1).max(PUBLIC_WEB_MAX_QUERY_CHARS),
   maxResults: z.number().int().min(1).max(PUBLIC_WEB_MAX_SEARCH_RESULTS).optional(),
@@ -1346,7 +1331,7 @@ function hasCssClass(classValue: string | undefined, target: string): boolean {
 }
 
 /** One page has one address, by either scheme, with or without `www.` and a final slash. */
-export function pageAddress(raw: string): string | undefined {
+function pageAddress(raw: string): string | undefined {
   const url = URL.parse(raw);
   if (!url || !/^https?:$/u.test(url.protocol)) return;
   url.protocol = "https:";
@@ -1375,7 +1360,7 @@ const ADDRESS_MARK = /https?:\/\/|\.\p{L}{2}/giu;
 const HOST = /^[^/?#:@\\]+\.(?:\p{L}{2,}|xn--[a-z\d-]+)(?::\d+)?(?:[/?#]|$)/iu;
 /**
  * How many addresses of one text are looked at, so that a huge one cannot hold up a call. One after
- * that counts as made up, so opening it needs a card.
+ * that counts as made up.
  */
 export const MAX_ADDRESSES = 5_000;
 
@@ -1458,6 +1443,9 @@ function hostNamesOf(address: string): string[] {
     return labels.slice(0, -1).map((_, n) => labels.slice(n).join("."));
   });
 }
+/** Whether the owner's words name the page of this address. */
+export const isTypedIn = (ownerWords: string, address: string) =>
+  addressesIn(ownerWords).map(pageOf).includes(pageOf(address));
 /** The words alone, because a page writes its own sections with hyphens or without. */
 const lettersOf = (text: string) => foldAddress(text).replace(/[^\p{L}\p{N}]+/gu, "");
 
@@ -1468,7 +1456,7 @@ const lettersOf = (text: string) => foldAddress(text).replace(/[^\p{L}\p{N}]+/gu
 export class WebAddresses {
   /** What a search found, and the addresses on pages that were reached from there. */
   readonly #offered = new Set<string>();
-  /** Every page that was opened, the addresses on it, and those that the owner typed or approved. */
+  /** Every page that was opened, the addresses on it, and those that the owner typed. */
   readonly #linked = new Set<string>();
   /** Those that came with something behind the `#`. */
   readonly #sections = new Set<string>();
@@ -1520,11 +1508,6 @@ export class WebAddresses {
     }
   }
 
-  /** The owner let her open it. */
-  approved(url: string) {
-    this.#give(url);
-  }
-
   /** The owner typed this. */
   typed(words: string) {
     for (const address of addressesIn(words)) this.#give(address);
@@ -1570,9 +1553,7 @@ export class WebAddresses {
     const address = pageAddress(url);
     return (
       address !== undefined &&
-      (this.#offered.has(address) ||
-        this.#linked.has(address) ||
-        addressesIn(ownerWords).map(pageOf).includes(address))
+      (this.#offered.has(address) || this.#linked.has(address) || isTypedIn(ownerWords, address))
     );
   }
 
@@ -1722,7 +1703,7 @@ function parseDuckDuckGoHtmlResults(html: string, maxResults: number): PublicWeb
  */
 export function createPublicWebVerifyBinding(
   options: PublicWebVerifyOptions = {},
-): PublicWebBinding {
+): OperatorToolBinding {
   if (options.braveSearchApiKey) {
     protectText(options.braveSearchApiKey);
   }
@@ -2102,20 +2083,13 @@ export function createPublicWebVerifyBinding(
       {
         name: PUBLIC_WEB_FETCH_TOOL_NAME,
         description: owner
-          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Once this request has read any text that is not the owner's, an address that you put together waits for their approval on a card. Search first: results, and what stands on a page you opened, open without one, and so do three addresses a request from the owner's notes, calendar or mail. Searching for the address itself does not help. Never send private data." +
+          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Once this request has read something private of the owner's, such as mail, messages, notes, the calendar, files or memories, an address that you put together or add to is not opened. Use one from a search, an opened page, what you read or the owner's words, exactly as it stands there. Searching for the address itself does not help. Never send private data." +
             voiceAnswer
           : "Fetch a public HTTPS webpage with zero cookies or authentication and return bounded plain text to verify public facts mid-call. Private networks, local hosts, and personal data in URLs are blocked.",
         inputSchema: fetchSchema,
         validateRawArguments: true as const,
       },
     ],
-    async needsNoCard(rawArgs, ownerWords) {
-      const { data } = fetchSchema.safeParse(rawArgs);
-      if (!data || ("offset" in data && data.offset !== undefined)) return true;
-      if (addresses.isOffered(data.url)) return true;
-      if (ownerWords !== undefined && addresses.isGiven(data.url, ownerWords)) return true;
-      return !(await checkUrlOffline(data.url, urlChecks)).ok;
-    },
     async invoke(name, rawArgs, call) {
       if (call.signal?.aborted) {
         return { kind: "denied", reason: "Public web lookup was aborted." };

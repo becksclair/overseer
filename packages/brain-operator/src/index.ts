@@ -165,6 +165,7 @@ export {
   ollamaCloudCatalog,
 } from "./ollama-cloud.ts";
 export { ANTHROPIC_PROVIDER, anthropicAmbientSettings, anthropicCatalog } from "./anthropic.ts";
+export { outsideSources } from "./source-labels.ts";
 export {
   BrainSignInError,
   brainOptInSteps,
