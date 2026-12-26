@@ -2111,6 +2111,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     heardOthers?: boolean;
     /** What her turns until now drew on. */
     spoken: ContextSources;
+    /** The watch events that this call was given to tell. A new connection of it takes them along. */
+    watchNews: Set<string>;
     lastKnownRegister?: "friendly" | "flirting" | "task" | "upset";
     endingReason?: string;
     sessionChannel?: SessionChannel;
@@ -7181,13 +7183,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const onSent = () => void succeeds(heard);
         for (const [voiceSessionId, conn] of openAiConnections) {
           if (conn.state !== "ready" || !mayHearOfWatches(voiceSessionId)) continue;
-          nudgeOwner(voiceSessionId, conn, {
+          const isQueued = nudgeOwner(voiceSessionId, conn, {
             // The inbox can have it by now, or a public persona can have taken over.
             content: () => (mayHearOfWatches(voiceSessionId) && isNews() ? content : ""),
             key,
             sources: watchSources(event),
             onSent,
           });
+          if (isQueued) conn.watchNews.add(event.eventId);
         }
         // The call can end before there is a pause in which to say it.
         return false;
@@ -7222,19 +7225,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ledger,
     rules: watchRules,
     openRequests: () => t3Watcher?.openRequests() ?? [],
-    isOwnerOnCall: () =>
-      callSessions().some(
-        (id) =>
-          // One that is still coming up, or coming back, was not told and will not be.
-          openAiConnections.get(id)?.state === "ready" &&
+    isOnCall: (eventId) =>
+      callSessions().some((id) => {
+        const conn = openAiConnections.get(id);
+        return (
+          conn?.state === "ready" &&
+          conn.watchNews.has(eventId) &&
           mayHearOfWatches(id) &&
           // She says nothing of it then, and that can take hours.
-          !(
-            options.openAiRealtime?.callStateSnapshot?.(id)?.standby ??
-            openAiConnections.get(id)?.standby
-          ) &&
-          !options.openAiRealtime?.isAnalysisMode?.(id),
-      ),
+          !(options.openAiRealtime?.callStateSnapshot?.(id)?.standby ?? conn.standby) &&
+          !options.openAiRealtime?.isAnalysisMode?.(id)
+        );
+      }),
     onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),
   });
   createT3Watches(ledger.database);
@@ -8984,6 +8986,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       ambient,
                       privateStartup,
                       spoken: recoveringMediaConnection?.spoken ?? new ContextSources(),
+                      watchNews: recoveringMediaConnection?.watchNews ?? new Set(),
                       ...(recoveringMediaConnection?.lastKnownRegister
                         ? { lastKnownRegister: recoveringMediaConnection.lastKnownRegister }
                         : {}),
