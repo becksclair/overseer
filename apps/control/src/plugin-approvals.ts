@@ -150,6 +150,11 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier" | "messag
   /** Address fingerprints, separate because two messages to the same person can be different. */
   addresses?: readonly string[];
   /**
+   * The text of a message, unless it may hold what is kept from other models. The ledger keeps
+   * nothing of what a message says, so this is gone after a restart.
+   */
+  said?: string;
+  /**
    * The state in which the operator last heard of it, and when. `by` is the prompt's command or the
    * tool call that carried it there, and `isInDoubt` says that the thread may not have it: it is
    * not known to be recorded yet, or the thread was cut since.
@@ -1066,6 +1071,20 @@ export class PluginApprovals {
         }
         return uncertain.size > 0;
       };
+      const said = message && author?.sources !== "kept-out" ? { said: message.text } : {};
+      /**
+       * What was stated can say the same as an earlier message to them in other words. Code cannot
+       * tell, so whoever judges it gets all that went out to them or may have.
+       */
+      const sentBefore = () =>
+        message && asked && !asked.fromDraft
+          ? this.#everywhere(session).filter(
+              (card) =>
+                card.state !== "waiting" &&
+                card.state !== "not_run" &&
+                shareOne(card.addresses ?? [], addresses),
+            )
+          : [];
       // A repeat of the same words always needs a tap, even on a fresh request.
       // Without a statement, check different words only against a fresh request
       // since the last delivery to this person.
@@ -1299,14 +1318,17 @@ export class PluginApprovals {
             };
         if (proposed && (stated || claim) && (!doubt || stated?.unproven) && previous !== "card") {
           if (claim) this.#beingChecked.add(claim.id);
+          const before = sentBefore();
           const other = await asked
-            .doubt(proposed, signal, confirmed?.since)
+            .doubt(proposed, signal, confirmed?.since, before)
             .catch(() => "Nobody could check that you asked for it.");
           // What follows runs in one go until the call or its card holds the claim.
           if (claim) this.#beingChecked.delete(claim.id);
           if (typeof other === "function") stillCurrent = other;
           if (typeof other === "string") doubt ??= other;
           else if (stillCurrent && !stillCurrent()) doubt = "You have added something since.";
+          else if (sentBefore().some((card) => !before.includes(card)))
+            doubt = "Another message went to them meanwhile.";
           else settlesRecipient = !!stated?.unproven;
         }
         // The owner's words do not outlast the request that they started.
@@ -1349,7 +1371,7 @@ export class PluginApprovals {
           const sent: OwnerCard = {
             ...change,
             matches: withClaims(),
-            ...(message && { addresses }),
+            ...(message && { addresses, ...said }),
             ...times,
             state: "approved",
           };
@@ -1485,7 +1507,7 @@ export class PluginApprovals {
       const shown: OwnerCard = {
         ...about,
         matches: withClaims(),
-        ...(message && { addresses }),
+        ...(message && { addresses, ...said }),
         at: since,
         since,
         state: "waiting",

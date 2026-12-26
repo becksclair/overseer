@@ -165,7 +165,11 @@ import {
   statementKey,
   type AskedDoubt,
   type OwnerAsked,
+  earlierToJudge,
+  sentToJudge,
+  type EarlierSaid,
 } from "./owner-asked.ts";
+import { isKeptOutTask } from "./said-reads.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
@@ -275,6 +279,7 @@ import {
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
 import { rm } from "node:fs/promises";
 import {
@@ -8220,11 +8225,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
             then.additions === additions ? [[key, then.times]] : [],
           ),
         );
-        return async (proposed, signal, after) => {
+        return async (proposed, signal, after, before = []) => {
           const isAction = "action" in proposed;
           const stated = isAction ? proposed.action : proposed;
           const isStated = isAction || messages.length > 0;
           const namesInFull = !isAction && needsNameCheck(proposed.to);
+          // On a call, what the owner said before is among the words that are judged.
+          const dispatch = allowVoicePlugins ? undefined : judgedDispatch(ledger, expected);
+          const readEarlier = () => (dispatch ? ledger.saidBefore(dispatch) : []);
+          const readSent = () =>
+            sentToJudge(
+              before,
+              ownerClock.timeZone,
+              ({ sessionId: from, taskId }) =>
+                !ledger.conversation.isWithheld(from) &&
+                !isKeptOutTask(ledger.database, from, taskId),
+            );
           const changed = "You have added something since.";
           for (let attempt = 0; attempt < 2; attempt++) {
             // The judge's timeout starts only once the owner has finished speaking. A normal
@@ -8236,8 +8252,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             const words = wordsToJudge(after);
             if (!words) return "Nobody could check that you asked for it.";
+            let earlier: EarlierSaid[] | undefined;
+            const sentBefore = readSent();
+            // Words that waited their turn can have been in the check of an earlier message already.
+            const lastSent = Math.max(...before.map(({ since }) => since));
             const stillCurrent = () => {
               if (speechPending()) return false;
+              // What was said before can leave memory, and then nothing may rest on it.
+              if (earlier && !isDeepStrictEqual(readEarlier(), earlier)) return false;
+              if (!isDeepStrictEqual(readSent(), sentBefore)) return false;
               const now = wordsToJudge(after);
               return now?.revision === words.revision && now.additions === words.additions;
             };
@@ -8246,6 +8269,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (
               isStated &&
               after === undefined &&
+              !before.length &&
               !attempt &&
               !hasAdded &&
               !namesInFull &&
@@ -8253,7 +8277,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
               (isAction ? proposed.nth : 0) < (clean.get(statementKey(stated)) ?? 0)
             )
               return stillCurrent;
-            if (!isAction && namesInFull && !ownerGaveFullName(proposed.to, words.instruction))
+            earlier = readEarlier();
+            const ownWords = [
+              ...earlier.flatMap(({ by, text }) => (by === "owner" ? text : [])),
+              words.instruction,
+            ];
+            if (
+              !isAction &&
+              namesInFull &&
+              !ownWords.some((text) => ownerGaveFullName(proposed.to, text))
+            )
               return "I couldn't confirm the full name from your request.";
             const verdict = await options.judgeAskedMessage?.({
               instruction: words.instruction,
@@ -8273,6 +8306,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     },
               ),
               sources: sourceLabels(readFrom),
+              ...(earlier.length && { earlier: earlierToJudge(earlier, ownerClock.timeZone) }),
+              ...(sentBefore.length && {
+                sentBefore,
+                saidSince: words.said
+                  .filter(({ at }) => at > lastSent)
+                  .map(({ text }) => text)
+                  .join("\n"),
+              }),
               signal,
             });
             if (!stillCurrent()) continue;
@@ -8281,6 +8322,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!isStated || after !== undefined)
               return "I couldn't confirm this message from your own words.";
             if (namesInFull) return "I couldn't confirm the full name from your request.";
+            if (before.length) return "I couldn't confirm that you want to send them this as well.";
             if (isAction && proposed.needsCheck)
               return "I couldn't confirm what was looked up for it from your own words.";
             return "Kate had read something before that is not from you.";

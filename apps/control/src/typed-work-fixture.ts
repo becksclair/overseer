@@ -117,9 +117,13 @@ export async function startTypedWork(
     const tool = { Note: "remember", Filed: "remember", Post: "post", Look: "look" }[
       given.split(" ", 1)[0]!
     ];
-    const code = tool
-      ? `return await tools.messenger.${tool}(${JSON.stringify({ text: given })});`
-      : `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;
+    // An entry is only what the owner said, without what is appended to the job.
+    const entry = given.startsWith("Enter ") && { text: given.split("\n\n")[0] };
+    const code = entry
+      ? `return await tools.messenger.add_entry(${JSON.stringify(entry)});`
+      : tool
+        ? `return await tools.messenger.${tool}(${JSON.stringify({ text: given })});`
+        : `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;
     const run = (await (tools as OperatorToolBinding).invoke(
       "codemode",
       { code },
@@ -358,6 +362,7 @@ export async function startTypedWork(
     /** The harmless plugin tools that a worker used. */
     notes: messenger.calls,
     holdAnswers: messenger.holdAnswers,
+    loseAnswers: messenger.loseAnswers,
     workers,
     /** Scripts what the workers that start from now on do with their tools. */
     helpWith: (does: typeof helper) => void (helper = does),

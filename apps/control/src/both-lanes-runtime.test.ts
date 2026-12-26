@@ -10,7 +10,12 @@ import { command, task } from "./brain-driver-fixture.ts";
 import { MAC, note, session, working } from "./chat-lane-fixture.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import { reset } from "./main-conversation-fixture.ts";
-import { FakePhoneLines, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
+import {
+  FakePhoneLines,
+  FakePhoneRealtime,
+  openCall,
+  toolDefinition,
+} from "./phone-runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall, resetCommand } from "./runtime-fixture.ts";
 import { write } from "./typed-work-fixture.ts";
@@ -860,6 +865,49 @@ test("a job that waits for an approval does not hold up the chat, and the cards 
     "send_message Bring the ferns",
     "send_message See you at eight",
   ]);
+});
+
+test("the card of a call is followed there from when it opens, behind one of the chat", async () => {
+  type Followed = Parameters<
+    NonNullable<NonNullable<OperatorRuntimeOptions["openAiRealtime"]>["followResult"]>
+  >[1];
+  const followed: Followed[] = [];
+  class Line extends FakePhoneRealtime {
+    noteWatch() {
+      return true;
+    }
+    followResult(_call: object, result: Followed) {
+      followed.push(result);
+    }
+  }
+  const all = await both({ realtime: new Line() });
+  const desk = await all.owner();
+  all.work.follow([write("The roses are not")]);
+  desk.socket.send({ ...task(MAC, desk.socket.epoch, "roses", "Tell her"), source: "desktop" });
+  const typed = await desk.card();
+
+  const { delegate } = await calling(all);
+  let isQueued = false;
+  const stopListening = addDiagnosticSink({
+    record: (type) => (isQueued ||= type === "approval.queued"),
+    protect: () => {},
+  });
+  all.work.follow([write("The tulips are fine")]);
+  await delegate("Tell Nora that the tulips are fine");
+  await until(() => isQueued);
+  stopListening();
+  expect(all.open()).toEqual({ work: "active", chat: "active" });
+  expect(followed).toEqual([]);
+
+  const owner = await all.owner();
+  owner.approve(typed);
+  const asked = await owner.card(typed);
+  await until(() => followed.length > 0);
+  expect(followed).toMatchObject([{ request: "Tell Nora that the tulips are fine" }]);
+  expect(followed[0]!.isPending!()).toBe(true);
+  owner.approve(asked, "deny");
+  await until(() => !followed[0]!.isPending!());
+  expect(followed).toHaveLength(1);
 });
 
 test("a request that waits behind the card of a scene goes on when that card is withdrawn", async () => {

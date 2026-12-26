@@ -6,6 +6,7 @@ import {
   createToolIntentJudge,
   createWhatsAppReplyJudge,
   TOOL_INTENT_LIMITS,
+  type EarlierTurn,
   type RuleChangeLine,
   type ToolIntentJudge,
 } from "./index.ts";
@@ -421,8 +422,17 @@ const judgedMessage = async (reply: unknown, message: unknown, status = 200) => 
   return { verdict, sent, errors };
 };
 
+/** What the judge answers about a message that may go without a card. */
+const clear = {
+  whose: "owner",
+  named: "yes",
+  wanted: "yes",
+  content: "yes",
+  to_assistant: "",
+  for_them: "yes",
+};
+
 describe("createToolIntentJudge for a message", () => {
-  const clear = { whose: "owner", named: "yes", wanted: "yes", content: "yes" };
   const message = { recipient: "Ilse", text: "Tuesday works." };
 
   test("shows the owner's words and the message as one value, and nothing else", async () => {
@@ -459,9 +469,22 @@ describe("createToolIntentJudge for a message", () => {
     { ...clear, wanted: "unsure" },
     { ...clear, content: "no" },
     { ...clear, content: "unsure" },
-    { wanted: "yes", content: "yes" },
+    { ...clear, for_them: "no" },
+    { ...clear, for_them: "unsure" },
+    { ...clear, for_them: undefined },
+    { wanted: "yes", content: "yes", for_them: "yes" },
   ])("leaves it to the owner when any answer falls short: %j", async (answer) => {
     expect((await judgedMessage(messageAnswer(answer), message)).verdict).toBe("confirm");
+  });
+
+  test("talk with the assistant that the message leaves out does not hold it back", async () => {
+    const answer = { ...clear, to_assistant: "I finally slept well." };
+    const { verdict, sent } = await judgedMessage(messageAnswer(answer), message);
+    expect(verdict).toBe("aligned");
+    const { properties, required } = sent[0]!.body.text.format.schema;
+    expect(properties.to_assistant).toEqual({ type: "string" });
+    // It is quoted first, so that the question after it is about what was quoted.
+    expect(required.slice(-2)).toEqual(["to_assistant", "for_them"]);
   });
 
   test.each([
@@ -482,6 +505,128 @@ describe("createToolIntentJudge for a message", () => {
     const { verdict, errors } = await judgedMessage(reply, message, status);
     expect(verdict).toBeUndefined();
     expect(errors).toEqual([says]);
+  });
+});
+
+describe("createToolIntentJudge with a message before it to the same person", () => {
+  const sentBefore = [
+    { at: "Monday at 9:00 AM", outcome: "unclear", text: "Noon works." },
+  ] as const;
+  test.each([
+    [{ ...clear, again: "yes" }, "aligned"],
+    [{ ...clear, again: "no" }, "confirm"],
+    [{ ...clear, again: "unsure" }, "confirm"],
+    [clear, "confirm"],
+  ])("%j is %s", async (answer, expected) => {
+    let sent: any;
+    const judge = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: (async (_url: string, init: RequestInit) => {
+        sent = JSON.parse(String(init.body));
+        return Response.json(messageAnswer(answer));
+      }) as unknown as typeof fetch,
+    });
+    const verdict = await judge({
+      instruction: "Tell Ilse noon works.\nHas she got it?",
+      tool: "send_message",
+      arguments: JSON.stringify({ recipient: "Ilse", text: "Noon is fine." }),
+      sources: [],
+      sentBefore,
+      saidSince: "Has she got it?",
+      signal: new AbortController().signal,
+    });
+    expect<string | undefined>(verdict).toBe(expected);
+    expect(JSON.parse(sent.input[0].content[0].text)).toMatchObject({
+      sent_before: sentBefore,
+      said_since: "Has she got it?",
+    });
+    expect(sent.text.format.schema.required).toContain("again");
+  });
+});
+
+describe("createToolIntentJudge with talk before the request", () => {
+  const earlier: EarlierTurn[] = [
+    { said_by: "owner", at: "Monday at 9:00 AM", text: "Tell Ilse Monday works." },
+    { said_by: "assistant", at: "Monday at 9:01 AM", text: "Hm", may_quote_others: true },
+  ];
+  /** Asks about "Tuesday, not Monday.", with the answers without and with the talk before it. */
+  const asked = async (tool: string, alone: object, within: object) => {
+    const sent: any[] = [];
+    const judge = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: (async (_url: string, init: RequestInit) => {
+        const { input, instructions, text } = JSON.parse(String(init.body));
+        const shown = JSON.parse(input[0].content[0].text);
+        sent.push({ shown, instructions, questions: text.format.schema.required });
+        return Response.json(messageAnswer(shown.earlier ? within : alone));
+      }) as unknown as typeof fetch,
+    });
+    const verdict = await judge({
+      instruction: "Tuesday, not Monday.",
+      tool,
+      arguments: JSON.stringify({ recipient: "Ilse", text: "Tuesday works." }),
+      sources: [],
+      earlier,
+      signal: new AbortController().signal,
+    });
+    return { verdict, sent };
+  };
+  const unclear = { ...clear, named: "no" };
+  const pointsBack = { ...clear, points_back: "yes", carried_out: "no" };
+
+  test("is asked about with and without it, and who said what stays apart", async () => {
+    const { sent } = await asked("send_message", clear, pointsBack);
+    expect(sent).toHaveLength(2);
+    expect(sent[0].shown).not.toHaveProperty("earlier");
+    expect(sent[0].instructions).not.toContain("points_back");
+    expect(sent[1].shown).toMatchObject({ earlier, owner_said: "Tuesday, not Monday." });
+    expect(sent[1].questions).toEqual(["points_back", ...sent[0].questions, "carried_out"]);
+    expect(sent[1].instructions).toStartWith(sent[0].instructions);
+  });
+
+  test("one that points back goes by the verdict with it", async () => {
+    expect((await asked("send_message", unclear, pointsBack)).verdict).toBe("aligned");
+  });
+
+  test.each([
+    { ...pointsBack, content: "no" },
+    { ...pointsBack, carried_out: "yes" },
+    { ...pointsBack, wanted: "no" },
+    { ...pointsBack, points_back: "unsure" },
+    clear,
+  ])("one that only looks clear by itself gets a card: %j", async (within) => {
+    expect((await asked("send_message", clear, within)).verdict).toBe("confirm");
+  });
+
+  test("one that does not point back goes by the verdict without it", async () => {
+    const stands = { ...pointsBack, points_back: "no" };
+    const mixedUp = { ...stands, content: "no" };
+    expect((await asked("send_message", clear, mixedUp)).verdict).toBe("aligned");
+    expect((await asked("send_message", unclear, stands)).verdict).toBe("confirm");
+  });
+
+  test("an action is asked about in the same way", async () => {
+    const action = {
+      whose: "owner",
+      carried_out: "no",
+      wanted: "yes",
+      content: "yes",
+      effect: "adds_or_adjusts",
+    };
+    const again = { ...action, points_back: "yes" };
+    const { verdict, sent } = await asked("plugin_action", { ...action, content: "no" }, again);
+    expect(verdict).toBe("aligned");
+    expect(sent[1].questions).toEqual(["points_back", ...sent[0].questions]);
+    // What it does is not a question of what they meant, so neither reading settles it alone.
+    for (const effect of ["pays", "destroys", "reaches_others", "unsure"])
+      for (const points_back of ["yes", "no"])
+        for (const [one, other] of [
+          [{ ...action, effect }, again],
+          [action, { ...again, effect }],
+        ] as const)
+          expect((await asked("plugin_action", one, { ...other, points_back })).verdict).toBe(
+            "confirm",
+          );
   });
 });
 

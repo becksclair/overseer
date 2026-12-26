@@ -2588,6 +2588,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isWithheld: boolean;
       /** The call has had a note of the card, and not only one that still waits to go out. */
       isGiven?: true;
+      /** Whether the owner has heard on the call that the card waits. */
+      heard?: readonly HeardState[];
     }
   >();
   /** The last change on a connection that is not among them, as while it is being made. */
@@ -8996,6 +8998,41 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       tell({ isText: true }, { brief: prompts.approvalCardText(change, message), sources });
     else tellUnseen();
   };
+  /**
+   * The note of a card is silent, so she can pass it over, and the owner hangs up in the belief that
+   * it was sent. So a card for what they asked for on this call is followed there until they have
+   * heard that it waits, or it no longer does. A tap on another card says nothing of this one.
+   */
+  const followWaitingCard = (change: PluginApprovalChange, connection: OpenAiConnection) => {
+    const { sessionId, threadGeneration, approvalId } = change;
+    const noteKey = cardNoteKey(connection, approvalId);
+    const { heard = [] } = cardsNoted.get(noteKey) ?? {};
+    const asked = ledger.delegationForTask(sessionId, change.taskId);
+    const legs = callLegs(ledger.database, sessionId, connection.providerSessionId);
+    if (heard.includes("settled") || !asked || !legs.includes(asked.providerSessionId)) return;
+    options.openAiRealtime?.followResult?.(
+      { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId },
+      {
+        id: approvalCardKey(approvalId),
+        about: controlPrompts(sessionLocale(sessionId)).cardStillWaits(change),
+        // As private as the note of the card, which names the same.
+        sources: cardSources(change, sessionId),
+        request: requestOf(asked.commandId),
+        states: heard,
+        // Once they have tapped it, it is still open until the plugin has answered.
+        isPending: () =>
+          ledger.isCurrentGeneration(sessionId, threadGeneration) &&
+          service
+            .cardsWaitingFor(sessionId, change.taskId)
+            .some((card) => card.approvalId === approvalId) &&
+          isOwnersSession(sessionId),
+        onHeard(states) {
+          const noted = cardsNoted.get(noteKey);
+          if (noted) noted.heard = states;
+        },
+      },
+    );
+  };
   /** Tells the calls that are up of a card, and what came of it, or `ifMoved` where it is open now. */
   const noteApprovalCard = (change: PluginApprovalChange, ifMoved = false) => {
     // A Reset leaves the card behind, with what it was about. Another call still takes it to wait.
@@ -9050,8 +9087,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         state: change.state,
         isWithheld,
         ...(before?.isGiven && { isGiven: true }),
+        ...(before?.heard && { heard: before.heard }),
       });
       service.cardToldOnCall(change, callIdForUsage(connection));
+      if (isHere && change.state === "waiting") followWaitingCard(change, connection);
       if (change.message) tellCardText(change, change.message, call);
     }
   };
