@@ -874,6 +874,41 @@ test("a request and a look at the call say where words of the owner are not show
   }
 });
 
+test("the start of the next call says where words of the owner are not shown", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "The mural paint is in locker lilac.", 1_000, []);
+  await say("assistant", "Lilac, noted.", 1_500, []);
+  const hidden = { ...call, role: "user" as const, visual: true, sources: [] };
+  await runtime.recordVoiceTurn({ ...hidden, text: "Look, it is in nine.", startMs: 2_000 });
+  await say("user", "Thank you.", 3_000, []);
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+
+  const { contextSnapshot } = realtime.created[1]!;
+  const sequence = expect.any(Number);
+  expect(contextSnapshot.dialogue.toReversed()).toEqual([
+    {
+      sequence,
+      role: "user",
+      text: "The mural paint is in locker lilac.",
+      laterWordsNotShown: true,
+    },
+    { sequence, role: "assistant", text: "Lilac, noted." },
+    { sequence, role: "user", text: "Thank you." },
+  ]);
+  expect(JSON.stringify(contextSnapshot)).not.toContain("nine");
+  // An older version could not read a stored snapshot that says so.
+  const stored = ledger.database
+    .query<{ json: string }, []>("SELECT snapshot_json AS json FROM context_snapshots")
+    .all();
+  expect(stored.length).toBeGreaterThan(1);
+  expect(JSON.stringify(stored)).not.toContain("laterWordsNotShown");
+});
+
 /** Hangs up after the look, and connects the next call. */
 async function callAgain(start: Record<string, unknown> = {}) {
   await openAiCall(runtime, "DELETE", { connectionEpoch: await lookAtTheCamera() });
