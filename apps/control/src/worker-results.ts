@@ -226,15 +226,18 @@ function usesOf(run: RunRow, runs: readonly RunRow[]): WorkerResult["used"] {
 
 /** What a thread was told is only its text and which facts that states. */
 const toldJson = (item: AmbientItem) => JSON.stringify({ ...item, sources: undefined });
+const TOLD_REPORT = "COALESCE(told_json ->> '$.reportVersion', told_json ->> '$.version')";
 /**
  * Whether a row says that its thread was told the same facts, and from this filing. The same answer
  * filed again is no news for the thread, but the owner may be waiting for the recheck. A row from
  * before facts and filings were kept is judged by its words.
  */
 const TOLD_SAME = `(CASE WHEN told_json ->> '$.version' IS NULL THEN told_json ->> '$.text' = $text
-  ELSE COALESCE(told_json ->> '$.whole', told_json ->> '$.version') = $version END
+  ELSE COALESCE(told_json ->> '$.whole', ${TOLD_REPORT}) = $version END
   AND COALESCE(told_json ->> '$.number' = $number, true))`;
 export type ResultItem = AmbientItem & {
+  /** A change of live draft labels is news for the feed, but the job already received this report. */
+  reportVersion?: string;
   /** How many results its worker had filed. */
   number?: number;
   /** Its words were left out, unless `whole` names the version with them that a tool call returned. */
@@ -244,13 +247,14 @@ export type ResultItem = AmbientItem & {
 };
 /** Which facts of this filing a thread was told with their words, if any. */
 const TOLD_WHOLE = `CASE WHEN told_json ->> '$.number' = $number THEN COALESCE(told_json ->> '$.whole',
-  CASE WHEN told_json ->> '$.isHidden' IS NULL THEN told_json ->> '$.version' END) END`;
+  CASE WHEN told_json ->> '$.isHidden' IS NULL THEN ${TOLD_REPORT} END) END`;
 /** Whether a row holds no more than a line without the words. */
 const TOLD_LINE = "(told_json ->> '$.isHidden' AND told_json ->> '$.whole' IS NULL)";
-const toldAs = ({ text, version, number, whole = version }: ResultItem) => ({
-  $text: text,
-  $version: whole ?? null,
-  $number: number ?? null,
+const reportOf = (item: ResultItem) => item.reportVersion ?? item.version;
+const toldAs = (item: ResultItem) => ({
+  $text: item.text,
+  $version: item.whole ?? reportOf(item) ?? null,
+  $number: item.number ?? null,
 });
 /** The error of a run that ended without anyone recording why. */
 const STOPPED = "It stopped before finishing.";
@@ -401,14 +405,14 @@ export class WorkerResultStore {
       const told = JSON.parse(told_json) as ResultItem;
       const later = workerResultItem(forLaterReader(result));
       const whole = workerResultItem(result);
-      const isSame = ({ text, version, number }: ResultItem) =>
-        (told.version ? told.version === version : told.text === text) &&
-        (told.number === undefined || told.number === number);
+      const isSame = (item: ResultItem) =>
+        (told.version ? reportOf(told) === reportOf(item) : told.text === item.text) &&
+        (told.number === undefined || told.number === item.number);
       // It is not kept out now, but what the thread was told before may have been.
       if (!later.isHidden && isSame(whole)) continue;
       const { key, label } = told;
       const item: ResultItem = isSame(whole)
-        ? { ...later, whole: whole.version }
+        ? { ...later, whole: reportOf(whole) }
         : isSame(later)
           ? { ...later, whole: told.whole }
           : {
@@ -1272,6 +1276,11 @@ function factsOf(result: WorkerResult): string {
 export const isYetToCome = ({ outcome, interim }: WorkerResult): boolean =>
   interim !== undefined && (outcome !== "answered" || interim.isWorkedOn);
 
+function reportFacts(result: WorkerResult) {
+  const { drafts: _, ...report } = result;
+  return factsOf(report);
+}
+
 export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en"): ResultItem {
   const { handle, number, interim } = result;
   const sources = interim ? joinSources([result.sources, interim.sources]) : result.sources;
@@ -1279,6 +1288,7 @@ export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en
     key: handle,
     text: workerResultText(result, locale),
     version: factsOf(result),
+    ...(result.drafts?.length && { reportVersion: reportFacts(result) }),
     number,
     // A withdrawal or correction must not say the old answer again.
     label: `[${handle}] ${result.taskName}${number ? `, ${words[locale].result} ${number}` : ""}`,
@@ -1365,7 +1375,7 @@ export class WorkerResultFeed {
   told(result: WorkerResult) {
     const later = forLaterReader(result);
     const item = workerResultItem(later);
-    this.store.tell(later === result ? item : { ...item, whole: factsOf(result) });
+    this.store.tell(later === result ? item : { ...item, whole: reportFacts(result) });
   }
 
   /** The thread was compacted or reopened, so what it was told may be gone. */

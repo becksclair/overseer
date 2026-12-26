@@ -147,6 +147,24 @@ function startMessenger() {
           return answer;
         },
       );
+      // Like WhatsApp, the same tool can send a draft or cancel it.
+      server.registerTool(
+        "confirm_draft",
+        {
+          inputSchema: { ...shown, decision: z.enum(["cancel", "send"]) },
+          annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+          _meta: {
+            [review]: {
+              tool: "show_message",
+              arguments: ["text", "proof"],
+              digest: "proof",
+              when: { decision: "send" },
+              otherwise: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+            },
+          },
+        },
+        async ({ decision, text }) => done(decision, text),
+      );
       // Says nothing of what it does, as many plugins do.
       server.registerTool("next", { description: "Turn to the next page." }, async () =>
         done("next"),

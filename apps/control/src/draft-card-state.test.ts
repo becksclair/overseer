@@ -16,7 +16,11 @@ const question = "Shall I send it as it stands?";
 
 async function onCall() {
   const updates: string[] = [];
+  const followed: string[] = [];
   const voice = Object.assign(new FakePhoneRealtime(), {
+    followResult(_call: unknown, result: { about: string }) {
+      followed.push(result.about);
+    },
     noteWatch: ({ key, brief }: { key: string; brief: string }) => {
       if (key.startsWith("approval-card:")) updates.push(brief);
       return true;
@@ -50,7 +54,7 @@ async function onCall() {
       instruction,
     });
   }
-  return { work, owner, voice, updates, say, ask };
+  return { work, owner, voice, updates, followed, say, ask };
 }
 
 test("a worker calls a saved draft pending, but the voice gets the real state and the exact question", async () => {
@@ -305,6 +309,7 @@ test("typed chat gets changes to a filed draft as the card opens and closes", as
     expect(opened.text).toContain("The send card for draft 1 is open.");
     expect(opened.text).not.toContain(noCard);
     expect(opened.version).not.toBe(before.version);
+    expect(opened.reportVersion).toBe(before.reportVersion);
     owner.approve(card, "deny");
     await until(() => work.ledger.subagents.listForSession("desk")[0]?.status === "completed");
     await owner.say("closed", "Did that go?", [], ["answers"]);
@@ -408,3 +413,148 @@ for (const why of ["stale", "too long"] as const) {
     expect(work.notes.map((note) => note.split(" ")[0])).toEqual(["save_draft"]);
   });
 }
+
+function saveForOwner(work: Awaited<ReturnType<typeof startTypedWork>>, file = true) {
+  work.helpWith(async (tools) => {
+    await tools.invoke("codemode", { code: saveFirst }, { toolCallId: "save" });
+    if (file) {
+      await tools.invoke(
+        "report_result",
+        {
+          outcome: "answered",
+          decision: "Pending approval. " + saved,
+          reference: "saved draft",
+          uncertain: question,
+        },
+        { toolCallId: "file", sources: [] },
+      );
+    }
+    return question;
+  });
+}
+
+test("opening the send card updates a call without following the answered question again", async () => {
+  const { work, owner, voice, followed, say, ask } = await onCall();
+  const request = "Write Nora a thank-you and show me.";
+  saveForOwner(work);
+  say(request);
+  await ask(request, [write(saved), { says: saved + " " + question }]);
+  await until(() => voice.outputs.length > 0);
+  const target = work.ledger.subagents.listForSession("desk")[0]!.agentId;
+  say(saved + " " + question, "assistant");
+  expect(followed.filter((text) => text.includes(question))).toEqual([]);
+  work.helpWith(async (tools) => {
+    await tools.invoke("codemode", { code: sendFirst }, { toolCallId: "send" });
+    return "Finished.";
+  });
+  say("Yes, send it.");
+  await ask("Yes, send it.", [["send_input", { target, message: "Send the draft." }], "answers"]);
+  const card = await owner.card();
+  try {
+    await until(() =>
+      voice.backgrounds.some(({ brief }) => brief.includes("The send card for draft 1 is open.")),
+    );
+    expect(followed.filter((text) => text.includes(question))).toEqual([]);
+  } finally {
+    owner.approve(card, "deny");
+  }
+});
+
+for (const file of [true, false]) {
+  test(`restarting with a pending job alert preserves the original telling (filed: ${file})`, async () => {
+    const work = await startTypedWork({
+      judgeJob: async () => ({ told: false, stands: "needs_decision" }),
+      jobAlertTiming: { startDelayMs: 0, seenWaitMs: 120_000 },
+    });
+    const owner = await work.owner("desk", undefined, cards);
+    saveForOwner(work, file);
+    await owner.say(
+      "request",
+      "Write Nora a thank-you and show me.",
+      [],
+      [write(saved), { says: saved + " " + question }],
+    );
+    const tracked = () =>
+      work.ledger.database.query("SELECT 1 FROM job_alerts WHERE task_id='task-request'").get();
+    const recorded = () =>
+      work.ledger.database
+        .query<{ told_at: string | null }, []>("SELECT told_at FROM brain_worker_runs LIMIT 1")
+        .get()?.told_at;
+    expect(tracked()).toBeTruthy();
+    const first = recorded();
+    if (!first) throw new Error("The Brain never received the worker’s result");
+    work.follow([["write_to_owner", { message: "Again", covers: ["task-request"] }]]);
+    await work.kill();
+    await until(() => !tracked());
+    const store = new WorkerResultStore(work.ledger.database);
+    const [item] = store.told("desk/1");
+    expect(item?.isHidden).toBeUndefined();
+    expect(recorded()).toBe(first);
+    expect(store.toldAt(store.list("desk", 1)[0]!)).toBe(first);
+    expect(work.requests.filter(({ tools }) => tools.includes("write_to_owner"))).toHaveLength(0);
+    expect(
+      work.ledger.replay("desk", 0).events.filter(({ eventId }) => eventId.startsWith("own-post:")),
+    ).toHaveLength(0);
+  });
+}
+
+for (const decision of ["deny", "approve"] as const) {
+  test(`the saved label follows the answer to a cancellation card (${decision})`, async () => {
+    const work = await startTypedWork();
+    const owner = await work.owner("desk", undefined, cards);
+    saveForOwner(work);
+    await owner.say("draft", "Save a draft.", [], [write(saved), "answers"]);
+    const target = work.ledger.subagents.listForSession("desk")[0]!.agentId;
+    work.ledger.plugins.upsertInstallation({
+      plugin: "messenger",
+      enabled: true,
+      permissionTier: "ask",
+    });
+    work.helpWith(async (tools) => {
+      await tools.invoke(
+        "codemode",
+        {
+          code: `await tools.messenger.confirm_draft({text:${JSON.stringify(saved)},proof:"v1",decision:"cancel"});`,
+        },
+        { toolCallId: "cancel" },
+      );
+      return "Finished.";
+    });
+    const answer = owner.say(
+      "cancel",
+      "Discard it.",
+      [],
+      [["send_input", { target, message: "Cancel this draft." }], "answers"],
+    );
+    owner.approve(await owner.card(), decision);
+    await answer;
+    const store = new WorkerResultStore(work.ledger.database);
+    const [item] = store.told("desk/1");
+    expect(item?.text.includes(noCard)).toBe(decision === "deny");
+    expect(work.notes).toEqual([
+      "save_draft " + saved,
+      ...(decision === "approve" ? ["cancel " + saved] : []),
+    ]);
+  });
+}
+
+test("startup keeps an unfiled worker's telling visible after the live draft is gone", async () => {
+  const work = await startTypedWork();
+  const owner = await work.owner("desk", undefined, cards);
+  saveForOwner(work, false);
+  await owner.say("request", "Save a draft.", [], [write(saved), "answers"]);
+  const row = () =>
+    work.ledger.database
+      .query<{ told_at: string; told_json: string }, []>(
+        "SELECT told_at, told_json FROM brain_worker_runs LIMIT 1",
+      )
+      .get()!;
+  const before = row();
+  expect(before.told_json).toContain(noCard);
+  // A fresh store runs the same startup privacy check without a live plugin worker.
+  const store = new WorkerResultStore(work.ledger.database);
+  const [item] = store.told("desk/1");
+  expect(item?.isHidden).toBeUndefined();
+  expect(row().told_at).toBe(before.told_at);
+  expect(store.toldAt(store.list("desk", 1)[0]!)).toBe(before.told_at);
+});
