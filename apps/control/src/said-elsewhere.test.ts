@@ -93,8 +93,13 @@ const connect = (sessionId: string, leg: string) =>
     seconds: 1,
   });
 
-/** Records that the thread of a session was sent this request. */
-const send = (sessionId: string, taskId: string, text: string) => {
+/** Records that the thread of a session was sent this request, and how it got there, if it did. */
+const send = (
+  sessionId: string,
+  taskId: string,
+  text: string,
+  arrived: "in a run" | "by a recovery" | false = "in a run",
+) => {
   // The receipt of its command does not matter here.
   ledger.database.run("PRAGMA foreign_keys = OFF");
   ledger.database.run(
@@ -103,10 +108,13 @@ const send = (sessionId: string, taskId: string, text: string) => {
     [taskId, sessionId, text, new Date().toISOString()],
   );
   ledger.database.run("PRAGMA foreign_keys = ON");
-  record(sessionId, "admission", {
+  const prompt = {
     commandId: taskId,
-    message: { content: [{ type: "text", text }] },
-  });
+    message: { role: "user", content: [{ type: "text", text }] },
+  };
+  record(sessionId, "admission", prompt);
+  if (arrived === "in a run") record(sessionId, "message", prompt);
+  if (arrived === "by a recovery") record(sessionId, "interrupted", { messages: [prompt] });
 };
 const record = (sessionId: string, kind: string, payload: object) =>
   ledger.database.run(
@@ -426,6 +434,22 @@ describe("words of the owner that are not shown leave a sign", () => {
     },
   );
 });
+
+test.each(["in a run", "by a recovery", false] as const)(
+  "a request is only named by its beginning if the thread got it: %p",
+  (arrived) => {
+    connect(MAC, "own");
+    const mac = threadOf(MAC);
+    const text = long("The ladder is in the shed.", 3_000).trimEnd();
+    const taskId = exchange(MAC, text, "Noted.");
+    // Admitted while another run went on, and cleared by the abort of that run if it is not there.
+    send(MAC, taskId, text, arrived);
+    sayHidden(MAC, "own", "In the garage, I mean.");
+    const told = mac.read()!.text;
+    expect(told.includes("which you have")).toBe(arrived !== false);
+    expect(told.includes(text)).toBe(arrived === false);
+  },
+);
 
 test("hidden words that a prompt left out are told once if they may be told later", () => {
   connect(MAC, "own");

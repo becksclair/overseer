@@ -1055,23 +1055,27 @@ export function readTypedElsewhere(
 }
 
 /**
- * Which requests the thread of a session was sent after a time and still has word for word. A
- * compaction can have taken what was sent before it.
+ * Which requests the thread of a session was sent after a time and still has word for word. One that
+ * was admitted can still have been cleared while it waited for its run, so only the message itself
+ * counts, or its place in the record of a recovery. A compaction can have taken what was sent before
+ * it.
  */
 function requestsInThread(database: Database, sessionId: string, since = "") {
   const found = new Set<string>();
   if (!tableExists(database, "brain_transcript_entries")) return found;
   const records = database
     .query<{ kind: string; taskId: string | null }, [string, string]>(`
-      SELECT entry.kind, CASE entry.kind WHEN 'admission' THEN (
-          SELECT d.task_id FROM task_dispatches d
-          WHERE d.command_id = json_extract(entry.payload, '$.commandId')
-            AND json_extract(entry.payload, '$.message.content[0].text') = d.instruction) END AS taskId
+      SELECT entry.kind, d.task_id AS taskId
       FROM brain_transcript_entries entry JOIN operator_thread_bindings b
         ON b.voice_session_id = entry.voice_session_id AND b.status = 'active'
           AND b.thread_generation = entry.thread_generation
+      LEFT JOIN json_each(CASE entry.kind WHEN 'message' THEN json_array(json(entry.payload))
+        ELSE entry.payload -> '$.messages' END) arrived
+      LEFT JOIN task_dispatches d ON d.command_id = arrived.value ->> '$.commandId'
+        AND d.instruction = arrived.value ->> '$.message.content[0].text'
       WHERE entry.voice_session_id = ? AND entry.committed_at > ?
-        AND entry.kind IN ('admission', 'compaction')
+        AND (entry.kind IN ('interrupted', 'compaction')
+          OR entry.kind = 'message' AND entry.payload ->> '$.message.role' = 'user')
       ORDER BY entry.sequence DESC
     `)
     .iterate(sessionId, since);
