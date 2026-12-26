@@ -24,7 +24,7 @@ The synthetic file behind it has 120 records and 18,351 bytes. The line has 448 
 | `empty`     | worker | It looked in the right place and nothing is there.                                                                                                                                 |
 | `unknown`   | worker | The evidence does not settle it. What is missing is required.                                                                                                                      |
 | `failed`    | code   | The worker broke off. This says nothing about the answer.                                                                                                                          |
-| `cancelled` | code   | It was stopped before it had an answer.                                                                                                                                            |
+| `cancelled` | code   | It was stopped before it had an answer. Actions without a card that it had begun by then are named.                                                                                |
 | `unfiled`   | code   | It finished without filing. A tool that waited gets its plain text. In the background Kate is told that it finished and reads the text through the handle, because it can be long. |
 
 A result filed before a turn breaks off stands. A report may have any length, and nothing is cut.

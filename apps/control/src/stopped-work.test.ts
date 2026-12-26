@@ -8,7 +8,7 @@ import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
-import { openCall } from "./phone-runtime-fixture.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { isTaskStopped } from "./stopped-tasks.ts";
@@ -44,7 +44,13 @@ const EVERY_KIND: [string, string][] = [
 
 /** The owner on their Mac, with a phone at hand. What they hand over on a call goes to a worker. */
 async function owner() {
-  const work = await startTypedWork({ helperStopMs: 1 }, undefined, false, true);
+  const realtime = new FakePhoneRealtime();
+  const work = await startTypedWork(
+    { helperStopMs: 1, openAiRealtime: realtime },
+    undefined,
+    false,
+    true,
+  );
   await work.installBrowser();
   const cards = { ...CARDS, chatApprovalCards: 1, conversationCards: 1 };
   const desk = await work.owner("mac", undefined, cards);
@@ -67,6 +73,8 @@ async function owner() {
   const helpers = () => work.ledger.subagents.listForSession("mac");
   return {
     ...work,
+    /** What the call was told besides the answers to its own requests. */
+    told: () => realtime.backgrounds.map(({ brief }) => brief ?? "").join("\n"),
     /** A new daemon has another one. */
     get ledger() {
       return work.ledger;
@@ -93,6 +101,14 @@ async function owner() {
   };
 }
 type Owner = Awaited<ReturnType<typeof owner>>;
+
+/** The model does not answer any more. */
+const thinking = (all: Owner): Step => {
+  return () => {
+    all.keepBusy();
+    return undefined;
+  };
+};
 
 /** Every way to stop a job that runs. */
 const WAYS: Record<string, (all: Owner, taskId: string) => unknown> = {
@@ -160,6 +176,68 @@ describe("a job from a call that the owner stops", () => {
         }),
       );
     });
+});
+
+describe("an action without a card that a stop cut off", () => {
+  const STOPPED = "Stopped before it had an answer.";
+
+  test("is told as one that may have gone through", async () => {
+    const all = await owner();
+    const release = all.holdAnswers();
+    await all.delegate(
+      "Open the shop",
+      spawn("Shop"),
+      script(["browser.look", "Shop"], ["browser.click", "Basket"]),
+    );
+    await until(() => all.notes.includes("click Basket"));
+    await all.say("cancel_operator_task");
+    release();
+    await all.settled();
+    const known =
+      'Stopped after it had begun the "browser" action "click", so that may have gone through.';
+    await until(() => all.told().includes(known));
+    const [asked] = await all.desk.say("next", "Did anything happen?", [], []);
+    expect(asked!.text).toContain(JSON.stringify(known).slice(1, -1));
+  });
+
+  test("is left out when it had not begun", async () => {
+    const all = await owner();
+    // The worker has only read something.
+    await all.delegate(
+      "Open the shop",
+      spawn("Shop"),
+      script(["browser.look", "Shop"]),
+      thinking(all),
+    );
+    await until(() => all.notes.length > 0);
+    await all.say("cancel_operator_task");
+    await all.settled();
+    await until(() => all.told().includes(STOPPED));
+    expect(all.told()).not.toContain("may have gone through");
+  });
+
+  test("belongs to that instruction, and not to the next one of the worker", async () => {
+    const all = await owner();
+    const release = all.holdAnswers();
+    await all.delegate("Open the shop", spawn("Shop"), script(["browser.click", "Basket"]));
+    await until(() => all.notes.length > 0);
+    await all.say("cancel_operator_task");
+    release();
+    await until(() => all.told().includes("may have gone through"));
+    const [worker] = all.ledger.subagents.listForSession("mac");
+    const look = { target: worker!.agentId, message: "Look at the shop" };
+    await all.delegate(
+      "Look at the shop",
+      ["send_input", look],
+      script(["browser.look", "Shop"]),
+      thinking(all),
+    );
+    await until(() => all.notes.length > 1);
+    await all.say("cancel_operator_task");
+    const latest = () => all.told().slice(all.told().lastIndexOf("Results from"));
+    await until(() => latest().includes(STOPPED));
+    expect(latest()).not.toContain("may have gone through");
+  });
 });
 
 test("a job that is asked for after a stop is another one, and it begins", async () => {

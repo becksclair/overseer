@@ -48,6 +48,8 @@ If it is unclear, or the judge is not sure enough, nothing is stopped. Only a si
 
 **Nothing new begins after a stop.** From the moment it is accepted, no call of the job or its helpers goes out, whatever its permission. The plugin pool asks for that before it reads what a card is to show, and again right before each request to the plugin goes out, also when that one repeats a request after a sign-in was renewed. It reads the recorded state of the task, so it holds after a restart too. A message that is already on its way finishes, and what became of it is recorded and told. A job that only outlives its call goes on, because hanging up is no stop. Built.
 
+**Other actions are cut off.** An action without a card that had begun may have gone through all the same, so the result of the helper names it and says so. Built.
+
 **Neither lane may instruct, interrupt or close a helper of the other.** `list_agents` and `read_agent` show them, and every other tool says that they belong to the other thread. Only the owner's Cancel reaches across. Built.
 
 ## What else depends on the single slot
