@@ -89,19 +89,41 @@ Code holds the limits, whatever access the plugin has:
 
 - It calls tools that the plugin marks as read-only.
 - It can also repeat a call that opened an address after the payment, with the same tool and exactly
-  the same arguments. Such a call has one argument that is an address as a whole, called `url`. Nobody
-  can tell which call paid, so the address must have been opened after the last call since the approval
-  that did more than open one, and never before that call. If there was no such call, opening an
-  address may itself have been the payment, and nothing can be opened again. Then the worker reads the
-  open tab and says that it may be out of date.
+  the same arguments. Only tools that are known to do nothing but load an address count: `browser_open`
+  and `browser_navigate` of the owner's browser plugin, `navigate_page` and `new_page` of Chrome
+  DevTools MCP and `browser_navigate` of Playwright MCP, with arguments that change nothing about that.
+  A script to run in the page or a reload does not. Any other tool that takes a `url` may be a button.
+- Nobody can tell which call paid. So the address must have been opened after the last call since the
+  approval that did more than open one, and never before that call, however it was spelled. If there
+  was no such call, opening an address may itself have been the payment, and nothing can be opened
+  again. Then the worker reads the open tab and says that it may be out of date.
 - It cannot click, type, scroll, run a script or put up a card. A tool that the plugin asks the
   owner about before each call stays closed too.
-- The click of that purchase counts as made and cannot be handed over any more.
+- The click of that purchase counts as made and cannot be handed over any more. From then on every
+  other call of that request needs a new card, whichever worker makes it and although the owner asked
+  for it. Reading goes on, and so does a tool that says of itself that it destroys nothing and reaches
+  nobody else. Overseer's own tools have their own rules.
+- A purchase has one look at a time. A second start returns the one that runs. After it has ended,
+  she can start another.
+- If a worker holds the approval and nothing but reading followed it, its click was not made. Then no
+  look starts, and she is told so. For an approval that she holds herself nobody can tell, because the
+  record does not show what she does on the screen.
 
-A look lives in memory with the approval. If Overseer restarts or the plugin is closed, it ends, and
-the owner is told that the look broke off and that the outcome is still open. That says nothing about
-the payment. A look takes one of the places for workers in its conversation. Computer Use on the
+A look lives in memory with the approval. If Overseer restarts or the plugin is closed or disabled, it
+ends, and the owner is told that the look broke off and that the outcome is still open. If the owner
+stops it, alone or with its request, they are told that it was stopped, and the same. That is
+Overseer's own sentence, so it also reaches them when nothing else of that plugin may. It says nothing
+about the payment. A look takes one of the places for workers in its conversation. Computer Use on the
 desktop has no later look.
+
+What this does not cover:
+
+- A page can lead on to another while it loads, and Overseer does not see that. Loading a page is no
+  click. The worker is told to report the address where it ended up if the tool shows one.
+- A tool counts by its name. A plugin that gives one of those names to a button would be believed.
+- Whoever holds the approval can click twice before a look begins, and clicks on the screen with
+  Computer Use are not checked one by one. Both are left to the model, which is told of the one click.
+- A later request of the owner starts anew. It has the usual cards of its plugins.
 
 ## Who holds what
 
