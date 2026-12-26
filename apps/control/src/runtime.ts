@@ -290,7 +290,15 @@ import {
 } from "./voice-call-tools.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
-import { NO_TOOLS, sourceFacts, toolFacts, withoutSources } from "./source-facts.ts";
+import {
+  HEARD,
+  HEARD_IN_PUBLIC,
+  HEARD_TOO,
+  NO_TOOLS,
+  sourceFacts,
+  toolFacts,
+  withoutSources,
+} from "./source-facts.ts";
 import {
   callOf,
   ambientSources,
@@ -2622,9 +2630,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
         : all,
       /** For what only the owner reads, the brief on the card, where that differs. */
-      whole: isPartial
+      whole: turns.some(({ isHidden }) => isHidden)
         ? {
             ...all,
+            // The result of kept-out work, such as an opened password, stays out here too.
+            tasks,
             turns: turns.map(({ role, text, createdAt }) => ({ role, text, createdAt })),
           }
         : undefined,
@@ -2685,7 +2695,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     )
       return;
     const gen = ledger.operatorGeneration(sessionId);
-    if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration)) return;
+    const isExcluded = () =>
+      !!gen && !!options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration);
+    if (isExcluded()) return;
     const callId = callIdForUsage(connection);
     if (callRecords.isPrivate(sessionId, callId)) return;
     // A call that outlived a daemon restart began before this connection, and has legs it never saw.
@@ -2737,7 +2749,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       model: refiner.model,
       baseline,
       ...conversation,
-      mayAsk: isCurrent,
+      mayAsk: () => isCurrent() && !isExcluded(),
       signal: episodeRefinerAbort.signal,
     };
     // Only the owner sees where an answer is, so it is judged by the whole call, like their brief.
@@ -2754,8 +2766,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             .get(sessionId, baseline.episodeId)
         )
           return;
-        if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration))
-          return;
+        if (isExcluded()) return;
         // What was asked before a Reset still becomes the brief, which only the owner reads.
         if (refined.episode && isCurrent())
           saveIndexedEpisode(refined.episode, connection, sources);
@@ -2814,7 +2825,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       model: refiner.model,
       baseline,
       ...whole,
-      mayAsk: () => readCleared(ledger.database, sessionId).at < call.startedAt,
+      mayAsk: () =>
+        readCleared(ledger.database, sessionId).at < call.startedAt && mayBriefSession(sessionId),
       signal: episodeRefinerAbort.signal,
     };
     const job = Promise.all([
@@ -5416,17 +5428,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       effectiveTrigger,
                     )
                   : undefined;
+              // Only what was spoken has a delegation. What the owner types during a call has none.
+              const heard =
+                asked && (isPrivateConversation(claimed.sessionId) ? HEARD : HEARD_IN_PUBLIC);
+              const known =
+                driverOf(operator.target) === "brain" && !lookup
+                  ? [facts?.text, heard].filter(Boolean).join("\n\n")
+                  : "";
               const action =
-                facts?.text && cued.kind === "prompt"
+                known && cued.kind === "prompt"
                   ? {
                       ...cued,
                       // The context of the owner's device is not for an outside caller.
                       ...(isOutsideCaller
-                        ? { hostNote: facts.text }
+                        ? { hostNote: known }
                         : {
-                            deviceContext: [cued.deviceContext, facts.text]
-                              .filter(Boolean)
-                              .join("\n\n"),
+                            deviceContext: [cued.deviceContext, known].filter(Boolean).join("\n\n"),
                           }),
                     }
                   : cued;
@@ -6088,6 +6105,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         } else {
           // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
           const steerOwner = sessionTrustTier(claimed.sessionId) === "owner";
+          // Goes with what the request itself was told, which only Brain is.
+          const heard = driverOf(operator.target) === "brain" ? HEARD_TOO : undefined;
           answered = slot.beginSend(currentTask);
           recordTold(currentTask, driverOf(operator.target), [
             askedSources(ledger.database, claimed.sessionId, claimed.providerSessionId),
@@ -6095,7 +6114,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           result = await dispatchFollowup(operator, currentTask, {
             kind: "prompt",
             text: claimed.instruction,
-            ...(steerOwner ? { deviceContext: deviceContext(claimed.sessionId, operator) } : {}),
+            ...(steerOwner
+              ? {
+                  deviceContext: [deviceContext(claimed.sessionId, operator), heard]
+                    .filter(Boolean)
+                    .join("\n\n"),
+                }
+              : heard && { hostNote: heard }),
             commandId: claimed.steerId,
             ingestionPolicy: currentTask.ingestionPolicy,
             delivery: "steer",
@@ -11026,6 +11051,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       maxBytes: 700,
       exclude,
       locale,
+      timeZone: connection?.callDevice?.timeZone,
     });
     if (!current()) return;
     const lines = formatted.map(({ text }) => "- " + text).join("\n");

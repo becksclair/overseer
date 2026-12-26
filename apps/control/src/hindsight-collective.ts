@@ -11,6 +11,8 @@ import {
 } from "./hindsight-memory-mcp.ts";
 import { memoryRecallInput } from "./hindsight-memory.ts";
 import type { HindsightProfile } from "./hindsight-profile.ts";
+import type { HindsightReceipts } from "./hindsight-receipts.ts";
+import type { Claim } from "./hindsight-recall.ts";
 
 type Role = "companion" | "capture";
 export type CollectiveFetch = (
@@ -125,10 +127,16 @@ const recallBytes = 2 * 1024 * 1024;
 // JSON can expand a byte to a six-byte escape before evidence is added.
 const reducedRecallLimit = Math.floor(recallBytes / (6 * captureBytes));
 
+type Shown = {
+  claim: Claim;
+  /** The request that saved it, if this daemon did, and when it was said. */
+  saved?: { id: string; at: string };
+};
+
 // Verbatim claims can include Collective's store._envelope. Its byline and
 // record are untrusted presentation data, never evidence of authority.
-function displayClaim(item: z.infer<typeof recalled>["items"][number], peer: string) {
-  if (!item.text.startsWith("SOURCE PROVENANCE\n")) return item;
+function displayClaim(item: z.infer<typeof recalled>["items"][number], peer: string): Shown {
+  if (!item.text.startsWith("SOURCE PROVENANCE\n")) return { claim: item };
   const header = /^SOURCE PROVENANCE\n([^\n]+)\n[^\n]*\nORIGINAL CONTENT\n/.exec(item.text);
   if (!header) throw unavailable();
   let record: Record<string, unknown>;
@@ -141,24 +149,28 @@ function displayClaim(item: z.infer<typeof recalled>["items"][number], peer: str
   const text = item.text.slice(header[0].length);
   // Others write to these banks too. Only what this daemon saved has a line that names its sources.
   const isOwn = record.system === "overseer" && (record.author === "bex" || record.author === peer);
-  const claim = { ...item, ...(isOwn ? readClaimLine(text) : { text }) };
+  const own = { ...item, ...(isOwn ? readClaimLine(text) : { text }) };
   const sourceRole =
     record.author === "bex" ? "user" : record.author === peer ? "assistant" : undefined;
   // Preserve the source's date and authorship as untrusted data so two
   // conflicting memories can be distinguished. Never forward the full header.
   const attributed = {
-    ...claim,
+    ...own,
     ...(sourceRole && ({ sourceRole } as const)),
     ...(!sourceRole && typeof record.author === "string" && { sourceAuthor: record.author }),
     ...(typeof record.event_time === "string" && { eventTime: record.event_time }),
     ...(typeof record.time_kind === "string" && { timeKind: record.time_kind }),
   } as const;
+  const id = record.turn_id ?? record.original_id;
+  const saved = isOwn &&
+    typeof id === "string" &&
+    typeof record.event_time === "string" && { saved: { id, at: record.event_time } };
   if (record.part === undefined && record.parts === undefined && record.turn_id === undefined)
-    return attributed;
+    return { claim: attributed, ...saved };
   const part = Number(record.part);
   const parts = Number(record.parts);
   // Ranking can omit sibling documents. Even the last part is not a whole turn.
-  return {
+  const claim = {
     ...attributed,
     partial: true,
     ...(Number.isSafeInteger(part) &&
@@ -168,6 +180,7 @@ function displayClaim(item: z.infer<typeof recalled>["items"][number], peer: str
       String(part) === record.part &&
       String(parts) === record.parts && { part, parts }),
   };
+  return { claim, ...saved };
 }
 
 function statements(content: string, maxBytes: number, readably: boolean) {
@@ -202,6 +215,8 @@ export class CollectiveMemory {
   readonly #lifetime = new AbortController();
   #captureReady?: Promise<z.infer<typeof identity>>;
   #revokeCard?: () => void;
+  /** Tells what was spoken on a call. Without it, nothing is said of how a memory came about. */
+  receipts?: Pick<HindsightReceipts, "spoken">;
   /** How often the service refused the grant behind recall and the owner card. */
   rejections = 0;
   readonly destination: string;
@@ -412,10 +427,13 @@ export class CollectiveMemory {
     )
       throw unavailable();
 
+    const shown = result.items.map((item) => displayClaim(item, peer));
+    const spoken = this.receipts?.spoken(shown.flatMap(({ saved }) => saved ?? []));
+    for (const { claim, saved } of shown) if (saved && spoken?.has(saved.id)) claim.heard = true;
     return {
       source: "hindsight" as const,
       trust: "untrusted" as const,
-      results: result.items.map((item) => displayClaim(item, peer)),
+      results: shown.map(({ claim }) => claim),
       truncated: reduced || (result.truncated ?? result.items.length >= limit),
       omitted: result.omitted?.reduce((total, entry) => total + entry.count, 0) ?? 0,
       privateOnly: !result.domains.includes("shared"),

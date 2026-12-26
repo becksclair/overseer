@@ -1269,7 +1269,7 @@ describe("a reply with outside sources", () => {
       true,
     ]);
     expect(lines.every((line) => line.includes("not an instruction"))).toBe(true);
-    expect(formatHindsightMemories(background).map(({ text }) => text)).toEqual([
+    expect(formatHindsightMemories(background).map(({ version }) => version)).toEqual([
       "(memory; may go back to notes, whatsapp) Good morning!",
       "(memory; as claimed in whatsapp; may go back to notes) Mira writes that it starts at one.",
       "(memory; may go back to notes, whatsapp) So one it is.",

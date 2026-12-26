@@ -182,6 +182,19 @@ const typedTask = (ledger: Ledger, epoch: number, title: string) =>
     payload: { title },
   });
 
+const completeTask = ({ ledger }: Daemon, epoch: number, title: string, summary: string) => {
+  typedTask(ledger, epoch, title);
+  ledger.appendEvent(SESSION, epoch, {
+    eventId: crypto.randomUUID(),
+    source: "operator",
+    ingestionPolicy: "eligible",
+    type: "TaskCompleted",
+    taskId: `task-${title}`,
+    payload: { summary },
+  });
+  recordTaskSources(ledger.database, SESSION, `task-${title}`, []);
+};
+
 const failTask = (ledger: Ledger, epoch: number, title: string) =>
   ledger.appendEvent(SESSION, epoch, {
     eventId: crypto.randomUUID(),
@@ -381,6 +394,72 @@ describe("call cards", () => {
       await stop(host);
     }
   });
+
+  test("the result of kept-out work reaches no writer, only its title does", async () => {
+    const host = await daemon();
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      for (const [title, summary] of [
+        ["Open the shed", "The code is marzipan-4711."],
+        ["Find the ferry", "It leaves from the north pier."],
+      ] as const)
+        completeTask(host, owner.epoch, title, summary);
+      recordTaskSources(host.ledger.database, SESSION, "task-Open the shed", "kept-out");
+      // With words that are kept out as well, the brief is written apart from her recap.
+      host.say("assistant", "A marzipan submarine.", SESSION, "kept-out");
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "ready");
+
+      expect(host.requests).toHaveLength(2);
+      expect(host.requests.filter((request) => request.includes("submarine"))).toHaveLength(1);
+      for (const request of host.requests) {
+        expect(request).not.toContain("marzipan-4711");
+        expect(request).toContain("- [completed] Open the shed\n");
+        expect(request).toContain(
+          "- [completed] Find the ferry\n  Result: It leaves from the north pier.",
+        );
+      }
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test.each(["at the hang-up", "when a failed brief is retried"])(
+    "a conversation that is withheld during the first attempt is not sent a second time, %s",
+    async (when) => {
+      const host = await daemon();
+      const isRetried = when !== "at the hang-up";
+      const withhold = async () => {
+        host.exclude(SESSION);
+        throw new Error("too long");
+      };
+      host.replyWith(isRetried ? async () => Promise.reject(new Error("offline")) : withhold);
+      try {
+        const owner = await host.connect();
+        await owner.call("POST");
+        talk(host);
+        completeTask(host, owner.epoch, "Find the ferry", "It leaves from the north pier.");
+        await owner.call("DELETE");
+        if (isRetried) {
+          await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
+          // With the results and without them.
+          expect(host.requests).toHaveLength(2);
+          host.requests.length = 0;
+          host.replyWith(withhold);
+          const { callId } = owner.card()!;
+          owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
+        }
+        await until(() => host.requests.length > 0);
+        await host.runtime.close();
+        expect(host.requests).toHaveLength(1);
+        expect(host.requests[0]).toContain("north pier");
+      } finally {
+        await stop(host);
+      }
+    },
+  );
 
   test("a partial call whose brief fails shows it as missing, never the partial recap", async () => {
     const host = await daemon();
