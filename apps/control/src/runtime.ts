@@ -3644,7 +3644,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     { generation: number; sources: readonly OwnerSource[]; hadNoTools: boolean }
   >();
   /**
-   * What a turn that the owner started can look at with the tools it can use. A public persona hears
+   * What a turn can look at with the tools it can use. A public persona and an outside caller hear
    * only whether it has tools, and nothing of the owner's sources.
    */
   const turnSourceFacts = (
@@ -3653,7 +3653,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     trigger: DaemonToolTrigger | undefined,
     isSuspended = false,
   ) => {
-    if (isPhoneCallSessionId(sessionId)) return;
     const slots = currentVoice(sessionId)?.ambient?.slots;
     const { complete = [], partial = [] } = slots?.knowledge() ?? {};
     const isDesktopChat =
@@ -5318,15 +5317,27 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   rights: rights ?? (() => "held"),
                 };
               const asked = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
+              const isOutsideCaller = currentTrustTier === "external_phone";
               const facts =
-                driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup
-                  ? turnSourceFacts(claimed.sessionId, bound, effectiveTrigger)
+                driverOf(operator.target) === "brain" && !lookup
+                  ? turnSourceFacts(
+                      claimed.sessionId,
+                      isOutsideCaller ? new Set(binding?.tools.map(({ name }) => name)) : bound,
+                      effectiveTrigger,
+                    )
                   : undefined;
               const action =
                 facts?.text && cued.kind === "prompt"
                   ? {
                       ...cued,
-                      deviceContext: [cued.deviceContext, facts.text].filter(Boolean).join("\n\n"),
+                      // The context of the owner's device is not for an outside caller.
+                      ...(isOutsideCaller
+                        ? { hostNote: facts.text }
+                        : {
+                            deviceContext: [cued.deviceContext, facts.text]
+                              .filter(Boolean)
+                              .join("\n\n"),
+                          }),
                     }
                   : cued;
               const sent = action.kind === "prompt" ? action : undefined;
@@ -5822,7 +5833,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // addition to a run that keeps its tools changes nothing.
           if (
             driverOf(operator.target) === "brain" &&
-            followupTrustTier === "owner" &&
             (!tools || (!isSteer && !task.requiredLookup))
           )
             facts = turnSourceFacts(
@@ -5840,7 +5850,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 }),
             // Where nothing is said of the owner's sources, because others may be listening.
             ...(!tools &&
-              !facts?.text &&
+              (!facts?.text || followupTrustTier === "external_phone") &&
               driverOf(operator.target) === "brain" && { hostNote: NO_TOOLS }),
           };
           if (safeAction.deviceContext)

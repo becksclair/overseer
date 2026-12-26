@@ -373,6 +373,27 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
     // What it was sent back with, and that. Nothing of the owner's calendar, mail or notes.
     const told = (JSON.parse(followUp.text) as { content: { text: string }[] }[]).at(-1)!;
     expect(told.content.slice(1).map(({ text }) => text)).toEqual([NO_TOOLS]);
+
+    // That stays in the history, so the next request says once that it is over.
+    for (const [id, note] of [
+      ["next", ["This turn has tools."]],
+      ["later", []],
+    ] as const) {
+      const [asked, ended] = [at.requests.length, outcomes(at.ledger, "mac").length];
+      at.follow(["answers"]);
+      await at.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "mac",
+        providerSessionId: "rtc_mac",
+        providerCallId: id,
+        name: "delegate_to_operator",
+        instruction: "Is it saved?",
+      });
+      await until(() => outcomes(at.ledger, "mac").length > ended);
+      const { text, tools } = at.requests[asked]!;
+      const { content } = (JSON.parse(text) as { content: { text: string }[] }[]).at(-1)!;
+      expect(tools).toContain(APPOINTMENT[0]);
+      expect(content.slice(1).map((part) => part.text)).toEqual([...note]);
+    }
   });
 
   test("does again what the owner asks for again meanwhile", async () => {
