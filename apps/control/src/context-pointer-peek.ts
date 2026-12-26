@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
-import type { OperatorToolBinding, TrustTier } from "@overseer/operator-contract";
+import type { OperatorToolBinding, TrustTier, VoiceQuote } from "@overseer/operator-contract";
 import { ContextSources, joinSources, type Objective, type Sources } from "@overseer/protocol";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
@@ -702,7 +702,8 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
 
 /** Look only for details missing from a directly matched call summary. Never fall back
  * to a time window or the session as a whole when the provider leg is unknown. What it gives are the
- * owner's own words alone, so it does not matter what else the call heard. */
+ * owner's own words alone, so it does not matter what else the call heard. Those that are kept out of
+ * memory leave only a mark on what was said before them. */
 export function recallVoiceTurns(
   database: Database,
   store: ContextPointerStore,
@@ -733,22 +734,27 @@ export function recallVoiceTurns(
 
   const missing = query.filter((token) => !known.has(token));
   const rows = database
-    .query<{ eventId: string; sequence: number; createdAt: string; text: string }, [string]>(
+    .query<{ eventId: string; sequence: number; createdAt: string; text: string | null }, [string]>(
       `SELECT e.event_id AS eventId, e.sequence, e.created_at AS createdAt,
-         json_extract(e.envelope_json, '$.payload.text') AS text
+         CASE WHEN json_extract(e.envelope_json, '$.ingestionPolicy') = 'eligible'
+           THEN json_extract(e.envelope_json, '$.payload.text') END AS text
        FROM session_events e JOIN operator_thread_bindings b ON b.voice_session_id = e.session_id
        WHERE e.session_id = ? AND b.status = 'active' AND e.sequence > b.context_start_sequence
          AND e.event_id GLOB 'voice:*:user:*' AND e.event_type = 'UserTurnFinal'
          AND json_extract(e.envelope_json, '$.source') = 'openai'
-         AND json_extract(e.envelope_json, '$.ingestionPolicy') = 'eligible'
        ORDER BY e.sequence DESC`,
     )
     .iterate(sessionId);
-  const suffix: { pointerId: string; createdAt: string; text: string }[] = [];
+  const suffix: VoiceQuote[] = [];
+  let isLaterHidden = false;
   let through = 0;
   let chars = 0;
   let recent = current?.userTurns.length ?? 0;
   for (const row of inSpokenOrder(database, sessionId, rows)) {
+    if (row.text === null) {
+      isLaterHidden = true;
+      continue;
+    }
     if (current && row.eventId.startsWith(`voice:${current.providerSessionId}:user:`)) {
       if (row.text !== current.userTurns[--recent]) return [];
       continue;
@@ -763,7 +769,13 @@ export function recallVoiceTurns(
     // Words can be recorded after what followed them. They were said before it.
     const next = suffix.at(-1)?.createdAt;
     const createdAt = next && next < row.createdAt ? next : row.createdAt;
-    suffix.push({ pointerId: pointer.pointerId, createdAt, text });
+    suffix.push({
+      pointerId: pointer.pointerId,
+      createdAt,
+      text,
+      ...(isLaterHidden && { laterWordsNotShown: true }),
+    });
+    isLaterHidden = false;
     if (missing.some((token) => words.has(token))) through = suffix.length;
   }
   return suffix.slice(0, through).toReversed();

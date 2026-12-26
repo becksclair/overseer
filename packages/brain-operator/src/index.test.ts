@@ -2465,7 +2465,14 @@ describe("brain tools", () => {
       let current = true;
       tools.recallVoiceTurns = async () => ({
         isCurrent: () => current,
-        turns: [{ pointerId: "old", createdAt: "2026-01-01", text: "old quote" }],
+        turns: [
+          {
+            pointerId: "old",
+            createdAt: "2026-01-01",
+            text: "old quote",
+            laterWordsNotShown: true,
+          },
+        ],
       });
       tools.getSkillOverride = () => {
         if (revoke) current = false;
@@ -2483,6 +2490,12 @@ describe("brain tools", () => {
       await untilTerminal(events);
       expect(fixture.requests).toHaveLength(2);
       expect(JSON.stringify(fixture.requests[0]).includes("old quote")).toBe(!revoke);
+      // It hears that something is missing, or it would take the quote for the last word.
+      expect(
+        JSON.stringify(fixture.requests[0]).includes(
+          "the caller said something that no tool can show",
+        ),
+      ).toBe(!revoke);
       expect(JSON.stringify(fixture.requests[1])).not.toContain("old quote");
     },
   );

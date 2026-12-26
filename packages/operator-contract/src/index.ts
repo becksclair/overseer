@@ -324,7 +324,14 @@ export type OperatorSkillExecutionOverride = Readonly<{
 
 export type VoiceRecall = {
   isCurrent: () => boolean;
-  turns: readonly { pointerId: string; createdAt: string; text: string }[];
+  turns: readonly VoiceQuote[];
+};
+export type VoiceQuote = {
+  pointerId: string;
+  createdAt: string;
+  text: string;
+  /** The owner said something after this that is kept out of memory, and it may correct it. */
+  laterWordsNotShown?: true;
 };
 
 export type ProposalRejection =

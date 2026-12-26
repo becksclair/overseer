@@ -158,10 +158,17 @@ test("only the owner's own words come back from a call that heard outside text",
         ledger.contextPointers,
         sessionId,
         "Where is the lighthouse mural paint?",
-      ).map(({ text }) => text);
+      );
 
     ledger.contextPointers.upsertPointer({ ...recap, trust: "untrusted_external" });
-    expect(recall()).toEqual([own]);
+    // What was said later and is kept out can correct it, so the quote says that it is there.
+    const quote = { text: own, laterWordsNotShown: true };
+    expect(recall()).toMatchObject([quote]);
+    expect(JSON.stringify(recall())).not.toContain("camera");
+    // It says nothing of what was said before, and later words that are shown do not hide that.
+    said("UserTurnFinal", "The mural paint is in locker amber.");
+    expect(recall()).toMatchObject([quote, { text: "The mural paint is in locker amber." }]);
+    expect(recall()[1]).not.toHaveProperty("laterWordsNotShown");
     ledger.database.run(`UPDATE context_pointers SET sources = '"kept-out"'`);
     expect(recall()).toEqual([]);
     ledger.contextPointers.upsertPointer({ ...recap, trust: "untrusted_external" });
