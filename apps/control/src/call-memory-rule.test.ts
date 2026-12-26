@@ -253,7 +253,7 @@ async function run(seed: number) {
     },
     async restart() {
       isUp = false;
-      await timers.through(host.stop());
+      await timers.over(host.stop());
       // Nobody is left to judge them.
       for (const [, judged] of undecided()) judged.verdict = "never";
       host = await conversation({ ...options, goesOn: host });

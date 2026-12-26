@@ -432,6 +432,16 @@ export class CallEpisodeStore {
     return validated;
   }
 
+  /** The recap of a call, by its last leg. */
+  ofLeg(providerSessionId: string): CallEpisodeSummary | undefined {
+    const row = this.#database
+      .query<CallEpisodeRow, [string]>(
+        "SELECT * FROM call_episode_summaries WHERE provider_session_id = ?",
+      )
+      .get(providerSessionId);
+    return (row && rowToEpisode(row)) ?? undefined;
+  }
+
   has(episodeId: string): boolean {
     return (
       this.#database
