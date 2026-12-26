@@ -90,6 +90,34 @@ test("the most a request can cost takes its input at the dearer of the two rates
   expect(mostUsd({ ...ask, bytes: 1_000_000 })).toBeCloseTo(0.25);
 });
 
+test("the desk looks at what is left and books a request in one go", async () => {
+  let alone = false;
+  const looked: boolean[] = [];
+  const booked: boolean[] = [];
+  const desk = spendDesk({
+    left: () => {
+      looked.push(alone);
+      return 1;
+    },
+    changed: () => booked.push(alone),
+    refused: () => {},
+    alone: (look) => {
+      alone = true;
+      try {
+        return look();
+      } finally {
+        alone = false;
+      }
+    },
+  });
+  desks.push(desk);
+
+  await desk.hold({ provider: "openai", flatUsd: 0.1 });
+
+  expect(looked.at(-1)).toBe(true);
+  expect(booked.at(-1)).toBe(true);
+});
+
 test("what the run asks for itself does not go out when it cannot be booked", async () => {
   let broken = false;
   const { desk, refused } = lab(

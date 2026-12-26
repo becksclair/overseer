@@ -202,6 +202,8 @@ async function capped(
   fails?: "connecting" | "closing",
   /** What her daemon asks of the run's desk while the lab opens. */
   asks?: (desk: string | undefined) => Promise<void>,
+  /** Each time the call is noted with the spend, and each time that note is changed. */
+  books?: (path: string) => void,
 ) {
   const home = await freshTestDirectory("awareness-capped-");
   const path = join(home, "spend.sqlite");
@@ -284,12 +286,53 @@ async function capped(
         return lab as never;
       },
       openLine: async () => ({}) as never,
-      noteCall: (call) => noteCall({ ...call, harness: "voices" }, { path, env }),
+      noteCall: (call) => {
+        books?.(path);
+        const note = noteCall({ ...call, harness: "voices" }, { path, env });
+        return {
+          settle: (cost) => {
+            books?.(path);
+            note.settle(cost);
+          },
+        };
+      },
       apiKey: () => "invented",
     },
   );
   return { ran, done, home, path };
 }
+
+test("what a run takes of the limit is booked while no other run can write the record", async () => {
+  // Whether another run could have written the record, each time this one booked to it.
+  const free: boolean[] = [];
+  let asked = 0;
+  const { ran } = await capped(
+    0,
+    { endsAfter: 570 },
+    [],
+    "connecting",
+    async (desk) => {
+      await atDesk(desk, "/hold", request(0.1));
+      asked = free.length;
+    },
+    (path) => {
+      using other = new Database(path);
+      other.run("PRAGMA busy_timeout = 0");
+      try {
+        other.run("BEGIN IMMEDIATE");
+        other.run("ROLLBACK");
+        free.push(true);
+      } catch {
+        free.push(false);
+      }
+    },
+  );
+  await expect(ran).rejects.toThrow("No line");
+
+  // The voices of the call, and then her request.
+  expect(free[0]).toBe(false);
+  expect(free[asked - 1]).toBe(false);
+});
 
 /** What the three that read such a call answer. */
 const readings = () => [

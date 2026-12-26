@@ -46,7 +46,12 @@ const LATER_COLUMNS = {
   other_usd: "REAL",
 };
 
+// One connection to each record, kept: what is looked at and booked in one go is all on it.
+const records = new Map<string, Database>();
+
 function openRecord(path: string) {
+  const open = records.get(path);
+  if (open) return open;
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const database = new Database(path);
   // The first statement can already meet another run that is writing.
@@ -73,6 +78,7 @@ function openRecord(path: string) {
           database.run(`ALTER TABLE calls ADD COLUMN ${name} ${type}`);
       })
       .immediate();
+  records.set(path, database);
   return database;
 }
 
@@ -98,7 +104,7 @@ export function noteCall(
   const id = crypto.randomUUID();
   const harness = call.harness ?? basename(Bun.main, ".ts");
   const day = dayOf(now);
-  using database = openRecord(path);
+  const database = openRecord(path);
   const { spent } = database
     .query<{ spent: number }, [string]>(
       `SELECT coalesce(sum(${TOTAL}), 0) AS spent FROM calls WHERE day = ?`,
@@ -126,8 +132,7 @@ export function noteCall(
     );
   return {
     settle({ usd, seconds, openaiUsd, otherUsd }) {
-      using record = openRecord(path);
-      record.run(
+      openRecord(path).run(
         "UPDATE calls SET usd = ?, seconds = ?, openai_usd = ?, other_usd = ? WHERE id = ?",
         [usd, seconds, openaiUsd ?? null, otherUsd ?? null, id],
       );
@@ -140,7 +145,7 @@ const TOTAL = `(${VOICES} + coalesce(openai_usd, 0) + coalesce(other_usd, 0))`;
 
 /** Everything noted for one purpose, with the estimates of calls still running. */
 function spentFor(purpose: string, path: string) {
-  using database = openRecord(path);
+  const database = openRecord(path);
   return database
     .query<{ usd: number }, [string]>(
       `SELECT coalesce(sum(${TOTAL}), 0) AS usd FROM calls WHERE purpose = ?`,
@@ -194,6 +199,11 @@ export function meterCalls({
   };
   const meter = {
     limitUsd,
+    /**
+     * Runs `look` while no other run can write the record, so that what it finds left is still left
+     * when it books what it takes of it.
+     */
+    alone: <T>(look: () => T): T => openRecord(path).transaction(look).immediate(),
     get usd() {
       return spent.openaiUsd + spent.otherUsd;
     },
@@ -212,10 +222,14 @@ export function meterCalls({
      */
     async hold(usd: number, most = 0) {
       while (holds.size && meter.refusal(most)) await released.promise;
-      if (meter.refusal(most)) return;
       const own = { usd };
-      holds.add(own);
-      write();
+      const room = meter.alone(() => {
+        if (meter.refusal(most)) return false;
+        holds.add(own);
+        write();
+        return true;
+      });
+      if (!room) return;
       return () => {
         if (!holds.delete(own)) return;
         write();
@@ -248,8 +262,8 @@ export function meterCalls({
       const most = needs.toFixed(needs < 0.01 ? 4 : 2);
       return `${spentSoFar(limitUsd - left)}, and this call can cost $${most}, which passes the $${limitUsd.toFixed(2)} limit, so it does not start`;
     },
-    allow(needs?: number) {
-      const refused = meter.refusal(needs);
+    allow() {
+      const refused = meter.refusal();
       if (refused) throw new Error(refused);
     },
     /** What `askModel` adds its cost to. */
@@ -281,7 +295,7 @@ export function spendByDay({
   since = new Date(0),
   by = "harness" as Group,
 } = {}) {
-  using database = openRecord(path);
+  const database = openRecord(path);
   return database
     .query<
       {

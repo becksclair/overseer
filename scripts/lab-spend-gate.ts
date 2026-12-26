@@ -222,6 +222,7 @@ export function spendDesk({
   left,
   changed,
   refused,
+  alone = (look) => look(),
 }: {
   /** What a request may still cost, with everything booked so far. */
   left: () => number;
@@ -229,6 +230,8 @@ export function spendDesk({
   changed: () => void;
   /** A request of the daemon's did not go out. */
   refused: (why: string) => void;
+  /** Runs `look` while no other run can take any of what `left` tells. */
+  alone?: <T>(look: () => T) => T;
 }) {
   const spent = { openaiUsd: 0, otherUsd: 0 };
   const underWay = new Map<string, { ask: Exclude<Ask, { unpriced: string }>; usd: number }>();
@@ -262,11 +265,16 @@ export function spendDesk({
       changed();
     }
     if (shut || gone?.aborted) return { why: shut ?? "Given up" };
-    if (!fits())
-      return refuse(`A model request can cost $${usd.toFixed(3)}, more than the limit leaves`);
     const id = crypto.randomUUID();
-    underWay.set(id, { ask, usd });
-    changed();
+    // Looked at and booked at once: another run can draw on the same limit.
+    const room = alone(() => {
+      if (!fits()) return false;
+      underWay.set(id, { ask, usd });
+      changed();
+      return true;
+    });
+    if (!room)
+      return refuse(`A model request can cost $${usd.toFixed(3)}, more than the limit leaves`);
     return { id };
   };
 

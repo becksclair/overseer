@@ -1215,16 +1215,19 @@ export async function run(
   const reserved = line === "live" ? liveUsd(2, planned) : rehearsalUsd(planned);
   // Calls with a hard end have a highest price, which has to fit under the limit before one dials.
   const capped = ends.length > 0 && ends.every(Boolean);
+  // Looked at and booked at once, so that two runs cannot both find room.
+  const { over, note } = meter.alone(() => {
+    const why = capped ? meter.refusal(reserved + BESIDE_VOICES_USD) : undefined;
+    return { over: why, note: why ? undefined : stage.noteCall({ line, usd: reserved }) };
+  });
+  if (!note) {
+    console.error(`${id}: not started. ${over}`);
+    return [2];
+  }
   if (capped) {
-    const over = meter.refusal(reserved + BESIDE_VOICES_USD);
-    if (over) {
-      console.error(`${id}: not started. ${over}`);
-      return [2];
-    }
     const most = (reserved + BESIDE_VOICES_USD).toFixed(2);
     console.log(`  Hung up after ${ends.join(" and ")} s at the latest, so at most $${most}`);
   }
-  const note = stage.noteCall({ line, usd: reserved });
   const apiKey = stage.apiKey();
   if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
   /** Under a limit the voices ask at the desk for each answer, as her daemon does for hers. */
@@ -1255,6 +1258,7 @@ export async function run(
           left: () => meter.left(),
           changed: () => book(),
           refused: (why) => cutOff(why),
+          alone: meter.alone,
         });
   /**
    * What her finished calls cost by the lab's ledger or by the desk, whichever has more, and the

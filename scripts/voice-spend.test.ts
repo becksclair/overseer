@@ -164,6 +164,32 @@ test("a judge starts only if the most it can cost fits beside what is under way"
   expect(second).toBeInstanceOf(Function);
 });
 
+test("no other run can write the record between a hold's look and its booking", async () => {
+  const path = record();
+  noteCall(call(0), { path, env: {} });
+  using other = new Database(path);
+  other.run("PRAGMA busy_timeout = 0");
+  // Tried each time the meter reads what it runs for, which it does as it looks and as it books.
+  const free: boolean[] = [];
+  const env = {
+    get OVERSEER_VOICE_PURPOSE() {
+      try {
+        other.run("BEGIN IMMEDIATE");
+        other.run("ROLLBACK");
+        free.push(true);
+      } catch {
+        free.push(false);
+      }
+      return "side by side";
+    },
+  };
+  const meter = meterCalls({ limitUsd: 1, path, env });
+
+  expect(await meter.hold(0.5)).toBeDefined();
+  expect(free.length).toBeGreaterThan(0);
+  expect(free).not.toContain(true);
+});
+
 test("a judge that got no answer stays in the books at the most it could cost", async () => {
   const path = record();
   const meter = meterCalls({ limitUsd: 1, path, env: {} });
