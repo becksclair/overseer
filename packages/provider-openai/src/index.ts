@@ -357,6 +357,8 @@ export type FunctionCall = {
   afterHangUp?: true;
   /** The voice had taken it for talk, but told the owner that it gets done. */
   promised?: KeptPromise[];
+  /** The owner's turns that `instruction` is from, as far as they are known. */
+  said?: TurnPlace[];
   /**
    * The voice had said something private before these words that is not passed on, and it is not
    * established that they are about anything else. Whoever reads them has to know that.
@@ -950,6 +952,8 @@ type DialogueTurn = {
   nextOnRecord?: DialogueTurn;
   /** The same turn, where it was said on an earlier connection. */
   placeLeft?: TurnPlace;
+  /** Where the owner said it, also once the call goes on over another connection. */
+  saidAt?: TurnPlace;
   /** She has said something since that they are shown, so she can have asked something else. */
   isSpokenSince?: boolean;
   /** What the judge takes these words to be about, if they come after such a reply. */
@@ -5706,6 +5710,9 @@ export class OpenAiLiveGateway {
       text: phoneLocked && role === "user" ? "[REDACTED_PASSPHRASE]" : text,
       startMs: turn.startMs,
       endMs: turn.endMs,
+      ...(role === "user" && {
+        saidAt: { providerSessionId: call.providerSessionId, role, startMs: turn.startMs },
+      }),
       finishedAt: Date.now(),
       resets: this.resets.get(call.voiceSessionId) ?? 0,
       ...(armedCapture || isVisualAssistant || provisionalVisual ? { visual: true } : {}),
@@ -9379,6 +9386,7 @@ export class OpenAiLiveGateway {
       name,
       ...(instruction !== undefined ? { instruction } : {}),
       ...target,
+      ...(source?.saidAt && { said: [source.saidAt] }),
       ...(source && afterHiddenQuestion(source)),
       ...(source && unclearAddition(source, name)),
       ...(source?.handedOverAgain && source.lookId !== undefined && { endsLook: source.lookId }),
@@ -12440,6 +12448,7 @@ export class OpenAiLiveGateway {
         | "afterHiddenQuestion"
         | "isUnclear"
         | "promised"
+        | "said"
       >,
     ) => {
       const providerCallId = newProviderCallId();
@@ -12602,6 +12611,9 @@ export class OpenAiLiveGateway {
             ? "delegate_to_operator"
             : "steer_operator",
         instruction,
+        said: wanted.flatMap((turn) =>
+          turn.saidAt && !this.isForgotten(call, turn) ? [turn.saidAt] : [],
+        ),
         ...(kept.size && {
           promised: wanted
             .filter((turn) => kept.has(turn) && !this.isForgotten(call, turn))

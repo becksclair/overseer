@@ -113,6 +113,7 @@ test.each([
       providerCallId: expect.any(String),
       name: "delegate_to_operator",
       instruction: ASK,
+      said: [{ providerSessionId: "provider", role: "user", startMs: 1000 }],
       afterHangUp: true,
     },
   ]);
