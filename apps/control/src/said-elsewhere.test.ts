@@ -26,6 +26,7 @@ import {
   readSaidElsewhere,
   readTypedElsewhere,
   SAID_BYTES,
+  type SaidReader,
 } from "./said-elsewhere.ts";
 import { clearTurn, recordSources } from "./source-labels.ts";
 import { WorkerResultStore } from "./worker-results.ts";
@@ -93,13 +94,41 @@ const connect = (sessionId: string, leg: string) =>
     seconds: 1,
   });
 
+/** Records that the thread of a session was sent this request, and how it got there, if it did. */
+const send = (
+  sessionId: string,
+  taskId: string,
+  text: string,
+  arrived: "in a run" | "by a recovery" | false = "in a run",
+) => {
+  // The receipt of its command does not matter here.
+  ledger.database.run("PRAGMA foreign_keys = OFF");
+  ledger.database.run(
+    `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch, instruction,
+       state, created_at, updated_at) VALUES (?1, ?2, ?1, 1, ?3, 'completed', ?4, ?4)`,
+    [taskId, sessionId, text, new Date().toISOString()],
+  );
+  ledger.database.run("PRAGMA foreign_keys = ON");
+  const prompt = {
+    commandId: taskId,
+    message: { role: "user", content: [{ type: "text", text }] },
+  };
+  record(sessionId, "admission", prompt);
+  if (arrived === "in a run") record(sessionId, "message", prompt);
+  if (arrived === "by a recovery") record(sessionId, "interrupted", { messages: [prompt] });
+};
+const record = (sessionId: string, kind: string, payload: object) =>
+  ledger.database.run(
+    `INSERT INTO brain_transcript_entries
+       SELECT ?1, 1, coalesce(max(sequence), 0) + 1, ?2, ?3, NULL, NULL, ?4
+       FROM brain_transcript_entries WHERE voice_session_id = ?1`,
+    [sessionId, kind, JSON.stringify(payload), new Date().toISOString()],
+  );
+
 const long = (words: string, size: number) => words + " ".padEnd(size - words.length, "la ");
 
 /** The thread of a session, which keeps what is recorded with each of its prompts. */
-const threadOf = (
-  sessionId: string,
-  options: { withoutOwnCalls?: boolean; withSeconds?: boolean } = {},
-) => {
+const threadOf = (sessionId: string, options: Partial<SaidReader> = {}) => {
   const marks: unknown[] = [];
   const read = () =>
     readSaidElsewhere(
@@ -458,14 +487,106 @@ describe("words of the owner that are not shown leave a sign", () => {
     ]);
     expect(mac.ask()).toBeUndefined();
 
-    // A long one is in the thread, so its beginning is enough.
-    exchange(MAC, long("The ladder is in the shed.", 3_000), "Noted.");
+    // A long one that is in the thread is named by its beginning, and any other one is whole.
+    const text = long("The ladder is in the shed.", 3_000).trimEnd();
+    const ladder = exchange(MAC, text, "Noted.");
     sayHidden(MAC, "own", "In the garage, I mean.");
-    const [, line] = mac.lines();
+    expect(mac.read()!.text).toContain(`15:01 Owner: ${text} ${SIGN}`);
+    send(MAC, ladder, text);
+    const [, line] = mac.read()!.text.split("\n").slice(2);
     expect(line).toMatch(/^15:01 Owner: The ladder is in the shed\. .{100,400}…/u);
-    expect(line).toEndWith(SIGN);
+    expect(line).toMatch(/which you have\. said_\w+ opens them too\) \(Something was said after/u);
     expect(line!.length).toBeLessThan(600);
+    record(MAC, "compaction", {});
+    expect(mac.read()!.text).toContain(`15:01 Owner: ${text} ${SIGN}`);
   });
+
+  test.each([{}, { withoutOwnCalls: true }])(
+    "and not again with a request that said so itself: %p",
+    (reader) => {
+      connect(MAC, "own");
+      const mac = threadOf(MAC);
+      exchange(MAC, "The paint is in locker lilac.", "Lilac, noted.");
+      const turnId = sayHidden(MAC, "own", "No, it is in locker nine.");
+      limitCall(ledger.database, MAC, "own", { turnId });
+      const { sequence } = ledger.database
+        .query<{ sequence: number }, [string]>(
+          "SELECT sequence FROM session_events WHERE event_id = ?",
+        )
+        .get(turnId)!;
+      mac.marks.push(threadOf(MAC, { ...reader, signed: [sequence] }).read()!.told);
+      expect(mac.lines()).toEqual([]);
+
+      // Once they may be told, they are.
+      clearTurn(ledger.database, MAC, "own", turnId);
+      ledger.setEventIngestionPolicy(turnId, "eligible");
+      recordSources(ledger.database, MAC, turnId, []);
+      expect(mac.lines()).toEqual([
+        "[Call on the computer, Fri, 20 Nov 2026]",
+        "15:00 Owner: No, it is in locker nine.",
+      ]);
+    },
+  );
+});
+
+test.each(["in a run", "by a recovery", false] as const)(
+  "a request is only named by its beginning if the thread got it: %p",
+  (arrived) => {
+    connect(MAC, "own");
+    const mac = threadOf(MAC);
+    const text = long("The ladder is in the shed.", 3_000).trimEnd();
+    const taskId = exchange(MAC, text, "Noted.");
+    // Admitted while another run went on, and cleared by the abort of that run if it is not there.
+    send(MAC, taskId, text, arrived);
+    sayHidden(MAC, "own", "In the garage, I mean.");
+    const told = mac.read()!.text;
+    expect(told.includes("which you have")).toBe(arrived !== false);
+    expect(told.includes(text)).toBe(arrived === false);
+  },
+);
+
+test.each([
+  ["that the thread got", 3_000, true],
+  ["that never reached it", 14_000, false],
+])("the handle of a long request %s opens the whole of it", async (_, size, isSent) => {
+  connect(MAC, "own");
+  const mac = threadOf(MAC);
+  exchange(MAC, "And something else.", "Yes.");
+  const text = `${long("The ladder is in the shed.", size)} Bring gloves.`;
+  send(MAC, exchange(MAC, text, "Noted."), text, isSent && "in a run");
+  sayHidden(MAC, "own", "In the garage, I mean.");
+  const { text: told } = mac.ask()!;
+  expect(told).not.toContain("Bring gloves.");
+  const [handle] = told.match(/said_\w+/u)!;
+  const opened = await openAll(handle);
+  expect(opened).toContain("Bring gloves.");
+  // No other request of the thread was told again, so none is opened.
+  expect(opened).not.toContain("And something else.");
+
+  // A compaction right after that leaves one handle for all of it.
+  record(MAC, "compaction", {});
+  const [all] = describeSaid(mac.marks, "Europe/Madrid")!.match(/said_\w+/u)!;
+  expect(await openAll(all)).toContain("Bring gloves.");
+});
+
+test("hidden words that a prompt left out are told once if they may be told later", () => {
+  connect(MAC, "own");
+  const mac = threadOf(MAC);
+  exchange(MAC, "The paint is in locker lilac.", "Lilac, noted.");
+  mac.ask();
+  const turnId = sayHidden(MAC, "own", "No, it is in locker nine.");
+  limitCall(ledger.database, MAC, "own", { turnId });
+  const { sequence } = ledger.replay(MAC, 0).events.at(-1)!;
+  say(MAC, "own", "user", "Thank you.");
+  mac.marks.push(threadOf(MAC, { unsigned: [sequence] }).read()!.told);
+
+  clearTurn(ledger.database, MAC, "own", turnId);
+  ledger.setEventIngestionPolicy(turnId, "eligible");
+  recordSources(ledger.database, MAC, turnId, []);
+  expect(mac.lines().filter((line) => line.includes("Owner"))).toEqual([
+    "15:00 Owner: No, it is in locker nine.",
+  ]);
+  expect(mac.ask()).toBeUndefined();
 });
 
 describe("what is not shared is not told", () => {

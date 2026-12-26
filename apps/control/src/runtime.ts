@@ -26,7 +26,7 @@ import {
 } from "./whatsapp-awareness.ts";
 import { localClock } from "./owner-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
-import { describeWait } from "./waited-message.ts";
+import { describeWait, hiddenAfterRequest } from "./waited-message.ts";
 import { mediaMime } from "./display-assets.ts";
 import {
   notShown,
@@ -173,6 +173,7 @@ import {
   joinLate,
   readSaidElsewhere,
   readTypedElsewhere,
+  signedOnly,
 } from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
@@ -2205,11 +2206,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     !task.transcriptTail &&
     !ledger.delegationForTask(task.sessionId, task.taskId);
   /** For a request that the owner typed: what was said on other devices and on calls meanwhile. */
-  const saidElsewhere = ({ sessionId, taskId: asked }: TaskDispatch) => {
+  const saidElsewhere = (
+    { sessionId, taskId: asked }: TaskDispatch,
+    signed: readonly number[] = [],
+  ) => {
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
-    if (!generation || ledger.delegationForTask(sessionId, asked) || !canPeekContext(sessionId))
-      return;
-    return (told: readonly unknown[], withSeconds: boolean) => {
+    if (!generation || ledger.delegationForTask(sessionId, asked)) return;
+    const mayTell = canPeekContext(sessionId);
+    return (told: readonly unknown[], failed: ReturnType<typeof readFailedRequests>) => {
+      const allSigned = [...signed, ...(failed?.signed ?? [])];
+      if (!mayTell) return allSigned.length > 0 ? signedOnly(sessionId, allSigned) : undefined;
       try {
         return readSaidElsewhere(
           ledger.database,
@@ -2218,8 +2224,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             threadId: `${sessionId}/${generation}`,
             // The request brings what is said on a call that is up here.
             withoutOwnCalls: liveCallId(sessionId) !== undefined,
+            signed: allSigned,
+            // More can have been said since the sign was written.
+            unsigned: hiddenAfterRequest(ledger.database, { sessionId, taskId: asked }).filter(
+              (sequence) => !signed.includes(sequence),
+            ),
+            toldBeside: failed?.requests,
             timeZone: options.ownerClock?.timeZone,
-            withSeconds,
+            // To compare them with those of the failures.
+            withSeconds: failed !== undefined,
           },
           told,
         );
@@ -5579,7 +5592,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               : undefined;
           const isTold =
             driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup;
-          const hostNote = [pluginDeltaCue, isTold && waitOf(claimed)].filter(Boolean).join("\n\n");
+          const wait = isTold ? waitOf(claimed) : undefined;
+          const hostNote = [pluginDeltaCue, wait?.text].filter(Boolean).join("\n\n");
           const cued =
             hostNote && baseAction.kind === "prompt" ? { ...baseAction, hostNote } : baseAction;
           // Outside `background`, whose presence also decides how the task is prepared above.
@@ -5593,7 +5607,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     ...beside,
                   ))
               : undefined;
-          const readSaid = isTold ? saidElsewhere(claimed) : undefined;
+          const readSaid = isTold ? saidElsewhere(claimed, wait?.hidden) : undefined;
           const readFailed = isTold ? failedRequests(claimed) : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
@@ -5755,7 +5769,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     const results = readNews && resultsForOperator(claimed.sessionId);
                     const failed = readFailed?.(told, results?.agentIds);
                     return joinLate(
-                      readSaid?.(told, failed !== undefined),
+                      readSaid?.(told, failed),
                       failed,
                       readNews?.(results, failed?.tasksWithCards),
                     );
