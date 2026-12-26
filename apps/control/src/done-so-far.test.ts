@@ -256,6 +256,29 @@ describe("what a job that was asked for on the call has done", () => {
   });
 });
 
+/** A job that saves a rule and is refused a change of it. */
+async function refusedChange(voice?: Voice) {
+  const at = await onCall(voice, {
+    judgeRuleChange: async ({ after }) => after !== "Order the Heron",
+  });
+  at.work.runtime.recordVoiceTurn({
+    voiceSessionId: "mac",
+    providerSessionId: "rtc_mac",
+    role: "user",
+    text: "When you order my coffee, I want the Marlin.",
+    startMs: 1_000,
+    sources: [],
+  });
+  const steps: Step[] = [
+    ["add_standing_instruction", { text: "Order the Marlin" }],
+    () => {
+      const { id, revision } = at.work.ledger.standingInstructions.list()[0]!;
+      return ["update_standing_instruction", { id, revision, text: "Order the Heron" }];
+    },
+  ];
+  return { ...at, steps };
+}
+
 describe("a job that goes on after one part of it is done", () => {
   test("has her voice know of a saved reminder while a card of the same job waits", async () => {
     const { work, desk, voice, asks, done, waits, results } = await onCall();
@@ -448,6 +471,46 @@ describe("a job that goes on after one part of it is done", () => {
     expect(voice.followed.map(({ result }) => result.about)).toEqual([
       'Done: the standing rule "Order the Marlin" was saved.',
     ]);
+  });
+
+  describe("a rule that was saved, and then not changed", () => {
+    const SAVED = 'the standing rule "Order the Marlin" was saved';
+    const STAYS = 'the standing rule "Order the Marlin", which stays as it is';
+
+    test("is still to be heard once the job has ended", async () => {
+      const { voice, asks, done, results, steps } = await refusedChange();
+      await asks([...steps, { says: "All set." }]);
+      await until(() => results().length > 0);
+      expect(done().map(({ brief }) => brief)).toEqual([
+        expect.stringContaining(SAVED),
+        expect.stringContaining(STAYS),
+      ]);
+      expect(voice.followed.map(({ result }) => result.about)).toEqual([`Done: ${SAVED}.`]);
+    });
+
+    const KESTREL = "Order the Kestrel";
+    test.each([
+      ["both, the refusal last", undefined, [SAVED, STAYS]],
+      ["a later change alone", KESTREL, [`the standing rule "${KESTREL}" was changed`]],
+    ])("tells a call that starts meanwhile of %s", async (_, text, told) => {
+      const at = await refusedChange(new Lines());
+      const { work, desk, asks, waits, done, hangUp, starts, steps } = at;
+      const change = (): Call => {
+        const { id, revision } = work.ledger.standingInstructions.list()[0]!;
+        return ["update_standing_instruction", { id, revision, text }];
+      };
+      await asks([...steps, ...(text ? [change] : []), MESSAGE]);
+      await desk.card();
+      await waits();
+      const { length } = done();
+      await hangUp();
+      await starts();
+      expect(
+        done()
+          .slice(length)
+          .map(({ brief }) => brief),
+      ).toEqual(told.map((words) => expect.stringContaining(words)));
+    });
   });
 
   test("keeps to itself what was typed about something private", async () => {

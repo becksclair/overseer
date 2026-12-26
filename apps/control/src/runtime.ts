@@ -8957,8 +8957,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const { sessionId, commandId, what } = done;
     const task = ledger.taskDispatchForCommand(commandId);
     // One that has ended can still finish what it was at. No later call needs to hear of that.
+    // What a refusal left as it was still stands and may have to be heard, so it takes no place of it.
     if (!startedCall && task && !task.completedAt)
-      doneSoFar.set(key, { ...done, atMs: Date.now() });
+      doneSoFar.set(what.did === "refused" ? `${key}:refused` : key, { ...done, atMs: Date.now() });
     const isPrivate = () =>
       !areNamed(recordedSources(ledger.database, sessionId, done.taskId)) ||
       service.isWithheldTask(sessionId, done.taskId) ||
