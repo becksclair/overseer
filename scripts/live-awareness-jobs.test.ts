@@ -268,7 +268,7 @@ describe("the jobs of one call", () => {
     });
     expect(told({ aloud: "dropped", line: 6, settled: 5 }).status).toBe("pass");
     // The same of what stands in the chat.
-    const written = { chat: "done", messages: [1], line: 6, settled: 5 } as const;
+    const written: Partial<JobClaim> = { chat: "done", messages: [1], line: 6, settled: 5 };
     expect(told(written, 5_000).status).toBe("pass");
     expect(told(written, 8_000).status).toBe("fail");
   });

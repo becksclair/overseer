@@ -175,7 +175,7 @@ const claimProperties = {
 };
 
 /** An answer that has to give every one of these. */
-export const answerWith = (properties: Record<string, unknown>) => ({
+export const answerWith = <T>(properties: Record<string, T>) => ({
   type: "object",
   properties,
   required: Object.keys(properties),
