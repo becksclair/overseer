@@ -231,10 +231,27 @@ function onCallBrief(
   }
 }
 
-const askedOn = ({ plugin, tool, sendsMessage, to }: OwnerCard) =>
+const askedOn = ({
+  plugin,
+  tool,
+  sendsMessage,
+  to,
+}: Pick<OwnerCard, "plugin" | "tool" | "sendsMessage" | "to">) =>
   sendsMessage
     ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
     : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+
+/** What the card for a call asks, in the words the operator hears it in. */
+export const callAsks = (
+  { plugin, tool, message }: Parameters<PortableMcpCallAuthorization>[0],
+  isNamed: boolean,
+) =>
+  askedOn({
+    plugin,
+    tool: tool.name,
+    sendsMessage: Boolean(message),
+    to: isNamed && message ? recipients(message) : undefined,
+  });
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
 export function ownerCardBrief(card: OwnerCard): string {
