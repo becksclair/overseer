@@ -1577,7 +1577,7 @@ const isChatInView = () =>
   !document.documentElement.dataset.panel &&
   !document.querySelector("dialog[open]");
 const seenReporter = createSeenReporter({
-  showing: () => isAtComputer() && isChatInView() && chatTimeline.atLatest(),
+  showing: () => isAtComputer() && isChatInView() && chatTimeline.isRead(),
   async report(sessionId, throughSequence) {
     if (!identity) return false;
     if (sessionId === identity.sessionId)
@@ -1631,6 +1631,7 @@ const chatTimeline = mountChatTimeline(timeline, {
     jumpLatestButton.hidden = pinned;
     if (pinned) seenReporter.check();
   },
+  onTouched: () => seenReporter.check(),
   onOlder: (all) => void conversation.older(all),
   elsewhere: (sessionId) => conversation.elsewhere(sessionId),
   onRetryBrief: async (callId, sessionId) => {

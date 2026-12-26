@@ -794,6 +794,8 @@ export type ControlServiceOptions = {
   holdTask?: (command: CommandEnvelope) => readonly EventDraft[] | undefined;
   /** The owner had this conversation open in front of them, up to this event. */
   onSeen?: (sessionId: string, throughSequence: number) => void;
+  /** An app closed its connection. */
+  onAppLeft?: () => void;
   /** Shows the owner files in this conversation, on the device they use for it. */
   showFiles?: (
     task: { sessionId: string; taskId: string },
@@ -5716,6 +5718,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           notifyDecisionWaiters();
           if (!closed) {
             cardAlerts.gone(socket);
+            options.onAppLeft?.();
             cardsChanged(closedData.sessionId);
             options.onApprovalScreen?.(closedData.sessionId);
           }

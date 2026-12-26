@@ -473,7 +473,7 @@ describe("a delegated job", () => {
 });
 
 /** A finished job in the ledger, without a call, and workers the test controls. */
-async function handedOn() {
+async function handedOn(mayBeSeen = () => false) {
   const { runtime, hangUp, finish, taskId, settled } = await delegated();
   await hangUp();
   await finish();
@@ -493,7 +493,7 @@ async function handedOn() {
       return { told: false, stands: "done" };
     },
     callActive: () => false,
-    mayBeSeen: () => false,
+    mayBeSeen,
     workers: () => workers,
     onError: (error) => {
       throw error;
@@ -504,6 +504,17 @@ async function handedOn() {
   return { ledger, workers, alerts, said };
 }
 const later = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+
+test("an open app has half a minute to report the result as seen", async () => {
+  const { ledger, workers, alerts } = await handedOn(() => true);
+  workers.running = false;
+  using clock = stoppedClock();
+  alerts.changed("voice-1");
+  await clock.pass(29_000);
+  expect(jobs(ledger)).toEqual([]);
+  await clock.until(() => open(ledger) === 0);
+  expect(jobs(ledger)).toMatchObject([{ summary: RESULT, state: "unread" }]);
+});
 
 describe("a job that left work to background workers", () => {
   test("alerts once, with everything, when the last worker is done", async () => {

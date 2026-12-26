@@ -1013,6 +1013,25 @@ export async function proveSeen(page, { closeSettings }) {
     assert(await isSeen(sequence), `Seen after ${what}`);
   }
 
+  // Somebody who has just moved the chat reads it, also away from its end.
+  const wheel = async (by) => {
+    const arrived = page.evaluate(
+      () =>
+        new Promise((resolve) => window.addEventListener("wheel", () => resolve(), { once: true })),
+    );
+    await page.mouse.wheel(0, by);
+    await arrived;
+  };
+  await page.locator(".chat-timeline").first().hover();
+  await wheel(-900);
+  await page.locator("#jump-latest").waitFor();
+  assert(await isSeen(await arrives("Came while they read")), "Seen by somebody who reads");
+  await passes(11_000);
+  const below = await arrives("Came below what they last read");
+  assert.equal(await isSeen(below), false, "Not seen further down than they are");
+  await wheel(-100);
+  assert(await isSeen(below), "Seen once they go on reading");
+
   // The app also starts again by itself, as after an update, and its window gets the focus.
   for (const presence of [
     { idleSeconds: 0, isLocked: true },

@@ -1171,8 +1171,7 @@ const assetUrl = (id: string, sessionId?: string) =>
 const isChatInView = () =>
   chatDrawer.dataset.open === "true" && !document.documentElement.dataset.panel;
 const seenReporter = createSeenReporter({
-  showing: () =>
-    document.visibilityState === "visible" && isChatInView() && chatTimeline.atLatest(),
+  showing: () => document.visibilityState === "visible" && isChatInView() && chatTimeline.isRead(),
   async report(sessionId, throughSequence) {
     if (!thread.ready) return false;
     if (sessionId === thread.identity?.sessionId)
@@ -1210,6 +1209,7 @@ const chatTimeline = mountChatTimeline(conversation, {
     $("#jump-latest").hidden = pinned;
     if (pinned) seenReporter.check();
   },
+  onTouched: () => seenReporter.check(),
   onSubmitEditableTable: submitEditedTable,
   onLostTable(markdown, because) {
     putBackIntoComposer({ text: markdown, files: [] });

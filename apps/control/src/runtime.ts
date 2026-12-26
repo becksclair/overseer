@@ -7209,6 +7209,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         service.cardsSeen(sessionId, throughSequence);
         for (const tell of seenListeners) tell(sessionId, throughSequence);
       },
+      onAppLeft: () => jobAlerts.appLeft(),
       showFiles,
       onStandingInstructionsChanged() {
         for (const [id, connection] of openAiConnections) {

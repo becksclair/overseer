@@ -7,8 +7,11 @@ import { isHiddenReply, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import type { Ledger } from "./ledger.ts";
 import { wholeReply } from "./voice-note.ts";
 
-/** How long an open app gets to report that the owner has the result in front of them. */
-const SEEN_WAIT_MS = 3_000;
+/**
+ * How long an open app gets to report that the owner has the result in front of them. Somebody who
+ * reads the beginning of a long answer, or was only thinking, touches the app within that time.
+ */
+const SEEN_WAIT_MS = 30_000;
 /** After a restart a phone that was on a call reconnects first, and hears the result there. */
 const START_DELAY_MS = 10_000;
 
@@ -125,10 +128,15 @@ export class JobAlerts {
         this.options.ledger.phoneErrands.markInboxItemReviewed(item.itemId, "read");
   }
 
+  /** An app was closed, which may have been the last that could still report anything as seen. */
+  appLeft(): void {
+    for (const wake of this.#seenWaiters) wake();
+  }
+
   close(): void {
     this.#closed = true;
     clearTimeout(this.#start);
-    for (const wake of this.#seenWaiters) wake();
+    this.appLeft();
   }
 
   /** One check at a time for each job, and one more if something changed meanwhile. */
@@ -317,7 +325,7 @@ export class JobAlerts {
     return seen();
   }
 
-  /** Ends early when the owner sees something or this closes. */
+  /** Ends early when the owner sees something, an app is closed or this closes. */
   async #pause(ms: number): Promise<void> {
     const { promise, resolve } = Promise.withResolvers<void>();
     const timer = setTimeout(resolve, ms);

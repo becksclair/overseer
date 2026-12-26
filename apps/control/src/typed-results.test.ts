@@ -97,6 +97,23 @@ describe("a job typed on the Mac", () => {
     expect(all.alerts()).toEqual([]);
   });
 
+  test("waits for the open app no longer than that is open, also over a restart", async () => {
+    const all = await conversation();
+    let mac = await all.open("mac");
+    await all.ask(mac, "mac", "plan", "Plan the week");
+    expect(all.followed()).toBe(1);
+    mac.socket.close();
+    await until(() => all.followed() === 0);
+    expect(all.alerts()).toEqual([["Plan the week", "Done", "unread", "finished"]]);
+
+    mac = await all.open("mac");
+    await all.ask(mac, "mac", "water", "Water the plants");
+    expect(all.followed()).toBe(1);
+    await all.work.restart();
+    await until(() => all.followed() === 0);
+    expect(all.alerts()).toHaveLength(2);
+  });
+
   test("alerts nobody if the phone showed it, also with the Mac app closed", async () => {
     const all = await conversation();
     const [mac, pocket] = [await all.open("mac"), await all.open("pocket")];
