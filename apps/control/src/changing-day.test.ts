@@ -218,6 +218,8 @@ async function startDay(
               truncated: false,
               events: events.map(({ title, start, endExclusive }) => ({
                 status: "confirmed" as const,
+                availability: "busy" as const,
+                responseStatus: null,
                 allDay: false,
                 title,
                 start,

@@ -26,6 +26,10 @@ const tokenJson = tokenReply(accessToken, scope);
 const call = { toolCallId: "fixture-call" };
 const unavailable = unreadCalendar("failed");
 const refused = unreadCalendar("failed because Google refused the sign-in");
+const signInChanged = {
+  kind: "unavailable" as const,
+  reason: expect.stringMatching(/restarted.*What is on it is unknown, not empty\.$/),
+};
 const revoked = { kind: "denied", reason: "Calendar read is no longer authorized" } as const;
 const page = {
   structuredContent: {
@@ -202,11 +206,15 @@ test.each([
     "given another refresh token",
     (path: string) => writeFile(path, JSON.stringify({ ...config, refreshToken: "1//other" })),
   ],
-])("a config later %s revokes the read before any exchange", async (_, change) => {
+])("a config later %s leaves the calendar unknown before any exchange", async (_, change) => {
   const { configure, path, tokenRequests, mcp } = await fixture();
   const read = configure()!;
   await change(path);
-  expect(await invoke(read)).toEqual(revoked);
+  expect(await invoke(read)).toEqual(signInChanged);
+  // A request that is over learns nothing about it.
+  expect(await read.bind(() => false).invoke(googleCalendarReadToolName, {}, call)).toEqual(
+    revoked,
+  );
   expect(tokenRequests).toEqual([]);
   expect(mcp).toEqual([]);
 });
@@ -224,7 +232,7 @@ test("a config changed during the exchange withholds the token and the reply", a
   await reached.promise;
   await writeFile(path, JSON.stringify({ ...config, calendarId: "other" }));
   release.resolve();
-  expect(await pending).toEqual(revoked);
+  expect(await pending).toEqual(signInChanged);
   expect(mcp).toEqual([]);
 });
 

@@ -40,7 +40,7 @@ export const tokenReply =
 /** What a Calendar read says of itself, for a fake whose events are all that matters. */
 export const calendarCoverage = {
   calendar: null,
-  listed: { from: "2030-01-01T00:00:00Z", until: "2030-01-08T00:00:00Z" },
+  listed: { from: "2030-01-01T00:00:00Z", untilExclusive: "2030-01-08T00:00:00Z" },
   notCovered: [],
 };
 

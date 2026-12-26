@@ -52,11 +52,22 @@ const eventTime = z.union([
     .object({ dateTime: timestamp, date: z.never().optional() })
     .transform(({ dateTime }) => ({ allDay: false, value: dateTime })),
 ]);
+/** The entry of the calendar's owner among those invited. */
+const ownAttendeeSchema = z.object({
+  self: z.literal(true),
+  responseStatus: z.enum(["needsAction", "declined", "tentative", "accepted"]),
+});
 const eventSchema = z.union([
   z.object({ status: z.literal("cancelled") }),
   z.object({
     status: z.enum(["confirmed", "tentative"]).default("confirmed"),
     summary: z.string().optional(),
+    // Google treats an event that does not say as busy.
+    availability: z
+      .enum(["AVAILABILITY_UNSPECIFIED", "AVAILABILITY_BUSY", "AVAILABILITY_FREE"])
+      .default("AVAILABILITY_UNSPECIFIED")
+      .transform((value) => (value === "AVAILABILITY_FREE" ? "free" : "busy")),
+    attendees: z.array(z.unknown()).default([]),
     start: eventTime,
     end: eventTime,
   }),
@@ -74,6 +85,9 @@ type ListEventsRequest = {
 type CalendarEvent = {
   title: string | null;
   status: "confirmed" | "tentative";
+  availability: "busy" | "free";
+  /** The owner's own answer to the invitation, or null if there is none to answer. */
+  responseStatus: z.infer<typeof ownAttendeeSchema>["responseStatus"] | null;
   allDay: boolean;
   start: string;
   endExclusive: string;
@@ -114,7 +128,7 @@ function projectPage(reply: unknown, askedAt: number) {
   const events: CalendarEvent[] = [];
   const span = {
     from: new Date(askedAt).toISOString(),
-    until: new Date(askedAt + listedAheadMs).toISOString(),
+    untilExclusive: new Date(askedAt + listedAheadMs).toISOString(),
   };
   const data = {
     observedAt: new Date().toISOString(),
@@ -137,7 +151,7 @@ function projectPage(reply: unknown, askedAt: number) {
     const event = eventSchema.safeParse(row);
     if (!event.success) return unavailable;
     if (event.data.status === "cancelled") continue;
-    const { start: from, end: until, status, summary } = event.data;
+    const { start: from, end: until, status, summary, availability, attendees } = event.data;
     const { allDay, value: start } = from;
     const { value: endExclusive } = until;
     if (allDay !== until.allDay) return unavailable;
@@ -151,7 +165,18 @@ function projectPage(reply: unknown, askedAt: number) {
     lastStart = start;
     const title = summary === undefined ? null : boundedTitle(summary);
     data.truncated ||= title !== null && title !== summary;
-    events.push({ status, title, allDay, start, endExclusive });
+    const responseStatus =
+      attendees.map((one) => ownAttendeeSchema.safeParse(one).data).find(Boolean)?.responseStatus ??
+      null;
+    events.push({
+      title,
+      status,
+      availability,
+      responseStatus,
+      allDay,
+      start,
+      endExclusive,
+    });
     // Pi escapes angle brackets in untrusted tool output before sending it to the model.
     if (Buffer.byteLength(JSON.stringify(data).replaceAll("<", "\\u003c")) > resultBytes) {
       events.pop();
@@ -161,7 +186,8 @@ function projectPage(reply: unknown, askedAt: number) {
     }
   }
   // What starts later than the last event was not listed. One that is under way began before now.
-  if (isCut) span.until = lastStart && Date.parse(lastStart) > askedAt ? lastStart : span.from;
+  if (isCut)
+    span.untilExclusive = lastStart && Date.parse(lastStart) > askedAt ? lastStart : span.from;
   return { kind: "untrusted", source: "google-calendar", data } as const;
 }
 

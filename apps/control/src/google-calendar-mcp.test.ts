@@ -102,7 +102,7 @@ test.each(["json", "sse"] as const)(
       data: {
         observedAt: expect.any(String),
         calendar: null,
-        listed: { from: expect.any(String), until: expect.any(String) },
+        listed: { from: expect.any(String), untilExclusive: expect.any(String) },
         notCovered: expect.any(Array),
         timeZone: null,
         coverage: "unknown",
@@ -112,6 +112,8 @@ test.each(["json", "sse"] as const)(
           {
             title: "Planning",
             status: "confirmed",
+            availability: "busy",
+            responseStatus: null,
             allDay: true,
             start: "2030-01-03",
             endExclusive: "2030-01-04",

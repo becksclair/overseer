@@ -759,6 +759,8 @@ describe("brain driver", () => {
             {
               title,
               status: "confirmed",
+              availability: "busy",
+              responseStatus: null,
               allDay: true,
               start: "2030-01-03",
               endExclusive: "2030-01-04",

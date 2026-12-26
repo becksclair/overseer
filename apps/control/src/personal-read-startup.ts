@@ -344,6 +344,11 @@ const sameGoogleGrant = (initial: GoogleGrant, current: GoogleGrant) =>
   current.clientSecret === initial.clientSecret &&
   current.refreshToken === initial.refreshToken;
 
+const revokedCalendar = unreadCalendar(
+  "failed because its sign-in or selection was changed or removed after Overseer started, and " +
+    "Overseer has to be restarted to use another one",
+);
+
 /**
  * The selected Calendar read, only when the owner names a private config file holding an
  * Overseer-owned OAuth client, a refresh token granted only the read-only events scope, and the
@@ -373,6 +378,8 @@ export function configureGoogleCalendarRead(
   return {
     bind(isAuthorized) {
       const binding = read.bind(() => isAuthorized() === true && current() !== undefined);
+      /** The request may still ask, so it is told that nothing was read, and why. */
+      const isRevoked = () => isAuthorized() === true && current() === undefined;
       let attempted = false;
       return {
         tools: binding.tools,
@@ -380,9 +387,11 @@ export function configureGoogleCalendarRead(
           // A malformed request is refused by the adapter without using this binding's read.
           const request = name === googleCalendarReadToolName && emptyArguments.safeParse(args);
           if (!request || !request.success) return binding.invoke(name, args, call);
+          if (isRevoked()) return revokedCalendar;
           if (attempted) return calendarReadOnce;
           attempted = true;
           const result = await binding.invoke(name, args, call);
+          if (isRevoked()) return revokedCalendar;
           if (result.kind !== "unavailable") return result;
           tokens.drop();
           return tokens.refused()

@@ -1230,7 +1230,8 @@ them.
 
 The Calendar tool reads one calendar, ahead from now. Each result names that calendar, the time that
 the list covers, and what it leaves out: out-of-office and focus blocks, bookings that Gmail added,
-birthdays and every other calendar. A read that fails, times out or is refused by Google says so, and
+birthdays and every other calendar. Each event says whether it is marked as busy or free, and what the
+owner answered to an invitation. A read that fails, times out or is refused by Google says so, and
 that what is on the calendar is unknown, not empty. Typed chat does not read the calendar of a phone
 or tablet, which its app shares only during private calls.
 
@@ -1269,7 +1270,8 @@ refresh token. Otherwise startup stops, naming the settings involved but never t
 contents. Requests go only to fixed Fastmail and Google endpoints, without proxies or redirects.
 
 The daemon rechecks the file during each lookup. Removing it, making it public or changing its
-selection or Google grant withholds the result, even during a lookup. The next lookup uses a
+selection or Google grant withholds the result, even during a lookup. A Calendar lookup then says
+that the calendar is unknown, not empty, and that Overseer needs a restart. The next lookup uses a
 rotated Fastmail token. Restart the daemon to change a selection or Google grant. Until then,
 restore the original file to resume reads, except for Drive as described below. Each request
 gets at most one read per tool.

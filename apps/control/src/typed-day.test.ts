@@ -141,7 +141,7 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
       calendar: async () => ({ structuredContent: { summary: "Workshop", events: [] } }),
     });
     const { text } = (await chat.say("ask", "Am I free this afternoon?", [], [CALENDAR])).at(-1)!;
-    for (const part of ["Workshop", "listed", "until", "every other calendar of the owner"])
+    for (const part of ["Workshop", "listed", "untilExclusive", "every other calendar of the owner"])
       expect(text).toContain(part);
   });
 });
