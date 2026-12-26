@@ -37,6 +37,7 @@ const SAVE: Call = [
 ];
 const MESSAGE = write("The tulips are fine.");
 
+type Follow = NonNullable<NonNullable<OperatorRuntimeOptions["openAiRealtime"]>["followResult"]>;
 class Voice extends FakePhoneRealtime {
   readonly noted: Parameters<
     NonNullable<NonNullable<OperatorRuntimeOptions["openAiRealtime"]>["noteWatch"]>
@@ -44,6 +45,11 @@ class Voice extends FakePhoneRealtime {
   noteWatch(input: Voice["noted"][number]) {
     this.noted.push(input);
     return true;
+  }
+  /** What is followed until the owner has heard it, and since when she has had it. */
+  readonly followed: { result: Parameters<Follow>[1]; givenAtMs: number | undefined }[] = [];
+  followResult(...[, result, givenAtMs]: Parameters<Follow>) {
+    this.followed.push({ result, givenAtMs });
   }
   /** Keys whose notes still wait to go out. */
   readonly waiting = new Set<string>();
@@ -98,6 +104,105 @@ async function onCall(voice = new Voice()) {
     hangUp: () => openAiCall(work.runtime, "DELETE", { sessionId: "mac", connectionEpoch: epoch }),
   };
 }
+
+const hasEnded = ({ work }: Awaited<ReturnType<typeof onCall>>) =>
+  until(() => outcomes(work.ledger, "mac").length > 0);
+
+const taskOf = ({ work }: Awaited<ReturnType<typeof onCall>>) =>
+  work.ledger.replay("mac", 0).events.findLast(({ type }) => type === "TaskAccepted")!.taskId!;
+
+describe("what a job that was asked for on the call has done", () => {
+  test("is followed by itself once the job has ended, whatever its result says", async () => {
+    const at = await onCall();
+    const { work, desk, voice, asks, waits, results, starts } = at;
+    const before = Date.now();
+    await asks([SAVE, MESSAGE, { says: "Nora has her answer." }]);
+    const card = await desk.card();
+    await waits();
+    // Until then its result can still say it.
+    expect(voice.followed).toEqual([]);
+    const saved = Date.now();
+    await until(() => Date.now() > saved);
+    // Being told once more on a new connection does not make it any later.
+    await starts();
+
+    desk.approve(card);
+    await until(() => results().length > 0);
+    expect(results()).toMatchObject([{ output: { summary: "Nora has her answer." } }]);
+    const [{ result, givenAtMs }, ...more] = voice.followed as [Voice["followed"][number]];
+    expect(more).toEqual([]);
+    expect(result).toMatchObject({
+      about:
+        'Done: the reminder "Water the tulips" was saved, and now it is due Saturday, 3 January 2099 at 17:00 (Europe/Madrid).',
+      sources: recordedSources(work.ledger.database, "mac", taskOf(at)),
+      request: "Remind me of the tulips at five, and tell Nora that they are fine",
+      states: [],
+    });
+    // She has had it since it was saved, and can have told them in between.
+    expect(givenAtMs).toBeGreaterThanOrEqual(before);
+    expect(givenAtMs).toBeLessThanOrEqual(saved);
+    // They can take it back in the app before they have heard of it.
+    expect(result.isPending!()).toBe(true);
+    work.ledger.reminders.cancel(work.ledger.reminders.scheduled()[0]!.id, Date.now());
+    expect(result.isPending!()).toBe(false);
+  });
+
+  test("is followed as it stands at the end, and as private as the result", async () => {
+    const at = await onCall();
+    const { work, voice, saveTulips, asks, results } = at;
+    const listed = saveTulips();
+    await asks([
+      ["change_reminder", { ...listed, dueAt: "2099-01-03T19:00:00+01:00" }],
+      () => {
+        recordTaskSources(work.ledger.database, "mac", taskOf(at), "kept-out");
+        return ["change_reminder", { ...listed, revision: 2, paused: true }];
+      },
+      { says: "All set." },
+    ]);
+    await until(() => results().length > 0);
+    expect(results()).toMatchObject([{ sources: "kept-out" }]);
+    expect(voice.followed.map(({ result }) => result)).toMatchObject([
+      {
+        about:
+          'Done: the reminder "Water the tulips" was changed, and now it is due Saturday, 3 January 2099 at 19:00 and it is paused (Europe/Madrid).',
+        sources: "kept-out",
+      },
+    ]);
+  });
+
+  test("is told in the chat if they typed it, and nowhere once the call is over", async () => {
+    const typed = await onCall();
+    typed.types([SAVE, { says: "It is saved." }]);
+    await hasEnded(typed);
+    expect(typed.voice.followed).toEqual([]);
+
+    const left = await onCall();
+    await left.asks([SAVE, MESSAGE]);
+    const card = await left.desk.card();
+    await left.waits();
+    await left.hangUp();
+    left.desk.approve(card);
+    await hasEnded(left);
+    expect(left.voice.followed).toEqual([]);
+  });
+
+  test("is tried for each thing if one cannot be followed", async () => {
+    class Deaf extends Voice {
+      override followResult(...input: Parameters<Follow>) {
+        super.followResult(...input);
+        throw new Error("No such call");
+      }
+    }
+    const at = await onCall(new Deaf());
+    const [tool, input] = SAVE;
+    await at.asks([SAVE, [tool, { ...input, title: "Feed the cat" }], { says: "It is saved." }]);
+    await until(() => at.results().length > 0);
+    expect(at.voice.followed.map(({ result }) => /"([^"]+)"/u.exec(result.about)?.[1])).toEqual([
+      "Water the tulips",
+      "Feed the cat",
+    ]);
+  });
+});
 
 describe("a job that goes on after one part of it is done", () => {
   test("has her voice know of a saved reminder while a card of the same job waits", async () => {

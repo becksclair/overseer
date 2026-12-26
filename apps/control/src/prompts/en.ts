@@ -82,6 +82,8 @@ export interface ControlPrompts {
   }) => string;
   /** What a request has verifiably done, although it goes on. She is not to speak because of it. */
   readonly workDoneBrief: (done: DoneThing) => string;
+  /** The same once the request has ended, as something that they are to hear. */
+  readonly doneFact: (done: DoneThing) => string;
   /** Takes the place of such a brief if what became of the thing since is private. */
   readonly doneNoLongerHolds: string;
   /** What the message on a waiting card says. Each part is on one line, behind its label. */
@@ -535,6 +537,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       (_, name) =>
         `Already done for certain, while the request that it belongs to was still going on: ${doneInWords(done, name)}. This says nothing of what else that request is about. Its result can name this again: if they have it from you by then, it is not news to them.`,
     ),
+  doneFact: (done) =>
+    withQuotedNames(["", nameOfDone(done)], (_, name) => `Done: ${doneInWords(done, name)}.`),
   doneNoLongerHolds:
     "One of the things that you were told on this call as already done has been changed or removed since. What became of it belongs to something private, so you are not told which one it is or how it stands. Before you say how any of them stands, have it looked up, or say that it may have changed.",
   approvalCardText: ({ plugin, to }, message) =>

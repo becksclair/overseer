@@ -100,6 +100,14 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   nor is a secret on another device. If an earlier note was about the same thing, one that names
   nothing takes its place. A change of a standing rule is always noted on a call that has the rules,
   which is given each change of them anyway. What waits for a card is told with that card instead.
+- **Done, and left out of the result.** The result of a request can leave out what it saved on the way.
+  So when a request from the call has ended, each thing that it has saved, changed or removed is
+  followed by itself until the owner has heard it: silently before Kate's next reply, and aloud once
+  in a silence. The text comes from the same records as the silent note, and not from the worker. She
+  can have told it from the moment that note went out, so a confirmation in passing counts. It has
+  the privacy marks of the request, and is let go once the thing no longer stands like that. What was
+  typed is answered in the chat, and what came of a look is not followed. Nor is anything after a
+  restart of the daemon, after the call, or from a request that had already ended when it was done.
 - **Asked for on another device.** If such a request ends during a call, typed or said on a call that
   is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
   It is only for her to know, and corrects what the call had as still open. Of something private she

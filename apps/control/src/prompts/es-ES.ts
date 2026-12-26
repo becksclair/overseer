@@ -238,6 +238,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       (_, name) =>
         `Ya está hecho con seguridad, mientras seguía en marcha la petición a la que pertenece: ${doneInWords(done, name)}. Esto no dice nada del resto de esa petición. Su resultado puede volver a nombrarlo: si para entonces ya se lo has contado, no es una novedad.`,
     ),
+  doneFact: (done) =>
+    withQuotedNames(["", nameOfDone(done)], (_, name) => `Hecho: ${doneInWords(done, name)}.`),
   doneNoLongerHolds:
     "Una de las cosas que en esta llamada te han dado por hechas se ha cambiado o quitado después. Lo que ha sido de ella forma parte de algo privado, así que no se te dice cuál es ni cómo está. Antes de decir cómo está cualquiera de ellas, haz que se compruebe o di que puede haber cambiado.",
   endingBrief: ({

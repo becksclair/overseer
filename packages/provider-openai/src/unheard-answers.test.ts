@@ -1427,6 +1427,34 @@ describe("a result that she only has among what she knows", () => {
     expect(known).toEqual(["noted", "settled"]);
   });
 
+  test("can have been told from when she was given it", async () => {
+    for (const isGivenBefore of [true, false]) {
+      const c = await call(() => "likely_told");
+      c.owner(0, 900, "Hello.");
+      await turnEnds();
+      const givenAt = Date.now();
+      c.she(2_500, 3_000, "The tulips cost four.");
+      await turnEnds();
+      c.gateway.followResult(CALL, late().result, isGivenBefore ? givenAt : undefined);
+      c.owner(6_000, 7_000, "So.");
+      await turnEnds();
+      expect(c.asked.map(read)).toEqual([[TULIPS]]);
+      expect(c.notes()).toHaveLength(isGivenBefore ? 0 : 1);
+    }
+  });
+
+  test("is an older one once she was given something newer", async () => {
+    const c = await call(() => "awaited");
+    const { result } = late();
+    c.gateway.followResult(CALL, result, Date.now() - 60_000);
+    c.gateway.followResult(CALL, { ...result, id: "helper/2", about: ROSES });
+    c.owner(4_000, 5_000, "So.");
+    await turnEnds();
+    const about = (text: string) => c.notes().filter((note) => note.includes(text));
+    expect(about(TULIPS)).toEqual([expect.stringContaining("You were given this 60 seconds ago.")]);
+    expect(about(ROSES)).toEqual([expect.not.stringContaining("You were given this")]);
+  });
+
   test.each([true, false])("is recalled in short only while she has it (%p)", async (isKnown) => {
     const c = await call(() => "awaited");
     const about = "The shop on the corner has tulips. ".repeat(40).trim();

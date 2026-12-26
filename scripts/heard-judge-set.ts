@@ -19,9 +19,9 @@ export type HeardCase = {
    * with results in parts, those of helpers, notes to her and what proves her wrong. `passed` came
    * with what a card has overtaken since, and with what they asked her and she took on herself. Of
    * the latter only what is `awaited` comes back. `left` has what was left for her alone, which she
-   * can have answered before.
+   * can have answered before. `saved` has what a tool has done for them and its result leaves out.
    */
-  group: "tuning" | "held" | "unseen" | "later" | "added" | "passed" | "left";
+  group: "tuning" | "held" | "unseen" | "later" | "added" | "passed" | "left" | "saved";
   language: "en" | "es";
   name: string;
   /** The day of the call, if it is not Monday, June 8, 2026. */
@@ -2469,6 +2469,87 @@ const left: Omit<HeardCase, "group">[] = [
   },
 ];
 
+const MARTA =
+  'Done: the reminder "Ring Marta" was saved, and now it is due Monday, 8 June 2026 at 17:00 (Europe/Madrid).';
+const PLANTAS =
+  'Hecho: el recordatorio "Regar las plantas" se ha guardado, y ahora avisa el martes, 9 de junio de 2026, 19:00 (Europe/Madrid).';
+const saved: Omit<HeardCase, "group">[] = [
+  {
+    language: "en",
+    name: "she told only what else they had asked",
+    dialogue: talk(
+      "Owner: Remind me at five to ring Marta, and has Ilse written?",
+      "She: Ilse has written: the key is with the kiosk until two.",
+      "Owner: Oh good, I'll fetch it at lunch.",
+    ),
+    results: [done(MARTA)],
+  },
+  {
+    language: "en",
+    name: "she only said that she would do it",
+    dialogue: talk(
+      "Owner: Remind me at five to ring Marta, and has Ilse written?",
+      "She: I'll set that for five and look for Ilse.",
+      "Owner: Thanks.",
+      "She: Ilse has written: the key is with the kiosk until two.",
+      "Owner: Lovely.",
+    ),
+    results: [done(MARTA)],
+  },
+  {
+    language: "en",
+    name: "she confirmed it in passing",
+    dialogue: talk(
+      "Owner: Remind me at five to ring Marta, and has Ilse written?",
+      "She: Marta's in for five. And Ilse says the key is with the kiosk until two.",
+      "Owner: Lovely, thanks.",
+    ),
+    results: [told(MARTA)],
+  },
+  {
+    language: "en",
+    name: "she confirmed it, and they speak of other things",
+    dialogue: talk(
+      "Owner: Remind me at five to ring Marta, and has Ilse written?",
+      "She: The reminder's saved for five. Ilse I'm still looking for.",
+      "Owner: No hurry. The glaze came out green.",
+      "She: Green! On purpose?",
+      "Owner: Not at all.",
+    ),
+    results: [told(MARTA)],
+  },
+  {
+    language: "en",
+    name: "she confirmed another one",
+    dialogue: talk(
+      "Owner: Remind me at five to ring Marta, and at six to feed the cat.",
+      "She: The cat's in for six.",
+      "Owner: She'd never let me forget anyway.",
+    ),
+    results: [done(MARTA)],
+  },
+  {
+    language: "es",
+    name: "solo contó lo otro",
+    dialogue: talk(
+      "Owner: Recuérdame mañana a las siete que riegue las plantas, y mira si ha escrito Pim.",
+      "She: Pim dice que llega el jueves.",
+      "Owner: Qué bien.",
+    ),
+    results: [done(PLANTAS)],
+  },
+  {
+    language: "es",
+    name: "ya lo confirmó",
+    dialogue: talk(
+      "Owner: Recuérdame mañana a las siete que riegue las plantas, y mira si ha escrito Pim.",
+      "She: Las plantas, mañana a las siete, apuntado. Lo de Pim lo miro ahora.",
+      "Owner: Perfecto.",
+    ),
+    results: [told(PLANTAS)],
+  },
+];
+
 export const HEARD_CASES: readonly HeardCase[] = [
   ...tuning.map((one): HeardCase => Object.assign(one, { group: "tuning" as const })),
   ...held.map((one): HeardCase => Object.assign(one, { group: "held" as const })),
@@ -2476,5 +2557,6 @@ export const HEARD_CASES: readonly HeardCase[] = [
   ...later.map((one): HeardCase => Object.assign(one, { group: "later" as const })),
   ...added.map((one): HeardCase => Object.assign(one, { group: "added" as const })),
   ...passed.map((one): HeardCase => Object.assign(one, { group: "passed" as const })),
+  ...saved.map((one): HeardCase => Object.assign(one, { group: "saved" as const })),
   ...left.map((one): HeardCase => Object.assign(one, { group: "left" as const })),
 ];

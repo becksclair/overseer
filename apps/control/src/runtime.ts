@@ -1157,7 +1157,11 @@ export type OperatorRuntimeOptions = Omit<
     forgetConversation?(voiceSessionId: string): void;
     waitForTurnEligibility?(call: CallIdentity, signal: AbortSignal): Promise<void>;
     setOwnerBriefingCoverage?(call: CallIdentity, areas: readonly OwnerBriefingArea[]): void;
-    followResult?(call: CallIdentity, result: Omit<StoredAnswer, "turns">): void;
+    followResult?(
+      call: CallIdentity,
+      result: Omit<StoredAnswer, "turns">,
+      givenAtMs?: number,
+    ): void;
     /** What the voice said last in private on the call, with the turn that came first after it. */
     lastHiddenReply?(voiceSessionId: string): { next?: TurnPlace } | undefined;
     /** Silent background for the voice model; see `prepare_context`. */
@@ -2480,8 +2484,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     episodeId?: string;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
-  /** What the requests that still go on have done so far, by thing. */
-  const doneSoFar = new Map<string, WorkDone>();
+  /** What the requests that still go on have done so far, by thing, and when. */
+  const doneSoFar = new Map<string, WorkDone & { atMs: number }>();
   /** By call and card, how the card stood when the call was last given word of it. */
   const cardsNoted = new Map<
     string,
@@ -5244,8 +5248,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       drainSoon();
     }
     if (terminalState)
-      for (const [key, { commandId }] of doneSoFar)
-        if (commandId === task.commandId) doneSoFar.delete(key);
+      for (const [key, done] of doneSoFar)
+        if (done.commandId === task.commandId) {
+          doneSoFar.delete(key);
+          try {
+            followWorkDone(done, task);
+          } catch (error) {
+            options.onError?.(error);
+          }
+        }
     jobAlerts.changed(task.sessionId, task.taskId);
     return committed;
   };
@@ -8838,6 +8849,32 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   };
   /**
+   * The request has ended, and its result can leave out what was done on the way. So what they asked
+   * for on this call is followed there by itself until they have heard it, from when it was done.
+   */
+  const followWorkDone = (done: WorkDone & { atMs: number }, task: TaskDispatch) => {
+    const { sessionId, commandId, what } = done;
+    const connection = openAiConnections.get(sessionId);
+    const isTheirs = () => isOwnersSession(sessionId);
+    // What was typed is answered in the chat. What she saw is for her alone.
+    if (!takesNews(connection) || !isTheirs() || ledger.isTyped(commandId) || isVisualTask(task))
+      return;
+    options.openAiRealtime?.followResult?.(
+      { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId },
+      {
+        id: `${commandId}:${doneKey(done)}`,
+        about: controlPrompts(sessionLocale(sessionId)).doneFact(what),
+        // As private as the result itself, which can say the same.
+        sources: cardSources(done, sessionId),
+        request: requestOf(commandId),
+        states: [],
+        isPending: () => done.stillHolds() && isTheirs(),
+        onHeard: () => {},
+      },
+      done.atMs,
+    );
+  };
+  /**
    * Tells the calls that are up what a request has verifiably done, although it goes on. It is
    * silent: she has it when they ask, and the result of the request still comes. With
    * `startedCall`, only that call is told, of what was done before it.
@@ -8847,7 +8884,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const { sessionId, commandId, what } = done;
     const task = ledger.taskDispatchForCommand(commandId);
     // One that has ended can still finish what it was at. No later call needs to hear of that.
-    if (task && !task.completedAt) doneSoFar.set(key, done);
+    if (!startedCall && task && !task.completedAt)
+      doneSoFar.set(key, { ...done, atMs: Date.now() });
     const isPrivate = () =>
       !areNamed(recordedSources(ledger.database, sessionId, done.taskId)) ||
       service.isWithheldTask(sessionId, done.taskId) ||

@@ -8813,18 +8813,20 @@ export class OpenAiLiveGateway {
 
   /**
    * She has this among what she knows, and no answer that she was given holds it. It is followed
-   * like one of those, under its `id` once, until the owner has heard it.
+   * like one of those, under its `id` once, until the owner has heard it. She can have told it from
+   * `givenAtMs` on.
    */
   followResult(
     identity: { voiceSessionId: string; providerSessionId: string },
     result: Omit<StoredAnswer, "turns">,
+    givenAtMs = Date.now(),
   ): void {
     const call = this.calls.get(identity.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== identity.providerSessionId) return;
     if (!this.opts.judgeHeard || call.analysis || this.isExternalPhone(call)) return;
     const { inputClockOrigin } = call;
-    const atMs = inputClockOrigin === undefined ? -Infinity : Date.now() - inputClockOrigin;
-    call.unheard.follow({ ...result, turns: 0 }, atMs);
+    const atMs = inputClockOrigin === undefined ? -Infinity : givenAtMs - inputClockOrigin;
+    call.unheard.follow({ sentAt: givenAtMs, ...result, turns: 0 }, atMs);
     this.awaitSilence(call);
   }
 
