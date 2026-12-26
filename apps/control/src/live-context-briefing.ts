@@ -29,7 +29,7 @@ import {
   type AmbientState,
 } from "./ambient-context.ts";
 import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
-import { saidLater } from "./hindsight-recall.ts";
+import { saidLater, WHOLE_MEMORY_CHARS } from "./hindsight-recall.ts";
 import { NOW_FOLLOWUP_NOTE_PATH, NOW_FOLLOWUP_SECTIONS } from "./now-followup-tool.ts";
 import { obsidianReadNoteToolName, type ObsidianReadBinding } from "./obsidian-read.ts";
 import {
@@ -774,12 +774,19 @@ function domainPriority(domain?: string): number {
   return 2;
 }
 
+function domainTagOf(domain: string | undefined, isEs: boolean): string {
+  if (domain?.startsWith("relationship:")) return isEs ? "relación" : "relationship";
+  return domain && !domain.startsWith("private:") ? domain : isEs ? "recuerdo" : "memory";
+}
+
 export function formatHindsightMemories(
   items: readonly HindsightBackgroundItem[],
   options: {
     /** How many of the best matches count, with those that `exclude` names. */
     maxItems?: number;
     maxBytes?: number;
+    /** The room up to which long memories stay whole, if it is not `maxBytes`. */
+    wholeBytes?: number;
     /** What she was told already. */
     exclude?: ReadonlySet<string>;
     locale?: VoiceLocale;
@@ -790,43 +797,43 @@ export function formatHindsightMemories(
   const maxBytes = options.maxBytes ?? 1_800;
   const isEs = options.locale === "es-ES";
   // A search always finds something, so being found says little and only the rank counts.
-  const close = new Map<string, HindsightBackgroundItem & { body: string }>();
+  const close = new Map<string, HindsightBackgroundItem & { body: string; domainTag: string }>();
   for (const item of items) {
-    const body = clean(item.text, 190);
+    const body = clean(item.text, item.text.length);
     const fp = normalizeBriefFingerprint(body);
     const same = close.get(fp);
     // What the owner said again holds from the last time.
     if (fp && (same ? saidLater(item, same) : close.size < maxItems))
-      close.set(fp, { ...item, body });
+      close.set(fp, { ...item, body, domainTag: domainTagOf(item.domain, isEs) });
   }
   for (const told of options.exclude ?? []) close.delete(told);
   const ordered = [...close.values()].toSorted(
     (a, b) => domainPriority(a.domain) - domainPriority(b.domain),
   );
-  const kept: ((typeof ordered)[number] & { domainTag: string })[] = [];
+  // The room is for memories. What a tag adds must not push one out.
+  let maxChars = Math.max(WHOLE_MEMORY_CHARS, ...ordered.map(({ body }) => body.length));
+  const sizeOf = ({ domainTag, body }: (typeof ordered)[number]) =>
+    Buffer.byteLength(`- (${domainTag}) ${clean(body, maxChars)}\n`);
+  const isOver = () =>
+    ordered.reduce((total, item) => total + sizeOf(item), 0) > (options.wholeBytes ?? maxBytes) + 1;
+  // Only the longest are cut, and no more than it takes.
+  while (maxChars > WHOLE_MEMORY_CHARS && isOver())
+    maxChars = Math.max(WHOLE_MEMORY_CHARS, Math.floor(maxChars * 0.95));
+  const kept: typeof ordered = [];
   const left: typeof ordered = [];
   let bytes = 0;
   for (const item of ordered) {
-    const domainTag = item.domain?.startsWith("relationship:")
-      ? isEs
-        ? "relación"
-        : "relationship"
-      : item.domain?.startsWith("private:")
-        ? isEs
-          ? "recuerdo"
-          : "memory"
-        : item.domain || (isEs ? "recuerdo" : "memory");
-    // The room is for memories. What a tag adds must not push one out.
-    const size = Buffer.byteLength(`- (${domainTag}) ${item.body}`) + (kept.length > 0 ? 1 : 0);
-    if (left.length || bytes + size > maxBytes) {
+    const size = sizeOf(item);
+    if (left.length || bytes + size > maxBytes + 1) {
       left.push(item);
       continue;
     }
     bytes += size;
-    kept.push({ ...item, domainTag });
+    kept.push(item);
   }
   return kept.map((item) => {
-    const { sources, body, domainTag, eventTime = "" } = item;
+    const { sources, domainTag, eventTime = "" } = item;
+    const body = clean(item.body, maxChars);
     const kinds = (isCarried: boolean) => [
       ...new Set(sources?.flatMap((label) => (!!label.isCarried === isCarried ? label.kind : []))),
     ];
@@ -840,17 +847,20 @@ export function formatHindsightMemories(
       read.length && `${isEs ? "según" : "as claimed in"} ${read.join(", ")}`,
       held.length && `${isEs ? "puede venir de" : "may go back to"} ${held.join(", ")}`,
     ];
-    const line = (...more: (string | false)[]) =>
-      `(${[...tags, ...more].filter(Boolean).join("; ")}) ${body}`;
+    const line = (words: string, ...more: (string | false)[]) =>
+      `(${[...tags, ...more].filter(Boolean).join("; ")}) ${words}`;
+    const same = line(clean(item.body, WHOLE_MEMORY_CHARS));
     const said = Date.parse(eventTime);
     const told: AmbientItem = {
       // The same memory, wherever the owner is and whatever fits beside it.
-      key: line(),
-      version: line(),
+      key: same,
+      version: same,
       text: line(
+        body,
         // To the second, because a correction can follow at once.
         !Number.isNaN(said) &&
           new Date(said).toLocaleString("sv-SE", { timeZone: options.timeZone }),
+        body !== item.body && (isEs ? "recortado, sigue" : "cut short, there is more"),
         left.some((later) => saidLater(later, item)) &&
           (isEs
             ? "algo que Bex dijo después no cabía aquí"
@@ -1625,7 +1635,14 @@ export class LiveContextBriefingBuilder {
   async #recall({ nowMs, zone: timeZone, signal, locale, fresh }: Read): Promise<Loaded> {
     const { fixture, recallHindsight, recallRevision, recallGrant } = this.sources;
     const items = (memories: readonly HindsightBackgroundItem[]) =>
-      formatHindsightMemories(memories, { maxItems: 12, maxBytes: Infinity, locale, timeZone });
+      formatHindsightMemories(memories, {
+        maxItems: 12,
+        // What the section has no room for follows on its own.
+        maxBytes: Infinity,
+        wholeBytes: 2_600,
+        locale,
+        timeZone,
+      });
     if (fixture) return found(items(fixture.hindsightStartupMemories));
     if (!recallHindsight) return disabled;
     const revision = recallRevision?.();

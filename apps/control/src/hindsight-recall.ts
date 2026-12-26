@@ -21,6 +21,9 @@ export type Claim = {
   /** What it drew on outside. What it says of them is their claim. */
   sources?: readonly SourceLabel[];
 };
+/** In characters. A call is always told a memory of this length whole, and may be told part of a longer one. */
+export const WHOLE_MEMORY_CHARS = 190;
+
 type Dated = Pick<Claim, "sourceRole" | "eventTime">;
 const saidAt = ({ eventTime = "" }: Dated) => Date.parse(eventTime);
 

@@ -1096,6 +1096,42 @@ test("a correction that ranks low reaches a call, and summaries of a single resu
   await memory.close();
 });
 
+test("a summary stays beside a source that is too long to be told whole", async () => {
+  using source = setup();
+  const { memory, response } = recallFixture(source, []);
+  const chat = "We talked about the garden and the new shelves for a while. ".repeat(20);
+  const correction = "And the flight moved to Thursday.";
+  const long = (id: string, text: string) => ({
+    ...own,
+    claim_id: id,
+    text: envelope(text, { author: "bex", event_time: at(3) }),
+  });
+  response.items = [
+    { ...own, claim_id: "s1", text: "The flight is on Thursday.", source_fact_ids: ["f1"] },
+    long("f1", chat + correction),
+    ...["a", "b", "c"].map((id) => long(id, `Note ${id}. ${chat}`)),
+    long("f2", "I pack a day before"),
+  ];
+  const background = await memory.recallBackground(query);
+  const lines = formatHindsightMemories(background, { maxItems: 8, timeZone: "UTC" });
+  expect(lines[0]!.text).toBe("(memory) The flight is on Thursday.");
+  // It says so where it is cut, and only the long ones are.
+  expect(lines.map(({ text }) => text.includes("; cut short, there is more) "))).toEqual([
+    false,
+    ...Array<boolean>(4).fill(true),
+    false,
+  ]);
+  const bytes = Buffer.byteLength(lines.map(({ text }) => text).join("\n"));
+  expect(bytes).toBeGreaterThan(1_700);
+  expect(bytes).toBeLessThan(2_100);
+
+  // With room for it, a long memory is told to its end. It is the same memory either way.
+  const [alone] = formatHindsightMemories([background[1]!], { timeZone: "UTC" });
+  expect(alone!.text).toBe(`(memory; 2026-03-03 10:00:00) ${chat}${correction}`);
+  expect([alone!.key, alone!.version]).toEqual([lines[1]!.key, lines[1]!.version]);
+  await memory.close();
+});
+
 test("verbatim provenance neither grants access nor consumes an embedded user marker", async () => {
   using source = setup();
   const body = "Synthetic note\nORIGINAL CONTENT\ncorrected";

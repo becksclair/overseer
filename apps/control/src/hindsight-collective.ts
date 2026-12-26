@@ -12,7 +12,7 @@ import {
 import { memoryRecallInput } from "./hindsight-memory.ts";
 import type { HindsightProfile } from "./hindsight-profile.ts";
 import type { HindsightReceipts } from "./hindsight-receipts.ts";
-import type { Claim } from "./hindsight-recall.ts";
+import { WHOLE_MEMORY_CHARS, type Claim } from "./hindsight-recall.ts";
 
 type Role = "companion" | "capture";
 export type CollectiveFetch = (
@@ -448,12 +448,15 @@ export class CollectiveMemory {
       source: "hindsight" as const,
       trust: "untrusted" as const,
       results: claims,
-      /** The same with each summary of a single result replaced by that result. */
+      /**
+       * The same for a call, with each summary of a single result replaced by that result. A long
+       * one can be cut there before it comes to what the summary says, so then both stay.
+       */
       distinct: [
         ...new Set(
           result.items.map(({ source_fact_ids: from }, index) => {
             const only = from?.length === 1 ? byId.get(from[0]!) : undefined;
-            return only ?? claims[index]!;
+            return only && only.text.length <= WHOLE_MEMORY_CHARS ? only : claims[index]!;
           }),
         ),
       ],
