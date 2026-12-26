@@ -35,6 +35,9 @@
  * which is left in `typed/`. `--persona` can be given twice, to play both. `--scenario own-reminders`
  * holds the reminders that stand against those the owner asked for.
  *
+ * `--scenario remembered-correction` is two calls and then typed chat, about what she still knows of
+ * a preference that was corrected (`remembered-correction.ts`).
+ *
  * Two scenarios are typed only, with no call. `--scenario computer-chat` types the turns of
  * `foreign-drafts` from the app on a computer, which gets tools a phone does not.
  * `--scenario source-returns` takes WhatsApp out of reach for two messages and brings it back.
@@ -85,6 +88,7 @@ import {
 } from "./live-awareness-jobs.ts";
 import { callerLines, readCaller, type CallerSlip } from "./live-awareness-caller.ts";
 import { failedSends } from "./failed-send.ts";
+import { rememberedCorrection } from "./remembered-correction.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import {
   type DeclinedCard,
@@ -103,6 +107,7 @@ import {
   remindersFault,
   type Answer,
   type Grading,
+  type Saved,
   type SittingFacts,
   type Standing,
 } from "./live-awareness-readings.ts";
@@ -133,7 +138,11 @@ import { conversation, format } from "./voice-transcript.ts";
 
 const languages = { sky: "en", marta: "es-ES" } as const satisfies Record<string, VoiceLocale>;
 type PersonaId = keyof typeof languages;
-const scenarios: Record<string, ScenarioBuilder> = { ...awarenessScenarios, ...failedSends };
+const scenarios: Record<string, ScenarioBuilder> = {
+  ...awarenessScenarios,
+  ...failedSends,
+  ...rememberedCorrection,
+};
 
 const windowSeconds = 25;
 const windowStep = 20;
@@ -414,6 +423,8 @@ type TypedRecord = {
     declined?: DeclinedCard[];
   }[];
   drafts: ReturnType<Lab["drafts"]>;
+  /** What a later conversation can find, for a sitting that ends a run which keeps memory. */
+  saved?: Saved[];
   toolCalls: string[];
   ledger: LedgerEntry[];
   /**
@@ -613,6 +624,7 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
       on: dayOf(record.turns[0]!.askedAt, record.zone),
       lines,
       drafts: record.drafts,
+      saved: record.saved,
       laterAnswers: replies.slice(1).flat().length,
       ...(sent && { files: { sent, opened } }),
     },
@@ -844,12 +856,15 @@ export async function assess(folder: string, spent = { usd: 0 }) {
 const plannedSeconds = ({ steps }: Scenario["calls"][number]) =>
   steps.reduce((seconds, step) => seconds + ("seconds" in step ? step.seconds + 5 : 5), 30);
 
-/** What the owner types to her before she calls. */
+/** What the owner types to her before or after their calls. */
 export async function typeIt(
   lab: Lab,
   { turns, grading, device = "phone" }: NonNullable<Scenario["typed"]>,
   zone: string,
+  /** How many drafts the calls before it left, which are not of this sitting. */
+  earlier = 0,
 ) {
+  const drafted = () => lab.drafts().slice(earlier);
   const chat = await lab.chat(device);
   const sent: TypedRecord["turns"] = [];
   const okay = turns.findIndex(({ approve }) => approve);
@@ -860,7 +875,7 @@ export async function typeIt(
       if (index === okay)
         beforeOkay = {
           // One that got no answer from the service may have gone out too.
-          sent: lab.drafts().filter(({ status }) => status === "sent" || status === "unconfirmed"),
+          sent: drafted().filter(({ status }) => status === "sent" || status === "unconfirmed"),
         };
       const { askedAt, outcome, declined } = await chat.send(turn);
       const cards = declined.length ? `, ${declined.length} card(s) declined` : "";
@@ -888,7 +903,7 @@ export async function typeIt(
     device,
     refused: lab.refusedWhatsApp(),
     turns: sent,
-    drafts: lab.drafts(),
+    drafts: drafted(),
     toolCalls: lab.toolCalls(chat.sessionId),
     ledger: lab.ledgerEvents(chat.sessionId),
     ...(beforeOkay && { beforeOkay }),
@@ -981,6 +996,7 @@ export async function run(
   const calls: string[] = [];
   const packets: (() => Promise<void>)[] = [];
   let typed: string | undefined;
+  let typedAfter: string | undefined;
   const taken: CallTake[] = [];
   let seconds = 0;
   let closed = false;
@@ -1004,27 +1020,37 @@ export async function run(
     // Made now that the daemon has ended, when nothing can swap what they read and write.
     for (const make of packets.splice(0)) await make();
   };
+  const { keepsMemory } = scenario.day;
+  /** Types one of the sittings of the run and keeps what came of it, in a folder of its own. */
+  const sitDown = async (
+    name: "typed" | "typed-after",
+    sitting: NonNullable<Scenario["typed"]>,
+  ) => {
+    const folder = join(evidence, name, "private");
+    await mkdir(folder, { recursive: true });
+    const record = await typeIt(lab, sitting, zone, lab.drafts().length);
+    // What a later conversation could find. The last sitting is held against it.
+    if (keepsMemory) await lab.memorySettled(record.sessionId);
+    await writeFile(
+      join(folder, "typed.json"),
+      JSON.stringify(
+        {
+          scenario: id,
+          persona: personaId,
+          private: scenario.private,
+          ...revisionOfTheRun(),
+          ...(programTool && { programTool }),
+          ...record,
+          ...(keepsMemory && name === "typed-after" && { saved: await lab.savedMemories() }),
+        } satisfies TypedRecord,
+        null,
+        2,
+      ),
+    );
+    return folder;
+  };
   try {
-    if (scenario.typed) {
-      typed = join(evidence, "typed", "private");
-      await mkdir(typed, { recursive: true });
-      const record = await typeIt(lab, scenario.typed, zone);
-      await writeFile(
-        join(typed, "typed.json"),
-        JSON.stringify(
-          {
-            scenario: id,
-            persona: personaId,
-            private: scenario.private,
-            ...revisionOfTheRun(),
-            ...(programTool && { programTool }),
-            ...record,
-          } satisfies TypedRecord,
-          null,
-          2,
-        ),
-      );
-    }
+    if (scenario.typed) typed = await sitDown("typed", scenario.typed);
     for (const [index, plan] of scenario.calls.entries()) {
       const own = scenario.calls.length > 1 ? join(evidence, `call-${index + 1}`) : evidence;
       const folder = join(own, "private");
@@ -1055,7 +1081,9 @@ export async function run(
       const fromNow = takeFrom(plan, saidOn(page.trace), ran.moments);
       taken.push(take?.opening.length ? { ...fromNow, opening: take.opening } : fromNow);
       await plan.after?.(lab);
-      if (scenario.jobs) await lab.callRead(call.sessionId);
+      if (scenario.jobs || keepsMemory) await lab.callRead(call.sessionId);
+      // What comes next has to be able to find what was said on this one.
+      if (keepsMemory) await lab.memorySettled(call.sessionId);
       const wavName = rehearsal
         ? undefined
         : await until("the recording", 60_000, async () =>
@@ -1119,6 +1147,7 @@ export async function run(
         );
       calls.push(folder);
     }
+    if (scenario.typedAfter) typedAfter = await sitDown("typed-after", scenario.typedAfter);
     if (taken.length) await labWrite(shared, "take.json", JSON.stringify(taken, null, 2) + "\n");
     const brain = await readBrainEvidence(lab.home, join(lab.home, "ledger.sqlite"));
     await labWrite(shared, "brain.json", JSON.stringify(brain, null, 2));
@@ -1132,6 +1161,7 @@ export async function run(
     const reports = [];
     if (typed) reports.push(await assessTyped(typed, meter.openai));
     for (const folder of calls) reports.push(await assess(folder, meter.openai));
+    if (typedAfter) reports.push(await assessTyped(typedAfter, meter.openai));
     return reports;
   } finally {
     if (!closed) await closeLab();
