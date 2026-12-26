@@ -528,14 +528,17 @@ export class AskedByOwner {
     const { asked } = first;
     const open = leftOpen(asked);
     // Whatever a worker looked up, it must not be what only another statement gave, for others to see.
-    const lookedUp = ofPlugin.find(
-      (other) =>
-        riskOf(other) &&
-        open.some(
-          (name) => isSet(args[name]) && isDeepStrictEqual(other.arguments[name], args[name]),
-        ),
-    );
-    const risky = closest.find(riskOf) ?? lookedUp;
+    const shared = ofPlugin
+      .filter(riskOf)
+      .flatMap((other) =>
+        open
+          .filter(
+            (name) => isSet(args[name]) && isDeepStrictEqual(other.arguments[name], args[name]),
+          )
+          .map((name) => ({ other, isTime: ISO_TIME.test(String(args[name])) })),
+      );
+    // Two things can be at the same time. That says nothing of who gets to see them.
+    const risky = closest.find(riskOf) ?? shared.find(({ isTime }) => !isTime)?.other;
     const differs =
       (risky && riskOf(risky)) ??
       (others.length
@@ -546,7 +549,9 @@ export class AskedByOwner {
     return {
       of: [first, ...others],
       ...(differs && { differs }),
-      ...(open.some((name) => typeof args[name] === "object") && { needsCheck: true }),
+      ...((shared.length || open.some((name) => typeof args[name] === "object")) && {
+        needsCheck: true,
+      }),
     };
   }
 

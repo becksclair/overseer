@@ -86,6 +86,8 @@ const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
     "The owner was not asked: this is too long or too deeply nested to show them all of it on a card, and they approve nothing that they cannot read. It can be asked for in a shorter form or in parts.",
   busy: "The owner was not asked: another approval card is already waiting for an answer.",
 };
+const BEING_CHECKED =
+  "Nothing was done, and the owner was not asked: another call for the same thing that they asked for is being checked right now. Look at what became of that one first. If this one is still needed then, it can be tried again.";
 
 /** What a card shows of a call. Not every app can show a message or a long summary. */
 export type ShownCall = Pick<PluginMcpApproval["args"], "message" | "summary">;
@@ -1111,10 +1113,14 @@ export class PluginApprovals {
         : asked?.matchAction({ plugin, server, tool: tool.name, isOneOfSeveral }, toolArgs);
       const actionKey = ({ asked: { arguments: args } }: { asked: StatedAction }) =>
         fingerprint({ request: scope.taskId, plugin, server, tool: tool.name, stated: args });
-      /**
-       * What the owner asked for once is done once in a request, whatever a worker fills in. For each
-       * statement that the call can belong to, this is the first of its times that is still free.
-       */
+      /** What the owner asked for once is done once in a request, whatever a worker fills in. */
+      const claims = (action?.of ?? []).map((one) =>
+        Array.from({ length: one.times }, (_, nth) => ({
+          nth,
+          id: fingerprint({ stated: actionKey(one), nth }),
+        })),
+      );
+      /** For each statement that the call can belong to, the first of its times that is still free. */
       const freeClaims = () => {
         const held = new Set([
           ...this.#beingChecked,
@@ -1122,13 +1128,7 @@ export class PluginApprovals {
             state === "not_run" ? [] : of,
           ),
         ]);
-        return (action?.of ?? []).flatMap((one) => {
-          const claims = Array.from({ length: one.times }, (_, nth) => ({
-            nth,
-            id: fingerprint({ stated: actionKey(one), nth }),
-          }));
-          return claims.find(({ id }) => !held.has(id)) ?? [];
-        });
+        return claims.flatMap((times) => times.find(({ id }) => !held.has(id)) ?? []);
       };
       const withClaims = () => [...freeClaims().map(({ id }) => id), ...matches];
       /** The card tells the owner for whom this person was taken, and nothing else is in doubt. */
@@ -1137,11 +1137,12 @@ export class PluginApprovals {
         outcome: PluginApprovalOutcome,
         card?: Pick<PluginMcpApproval, "approvalId">,
         isAsked?: true,
+        refusal = outcome === "approved" ? "" : refusals[outcome],
       ) => {
         const approved = outcome === "approved";
         // An answer on a card was already recorded synchronously as the owner gave it.
         if (approved && (!card || isAsked)) record("approved", undefined);
-        if (outcome !== "approved") refuse?.(refusals[outcome]);
+        if (!approved) refuse?.(refusal);
         if (decision === "require_approval")
           answered?.({
             outcome,
@@ -1151,8 +1152,8 @@ export class PluginApprovals {
             ...(doubt && { doubt }),
             says: isAsked
               ? `The owner had asked for exactly this ${withMessage ? `message${to ? ` to ${quotedLabel(to)}` : ""}` : "action"} themselves, so they were shown no card.`
-              : outcome !== "approved"
-                ? refusals[outcome]
+              : !approved
+                ? refusal
                 : withMessage
                   ? `The owner was shown a card with this exact message${to ? ` to ${quotedLabel(to)}` : ""} and approved it there.`
                   : "The owner was shown a card for this call and approved it there.",
@@ -1237,6 +1238,10 @@ export class PluginApprovals {
           return settle("busy");
         return settle(valid() || (!signal.aborted && options.goesOn?.()) ? "approved" : "over");
       }
+
+      // A card for this one would not stop the other, and the owner would get both for one request.
+      if (!freeClaims().length && claims.flat().some(({ id }) => this.#beingChecked.has(id)))
+        return settle("busy", undefined, undefined, BEING_CHECKED);
 
       const { threadGeneration } = scope;
       const { plugin: safePlugin, tool: safeTool } = asksFor;

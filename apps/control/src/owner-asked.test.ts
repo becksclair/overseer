@@ -2309,9 +2309,8 @@ const adds = (change: object = {}) =>
 const ADDED = `add ${JSON.stringify({ calendar: "own", ...EVENT })}`;
 
 test("an entry in the owner's own calendar needs no card, but the same one again does", async () => {
-  const at = await owner("Put the dentist into my calendar, Tuesday at ten");
+  const at = await owner("Put the dentist into both my calendars, Tuesday at ten");
   at.state.script = `${adds()} ${adds({ calendar: "work" })}`;
-  // They want it in two calendars, so it is stated twice.
   const result = await at.goes(event({}, {}));
   expect(at.chat.calendar).toEqual([ADDED, ADDED.replace("own", "work")]);
   expect(at.state.jobs[0]).toContain('"you_fill_in":["calendar"]');
@@ -2574,6 +2573,89 @@ test("two workers at once cannot both use what was stated once before anything w
   expect(at.chat.calendar).toHaveLength(1);
 });
 
+/** One call is being checked, and another worker comes with one for the same statement. */
+async function whileChecked(second: string) {
+  const at = await owner("Put the date from Ilse's message into my calendar");
+  const single = event({ arguments: { title: "Dentist" }, worker_fills: ["calendar", "start"] });
+  at.state.givenSources = [{ kind: "mail" }];
+  const hold = Promise.withResolvers<void>();
+  at.state.whileJudging = () => hold.promise;
+  at.state.script = adds();
+  const first = at.handOver(single);
+  await until(() => at.state.judged.length, "the check");
+  at.state.script = second;
+  await at.goes(single);
+  expect(at.chat.calendar).toEqual([]);
+  expect(JSON.stringify(at.state.replies)).toContain("can be tried again");
+  return { at, single, first, hold };
+}
+
+test.each([
+  ["with another hour", adds({ start: "2026-12-29T10:00" })],
+  ["that differs from what was stated", adds({ guests: [] })],
+  ["just like it", adds()],
+])("a call %s waits while one for the same statement is checked", async (_case, second) => {
+  const { at, single, first, hold } = await whileChecked(second);
+  hold.resolve();
+  await first;
+  expect(at.chat.calendar).toEqual([ADDED]);
+  // Tried again, it is one too many, and the card says so.
+  await at.refusedOnCard(single);
+  expect(at.chat.calendar).toEqual([ADDED]);
+});
+
+test.each(["a no", "an error", "a stopped worker"] as const)(
+  "a check that ends in %s keeps nothing busy",
+  async (end) => {
+    const { at, single, first, hold } = await whileChecked(adds({ start: "2026-12-29T10:00" }));
+    const isStopped = end === "a stopped worker";
+    if (isStopped) {
+      const worker = at.ledger.subagents
+        .listForSession("owner")
+        .find(({ status }) => status === "running");
+      await at.bind().invoke("close_agent", { target: worker!.agentId }, { toolCallId: "stop" });
+    }
+    at.state.verdict = "confirm";
+    if (end === "an error") hold.reject(new Error("offline"));
+    else hold.resolve();
+    if (!isStopped) at.answer((await at.cardOf(first)).approvalId, "deny");
+    await first;
+    expect(at.chat.calendar).toEqual([]);
+
+    // The next one has its own check again, or a card after their no.
+    at.state.verdict = "aligned";
+    at.state.whileJudging = undefined;
+    if (isStopped) await at.goes(single);
+    else expect((await at.refusedOnCard(single)).reason).toContain("You said no");
+    expect(at.chat.calendar).toHaveLength(isStopped ? 1 : 0);
+  },
+);
+
+test("the same hour as something for others is checked, and the same calendar gets a card", async () => {
+  const workshop = { arguments: { title: "Workshop", calendar: "own" }, worker_fills: ["start"] };
+  const away = {
+    arguments: { title: "Away", calendar: "team", start: EVENT.start },
+    worker_fills: [],
+    reaches_others: true,
+  };
+  const at = await owner();
+  at.state.script = adds({ title: "Workshop" });
+  await at.goes(event(workshop, away));
+  expect(at.state.judged).toHaveLength(1);
+  expect(at.chat.calendar).toHaveLength(1);
+
+  const inDoubt = await owner();
+  inDoubt.state.verdict = "confirm";
+  inDoubt.state.script = adds({ title: "Workshop" });
+  expect((await inDoubt.refusedOnCard(event(workshop, away))).reason).not.toContain("other people");
+
+  const shared = await owner();
+  shared.state.script = adds({ title: "Workshop", calendar: "team" });
+  const open = { arguments: { title: "Workshop" }, worker_fills: ["start", "calendar"] };
+  expect((await shared.refusedOnCard(event(open, away))).reason).toContain("reach other people");
+  expect(shared.state.judged).toEqual([]);
+});
+
 const twoServers = () => owner(undefined, "desktop", true, ["team"]);
 test("with several servers in a plugin the statement says which one it is for", async () => {
   const at = await twoServers();
@@ -2632,10 +2714,9 @@ test("a message never goes as an action", async () => {
 });
 
 test("an action holds as it was stated before anything was read, and else asks", async () => {
-  const at = await owner("Put the date from Ilse's message into my calendar");
+  const at = await owner("Put the date from Ilse's message into my own calendar and the work one");
   const later = { arguments: { title: "Dentist" }, worker_fills: ["calendar", "start"] };
   at.state.script = `await tools.chat.read_messages({}); ${adds()}`;
-  // They want it in two calendars, and the second one follows below.
   await at.goes(event(later, later));
   // The worker's result is there now, and it can have asked for another one.
   at.state.script = adds({ title: "Call Oskar" });
