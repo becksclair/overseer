@@ -3316,8 +3316,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     connection.offerRevision = (connection.offerRevision ?? 0) + 1;
   };
   /**
-   * Calls that ended while it was still open whether their last words belong in the conversation,
-   * each with the leg that was up. Some words are recorded only then, when another call can be up.
+   * Words that are not saved yet, each with the leg they were said on: it is open whether those that
+   * a call ended with belong in the conversation, or they are still checked for the passphrase of the
+   * phone line. Some are recorded only when another call can be up.
    */
   const lastWords = new Map<string, Map<Promise<void>, string>>();
   const awaitLastWords = (sessionId: string, leg: string, settled: Promise<void>) => {
@@ -3329,6 +3330,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
     outstanding.set(done, leg);
     lastWords.set(sessionId, outstanding);
+  };
+  /** Until nothing is open. Words that were just found to belong there can still be checked then. */
+  const allSaved = async (sessionId: string) => {
+    for (let words; (words = lastWords.get(sessionId));) await Promise.all(words.keys());
   };
   /** The call a session is on, for as long as its turns can change or more can follow. */
   const openCall = (sessionId: string): OpenCall | undefined => {
@@ -8247,9 +8252,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               return intent;
             };
             // What she said as the calls before dropped may be about to join the history this one gets.
-            const words = analysisSwap ? undefined : lastWords.get(sessionId);
-            if (words)
-              await Promise.race([Promise.all(words.keys()), Bun.sleep(LAST_WORDS_WAIT_MS)]);
+            if (!analysisSwap && lastWords.has(sessionId))
+              await Promise.race([allSaved(sessionId), Bun.sleep(LAST_WORDS_WAIT_MS)]);
             const previous = creatingOpenAiCalls.get(sessionId);
             if (
               (previous?.owner.voiceCallId &&
@@ -13718,6 +13722,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.onError?.(error);
     });
     phoneTurnQueues.set(turn.voiceSessionId, tracked);
+    awaitLastWords(turn.voiceSessionId, turn.providerSessionId, tracked);
     return next;
   };
 
@@ -14753,10 +14758,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       for (const sessionId of quietLanes.keys()) closeQuietLane(sessionId);
       const settling = options.openAiRealtime?.closeAll();
       if (settling || lastWords.size || goodbyes.size) {
-        const earlier = [...lastWords.values()].map((words) => Promise.all(words.keys()));
         options.onStopDelayed?.(STOP_LAST_WORDS_WAIT_MS);
-        const words = Promise.all([settling, ...earlier, Promise.allSettled(goodbyes)]);
-        await Promise.race([words, Bun.sleep(STOP_LAST_WORDS_WAIT_MS)]);
+        const words = async () => {
+          await Promise.all([settling, Promise.allSettled(goodbyes)]);
+          await Promise.all([...lastWords.keys()].map(allSaved));
+        };
+        await Promise.race([words(), Bun.sleep(STOP_LAST_WORDS_WAIT_MS)]);
       }
       // Until here a call can still see something, and what it leaves undecided stays recorded.
       options.openAiRealtime?.setMemoryObserver?.(undefined);

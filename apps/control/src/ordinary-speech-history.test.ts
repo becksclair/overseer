@@ -1,6 +1,7 @@
-import { describe, expect, jest, onTestFinished, test } from "bun:test";
+import { describe, expect, jest, onTestFinished, spyOn, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { readBtwContextSnapshot } from "./btw-mode.ts";
+import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { ControlSocket } from "./phone-runtime-fixture.ts";
 import { conversation } from "./spoken-conversation-fixture.ts";
 
@@ -311,6 +312,97 @@ test.each(["and the line hangs up", "and no hang-up follows"])(
   },
 );
 
+/** Until the function it returns is called, it is open whether words hold the passphrase. */
+const holdCheck = () => {
+  const checked = Promise.withResolvers<void>();
+  let isAsked = false;
+  const check = spyOn(PhoneLinePassphraseStore.prototype, "scrubPassphrase");
+  check.mockImplementation(async (text) => {
+    isAsked = true;
+    await checked.promise;
+    return text;
+  });
+  onTestFinished(() => {
+    checked.resolve();
+    check.mockRestore();
+  });
+  return { finish: () => checked.resolve(), isAsked: () => isAsked };
+};
+const inbound = { sessionChannel: "phone_call", callDirection: "inbound" } as const;
+/** What anybody said, as the ledger has it. */
+const saidIn = ({ ledger, ids }: Awaited<ReturnType<typeof conversation>>) =>
+  ledger
+    .replay(ids().voiceSessionId, 0)
+    .events.flatMap((event) =>
+      event.type === "UserTurnFinal" ? [[event.payload.text, event.ingestionPolicy]] : [],
+    );
+
+test.each(["she hangs up", "the line hangs up"])(
+  "an app call does not start before the last words of a phone call are saved, when %s",
+  async (ending) => {
+    using timers = stoppedClock();
+    const check = holdCheck();
+    const talk = await conversation({ judgeScreen: async () => "ordinary" });
+    const { call, say, runtime, ids, close } = talk;
+    const { voiceSessionId: sessionId } = ids();
+    try {
+      expect((await timers.through(call("POST", inbound))).ok).toBe(true);
+      say("input", "The code is on the blue card.", 100);
+      await timers.until(check.isAsked);
+      const ended = runtime.invokePhoneCallTool({
+        ...ids(),
+        sessionId,
+        name: "end_phone_call",
+        arguments: { reason: "Goodbye" },
+      });
+      if (ending === "she hangs up") await timers.through(ended);
+      else expect((await timers.through(call("DELETE"))).ok).toBe(true);
+      expect((await timers.over(call("POST"))).ok).toBe(false);
+
+      check.finish();
+      await timers.until(() => runtime.openCall(sessionId)?.isSettled !== false);
+      expect(saidIn(talk)).toEqual([["The code is on the blue card.", "exclude"]]);
+      expect((await timers.through(call("POST"))).ok).toBe(true);
+    } finally {
+      check.finish();
+      await close();
+    }
+  },
+);
+
+test("an app call that waits for last words goes on once they are judged, checked and saved", async () => {
+  using timers = stoppedClock();
+  const check = holdCheck();
+  const verdict = Promise.withResolvers<"ordinary">();
+  let isJudged = false;
+  const talk = await conversation({
+    judgeScreen: () => ((isJudged = true), verdict.promise),
+    mayUseComputer: true,
+  });
+  const { call, say, end, close } = talk;
+  try {
+    expect((await timers.through(call("POST", inbound))).ok).toBe(true);
+    say("input", "The code is on the blue card.", 100);
+    await timers.until(() => isJudged);
+    end();
+    const sleep = spyOn(Bun, "sleep");
+    onTestFinished(() => sleep.mockRestore());
+    const next = call("POST");
+    // It has reached the daemon once that waits, for a second at most.
+    await timers.until(() => sleep.mock.calls.some(([ms]) => ms === 1_000));
+    verdict.resolve("ordinary");
+    await timers.until(check.isAsked);
+    await timers.pass(5);
+    check.finish();
+    expect((await timers.through(next)).ok).toBe(true);
+    expect(saidIn(talk)).toEqual([["The code is on the blue card.", "exclude"]]);
+  } finally {
+    verdict.resolve("ordinary");
+    check.finish();
+    await close();
+  }
+});
+
 test("a phone call whose line died without a hang-up is over once its last words are settled", async () => {
   using timers = stoppedClock();
   const lastWords = Promise.withResolvers<void>();
@@ -379,6 +471,35 @@ describe("a daemon that stops while words are still open", () => {
       verdict.resolve("ordinary");
       await stopped;
       expect(kept()).toEqual(["Is the fair on?"]);
+    },
+  );
+
+  test.each([{ mayUseComputer: false }, { mayUseComputer: true }])(
+    "saves what was said on the phone once it was checked for the passphrase (%p)",
+    async ({ mayUseComputer }) => {
+      using timers = stoppedClock();
+      const check = holdCheck();
+      const verdict = Promise.withResolvers<"ordinary">();
+      let isJudged = false;
+      const talk = await conversation({
+        judgeScreen: () => ((isJudged = true), verdict.promise),
+        mayUseComputer,
+      });
+      onTestFinished(() => talk.ledger.close());
+      expect((await timers.through(talk.call("POST", inbound))).ok).toBe(true);
+      talk.say("input", "Is the fair on?", 100);
+      // With Computer Use, words are checked only once they are judged, which is after the stop here.
+      await timers.until(() => (mayUseComputer ? isJudged : check.isAsked()));
+      let isDone = false;
+      const stopped = talk.runtime.close().then(() => (isDone = true));
+      await timers.pass(5);
+      verdict.resolve("ordinary");
+      await timers.until(check.isAsked);
+      await timers.pass(5);
+      expect(isDone).toBe(false);
+      check.finish();
+      await stopped;
+      expect(saidIn(talk)).toEqual([["Is the fair on?", "exclude"]]);
     },
   );
 
