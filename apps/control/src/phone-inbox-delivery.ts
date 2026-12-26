@@ -139,6 +139,13 @@ export class PhoneInboxDelivery {
     return pending;
   }
 
+  /** Whether any device has reported that it posted the notification of this item. */
+  wasPosted(item: PhoneInboxItem): boolean {
+    return !!this.options.database
+      .query("SELECT 1 FROM phone_inbox_notifications WHERE entry_key = ? LIMIT 1")
+      .get(itemKey(item));
+  }
+
   /** Records the notifications this device reports as posted. Returns how many were new. */
   acknowledge(deviceId: string, keys: readonly string[], now = new Date()): number {
     const known = this.#posted(deviceId);

@@ -2287,6 +2287,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       phonesToWake().flatMap(({ deviceId, onlyCards }) => (onlyCards ? [] : deviceId)),
     callsUp: () => options.callsUp?.() ?? [],
     onChange: () => inboxDelivery.wake(),
+    wasShown: (item) => inboxDelivery.wasPosted(item),
     onError: options.onError,
     ...options.cardAlertTiming,
   });

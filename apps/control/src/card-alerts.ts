@@ -90,6 +90,8 @@ export class CardAlerts {
       callsUp: () => readonly string[];
       /** Who gets an alert has changed. */
       onChange: () => void;
+      /** Whether any device has reported that it showed the notification of this item. */
+      wasShown: (item: PhoneInboxItem) => boolean;
       onError?: ((error: unknown) => void) | undefined;
     } & CardAlertTiming,
   ) {}
@@ -193,12 +195,19 @@ export class CardAlerts {
     this.#asked.set(recipient, { at: now, showsCards });
     if (idleMs !== undefined)
       this.#used.set(recipient, Math.max(this.#used.get(recipient) ?? 0, now - idleMs));
+    const isInUse = this.#inUse().includes(recipient);
+    let items: readonly PhoneInboxItem[] | undefined;
+    /** A phone that is off, or an iPad that sleeps, shows nothing of what it was given. */
+    const isUnshown = ({ dedupeKey }: Alert) => {
+      const item = (items ??= this.#items()).find((found) => found.dedupeKey === dedupeKey);
+      return item?.state === "unread" && !this.options.wasShown(item);
+    };
     for (const alert of this.#alerts.values()) {
       const { on, told, timer } = alert;
-      // The only apps that show it do not run any more.
-      const isLeft = on.size > 0 && !timer && !this.#isUp(alert);
-      if ((alert.isForAnyone || isLeft) && !told.has(recipient) && this.#mayAlert(recipient, alert))
-        this.#add(alert, [recipient]);
+      if (told.has(recipient) || !this.#mayAlert(recipient, alert)) continue;
+      // Every device had its time, and the only apps that show it do not run any more.
+      const isLeft = on.size > 0 && !timer && (!this.#isUp(alert) || (isInUse && isUnshown(alert)));
+      if (alert.isForAnyone || isLeft) this.#add(alert, [recipient]);
     }
   }
 
@@ -271,7 +280,7 @@ export class CardAlerts {
       this.#save(alert, () => (alert.isForAnyone = true));
   }
 
-  /** Whether a device still shows it. */
+  /** Whether a device may still show it. A phone does without its app, if it got the push. */
   #isUp = ({ on }: Alert) =>
     [...on].some((recipient) => !isDesktop(recipient) || this.#runs(recipient));
 

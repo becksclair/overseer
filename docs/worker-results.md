@@ -169,8 +169,8 @@ alerts them. The judge also says whether the result asks the owner something. It
 job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in
 the phone inbox. `CardAlerts` brings it to the device they are at, as it does with a card: the Mac
 or iPad in use at once, and the companion phone if the item is still unread 20 seconds later, or if
-they are at no other device. If no phone can be woken, the first device that asks for its alerts gets
-it. After a restart of the daemon what is unread goes to the phone at once, and a device that already
+they are at no other device. If no device has confirmed the notification by then, the next one that
+they use gets it as well. If no phone can be woken, the first device that asks for its alerts gets it. After a restart of the daemon what is unread goes to the phone at once, and a device that already
 shows it keeps it. "Delivered" is recorded for
 each device, and only when it confirms that it posted the notification. If the judge fails, the owner is alerted.
 

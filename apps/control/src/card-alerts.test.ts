@@ -36,6 +36,8 @@ function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
   }
   const open = new Map<string, ConversationCard>();
   const state = { withheld: false, older: false, calls: [] as string[] };
+  /** Whether a device has reported that it showed what is there. */
+  let hasShown = false;
   const alerts = new CardAlerts({
     ledger,
     read: (sessionId) => [...open.values()].filter((card) => card.sessionId === sessionId),
@@ -45,6 +47,7 @@ function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
     resultPhones: () => phones.filter((phone) => phone !== "work-phone"),
     callsUp: () => state.calls,
     onChange: () => {},
+    wasShown: () => hasShown,
     onError(error) {
       throw error;
     },
@@ -59,6 +62,7 @@ function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
     alerts,
     state,
     phones,
+    shows: () => void (hasShown = true),
     items,
     showCards,
     raise(sessionId = "mac", more: Partial<ConversationCard> = {}) {
@@ -260,6 +264,61 @@ describe("a card alerts", () => {
     expect(on()).toEqual([MAC]);
     await Bun.sleep(20 * SECOND);
     showCards("tablet");
+    expect(on()).toEqual([MAC, "tablet"]);
+  });
+});
+
+describe("what the phone never showed, because it is off,", () => {
+  for (const what of ["card", "result"] as const) {
+    const start = async (given?: Parameters<typeof setup>[0]) => {
+      const all = setup(given);
+      all.showCards(MAC, 90 * SECOND);
+      if (what === "card") all.raise();
+      else all.finish();
+      await Bun.sleep(5 * 60 * SECOND);
+      return all;
+    };
+
+    test(`alerts them at the Mac once they are back, for a ${what}`, async () => {
+      const { showCards, on, read, settle } = await start();
+      expect(on()).toEqual(["phone"]);
+      showCards(MAC, 5 * 60 * SECOND);
+      expect(on()).toEqual(["phone"]);
+      showCards(MAC, 2 * SECOND);
+      expect(on()).toEqual([MAC, "phone"]);
+      if (what === "card") settle();
+      else read();
+      expect(on()).toEqual([]);
+    });
+
+    test(`alerts nobody else if the phone did show it, for a ${what}`, async () => {
+      const { showCards, on, shows } = await start();
+      shows();
+      showCards(MAC, 2 * SECOND);
+      expect(on()).toEqual(["phone"]);
+    });
+  }
+
+  test("waits until the phone had its time", async () => {
+    const { finish, showCards, on } = setup();
+    showCards(MAC, 90 * SECOND);
+    finish();
+    await Bun.sleep(19 * SECOND);
+    showCards(MAC, 0);
+    expect(on()).toEqual(["phone"]);
+    await Bun.sleep(2 * SECOND);
+    showCards(MAC, 0);
+    expect(on()).toEqual([MAC, "phone"]);
+  });
+
+  test("or an iPad that went to sleep, if no phone can be woken", async () => {
+    const { finish, alerts, showCards, on } = setup({ phones: [] });
+    showCards("tablet");
+    alerts.attention({}, "tablet", { here: true, cards: [] });
+    finish();
+    expect(on()).toEqual(["tablet"]);
+    await Bun.sleep(5 * 60 * SECOND);
+    showCards(MAC, 0);
     expect(on()).toEqual([MAC, "tablet"]);
   });
 });

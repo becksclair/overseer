@@ -1169,6 +1169,21 @@ describe("the result of a job alerts the owner", () => {
     expect(await onMac(work, 90)).toEqual([]);
   });
 
+  for (const isOn of [true, false])
+    test(`on the Mac once they are back there, ${isOn ? "but not if" : "if"} the phone ${isOn ? "showed" : "never showed"} it`, async () => {
+      const { work, phone, call } = await finished("mac", 90, 60);
+      const current = await phone();
+      expect(current).toHaveLength(1);
+      if (isOn)
+        await call("phone", "/v1/android/devices/self/inbox-notifications/ack", "POST", {
+          keys: current,
+        });
+      if (!isOn) return until(async () => Bun.deepEquals(await onMac(work, 1), current));
+      // The phone had its time by then.
+      await Bun.sleep(100);
+      expect(await onMac(work, 1)).toEqual([]);
+    });
+
   test("on the phone after a restart, and the Mac keeps what it shows", async () => {
     const { work, phone, call } = await finished("mac", 1);
     const current = await onMac(work, 1);
