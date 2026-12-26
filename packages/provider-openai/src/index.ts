@@ -305,7 +305,10 @@ export type FunctionCall = {
    * established that they are about anything else. Whoever reads them has to know that.
    */
   afterHiddenQuestion?: true;
-  /** It is established that they name nothing, and answer nothing that she has asked since. */
+  /**
+   * It is established that they name nothing, and answer nothing that she has asked since, or they were
+   * rather taken for talk. So they are no answer to a question that the work waits on.
+   */
   isUnclear?: true;
 };
 
@@ -878,8 +881,8 @@ type DialogueTurn = {
   /** The judge heard that these words do not ask how things stand with what was asked for. */
   asksNoState?: true;
   /**
-   * The judge took these words to need no work, but was not sure, and they are not known to be about
-   * anything she can answer herself. If she hands them over, they are work.
+   * The judge took these words to need no work, but work was a real second choice, and they are not
+   * known to be about anything she can answer herself. If she hands them over, they are work.
    */
   mayBeWork?: boolean;
   /** The judge heard a request for a message to go out, asked only while something stops that. */
@@ -1492,8 +1495,13 @@ const pickGreeting = (styles: readonly string[], random = Math.random) =>
 
 /** A verdict below this confidence switches the register only when the one before agreed. */
 const REGISTER_CONFIDENCE = 0.75;
-/** So sure the judge has to be that words need no work, to outweigh that she handed them over. */
-const NO_WORK_CONFIDENCE = 0.75;
+/**
+ * Words taken for talk may be work if the judge gave these choices so much together. In the recorded
+ * calls it gave 0.21 or more to nearly every request that it took for talk, and 0.13 or less to nearly
+ * all real talk.
+ */
+const MAY_BE_WORK = 0.17;
+const WORK_CHOICES = ["steer", "delegate", "other_work", "episode_detail", "standing_instructions"];
 /** Below this, a verdict neither switches nor counts towards two agreeing in a row. */
 const REGISTER_AGREE_CONFIDENCE = 0.6;
 const codeHold = (call: ActiveCall) => (call.codeChecks ? Infinity : (call.codeHoldUntil ?? 0));
@@ -1520,6 +1528,12 @@ const afterHiddenQuestion = (
         ...(turn.about?.isSure && { isUnclear: true }),
       }
     : {};
+/** Words that were rather taken for talk are no answer to a question that the work waits on. */
+const unclearAddition = (
+  { mayBeWork }: DialogueTurn,
+  name: FunctionCall["name"],
+): Pick<FunctionCall, "isUnclear"> =>
+  name === "steer_operator" && mayBeWork ? { isUnclear: true } : {};
 /** For the record of a turn, which has it whatever the words are about. */
 const recordedAfterHidden = (turn: DialogueTurn): Partial<LiveTurn> => {
   const hidden = hiddenReply(turn);
@@ -5396,6 +5410,18 @@ export class OpenAiLiveGateway {
           return;
         }
         if (call.claimed.has(turn)) return unlessNews(() => this.fold(call, delegationId));
+        // It can be for the words before these, which could have been work as well.
+        const isForEither =
+          turn.mayBeWork &&
+          call.dialogue.some(
+            (entry) =>
+              entry !== turn &&
+              entry.mayBeWork &&
+              !call.claimed.has(entry) &&
+              entry.finishedAt !== undefined &&
+              delegatedAt - entry.finishedAt <= recencyWindowMs,
+          );
+        if (isForEither) return this.tell(call, delegationId, this.answerYourself(call, turn));
         if (
           request?.turn !== turn ||
           turn.finishedAt === undefined ||
@@ -5606,12 +5632,16 @@ export class OpenAiLiveGateway {
     turn.mayBeWork =
       intent === "none" &&
       answer?.choice === "none" &&
-      answer.confidence < NO_WORK_CONFIDENCE &&
-      // These have an answer of their own, or a question to ask first.
+      WORK_CHOICES.reduce((sum, name) => sum + (answer!.probabilities[name] ?? 0), 0) >=
+        MAY_BE_WORK &&
+      // These have an answer of their own, or a question to ask first. With the camera on, the judge
+      // calls it no work to be asked about what she sees. What a caller says is not routed by this.
       !turn.desktopSpeech &&
+      !turn.camera &&
+      !this.isExternalPhone(call) &&
       !turn.knownPlans &&
       !turn.offeredScreen &&
-      (!input.onAsksNoState || !!turn.asksNoState);
+      (!input.onAsksNoState || answer.asksState?.choice === "no");
     if (intent === "desktop_comment" && answer?.choice === "acknowledge")
       turn.acknowledgement = true;
     // Claiming the turn as a simple command retires every other handoff for these words.
@@ -8224,6 +8254,7 @@ export class OpenAiLiveGateway {
       ...(instruction !== undefined ? { instruction } : {}),
       ...target,
       ...(source && afterHiddenQuestion(source)),
+      ...(source && unclearAddition(source, name)),
     };
     const sink = source && this.causal.get(source)?.sink;
     sink?.({ type: "request", request });

@@ -699,7 +699,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     answerRefused:
       "Her answer did not get through. Tell her so in a few words and ask the question again.",
     answerUnclear:
-      "The running work still waits for her answer to its question. Her words can also be the answer to something else you said to her before, so nobody can tell which of the two she meant, and they were not passed on. Ask her the work's question again.",
+      "The running work still waits for her answer to its question. Her words were not passed on: they can be that answer, be about something else you said, ask you for something else, or be no answer yet. Nothing was started for them, and nothing else can start before it has its answer. Go by what she meant, and if that may have been the question, ask it again.",
     retrying:
       "The first try at this did not finish, so it is being tried again. There is no result yet. Say so only if she asks how it is going.",
     finishing:
