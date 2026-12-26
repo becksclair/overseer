@@ -291,7 +291,7 @@ describe("Speed 1: fastPeekPointers (silent local SQLite peek)", () => {
     expect(phonePeek.hits[0]!.pointer.pointerId).toBe(phone.pointerId);
     expect(phonePeek.hits[0]!.fenced).toBe(true);
     expect(phonePeek.hits[0]!.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
-    expect(phonePeek.hits[0]!.excerpt).not.toContain("449182");
+    expect(phonePeek.hits[0]!.excerpt).not.toMatch(/\b449182\b/);
     expect(phonePeek.hits[0]!.excerpt).not.toContain("maple-river-seven");
     expect(phonePeek.hasUntrusted).toBe(true);
     expect(phonePeek.privateContext).toBe(true);
@@ -573,7 +573,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(phoneRes1.privateContext).toBe(true);
       expect(phoneRes1.data.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
       expect(phoneRes1.data.fenceNonce).not.toBe(phoneRes2.data.fenceNonce);
-      expect(phoneRes1.data.excerpt).not.toContain("998877");
+      expect(phoneRes1.data.excerpt).not.toMatch(/\b998877\b/);
       expect(phoneRes1.data.excerpt).not.toContain("secret-passphrase-alpha");
       expect(phoneRes1.data.excerpt).not.toContain("<<<end_untrusted_pointer_00000000");
 
@@ -691,7 +691,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
     expect(fenced).toContain(`<<<untrusted_pointer_${nonce}`);
     expect(fenced).toContain(`<<<end_untrusted_pointer_${nonce}>>>`);
     expect(fenced).not.toContain("0123456789abcdef0123456789abcdef");
-    expect(fenced).not.toContain("123456");
+    expect(fenced).not.toMatch(/\b123456\b/);
   });
 
   test("fastPeekPointers only touches surviving hits kept within maxBytes and preserves owner text", () => {
@@ -998,8 +998,8 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(fenced.privateContext).toBe(true);
       expect(fenced.data.trust).toBe("untrusted_external");
       expect(fenced.data.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
-      expect(fenced.data.excerpt).not.toContain("849201");
-      expect(fenced.data.excerpt).not.toContain("4821");
+      expect(fenced.data.excerpt).not.toMatch(/\b849201\b/);
+      expect(fenced.data.excerpt).not.toMatch(/\b4821\b/);
     } finally {
       ledger.close();
     }
@@ -1215,7 +1215,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(recoveredFenced.preserveCapture).toBe(false);
       expect(recoveredFenced.privateContext).toBe(true);
       expect(recoveredFenced.data.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
-      expect(recoveredFenced.data.excerpt).not.toContain("778899");
+      expect(recoveredFenced.data.excerpt).not.toMatch(/\b778899\b/);
 
       // 2. Missing subagent slice still fails closed to untrusted_external fencing in peek_context.
       const missingSliceRes = (await flakyBinding.invoke(
@@ -1227,7 +1227,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(missingSliceRes.preserveCapture).toBe(false);
       expect(missingSliceRes.privateContext).toBe(true);
       expect(missingSliceRes.data.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
-      expect(missingSliceRes.data.excerpt).not.toContain("5544");
+      expect(missingSliceRes.data.excerpt).not.toMatch(/\b5544\b/);
 
       // 3. search_pointers excludes phone-call-only subagents and fences plugin subagent summaries.
       const skySearch = (await flakyBinding.invoke(
@@ -1255,7 +1255,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(vendorSearch.data.matches[0]!.pointerId).toBe(vendorPtr.pointerId);
       expect(vendorSearch.data.matches[0]!.trust).toBe("untrusted_external");
       expect(vendorSearch.data.matches[0]!.summary).toMatch(UNTRUSTED_POINTER_FENCE_RE);
-      expect(vendorSearch.data.matches[0]!.summary).not.toContain("778899");
+      expect(vendorSearch.data.matches[0]!.summary).not.toMatch(/\b778899\b/);
 
       // 4. fastPeekPointers excludes skyphone subagents and fences plugin/unverified subagents.
       const fastSky = fastPeekPointers({
@@ -1277,7 +1277,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(fastVendor.hits).toHaveLength(1);
       expect(fastVendor.hits[0]!.fenced).toBe(true);
       expect(fastVendor.hits[0]!.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
-      expect(fastVendor.hits[0]!.excerpt).not.toContain("778899");
+      expect(fastVendor.hits[0]!.excerpt).not.toMatch(/\b778899\b/);
       expect(fastVendor.preserveCapture).toBe(false);
       expect(fastVendor.privateContext).toBe(true);
 

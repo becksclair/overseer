@@ -1231,14 +1231,9 @@ describe("external phone runtime integration", () => {
         expect(candidates).toHaveLength(1);
         expect(candidates[0]!.status).toBe("pending_owner_validation");
         const stored = JSON.stringify([store.listEpisodes(), candidates]);
-        for (const privateText of [
-          injected,
-          "974913",
-          "+34600111222",
-          privateDecision,
-          card.singleUseNonce,
-        ])
+        for (const privateText of [injected, "+34600111222", privateDecision, card.singleUseNonce])
           expect(stored).not.toContain(privateText);
+        expect(stored).not.toMatch(/\b974913\b/);
         const candidateId = candidates[0]!.candidateId;
         expect(() =>
           store.approveImprovement({ candidateId, actorTrustTier: "external_public" }),

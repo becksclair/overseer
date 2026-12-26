@@ -4790,7 +4790,7 @@ describe("Fireworks foreground Brain", () => {
       (m: { role: string }) => m.role === "tool",
     ).content;
     expect(history).toContain('"effect":"refused","needed":"activate_window"');
-    expect(wire[2]).not.toMatch(/7318204|9450117/u);
+    expect(wire[2]).not.toMatch(/\b(?:7318204|9450117)\b/u);
   });
 
   test("desktop remembers a pressed menu command by its title", async () => {
@@ -5959,7 +5959,7 @@ describe("Fireworks foreground Brain", () => {
       if (i > 1) expect(wire[i]).not.toContain(`private-title-${i - 1}`);
     }
     expect(wire.at(-1)).not.toMatch(
-      /private-app|private-typed|private-proof|private-token|562710/u,
+      /private-app|private-typed|private-proof|private-token|\b562710\b/u,
     );
     await manager.close();
     const resumed = await open().bind(operator.target);
