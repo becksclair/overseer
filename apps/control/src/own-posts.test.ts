@@ -388,7 +388,10 @@ describe("a worker that finishes while the owner is away", () => {
     expect(final.toolChoice).toBe("required");
     expect(JSON.parse(final.text).at(-1).content).toContain('["task-ask-1"]');
     expect(posts()).toEqual(["The bakery opens at nine."]);
-    expect(items()).toHaveLength(1);
+    expect(items()).toHaveLength(2);
+    expect(items()).toContainEqual(
+      expect.objectContaining({ priority: "normal", state: "unread" }),
+    );
   });
 
   test("an owner interruption stops the final request and gets the next turn", async () => {
@@ -459,13 +462,20 @@ describe("a worker that finishes while the owner is away", () => {
     expect(items()).toMatchObject([{ priority: "normal", state: "unread" }]);
   });
 
-  test("is over if she knows that the owner has heard it", async () => {
+  test("keeps the result unread without an alert if she thinks the owner has heard it", async () => {
     const { work, finish, leaves, posts, items, open } = await asked();
     await leaves();
     work.follow([(request) => ["write_to_owner", { already_known: given(request) }]]);
     finish();
     await until(() => open().length === 0);
-    expect([posts(), items()]).toEqual([[], []]);
+    expect(posts()).toEqual([]);
+    expect(items()).toMatchObject([
+      {
+        priority: "normal",
+        state: "unread",
+        summary: expect.stringMatching(/messenger.*\n\nDone$/su),
+      },
+    ]);
   });
 
   test("does not wait for another part of the job that waits on a card", async () => {

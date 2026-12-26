@@ -462,8 +462,8 @@ export class OwnPosts {
       }
       const works = covers.map((id) => open.get(id)!);
       if (message) alert = this.options.post(turn.sessionId, message, sources, works);
-      for (const id of [...covers, ...known]) open.get(id)!.settle("told");
-      for (const id of quiet) open.get(id)!.settle("inbox");
+      for (const id of covers) open.get(id)!.settle("told");
+      for (const id of [...known, ...quiet]) open.get(id)!.settle("inbox");
     });
     if (refusal) return { written: false, ...refusal, open: openIn(turn) };
     for (const id of named) this.#drop(turn, open.get(id)!);

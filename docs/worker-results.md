@@ -313,7 +313,9 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **One turn, no task.** Once the operator is free, she gets everything of that conversation that is
   untold at that moment, so jobs that end close together share a turn. No waiting time decides that.
   Her only tool is `write_to_owner`. She writes a message and names the work it covers, says that the
-  owner knows something already, or leaves it in the inbox. What she writes outside the tool is not shown.
+  owner knows something already, or leaves it in the inbox. If she thinks they already know, the
+  result still stays unread in the inbox without an alert, just as when she decides it needs no
+  message. What she writes outside the tool is not shown.
 - **Who knows the report.** She writes on the work thread, which receives the full reports it may
   read, including references and corrections. Only those reports count as given to that thread.
   When the chat has its own thread, it keeps its own record of which reports it has received.
