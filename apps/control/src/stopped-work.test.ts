@@ -297,6 +297,62 @@ test("a job that is asked for while the stopped one still ends starts by itself 
   expect(all.notes).toEqual(["send_message See you at eight", "post Open"]);
 });
 
+/** A job that waits for a stopped one goes on once that has ended, or after a kill just before. */
+async function goesOnAfterStopped(isKilled: boolean, change?: string) {
+  const all = await owner();
+  const release = all.holdAnswers();
+  const sends = script(["messenger.send_message", "See you at eight"], ...EVERY_KIND);
+  await all.delegate("Tell Nora", spawn("Nora"), sends);
+  all.desk.approve(await all.desk.card());
+  await until(() => all.notes.length > 0);
+  await all.say("cancel_operator_task");
+  await all.delegate("Post that we are open", spawn("Post"), script(["messenger.post", "Open"]));
+  await all.hangUp();
+  const { database } = all.ledger;
+  if (change) database.run(change);
+  if (isKilled) {
+    const saved = database.serialize();
+    // The old daemon gets no further with it.
+    const goOn = all.keepBusy();
+    release();
+    await all.kill(saved);
+    all.follow([spawn("Post"), script(["messenger.post", "Open"])]);
+    goOn();
+  } else release();
+  await until(() => !["queued", "dispatching", "active"].includes(all.jobs()[1]!.state));
+  return all;
+}
+
+describe("a job that still waits for the stopped one", () => {
+  test("begins after a restart with what a job keeps that outlives its call", async () => {
+    const all = await goesOnAfterStopped(true);
+    expect(all.jobs()[1]!.state).toBe("completed");
+    expect(all.notes).toEqual(["send_message See you at eight", "post Open"]);
+  });
+
+  test.each([
+    ["with a restart", true],
+    ["without one", false],
+  ])("fails %s if somebody else had the conversation since, and says why", async (_, isKilled) => {
+    // As if a phone had taken it over after the request, and the desktop had come back since.
+    const all = await goesOnAfterStopped(
+      isKilled,
+      `UPDATE session_events
+      SET envelope_json = json_set(envelope_json, '$.payload.owner', 'android'),
+        event_type = 'SessionOwnerChanged'
+      WHERE sequence = (SELECT max(sequence) FROM session_events)`,
+    );
+    expect(all.jobs()[1]!.state).toBe("failed");
+    expect(all.notes).toEqual(["send_message See you at eight"]);
+    const failed = all.ledger.database
+      .query(
+        "SELECT envelope_json ->> '$.payload.message' AS why FROM session_events WHERE event_type = 'TaskFailed'",
+      )
+      .all();
+    expect(failed).toEqual([{ why: expect.stringContaining("It did not begin.") }]);
+  });
+});
+
 test("a worker that is stopped alone, after its request has ended, begins nothing more", async () => {
   const all = await owner();
   const release = all.holdAnswers();

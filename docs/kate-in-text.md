@@ -52,7 +52,7 @@ If it is unclear, or the judge is not sure enough, nothing is stopped. Only a si
 
 **The operator can refuse a stop.** Then the job goes on, and its helpers go on with it. While the stop is under way they begin nothing. Built.
 
-**A job asked for while the stopped one is still ending waits for it,** and then begins by itself. Built.
+**A job asked for while the stopped one is still ending waits for it,** and then begins by itself. After a restart it gets the tools that a job keeps when it outlives its call, as long as the owner who asked still holds the conversation. If they do not, it fails and says why. Built.
 
 **Coding jobs.** A stop also interrupts the coding jobs that the stopped request started, once the operator has accepted it (`isStoppedWithRequest`). Nothing is deleted: the thread in T3 Code stays, with its branch and what was done so far. The owner is told once that the job was stopped and can be taken up again there. It goes on if it has already ended, if another request started it or has written to it as well, or if the owner has written in its thread themselves. If T3 cannot be reached, the regular sweep of the coding jobs makes up for it, also after a restart. Built.
 
