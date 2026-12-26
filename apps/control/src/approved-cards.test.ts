@@ -147,7 +147,7 @@ test("the same message on a new card is still known to be the same", async () =>
     again,
   );
   await until(() => next.approvals.cards(SESSION, 1)[1]?.state === "done");
-  expect(next.approvals.outcomesSince(SESSION, 1, 0, "call")).toMatchObject([
+  expect(next.approvals.outcomesSince(SESSION, 0, "call")).toMatchObject([
     { approvalId: first, state: "unknown" },
     { approvalId: again, state: "done", earlier: "unknown" },
   ]);
