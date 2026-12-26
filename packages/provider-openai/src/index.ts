@@ -5005,7 +5005,8 @@ export class OpenAiLiveGateway {
       const as = index === groups.length - 1 ? kind : "thinking";
       const wording = (answer: UnheardAnswer) => (about: string) => {
         const note = this.openWording(call, answer)(about);
-        return isLate ? stillOpen(note) : note;
+        const isAsked = answer.request !== undefined && answer.wanted === "surely";
+        return isLate ? stillOpen(note, isAsked) : note;
       };
       for (const answer of this.noteAnswers(call, as, answers, wording)) onNoted(answer, isLate);
     }
@@ -8964,6 +8965,7 @@ export class OpenAiLiveGateway {
           ...(waitsFor && { waitsFor }),
           ...(step && { step: { text: step.text, seconds: secondsSince(step.at) } }),
           ...(isSame && { sameSince: secondsSince(cued.at) }),
+          ...(alsoOpen.length && { isMoreOpen: true }),
         });
     const groups = apart(alsoOpen).map((answers) => ({ answers }));
     this.noteGroups(call, groups, "thinking", noop);

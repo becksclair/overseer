@@ -196,8 +196,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   taskSequenceJoiner: ", luego ",
   busySound:
     "Mientras esperas este resultado, prueba a tararear bajito o a hacer otro sonidito suave de estar pensando, y luego guarda silencio.",
-  stillWorking: ({ seconds, step, waitsFor, sameSince }) =>
-    `Esto empezó hace ${seconds} segundos y todavía no hay resultado. ${waitsFor ? `Está esperando ${waitsFor === "answer" ? "que ella responda a su pregunta" : "que ella apruebe algo que quiere hacer"}. ` : step ? `El último paso, empezado hace ${step.seconds} segundos: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `Esto ya lo recibiste hace ${sameSince} segundos y desde entonces no has recibido nada más nuevo sobre ello. `}Hace un rato que nadie dice nada. Otro sonidito, una palabra sobre cómo va, o cualquier otra cosa: tú decides.`,
+  stillWorking: ({ seconds, step, waitsFor, sameSince, isMoreOpen }) =>
+    `Esto empezó hace ${seconds} segundos y todavía no hay resultado. ${waitsFor ? `Está esperando ${waitsFor === "answer" ? "que ella responda a su pregunta" : "que ella apruebe algo que quiere hacer"}. ` : step ? `El último paso, empezado hace ${step.seconds} segundos: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `Esto ya lo recibiste hace ${sameSince} segundos y desde entonces no has recibido nada más nuevo sobre ello. `}Hace un rato que nadie dice nada. ${isMoreOpen ? "Las notas silenciosas justo anteriores son sobre otra cosa que quizá aún esperan oír, y eso no tiene que esperar a este resultado. Qué sacas de todo esto, si sacas algo, lo decides tú." : "Otro sonidito, una palabra sobre cómo va, o cualquier otra cosa: tú decides."}`,
   registerPrefix: "Guía de tono, sustituyendo cualquier guía de tono anterior:",
   registerLines: {
     flirting:
@@ -415,8 +415,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     leftToHer: (note) =>
       `Esto se te dejó a ti, y por lo que consta en esta llamada aún no te has ocupado: «${note}»`,
     maybeLeftToHer: (note) => `Esto se te dejó a ti. Puede que ya te hayas ocupado: «${note}»`,
-    stillOpen: (note) =>
-      `Esto llegó hace un rato y ya lo has leído. Sigue pendiente y no corre prisa. ${note}`,
+    stillOpen: (note, isAsked) =>
+      `Esto llegó hace un rato y ya lo has leído. Sigue pendiente${isAsked ? "" : " y no corre prisa"}. ${note}`,
     older: (seconds) =>
       `Esto se te dio ${ago("es-ES", seconds)}. Si algo que se te dio después dice otra cosa, vale lo posterior.`,
     severalOpen: (count) =>

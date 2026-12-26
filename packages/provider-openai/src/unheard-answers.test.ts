@@ -1110,6 +1110,27 @@ test("one that stays open is with her again after twelve turns, then after twice
   expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
 });
 
+test.each([
+  ["awaited", "It is still open. "],
+  ["unclear", "It is still open, and nothing hurries it. "],
+] as const)(
+  "an old one that they asked for and that is %s is told as: %s",
+  async (last, wording) => {
+    let now: HeardVerdict = "awaited";
+    const c = await call(() => now);
+    await c.result(TULIPS, 1_000, { request: "What do the tulips cost?" });
+    c.she(1_500, 2_000, "Mm-hm.");
+    await turnEnds();
+    for (let turn = 1; turn <= 15; turn += 1) {
+      if (turn === 15) now = last as HeardVerdict;
+      c.owner(turn * 4_000, turn * 4_000 + 500, "And so on.");
+      await turnEnds();
+    }
+    const late = c.contents("thinking").filter((note) => note.startsWith("This came a while ago"));
+    expect(late).toEqual([expect.stringContaining(wording)]);
+  },
+);
+
 /** They speak so many times, and she reads something at these. Every `each` times she compacts. */
 async function readAt(c: Awaited<ReturnType<typeof call>>, times: number, each = Infinity) {
   const at: number[] = [];
@@ -3649,29 +3670,29 @@ describe("as they are leaving", () => {
   });
 });
 
+/** They ask for something more, and an answer that they were not told is there already. */
+async function waiting(
+  heard: Parameters<typeof call>[0] = () => "awaited",
+  options: Parameters<typeof call>[1] = {},
+) {
+  const c = await call(heard, { classify: async () => "delegate", ...options });
+  await c.result(TULIPS, 1_000);
+  await exchange(c, 2, "And which paper did Teo want?", "I'll find out.");
+  /** What she was given to say since, and what she read right before the last of it. */
+  let seen = c.contents("commentary").length;
+  const next = async (ms: number) => {
+    const notes = c.contents("thinking").length;
+    await Bun.sleep(ms);
+    const cues = c.contents("commentary").slice(seen);
+    seen += cues.length;
+    return { cues, notes: c.contents("thinking").slice(notes) };
+  };
+  return { ...c, next };
+}
+
 describe("while they wait for other work", () => {
   const HUM = "try a little hum";
   const WAIT = "there is no result yet";
-  /** They ask for something more, and an answer that they were not told is there already. */
-  async function waiting(
-    heard: Parameters<typeof call>[0] = () => "awaited",
-    options: Parameters<typeof call>[1] = {},
-  ) {
-    const c = await call(heard, { classify: async () => "delegate", ...options });
-    await c.result(TULIPS, 1_000);
-    await exchange(c, 2, "And which paper did Teo want?", "I'll find out.");
-    /** What she was given to say since, and what she read right before the last of it. */
-    let seen = c.contents("commentary").length;
-    const next = async (ms: number) => {
-      const notes = c.contents("thinking").length;
-      await Bun.sleep(ms);
-      const cues = c.contents("commentary").slice(seen);
-      seen += cues.length;
-      return { cues, notes: c.contents("thinking").slice(notes) };
-    };
-    return { ...c, next };
-  }
-
   test("the answer that they have not heard goes before a sound", async () => {
     const c = await waiting();
     const { cues } = await c.next(12_000);
@@ -3685,11 +3706,13 @@ describe("while they wait for other work", () => {
     await c.next(12_000);
     const passedOver = await c.next(20_000);
     expect(passedOver.cues).toEqual([expect.stringContaining(WAIT)]);
+    expect(passedOver.cues[0]).toContain("are on something else that they may still wait to hear");
     expect(passedOver.notes).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
     now = "told";
     c.she(40_000, 41_000, "The tulips are four euros.");
     const told = await c.next(34_000);
     expect(told.cues).toEqual([expect.stringContaining(WAIT)]);
+    expect(told.cues[0]).toContain("Another little sound");
     expect(told.notes).toEqual([]);
   });
 

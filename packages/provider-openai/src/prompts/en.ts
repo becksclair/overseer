@@ -95,8 +95,11 @@ export type FunctionOutputPrompts = {
   /** The same of a note that was left for her and is not for them to hear. */
   readonly leftToHer: (note: string) => string;
   readonly maybeLeftToHer: (note: string) => string;
-  /** Goes with either of these once it has been open for long. She has read it before. */
-  readonly stillOpen: (note: string) => string;
+  /**
+   * Goes with either of these once it has been open for long. She has read it before. `isAsked`
+   * says that they asked for it and, as far as is known, still want to know.
+   */
+  readonly stillOpen: (note: string, isAsked: boolean) => string;
   /** Goes ahead of any of these once she was given something newer. */
   readonly older: (seconds: number) => string;
   /** Goes ahead of several notes that she is given to say something of. */
@@ -164,6 +167,8 @@ export type WorkState = {
   waitsFor?: "answer" | "approval";
   /** So many seconds ago she was given the same, and nothing else since. */
   sameSince?: number;
+  /** She was just reminded of something besides it that they still wait to hear. */
+  isMoreOpen?: true;
 };
 
 export type OpenAiLivePrompts = {
@@ -508,8 +513,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   taskSequenceJoiner: ", then ",
   busySound:
     "While you wait for this result, try a little hum or another soft thinking sound, then go quiet.",
-  stillWorking: ({ seconds, step, waitsFor, sameSince }) =>
-    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor ? `It is waiting for her ${waitsFor === "answer" ? "answer to its question" : "approval of something it wants to do"}. ` : step ? `The latest step, started ${step.seconds} seconds ago: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. Another little sound, a word on where it stands, or something else: that is up to you.`,
+  stillWorking: ({ seconds, step, waitsFor, sameSince, isMoreOpen }) =>
+    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor ? `It is waiting for her ${waitsFor === "answer" ? "answer to its question" : "approval of something it wants to do"}. ` : step ? `The latest step, started ${step.seconds} seconds ago: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. ${isMoreOpen ? "The silent notes just before this one are on something else that they may still wait to hear, and that need not wait for this result. Which of all this you bring up, if any, is up to you." : "Another little sound, a word on where it stands, or something else: that is up to you."}`,
   registerPrefix: "Tone guidance, replacing any earlier tone guidance:",
   registerLines: {
     flirting:
@@ -718,8 +723,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       `This was left for you to deal with, and as far as this call shows you have not yet: “${note}”`,
     maybeLeftToHer: (note) =>
       `This was left for you to deal with. You may have done so already: “${note}”`,
-    stillOpen: (note) =>
-      `This came a while ago, and you have read it before. It is still open, and nothing hurries it. ${note}`,
+    stillOpen: (note, isAsked) =>
+      `This came a while ago, and you have read it before. It is still open${isAsked ? "" : ", and nothing hurries it"}. ${note}`,
     older: (seconds) =>
       `You were given this ${ago("en", seconds)}. Where something that you were given later says otherwise, the later one holds.`,
     severalOpen: (count) =>
