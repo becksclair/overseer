@@ -107,11 +107,14 @@ test("words recorded during the next call are read where they were said", async 
   });
   const sessionId = ids().voiceSessionId;
   const connectionEpoch = ledger.currentSessionConnection(sessionId)!.connectionEpoch;
-  const event = {
-    eventId: "cake",
-    source: "operator" as const,
-    ingestionPolicy: "eligible" as const,
-  };
+  const report = (id: string, text: string) =>
+    runtime.appendEvent(sessionId, connectionEpoch, {
+      eventId: id,
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "AssistantTurnFinal",
+      payload: { turnId: id, text },
+    });
   try {
     expect((await timers.through(call("POST"))).ok).toBe(true);
     say("input", "My sister lands on Friday.", 100);
@@ -121,13 +124,10 @@ test("words recorded during the next call are read where they were said", async 
     await timers.pass(80);
     say("input", "Bring milk too.", 1_500);
     await timers.until(() => kept().length === 2);
+    report("oven", "The oven is repaired.");
     expect((await timers.through(call("DELETE"))).ok).toBe(true);
     await timers.pass(10);
-    runtime.appendEvent(sessionId, connectionEpoch, {
-      ...event,
-      type: "AssistantTurnFinal",
-      payload: { turnId: "cake", text: "The cake is ordered." },
-    });
+    report("cake", "The cake is ordered.");
 
     const next = call("POST");
     await timers.pass(1_000);
@@ -145,6 +145,7 @@ test("words recorded during the next call are read where they were said", async 
       "And tell her that",
       "I will.",
       "Bring milk too.",
+      "The oven is repaired.",
       "The cake is ordered.",
       "Is the fair on?",
       "It opens at ten.",
