@@ -20,6 +20,7 @@ import {
   type ScreenTurn,
   type SourceTurn,
 } from "./screen-look-set.ts";
+import { meterCalls } from "./voice-spend.ts";
 
 const BRIEFED = {
   ownerBriefingCovers: ["episodes", "calendar", "reminders", "now_md", "memory"],
@@ -87,6 +88,7 @@ if (import.meta.main) {
   const classify = createDecisionsClassifier({
     apiKey,
     timeoutMs: 20_000,
+    onUsage: meterCalls().observe,
     onError: (error) => {
       failed++;
       console.error(String(error));

@@ -17,6 +17,7 @@ import {
 } from "./live-awareness-scenarios.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { askModel, REHEARSAL_MODEL } from "./voice-rehearsal.ts";
+import { meterCalls } from "./voice-spend.ts";
 
 const failedSend =
   (sendFault: SendFault): ScenarioBuilder =>
@@ -177,6 +178,7 @@ const properties = {
 if (import.meta.main) {
   const apiKey = projectOpenAiKey();
   if (!apiKey) throw new Error("OPENAI_API_KEY is needed to read the calls");
+  const meter = meterCalls();
   for (const folder of process.argv.slice(2)) {
     const kept = join(folder, "private");
     const [transcript, record] = await Promise.all(
@@ -201,7 +203,7 @@ if (import.meta.main) {
         },
         timeoutMs: 60_000,
       },
-      { usd: 0 },
+      meter.openai,
     );
     if (!answer) throw new Error(`The reading of ${folder} came back empty`);
     const { scenario, drafts, approvalCards } = JSON.parse(record!) as Record<string, unknown>;

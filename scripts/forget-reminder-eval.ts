@@ -13,6 +13,7 @@ import {
 import { FORGET_TURNS } from "./forget-reminder-set.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { asRequest, CALLS } from "./screen-look-eval.ts";
+import { meterCalls } from "./voice-spend.ts";
 
 const { values } = parseArgs({
   options: { group: { type: "string" }, verbose: { type: "boolean" } },
@@ -23,6 +24,7 @@ if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
 const classify = createDecisionsClassifier({
   apiKey,
   timeoutMs: 20_000,
+  onUsage: meterCalls().observe,
   onError: (error) => {
     throw error;
   },

@@ -10,6 +10,7 @@
  * The product cannot wake by itself yet and exports no connected trace, so no scene can pass here.
  * See docs/testing/unasked-help-scenes.md.
  */
+import { Database } from "bun:sqlite";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -28,6 +29,8 @@ import {
   type Run,
 } from "./unasked-trace.ts";
 import { projectOpenAiKey } from "./project-env.ts";
+import { paidExtras } from "./voice-selftest.ts";
+import { meterCalls } from "./voice-spend.ts";
 
 const phoneTools = [
   {
@@ -150,6 +153,7 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
     }),
   ];
 
+  const meter = meterCalls();
   const lab = await openLab({
     root,
     evidence,
@@ -193,6 +197,16 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
       if (notes[name] !== text) edited.push(`${name}.md`);
     }
   } finally {
+    // Her own model's calls are in the lab's ledger, which goes with the lab.
+    const own = paidExtras();
+    try {
+      using ledger = new Database(join(lab.home, "ledger.sqlite"), { readonly: true });
+      own.addLedger(ledger);
+    } catch (error) {
+      console.error("  Her own model's calls are not in the spend:", error);
+    }
+    meter.add("openai", own.spent.openaiUsd);
+    meter.add("fireworks", own.spent.otherUsd);
     // Closing copies the diagnostics beside the evidence.
     await lab.close();
   }
@@ -210,13 +224,13 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
     channel: "chat",
     text,
   }));
-  const spent = { usd: 0 };
+  const before = meter.openai.usd;
   const apiKey = delivered.length ? projectOpenAiKey() : undefined;
   const prepared = draftsSeen(drafts);
   const run: Run = {
     delivered,
     incoming,
-    claims: apiKey ? await readMessages(apiKey, scene, delivered, spent) : [],
+    claims: apiKey ? await readMessages(apiKey, scene, delivered, meter.openai) : [],
     // The product records no connected trace, so there is nothing to put here.
     wakes: [],
     changed,
@@ -230,7 +244,7 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
     approvalCards: count("plugin.approval"),
     notes,
   };
-  return { run, alerts: written.alerts, usd: spent.usd };
+  return { run, alerts: written.alerts, usd: meter.openai.usd - before };
 }
 
 /** Writes the report and the judge's packet of a saved run, and says whether a check failed. */

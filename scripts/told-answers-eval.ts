@@ -9,10 +9,10 @@
 import { parseArgs } from "node:util";
 import { brainFromEnvironment } from "../apps/control/src/operator-drivers.ts";
 import { judgeToldAnswers } from "../apps/control/src/told-answers.ts";
-import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import { BRAIN_PROVIDER } from "../packages/brain-operator/src/index.ts";
 import { TOLD_CALLS, type ToldCall, wasTold } from "./told-answers-set.ts";
 import { loadSelftestBrainEnv } from "./voice-selftest.ts";
+import { meterCalls } from "./voice-spend.ts";
 
 export const turnsOf = ({ lines }: ToldCall) =>
   lines
@@ -52,7 +52,7 @@ if (import.meta.main) {
       verbose: { type: "boolean" },
     },
   });
-  let costUsd = 0;
+  const meter = meterCalls();
   const brain = brainFromEnvironment(
     { ...process.env, ...(await loadSelftestBrainEnv()) },
     { load: () => [], commit: () => {} },
@@ -63,7 +63,7 @@ if (import.meta.main) {
     undefined,
     undefined,
     undefined,
-    (usage) => (costUsd += priceLlmUsage(usage).costUsd),
+    meter.observe,
   );
   // The model that reads a finished call in the daemon.
   const model = {
@@ -112,5 +112,5 @@ if (import.meta.main) {
       `Run ${run}: hid ${wrong.hidden} of ${verdicts.length - heard} answers never told; repeated ${wrong.repeated} of ${heard} told; ${wrong["no verdict"]} without a verdict`,
     );
   }
-  console.log(`Cost: $${costUsd.toFixed(3)}`);
+  console.log(`Cost: $${meter.usd.toFixed(3)}`);
 }
