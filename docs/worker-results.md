@@ -46,10 +46,17 @@ A worker cannot see the owner's screen. A plugin can mark a saved draft as pendi
 showing anyone a message. Only a send request can open the message card. The daemon recognises a saved
 draft when a write returns `awaiting_confirmation` and the fields the connector's message review
 uses to identify it. It numbers those drafts within the live worker. For each one still pending,
-the worker, Brain and voice can distinguish a saved draft from an open send card. Sending or
-cancelling retires that draft's saved status, even with full access or if the outcome is unknown.
-The call receives changes to those facts even without a new report. A separate update announces a
-card opening or being answered, including on another device.
+the worker, Brain and voice can distinguish a saved draft from an open send card. A failed
+review, such as a stale digest or a message too long to display, leaves the draft saved.
+Declining a request to cancel a draft also leaves it saved.
+Once the send or cancellation proceeds, the saved status goes away, even with full access or
+if the outcome is unknown.
+
+Calls, typed chat and turns she takes to write to the owner all get the same version of a report.
+A change in a draft's state changes that version even if the worker has filed nothing new. A
+separate update announces a card opening or being answered, including on another device. After
+a restart the live draft labels are gone. The record of answered cards remains. Neither a change
+of label nor its disappearance makes an already delivered report due again.
 
 When a call needed approval, Overseer's record comes before the worker's account.
 
@@ -228,6 +235,12 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     or as soon as their voice has stopped if the verdict was faster. If she has begun her goodbye by
     then, she is not interrupted, and what is open is left to the chat.
   - While other work runs, she gets a cue after a pause: a sound first, and later how the work stands.
+    That names the workers that still run for the request, because she can have read that another one
+    found nothing. One that filed its result or waits on a card is left out. Names she may not have,
+    those given after words of someone else were read, and those that do not fit into the cue are
+    counted. A name can still quote a shared invite or note, so names stand between marks as data, the
+    way they do in the list of open work. The latest step is cut short before the count is left out. While something else runs than
+    what she waits for, the cue says neither.
     If a part is open then, the judge reads whether they still lack it and would mind hearing it. If
     they would not, the part takes the place of that cue, once. If she passes it over and it is still
     surely open, she reads of it again right before each later cue on the work, which says that it
