@@ -29,7 +29,11 @@ export type UnsentMessage = MessageIds & {
 /** Each enrolment has messages of its own. Saving those of one removes those of all others. */
 export type UnsentStore = {
   load(owner: string): Promise<UnsentMessage[]>;
-  save(owner: string, messages: readonly UnsentMessage[]): Promise<unknown>;
+  /** A successful write can still omit unreadable files, listed by task. */
+  save(
+    owner: string,
+    messages: readonly UnsentMessage[],
+  ): Promise<void | ReadonlyMap<string, string[]>>;
   /** Removes those of all enrolments. */
   clear(): Promise<unknown>;
 };
@@ -135,12 +139,12 @@ export function createOutbox(options: {
   let goOn: ReturnType<typeof setTimeout> | undefined;
   /** What storage has, and with which command. */
   let stored = new Map<string, MessageCommand | undefined>();
-  let saves = 0;
-  /**
-   * What storage can have, by the last save with it that nobody confirmed. A later save that is
-   * confirmed comes after it and settles that.
-   */
-  const unconfirmed = new Map<string, number>();
+  let missingFiles: ReadonlyMap<string, string[]> = new Map();
+  let readFailed = false;
+  const failedWrites = new Set<string>();
+  const pending = new Set<Map<string, MessageCommand | undefined>>();
+  /** A transaction without an answer may have committed. The next successful write replaces it. */
+  const uncertain = new Set<string>();
   let dropped = new Set<string>();
   /** What the draft has. */
   let noted = new Set<string>();
@@ -179,7 +183,11 @@ export function createOutbox(options: {
     for (const [message, { resolve }] of cancelled) {
       const { taskId } = message;
       const isGone =
-        isRead && !stored.has(taskId) && !unconfirmed.has(taskId) && !noted.has(taskId);
+        isRead &&
+        !stored.has(taskId) &&
+        !uncertain.has(taskId) &&
+        !Array.from(pending).some((write) => write.has(taskId)) &&
+        !noted.has(taskId);
       if (!isKept && !isGone) continue;
       cancelled.delete(message);
       forget(message);
@@ -206,30 +214,37 @@ export function createOutbox(options: {
     if (!isRead || owner === undefined) return false;
     clearTimeout(again);
     const began = life;
-    const saved = new Map(due().map(({ taskId, command }) => [taskId, command]));
+    const batch = due();
+    const saved = new Map(batch.map(({ taskId, command }) => [taskId, command]));
     const gone = Array.from(dropped);
-    const count = ++saves;
-    for (const taskId of saved.keys()) unconfirmed.set(taskId, count);
-    const isSaved = await options.store.save(owner, due()).then(
-      () => true,
-      () => false,
+    pending.add(saved);
+    const result = await options.store.save(owner, batch).then(
+      (missing) => ({ ok: true as const, missing }),
+      (error: unknown) => ({ ok: false as const, error }),
     );
     if (began !== life) return false;
-    if (isSaved) {
+    pending.delete(saved);
+    if (result.ok) {
       failures = 0;
       stored = saved;
-      for (const [taskId, last] of unconfirmed) if (last <= count) unconfirmed.delete(taskId);
+      missingFiles = result.missing ?? new Map();
+      uncertain.clear();
+      failedWrites.clear();
       for (const taskId of gone) dropped.delete(taskId);
     } else {
+      for (const taskId of saved.keys()) {
+        if (!stored.has(taskId)) failedWrites.add(taskId);
+        if (result.error instanceof UnansweredWrite) uncertain.add(taskId);
+      }
       clearTimeout(again);
       again = setTimeout(() => void save(), retryAfter(++failures));
     }
     const isKept = refresh();
-    if (!isSaved && !isKept && !hasWarned && unstored().messages.length) {
+    if (!result.ok && !isKept && !hasWarned && unstored().messages.length) {
       hasWarned = true;
       quietly(() => options.warn(UNKEPT), undefined);
     }
-    return isSaved;
+    return result.ok;
   }
   function drop(message: UnsentMessage) {
     forget(message);
@@ -392,7 +407,11 @@ export function createOutbox(options: {
     waited.clear();
     messages = [];
     stored = new Map();
-    unconfirmed.clear();
+    missingFiles = new Map();
+    readFailed = false;
+    failedWrites.clear();
+    pending.clear();
+    uncertain.clear();
     dropped = new Set();
     noted = new Set();
     going = sending = tried = owner = undefined;
@@ -439,11 +458,18 @@ export function createOutbox(options: {
         void flush();
       }, READING_MS);
       let before: UnsentMessage[] | undefined;
-      for (let tries = 1; !before; tries++) {
+      for (let tries = 1; ; tries++) {
         before = await options.store.load(enrolment).catch(() => undefined);
-        if (!before) await sleep(retryAfter(tries));
+        if (began !== life) return [];
+        if (before) break;
+        if (!readFailed) {
+          readFailed = true;
+          quietly(options.onChange, undefined);
+        }
+        await sleep(retryAfter(tries));
         if (began !== life) return [];
       }
+      readFailed = false;
       merge(before);
       clearTimeout(goOn);
       isRead = mayGo = true;
@@ -505,7 +531,10 @@ export function createOutbox(options: {
           title: message.text,
           isEnding: cancelled.has(message),
           // The draft has at most their names or references.
-          isLosingFiles: failures > 0 && message.files.length > 0 && !isStored(message),
+          isLosingFiles:
+            message.files.length > 0 &&
+            (missingFiles.has(message.taskId) || readFailed || failedWrites.has(message.taskId)),
+          unstoredFiles: missingFiles.get(message.taskId),
         })),
   };
 }
@@ -513,10 +542,14 @@ type AddOptions = { sessionId?: string; ids?: MessageIds };
 
 /** The storage has failed if it does not answer for so long. */
 const ANSWER_MS = 5_000;
-async function inTime<T>(work: Promise<T>): Promise<T> {
+class UnansweredWrite extends Error {}
+async function inTime<T>(work: Promise<T>, writing?: () => boolean): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("The storage does not answer")), ANSWER_MS);
+    timer = setTimeout(() => {
+      const Failure = writing?.() ? UnansweredWrite : Error;
+      reject(new Failure("The storage does not answer"));
+    }, ANSWER_MS);
   });
   try {
     return await Promise.race([work, late]);
@@ -533,6 +566,7 @@ async function run<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) =>
   const { promise, resolve, reject } = Promise.withResolvers<T>();
   let isOver = false;
   let database: IDBDatabase | undefined;
+  let writing = false;
   const opening = indexedDB.open("overseer-unsent", 1);
   opening.addEventListener("upgradeneeded", () => opening.result.createObjectStore("unsent"));
   opening.addEventListener("error", () => reject(opening.error));
@@ -542,6 +576,7 @@ async function run<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) =>
     let transaction: IDBTransaction | undefined;
     try {
       transaction = database.transaction("unsent", mode);
+      writing = mode === "readwrite";
       const request = work(transaction.objectStore("unsent"));
       request.addEventListener("error", () => reject(request.error));
       transaction.addEventListener("complete", () => resolve(request.result));
@@ -557,7 +592,7 @@ async function run<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) =>
     }
   });
   try {
-    return await inTime(promise);
+    return await inTime(promise, () => writing);
   } finally {
     isOver = true;
     database?.close();
@@ -625,12 +660,17 @@ export function deviceUnsentStore(): UnsentStore {
       const copy = Promise.all(messages.map(storedForm));
       return inOrder(async () => {
         const stored = await inTime(copy);
-        return run("readwrite", (store) => {
+        await run("readwrite", (store) => {
           if (began !== life) throw new Error("All was removed meanwhile");
           const cleared = store.clear();
           stored.forEach((message, position) => store.put(message, [owner, position]));
           return cleared;
         });
+        const missing = new Map<string, string[]>();
+        for (const { taskId, lostFiles } of stored) {
+          if (lostFiles?.length) missing.set(taskId, lostFiles);
+        }
+        return missing;
       });
     },
     clear() {

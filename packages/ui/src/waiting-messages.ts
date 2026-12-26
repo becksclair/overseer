@@ -10,7 +10,7 @@ export function createWaitingMessages(
 ) {
   let shown = "";
 
-  function row({ taskId, title, isEnding, isLosingFiles }: HeldTask) {
+  function row({ taskId, title, isEnding, isLosingFiles, unstoredFiles }: HeldTask) {
     const item = document.createElement("li");
     const label = document.createElement("span");
     label.className = "waiting-messages__label";
@@ -34,7 +34,18 @@ export function createWaitingMessages(
     if (isLosingFiles) {
       const note = document.createElement("span");
       note.className = "waiting-messages__note";
-      note.textContent = "Its files could not be stored. Keep the app open until it is sent.";
+      const spanish = navigator.language.split("-")[0] === "es";
+      const names = unstoredFiles?.join(", ");
+      const warning = spanish
+        ? names
+          ? `No se pudo guardar: ${names}.`
+          : "No se pudieron guardar los archivos."
+        : names
+          ? `Could not store: ${names}.`
+          : "Its files could not be stored.";
+      note.textContent = spanish
+        ? `${warning} Mantén la aplicación abierta hasta que se envíe el mensaje.`
+        : `${warning} Keep the app open until it is sent.`;
       item.append(note);
     }
     return item;
@@ -42,11 +53,14 @@ export function createWaitingMessages(
 
   return (held: readonly HeldTask[]) => {
     // Typing redraws the composer often. The same rows stay, with their focus.
-    const next = held
-      .map(({ taskId, isEnding, isLosingFiles }) =>
-        [taskId, isEnding === true, isLosingFiles === true].join(" "),
-      )
-      .join();
+    const next = JSON.stringify(
+      held.map(({ taskId, isEnding, isLosingFiles, unstoredFiles }) => [
+        taskId,
+        isEnding === true,
+        isLosingFiles === true,
+        unstoredFiles,
+      ]),
+    );
     if (next === shown) return;
     shown = next;
     list.replaceChildren(...held.map(row));
