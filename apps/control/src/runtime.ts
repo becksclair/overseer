@@ -1152,7 +1152,7 @@ export type OperatorRuntimeOptions = Omit<
     updateSessionInstructions?(
       voiceSessionId: string,
       content: string,
-      options?: { assistantName?: string; language?: VoiceLocale },
+      options?: { assistantName?: string; language?: VoiceLocale; sources?: Sources },
     ): boolean;
     /** Scrub a buffered in-memory dialogue turn so spoken passphrases never linger. */
     scrubDialogueTurn?(
@@ -9102,7 +9102,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           )
             continue;
           const rules = ownerRules(id);
-          if (rules) options.openAiRealtime?.updateSessionInstructions?.(id, rules);
+          // As in the instructions that a call starts with, rules draw on nothing.
+          if (rules)
+            options.openAiRealtime?.updateSessionInstructions?.(id, rules, { sources: [] });
         }
       },
       voiceScenes,
@@ -10638,7 +10640,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 rules &&
                 (analysisSwap === "exit" || call.forkedFrom || rules !== liveRules(sessionId))
               ) {
-                gateway.updateSessionInstructions?.(sessionId, liveRules(sessionId));
+                gateway.updateSessionInstructions?.(sessionId, liveRules(sessionId), {
+                  sources: [],
+                });
               }
               if (analysisSwap) {
                 if (!call.replacedProviderSessionId) {

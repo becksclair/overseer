@@ -19,7 +19,7 @@ import { openAiPrompts } from "./prompts/index.ts";
 ownClock();
 
 const prompts = openAiPrompts("en");
-const { notWork, answerHer, notAsked, handOverAgain, restStands } = prompts;
+const { notWork, answerHer, nothingDone, notAsked, handOverAgain, restStands } = prompts;
 /** The note on held words says which they are, and, while work is open, that it is not meant. */
 const held = (words: string, note = notWork, ...rest: string[]) =>
   [prompts.heldWords(words), note, ...rest].join(" ");
@@ -158,6 +158,9 @@ async function call(
       }),
     hangsUp: () => gateway.closeCall("session", { hungUp: true }),
     resets: () => gateway.forgetConversation("session"),
+    /** A rule was saved, and she is given the list of them as it is now. */
+    rulesChange: (options?: { sources: Sources }) =>
+      gateway.updateSessionInstructions("session", "Order the Heron.", options),
     /** The line drops. The app comes back for the same call with `reconnects`. */
     drops: (code?: "out_of_credits") => gateway.closeCall("session", { ...(code && { code }) }),
     reconnects: () => connect(true),
@@ -711,6 +714,24 @@ test.each([
   ]);
 });
 
+/** As rehearsed: she said that she would change it, and did not know that nothing had started. */
+test("what may be more than talk is held with word that nothing was done for it", async () => {
+  const words = "I named the wrong coffee a moment ago. It is the Marlin.";
+  const c = await call(TALK, { asked: verdict("no", 0.02) });
+  c.says(words);
+  c.sheHandsOver();
+  await Bun.sleep(3_000);
+  expect([c.calls, c.told(), c.hinted()]).toEqual([
+    [],
+    [held(words, nothingDone)],
+    [handOverAgain],
+  ]);
+  c.sheHasIt();
+  c.sheHandsOver("again");
+  await noWordsCome();
+  expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: words }]);
+});
+
 test("the hint does not promise that work goes through", async () => {
   const c = await call(TALK, { ...running, asked: NO });
   c.says(TALK_WORDS);
@@ -1072,6 +1093,23 @@ describe("what she promises to words that were taken for talk", () => {
     c.hangsUp();
     await Bun.sleep(100);
     expect([judged, c.calls, c.errors]).toEqual([[], [], []]);
+  });
+
+  test.each([
+    ["is read after a rule was saved on the same call", { sources: [] }, true],
+    ["is not read after instructions of which nobody said what they draw on", undefined, false],
+  ] as const)("%s", async (_, options, isKept) => {
+    const c = await call(TALK, promises());
+    c.rulesChange(options);
+    c.says(CORRECTION);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheSays(PROMISE);
+    c.says("That is all, bye!");
+    c.hangsUp();
+    await Bun.sleep(100);
+    expect(c.calls).toMatchObject(isKept ? [{ afterHangUp: true, promised: [{}] }] : []);
+    if (isKept) expect(c.calls[0]!.instruction).toContain(CORRECTION);
   });
 
   const TAKEN_BACK = "Oh, leave it. The Heron was right.";

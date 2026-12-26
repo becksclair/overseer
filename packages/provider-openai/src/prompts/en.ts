@@ -247,6 +247,7 @@ export type OpenAiLivePrompts = {
   readonly notWork: string;
   /** Stands for `notWork` where nothing was asked for, so it claims nothing about any work. */
   readonly answerHer: string;
+  readonly nothingDone: string;
   /** Given silently before a held note where her words may be handed over once more. */
   readonly handOverAgain: string;
   /** Goes ahead of a held note, and says which words it is about. */
@@ -628,6 +629,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   notWork:
     "This was taken for something you can answer yourself, so nothing was looked up or started for it. Answer her yourself, in your own voice.",
   answerHer: "Answer her yourself, in your own voice.",
+  nothingDone:
+    "This was taken for talk, so nothing was looked up, started, changed or saved for it.",
   handOverAgain:
     "About the handoff you just made: if she did ask for something that has to be looked up or done, hand it over once more, and it will not be held back for the same reason. Never say you will check, or that something isn't there, without doing that.",
   heldWords: (words) => `About her words “${words}”.`,

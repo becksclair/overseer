@@ -982,8 +982,8 @@ type DialogueTurn = {
   isHandled?: true;
   /** The look that was started for these words. */
   lookId?: string;
-  /** The judge found nothing asked for anywhere in these words. */
-  isOnlyTalk?: boolean;
+  /** The judge found nothing asked for anywhere in these words, and whether it was sure of that. */
+  asksNothing?: "surely" | "perhaps";
   /** The judge heard a request for a message to go out, asked only while something stops that. */
   sendsMessage?: true;
   /** The judge heard only a listening sound or brief acknowledgement. */
@@ -1134,6 +1134,8 @@ type HeldNote = {
   /** What goes on if she hands these words over once more, after she has this note. */
   again?: Request;
 };
+/** Of 420 recorded turns that were taken for talk, the judge was less sure of 17. */
+const ASKS_NOTHING_MIN_CONFIDENCE = 0.7;
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
 const lastQuestion = (text = "") =>
@@ -1371,7 +1373,7 @@ type ActiveCall = {
   /** Most recent ended/aborted Mac action request for retry/continuation follow-ups. */
   recentDesktopAction?: { text: string; endedAt: number; connectionEpoch?: number };
   /** Pending standing instruction chunks queued while sideband was disconnected. */
-  pendingInstructions?: string[];
+  pendingInstructions?: { content: string; sources?: Sources }[];
   socket?: Socket;
   connected: boolean;
   standby?: boolean;
@@ -6548,7 +6550,12 @@ export class OpenAiLiveGateway {
       return verdict;
     });
     if (this.isForgotten(call, turn)) return "none";
-    turn.isOnlyTalk = answer?.asked?.choice === "no";
+    turn.asksNothing =
+      answer?.asked?.choice === "no"
+        ? answer.asked.confidence >= ASKS_NOTHING_MIN_CONFIDENCE
+          ? "surely"
+          : "perhaps"
+        : undefined;
     // Whether it takes her computer is not for the judge to overrule: she says so by handing it over.
     // Held back is what asked for nothing, and what she can answer from what she has. With the Mac's
     // screen or the camera, and for a caller, it was not asked.
@@ -6615,7 +6622,7 @@ export class OpenAiLiveGateway {
     request?: Request,
     isOffer?: boolean,
   ): HeldNote {
-    const { knownPlans, notWork, notAsked, answerHer } = openAiPrompts(call.locale);
+    const { knownPlans, notWork, notAsked, answerHer, nothingDone } = openAiPrompts(call.locale);
     const isOffered = this.waiting(call).waitingTask?.state === "offered";
     const again =
       request?.turn === turn &&
@@ -6630,9 +6637,18 @@ export class OpenAiLiveGateway {
       ? { text: notAsked }
       : turn.knownPlans
         ? { text: knownPlans }
-        : // Told that nothing was started for mere talk, she has denied work that was running.
-          // Where she cannot hand it over again, she has to know that nothing was.
-          { text: turn.isOnlyTalk && again ? answerHer : notWork, saysState: !turn.asksNoState };
+        : {
+            // Told that nothing was started for mere talk, she has denied work that was running.
+            // Where it may be more than that she has to know, or she promises what nobody does. So
+            // she does where she cannot hand it over again.
+            text:
+              again && turn.asksNothing
+                ? turn.asksNothing === "surely"
+                  ? answerHer
+                  : nothingDone
+                : notWork,
+            saysState: !turn.asksNoState,
+          };
     return { ...note, about: turn, ...(again && { again }) };
   }
 
@@ -12132,8 +12148,8 @@ export class OpenAiLiveGateway {
     const pending = call.pendingInstructions;
     if (!pending || pending.length === 0) return;
     while (pending.length > 0) {
-      const next = pending[0]!;
-      if (!this.append(call, "instructions", undefined, next)) break;
+      const { content, sources } = pending[0]!;
+      if (!this.append(call, "instructions", undefined, content, sources)) break;
       pending.shift();
     }
     if (pending.length === 0) call.pendingInstructions = undefined;
@@ -12144,15 +12160,17 @@ export class OpenAiLiveGateway {
    * (for example switching from `owner_locked` to the full regular Owner persona on unlock, or
    * notifying the model of permanent passphrase lockout). Splits large prompts cleanly into
    * `<= MAX_APPEND_CHARS` chunks so nothing is silently clipped, and queues unsent chunks for
-   * immediate flush on sideband reconnect.
+   * immediate flush on sideband reconnect. Without `sources`, nothing that she says from then on is
+   * kept in memory or read by a judge.
    */
   updateSessionInstructions(
     voiceSessionId: string,
     content: string,
-    options?: { assistantName?: string; language?: VoiceLocale },
+    options?: { assistantName?: string; language?: VoiceLocale; sources?: Sources },
   ): boolean {
     const call = this.calls.get(voiceSessionId);
     if (!call || call.closed || !content.trim()) return false;
+    const sources = options?.sources;
     if (options?.assistantName !== undefined) call.assistantName = options.assistantName;
     if (options?.language !== undefined) call.locale = resolveVoiceLocale(options.language);
     const chunks = chunkAppendText(content, MAX_APPEND_CHARS);
@@ -12161,9 +12179,11 @@ export class OpenAiLiveGateway {
       const chunk = chunks[index]!;
       if (
         call.pendingInstructions?.length ||
-        !this.append(call, "instructions", undefined, chunk)
+        !this.append(call, "instructions", undefined, chunk, sources)
       ) {
-        (call.pendingInstructions ??= []).push(...chunks.slice(index));
+        (call.pendingInstructions ??= []).push(
+          ...chunks.slice(index).map((part) => ({ content: part, sources })),
+        );
         sentAll = false;
         break;
       }
