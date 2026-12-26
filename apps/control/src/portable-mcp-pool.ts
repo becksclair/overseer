@@ -437,6 +437,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   requestChanged?: boolean;
   /** Called when there is an actual card for the owner to answer. */
   onCard?: () => void;
+  /** Called when it has to wait until a card of the other lane has been answered. */
+  onQueued?: () => void;
   /** Settles when the call is over, and never rejects. */
   outcome?: Promise<AllowedCallOutcome>;
   /** The same for a call whose result the operator reads itself, so it hears of it only if cut off. */

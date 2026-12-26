@@ -13,6 +13,7 @@ import type { StandingInstruction } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { enrollPhone, onCleanup, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
+import { working as helping } from "./chat-lane-fixture.ts";
 import { withoutCredentialsIn } from "./kept-for-owner.ts";
 import type { Ledger } from "./ledger.ts";
 import { append, excludeTask } from "./main-conversation-fixture.ts";
@@ -55,7 +56,10 @@ async function droppedCall({
   reply?: string;
   /** Happens before anything is said. */
   before?: (ledger: Ledger) => void;
-} & Pick<OperatorRuntimeOptions, "judgeRuleChange" | "isSessionExcludedFromHindsight"> = {}) {
+} & Pick<
+  OperatorRuntimeOptions,
+  "judgeRuleChange" | "isSessionExcludedFromHindsight" | "lastWordsWaitMs"
+> = {}) {
   /** Names of the questions and the whole text that went out to a judge. */
   const judged: { names: string[]; text: string }[] = [];
   const decisions = {
@@ -219,6 +223,22 @@ test("a promise waits for what runs in its own thread, and is no addition to it"
   expect(on.reminders()).toEqual(["Book the hotel"]);
 });
 
+test("a promise does not wait forever for what was typed since, and learns that it still runs", async () => {
+  const on = await droppedCall({ lastWordsWaitMs: 0 });
+  const finish = on.holdWorkers();
+  on.follow([helping("the hotel")]);
+  on.type(HOTEL);
+  await until(() => on.workers.length === 1);
+  on.follow([{ says: "That is under way." }, { says: "It is set." }]);
+  on.giveUp();
+  await until(() => on.done(MAC) === 1);
+  expect(on.requests).toHaveLength(2);
+  for (const fact of [DROPPED, "still being worked on", "must not be done again"])
+    expect(on.requests[1]!.text).toContain(fact);
+  finish();
+  await until(() => on.done(PHONE) === 1);
+});
+
 test("a promise that nothing came after is kept once", async () => {
   const on = await droppedCall();
   on.follow([saves("Book the hotel"), { says: "Saved." }]);
@@ -374,6 +394,36 @@ test.each([
     expect(store.list()[0]).toMatchObject({ text: ofCoffee(coffee) });
   },
 );
+
+test("a correction that is kept late leaves what the owner set while the chat was at work", async () => {
+  const on = await droppedCall({
+    said: CORRECTION,
+    reply: "I'll change that to the Marlin.",
+    judgeRuleChange: latestCounts,
+    lastWordsWaitMs: 0,
+  });
+  const store = on.ledger.standingInstructions;
+  store.change({ action: "add", text: ofCoffee("Heron") }, "assistant");
+  const finish = on.holdWorkers();
+  on.follow([helping("the ferns")]);
+  on.type("Sort the photos of the ferns.");
+  await until(() => on.workers.length === 1);
+  const typed = Date.now();
+  await until(() => Date.now() > typed);
+  store.change({ ...store.list()[0]!, action: "update", text: ofCoffee("Finch") }, "owner");
+  const { id, revision } = store.list()[0]!;
+  on.follow([
+    ["list_standing_instructions"],
+    ["update_standing_instruction", { id, revision, text: ofCoffee("Marlin") }],
+    { says: "That is how it stands." },
+    { says: "They are sorted." },
+  ]);
+  on.giveUp();
+  await until(() => on.done(MAC) === 1);
+  expect(store.list()).toMatchObject([{ text: ofCoffee("Finch") }]);
+  finish();
+  await until(() => on.done(PHONE) === 1);
+});
 
 /**
  * No model may read this call. The owner corrects a rule on it, the line drops, and then they set

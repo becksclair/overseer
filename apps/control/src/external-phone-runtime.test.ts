@@ -46,6 +46,7 @@ import {
 import { OPERATOR_MODEL } from "./runtime-fixture.ts";
 import { HEARD, HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { until } from "@overseer/test-support";
+import { inBothLanes } from "./test-support.ts";
 
 const OWNER_NUMBER = "+34669910242";
 const PASSPHRASE = "Correct Horse Battery Staple 42";
@@ -256,9 +257,7 @@ async function createServiceFixture(
     afterCommit(command, _result, scope) {
       if (scope) scopes.set(command.sessionId, scope);
     },
-    activeToolDispatch(id) {
-      return scopes.get(id);
-    },
+    activeToolDispatches: (id) => [scopes.get(id)].filter((scope) => scope !== undefined),
     ...options,
   });
   const socket = await ControlSocket.open(`ws://127.0.0.1:${service.port}/v1/control`);
@@ -1301,7 +1300,7 @@ describe("external phone runtime integration", () => {
               },
             ),
         },
-        nodeRepl: {
+        nodeRepl: inBothLanes({
           available: true,
           bind: () => ({
             tools: [toolDefinition("node_repl")],
@@ -1314,11 +1313,11 @@ describe("external phone runtime integration", () => {
             sessionId: "prod-phone-public",
             state: "idle",
             turnCount: 0,
-          })) as unknown as NonNullable<OperatorRuntimeOptions["nodeRepl"]>["getStatus"],
+          })) as unknown as NonNullable<OperatorRuntimeOptions["nodeRepl"]>["work"]["getStatus"],
           endTurn: async () => false,
           closeSession: async () => {},
           close: async () => {},
-        },
+        }),
         publicWebVerify: publicWeb.binding,
         phoneCallControl: {
           async endCall(input) {
