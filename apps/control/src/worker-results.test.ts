@@ -982,6 +982,29 @@ test.each<[string, Partial<WorkerReport> | "stops"]>([
   },
 );
 
+test("a recheck that confirms the answer is no news for the thread, but was not told to its job", async () => {
+  const made = background();
+  const { coordinator, turns, next, call } = made;
+  const { data } = await hand(made, "oak", "Reconcile Oak");
+  await until(() => turns.length === 1);
+  await turns[0]!(answered);
+  next()!.accepted();
+  const told = (taskId: string) => coordinator.jobWorkers(SESSION, 1, taskId).finished;
+  expect(told("oak")).toMatchObject([{ toldAt: expect.any(String) }]);
+
+  const again = { target: data.agentId, message: "Check it once more" };
+  await call("send_input", { ...again, wait: false }, 1, "recheck");
+  await until(() => turns.length === 2);
+  await turns[1]!(answered);
+  await until(() => !coordinator.jobWorkers(SESSION, 1, "recheck").running);
+  expect(next()).toBeUndefined();
+  // So the owner is alerted that the check is done.
+  expect(told("recheck")).toMatchObject([{ toldAt: undefined, text: answered.decision }]);
+  // A job that waits for it has been told.
+  await call("wait_agent", { targets: [data.agentId] }, 1, "recheck");
+  expect(told("recheck")).toMatchObject([{ toldAt: expect.any(String) }]);
+});
+
 test("a result told before its facts were kept is judged by them from the next start on", async () => {
   const made = background();
   const { ledger, coordinator, turns, next } = made;

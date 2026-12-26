@@ -191,12 +191,20 @@ function usesOf(run: RunRow, runs: readonly RunRow[]): WorkerResult["used"] {
 /** What a thread was told is only its text and which facts that states. */
 const toldJson = (item: AmbientItem) => JSON.stringify({ ...item, sources: undefined });
 /**
- * Whether a row says that its thread was told the same facts. One from before they were kept is
- * judged by its words.
+ * Whether a row says that its thread was told the same facts, and from this filing. The same answer
+ * filed again is no news for the thread, but the owner may be waiting for the recheck. A row from
+ * before facts and filings were kept is judged by its words.
  */
-const TOLD_SAME = `CASE WHEN told_json ->> '$.version' IS NULL THEN told_json ->> '$.text' = $text
-  ELSE told_json ->> '$.version' = $version END`;
-const toldAs = ({ text, version }: AmbientItem) => ({ $text: text, $version: version ?? null });
+const TOLD_SAME = `(CASE WHEN told_json ->> '$.version' IS NULL THEN told_json ->> '$.text' = $text
+  ELSE told_json ->> '$.version' = $version END
+  AND COALESCE(told_json ->> '$.number' = $number, true))`;
+/** A result as an item, with how many of them its worker had filed. */
+type ResultItem = AmbientItem & { number?: number };
+const toldAs = ({ text, version, number }: ResultItem) => ({
+  $text: text,
+  $version: version ?? null,
+  $number: number ?? null,
+});
 /** The error of a run that ended without anyone recording why. */
 const STOPPED = "It stopped before finishing.";
 const clean = (text?: string) => (text ? scrubOwnerPointerText(text) : null);
@@ -429,21 +437,21 @@ export class WorkerResultStore {
   }
 
   /** What the Brain thread of these workers was last told, so a restart does not tell it again. */
-  told(thread: string): AmbientItem[] {
+  told(thread: string): ResultItem[] {
     return this.#db()
       .query<{ told_json: string }, [string, number]>(
         `SELECT told_json FROM brain_worker_runs
          WHERE voice_session_id = ? AND thread_generation = ? AND told_json IS NOT NULL`,
       )
       .all(...threadParts(thread))
-      .map(({ told_json }) => JSON.parse(told_json) as AmbientItem);
+      .map(({ told_json }) => JSON.parse(told_json) as ResultItem);
   }
 
   /**
-   * Counts one worker's item as told. It is kept on the worker's first run. The same facts in other
-   * words were told when they were told first.
+   * Counts one worker's item as told. It is kept on the worker's first run. The same filing in other
+   * words was told when it was told first.
    */
-  tell(item: AmbientItem) {
+  tell(item: ResultItem) {
     this.#db()
       .query(
         `UPDATE brain_worker_runs SET told_json = $told,
@@ -459,7 +467,7 @@ export class WorkerResultStore {
       });
   }
 
-  /** When the Brain thread was told the facts of this result as they stand now, if it was. */
+  /** When the Brain thread was told this result as its worker last filed it, if it was. */
   toldAt(result: WorkerResult): string | undefined {
     return this.#db()
       .query<{ told_at: string }, SQLQueryBindings>(
@@ -826,12 +834,13 @@ function factsOf(result: WorkerResult): string {
   return createHash("sha256").update(ordered).digest("hex");
 }
 
-export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en"): AmbientItem {
+export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en"): ResultItem {
   const { handle, number, sources } = result;
   return {
     key: handle,
     text: workerResultText(result, locale),
     version: factsOf(result),
+    number,
     // A withdrawal or correction must not say the old answer again.
     label: `[${handle}] ${result.taskName}${number ? `, ${words[locale].result} ${number}` : ""}`,
     sources,
