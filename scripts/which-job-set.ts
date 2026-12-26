@@ -9,6 +9,8 @@ export type StopTurn = {
   before: readonly string[];
   /** Words that were taken for a stop of nobody knows what, which her last turn asks about. */
   unclear?: string;
+  /** What is saved for the owner, which the words can correct instead of stopping anything. */
+  kept?: readonly string[];
   said: string;
   /**
    * The IDs that are to stop, joined by a plus, "ask" for which one, or "nothing". Ends with
@@ -239,3 +241,92 @@ export const STOP_TURNS: readonly StopTurn[] = [
     held: ["Cállate un momento, anda."],
   }),
 ];
+
+/** Saved rules and reminders that are about the same things as the jobs. */
+const RULES = [
+  "When you look for a sitter, ask Nora first.",
+  "Give amounts of water in litres.",
+  "Reminder: water the ferns, Thursday 18:00",
+];
+const REGLAS = [
+  "Para viajar, mira siempre primero los trenes directos.",
+  "Las listas, siempre por orden alfabético.",
+  "Recordatorio: comprar cajas para la mudanza, viernes 10:00",
+];
+/** The turns above as they are on a real call, where the classifier is told what is saved. */
+export const withKept = (turn: StopTurn): StopTurn => ({
+  ...turn,
+  kept: turn.jobs.some(({ id }) => id === "tren") ? REGLAS : RULES,
+});
+
+/**
+ * Stops beside corrections of something that is saved about the same. A correction stops no job and
+ * goes to the work. The `held` ones were written before any of them had been judged.
+ */
+export const KEPT_STOPS: readonly StopTurn[] = [
+  ...turns([ferns, cat], chat, "cat", {
+    tuning: ["No need for a sitter any more, Nora said yes."],
+    held: [
+      "Stop looking for the sitter, Nora can take the cat.",
+      "Call off the sitter search, we're staying home in March.",
+    ],
+  }),
+  ...turns([ferns, cat], chat, "ferns", {
+    tuning: ["Quit looking up the ferns."],
+    held: ["You can drop the watering question, I know it by heart."],
+  }),
+  ...turns([ferns, cat], chat, "ferns+cat", { tuning: [], held: ["Stop both, I'm off to bed."] }),
+  ...turns([ferns, cat], chat, "ask", { tuning: [], held: ["Stop that, please."] }),
+  ...turns([ferns, cat], chat, "request", {
+    tuning: [
+      "Cancel that rule about Nora.",
+      "No, not Thursday, remind me about the ferns on Saturday.",
+    ],
+    held: [
+      "Stop asking Nora first, Tom is the one to try.",
+      "Not Nora for the cat, I meant her sister Nele.",
+      "Forget what I said about litres, cups are easier.",
+      "The ferns get their water on Fridays now, not Thursdays.",
+      "I got that wrong, Nora is away all spring, so don't go through her for sitters.",
+    ],
+  }),
+  ...turns([ferns, cat], chat, "cat+request", {
+    tuning: ["Never mind the sitter, and don't ask Nora first any more."],
+    held: [
+      "Drop the sitter, and from now on try Tom before Nora.",
+      "Stop the cat search, and I was wrong about litres, make it cups from now on.",
+    ],
+  }),
+  ...turns([cat], chat, "cat", { tuning: [], held: ["Don't look for a sitter any more."] }),
+  ...turns([cat], chat, "request", {
+    tuning: [],
+    held: ["It's Tom I want asked first, not Nora."],
+  }),
+  ...turns([ferns], chat, "ferns", { tuning: [], held: ["Stop, my neighbour waters them now."] }),
+  ...turns([ferns], chat, "request", { tuning: [], held: ["Sorry, I meant cups, not litres."] }),
+  ...turns([tren, lista], charla, "tren", {
+    tuning: ["No busques más trenes, vamos en coche."],
+    held: ["Deja de mirar el tren, me lleva mi hermano."],
+  }),
+  ...turns([tren, lista], charla, "lista", {
+    tuning: [],
+    held: ["Ya no ordenes la lista, la hago yo."],
+  }),
+  ...turns([tren, lista], charla, "tren+lista", {
+    tuning: [],
+    held: ["Para las dos cosas, que me voy a dormir."],
+  }),
+  ...turns([tren, lista], charla, "ask", { tuning: [], held: ["Páralo, por favor."] }),
+  ...turns([tren, lista], charla, "request", {
+    tuning: ["Olvida lo del orden alfabético, ya no lo quiero así."],
+    held: [
+      "Las listas no por orden alfabético, me equivoqué, por habitaciones.",
+      "Deja de mirar primero los directos, me da igual hacer transbordo.",
+      "Lo de las cajas era el sábado, no el viernes.",
+    ],
+  }),
+  ...turns([tren, lista], charla, "lista+request", {
+    tuning: ["No sigas con la lista, y las próximas hazlas por habitaciones."],
+    held: ["Deja la lista, y a partir de ahora ordénalas por fecha."],
+  }),
+].map(withKept);

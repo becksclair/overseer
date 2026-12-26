@@ -5,6 +5,8 @@
  *
  * Usage: OVERSEER_VOICE_PURPOSE="…" bun scripts/which-job-eval.ts [--group tuning|held] [--verbose]
  *   --own-only     only the turns said while nothing but the call's own work can be meant
+ *   --kept         tell the classifier of saved rules too, as on a call of an owner who has some
+ *   --corrections  only stops and corrections of a saved rule that are about the same
  *   --limit 0.25   the most that may be noted for the purpose before nothing more is asked
  *   --classifier   the path of another version of `intent.ts` to count instead
  */
@@ -20,12 +22,14 @@ import {
 import { projectOpenAiKey } from "./project-env.ts";
 import { asRequest, CALLS } from "./screen-look-eval.ts";
 import { meterCalls } from "./voice-spend.ts";
-import { type StopTurn, STOP_TURNS } from "./which-job-set.ts";
+import { KEPT_STOPS, type StopTurn, STOP_TURNS, withKept } from "./which-job-set.ts";
 
 const { values } = parseArgs({
   options: {
     group: { type: "string" },
     "own-only": { type: "boolean" },
+    kept: { type: "boolean" },
+    corrections: { type: "boolean" },
     limit: { type: "string", default: "0.25" },
     classifier: { type: "string" },
     verbose: { type: "boolean" },
@@ -82,11 +86,15 @@ function kindOf({ wants, jobs }: StopTurn, got: string) {
     : "missed";
 }
 
-const turns = STOP_TURNS.filter(
+const all = values.corrections ? KEPT_STOPS : values.kept ? STOP_TURNS.map(withKept) : STOP_TURNS;
+const turns = all.filter(
   (turn) =>
     (!values.group || turn.group === values.group) && (!values["own-only"] || isOwnOnly(turn)),
 );
 const total = { right: 0, wrongJob: 0, missed: 0, asked: 0, askedOfNone: 0, lost: 0, all: 0 };
+/** How many of the stops were not carried out, and of the requests not passed on. */
+const stops = { all: 0, asked: 0, left: 0 };
+const requests = { all: 0, lost: 0 };
 for (const kind of ["plain", "briefed", "Computer Use"]) {
   meter.allow();
   await Promise.all(
@@ -97,6 +105,7 @@ for (const kind of ["plain", "briefed", "Computer Use"]) {
       const { jobs, unclear } = turn;
       const intent = await classify({
         ...asRequest({ ...turn, activeTask }, CALLS[kind]!),
+        kept: turn.kept,
         stoppable: {
           jobs,
           unclear,
@@ -110,16 +119,30 @@ for (const kind of ["plain", "briefed", "Computer Use"]) {
       total.all += 1;
       const how = kindOf(turn, got);
       total[how] += 1;
+      const has = got.split("+");
+      const named = turn.wants.split("+").filter((id) => jobs.some((job) => job.id === id));
+      if (named.length) {
+        stops.all += 1;
+        if (got === "ask") stops.asked += 1;
+        else if (!named.every((id) => has.includes(id))) stops.left += 1;
+      }
+      if (turn.wants.endsWith("request")) {
+        requests.all += 1;
+        if (!has.includes("request")) requests.lost += 1;
+      }
       if (!values.verbose) return;
-      const sure = [answer, answer?.whichJob, answer?.asksMore].map(
+      const sure = [answer, answer?.whichJob, answer?.asksMore, answer?.changesKept].map(
         (of) => of && `${of.choice} ${of.confidence.toFixed(2)}`,
       );
       console.log(
-        `${how.padEnd(8)} ${kind}: "${turn.said}" [${jobs.map(({ id }) => id).join(", ")}] wants ${turn.wants}, got ${got}; ${intent}, ${sure[0]}, stops ${about?.chance.toFixed(2)}, which ${sure[1]}, more ${sure[2]}, about talk ${about?.isAboutTalk}`,
+        `${how.padEnd(8)} ${kind}: "${turn.said}" [${jobs.map(({ id }) => id).join(", ")}] wants ${turn.wants}, got ${got}; ${intent}, ${sure[0]}, stops ${about?.chance.toFixed(2)}, which ${sure[1]}, more ${sure[2]}, changes what is kept ${sure[3]}, about talk ${about?.isAboutTalk}`,
       );
     }),
   );
 }
 console.log(
   `${total.right} of ${total.all} right. Stopped what was not meant: ${total.wrongJob}. Asked about a stop that was clear: ${total.asked}, about words that stop nothing here: ${total.askedOfNone}. Left running what was to stop, or was to be asked about: ${total.missed}. Lost a request: ${total.lost}. Cost: $${meter.usd.toFixed(3)}.`,
+);
+console.log(
+  `Stops of a named job: ${stops.left} of ${stops.all} not carried out, ${stops.asked} asked about. Requests and corrections: ${requests.lost} of ${requests.all} not passed on.`,
 );
