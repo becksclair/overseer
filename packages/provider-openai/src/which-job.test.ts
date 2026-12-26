@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
 import {
+  AcknowledgementFailed,
   type FunctionCall,
   type LiveGatewayOptions,
   OpenAiLiveGateway,
@@ -16,7 +17,8 @@ import { openAiPrompts } from "./prompts/index.ts";
 
 ownClock();
 
-const { stopUnclear, stopElsewhere, heldWords, notWork } = openAiPrompts("en");
+const { stopUnclear, stopElsewhere, heldWords, notWork, acknowledged, functionOutput } =
+  openAiPrompts("en");
 
 const FERNS: OpenWork = {
   what: "Look up how to water the ferns",
@@ -201,6 +203,50 @@ describe("with two at work, a stop", () => {
   });
 });
 
+describe.each(["read", "on"] as const)("with Computer Use %p and nothing running there", (mode) => {
+  const options = { desktopMode: () => mode, snapshotConnectionEpoch: () => 1 };
+
+  test.each([
+    ["she hands it over", "item"],
+    ["she does not", undefined],
+  ])("words that stop none of the jobs leave them at work, if %s", async (_, handoff) => {
+    const c = await call([FERNS, CAT], options);
+    await c.hears("Max, stop!", { intent: ["cancel"], stops: ["nothing"] }, handoff);
+    expect(c.calls).toEqual([]);
+  });
+
+  test("so do those said as they hang up", async () => {
+    const c = await call([FERNS, CAT], options);
+    c.say("Max, stop!", { intent: ["cancel"], stops: ["nothing"] });
+    c.gateway.closeCall("session", { hungUp: true });
+    await Bun.sleep(4_000);
+    expect(c.asked.at(-1)!.names).toContain("stops");
+    expect(c.calls).toEqual([]);
+  });
+
+  test("a stop still reaches the job that is meant", async () => {
+    const c = await call([FERNS, CAT], options);
+    await c.hears(STOP, { intent: ["cancel"], stops: ["job_1"] }, "item");
+    expect(c.stopped()).toEqual(["ferns"]);
+  });
+});
+
+test("what runs on the Mac is stopped by words that are for none of the jobs, and they go on", async () => {
+  const onMac: string[] = [];
+  const c = await call([FERNS, CAT], {
+    desktopMode: () => "on",
+    snapshotConnectionEpoch: () => 1,
+    onDesktopRequest: ({ question }) => void onMac.push(question),
+    onDesktopSpeech: ({ phase }) => void onMac.push(phase),
+  });
+  await c.hears("Open the garden folder.", { intent: ["desktop"], stops: ["nothing"] }, "folder");
+  expect(onMac).toContain("Open the garden folder.");
+  onMac.length = 0;
+  await c.hears("Stop.", { intent: ["cancel"], stops: ["nothing"] }, "item");
+  expect(onMac).toContain("cancel");
+  expect(c.calls).toEqual([]);
+});
+
 describe("of a job of another device", () => {
   test("it is stopped like any other, and the judge is told of the device", async () => {
     const c = await call([FERNS, FERRY]);
@@ -300,6 +346,16 @@ describe("with nothing of the call at work", () => {
     ]);
   });
 
+  test.each([
+    ["a typed request", CAT],
+    ["a helper that outlived its request", HELPER],
+  ])("%s goes on if it is doubtful that it is meant, and she is to ask", async (_, work) => {
+    const c = await call([work]);
+    await c.hears("Stop it.", { intent: ["cancel"], stops: ["job_1", 0.45] }, "item");
+    expect(c.calls).toEqual([]);
+    expect(c.given("item")[0]).toContain(stopUnclear);
+  });
+
   test("a new request is begun beside it", async () => {
     const c = await call([CAT]);
     await c.hears("Look up the cactus.", { intent: ["delegate"], stops: ["nothing"] }, "item");
@@ -320,6 +376,47 @@ test("what is being stopped already is not among them", async () => {
   const c = await call([FERNS, { ...CAT, state: "stopping" }]);
   await c.hears(STOP, { intent: ["cancel"] }, "item");
   expect(c.asked[0]!.names).not.toContain("stops");
+});
+
+/** What she is given once the job has stopped. */
+const wordOfStop = async (output: object, more: { sources?: OpenWork["sources"] } = {}) => {
+  const c = await call([CAT]);
+  await c.gateway.sendFunctionOutput({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    providerCallId: "none-of-hers",
+    output: { status: "stopped", ...output },
+    ...more,
+  });
+  return c.given();
+};
+
+describe("once one has stopped that has no result to tell of here", () => {
+  test("she is given it to say, also if she had handed nothing over", async () => {
+    expect(await wordOfStop({ what: "Find a sitter for the cat" }, { sources: [] })).toEqual([
+      functionOutput.stopped("Find a sitter for the cat"),
+    ]);
+    expect(functionOutput.stopped("Find a sitter for the cat")).toContain("sitter for the cat");
+  });
+
+  test("one of several lines is named whole", async () => {
+    const [note] = await wordOfStop({ what: "Find a sitter\nfor the cat" }, { sources: [] });
+    expect(note).toContain("Find a sitter for the cat");
+  });
+
+  test("she is not told which if the call may not know", async () => {
+    expect(await wordOfStop({})).toEqual([acknowledged.stopped]);
+  });
+
+  test("she is given it as well if word of it failed the first time", async () => {
+    const c = await call([FERNS, CAT], {
+      onFunctionCall: async () => {
+        throw new AcknowledgementFailed("stopped");
+      },
+    });
+    await c.hears(STOP, { intent: ["cancel"], stops: ["job_2"] });
+    expect(c.given()).toEqual([acknowledged.stopped]);
+  });
 });
 
 describe("said as they hang up, a stop", () => {

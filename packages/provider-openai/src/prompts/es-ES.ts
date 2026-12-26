@@ -64,6 +64,9 @@ function desktopHostFacts(label: DesktopHostLabelInput, prompts: OpenAiLivePromp
 
 const each = (texts: readonly string[]) => texts.map((text) => `«${text}»`).join("; ");
 
+const stopped = (what = "") =>
+  `Algo que quería parar ya ha parado, y todavía no lo sabe. Lo que ya había hecho, hecho queda.${what && ` Era esto: «${what}»`}`;
+
 const ES_ES_PROMPTS: OpenAiLivePrompts = {
   codeSlip: ({ said, code, heard }) =>
     `Un código o un número que acabas de decir te ha salido mal, aunque lo tenías bien. Lo que querías decir: «${said}» Lo que se ha oído: «${heard}» El que hay que arreglar: «${code}» Puede que estén apuntando el que no es, así que corrígelo ahora con tus palabras, como cuando te das cuenta de que se te ha trabado la lengua. Si ya lo tienen bien, déjalo.`,
@@ -287,7 +290,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     cancellation_settled:
       "El trabajo que te ha pedido cancelar ya ha terminado. Cómo ha terminado se te comunica aparte, y esa es toda la respuesta. No hace falta una respuesta aparte.",
     cancellation_refused: "La petición de cancelación ha fallado. Díselo brevemente.",
-    stopped: "Aquello a lo que se refería ha parado. Lo que ya había hecho, hecho queda.",
+    stopped: stopped(),
   },
   notWork:
     "Se ha entendido que puedes contestarlo tú, así que no se ha consultado ni iniciado nada para ello. Respóndele tú misma, en tu propia voz.",
@@ -463,6 +466,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     failedNoReason: "Ha fallado y no se volverá a intentar. No se ha dado ningún motivo.",
     finishedBefore: (parts) => `Antes de que fallara ya había llegado esto: ${parts}`,
     cancelled: "Ese trabajo se ha cancelado. No habrá más resultados.",
+    stopped,
     unavailable:
       "Dile brevemente que no has podido empezarlo ahora mismo. Pregúntale si quiere que guardes la petición y lo intentes cuando puedas. Espera un sí claro.",
     partial: (summary) => `Ya está parte del resultado y el resto se sigue trabajando: ${summary}`,

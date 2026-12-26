@@ -373,11 +373,34 @@ const STOPS = (jobs: readonly Job[]): Question => ({
 });
 const STOPS_MIN_CONFIDENCE = 0.6;
 function stopsOf(jobs: readonly Job[], answer: TurnAnswer | undefined): Stops {
-  // A stop without more is for what this call asked for, and of that there may be only one.
-  const isPlain = jobs.length === 1 && !jobs[0]!.askedOn;
+  // A stop without more is for what this call asked for.
+  const isPlain = jobs.length === 1 && jobs[0]!.isCalls === true;
   if (!answer || (!isPlain && answer.confidence < STOPS_MIN_CONFIDENCE)) return "unclear";
   if (answer.choice === "nothing" || answer.choice === "unclear") return answer.choice;
   return jobs.filter((_, index) => answer.choice === "all" || answer.choice === `job_${index + 1}`);
+}
+
+/** Asks for nothing, as far as is known. */
+export const isAside = (intent: TurnIntent) =>
+  intent === "none" || intent === "unsure" || intent === "desktop_comment";
+/** What a turn comes to, given which job it stops. */
+export function settleStop(
+  intent: TurnIntent,
+  stops: Stops | undefined,
+  isNow: {
+    /** She was to ask which one was meant. */
+    isAsked: boolean;
+    /** She has offered to hold a request. */
+    isOffered: boolean;
+    /** A stop that is for none of the jobs is for the Mac. */
+    isForMac: boolean;
+  },
+): TurnIntent {
+  // A bare name answers her question which one, whatever it would be taken for by itself.
+  if (isNow.isAsked && isAside(intent) && Array.isArray(stops)) return "cancel";
+  // It calls off something else, so the work goes on. Her no to an offer stays one.
+  const isForNone = intent === "cancel" && stops === "nothing";
+  return isForNone && !isNow.isOffered && !isNow.isForMac ? "none" : intent;
 }
 
 /**

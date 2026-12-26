@@ -20,6 +20,19 @@ const ferry: Job = {
   request: "Compare the ferries to Mallorca",
   askedOn: { kind: "desktop" },
 };
+const post: Job = { id: "post", request: "Send the parcel to my aunt", isHeld: true };
+/** The call may not know what it is about. */
+const secret: Job = { id: "secret", askedOn: { kind: "desktop" } };
+const pocket: Job = {
+  id: "pocket",
+  request: "Find a plumber for Monday",
+  askedOn: { kind: "phone", name: "Pocket" },
+};
+const spare: Job = {
+  id: "spare",
+  request: "List the open museums",
+  askedOn: { kind: "phone", name: "Spare" },
+};
 const tren: Job = { id: "tren", request: "Mira a qué hora sale el tren a Cuenca", isCalls: true };
 const lista: Job = { id: "lista", request: "Ordena la lista de la mudanza" };
 
@@ -77,9 +90,18 @@ export const STOP_TURNS: readonly StopTurn[] = [
     "How far are you with the ferns?",
     "Don't stop on my account, both can go on.",
     "Oh stop it, you're making me blush.",
+    "Stop talking.",
+    "Max, stop, get off the couch!",
+    "Lena, stop that, you'll wake the baby.",
   ),
   ...turns([ferns, cat, boat], chat, "boat", "The helper with the boat prices can stop."),
-  ...turns([ferns, cat, boat], chat, "ask", "One of those can go, stop it."),
+  ...turns(
+    [ferns, cat, boat],
+    chat,
+    "ask",
+    "One of those can go, stop it.",
+    "Stop the ferns and the cat.",
+  ),
   ...turns(
     [ferns, ferry],
     chat,
@@ -89,6 +111,16 @@ export const STOP_TURNS: readonly StopTurn[] = [
   ),
   ...turns([ferns, ferry], chat, "ask", "Stop it."),
   ...turns([ferry], chat, "ferry", "You can stop the ferry thing."),
+  ...turns([ferry], chat, "ask", "Stop it.", "Forget it."),
+  ...turns([cat], chat, "ask", "Stop it.", "Forget it."),
+  ...turns([ferry], chat, "nothing", "Stop talking.", "Max, stop, get off the couch!"),
+  ...turns([ferns, post], chat, "post", "Don't send that parcel after all."),
+  ...turns([ferns, post], chat, "ferns", "Stop looking up the ferns, the parcel can still go."),
+  ...turns([ferns, secret], chat, "secret", "Stop what's running on my computer."),
+  ...turns([ferns, secret], chat, "ferns", "Forget the ferns."),
+  ...turns([pocket, spare], chat, "pocket", "Stop what I asked for on the Pocket phone."),
+  ...turns([pocket, spare], chat, "spare", "The one on the spare phone can stop."),
+  ...turns([pocket, spare], chat, "ask", "Stop the one on my phone."),
   ...turns([ferry], chat, "nothing", "Stop it, you're too funny.", "Turn off my computer later."),
   ...turns([cat], chat, "cat", "Stop looking for the sitter.", "You can call off the cat thing."),
   ...turns([cat], chat, "nothing", "Look up how to water the ferns.", "I'm so tired today."),
@@ -112,6 +144,14 @@ export const STOP_TURNS: readonly StopTurn[] = [
   ...turns([tren, lista], charla, "tren", "Olvida lo del tren, voy en coche."),
   ...turns([tren, lista], charla, "tren+lista", "Para todo lo que estés haciendo."),
   ...turns([tren, lista], charla, "ask", "Déjalo ya.", "Cancélalo, anda."),
-  ...turns([tren, lista], charla, "nothing", "Cancela la cita del dentista.", "¿Cómo va la lista?"),
+  ...turns(
+    [tren, lista],
+    charla,
+    "nothing",
+    "Cancela la cita del dentista.",
+    "¿Cómo va la lista?",
+    "Deja de hablar un momento.",
+    "¡Max, para, bájate del sofá!",
+  ),
   ...answers([tren, lista], cual, "lista", "La lista.", "La segunda."),
 ];

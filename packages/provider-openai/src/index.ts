@@ -51,6 +51,8 @@ import {
   createDecisionsClassifier,
   createOpenTurnJudge,
   createScreenJudge,
+  isAside,
+  settleStop,
   type BackgroundJudge,
   type HangupJudge,
   type HeardJudge,
@@ -6483,22 +6485,22 @@ export class OpenAiLiveGateway {
   private settleStop(
     call: ActiveCall,
     { stops }: DialogueTurn,
-    { stoppable, waitingTask, desktopMode }: TurnIntentRequest,
+    { stoppable, activeTask, waitingTask }: TurnIntentRequest,
     intent: TurnIntent,
   ): TurnIntent {
     if (!stoppable) return intent;
-    const isAside = intent === "none" || intent === "unsure" || intent === "desktop_comment";
-    // A bare name answers her question which one, whatever it would be taken for by itself.
-    const isAnswer = stoppable.unclear !== undefined && isAside && Array.isArray(stops);
-    if (!isAside || isAnswer) call.unclearStop = undefined;
-    if (isAnswer) return "cancel";
-    // It calls off something else, so the work goes on. Her no to an offer stays one.
-    return intent === "cancel" &&
-      stops === "nothing" &&
-      waitingTask?.state !== "offered" &&
-      !desktopMode
-      ? "none"
-      : intent;
+    // The jobs do not tell of the Mac. A stop is for what runs there, or for what has only just
+    // ended there if nothing else is open for this call.
+    const isForMac =
+      !!call.desktopWork ||
+      (!!call.desktopRequest && activeTask === undefined && waitingTask === undefined);
+    const settled = settleStop(intent, stops, {
+      isAsked: stoppable.unclear !== undefined,
+      isOffered: waitingTask?.state === "offered",
+      isForMac,
+    });
+    if (settled !== intent || !isAside(intent)) call.unclearStop = undefined;
+    return settled;
   }
 
   /** Words already placed on the screen are looked into, and never handed over as work. */
@@ -9276,7 +9278,7 @@ export class OpenAiLiveGateway {
           call,
           providerCallId,
           openAiPrompts(call.locale).acknowledged[error.status],
-          failed ? "commentary" : "conclude",
+          failed || error.status === "stopped" ? "commentary" : "conclude",
           undefined,
           undefined,
           failed,
@@ -11531,11 +11533,14 @@ export class OpenAiLiveGateway {
       output.status === "not_queued" ||
       output.status === "cancellation_requested" ||
       output.status === "cancellation_settled" ||
-      output.status === "cancellation_refused" ||
-      output.status === "stopped"
+      output.status === "cancellation_refused"
     )
       deliver("conclude", prompts.acknowledged[output.status]);
-    else if (output.status === "steered") deliver("conclude", prompts.acknowledged.steered);
+    // Nothing else tells that it is over, as no result of it comes on this call.
+    else if (output.status === "stopped") {
+      const [what = ""] = requestsIn(spoken(output.what).replace(/\s+/gu, " "), REQUEST_CHARS);
+      send("commentary", id, outputPrompts.stopped(what), what ? sources : []);
+    } else if (output.status === "steered") deliver("conclude", prompts.acknowledged.steered);
     else if (failedAddition(output.status)) {
       // Retire only the unsuccessful addition. The operator's original task can still finish.
       if (call.work) call.work.folded = call.work.folded.filter((item) => item !== id);

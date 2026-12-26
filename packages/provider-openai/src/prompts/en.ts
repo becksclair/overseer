@@ -56,7 +56,7 @@ export type AcknowledgedStatus =
   /** The work ended before the receipt for the cancel was written. */
   | "cancellation_settled"
   | "cancellation_refused"
-  /** A helper that had outlived its request. It is not at work any more. */
+  /** No result comes of it on this call, so nothing else tells that it is over. */
   | "stopped";
 
 export type WaitingStatus = "offered" | "queued";
@@ -128,6 +128,8 @@ export type FunctionOutputPrompts = {
   /** Goes ahead of a failure: parts of the result that had come in by then. */
   readonly finishedBefore: (parts: string) => string;
   readonly cancelled: string;
+  /** The job in the owner's words, if the call may say it. */
+  readonly stopped: (what: string) => string;
   readonly unavailable: string;
   readonly partial: (summary: string) => string;
   readonly answerRefused: string;
@@ -404,6 +406,9 @@ function desktopHostFacts(label: DesktopHostLabelInput, prompts: OpenAiLivePromp
 
 const each = (texts: readonly string[]) => texts.map((text) => `“${text}”`).join("; ");
 
+const stopped = (what = "") =>
+  `Something she wanted stopped has now stopped, and she has not been told. What it had already done stays done.${what && ` It was this: “${what}”`}`;
+
 const EN_PROMPTS: OpenAiLivePrompts = {
   codeSlip: ({ said, code, heard }) =>
     `A code or number you just said came out wrong, though you meant it right. What you meant: "${said}" What they heard: "${heard}" The one to put right: "${code}" They may be writing down the wrong one, so correct it now in your own words, the way you would catch any slip of the tongue. If they already have it right, leave it.`,
@@ -628,7 +633,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     cancellation_settled:
       "The work she asked you to cancel has already ended. How it ended is told to you separately, and that is the whole answer. No separate reply.",
     cancellation_refused: "The cancellation request failed. Tell her briefly.",
-    stopped: "What she meant has stopped. What it had already done stays done.",
+    stopped: stopped(),
   },
   notWork:
     "This was taken for something you can answer yourself, so nothing was looked up or started for it. Answer her yourself, in your own voice.",
@@ -798,6 +803,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     failedNoReason: "It failed, and it will not be tried again. No reason was given.",
     finishedBefore: (parts) => `Before it failed, this much had come in: ${parts}`,
     cancelled: "That work was cancelled. Nothing more will come of it.",
+    stopped,
     unavailable:
       "Tell her briefly that you couldn't start this right now. Ask if she'd like you to hold the request and try when you can. Wait for a clear yes.",
     partial: (summary) =>

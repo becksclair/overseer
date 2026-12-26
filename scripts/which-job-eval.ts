@@ -7,9 +7,10 @@
 import { parseArgs } from "node:util";
 import {
   createDecisionsClassifier,
-  type Job,
+  settleStop,
   type Stops,
   type TurnAnswer,
+  type TurnIntent,
 } from "../packages/provider-openai/src/intent.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { asRequest, CALLS } from "./screen-look-eval.ts";
@@ -32,12 +33,13 @@ const classify = createDecisionsClassifier({
 });
 
 /** What the call would do with the turn: the jobs that it stops, "ask" for which one, or "nothing". */
-function outcome({ unclear }: StopTurn, intent: string, stops: Stops) {
-  const named = Array.isArray(stops) ? (stops as readonly Job[]).map(({ id }) => id) : undefined;
-  const isAnswer =
-    unclear !== undefined && ["none", "unsure", "desktop_comment"].includes(intent) && named;
-  if (intent !== "cancel" && !isAnswer) return "nothing";
-  return named?.join("+") ?? (stops === "unclear" ? "ask" : "nothing");
+function outcome({ unclear, jobs }: StopTurn, intent: TurnIntent, stops: Stops) {
+  const isNow = { isAsked: unclear !== undefined, isOffered: false, isForMac: false };
+  if (settleStop(intent, stops, isNow) !== "cancel") return "nothing";
+  if (stops === "unclear") return "ask";
+  // A stop that names none of them would go to the work of the call.
+  const stopped = stops === "nothing" ? jobs.filter(({ isCalls }) => isCalls) : stops;
+  return stopped.map(({ id }) => id).join("+") || "nothing";
 }
 
 const total = { right: 0, wrongJob: 0, missed: 0, asked: 0, all: 0 };
