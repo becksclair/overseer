@@ -8461,6 +8461,7 @@ export class Ledger {
    * What the owner asked, then everything they have said or typed since, even if a different
    * device or lane is holding it in a queue. Only the original call contributes earlier words.
    * If a correction is private or does not fit, we cannot check the request without it.
+   * A session that left memory gives nothing from before the request, as in `saidBefore`.
    * `said` holds the same words by turn, with the time of each.
    */
   messageRequest(commandId: string, maxChars: number, typed?: TaskDispatch, after?: number) {
@@ -8520,6 +8521,7 @@ export class Ledger {
         return true;
       };
       const cleared = readCleared(db, sessionId, from?.callId);
+      const isWithheld = this.conversation.isWithheld(sessionId) === true;
       for (const row of later) {
         if (row.sessionId === sessionId && cleared.hides(row)) return;
         if (!include(row.eventId, row.text, row.createdAt)) return;
@@ -8539,6 +8541,7 @@ export class Ledger {
           .iterate(sessionId, cleared.through, start.sequence);
         const before = turns.length;
         for (const row of inSpokenOrder(db, sessionId, rows)) {
+          if (isWithheld && turns.length > before) break;
           const leg = voiceTurnLeg(row.eventId);
           if (!leg) continue;
           if ((this.usage.logicalCallForLeg(sessionId, leg) ?? leg) !== from.callId) break;
@@ -8547,7 +8550,8 @@ export class Ledger {
         }
         if (turns.length === before) return;
       }
-      return { instruction, said, revision: JSON.stringify([turns, instruction]), hasNewSpeech };
+      const revision = JSON.stringify([turns, instruction, isWithheld]);
+      return { instruction, said, revision, hasNewSpeech, isWithheld };
     });
   }
 
