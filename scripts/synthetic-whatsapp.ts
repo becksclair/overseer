@@ -100,6 +100,8 @@ export function syntheticWhatsApp(
   let subscriptions = 0;
   let connections = 0;
   let delivery: Delivery | undefined;
+  let reachable = true;
+  let refused = 0;
 
   /** What a draft tool returns, or nothing for a tool that only reads messages. */
   function draftResult(tool: string, args: Record<string, unknown>) {
@@ -232,6 +234,10 @@ export function syntheticWhatsApp(
       }
       if (method === "events/unsubscribe") return ok({ resultType: "complete" });
       if (method === "tools/call") {
+        if (!reachable) {
+          refused += 1;
+          return new Response("WhatsApp cannot be reached", { status: 503 });
+        }
         const drafted = draftResult(params.name, params.arguments);
         if (chats && params.name === "confirm_draft" && !drafted)
           return new Response("The connector stopped answering", { status: 502 });
@@ -270,6 +276,12 @@ export function syntheticWhatsApp(
     /** The current webhook target, absent until the daemon has subscribed. */
     delivery: () => delivery,
     subscriptions: () => subscriptions,
+    /** Every call to a tool fails while it is out of reach. */
+    reach(on: boolean) {
+      reachable = on;
+    },
+    /** How many calls found it out of reach. */
+    refused: () => refused,
     /** Every message she prepared, and whether it went out. `sends` only if it was sent again. */
     drafts: () =>
       [...drafts.values()].map(
