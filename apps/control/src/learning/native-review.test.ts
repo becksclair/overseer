@@ -97,9 +97,10 @@ test("the learning tools act once per dispatch, only for the owner's own request
     kind: "result",
     status: "correction-recorded",
   });
-  expect(await tools.invoke(markTool, { previousRead: model }, owner)).toMatchObject({
-    kind: "denied",
-  });
+  for (const previousRead of [voice, model])
+    expect(await tools.invoke(markTool, { previousRead }, owner)).toMatchObject({
+      kind: "denied",
+    });
   const others = bindBrainLearningTools(() => live, reviewed("saved"));
   expect(await others.invoke(markTool, { previousRead: model }, owner)).toEqual({
     kind: "denied",
