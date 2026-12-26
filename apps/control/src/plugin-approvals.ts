@@ -3,6 +3,7 @@ import {
   SHORT_APPROVAL_SUMMARY,
   type OutgoingMessage,
   type PluginMcpApproval,
+  type VoiceProvider,
 } from "@overseer/protocol";
 import {
   cardHolder,
@@ -89,6 +90,9 @@ const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
 };
 const BEING_CHECKED =
   "Nothing was done, and the owner was not asked: another call for the same thing that they asked for is being checked right now. Look at what became of that one first. If this one is still needed then, it can be tried again.";
+
+const UNRECORDED =
+  "Overseer needs a record of this before it is done, and could not write one just now.";
 
 /** What a card shows of a call. Not every app can show a message or a long summary. */
 export type ShownCall = Pick<PluginMcpApproval["args"], "message" | "summary">;
@@ -489,7 +493,12 @@ type Pending = {
   /** Shows the card again if it has to say something else of the tries before it by now. */
   review(): void;
   current(): boolean;
-  finish(outcome: PluginApprovalOutcome, showsMessageReasons?: boolean): void;
+  /** With the owner's answer, `keepAnswer` writes its receipt. Throws if a yes cannot be kept. */
+  finish(
+    outcome: PluginApprovalOutcome,
+    showsMessageReasons?: boolean,
+    keepAnswer?: () => void,
+  ): void;
 };
 
 /** Writes out what a reader cannot see, so that nothing of it goes unnoticed. */
@@ -658,12 +667,35 @@ export class PluginApprovals {
   }
 
   /**
-   * Keeps what has become of a card, unless it still waits: that one ends with the daemon. If it
-   * cannot be kept, the call goes on.
+   * Keeps that something is about to be done, with what `claim` writes, or says why it must not be.
+   * Other tasks after a restart know of it only from here, so nothing may go out before this.
    */
-  #save(card: OwnerCard, how: "add" | "update" = "update") {
+  #keep(card: OwnerCard, claim: () => string | undefined): string | undefined {
+    let refusal: string | undefined;
     try {
-      this.#store[how](card);
+      this.ledger.database
+        .transaction(() => {
+          refusal = claim();
+          // Takes back whatever was written beside it.
+          if (refusal) throw new Error(refusal);
+          this.#store.add(card);
+        })
+        .immediate();
+    } catch (error) {
+      if (refusal) return refusal;
+      note("approval.unsaved", { error });
+      return UNRECORDED;
+    }
+    return undefined;
+  }
+
+  /**
+   * Keeps what has become of a card since it was approved. If it cannot be kept, the ledger still
+   * has it as under way, so a new daemon says that nobody knows whether it went through.
+   */
+  #save(card: OwnerCard) {
+    try {
+      this.#store.update(card);
     } catch (error) {
       note("approval.unsaved", { error });
     }
@@ -1363,8 +1395,6 @@ export class PluginApprovals {
           doubt = "You said no to this before, in the same request.";
         if (!doubt && action && !freeClaims().length)
           doubt = "What you asked for was done or tried once already in this request.";
-        if (!doubt && message)
-          doubt = this.#claim(scope, message, stated!.asked, true, callOutcome, asked.fromDraft);
         if (!doubt) {
           const now = Date.now();
           this.#approvedAt = Math.max(now, this.#approvedAt + 1);
@@ -1377,15 +1407,21 @@ export class PluginApprovals {
             ...times,
             state: "approved",
           };
-          this.#addCard(sent);
-          this.#save(sent, "add");
-          this.#reviewWaiting();
-          this.#follow(sent, callOutcome, (state) => {
-            // The worker reports an action that was done.
-            if (message || cameToNothing(state)) this.#report({ ...change, state });
-          });
-          goesAsAsked?.(stillCurrent);
-          return settle("approved", { approvalId }, true);
+          doubt = this.#keep(sent, () =>
+            message
+              ? this.#claim(scope, message, stated!.asked, true, callOutcome, asked.fromDraft)
+              : undefined,
+          );
+          if (!doubt) {
+            this.#addCard(sent);
+            this.#reviewWaiting();
+            this.#follow(sent, callOutcome, (state) => {
+              // The worker reports an action that was done.
+              if (message || cameToNothing(state)) this.#report({ ...change, state });
+            });
+            goesAsAsked?.(stillCurrent);
+            return settle("approved", { approvalId }, true);
+          }
         }
       }
       const summary = message
@@ -1555,8 +1591,31 @@ export class PluginApprovals {
       if (openOrder) this.#openOrders.add(openOrder);
       const outcome = await new Promise<PluginApprovalOutcome>((resolve) => {
         let settled = false;
-        const finish = (result: PluginApprovalOutcome, showsMessageReasons = false) => {
+        const finish: Pending["finish"] = (result, showsMessageReasons, keepAnswer) => {
           if (settled) return;
+          const yes: Partial<OwnerCard> = {};
+          if (result === "approved") {
+            const now = Date.now();
+            this.#approvedAt = Math.max(now, this.#approvedAt + 1);
+            Object.assign(yes, { state: result, at: this.#approvedAt, since: now });
+            // Without an outcome to wait for, the operator makes the call itself and sees it.
+            const isOwn = !callOutcome;
+            if (isOwn) yes.isOwnTool = true;
+            if (isOwn && !ownOutcome) yes.isUntracked = true;
+            if (isOwn && !shown.cutOff) yes.told = { state: result, at: now };
+            // Before the call can start, so that a stop from here on cannot lose it.
+            const unkept = this.#keep({ ...shown, ...yes }, () => {
+              keepAnswer?.();
+              if (stated && settlesRecipient && showsMessageReasons)
+                asked?.approved(stated, plugin);
+              const refusal =
+                message &&
+                this.#claim(scope, message, stated?.asked, false, callOutcome, asked?.fromDraft);
+              // The device it was asked on may have left. The card's own record then stands alone.
+              return refusal === UNRECORDED ? refusal : undefined;
+            });
+            if (unkept) throw new Error(`Nothing was done, and the card stays open. ${unkept}`);
+          } else keepAnswer?.();
           settled = true;
           clearInterval(timer);
           signal.removeEventListener("abort", withdraw);
@@ -1565,20 +1624,8 @@ export class PluginApprovals {
             this.#pending.delete(session);
           }
           if (result === "approved") {
-            const now = Date.now();
-            this.#approvedAt = Math.max(now, this.#approvedAt + 1);
-            if (message)
-              this.#claim(scope, message, stated?.asked, false, callOutcome, asked?.fromDraft);
-            if (stated && settlesRecipient && showsMessageReasons) asked?.approved(stated, plugin);
-            // Without an outcome to wait for, the operator makes the call itself and sees it.
-            const isOwn = !callOutcome;
             this.#upAt.set(shown, since);
-            Object.assign(shown, { state: result, at: this.#approvedAt, since: now });
-            if (isOwn) shown.isOwnTool = true;
-            if (isOwn && !ownOutcome) shown.isUntracked = true;
-            if (isOwn && !shown.cutOff) shown.told = { state: result, at: now };
-            // Before the call can start, so that a stop from here on cannot lose it.
-            this.#save(shown, "add");
+            Object.assign(shown, yes);
           } else {
             // Record a refusal before handing control back to any other worker.
             if (result === "declined" && message)
@@ -1714,8 +1761,6 @@ export class PluginApprovals {
     outcome: Promise<AllowedCallOutcome> | undefined,
     fromDraft = false,
   ): string | undefined {
-    const session = this.ledger.actionSession(sessionId);
-    if (!session) return "That conversation is gone.";
     const ofRequest = `request-message:${sessionId}:${taskId}:`;
     const sentTo = recipientKeys(message).map((key) => `${ofRequest}to:${fingerprint(key)}:`);
     // A worker cannot mint another permission by paraphrasing the draft. The marker
@@ -1727,11 +1772,11 @@ export class PluginApprovals {
       ...(asked ? [`${ofRequest}asked:${fingerprint(statementKey(asked))}`] : []),
     ];
     const createdAt = new Date().toISOString();
-    const commandOf = (id: string): DaemonApprovalCommand => ({
+    const commandOf = (id: string, provider: VoiceProvider): DaemonApprovalCommand => ({
       protocolVersion: 1,
       sessionId,
       connectionEpoch,
-      provider: session.provider,
+      provider,
       taskId,
       source: "system",
       ingestionPolicy: "eligible",
@@ -1757,20 +1802,22 @@ export class PluginApprovals {
     try {
       database
         .transaction(() => {
-          if (isOnlyIfNew && (ids.some(isTaken) || (!fromDraft && single.some(isTaken))))
+          const session = this.ledger.actionSession(sessionId);
+          if (!session) refusal = "That conversation is gone.";
+          else if (isOnlyIfNew && (ids.some(isTaken) || (!fromDraft && single.some(isTaken))))
             refusal = "This request has already sent it, tried to, or had your no.";
           else if (isOnlyIfNew && sentTo.some(blocksRecipient))
             refusal = fromDraft
               ? "This request already tried to send them a message."
               : "It is not certain that an earlier message to them came through.";
           else {
-            claimed = ids.filter((id) => !isTaken(id)).map(commandOf);
+            claimed = ids.filter((id) => !isTaken(id)).map((id) => commandOf(id, session.provider));
             for (const command of claimed) this.ledger.reserveDaemonApprovalReceipt(command);
           }
         })
         .immediate();
     } catch {
-      return "Overseer could not note down that it goes out.";
+      return UNRECORDED;
     }
     if (refusal) return refusal;
     void outcome
@@ -1812,13 +1859,15 @@ export class PluginApprovals {
       throw new Error("Plugin approval is stale or unavailable");
     }
     const outcome = { status: "succeeded" as const, eventRefs: [] };
-    this.ledger.database
-      .transaction(() => {
-        this.ledger.reserveDaemonApprovalReceipt(command);
-        this.ledger.completeDaemonApprovalReceipt(command, outcome);
-      })
-      .immediate();
-    pending.finish(decision === "approve" ? "approved" : "declined", showsMessageReasons);
+    const keepAnswer = this.ledger.database.transaction(() => {
+      this.ledger.reserveDaemonApprovalReceipt(command);
+      this.ledger.completeDaemonApprovalReceipt(command, outcome);
+    }).immediate;
+    pending.finish(
+      decision === "approve" ? "approved" : "declined",
+      showsMessageReasons,
+      keepAnswer,
+    );
     return { duplicate: false, outcome };
   }
 }

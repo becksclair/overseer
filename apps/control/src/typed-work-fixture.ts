@@ -35,7 +35,7 @@ export type Step =
   | { says: string; call?: Call }
   | "answers"
   | "fails";
-export type Card = { approvalId: string; state: string; taskId: string };
+export type Card = { approvalId: string; state: string; taskId: string; reason?: string };
 
 export const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
 
