@@ -697,6 +697,7 @@ function desktopEvidence(
       return "verified" as const;
     },
     awaitingReadback: () => unsettled.some(({ sent }) => sent),
+    hasProof: () => proofSeen,
     hasRefusal: () => unsettled.some(({ sent }) => !sent),
     refusal: () => unsettled.findLast(({ notice }) => notice)?.notice,
     /** Nothing later in this request can support an answer. */
@@ -899,6 +900,9 @@ export function bindDesktop(
   const written = reading ? undefined : options.written;
   /** From the first input that could save, an empty list of written files is news too. */
   let mayHaveSaved = false;
+  // A refused launch consumes the snapshot, but not earlier proof or disk observations.
+  // Only the model can match a write to the requested file and destination.
+  let observedWrite = false;
   let dialogOpen = false;
   const correcting = !!run.fileScope?.correcting;
   const tools = reading
@@ -985,6 +989,8 @@ export function bindDesktop(
       evidence.hasRefusal() ||
       (reportingAfterRepeat && verifiedFile);
     if (partial && claim !== "observed") return;
+    if (!reading && evidence.hasRefusal() && (observedWrite || evidence.hasProof()))
+      return "partial";
     // A report phrased as an observation can still describe a file change
     // we independently verified. An unresolved sibling always takes priority.
     if (!partial && fileReport === "effect") return "verified";
@@ -1229,13 +1235,16 @@ export function bindDesktop(
       }
       if (replan || refusedGesture || repeatedRefusal)
         desktopTelemetry({ kind: "decision", id, stepId, status: "progress", operation: "replan" });
+      const filesWritten = mayHaveSaved ? written?.list() : undefined;
+      observedWrite = !!filesWritten?.files.some((file) => !file.unfinished);
+
       // Overwrite the entire nested member so there is no second route to the bytes.
       const data = {
         ...result,
         // There is no tool to press them with.
         ...(oneLook && { menuCommands: undefined, menuNote: undefined }),
         ...observationOnly(),
-        ...(mayHaveSaved && { filesWritten: written?.list() }),
+        ...(mayHaveSaved && { filesWritten }),
         ...(replan && { repeatedRoute: true }),
         ...((replan || refusedGesture || repeatedRefusal) && {
           repetition: refusedGesture

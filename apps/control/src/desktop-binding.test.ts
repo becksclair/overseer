@@ -43,6 +43,7 @@ async function setup(
   repeatMalformed = false,
   script: [string, object][] = [[toolCall, args]],
   answer: string | ((round: number) => string | [string, object]) = "The list is ready.",
+  request = "Which windows are open?",
 ) {
   const profile = mkdtempSync(join(tmpdir(), "overseer-desktop-eval-"));
   cleanups.push(() => rmSync(profile, { recursive: true, force: true }));
@@ -119,7 +120,7 @@ async function setup(
     AbortSignal.any([stop.signal, AbortSignal.timeout(GIVE_UP_MS)]),
   );
   const sent = await operator.dispatch(
-    { kind: "prompt", commandId: "look", text: "Which windows are open?" },
+    { kind: "prompt", commandId: "look", text: request },
     { tools: bound ?? listing },
   );
   expect(sent.kind).toBe("accepted");
@@ -3334,6 +3335,18 @@ test("a missing closed window in a parallel lookup still supports a scoped answe
   expect(p.binding.desktop!.canReport!("effect")).toBe(false);
 });
 
+test("a refused launch can leave verified input to describe without a current image", async () => {
+  const { play, state, binding } = evidence();
+  await play([
+    look(),
+    press("a", { effect: "verified", proof: proof("text"), observation: frame() }),
+    disabled,
+  ]);
+  state.latest = undefined;
+  expect(binding.desktop!.canReport!("observed")).toBe(true);
+  expect(binding.desktop!.canReport!("effect")).toBe(false);
+});
+
 test("an uncertain dispatch still blocks both scopes after a parallel refusal", async () => {
   const { play, binding } = evidence();
   await play([look(), unsure, disabled, look(other)]);
@@ -3653,6 +3666,97 @@ test("alternating desktop_observe ping-pong across two windows with changing vid
   ).toBe(true);
   expect(stops).toBe(1);
 });
+
+test.each(["saved", "clarify", "unfinished", "uncertain", "refused"] as const)(
+  "a refused Finder launch after Safari (%s)",
+  async (scenario) => {
+    const saved = scenario === "saved" || scenario === "clarify";
+    const submitted = saved || scenario === "unfinished";
+    let inputs = 0;
+    const written: WrittenFiles = {
+      input() {
+        inputs++;
+      },
+      list: () => ({
+        files: submitted
+          ? [
+              {
+                name: "page.pdf",
+                folder: "Desktop",
+                bytes: 934,
+                inputsSince: inputs - 1,
+                ...(!saved && { unfinished: true as const }),
+              },
+            ]
+          : [{ name: "private-unrelated.txt", folder: "Documents", inputsSince: 0 }],
+        more: 0,
+      }),
+      async settle() {},
+      dispose() {},
+    };
+    const p = proposalFixture(
+      async (name) => {
+        if (name === "desktop_launch_app") {
+          // SkyDesktop clears all snapshots before asking the service to launch.
+          p.state.latest = undefined;
+          return { kind: "refused", code: "MacosAppLaunchDisabled", reason: "private-recovery" };
+        }
+        const sheet = name === "desktop_observe";
+        p.state.latest = sheet ? "sheet" : "after";
+        const observation = {
+          id: p.state.latest,
+          window: { ...draft, app: "Safari", title: "private-title" },
+          width: 10,
+          height: 10,
+          png: new Uint8Array(pixels),
+          elements: sheet ? [{ id: 1, role: "dialog" }] : [],
+          omitted: 0,
+          accessibility: "complete" as const,
+        };
+        if (sheet) return { kind: "observation", observation };
+        return {
+          kind: "action",
+          action: "desktop_click",
+          completed: submitted,
+          effect: submitted ? "changed" : "unknown",
+          observation,
+          ...(submitted && { filePanelSubmitted: "save" as const }),
+        };
+      },
+      false,
+      false,
+      undefined,
+      "on",
+      written,
+    );
+    const script: [string, object][] = [["desktop_observe", { app: "Safari" }]];
+    if (scenario !== "refused")
+      script.push(["desktop_click", { observation: "sheet", x: 2, y: 3 }]);
+    script.push(["desktop_launch_app", { bundle_id: "com.apple.finder" }]);
+    const report =
+      "The PDF is on your Desktop. I couldn't open Finder because app launches are disabled.";
+    const { events, wire } = await setup(
+      "",
+      {},
+      p.binding,
+      false,
+      script,
+      (round) => (scenario === "clarify" && round === 1 ? "All done." : "[observed] " + report),
+      "Export this Safari page as page.pdf on my Desktop.",
+    );
+    expect(p.state.stopped).toEqual(
+      saved ? [] : ["Opening apps is disabled in the Mac desktop service."],
+    );
+    expect(events.at(-1)?.kind).toBe(saved ? "completed" : "failed");
+    expect(JSON.stringify(events).includes(report)).toBe(saved);
+    expect(JSON.stringify(events)).not.toMatch(/private-|All done|\[observed\]/u);
+    if (saved) {
+      expect(wire.at(-1)).toContain("filesWritten");
+      expect(wire.at(-1)).toContain("934");
+    }
+    if (scenario === "clarify") expect(JSON.parse(wire.at(-1)!).tools).toEqual([]);
+  },
+);
 
 describe("files written during a request", () => {
   const sheet = [{ id: 1, role: "dialog", label: "save" }];
