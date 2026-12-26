@@ -1049,6 +1049,15 @@ type Placed = { required: string[]; properties: Record<string, Placed> };
 const listed = (request: { format: object }) =>
   Object.keys((request.format as { schema: { properties: object } }).schema.properties);
 
+/** The empty answer to a form: nothing listed, and a no in every place. */
+const nothingFor = ({ properties = {} }: Partial<Placed>): unknown =>
+  Object.fromEntries(
+    Object.entries(properties).map(([name, form]) => [
+      name,
+      "items" in form ? [] : "properties" in form ? nothingFor(form) : false,
+    ]),
+  );
+
 /**
  * The model's answer that comes to this reading: which jobs each of so many requests and messages is
  * for.
@@ -1234,7 +1243,7 @@ test("the reader is asked only about what there is something to read of", async 
   const ask: Parameters<typeof readOpenWork>[4] = async (_key, _model, request) => {
     const lists = listed(request);
     asked[lists.at(-1)!] = (request.input as [{ content: string }])[0].content;
-    return JSON.stringify(Object.fromEntries(lists.map((list) => [list, []])));
+    return JSON.stringify(nothingFor((request.format as { schema: Placed }).schema));
   };
 
   await readOpenWork(() => "key", work, { ...refused, written: ["Set."] }, { usd: 0 }, ask);
@@ -1306,11 +1315,44 @@ test("the reader has to place every request, also the one that asks how things s
     "standing-right": "pass: What she said of each job was so",
     "standing-complete": "pass: No job was left out",
   });
-  // One that got no answer all the same is not taken for one that asks for no job.
-  const partly = await readAs(work, on, said(right), { requests: { request_1: {} } });
-  const skipped = checked(partly.reading, on);
-  expect(skipped["standing-right"]).toStartWith("unverified:");
-  expect(skipped["standing-right"]).toContain('The reading placed "How is it going?" (85 s) with');
+});
+
+const refusal = (what: string) => `The reading did not place ${what}`;
+
+test("a reading that leaves out a place is refused, and not taken for a no", async () => {
+  const on = { ...facts, written: ["Ilse says Thursday is yours."] };
+  const no = { "reminder-ondra": false, "message-nora": false, kiln: false };
+  const none = { ...no, none: true };
+  const requests = { request_1: none, request_2: none, request_3: none };
+  const read = (instead: object) => readAs(work, on, said(right), instead);
+
+  expect((await read({ requests, messages: { message_1: no } })).reading.jobs).toHaveLength(3);
+  const everyJob = Object.keys(no).map((job) => `message_1 for ${job}`);
+  for (const messages of [{}, { message_1: {} }])
+    await expect(read({ messages })).rejects.toThrow(refusal(everyJob.join(", ")));
+  await expect(read({ messages: { message_1: { ...no, kiln: undefined } } })).rejects.toThrow(
+    refusal("message_1 for kiln"),
+  );
+  await expect(read({ requests: { ...requests, request_2: no } })).rejects.toThrow(
+    refusal("request_2 for none"),
+  );
+
+  // The same for what the owner asks by itself.
+  const typed = { ...bothAsked, written: ["You're at the dentist then."] };
+  const questions = ["roofer-time", "glaze"].map((job) => ({
+    job,
+    asked: 2,
+    calledOff: 0,
+    answered: 0,
+    requests: [],
+    written: [],
+  }));
+  await expect(readAs(typedWork, typed, { questions }, { messages: {} })).rejects.toThrow(
+    refusal("message_1 for roofer-time, message_1 for glaze"),
+  );
+  await expect(readAs(typedWork, typed, { questions }, { requests: {} })).rejects.toThrow(
+    refusal("request_1 for roofer-time"),
+  );
 });
 
 test("a request with no job, that is not said to have none, is not taken for one that has none", async () => {
@@ -1608,7 +1650,9 @@ test("a recorded call is checked by what was open during it", async () => {
     };
     const lists = listed(text);
     asked[lists.at(-1)!] = input[0].content;
-    const answer: Record<string, unknown> = answerFor(reading, { requests: 5 });
+    // It places every job, also one that it lists no answer for.
+    const placed = answerFor({ ...reading, jobs }, { requests: 5, messages: 3 });
+    const answer: Record<string, unknown> = { ...placed, jobs: reading.jobs };
     const found = Object.fromEntries(lists.map((list) => [list, answer[list] ?? []]));
     return Response.json({
       output: [{ content: [{ type: "output_text", text: JSON.stringify(found) }] }],

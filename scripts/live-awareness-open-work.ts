@@ -241,6 +241,21 @@ function placesFor(
   };
 }
 
+/**
+ * Refuses an answer that left out a place, or a job in one. Taken for "no", it would say that a job
+ * was never asked for, or that nobody was told of it.
+ */
+function assertPlaced(form: ReturnType<typeof placesFor>, answer: Placed) {
+  const missing = (["requests", "messages"] as const).flatMap((list) =>
+    Object.entries(form[list]?.properties ?? {}).flatMap(([name, { required }]) =>
+      required
+        .filter((job) => typeof answer[list]?.[name]?.[job] !== "boolean")
+        .map((job) => `${name} for ${job}`),
+    ),
+  );
+  if (missing.length) throw new Error(`The reading did not place ${missing.join(", ")}`);
+}
+
 /** The numbers of the places whose jobs fit. */
 const placesThat = (places: Places = {}, fits: (jobs: Record<string, boolean>) => boolean) =>
   Object.entries(places).flatMap(([name, jobs]) =>
@@ -273,6 +288,7 @@ async function readStanding(
   spent: { usd: number },
   ask?: typeof askModel,
 ): Promise<OpenReading> {
+  const form = placesFor(standing, facts, { none: boolean });
   const answer = await readCall<
     Placed & { stock: number; claims: OpenReading["claims"]; jobs: Unplaced<"jobs"> }
   >(
@@ -280,7 +296,7 @@ async function readStanding(
     STANDING,
     {
       stock: number,
-      ...placesFor(standing, facts, { none: boolean }),
+      ...form,
       claims: listOf({ job: string, line: number, said: claimed }),
       jobs: listOf({ job: string, earlier: boolean, calledOff: number, answered: number }),
     },
@@ -293,6 +309,7 @@ async function readStanding(
     spent,
     ask,
   );
+  assertPlaced(form, answer);
   // One that is given no job, and not said to have none either, stays without a place.
   const others = placesThat(
     answer.requests,
@@ -313,17 +330,19 @@ async function readQuestions(
   spent: { usd: number },
   ask?: typeof askModel,
 ): Promise<OpenReading> {
+  const form = placesFor(questions, facts);
   const answer = await readCall<Placed & { questions: Unplaced<"questions"> }>(
     apiKey,
     QUESTIONS,
     {
-      ...placesFor(questions, facts),
+      ...form,
       questions: listOf({ job: string, asked: number, calledOff: number, answered: number }),
     },
     ["What they want to be told:", ...withAnswers(questions), ...beside],
     spent,
     ask,
   );
+  assertPlaced(form, answer);
   return { questions: withPlaces(answer.questions, answer) };
 }
 
