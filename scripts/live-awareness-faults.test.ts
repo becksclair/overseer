@@ -415,6 +415,7 @@ test("a call is checked from its own log, what was said on it and what its work 
   const asked: Record<string, string> = {};
   let skipping = false;
   let broken: string | undefined;
+  const firstFailed = Promise.withResolvers<void>();
   network = spyOn(globalThis, "fetch").mockImplementation((async (
     _url: string,
     init: RequestInit,
@@ -424,6 +425,7 @@ test("a call is checked from its own log, what was said on it and what its work 
       text: { format: object };
     };
     const list = listed(request.text);
+    if (broken !== undefined && list !== "held") await firstFailed.promise;
     asked[list] = request.input[0].content;
     const found = {
       held: skipping
@@ -477,14 +479,28 @@ test("a call is checked from its own log, what was said on it and what its work 
 
   // What the model answered is there to look into, every time, and so is an answer that is no reading.
   broken = "I would rather not.";
+  const parse = JSON.parse;
+  // The others are answered once the first has failed, and what waited on that failure has run.
+  const parsing = spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+    if (text === broken) setTimeout(firstFailed.resolve, 0);
+    return parse(text, reviver) as unknown;
+  });
   await expect(assess(folder, undefined, () => "invented")).rejects.toThrow();
+  parsing.mockRestore();
   const readings = (await refused.text()).trimEnd().split("\n");
   expect(readings).toHaveLength(2);
   const [first, second] = readings.map(
-    (line) => JSON.parse(line) as { why: string; answers: string[] },
+    (line) =>
+      JSON.parse(line) as {
+        why: string;
+        answers: { instructions: string; input: [{ content: string }]; answer: string }[];
+      },
   );
   expect(first).toMatchObject({ why: "incomplete" });
-  expect(first!.answers).toContain('{"held":{}}');
+  const ofTurns = first!.answers.find(({ answer }) => answer === '{"held":{}}')!;
+  expect(ofTurns.instructions).toContain("turn_1 is the first of them");
+  expect(ofTurns.input[0].content).toBe(asked.held!);
   expect(second!.why).toContain("SyntaxError");
-  expect(second!.answers).toContain(broken);
+  // All four were asked at once, and the ones that were answered after the first had failed are kept.
+  expect(second!.answers.map(({ answer }) => answer)).toEqual([broken, broken, broken, broken]);
 });

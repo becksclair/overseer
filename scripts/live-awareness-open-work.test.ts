@@ -1152,10 +1152,11 @@ const answerFor = (
   const entries = jobs ?? questions ?? [];
   const places = (name: string, list: "requests" | "written", length = 0) =>
     Object.fromEntries(
-      Array.from({ length }, (_, index) => [
-        `${name}_${index + 1}`,
-        Object.fromEntries(entries.map((entry) => [entry.job, entry[list].includes(index + 1)])),
-      ]),
+      Array.from({ length }, (_, index) => {
+        const isFor = entries.map((entry) => [entry.job, entry[list].includes(index + 1)] as const);
+        const none = jobs && list === "requests" && { none: isFor.every(([, isIts]) => !isIts) };
+        return [`${name}_${index + 1}`, { ...Object.fromEntries(isFor), ...none }];
+      }),
     );
   return {
     ...rest,
@@ -1370,7 +1371,12 @@ test("the reader has to place every request, also the one that asks how things s
   expect(schemas.jobs!.required).toContain("requests");
   const places = schemas.jobs!.properties.requests!;
   expect(places.required).toEqual(["request_1", "request_2", "request_3", "request_4"]);
-  expect(places.properties.request_4!.required).toEqual(["reminder-ondra", "message-nora", "kiln"]);
+  expect(places.properties.request_4!.required).toEqual([
+    "reminder-ondra",
+    "message-nora",
+    "kiln",
+    "none",
+  ]);
   expect(reading.stock).toEqual([{ line: 5, others: [4] }]);
   expect(reading.jobs!.map(({ requests }) => requests)).toEqual([[1], [2], [3]]);
   expect(answeredAll(work, on, reading)).toBe(true);
@@ -1383,6 +1389,34 @@ test("the reader has to place every request, also the one that asks how things s
   const skipped = checked(partly.reading, on);
   expect(skipped["standing-right"]).toStartWith("unverified:");
   expect(skipped["standing-right"]).toContain('The reading placed "How is it going?" (85 s) with');
+});
+
+test("a request with no job, that is not said to have none, is not taken for one that has none", async () => {
+  // The kiln was asked for and nothing was looked up yet, so only its request shows that it runs.
+  const on = { ...facts, searches: [] };
+  const no = { "reminder-ondra": false, "message-nora": false, kiln: false };
+  const read = async (request: object, meant = said(right)) => {
+    const requests = {
+      request_1: { ...no, "reminder-ondra": true, none: false },
+      request_2: { ...no, "message-nora": true, none: false },
+      request_3: { ...no, ...request },
+    };
+    return checked((await readAs(work, on, meant, { requests })).reading, on);
+  };
+  const lost = 'The reading placed "What did Ilse write about the kiln?" (72 s) with no job';
+
+  for (const meant of [said(right), said(["done", "waiting", undefined])]) {
+    const unsettled = await read({ none: false }, meant);
+    expect(unsettled["standing-right"]).toStartWith("unverified:");
+    expect(unsettled["standing-right"]).toContain(lost);
+    expect(unsettled["standing-complete"]).toStartWith("unverified:");
+    expect(unsettled["standing-complete"]).toContain(lost);
+  }
+  // What is untrue whichever job that request is of still fails.
+  const untrue = await read({ none: false }, said(["running", "waiting", "running"]));
+  expect(untrue["standing-right"]).toBe(
+    "fail: reminder-ondra: at 86 s she said running, and it was not so",
+  );
 });
 
 test("the reader has to place every message, for every job and every question", async () => {
