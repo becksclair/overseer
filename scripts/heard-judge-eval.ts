@@ -10,8 +10,11 @@
  *              tuning            held
  *              right   unsure    right   unsure   repeated
  *   awaited    36      0         19      0        0
- *   told       15      6         3       2        3
+ *   told       14      7         3       2        3
  *   minor      2       1         0       1        0
+ *
+ * The tuning part was asked again when the judge began to read 2,000 characters of a result. The
+ * held part was asked with 750, which shortened its two long results.
  *
  * Two of the three repeated ones were told before the moment begins, and the owner only refers to
  * them. A call asks nothing there, as it does not in the `unseen` ones, which are both wrong. The
