@@ -3807,6 +3807,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const materializeExpiredTerminal = (event: EventEnvelope, originEventSequence?: number) => {
     if (!event.taskId) return;
+    // The note has all of it, and no call is given the rest any more.
+    toldEarlier.delete(event.taskId);
     showResultNote(event);
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
     const binding = ledger.operatorGeneration(event.sessionId);

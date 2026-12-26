@@ -2,7 +2,7 @@
  * What the daemon does with a report that waits in the call until a part before it was compared with
  * what she had said herself, if the call changes meanwhile.
  */
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { authenticateDesktop, liveGateway, openDesktop } from "./analysis-runtime-fixture.ts";
 import {
@@ -160,6 +160,47 @@ test.each([
   expect(c.spoken()).toHaveLength(2);
   expect(c.spoken()[1]).toContain(RESULT);
   expect(c.spoken()[1]).not.toContain(first);
+});
+
+test.each([
+  ["after its end was held back", true],
+  ["before the work ended", false],
+])("what was left to tell is forgotten when the call ends %s", async (_when, isHeldBack) => {
+  const left = new Set<Map<unknown, unknown>>();
+  const { set } = Map.prototype;
+  // Nothing outside shows it: the daemon would only hold every such answer for as long as it runs.
+  using _ = spyOn(Map.prototype, "set").mockImplementation(function (
+    this: Map<unknown, unknown>,
+    key,
+    value,
+  ) {
+    if (Array.isArray(value) && value[0]?.text === RESULT) left.add(this);
+    return set.call(this, key, value);
+  });
+  await using c = await call();
+  operatorReply(c.operator, "first", "Two couriers come.");
+  await c.isJudged();
+  c.decide(true);
+  await until(() => c.spoken().length === 1);
+  if (isHeldBack) {
+    operatorReply(c.operator, "second", RESULT);
+    operatorFinish(c.operator, "done");
+    await until(() => c.callback() === "sending");
+    await c.isJudged();
+    c.push("session.paused");
+    c.decide();
+    await until(() => c.callback() === "eligible");
+    expect([...left].map(({ size }) => size)).toEqual([1]);
+  }
+  expect((await c.desktop.endCall()).ok).toBeTrue();
+  if (!isHeldBack) {
+    operatorReply(c.operator, "second", RESULT);
+    operatorFinish(c.operator, "done");
+  }
+  // The result is kept for later instead, which is when this call is done with it.
+  await until(() => c.ledger.database.query("SELECT 1 FROM late_outcome_candidates").get());
+  expect([...left].map(({ size }) => size)).toEqual([0]);
+  expect(c.spoken()).toHaveLength(1);
 });
 
 test("a failure that standby kept back is told once it is over", async () => {
