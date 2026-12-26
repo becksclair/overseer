@@ -5277,7 +5277,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (done.commandId === task.commandId) {
           doneSoFar.delete(key);
           try {
-            followWorkDone(done, task);
+            followWorkDone(done);
           } catch (error) {
             options.onError?.(error);
           }
@@ -8903,26 +8903,35 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (change.message) tellCardText(change, change.message, call);
     }
   };
+  const doneSources = (done: WorkDone, voiceSessionId: string) =>
+    joinSources([
+      cardSources(done, voiceSessionId),
+      // Anyone can have named the thread.
+      ...(done.what.kind === "thread" ? [from("coding")] : []),
+    ]);
   /**
    * The request has ended, and its result can leave out what was done on the way. So what they asked
    * for on this call is followed there by itself until they have heard it, from when it was done.
    */
-  const followWorkDone = (done: WorkDone & { atMs: number }, task: TaskDispatch) => {
+  const followWorkDone = (done: WorkDone & { atMs: number }) => {
     const { sessionId, commandId, what } = done;
     const connection = openAiConnections.get(sessionId);
     const isTheirs = () => isOwnersSession(sessionId);
     // It can have been saved at another try since, and that is followed then.
     if (what.did === "refused") return;
-    // What was typed is answered in the chat. What she saw is for her alone.
-    if (!takesNews(connection) || !isTheirs() || ledger.isTyped(commandId) || isVisualTask(task))
-      return;
+    // What was typed is answered in the chat.
+    if (!takesNews(connection) || !isTheirs() || ledger.isTyped(commandId)) return;
+    // They can have hung up since. It is still their call if it only lost its connection.
+    const askedOn = ledger.delegationForTask(sessionId, done.taskId)?.providerSessionId;
+    const legs = callLegs(ledger.database, sessionId, connection.providerSessionId);
+    if (!askedOn || !legs.includes(askedOn)) return;
     options.openAiRealtime?.followResult?.(
       { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId },
       {
         id: `${commandId}:${doneKey(done)}`,
         about: controlPrompts(sessionLocale(sessionId)).doneFact(what),
         // As private as the result itself, which can say the same.
-        sources: cardSources(done, sessionId),
+        sources: doneSources(done, sessionId),
         request: requestOf(commandId),
         states: [],
         isPending: () => done.stillHolds() && isTheirs(),
@@ -8979,13 +8988,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ...aboutIt,
           brief: prompts.workDoneBrief(what),
           // Rules have no label on a call, which has them all as they are.
-          sources: isRule
-            ? []
-            : joinSources([
-                cardSources(done, voiceSessionId),
-                // Anyone can have named the thread.
-                ...(what.kind === "thread" ? [from("coding")] : []),
-              ]),
+          sources: isRule ? [] : doneSources(done, voiceSessionId),
           restsOn: isRule ? NOTHING : cardWork(done, voiceSessionId),
           isCurrent,
         });

@@ -108,8 +108,9 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   in a silence. The text comes from the same records as the silent note, and not from the worker. She
   can have told it from the moment that note went out, so a confirmation in passing counts. It has
   the privacy marks of the request, and is let go once the thing no longer stands like that. What was
-  typed is answered in the chat, and what came of a look is not followed. Nor is anything after a
-  restart of the daemon, after the call, or from a request that had already ended when it was done.
+  typed is answered in the chat. Not followed is what was refused, or what was done after a restart
+  of the daemon, on another call than the one they asked on, or by a request that had already ended.
+  It is still the same call if it only lost its connection.
 - **Asked for on another device.** If such a request ends during a call, typed or said on a call that
   is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
   It is only for her to know, and corrects what the call had as still open. Of something private she

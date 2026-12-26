@@ -15,6 +15,8 @@ import { openAiCall } from "./runtime-fixture.ts";
 import { recordedSources } from "./source-labels.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import * as typedElsewhere from "./said-elsewhere.ts";
+import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
+import { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { type Call, startTypedWork, type Step, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -62,6 +64,18 @@ class Voice extends FakePhoneRealtime {
   }
 }
 
+/** Each connection has an ID of its own, as with the provider. The first is `rtc_mac`. */
+class Lines extends Voice {
+  override async createCall(input: Parameters<Voice["createCall"]>[0]) {
+    const made = await super.createCall(input);
+    const earlier = this.created.length - 1;
+    return earlier ? { ...made, providerSessionId: `${made.providerSessionId}:${earlier}` } : made;
+  }
+  override isCallActive({ voiceSessionId }: Parameters<Voice["isCallActive"]>[0]) {
+    return this.active.has(voiceSessionId);
+  }
+}
+
 async function onCall(voice = new Voice(), options: Partial<OperatorRuntimeOptions> = {}) {
   const work = await startTypedWork({ openAiRealtime: voice, ...options });
   const desk = await work.owner("mac", undefined, CARDS);
@@ -101,7 +115,8 @@ async function onCall(voice = new Voice(), options: Partial<OperatorRuntimeOptio
       voice.outputs.filter(
         ({ output }) => (output as { status?: string } | undefined)?.status === "completed",
       ),
-    hangUp: () => openAiCall(work.runtime, "DELETE", { sessionId: "mac", connectionEpoch: epoch }),
+    hangUp: (extra: { reason?: string } = {}) =>
+      openAiCall(work.runtime, "DELETE", { sessionId: "mac", connectionEpoch: epoch, ...extra }),
   };
 }
 
@@ -184,6 +199,43 @@ describe("what a job that was asked for on the call has done", () => {
     left.desk.approve(card);
     await hasEnded(left);
     expect(left.voice.followed).toEqual([]);
+  });
+
+  test.each([
+    ["not on a new call after they hung up", {}, 0],
+    ["on the same call after it lost its connection", { reason: "media-recovery" }, 1],
+  ])("is followed only on the call that they asked on: %s", async (_, end, times) => {
+    const at = await onCall(new Lines());
+    const { desk, voice, asks, waits, hangUp, starts } = at;
+    await asks([SAVE, MESSAGE]);
+    const card = await desk.card();
+    await waits();
+    await hangUp(end);
+    await starts();
+    expect(voice.created).toHaveLength(2);
+
+    desk.approve(card);
+    await hasEnded(at);
+    expect(voice.followed).toHaveLength(times);
+  });
+
+  test("comes with the coding threads as a source if it is about one", async () => {
+    const thread = { threadId: "harbour", title: "Harbour map", status: "running" };
+    const inspector: T3ReadOnlyInspector = {
+      listThreads: async () => ({ threads: [thread], nextCursor: null }),
+      readThreadActivity: async () => ({ thread, items: [] }),
+      listPendingQuestions: async () => ({ requestIds: [] }),
+      readPendingQuestion: async (_, prompt) => ({ prompt }),
+    };
+    const t3Watcher = new T3ThreadWatcher({ inspector, now: () => 0 });
+    t3Watcher.watch("harbour");
+    const { voice, asks, done, results } = await onCall(undefined, { t3Watcher });
+    await asks([["stop_watching_t3_thread", { threadId: "harbour" }], { says: "All set." }]);
+    await until(() => results().length > 0);
+    const [{ result }] = voice.followed as [Voice["followed"][number]];
+    expect(result.about).toContain("no longer watched");
+    expect(result.sources).toContainEqual(expect.objectContaining({ kind: "coding" }));
+    expect(result.sources).toEqual(done()[0]!.sources!);
   });
 
   test("is tried for each thing if one cannot be followed", async () => {
