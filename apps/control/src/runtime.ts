@@ -9102,8 +9102,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const { sessionId, commandId, what } = done;
     const task = ledger.taskDispatchForCommand(commandId);
     // One that has ended can still finish what it was at. No later call needs to hear of that.
-    if (!startedCall && task && !task.completedAt)
-      doneSoFar.set(key, { ...done, atMs: Date.now() });
+    // What a refusal left as it was still stands and may have to be heard, so it takes no place of it.
+    if (!startedCall && task && !task.completedAt) {
+      const place = what.did === "refused" ? `${key}:refused` : key;
+      // A later call is told in this order, and what came last has to be last there as well.
+      doneSoFar.delete(place);
+      doneSoFar.set(place, { ...done, atMs: Date.now() });
+    }
     const isPrivate = () =>
       !areNamed(recordedSources(ledger.database, sessionId, done.taskId)) ||
       service.isWithheldTask(sessionId, done.taskId) ||
@@ -13222,7 +13227,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             }
           : [],
       ),
-      activeWork,
+      activeWork: (id, job) => {
+        const task = workKnownToCall(id, job);
+        return task && standingOf(task);
+      },
       offered: openAiConnections.get(sessionId)?.offer?.instruction,
       isOwners: isOwnersSession,
       isOwnersTask: (asked) =>
@@ -14237,7 +14245,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const state = workerResultState(results, {
       locale,
       onTheirWay,
-      drafts: (id) => workers.pendingDrafts(id),
       told: ambient.results,
       ...(results && { isCurrent: () => canPeekContext(sessionId) }),
     });
@@ -16090,19 +16097,39 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const workKnownToCall = (sessionId: string, id?: string) =>
     meantTask(sessionId, id, (task) => task.state === "active" && isKnownToCall(task));
 
-  /** How it stands with the session's running task, as far as the operator has said. */
-  function activeWork(sessionId: string, id?: string): ActiveWork | undefined {
-    const task = workKnownToCall(sessionId, id);
+  /**
+   * How it stands with the work of the session's calls. With `callId` only if that is the request
+   * it was started by: while the result of one is still checked, the next can be running.
+   */
+  function activeWork(sessionId: string, callId?: string): ActiveWork | undefined {
+    const task = workKnownToCall(sessionId);
     if (!task) return undefined;
-    const { step, awaitsApproval } = task;
+    if (
+      callId !== undefined &&
+      ledger.delegationForTask(sessionId, task.taskId)?.providerCallId !== callId
+    )
+      return undefined;
+    return standingOf(task);
+  }
+
+  /** How it stands with a running task, as far as the operator has said. */
+  function standingOf(task: ActiveTask): ActiveWork {
+    const { sessionId, step, awaitsApproval } = task;
     const waitsFor = openQuestion(task)
       ? "answer"
       : awaitsApproval || service.waitingApproval(sessionId, task.taskId, task.commandId)
         ? "approval"
         : undefined;
+    const helpers = options.brainSubagents?.stillRunning(
+      task.taskId,
+      sessionId,
+      ledger.currentGenerations(sessionId),
+      (agentId) => helperNameSources({ ledger, service }, sessionId, agentId),
+    );
     return {
       ...(step && { step: { text: step.text, at: step.at } }),
       ...(waitsFor && { waitsFor }),
+      ...(helpers && helpers.running.length + helpers.unnamed > 0 && { helpers }),
       sources: recordedSources(ledger.database, sessionId, task.taskId),
     };
   }

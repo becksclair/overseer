@@ -12,6 +12,7 @@ import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 function startMessenger() {
   const received: string[] = [];
   const calls: string[] = [];
+  const savedProofs = new Map<string, string>();
   /** What the answers to its messages and notes wait for. */
   let mayAnswer: Promise<void> | undefined;
   const done = (name: string, text = "") => {
@@ -100,6 +101,7 @@ function startMessenger() {
         async ({ text }) => {
           done("save_draft", text);
           const draft = { text, proof: "v1", status: "awaiting_confirmation" };
+          savedProofs.set(text, draft.proof);
           return {
             structuredContent: draft,
             content: [{ type: "text", text: JSON.stringify(draft) }],
@@ -118,7 +120,7 @@ function startMessenger() {
             [review]: {
               version: 1,
               kind: "chat",
-              digest: proof,
+              digest: savedProofs.get(text) ?? proof,
               service: "Messenger",
               recipient: { kind: "person", name: "Nora", number: "+12025550101" },
               text,
@@ -144,6 +146,24 @@ function startMessenger() {
           await mayAnswer;
           return answer;
         },
+      );
+      // Like WhatsApp, the same tool can send a draft or cancel it.
+      server.registerTool(
+        "confirm_draft",
+        {
+          inputSchema: { ...shown, decision: z.enum(["cancel", "send"]) },
+          annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+          _meta: {
+            [review]: {
+              tool: "show_message",
+              arguments: ["text", "proof"],
+              digest: "proof",
+              when: { decision: "send" },
+              otherwise: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+            },
+          },
+        },
+        async ({ decision, text }) => done(decision, text),
       );
       // Says nothing of what it does, as many plugins do.
       server.registerTool("next", { description: "Turn to the next page." }, async () =>

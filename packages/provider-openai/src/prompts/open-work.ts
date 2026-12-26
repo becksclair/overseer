@@ -69,6 +69,9 @@ export type OpenWorkWords = {
 export const isUnconfirmedJob = ({ by, state }: Pick<OpenWorkLine, "by" | "state">) =>
   by === "coding_agent" && state === "unconfirmed";
 
+/** Marks where names and words that can be anyone's begin and end. None of them can end it. */
+export const fencedWork = (text: string) => `<<<work\n${text.replace(/>{3,}/gu, ">")}\nwork>>>`;
+
 /** `leftOut` counts those for which there was no room. */
 export function openWorkText(
   words: OpenWorkWords,
@@ -97,12 +100,9 @@ export function openWorkText(
   const note = words.leftOut(
     left.map(([state, count]) => `${count} ${words.kinds[state as OpenWorkState]}`).join(", "),
   );
-  return `${words.intro}\n<<<work\n${[
-    ...lines.map((line) => `- ${line}`),
-    ...(left.length ? [note] : []),
-  ]
-    .join("\n")
-    .replace(/>{3,}/gu, ">")}\nwork>>>`;
+  return `${words.intro}\n${fencedWork(
+    [...lines.map((line) => `- ${line}`), ...(left.length ? [note] : [])].join("\n"),
+  )}`;
 
   function lineOf(work: OpenWorkLine): string {
     const { what, by, askedOn, state, seconds, question, questionIs, step } = work;

@@ -1272,7 +1272,7 @@ async function startDaemon(
     videoTransmitting: (voiceSessionId) => camera?.isVideoTransmitting(voiceSessionId) ?? false,
     onSilentVisualDelegation: (delegation) => voice?.handleSilentVisualDelegation(delegation),
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
-    activeWork: (voiceSessionId) => voice?.activeWork(voiceSessionId),
+    activeWork: (voiceSessionId, callId) => voice?.activeWork(voiceSessionId, callId),
     openWork: (voiceSessionId) => voice?.openWork(voiceSessionId),
     kept: () => keptForOwner(ledger, ownerClock.timeZone),
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),

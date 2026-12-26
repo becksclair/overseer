@@ -73,7 +73,7 @@ export async function conversation({
     onVisualQuestion() {},
     isExternalPhoneSession: (session) => runtime.sessionTrustTier(session) !== "owner",
     activeTask: (session) => runtime.activeTaskInstruction(session),
-    activeWork: (session) => runtime.activeWork(session),
+    activeWork: (session, callId) => runtime.activeWork(session, callId),
     openWork: (session) => runtime.openWork(session),
     waitingTask: (session) => runtime.waitingTask(session),
     canInspectScreen: () => !camera,
