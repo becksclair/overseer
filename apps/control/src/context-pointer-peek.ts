@@ -697,7 +697,8 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
 }
 
 /** Look only for details missing from a directly matched call summary. Never fall back
- * to a time window or the session as a whole when the provider leg is unknown. */
+ * to a time window or the session as a whole when the provider leg is unknown. What it gives are the
+ * owner's own words alone, so it does not matter what else the call heard. */
 export function recallVoiceTurns(
   database: Database,
   store: ContextPointerStore,
@@ -711,7 +712,7 @@ export function recallVoiceTurns(
   const leg = pointer?.providerSessionId;
   if (
     !pointer ||
-    pointer.trust !== "owner_memory" ||
+    pointer.trust === "fenced_phone_caller" ||
     !leg ||
     leg.includes(":") ||
     leg === current?.providerSessionId ||
