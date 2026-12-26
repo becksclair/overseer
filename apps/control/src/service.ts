@@ -7064,6 +7064,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       phoneTrust?: ExternalPhoneBindOptions,
       bindOptions?: {
         skipDeferredWrap?: boolean;
+        /** Told every tool the request got, also those that wait behind the tool search. */
+        onBound?: (tools: ReadonlySet<string>) => void;
         voiceSteer?: () => number;
         /**
          * Whether Overseer itself asks for the rest of the request, and the owner has added nothing
@@ -8086,6 +8088,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         },
       };
+      bindOptions?.onBound?.(new Set(registry.tools.map(({ name }) => name)));
       // A selected lookup is personal, so nothing from its turn is evidence for a procedure.
       const finalBinding =
         procedures && !lookup

@@ -140,11 +140,14 @@ function checkSources(
     .replay(SESSION, 0)
     .events.filter(({ taskId, type }) => taskId === ended!.taskId && type === "AssistantTurnFinal");
   const records = JSON.stringify(ledger.brainTranscripts.transcripts.load(`${SESSION}/1`));
+  // By the label of what was read. The word alone can also stand in what a turn is told. The records
+  // hold JSON inside JSON.
+  const hasReadCalendar = records.replaceAll("\\", "").includes('"kind":"calendar"');
   // The label also outlives the text that was withdrawn. A notice of the daemon's own adds none.
   if (replies.length) {
     const sources = recordedSources(ledger.database, SESSION, ended!.taskId!);
     expect(areNamed(sources) ? sources.map(({ kind }) => kind) : sources).toEqual(
-      records.includes("calendar") ? ["calendar", "session"] : [],
+      hasReadCalendar ? ["calendar", "session"] : [],
     );
   }
   const by = (speaker: string) =>

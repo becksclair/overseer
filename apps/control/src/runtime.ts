@@ -284,6 +284,8 @@ import {
   type VoiceCallEndRequest,
 } from "./voice-call-tools.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
+import { obsidianFindNotesToolName } from "./obsidian-read.ts";
+import { missingSources, OWNER_SOURCES, sourceFacts, type OwnerSource } from "./source-facts.ts";
 import {
   callOf,
   ambientSources,
@@ -3601,6 +3603,55 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return [local, calendar, scene].filter(Boolean).join("\n\n");
   };
 
+  /** By session, what the last turn of its Brain thread had no tool for. Lost with the daemon. */
+  const lackedSources = new Map<string, { generation: number; sources: readonly OwnerSource[] }>();
+  /** What a turn of the owner's own conversation can look at with the tools it was given. */
+  const turnSourceFacts = (
+    sessionId: string,
+    tools: ReadonlySet<string>,
+    trigger: DaemonToolTrigger | undefined,
+  ) => {
+    if (!isPrivateConversation(sessionId)) return;
+    const slots = currentVoice(sessionId)?.ambient?.slots;
+    const { complete = [], partial = [] } = slots?.knowledge() ?? {};
+    const isDesktopChat =
+      trigger !== "read-only" && latestSessionOwner(ledger.database, sessionId) === "desktop";
+    const isAway = !service.currentDaemonToolContext(sessionId);
+    const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    if (!generation) return;
+    const last = lackedSources.get(sessionId);
+    const scope = { voiceSessionId: sessionId, threadGeneration: generation };
+    const text = sourceFacts({
+      tools,
+      lackedBefore:
+        last?.generation === generation
+          ? last.sources
+          : ledger.brainTranscripts.hasTurns(scope)
+            ? OWNER_SOURCES
+            : [],
+      connected: {
+        calendar: !!options.googleCalendarRead,
+        mail: !!options.fastmailRead,
+        // Without a list of notes to search, its only tool opens one by its path.
+        notes: !!options
+          .obsidianRead?.()
+          ?.bind(() => false)
+          ?.tools.some(({ name }) => name === obsidianFindNotesToolName),
+      },
+      workerReadsNotes: options.brainSubagents?.readsNotes(sessionId) === true,
+      listsInNotes: !!options.dashboardRead?.(),
+      usablePlugins: options.brainSubagents?.usablePlugins() ?? [],
+      voiceHas: [...complete, ...partial],
+      voiceAnswersCalendar: complete.includes("deviceCalendar"),
+      ...(isDesktopChat ? isAway && { desktopApp: "away" } : { desktopApp: "elsewhere" }),
+    });
+    return {
+      text,
+      accepted: () =>
+        void lackedSources.set(sessionId, { generation, sources: missingSources(tools) }),
+    };
+  };
+
   const assertOpenAiCall = (call: FunctionCall) => {
     const connection = openAiConnections.get(call.voiceSessionId);
     if (!connection || connection.providerSessionId !== call.providerSessionId)
@@ -4212,6 +4263,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const event of committed.events) service.publish(event);
     for (const sessionId of sessionIds) {
       sessionOperators.delete(sessionId);
+      lackedSources.delete(sessionId);
       openAiConnections.get(sessionId)?.ambient?.slots.close();
       lastCall.day.clear();
       openAiConnections.delete(sessionId);
@@ -5122,6 +5174,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               !claimed.cancelledBy &&
               !claimed.foregroundToolsClosed &&
               sessionTrustTier(claimed.sessionId) === currentTrustTier;
+            let bound: ReadonlySet<string> = new Set();
             const tools =
               inline && driverOf(operator.target) === "brain"
                 ? undefined
@@ -5139,6 +5192,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     allowVoicePlugins,
                     currentPhoneTrust,
                     {
+                      onBound: (names) => (bound = names),
                       voiceSteer: () => claimed.additions?.length ?? 0,
                       isFollowUp: () => claimed.isSentBack === true,
                       ...(allowVoicePlugins &&
@@ -5199,7 +5253,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (driverOf(operator.target) === "brain" && binding && canPromptAgain(claimed))
                 claimed.requestTools = { binding, trustTier: currentTrustTier };
               const asked = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
-              const sent = cued.kind === "prompt" ? cued : undefined;
+              const facts =
+                driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup
+                  ? turnSourceFacts(claimed.sessionId, bound, effectiveTrigger)
+                  : undefined;
+              const action =
+                facts?.text && cued.kind === "prompt"
+                  ? {
+                      ...cued,
+                      deviceContext: [cued.deviceContext, facts.text].filter(Boolean).join("\n\n"),
+                    }
+                  : cued;
+              const sent = action.kind === "prompt" ? action : undefined;
               recordTold(claimed, driverOf(operator.target), [
                 asked
                   ? askedSources(ledger.database, claimed.sessionId, asked.providerSessionId)
@@ -5209,7 +5274,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 currentTrustTier === "owner" ? (background?.sources ?? []) : [],
                 sent?.deviceContext ? deviceSources(claimed.sessionId) : [],
               ]);
-              result = await operator.dispatch(cued, {
+              result = await operator.dispatch(action, {
                 ...taskContext(claimed, operator, currentTrustTier),
                 ...((readSaid || readNews) && {
                   background: (told) => joinLate(readSaid?.(told), readNews?.()),
@@ -5225,7 +5290,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   },
                 }),
               });
-              if (result.kind === "accepted") news?.accepted(cued.commandId);
+              if (result.kind === "accepted") {
+                news?.accepted(cued.commandId);
+                facts?.accepted();
+              }
             }
           } catch (error) {
             note("dispatch.failed", { task: claimed.commandId, error });
