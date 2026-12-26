@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,6 +10,8 @@ import {
   PluginOAuthCallbackRegistry,
   PortableMcpAuthRequiredError,
   PortableMcpSignInChangedError,
+  type PortableMcpScopeReviewRequired,
+  readPortableMcpSignIn,
   renewExpiredSignIn,
   requestedScopesForAuth,
   shareTokenRefreshes,
@@ -20,6 +22,7 @@ import {
 
 type MockOAuthOptions = {
   issueRefreshToken?: boolean;
+  grantedScope?: string | null;
   expiresIn?: number;
   failTokenExchange?: boolean;
   onTokenRequest?: () => Promise<void> | void;
@@ -129,7 +132,10 @@ function startMockOAuthServer(options: MockOAuthOptions = {}) {
             token_type: "Bearer",
             expires_in: expiresIn,
             ...(refreshToken && { refresh_token: refreshToken }),
-            ...(entry.scope && { scope: entry.scope }),
+            scope:
+              options.grantedScope === undefined
+                ? entry.scope
+                : (options.grantedScope ?? undefined),
           });
         }
         if (grantType === "refresh_token") {
@@ -738,4 +744,322 @@ describe.each([
     expect(await late.answer()).toBeInstanceOf(PortableMcpAuthRequiredError);
     expect(late.stored()).toEqual([]);
   });
+});
+
+test("a read-only sign-in adds only reviewed scopes, including after cancellation and restart", async () => {
+  using server = startMockOAuthServer();
+  const options = {
+    stateDirectory: mkdtempSync(join(tmpdir(), "overseer-asked-")),
+    id: { plugin: "notes", server: "api" },
+    serverUrl: server.mcpUrl,
+    oauth: {
+      type: "oauth" as const,
+      baseScopes: ["notes.read"],
+      defaultScopes: ["notes.read", "notes.delete"],
+    },
+  };
+  const connect = (scopeApproval?: string) =>
+    startPortableMcpOAuthConnect({ ...options, scopeApproval, force: true });
+  const review = async (approval?: string) => {
+    try {
+      const session = await connect(approval);
+      session.cancel();
+      throw new Error("Started authorization without review");
+    } catch (error) {
+      if (!(error instanceof Error && "review" in error)) throw error;
+      return (error as PortableMcpScopeReviewRequired).review;
+    }
+  };
+  try {
+    await approve(await startPortableMcpOAuthConnect({ ...options, readOnly: true }));
+    const provider = createRuntimeOAuthProvider(options);
+    const token = (await provider.tokens())!.access_token;
+    const refuse = (scope: string) =>
+      renewExpiredSignIn(
+        provider,
+        server.mcpUrl,
+        async () =>
+          new Response(null, {
+            status: 403,
+            headers: {
+              "WWW-Authenticate": `Bearer realm="notes, files", error="insufficient_scope", scope="${scope}"`,
+            },
+          }),
+      )(server.mcpUrl, { headers: { authorization: `Bearer ${token}` } });
+    await expect(refuse("notes.read notes.write notes.write")).rejects.toThrow("wider permission");
+    const first = await review();
+    expect(first).toMatchObject({ additional: ["notes.write"], readOnly: true });
+    await expect(refuse("notes.share")).rejects.toThrow("wider permission");
+    const second = await review(first.approval);
+    expect(second.additional).toEqual(["notes.write", "notes.share"]);
+    expect(second.approval).not.toBe(first.approval);
+    expect(server.counts().registerCount).toBe(1);
+
+    const cancelled = await connect(second.approval);
+    cancelled.cancel();
+    await expect(cancelled.waitForCompletion()).rejects.toThrow("cancelled");
+    expect((await provider.tokens())?.access_token).toBe(token);
+    expect(await review()).toEqual(second);
+
+    const retry = await startPortableMcpOAuthConnect({
+      ...options,
+      scopeApproval: second.approval,
+    });
+    expect(new URL(retry.authorizationUrl!).searchParams.get("scope")).toBe(
+      "notes.read notes.write notes.share",
+    );
+    await approve(retry);
+    expect(server.counts().refreshCount).toBe(0);
+    await expect(connect(second.approval)).rejects.toBeInstanceOf(PortableMcpSignInChangedError);
+    await expect(refuse("late")).rejects.toThrow();
+    const status = await readPortableMcpSignIn(
+      options.stateDirectory,
+      options.id,
+      server.mcpUrl,
+      true,
+    );
+    expect(status.scopeStatus).toBeUndefined();
+    const reconnect = await connect();
+    expect(new URL(reconnect.authorizationUrl!).searchParams.get("scope")).toBe(
+      "notes.read notes.write notes.share",
+    );
+    reconnect.cancel();
+    const narrow = await startPortableMcpOAuthConnect({ ...options, readOnly: true, force: true });
+    expect(new URL(narrow.authorizationUrl!).searchParams.get("scope")).toBe("notes.read");
+    narrow.cancel();
+  } finally {
+    rmSync(options.stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("only bounded, unambiguous Bearer scope names reach the owner", async () => {
+  using server = startMockOAuthServer();
+  const options = {
+    stateDirectory: mkdtempSync(join(tmpdir(), "overseer-challenge-")),
+    id: { plugin: "notes", server: "api" },
+    serverUrl: server.mcpUrl,
+    oauth: { type: "oauth" as const, defaultScopes: ["notes.read"] },
+  };
+  try {
+    await approve(await startPortableMcpOAuthConnect(options));
+    const provider = createRuntimeOAuthProvider(options);
+    const tokens = (await provider.tokens())!;
+    const challenge = async (params: string) => {
+      const send = renewExpiredSignIn(
+        provider,
+        server.mcpUrl,
+        async () =>
+          new Response(null, {
+            status: 403,
+            headers: {
+              "www-authenticate": `Bearer error="insufficient_scope", ${params}`,
+            },
+          }),
+      );
+      await expect(
+        send(server.mcpUrl, { headers: { authorization: `Bearer ${tokens.access_token}` } }),
+      ).rejects.toThrow("wider permission");
+    };
+    for (const bad of [
+      'other_scope="extra"',
+      'scope="extra", scope="other"',
+      'scope="a\\b"',
+      'scope="a  b"',
+      'scope="x"trailing',
+      'scope="open',
+      'scope="a\tb"',
+      `scope="${"a".repeat(129)}"`,
+      `scope="${"a ".repeat(32)}z"`,
+      `scope="${Array(9).fill("a".repeat(120)).join(" ")}"`,
+      `realm="${"a".repeat(4096)}", scope="extra"`,
+      `scope="${tokens.access_token}"`,
+      `scope="${tokens.refresh_token}"`,
+    ])
+      await challenge(bad);
+    await challenge('scope="notes:share"');
+    await expect(startPortableMcpOAuthConnect(options)).rejects.toMatchObject({
+      review: { additional: ["notes:share"], readOnly: false },
+    });
+    const readOnly = await startPortableMcpOAuthConnect({
+      ...options,
+      readOnly: true,
+      force: true,
+    });
+    expect(new URL(readOnly.authorizationUrl!).searchParams.get("scope")).toBe("notes.read");
+    readOnly.cancel();
+  } finally {
+    rmSync(options.stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test.each(["authorization URL", "legacy grant", "legacy metadata"])(
+  "a sign-in with no configured scopes keeps the previous ones from the %s",
+  async (source) => {
+    using server = startMockOAuthServer({
+      grantedScope: source === "legacy grant" ? "bifrost.read" : null,
+    });
+    const options = {
+      stateDirectory: mkdtempSync(join(tmpdir(), "overseer-previous-")),
+      id: { plugin: "notes", server: "api" },
+      serverUrl: server.mcpUrl,
+    };
+    try {
+      await approve(await startPortableMcpOAuthConnect(options));
+      const provider = createRuntimeOAuthProvider(options);
+      const stored = JSON.parse(readFileSync(provider.signIn, "utf8"));
+      if (source === "authorization URL") {
+        expect(stored.scope).toBe("bifrost.read bifrost.control");
+        delete stored.discoveryState;
+      } else delete stored.scope;
+      writeFileSync(provider.signIn, JSON.stringify(stored));
+      const send = renewExpiredSignIn(
+        provider,
+        server.mcpUrl,
+        async () =>
+          new Response(null, {
+            status: 403,
+            headers: {
+              "www-authenticate": 'Bearer error="insufficient_scope", scope="bifrost.share"',
+            },
+          }),
+      );
+      await expect(send(server.mcpUrl)).rejects.toThrow("wider permission");
+      const review = await startPortableMcpOAuthConnect(options).catch(
+        (error: PortableMcpScopeReviewRequired) => error.review,
+      );
+      if (!("approval" in review)) throw new Error("Missing scope review");
+      expect(review.additional).toEqual(["bifrost.share"]);
+      const next = await startPortableMcpOAuthConnect({
+        ...options,
+        scopeApproval: review.approval,
+      });
+      expect(new URL(next.authorizationUrl!).searchParams.get("scope")).toBe(
+        source === "legacy grant"
+          ? "bifrost.read bifrost.share"
+          : "bifrost.read bifrost.control bifrost.share",
+      );
+      next.cancel();
+    } finally {
+      rmSync(options.stateDirectory, { recursive: true, force: true });
+    }
+  },
+);
+
+test("an expired sign-in can be renewed without granting a permission left unchecked", async () => {
+  using server = startMockOAuthServer({
+    issueRefreshToken: false,
+    expiresIn: 0,
+    grantedScope: "notes.read",
+  });
+  const options = {
+    stateDirectory: mkdtempSync(join(tmpdir(), "overseer-decline-")),
+    id: { plugin: "notes", server: "api" },
+    serverUrl: server.mcpUrl,
+    oauth: { type: "oauth" as const, defaultScopes: ["notes.read", "notes.write"] },
+  };
+  try {
+    await approve(await startPortableMcpOAuthConnect(options));
+    const provider = createRuntimeOAuthProvider(options);
+    const send = (scope: string) =>
+      renewExpiredSignIn(
+        provider,
+        server.mcpUrl,
+        async () =>
+          new Response(null, {
+            status: 403,
+            headers: { "www-authenticate": 'Bearer error="insufficient_scope"' + scope },
+          }),
+      )(server.mcpUrl);
+    const unnamed = await send("").catch((error: unknown) => error);
+    expect(String(unnamed)).toContain("did not name a usable scope");
+    expect(String(unnamed)).not.toContain("will not help");
+    await provider.saveTokens({ access_token: "renewed", token_type: "Bearer", expires_in: 0 });
+    await expect(send(', scope="notes.write"')).rejects.toThrow(
+      "Signing in again helps only if the account is allowed this permission",
+    );
+    const status = () =>
+      readPortableMcpSignIn(options.stateDirectory, options.id, server.mcpUrl, true);
+    expect(await status()).toMatchObject({ status: "expired", scopeStatus: "not_granted" });
+    const review = await startPortableMcpOAuthConnect(options).catch(
+      (error: PortableMcpScopeReviewRequired) => error.review,
+    );
+    if (!("approval" in review)) throw new Error("Missing scope review");
+    const next = await startPortableMcpOAuthConnect({ ...options, scopeDecline: review.approval });
+    expect(new URL(next.authorizationUrl!).searchParams.get("scope")).toBe("notes.read");
+    await approve(next);
+    expect((await status()).scopeStatus).toBeUndefined();
+  } finally {
+    rmSync(options.stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("renaming a configured scope keeps approved extras and drops the old name", async () => {
+  using server = startMockOAuthServer({ issueRefreshToken: false, expiresIn: 0 });
+  const options = {
+    stateDirectory: mkdtempSync(join(tmpdir(), "overseer-rename-")),
+    id: { plugin: "notes", server: "api" },
+    serverUrl: server.mcpUrl,
+    oauth: { type: "oauth" as const, defaultScopes: ["read"] },
+  };
+  try {
+    await approve(await startPortableMcpOAuthConnect(options));
+    const send = renewExpiredSignIn(
+      createRuntimeOAuthProvider(options),
+      server.mcpUrl,
+      async () =>
+        new Response(null, {
+          status: 403,
+          headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="notes.share"' },
+        }),
+    );
+    await expect(send(server.mcpUrl)).rejects.toThrow("wider permission");
+    const review = await startPortableMcpOAuthConnect(options).catch(
+      (error: PortableMcpScopeReviewRequired) => error.review,
+    );
+    if (!("approval" in review)) throw new Error("Missing scope review");
+    await approve(
+      await startPortableMcpOAuthConnect({ ...options, scopeApproval: review.approval }),
+    );
+    options.oauth.defaultScopes = ["notes.read"];
+    const next = await startPortableMcpOAuthConnect(options);
+    try {
+      expect(new URL(next.authorizationUrl!).searchParams.get("scope")).toBe(
+        "notes.read notes.share",
+      );
+    } finally {
+      next.cancel();
+    }
+  } finally {
+    rmSync(options.stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("connect that only renews a token does not record new default scopes as requested", async () => {
+  using server = startMockOAuthServer({ grantedScope: null });
+  const options = {
+    stateDirectory: mkdtempSync(join(tmpdir(), "overseer-refresh-scope-")),
+    id: { plugin: "notes", server: "api" },
+    serverUrl: server.mcpUrl,
+    oauth: { type: "oauth" as const, defaultScopes: ["notes.read"] },
+  };
+  try {
+    await approve(await startPortableMcpOAuthConnect(options));
+    options.oauth.defaultScopes.push("notes.write");
+    expect((await startPortableMcpOAuthConnect(options)).alreadyAuthorized).toBe(true);
+    expect(server.counts().refreshCount).toBe(1);
+    const provider = createRuntimeOAuthProvider(options);
+    expect(JSON.parse(readFileSync(provider.signIn, "utf8")).scope).toBe("notes.read");
+    const send = renewExpiredSignIn(
+      provider,
+      server.mcpUrl,
+      async () =>
+        new Response(null, {
+          status: 403,
+          headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="notes.write"' },
+        }),
+    );
+    await expect(send(server.mcpUrl)).rejects.toThrow("has to sign in again");
+  } finally {
+    rmSync(options.stateDirectory, { recursive: true, force: true });
+  }
 });
