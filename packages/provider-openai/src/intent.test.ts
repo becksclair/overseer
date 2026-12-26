@@ -1530,6 +1530,66 @@ test("words about the screen stay there, however they are taken for a correction
   expect(await takenFor("desktop_followup", keeps, atWork, unsure)).toBe("desktop_followup");
 });
 
+test("a correction of what is kept counts beside the screen only if the words need no look at it", async () => {
+  const kept = ["For a sitter, ask Nora first."];
+  const yes = { choice: "yes", confidence: 0.9 };
+  const no = { choice: "no", confidence: 0.9 };
+  for (const desktopMode of ["on", "read"] as const) {
+    const onMac = { kept, desktopMode, allowVisual: true };
+    const judged = (choice: string, ...screen: (typeof yes)[]) =>
+      judgeChangesKept(choice, yes, onMac, undefined, screen).verdict;
+    expect(await judged("none", no, no)).toBe("delegate");
+    expect(await judged("none", yes, no)).toBe("visual");
+    expect(await judged("visual", yes, no)).toBe("visual");
+    expect(await judged("none", { ...no, confidence: 0.3 }, no)).toBe("none");
+    // Asked and not answered, it is not known to be about something else.
+    expect(await judged("none", { choice: "", confidence: 0 }, no)).toBe("none");
+  }
+  const onMac = { kept, desktopMode: "on" as const, allowVisual: true };
+  for (const screen of [
+    [yes, yes],
+    [{ ...no, confidence: 0.3 }, yes],
+    [{ choice: "", confidence: 0 }, no],
+  ])
+    expect(await judgeChangesKept("desktop", yes, onMac, undefined, screen).verdict).toBe(
+      "desktop",
+    );
+  // While she works there nobody asks about the screen.
+  const atWork = { ...onMac, allowVisual: false, desktopActive: true, desktopReference: true };
+  expect(await judgeChangesKept("desktop_followup", yes, atWork).verdict).toBe("delegate");
+});
+
+/** With the answers as they were counted. The limit that `puts_right` has would lose both. */
+test.each([
+  ["The sitter rule is wrong, drop the bit about Nora.", "desktop", 0.66, 0.6],
+  [
+    "Stop the call to the vet, and from now on never ring anybody before noon.",
+    "cancel",
+    0.38,
+    0.68,
+  ],
+])(
+  "“%s” is a correction, though it sounds like something to do on the Mac",
+  async (said, choice, confidence, operates) => {
+    const { verdict } = judgeChangesKept(
+      choice,
+      { choice: "yes", confidence },
+      {
+        dialogue: [{ role: "user", text: said }],
+        kept: ["For a sitter, ask Nora first."],
+        desktopMode: "on",
+        allowVisual: true,
+      },
+      undefined,
+      [
+        { choice: "no", confidence: 0.98 },
+        { choice: "yes", confidence: operates },
+      ],
+    );
+    expect(await verdict).toBe("delegate");
+  },
+);
+
 test("what a turn answers is told only once the jobs are judged too", async () => {
   const { promise: jobsJudged, resolve } = Promise.withResolvers<void>();
   const answers: Record<string, string> = {

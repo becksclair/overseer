@@ -67,6 +67,8 @@ type Verdicts = {
   asks_more?: Verdict;
   called_off?: Verdict;
   changes_kept?: Verdict;
+  puts_right?: Verdict;
+  needs_screen?: Verdict;
   lasting_wish?: Verdict;
   about_talk?: Verdict;
   /** What the judge of the jobs makes of it once told what is saved, if not the same. */
@@ -479,6 +481,20 @@ describe("a rule or a reminder that is changed", () => {
     expect(rest).toHaveLength(1);
   });
 
+  test("both also happen on the Mac if only the question of what they put right tells", async () => {
+    const onMac = { desktopMode: () => "on" as const, snapshotConnectionEpoch: () => 1 };
+    const c = await call([FERNS, CAT], { ...options, ...onMac });
+    const words = "Stop one of those two, and from now on it's Tom before Nora.";
+    const heard: Verdicts = { intent: ["cancel"], stops: ["job_2"], needs_screen: ["no"] };
+    await c.hears(words, { ...heard, puts_right: ["arrangement", 0.7] }, "item");
+    expect(c.stopped()).toEqual(["cat"]);
+    const rest = c.calls.filter(({ name }) => name !== "cancel_operator_task");
+    expect(rest).toMatchObject([{ name: "steer_operator", instruction: words, isLasting: true }]);
+    expect(rest).toHaveLength(1);
+    // The jobs are judged again by somebody who knows what is saved.
+    expect(c.askedOfJobs().map(({ input }) => input.includes(TOLD))).toEqual([false, true]);
+  });
+
   test("both also happen if other words have started work meanwhile", async () => {
     const open = [CAT];
     const c = await call(open, options);
@@ -666,6 +682,18 @@ describe("a rule or a reminder that is changed", () => {
     const c = await call([FERNS, CAT], { ...options, ...onMac });
     await c.hears(BOTH, { intent: ["ambient"], stops: ["job_2"], ...corrects });
     expect(c.calls).toEqual([]);
+  });
+
+  test("stops no job either while it is open whether the words are about the screen", async () => {
+    const onMac = { desktopMode: (): "on" => "on", snapshotConnectionEpoch: () => 1 };
+    const told = { stops: ["nothing"], chance: 0.1 } satisfies Verdicts["told"];
+    for (const needs_screen of [["no", 0.3], ["yes"]] satisfies Verdict[]) {
+      const c = await call([FERNS, CAT], { ...options, ...onMac });
+      const heard: Verdicts = { intent: ["none"], stops: ["job_2"], needs_screen, told };
+      await c.hears(CORRECTION, { ...heard, ...corrects });
+      expect(c.stopped()).toEqual([]);
+      expect(c.askedOfJobs().map(({ input }) => input.includes(TOLD))).toEqual([false, true]);
+    }
   });
 
   test("a reminder called off beside a stop is, and she asks what is to stop", async () => {

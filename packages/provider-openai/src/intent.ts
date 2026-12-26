@@ -1681,14 +1681,19 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       const needsScreen = askScreen ? additional.pop() : undefined;
       const callsOffReminder =
         calledOff?.choice === "reminder" && calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE;
+      const needsNoScreen =
+        needsScreen?.choice === "no" && needsScreen.confidence >= OFF_SCREEN_MIN_CONFIDENCE;
       const isOffScreen =
-        needsScreen?.choice === "no" &&
-        needsScreen.confidence >= OFF_SCREEN_MIN_CONFIDENCE &&
+        needsNoScreen &&
         !(
           operatesScreen?.choice === "yes" && operatesScreen.confidence >= OFF_SCREEN_MIN_CONFIDENCE
         );
+      const soundsLikeCorrection =
+        changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE;
+      // Not held to `isOffScreen` as well: that lost two of 110 counted corrections, which sounded
+      // like something to do on the Mac, such as "The sitter rule is wrong, drop the bit about Nora."
       const correctsKept =
-        (changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE) ||
+        (soundsLikeCorrection && (!askScreen || needsNoScreen)) ||
         (putsRight?.choice === "arrangement" &&
           (askScreen
             ? isOffScreen && putsRight.confidence >= PUTS_RIGHT_MIN_CONFIDENCE.offScreen
@@ -1708,7 +1713,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       const changesKeptThings =
         isWish || correctsKept || callsOffReminder || answer?.choice === "standing_instructions";
       let aboutJobs = await judgedJobs;
-      if (!changesKeptThings) {
+      // A mere correction sounds like a stop to somebody who does not know what is saved, also where
+      // nobody knows whether the words are about the screen.
+      if (!changesKeptThings && !soundsLikeCorrection) {
         if (aboutJobs) tellVerdict(aboutJobs);
       } else if (isForSomebodyElse && !isWish) {
         if (aboutJobs) tellVerdict(aboutJobs, () => ({ chance: 0 }));
