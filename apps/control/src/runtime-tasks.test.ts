@@ -801,7 +801,9 @@ describe("sending work back to the operator", () => {
         };
         const shown = await card();
         expect(shown.args.message.text).toBe("Violet text");
-        expect(openAiRealtime.watched.at(-1)?.brief).toContain("It has not been sent");
+        expect(openAiRealtime.watched.at(-1)?.brief).toContain(
+          "Nothing was sent through this card.",
+        );
         expect(JSON.stringify(openAiRealtime.watched)).not.toContain("Violet");
 
         // What the owner says meanwhile leaves the card up.
@@ -867,9 +869,12 @@ describe("sending work back to the operator", () => {
           await until(() => openAiRealtime.watched.length === 3);
           const { key, brief, toSay } = openAiRealtime.watched.at(-1)!;
           expect(key).toBe(`approval-card:${shown.approvalId}`);
-          expect(brief).toStartWith("Not sent, although the owner approved it");
+          expect(brief).toStartWith(
+            "Nothing was sent through this card, although the owner approved it",
+          );
           expect(brief).toContain('"mara@example.com"');
-          expect(toSay!()).toStartWith(`${brief} No card waits for them now.`);
+          const [fate] = brief.split(" This card showed them");
+          expect(toSay!()).toStartWith(`${fate} No card waits for them now.`);
           if (ending.endsWith("new media")) {
             // The connection that follows is told, so it counts as told to the call as a whole.
             const before = openAiRealtime.providerSessionId;
@@ -911,7 +916,9 @@ describe("sending work back to the operator", () => {
           // A second card before she could say it: the owner's tap was not on that one.
           const askingAgain = authorizePluginCall!({ ...email, outcome: Promise.resolve("done") });
           await until(() => openAiRealtime.watched.length === 4);
-          expect(toSay!()).toMatch(/^Not sent.*this same tap.*new card.*not answered yet/u);
+          expect(toSay!()).toMatch(
+            /^Nothing was sent through this card.*new card.*not answered yet/u,
+          );
           let again = await card();
           while (again.approvalId === shown.approvalId) again = await card();
           approve(again);

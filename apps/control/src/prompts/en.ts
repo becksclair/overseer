@@ -105,19 +105,44 @@ export const quotedLabel = (text: string) =>
   );
 
 /**
- * A note around a name from outside, quoted so that it stays a label in what she is told: a JSON
- * string, with the marks that look like its quotes escaped as well. A name that would not let the
- * note fit one append is cut and marked, so that nothing else in the note is what gets lost.
+ * A note around names from outside, quoted so that each stays a label in what she is told: a JSON
+ * string, with the marks that look like its quotes escaped as well. Names that would not let the
+ * note fit one append are cut and marked, so that nothing else in the note is what gets lost. The
+ * longest gives way first: a long plugin name does not cost her who a message is for.
  */
-export function withQuotedTitle(title: string, write: (quoted: string) => string) {
-  const kept = Array.from(title);
-  let note = write(quotedLabel(title));
-  while (kept.length && Buffer.byteLength(note) > APPEND_TOKENS) {
-    kept.pop();
-    note = write(quotedLabel(`${kept.join("")}…`));
+export function withQuotedNames(
+  names: readonly string[],
+  write: (...quoted: string[]) => string,
+): string {
+  const kept = names.map((name) => Array.from(name));
+  const quoted = names.map(quotedLabel);
+  let note = write(...quoted);
+  while (Buffer.byteLength(note) > APPEND_TOKENS && kept.some(({ length }) => length)) {
+    const sizes = quoted.map((label, index) =>
+      kept[index]!.length ? Buffer.byteLength(label) : 0,
+    );
+    const longest = sizes.indexOf(Math.max(...sizes));
+    kept[longest]!.pop();
+    quoted[longest] = quotedLabel(`${kept[longest]!.join("")}…`);
+    note = write(...quoted);
   }
   return note;
 }
+
+const MAYBE_DONE: ReadonlySet<string | undefined> = new Set([
+  "done",
+  "done_and_unknown",
+  "unreadable",
+  "unknown",
+]);
+
+/** Whether an earlier card may have done what this one can still do, or may have done as well. */
+export const canBeRepeat = ({ state, earlier }: Pick<PluginApprovalChange, "state" | "earlier">) =>
+  MAYBE_DONE.has(earlier) && (state === "waiting" || state === "approved" || MAYBE_DONE.has(state));
+
+/** What names a card next to its plugin: who the message is for, or else the action. */
+export const namedOn = ({ sendsMessage, to, tool }: PluginApprovalChange) =>
+  sendsMessage ? (to ?? "") : tool;
 
 export const EN_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer has no current conversation device.",
@@ -215,48 +240,60 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   terminalResultResponseInstructions:
     "The input is trusted structured status, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Do not announce a status label such as 'task completed' or 'verification passed', and mention checks only when the input reports them. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Do not add any facts absent from the input.",
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
-  approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier, onlyHere }, toSay) =>
-    withQuotedTitle(to ?? "", (quoted) => {
+  approvalCardBrief: (change, toSay) =>
+    withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
+      const { sendsMessage, to, state, earlier, onlyHere } = change;
       const subject = sendsMessage
-        ? `the message ${to ? `to ${quoted} ` : ""}through ${quotedLabel(plugin)}`
-        : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
-      const undone = sendsMessage ? "It has not been sent." : "It has not run.";
-      const unseen = `If they say that they tapped ${sendsMessage ? "Send" : "it"}, it is this same tap and not another try: the card showed them nothing of this.`;
-      const say = toSay
-        ? `${toSay === "new card" ? " A new card for it came up since and is not answered yet." : " No card waits for them now."} Unless they have heard it from you, it is of use to them now, with what could be done, in your own words.`
+        ? `the message ${to ? `to ${name} ` : ""}through ${plugin}`
+        : `the ${plugin} action ${name}`;
+      const nothing = `Nothing was ${sendsMessage ? "sent" : "done"} through this card`;
+      const tapped = `if they say that they tapped ${sendsMessage ? "Send" : "it"}, it may be this same tap`;
+      const unseen = ` This card showed them nothing of this: ${tapped}.`;
+      const once = `A card takes one tap and then closes, so another tap on this card does nothing: ${tapped}.`;
+      const unsure = "nobody knows whether that went through";
+      const became =
+        earlier &&
+        {
+          not_run: "that came to nothing before it reached the plugin",
+          refused: "the plugin answered with an error",
+          unreadable: unsure,
+          unknown: unsure,
+          done: "the plugin answered that without an error",
+          done_and_unknown:
+            "the plugin answered that without an error, and another's outcome is unknown",
+        }[earlier];
+      // The one place that says what the cards before this one came to, whatever became of this one.
+      const before = became
+        ? ` They approved an earlier card for the same, and ${became}${canBeRepeat(change) ? ", so this one can be a repeat" : ""}.`
         : "";
+      const say = toSay
+        ? `${toSay === "new card" ? " A new card is up, not answered yet." : " No card waits for them now."} Unless they heard it from you, it is of use to them now, with what could be done, in your own words.`
+        : "";
+      // What she is to say comes after the same note without it, which has all of this.
+      const rest = (more: string) => say || `${unseen} ${more}`;
+      // She needs this one again there, since she then speaks of what could be done.
+      const twice = " It is not tried again by itself: it could happen twice.";
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
-        case "waiting": {
-          const unsure =
-            "nobody knows whether that went through, so this one could do it a second time";
-          const before =
-            earlier &&
-            {
-              not_run: "that came to nothing before it reached the plugin",
-              refused: "the plugin answered with an error",
-              unreadable: unsure,
-              unknown: unsure,
-            }[earlier];
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${onlyHere ? "only on this device, because of a secret" : "wherever they have Overseer open"}. ${undone} Only the buttons on the card can approve it, a spoken yes cannot.${before ? ` They approved an earlier card for the same, and ${before}. This is a new question: you hear of an answer at once. A tap they speak of was on the earlier card.` : ""}`;
-        }
+        case "waiting":
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${onlyHere ? "only on this device, because of a secret" : "wherever they have Overseer open"}. ${nothing}. Only its buttons can approve it, a spoken yes cannot.${before}${before && " You hear at once of an answer to this one, so a tap they speak of was on an earlier card."}`;
         case "approved":
-          return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.`;
+          return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":
-          return `The owner approved it and the plugin has answered: ${subject}. What it said is in the task's result.`;
+          return `The owner approved it and the plugin has answered: ${subject}. What it said is in the task's result.${before} ${once}`;
         case "not_run":
-          return `${sendsMessage ? "Not sent" : "Not done"}, although the owner approved it: ${subject}. It never reached the plugin. ${unseen} That approval is used up. If they want another try, you can have a new card put up for it.${say}`;
+          return `${nothing}, although the owner approved it: ${subject}. It never reached the plugin.${before}${rest("That approval is used up. If they want another try, you can have a new card put up for it.")}`;
         case "refused":
-          return `The owner approved it and the plugin answered with an error: ${subject}. ${unseen} What the plugin said is in the task's result.${say}`;
+          return `The owner approved it and the plugin answered with an error: ${subject}.${before}${rest("What the plugin said is in the task's result.")}`;
         case "unreadable":
         case "unknown":
-          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."} ${unseen} It is not tried again by itself, it could happen twice.${say}`;
+          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."}${before}${twice}${say || unseen}`;
         case "declined":
-          return `The owner declined the card with ${subject}. ${undone}`;
+          return `The owner declined the card with ${subject}. ${nothing}.${before}`;
         case "unanswered":
-          return `The card with ${subject} closed without an answer. ${undone}`;
+          return `The card with ${subject} closed without an answer. ${nothing}.${before}`;
         default:
-          return `The card with ${subject} is no longer on screen and the owner had not answered it. ${undone}`;
+          return `The card with ${subject} is no longer on screen and the owner had not answered it. ${nothing}.${before}`;
       }
     }),
   olderThanCardBrief:
