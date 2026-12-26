@@ -802,10 +802,13 @@ export async function proveUnsent(page, { served }) {
   await input.fill("For this Overseer only");
   await isIdle(undefined);
 
-  // The database takes nothing. The draft keeps the message, which waits also after a restart.
+  // The database takes nothing. The draft keeps the message and knows its file again, so both wait
+  // also when the window has opened again, and an update of the app waits for them.
   await page.addInitScript(() => {
     if (localStorage.getItem("qa-offline")) window.qaCall.offline = true;
   });
+  await page.evaluate(() => window.qaCall.attach("map.txt"));
+  await has(0, 1);
   await page.evaluate(() => {
     localStorage.setItem("qa-offline", "1");
     IDBObjectStore.prototype.put = function () {
@@ -819,15 +822,19 @@ export async function proveUnsent(page, { served }) {
   await input.fill("Kept by the draft");
   await input.press("Control+Enter");
   await waiting.waitFor();
+  await isIdle("composer-attachments");
   await page.reload();
   await waiting.waitFor();
   await holds("");
+  await isIdle("composer-attachments");
   await page.evaluate(() => {
     localStorage.removeItem("qa-offline");
     window.qaCall.offline = false;
   });
   await waiting.waitFor({ state: "detached" });
   await page.locator(".chat-timeline").getByText("Kept by the draft").first().waitFor();
+  assert.deepEqual(await page.evaluate(() => window.qaCall.uploads), ["map.txt"]);
+  await has(0, 0);
 
   // A question still waits after a restart, whatever she did since.
   const event = (type, payload) =>
