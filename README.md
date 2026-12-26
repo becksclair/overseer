@@ -72,7 +72,7 @@ Clients send audio directly to the realtime provider. A provider plugs into the 
 | Identity, ordering, replay, correlation, pairing, and history | `overseerd`                                |
 | Durable autobiographical memory                               | Hindsight, reached directly by `overseerd` |
 
-Brain runs the reasoning loop inside `overseerd`. Approval cards confirm one exact effect (sending a message, removing a watch rule) before it runs. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
+Brain runs the reasoning loop inside `overseerd`. Approval cards confirm one exact effect (sending a message, removing a watch rule) before it runs. A [message you clearly asked for](#messages-to-other-people) needs none. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
 
 ## Operator configuration
 
@@ -1360,7 +1360,8 @@ when applicable and full instruction. **Allow once** applies only to that action
 expires after two minutes. Cancelling the request, reconnecting or restarting invalidates it.
 Job status stays read-only.
 
-Set `OVERSEER_TOOL_INTENT_DECISIONS=1` to enable a metered OpenAI Decisions check on the
+Set `OVERSEER_TOOL_INTENT_DECISIONS=1` to enable a metered OpenAI Decisions check. It covers
+[messages](#messages-to-other-people) and, as described here, the
 first coding action of each typed request after outside content. An earlier clean action
 uses up that opportunity. If the proposed text differs or the request omits a required job ID,
 the daemon goes straight to the card without calling OpenAI. Parallel proposals get separate
@@ -1374,7 +1375,7 @@ requests with attachments, transcript context or required lookups skip the check
 Only a confident match (at least 0.75) can proceed silently. The text must also match the
 owner's instruction and the owner must have named any existing job by ID. Otherwise the
 desktop must confirm or the action is refused. No classifier result can grant a tool, change
-its destination or skip a mandatory watch or draft card.
+its destination or skip a mandatory watch card.
 
 If the request ends while a new job is being sent, Overseer requests a stop. If a restart
 lost the job ID, ask for outstanding coding jobs in the same conversation. Calling
@@ -1426,6 +1427,21 @@ bundled resources. Enable only executables you trust.
 HTTP accepts HTTPS or loopback HTTP and connects directly without redirects. A tool
 invocation requires the daemon's authorization for its exact capability, revision,
 and validated arguments.
+
+### Messages to other people
+
+A plugin that saves a draft and shows it for review, such as WhatsApp or Fastmail, sends a message
+without a card if you said who gets it and what it says: "Tell Ilse that Tuesday works." Kate then
+says what went to whom. You see the exact message on a card first if she worded any of it, if it is
+unclear who or what you meant, or if the name fits several people. A second message in the same
+request, a file, a copy, a quoted message or a reaction also shows the card. This works in what you type
+and on your own calls in the app, not on the phone line.
+
+If Kate had read something by someone else first, as in "Read Ilse's mail and tell her yes", the card
+appears unless `OVERSEER_TOOL_INTENT_DECISIONS=1` is set and the check confirms that the message is
+what you asked for. That check sends OpenAI your request (up to 1,000 characters, on a call your
+latest turns), the recipient, the text and the subject. It sends nothing that was read. The rules are
+in [ADR 0003](docs/adr/0003-tool-plane-mcp-and-portable-plugins.md).
 
 ### Offer portable status reads
 

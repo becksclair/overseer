@@ -1115,12 +1115,12 @@ async function startDaemon(
     onError: (error: unknown) => console.error("Decisions request failed", errorMessage(error)),
   };
   const judgeToolIntent =
-    codingWorkers && process.env.OVERSEER_TOOL_INTENT_DECISIONS === "1"
+    process.env.OVERSEER_TOOL_INTENT_DECISIONS === "1"
       ? createToolIntentJudge(decisions)
       : undefined;
   if (judgeToolIntent)
     console.log(
-      "Coding intent checks send eligible typed Brain requests and action metadata to the metered OpenAI Decisions API",
+      "Intent checks send eligible owner requests, the messages they ask for and action metadata to the metered OpenAI Decisions API",
     );
   // Enabled by default unless OVERSEER_CAMERA=0 disables it; live camera can also be toggled from
   // app settings (/v1/settings/camera). Local RAM frame ring is $0-idle; Fireworks examiner runs

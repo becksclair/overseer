@@ -1054,8 +1054,10 @@ describe("sending work back to the operator", () => {
       // Each new connection is told these afresh.
       await until(() => openAiRealtime.watched.some(({ key }) => key === "plugins"));
       for (const fact of openAiRealtime.watched) expect(fact.thisConnectionOnly).toBeTrue();
-      expect(facts()[0]).toContain(`through "Fastmail" needs the owner's approval`);
-      expect(facts()[0]).toContain("Preparing a draft takes no approval.");
+      expect(facts()[0]).toContain(
+        'through "Fastmail" goes out without a card if the owner clearly said to whom and what. Any other needs the owner\'s approval',
+      );
+      expect(facts()[0]).toContain("A draft takes no approval.");
       expect(facts()[0]).toContain("A connected screen can show the card now.");
       expect(whenSending()).toBeUndefined();
 
@@ -1063,7 +1065,7 @@ describe("sending work back to the operator", () => {
       senders = [{ name: "WhatsApp", draftsFreely: false }];
       changed();
       await until(() => facts().length === 2);
-      expect(facts()[1]).toContain('through "WhatsApp" needs');
+      expect(facts()[1]).toContain('through "WhatsApp" goes out');
       expect(facts()[1]).not.toContain("draft");
       changed();
       await Bun.sleep(20);
@@ -1092,12 +1094,12 @@ describe("sending work back to the operator", () => {
         name: letter.repeat(48),
         draftsFreely: true,
       }));
-      for (const screen of ["ready", "later", "no_screen", "outdated_app"] as const) {
-        // `noteWatch` cuts a longer one, and the end says why it is worth telling the owner.
-        expect(
-          controlPrompts(locale).sendApprovalBrief(senders, screen).length,
-        ).toBeLessThanOrEqual(600);
-      }
+      for (const screen of ["ready", "later", "no_screen", "outdated_app"] as const)
+        for (const takesAsked of [true, false])
+          // `noteWatch` cuts a longer one, and the end says why it is worth telling the owner.
+          expect(
+            controlPrompts(locale).sendApprovalBrief(senders, screen, takesAsked).length,
+          ).toBeLessThanOrEqual(600);
     },
   );
 

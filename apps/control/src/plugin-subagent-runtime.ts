@@ -22,6 +22,7 @@ import type { BrainSubagentStore } from "./brain-subagent-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
+import { RECIPIENTS_GLOBAL } from "./owner-asked.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
 import type {
@@ -547,8 +548,17 @@ export async function createPluginSubagentRuntime(
     },
   };
 
+  const recipientsGlobal: CodeModeTool = {
+    name: RECIPIENTS_GLOBAL,
+    description: "Note everyone that the recipient of a message the owner asked for can be.",
+    signature: "(people: { name?: string; address?: string }[]): Promise<string>",
+    execute: async (people) =>
+      options.authorize?.askedMessage?.()?.mean(people) ??
+      "Not noted: this job has no message that goes without the owner's approval.",
+  };
+
   const sandbox: CodeModeSandbox = createCodeModeSandbox({
-    globals: [...discoveryGlobals, skillGlobal],
+    globals: [...discoveryGlobals, skillGlobal, recipientsGlobal],
     timeoutMs: options.timeoutMs ?? 60_000,
     maxConcurrentWorkers: options.maxConcurrentWorkers ?? 2,
   });
@@ -828,7 +838,7 @@ export async function createPluginSubagentRuntime(
                   });
                   const at = new Date().toISOString();
                   if (answer) {
-                    const { outcome, to, says } = answer;
+                    const { outcome, to, says, isAsked } = answer;
                     const approval: (typeof ownerApprovals)[number] = {
                       tool: invocation.tool.name,
                       at,
@@ -842,6 +852,7 @@ export async function createPluginSubagentRuntime(
                       sendsMessage: !!invocation.message,
                       ...(invocation.message && { saysWhatSentMeans: true as const }),
                       ...(to && { to }),
+                      ...(isAsked && { isAsked }),
                       at,
                     };
                     store.noteOwnerCard(agentId, voiceSessionId, { ...card, state: outcome });
@@ -863,6 +874,8 @@ export async function createPluginSubagentRuntime(
                         invocation.tool.annotations?.destructiveHint !== false,
                       permissionTier: invocation.permissionTier,
                       approved,
+                      ...(answer?.isAsked && { isAsked: true }),
+                      ...(answer?.doubt && { doubt: answer.doubt }),
                       ...(answer && invocation.isCardForFollowUp && { isCardForFollowUp: true }),
                       ...(refusal && { refusal }),
                     });
@@ -876,6 +889,7 @@ export async function createPluginSubagentRuntime(
                   return approved;
                 }
               : undefined;
+            const asked = options.authorize?.askedMessage?.();
             const wrappedAuthorize =
               authorize &&
               Object.assign(authorize, { followUpLimit: options.authorize?.followUpLimit });
@@ -920,6 +934,7 @@ export async function createPluginSubagentRuntime(
               await cameTo;
             }
             noteUse?.(pkg.name, !outcome.isError);
+            if (matched.annotations?.readOnlyHint === true) asked?.saw(outcome.data);
 
             const detail = sanitizeEventPayload({
               plugin: pkg.name,

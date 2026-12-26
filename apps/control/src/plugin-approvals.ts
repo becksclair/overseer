@@ -20,6 +20,7 @@ import type { Ledger } from "./ledger.ts";
 import { onLegReadsWithdrawn } from "./leg-reads.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import type { ReviewedFiles } from "./message-review.ts";
+import { AskedMessage, type AskedDoubt, type OwnerAsked } from "./owner-asked.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import type { AllowedCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
@@ -90,12 +91,17 @@ export type PluginApprovalChange = {
   sendsMessage: boolean;
   /** Whom the message is for, in the plugin's words. */
   to?: string;
+  /** No card was shown, because the owner had asked for exactly this message. */
+  isAsked?: true;
   state: "waiting" | PluginApprovalOutcome | AllowedCallOutcome;
   /** The owner approved a card for the same thing before this one, and this became of it. */
   earlier?: Exclude<AllowedCallOutcome, "done">;
 };
 
-/** A card that is up now, or one the owner approved and what has become of the call so far. */
+/**
+ * A card that is up now, or one the owner approved and what has become of the call so far. A message
+ * that they had asked for themselves counts as approved, without having been shown.
+ */
 export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
   /** When it went up or, once approved, when the owner tapped it. */
   at: number;
@@ -170,11 +176,20 @@ export const callAsks = (
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
 export function ownerCardBrief(card: OwnerCard, isCutOff: boolean): string {
-  const { at, state } = card;
+  const { at, state, isAsked } = card;
   const what = askedOn(card);
   const time = new Date(at).toISOString();
   if (state === "waiting")
     return `Since ${time} a card with ${what} has waited for the owner on their devices. They have not answered it: Overseer knows at once when they do, so a tap they speak of was on another card.`;
+  if (isAsked) {
+    const became =
+      state === "not_run"
+        ? "It came to nothing before it reached the plugin. Another try needs their answer on a card."
+        : state === "done" && isCutOff
+          ? ANSWERED
+          : BECAME[state];
+    return `At ${time} ${what} was sent off without a card, as the owner had asked for exactly it. ${became}${cameToNothing(state) ? " They have not been shown that." : ""}`;
+  }
   const unseen = cameToNothing(state)
     ? " The card closed and did not show them that. If they say that they tapped it, it is this same tap and not another try."
     : "";
@@ -482,6 +497,11 @@ export class PluginApprovals {
       goesOn?: () => boolean;
       /** How far the request has come. A follow-up of Overseer's own does nothing twice. */
       progress?: () => RequestProgress;
+      /**
+       * Given if a message can go without a card because the owner asked for it. It is called as the
+       * job is handed over, and says later what the request itself leaves in doubt.
+       */
+      ownerAsks?: (asked: OwnerAsked) => AskedDoubt;
       onDecision?: (entry: {
         plugin: string;
         server: string;
@@ -495,6 +515,8 @@ export class PluginApprovals {
     } = {},
     /** The calls of this request that may have done something, or that the owner declined. */
     acted = new RequestRecord<Acted>(options.progress),
+    /** What the owner asked for in the job of the worker that this is for. */
+    asked?: AskedMessage,
   ): PortableMcpCallAuthorization {
     const madeEarlier = ({ plugin, server, tool }: ToolOfServer) =>
       tool.annotations?.readOnlyHint === true
@@ -524,6 +546,7 @@ export class PluginApprovals {
       subject,
       refuse,
       answered,
+      goesAsAsked,
       outcome: callOutcome,
       ownOutcome,
       signal: callSignal,
@@ -549,7 +572,8 @@ export class PluginApprovals {
         acted.add(call);
         if (state === "approved") void callOutcome?.then((cameTo) => (call.state = cameTo));
       };
-      const settle = (outcome: PluginApprovalOutcome) => {
+      let doubt: string | undefined;
+      const settle = (outcome: PluginApprovalOutcome, isAsked?: true) => {
         const approved = outcome === "approved";
         if (outcome === "approved" || outcome === "declined") record(outcome);
         if (outcome !== "approved") refuse?.(refusals[outcome], outcome === "declined");
@@ -557,8 +581,11 @@ export class PluginApprovals {
           answered?.({
             outcome,
             ...(to && { to }),
-            says:
-              outcome !== "approved"
+            ...(isAsked && { isAsked }),
+            ...(doubt && { doubt }),
+            says: isAsked
+              ? `The owner had asked for exactly this message${to ? ` to ${quotedLabel(to)}` : ""} themselves, so they were shown no card.`
+              : outcome !== "approved"
                 ? refusals[outcome]
                 : withMessage
                   ? `The owner was shown a card with this exact message${to ? ` to ${quotedLabel(to)}` : ""} and approved it there.`
@@ -589,6 +616,44 @@ export class PluginApprovals {
       }
       if (decision === "allow")
         return settle(valid() || (!signal.aborted && options.goesOn?.()) ? "approved" : "over");
+
+      const { threadGeneration } = scope;
+      const safePlugin = shownLine(plugin, "plugin");
+      const safeServer = shownLine(server, "server");
+      const safeTool = shownLine(tool.name, "tool");
+      const approvalId = pluginApprovalPrefix + crypto.randomUUID();
+      const about = {
+        sessionId: session,
+        threadGeneration,
+        taskId: scope.taskId,
+        approvalId,
+        plugin: safePlugin,
+        tool: safeTool,
+        sendsMessage: withMessage,
+        ...(to && { to }),
+      };
+      // What it did before, or after they had their answer, the card says.
+      if (message && asked && !same && !acted.isOwnerSilent) {
+        doubt = asked.differs(message) ?? (await asked.doubt(signal));
+        // The owner's words do not outlast the request that they started.
+        if (!doubt && !current() && !options.goesOn?.()) doubt = "That request is over.";
+        if (!doubt && this.#isUnsettled(session, threadGeneration, matches))
+          doubt = "Nobody knows whether an earlier try sent it.";
+        if (!doubt && !this.#takeOnlyMessage(scope, callOutcome))
+          doubt = "The same request has already sent a message, or tried to.";
+        if (!doubt) {
+          const at = Date.now();
+          const change = { ...about, isAsked: true } as const;
+          const sent: OwnerCard = { ...change, matches, at, since: at, state: "approved" };
+          this.#cards.set(session, [...this.cards(session, threadGeneration), sent]);
+          void callOutcome?.then((state) => {
+            Object.assign(sent, { state, since: Date.now() });
+            if (!this.#shutdown.signal.aborted) this.onChange?.({ ...change, state });
+          });
+          goesAsAsked?.();
+          return settle("approved", true);
+        }
+      }
       const summary = message
         ? "(shown as a message)"
         : details
@@ -604,13 +669,10 @@ export class PluginApprovals {
       if (!signal.aborted && ready !== "ready") return settle(ready);
       if (!valid()) return settle("over");
 
-      const safePlugin = shownLine(plugin, "plugin");
-      const safeServer = shownLine(server, "server");
-      const safeTool = shownLine(tool.name, "tool");
       const candidate: PluginMcpApproval = {
         state: "pending",
         taskId: scope.taskId,
-        approvalId: pluginApprovalPrefix + crypto.randomUUID(),
+        approvalId,
         expiresAt:
           Date.now() +
           (options.ownerReturns?.()
@@ -642,21 +704,12 @@ export class PluginApprovals {
       if (acted.isOwnerSilent)
         candidate.reason +=
           " This comes from a check after the last reply. You have not said anything since.";
+      if (doubt)
+        candidate.reason += ` You asked for this message, but it needs your look: ${doubt}`;
       const card = pluginMcpApprovalSchema.safeParse(candidate).data;
       if (!card || Buffer.byteLength(JSON.stringify(card)) > MAX_CARD_BYTES)
         return settle("unshowable");
 
-      const { threadGeneration } = scope;
-      const about = {
-        sessionId: session,
-        threadGeneration,
-        taskId: scope.taskId,
-        approvalId: card.approvalId,
-        plugin: safePlugin,
-        tool: safeTool,
-        sendsMessage: withMessage,
-        ...(to && { to }),
-      };
       const others = this.cards(session, threadGeneration);
       const since = Date.now();
       const shown: OwnerCard = { ...about, matches, at: since, since, state: "waiting" };
@@ -695,6 +748,7 @@ export class PluginApprovals {
           }
           if (result === "approved") {
             const at = Date.now();
+            if (withMessage) this.#takeOnlyMessage(scope, callOutcome);
             // Without an outcome to wait for, the operator makes the call itself and sees it.
             const isOwn = !callOutcome;
             Object.assign(shown, { state: result, at, since: at });
@@ -742,7 +796,20 @@ export class PluginApprovals {
       return settle(outcome);
     };
     return Object.assign(authorize, {
-      forThisRun: () => this.bind(scope, current, screen, refresh, options, acted.forThisRun()),
+      takesAsked: options.ownerAsks !== undefined,
+      askedMessage: () => asked,
+      forThisRun: (stated?: OwnerAsked) =>
+        this.bind(
+          scope,
+          current,
+          screen,
+          refresh,
+          options,
+          acted.forThisRun(),
+          stated &&
+            options.ownerAsks &&
+            new AskedMessage(stated.message, options.ownerAsks(stated)),
+        ),
       followUpLimit(call: ToolOfServer & { arguments: Record<string, unknown> }) {
         const calls = madeEarlier(call);
         const same = calls.findLast(({ what }) =>
@@ -753,6 +820,63 @@ export class PluginApprovals {
         if (calls.some(({ what }) => what.state !== "declined")) return "low_risk" as const;
       },
     });
+  }
+
+  /** Whether this message may have gone out already, in this request or an earlier one. */
+  #isUnsettled(sessionId: string, threadGeneration: number, matches: readonly unknown[]) {
+    return this.cards(sessionId, threadGeneration).some(
+      ({ state, matches: earlier }) =>
+        (state === "approved" || state === "unknown" || state === "unreadable") &&
+        shareOne(matches, earlier),
+    );
+  }
+
+  /**
+   * Takes the one message that a request can send without a card, also for one that goes after a
+   * card. It is durable before the message goes out, so that a repeated call or a restart finds it
+   * taken. Its receipt stays open for as long as nobody knows what came of it.
+   */
+  #takeOnlyMessage(
+    { sessionId, connectionEpoch, taskId }: DaemonToolScope,
+    outcome: Promise<AllowedCallOutcome> | undefined,
+  ): boolean {
+    const session = this.ledger.actionSession(sessionId);
+    if (!session) return false;
+    const id = `request-message:${sessionId}:${taskId}`;
+    const command: DaemonApprovalCommand = {
+      protocolVersion: 1,
+      sessionId,
+      connectionEpoch,
+      provider: session.provider,
+      taskId,
+      source: "system",
+      ingestionPolicy: "eligible",
+      createdAt: new Date().toISOString(),
+      eventId: id,
+      commandId: id,
+      type: "ApprovalRespond",
+      // Not that of a card, whose receipt says what the owner answered on it.
+      payload: { approvalId: pluginApprovalPrefix + id, decision: "approve" },
+    };
+    const { database } = this.ledger;
+    try {
+      database.transaction(() => this.ledger.reserveDaemonApprovalReceipt(command)).immediate();
+    } catch {
+      return false;
+    }
+    void outcome
+      ?.then((cameTo) => {
+        if (cameTo === "unknown" || cameTo === "unreadable" || this.#shutdown.signal.aborted)
+          return;
+        const status = cameTo === "done" ? "succeeded" : "failed";
+        database
+          .transaction(() =>
+            this.ledger.completeDaemonApprovalReceipt(command, { status, eventRefs: [] }),
+          )
+          .immediate();
+      })
+      .catch(() => undefined); // The session was deleted meanwhile, and the receipt with it.
+    return true;
   }
 
   respond(command: DaemonApprovalCommand, owner: DaemonToolOwner | undefined, lookup: boolean) {

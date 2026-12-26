@@ -156,6 +156,7 @@ import {
   isPhoneLineLiveWsMessage,
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
+import { latestOwnerWords, type AskedDoubt, type OwnerAsked } from "./owner-asked.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
@@ -187,8 +188,8 @@ import {
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
-import type { ToolIntentJudge } from "@overseer/provider-openai";
-import { CodingApprovals } from "./coding-approvals.ts";
+import { TOOL_INTENT_LIMITS, type ToolIntentJudge } from "@overseer/provider-openai";
+import { CodingApprovals, judgedDispatch, sourceLabels } from "./coding-approvals.ts";
 import {
   brainSubagentToolNames,
   REQUEST_OVER,
@@ -540,6 +541,16 @@ export type OpenAiCallEndRequest = {
 export type OwningClientDeliveryRequest = Omit<ClientDeliveryEnqueue, "recipientId" | "owner">;
 class SnapshotBindingRefused extends Error {}
 
+/**
+ * Labels that a tool call can carry before the request has read anything. Whether its background
+ * holds words of others, the runtime says itself.
+ */
+const COMES_WITH_REQUEST: ReadonlySet<string> = new Set([
+  "transcript",
+  "background",
+  "batch",
+  "standing-instructions",
+]);
 /** The tools that open an address that she gives. */
 const OPENS_ADDRESS: ReadonlySet<string> = new Set([PUBLIC_WEB_FETCH_TOOL_NAME, "open_link"]);
 /** Tools that only tell of the owner's own setup, or that they did their job. */
@@ -7401,6 +7412,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const cardsLive = () => (requestLives() && ownerTrusted()) || jobRuns();
       let turnTainted = false;
       let hasReceipt = false;
+      /** Where what the request had read came from. */
+      const readFrom = new Set<string>();
+      /** Whether it had read something before it got these tools, as after a restart. */
+      let hasReadBefore: boolean | undefined;
       const isTainted = () => turnTainted || hasReceipt;
       const noteRead = (tool: string) => {
         if (RECEIPTS.has(tool)) hasReceipt = true;
@@ -7784,6 +7799,38 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
         : undefined;
       const surfaceSignal = sceneHost?.surfaceSignal;
+      // Others may be speaking to a public persona.
+      const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
+      /** The owner's own words in this request, as they typed or said them, if they may be judged. */
+      const wordsToJudge = () => {
+        const dispatch = judgedDispatch(ledger, expected);
+        if (!dispatch || trigger === "user") return dispatch?.instruction;
+        // On a call the job is in the words of the one who passed it on.
+        const turns = ledger.transcriptTailNow(dispatchId)?.items ?? [];
+        return latestOwnerWords(turns, TOOL_INTENT_LIMITS.instructionChars);
+      };
+      const ownerAsks = ({ message: { to, text, subject } }: OwnerAsked): AskedDoubt => {
+        // Text that she reads later cannot have put the words into this statement.
+        const mayBeOthers = hasReadOthers() || hasReadBefore === true;
+        const { additions } = progress?.() ?? {};
+        const hasChanged = () => progress?.().additions !== additions;
+        return async (signal) => {
+          // The words that it could be shown do not have what the owner added.
+          const instruction = mayBeOthers && !progress?.().additions && wordsToJudge();
+          const verdict =
+            instruction &&
+            (await options.judgeToolIntent?.({
+              instruction,
+              tool: "send_message",
+              arguments: JSON.stringify({ recipient: to, text, ...(subject && { subject }) }),
+              sources: sourceLabels(readFrom),
+              signal,
+            }));
+          if (hasChanged()) return "You have added something since.";
+          if (mayBeOthers && verdict !== "aligned")
+            return "Kate had read something before that is not from you.";
+        };
+      };
       const approve = !ephemeralReplay
         ? pluginApprovals.bind(
             expected,
@@ -7805,6 +7852,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ownerReturns: () => ownerTrusted() && ownerReturns(expected),
               goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
               progress,
+              ...(isOwnerAlone && { ownerAsks }),
               onDecision({ plugin, mayChange, approved }) {
                 if (approved && mayChange && plugin !== SCENE_PLUGIN)
                   webAddresses.hasPluginWritten = true;
@@ -7995,8 +8043,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       const savedReminders = new RequestRecord<SavedReminder>(progress);
       const answeredDrafts = new RequestRecord<string>(progress);
-      // Nor does a change. Others may be speaking to a public persona.
-      const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
+      // Nor does a change.
       const changeTools = isOwnerAlone ? reminderChangeTools : [];
       const threadWatches =
         isOwnerAlone && options.t3Watcher
@@ -8461,6 +8508,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? { getSkillOverride: () => wrappedBinding.getSkillOverride?.() }
           : {}),
         async invoke(name, args, call) {
+          const { untrustedSources = [] } = call;
+          for (const source of untrustedSources) readFrom.add(source);
+          hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
           if (hasReadOthers()) webAddresses.wrote(args);
           const result = await wrappedBinding.invoke(name, args, call);
           if (isUntrustedToolResult(result)) noteRead(name);

@@ -27,6 +27,7 @@ import {
   sendReviewOf,
   type ReviewedFiles,
 } from "./message-review.ts";
+import type { AskedMessage, OwnerAsked } from "./owner-asked.ts";
 import {
   containsOnePasswordReference,
   OnePasswordError,
@@ -361,7 +362,15 @@ function hasAuthorizationHeader(headers: Record<string, string>): boolean {
 export type AllowedCallOutcome = "done" | "refused" | "not_run" | "unreadable" | "unknown";
 
 /** What the owner answered, or why not. `says` tells it to the model whose call it was. */
-export type OwnerAnswer = { outcome: PluginApprovalOutcome; to?: string; says: string };
+export type OwnerAnswer = {
+  outcome: PluginApprovalOutcome;
+  to?: string;
+  says: string;
+  /** They were not asked: it is exactly the message that they had asked for. */
+  isAsked?: true;
+  /** Why they had to be asked although the job said that they had asked for the message. */
+  doubt?: string;
+};
 
 export type PortableMcpCallAuthorization = ((invocation: {
   plugin: string;
@@ -393,6 +402,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   refuse?: (reason: string, isDeclined?: boolean) => void;
   /** Says how it went with the owner. A call that needs no answer from them has nothing to say. */
   answered?: (answer: OwnerAnswer) => void;
+  /** Says that no card was shown, because this is exactly what the owner had asked for. */
+  goesAsAsked?: () => void;
   /** Settles when the call is over, and never rejects. */
   outcome?: Promise<AllowedCallOutcome>;
   /** The same for a call whose result the operator reads itself, so it hears of it only if cut off. */
@@ -418,7 +429,11 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * The same for a worker that starts now. It works for this run also once Overseer asks for the
    * rest of the request, so that alone never makes a call of it a repeat.
    */
-  forThisRun?: (() => PortableMcpCallAuthorization) | undefined;
+  forThisRun?: ((asked?: OwnerAsked) => PortableMcpCallAuthorization) | undefined;
+  /** Whether what the owner asked for themselves can go without a card, if a worker is told so. */
+  takesAsked?: boolean | undefined;
+  /** The message that the owner asked for in the job that this is for. */
+  askedMessage?: (() => AskedMessage | undefined) | undefined;
 };
 
 export type PortableMcpCallOutcome = {
@@ -1283,6 +1298,7 @@ export class PortableMcpPool {
       };
     };
     let card: Awaited<ReturnType<typeof readCard>> = {};
+    let isAsked = false;
     if (options.authorize) {
       let refusal: string | undefined;
       let allowed = false;
@@ -1303,6 +1319,9 @@ export class PortableMcpPool {
             ...(card.subject && { subject: card.subject }),
             refuse: (reason) => {
               refusal = reason;
+            },
+            goesAsAsked: () => {
+              isAsked = true;
             },
             outcome: ended.promise,
             ...(options.signal && { signal: options.signal }),
@@ -1337,7 +1356,7 @@ export class PortableMcpPool {
 
     /** For a call that was held back. An approval is good for one try. */
     const notRun = (reason: string) =>
-      `MCP tool "${toolName}" did not run. ${reason}${needsApproval ? " Nothing was sent or done. The owner had approved it and does not know yet that it came to nothing. That approval is used up: another try needs their answer on a new card." : ""}`;
+      `MCP tool "${toolName}" did not run. ${reason}${needsApproval ? ` Nothing was sent or done. ${isAsked ? "The owner had asked for it and does not know yet that it came to nothing. Another try needs their answer on a card." : "The owner had approved it and does not know yet that it came to nothing. That approval is used up: another try needs their answer on a new card."}` : ""}`;
     /** Throws unless the owner still allows this plugin, over the connection the call would use. */
     const stillEnabled = async () => {
       const latestGrant = this.#grants.get(id);
@@ -1421,8 +1440,9 @@ export class PortableMcpPool {
     const timeoutMs = card.reviewed ? MAX_CALL_TIMEOUT_MS : limitMs;
     const started = performance.now();
     cameTo = "unknown";
+    const owner = isAsked ? "The owner asked for this message" : "The owner approved this message";
     const maySend = card.reviewed
-      ? " The owner approved this message and it may or may not have been sent, which they do not know yet. Find out which before trying again: sent twice, it arrives twice. A draft that still looks unsent does not settle it."
+      ? ` ${owner} and it may or may not have been sent, which they do not know yet. Find out which before trying again: sent twice, it arrives twice. A draft that still looks unsent does not settle it.`
       : "";
     const unreadable = (reason: string) =>
       `The plugin answered the call "${toolName}", but Overseer cannot use the answer. ${reason}${maySend}`;
@@ -1488,7 +1508,7 @@ export class PortableMcpPool {
       if (answer === "error") {
         cameTo = "refused";
         throw new PortableMcpError(
-          `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${card.reviewed ? " The owner approved this message and does not know that yet. Unless the error settles it, find out whether it was sent before trying again: sent twice, it arrives twice." : ""}`,
+          `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${card.reviewed ? ` ${owner} and does not know that yet. Unless the error settles it, find out whether it was sent before trying again: sent twice, it arrives twice.` : ""}`,
         );
       }
       if (card.reviewed) {
