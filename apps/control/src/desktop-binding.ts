@@ -655,8 +655,9 @@ function desktopEvidence(
   copy: DesktopBindingCopy,
 ) {
   type Seen = Pick<SkyDesktopObservation, "id" | "window">;
-  /** The last image. It is evidence only while the service still holds its snapshot. */
+  /** The last image. Only a held snapshot can describe the current screen. */
   let seen: Seen | undefined;
+  let afterInput = false;
   /** Where the next input is aimed, even after a list refutes the image. */
   let aimed: Seen | undefined;
   let fact: WindowFact | undefined;
@@ -705,6 +706,12 @@ function desktopEvidence(
       return "verified" as const;
     },
     awaitingReadback: () => unsettled.some(({ sent }) => sent),
+    // A refused launch can consume the snapshot. The last readback still describes
+    // what was shown, never whether the task succeeded or where to click next.
+    hasReadback: () => afterInput && !!seen && isLatest(undefined),
+    awaitingPurchaseAnswer() {
+      afterInput = false;
+    },
     hasProof: () => proofSeen || independentInputProof,
     hasRefusal: () => unsettled.some(({ sent }) => !sent),
     refusal: () => unsettled.findLast(({ notice }) => notice)?.notice,
@@ -793,6 +800,8 @@ function desktopEvidence(
         completed &&
         (closed || (effect === "verified" && !!proof) || (effect === "changed" && !!observation));
       acted = true;
+      // A dismissed Save sheet needs independent disk evidence.
+      afterInput = completed && effect !== "unknown" && result.filePanelSubmitted !== "save";
       // A later inspection cannot turn an unconfirmed input into a confirmed
       // effect. A closed window supports only the fact that it is gone.
       showedEffect = effective && !closed;
@@ -1009,7 +1018,11 @@ export function bindDesktop(
       evidence.hasRefusal() ||
       (reportingAfterRepeat && verifiedFile);
     if (partial && claim !== "observed") return;
-    if (!reading && evidence.hasRefusal() && (observedWrite || evidence.hasProof()))
+    if (
+      !reading &&
+      evidence.hasRefusal() &&
+      (observedWrite || evidence.hasProof() || evidence.hasReadback())
+    )
       return "partial";
     // A report phrased as an observation can still describe a file change
     // we independently verified. An unresolved sibling always takes priority.
@@ -1553,6 +1566,10 @@ export function bindDesktop(
     };
     if (name === ASK_TO_BUY) {
       seenSinceAnswer = new Set();
+      evidence.awaitingPurchaseAnswer();
+      // Earlier writes remain in the history. They cannot establish anything
+      // about the click for which the owner is now being asked.
+      mayHaveSaved = observedWrite = false;
       if (group) group.isAnswered = true;
       return desktopObservation({
         data: await askToBuy(options.authorize, args, signal),
