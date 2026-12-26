@@ -1226,10 +1226,15 @@ describe("the owner comes first while she writes", () => {
     goOn();
     await until(() => work.state("next") === "completed" && open().length === 0);
     expect(posts()).toEqual(["The bakery opens at nine."]);
-    const resumed = lastBlock(turns()[1]!.text);
+    const request = turns()[1]!.text;
+    expect(request.slice(0, request.indexOf("BEGIN ENDED WORK"))).toContain(
+      "This comes from Overseer's background work. The owner did not write it and cannot see it. Only you received it.",
+    );
+    const resumed = lastBlock(request);
+    expect(resumed).toContain("The owner did not see the earlier background report.");
     expect(resumed).toContain("The bakery opens at nine.");
     expect(resumed).toContain("Menu Q77K23");
-    expect(resumed).toContain("the owner wrote");
+    expect(resumed).toContain("the owner wrote a separate message before you could tell them.");
   });
 
   test("when she resumes she knows that the chat was given the report meanwhile", async () => {
