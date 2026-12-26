@@ -23,6 +23,7 @@ import {
   type WhatsAppRead,
   type WhatsAppUpdate,
 } from "./whatsapp-awareness.ts";
+import type { MessageOnCard } from "./message-on-card.ts";
 import { localClock } from "./owner-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { describeWait, hiddenAfterRequest } from "./waited-message.ts";
@@ -1467,6 +1468,17 @@ const from = (...kinds: SourceKind[]): SourceLabel[] => kinds.map((kind) => ({ k
 /** The same for what a call is told without a turn having asked for it. */
 const given = (...kinds: SourceKind[]) => asCarried(from(...kinds));
 
+/** What a call was given of the message on a card: what it says, or that she has not seen it. */
+type CardTelling = { isText: boolean };
+
+/** The work of a helper, as something that a call can be told of. */
+const helperPiece = (sessionId: string, id: string): Opened => ({
+  pointerId: id,
+  parentSessionId: sessionId,
+  kind: "subagent",
+  refId: id,
+});
+
 const surroundingSources = (surroundings: CallSurroundings | undefined): Sources[] => [
   surroundings?.location ? from("location") : [],
   surroundings?.weather ? from("location", "web") : [],
@@ -2183,6 +2195,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     toolContext?: OpenAiCallRequest["toolContext"];
     ownerEventId: string | null;
     owner: "desktop" | "android";
+    /** The approval cards of which it was told what their message says, or that she has not seen it. */
+    cardTexts?: Map<string, CardTelling>;
     state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
     lastTurnAtMs?: number;
@@ -3950,13 +3964,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const keys = items.map(({ key }) => key);
     if (source === "episodes") return recapPieces(ledger.database, keys);
     // What a helper was given counts, and it has no pointer yet while it works.
-    if (source === "results")
-      return keys.map((id) => ({
-        pointerId: id,
-        parentSessionId: sessionId,
-        kind: "subagent",
-        refId: id,
-      }));
+    if (source === "results") return keys.map((id) => helperPiece(sessionId, id));
     return [];
   };
   const recentWeather = (fix: CallLocality) => {
@@ -7715,6 +7723,75 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       });
     }));
   };
+  /** What the message on a card draws on, if she may be told what it says. */
+  const sourcesOnCard = ({ message, ...card }: PluginApprovalChange) => {
+    if (!message || service.isWithheldTask(card.sessionId, card.taskId)) return;
+    const sources = joinSources([
+      recordedSources(ledger.database, card.sessionId, card.taskId),
+      ...(message.author ? [message.author.sources] : []),
+    ]);
+    return areNamed(sources) ? sources : undefined;
+  };
+  /**
+   * Gives the call what the message on a waiting card says, or says that she has not seen it, once
+   * for each connection and again after a compaction.
+   */
+  const tellCardText = (
+    change: PluginApprovalChange,
+    message: MessageOnCard,
+    connection: OpenAiConnection,
+  ) => {
+    const { sessionId, threadGeneration, approvalId } = change;
+    const prompts = controlPrompts(sessionLocale(sessionId));
+    const told = (connection.cardTexts ??= new Map());
+    const sources = sourcesOnCard(change);
+    const before = told.get(approvalId);
+    if (before && (before.isText || !sources)) return;
+    const tell = (telling: CardTelling, more: { brief: string; sources: Sources }) => {
+      told.set(approvalId, telling);
+      let isBegun = false;
+      options.openAiRealtime?.addBackground?.({
+        ...more,
+        voiceSessionId: sessionId,
+        providerSessionId: connection.providerSessionId,
+        trust: telling.isText ? "untrusted" : "daemon",
+        restsOn: {
+          tasks: [change.taskId],
+          pieces:
+            telling.isText && message.author
+              ? [helperPiece(sessionId, message.author.agentId)]
+              : [],
+        },
+        volatile: true,
+        onPartial: () => (isBegun = true),
+        isCurrent: () => {
+          if (!isUp(telling)) return false;
+          if (!telling.isText || sourcesOnCard(change)) return true;
+          // A secret came in while it waited. The gateway is still going through what waits.
+          queueMicrotask(() => {
+            if (isUp(telling)) tellUnseen(isBegun);
+          });
+          return false;
+        },
+      });
+    };
+    const isUp = (telling: CardTelling) =>
+      openAiConnections.get(sessionId) === connection &&
+      connection.cardTexts?.get(approvalId) === telling &&
+      ledger.operatorGeneration(sessionId)?.threadGeneration === threadGeneration &&
+      service.isCardOpen(change);
+    const tellUnseen = (isBegun?: boolean) =>
+      tell(
+        { isText: false },
+        {
+          brief: prompts.approvalCardUnseen(change, isBegun),
+          sources: recordedSources(ledger.database, sessionId, change.taskId),
+        },
+      );
+    if (sources)
+      tell({ isText: true }, { brief: prompts.approvalCardText(change, message), sources });
+    else tellUnseen();
+  };
   /** Tells the call that is up of a card, and what came of it. */
   const noteApprovalCard = (change: PluginApprovalChange) => {
     const connection = openAiConnections.get(change.sessionId);
@@ -7746,6 +7823,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!isNoted) return;
     cardsNoted.set(change.approvalId, change.state);
     service.cardToldOnCall(change, callIdForUsage(connection));
+    if (change.message) tellCardText(change, change.message, connection);
   };
   /** A call that goes on over a restart of the daemon has not been told what came of its cards. */
   const recallApprovalCards = (sessionId: string, connection: OpenAiConnection) => {
@@ -9226,6 +9304,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 };
                 delete nextConnection.pointerSnapshot;
                 delete nextConnection.deliveredPeeks;
+                delete nextConnection.cardTexts;
                 if (call.replacedProviderSessionId) {
                   closedOpenAiCalls.set(call.replacedProviderSessionId, {
                     connectionEpoch: owner.connectionEpoch,
@@ -9278,6 +9357,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               if (!analysisSwap && !recoveringMediaConnection)
                 recallApprovalCards(sessionId, connection);
+              // A card can have come up before the call, or on the connection before this one.
+              if (analysisSwap !== "enter") service.retellWaitingCard(sessionId);
               for (const { task, event } of creation.typedEndings ?? [])
                 if (event.sequence > captured.snapshot.capturedThroughSequence)
                   noteTypedEnding(task, event);
@@ -12599,6 +12680,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sendFact(motionBrief(motion, locale), hasMotion, "owner_memory", given("location"));
   };
   const handleOpenAiContextCompacted = (call: CallIdentity) => {
+    const compacted = openAiConnections.get(call.voiceSessionId);
+    if (!closing && compacted?.providerSessionId === call.providerSessionId) {
+      delete compacted.cardTexts;
+      service.retellWaitingCard(call.voiceSessionId);
+    }
     sendPointerIndex(call, true);
     const connection = pointerConnection(call);
     if (

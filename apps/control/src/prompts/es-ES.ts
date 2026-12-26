@@ -1,4 +1,12 @@
-import { canBeRepeat, namedOn, quotedNames, withQuotedNames, type ControlPrompts } from "./en.ts";
+import {
+  canBeRepeat,
+  messageLines,
+  namedOn,
+  quotedLabel,
+  quotedNames,
+  withQuotedNames,
+  type ControlPrompts,
+} from "./en.ts";
 
 export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer no tiene ningún dispositivo de conversación activo.",
@@ -165,6 +173,33 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     }[status];
     return `${what} ${became}`;
   },
+  approvalCardText: ({ plugin, to }, message) =>
+    [
+      `El mensaje ${to ? `para ${quotedLabel(to)} ` : ""}por ${quotedLabel(plugin)} de la tarjeta, tal como se ve en ella. Quien lo escribió puede no haber tenido las palabras que tú le dijiste a la usuaria, así que puede ser distinto de esas.`,
+      ...messageLines(message, {
+        labels: {
+          to: "dirigido a",
+          cc: "con copia a",
+          bcc: "con copia oculta a",
+          files: "los archivos adjuntos, solo sus nombres",
+          answers: "el mensaje al que responde, tras el nombre de quien lo envió",
+          reactsTo: "el mensaje al que reacciona, tras el nombre de quien lo envió",
+          subject: "su asunto",
+          text: "su texto",
+          plainText: "su versión en texto sin formato, que dice otra cosa",
+        },
+        start: "el principio",
+        end: "el final",
+        leftOut: (count) =>
+          `No has visto lo que hay entre ese principio y este final, ${count} caracteres. La tarjeta lo tiene entero.`,
+      }),
+    ].join("\n"),
+  approvalCardUnseen: (change, isBegun) =>
+    withQuotedNames(
+      [change.plugin, namedOn(change)],
+      (plugin, name) =>
+        `No has visto ${isBegun ? "todo " : ""}lo que dice el mensaje ${change.to ? `para ${name} ` : ""}por ${plugin} de la tarjeta. Puede ser distinto de lo que le dijiste a la usuaria.`,
+    ),
   olderThanCardBrief:
     "El resultado que llega ahora se escribió antes de saber lo último de la tarjeta de aprobación. Donde no coincidan, vale lo que se te ha dicho de la tarjeta.",
   blockedSendNote: (senders, screen) => {

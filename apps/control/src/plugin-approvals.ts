@@ -20,6 +20,7 @@ import { note } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { onLegReadsWithdrawn } from "./leg-reads.ts";
 import { quotedLabel } from "./prompts/en.ts";
+import { type MessageOnCard, messageOnCard } from "./message-on-card.ts";
 import type { ReviewedFiles } from "./message-review.ts";
 import type { FactReach } from "@overseer/provider-openai";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
@@ -86,7 +87,7 @@ export type MessageApprovalScreen = Exclude<PluginApprovalScreen, "busy"> | "lat
 /** A plugin that shows the owner each message before it sends one. */
 export type ApprovedSender = { name: string; draftsFreely: boolean };
 
-/** A card appearing or going and what the call it allowed came to, without what the message says. */
+/** A card appearing or going and what the call it allowed came to. */
 export type PluginApprovalChange = {
   sessionId: string;
   /** The conversation it belongs to. A call can end after a Reset has left that behind. */
@@ -98,6 +99,8 @@ export type PluginApprovalChange = {
   sendsMessage: boolean;
   /** Whom the message is for, in the plugin's words. */
   to?: string;
+  /** Only while the card waits. It is not kept with what became of the card. */
+  message?: MessageOnCard;
   state: "waiting" | PluginApprovalOutcome | AllowedCallOutcome;
   /**
    * The owner approved cards for the same thing before this one, and this became of one of them: of
@@ -108,7 +111,7 @@ export type PluginApprovalChange = {
 };
 
 /** A card that is up now, or one the owner approved and what has become of the call so far. */
-export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
+export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier" | "message"> & {
   /** When it went up or, once approved, when the owner tapped it. */
   at: number;
   state: "waiting" | "approved" | AllowedCallOutcome | OwnCallOutcome;
@@ -633,6 +636,19 @@ export class PluginApprovals {
     return last === first ? undefined : last;
   }
 
+  /** Whether the card waits, or was approved and what came of that is not known yet. */
+  isOpen({ sessionId, threadGeneration, approvalId }: PluginApprovalChange): boolean {
+    return this.cards(sessionId, threadGeneration).some(
+      (card) =>
+        card.approvalId === approvalId && (card.state === "waiting" || card.state === "approved"),
+    );
+  }
+
+  /** Reports the card that waits in this session again, for a call on a new connection. */
+  retellWaiting(sessionId: string): void {
+    this.#pending.get(sessionId)?.retell();
+  }
+
   /** An attached file of the card this owner has on screen now. */
   file(owner: DaemonToolOwner, approvalId: string, index: number): Uint8Array | undefined {
     const pending = this.#current(owner);
@@ -696,6 +712,7 @@ export class PluginApprovals {
       decision,
       tainted,
       message,
+      author,
       files,
       details,
       isOwnTool,
@@ -868,7 +885,12 @@ export class PluginApprovals {
       };
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;
-        this.onChange?.({ ...about, state, ...earlierOf(shown, this.#before(shown)) });
+        this.onChange?.({
+          ...about,
+          ...(state === "waiting" && message && { message: messageOnCard(message, author) }),
+          state,
+          ...earlierOf(shown, this.#before(shown)),
+        });
       };
       // It asks because they had said nothing. Once they do, on a call, the request has to read that
       // instead of waiting here. A worker reads nothing of it, so its card stays.

@@ -721,6 +721,16 @@ test("an approved email that another one replaced meanwhile is reported as not s
   expect(mail.state.sent).toEqual([]);
   // One answer is good for one try.
   expect(mail.changes.map(({ state }) => state)).toEqual(["waiting", "approved", "not_run"]);
+  // Only the card that waits is reported with its text.
+  const [waiting, ...later] = mail.changes;
+  expect(waiting!.message).toMatchObject({
+    parts: expect.arrayContaining([
+      { what: "subject", text: "Thursday" },
+      { what: "text", text: "Hi Mara,\n\nThursday works." },
+    ]),
+    author: { agentId: "ag_mail" },
+  });
+  for (const change of later) expect(change).not.toHaveProperty("message");
 });
 
 test("the Brain waits for the owner's answer, but hears at once what the owner adds", async () => {
