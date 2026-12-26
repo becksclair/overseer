@@ -1284,6 +1284,58 @@ test("a summary names who else wrote its sources, whichever way that is known", 
   await memory.close();
 });
 
+const summaryOf = (claim_id: string, provenance: unknown, ...source_fact_ids: string[]) => ({
+  ...own,
+  claim_id,
+  text: `Summary ${claim_id}`,
+  derivation: "consolidated_observation",
+  provenance,
+  source_fact_ids,
+});
+
+test("a summary of summaries names each author once, and says so if only a part is theirs", async () => {
+  using source = setup();
+  const { memory, response } = recallFixture(source, []);
+  response.items.push(
+    // The service ranks them by the question, so a summary can come before its sources.
+    summaryOf("of a part", undefined, "part", "m1"),
+    summaryOf("part", undefined, "m1", "b1"),
+    summaryOf("of two", undefined, "both", "m1"),
+    summaryOf("both", undefined, "m1", "o1"),
+    summaryOf(
+      "nameless",
+      [{ author: "" }, { author: " " }, { author: "Morgan" }],
+      "f1",
+      "f2",
+      "f3",
+    ),
+    summaryOf("nobody", [{ author: "" }]),
+    recordBy("Morgan", "m1"),
+    recordBy("Ondra", "o1"),
+    recordBy("bex", "b1"),
+  );
+  const background = await memory.recallBackground(query);
+  const names = formatHindsightMemories(background, { maxItems: 20 }).flatMap(
+    ({ text }) =>
+      /^\(memory; summary(?:; ([^;)]*))?.*\) Summary (.*)$/.exec(text)?.slice(1, 3) ?? [],
+  );
+  expect(names).toEqual([
+    "partly from Morgan",
+    "of a part",
+    "partly from Morgan",
+    "part",
+    "written by Morgan, Ondra",
+    "of two",
+    "written by Morgan, Ondra",
+    "both",
+    "partly from Morgan",
+    "nameless",
+    undefined!,
+    "nobody",
+  ]);
+  await memory.close();
+});
+
 test("verbatim provenance neither grants access nor consumes an embedded user marker", async () => {
   using source = setup();
   const body = "Synthetic note\nORIGINAL CONTENT\ncorrected";
