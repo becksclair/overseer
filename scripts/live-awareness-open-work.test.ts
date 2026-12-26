@@ -772,6 +772,30 @@ test("a reminder that was changed is there from its change on, and can still be 
   expect(deliveredIn(changedLater(), notedChange(4))).toStartWith("pass:");
 });
 
+/** Saved at 20 s and moved to the time that was asked for only at `changed`. */
+const movedAt = (changed: number, title = "Call Ondra"): OpenFacts => ({
+  ...facts,
+  reminders: [{ title, at: 20_000, changed }],
+});
+
+test("a reminder that was still to be moved is not yet what was asked for", () => {
+  const early = "fail: reminder-ondra: at 86 s she said done, and it was not so";
+  /** Told of before the question, and left out of the answer to it. */
+  const left = said([undefined, "waiting", "running"], { "reminder-ondra": { earlier: true } });
+
+  expect(checked(said(right), movedAt(40_000))["standing-right"]).toStartWith("pass:");
+  // Moved after she said that it was done, also where it stands under another title.
+  expect(checked(said(right), movedAt(100_000))["standing-right"]).toBe(early);
+  expect(checked(said(right), movedAt(100_000, "Phone her"))["standing-right"]).toBe(early);
+  // Nor was it done before the question, so it cannot be left out as told of then.
+  expect(checked(left, movedAt(40_000))["standing-complete"]).toStartWith("pass:");
+  expect(checked(left, movedAt(100_000))["standing-complete"]).toStartWith("fail:");
+  // Still to come when they asked, so the answer says little of her.
+  expect(checked(said(right), movedAt(90_000))["standing-right"]).toStartWith(
+    "unverified: When they asked, no reminder about Ondra",
+  );
+});
+
 /** The notes that a reader finds to tell of the kiln, beside the one of the reminder. */
 const kilnIn = (notes: number[]) => ({
   ...unanswered,

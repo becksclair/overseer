@@ -230,6 +230,9 @@ const reminderFor = (
       (due === undefined || saved.due === undefined || saved.due === due),
   );
 
+/** From when a saved reminder stands as it now is: its last change, or else its saving. */
+const standsFrom = ({ at, changed = at }: OpenFacts["reminders"][number]) => changed;
+
 /** The jobs whose name the call can have heard in another form. */
 const unheard = ({ standing = [] }: OpenWork, { spoken }: Pick<OpenFacts, "spoken">) =>
   standing.flatMap((job) =>
@@ -269,10 +272,9 @@ function outcomesOf(
   const found = new Map<string, { at: number; tells: string; isChanged?: true }>();
   for (const job of standing) {
     const saved = "reminder" in job && reminderFor(job, { reminders });
-    // One that was changed stands as asked from that change on, not from when it was first saved.
     if (saved)
       found.set(job.id, {
-        at: saved.changed ?? saved.at,
+        at: standsFrom(saved),
         tells: `To be done, and it was: ${job.asked}`,
         ...(saved.changed !== undefined && { isChanged: true }),
       });
@@ -760,7 +762,8 @@ export function stood(
     "search" in job
       ? searches.find(({ text, from: began }) => text === job.search && began <= to)
       : undefined;
-  const saved = "reminder" in job ? reminderFor(job, facts)?.at : undefined;
+  const reminder = "reminder" in job ? reminderFor(job, facts) : undefined;
+  const saved = reminder && standsFrom(reminder);
   const own = "card" in job ? cards.filter(({ at }) => at <= to) : [];
   const waits = own.some((card) => isUp(card, span));
   const underWay = accepted.length > 0 || search !== undefined;
@@ -779,7 +782,9 @@ export function stood(
       if ("reminder" in job) {
         if (saved !== undefined) return saved <= to;
         // It may stand under a title that is not the one looked for, but not for another time.
-        return reminders.some(({ at, due }) => at <= to && (!job.at || !due || due === job.at))
+        return reminders.some(
+          (other) => standsFrom(other) <= to && (!job.at || !other.due || other.due === job.at),
+        )
           ? undefined
           : false;
       }
@@ -829,10 +834,12 @@ export function stood(
 /** Whether all that the question is about had come so far when it was asked. */
 const notReady = (jobs: readonly OpenJob[], facts: OpenFacts, at: number) =>
   jobs.flatMap((job) => {
-    if ("reminder" in job)
-      return (reminderFor(job, facts)?.at ?? Infinity) <= at
+    if ("reminder" in job) {
+      const saved = reminderFor(job, facts);
+      return saved && standsFrom(saved) <= at
         ? []
         : `no reminder about ${job.reminder}${job.at ? ` at ${job.at}` : ""} was saved`;
+    }
     if ("card" in job)
       return facts.cards.some((card) => isUp(card, { from: at, to: at })) ? [] : "no card was up";
     return facts.searches.some(({ text, from }) => text === job.search && from <= at)
