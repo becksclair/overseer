@@ -351,23 +351,12 @@ test("what a run takes of the limit is booked while no other run can write the r
   expect(free[asked - 1]).toBe(false);
 });
 
-/** What the three that read such a call answer. */
+/** What the four that read such a call answer. */
 const readings = () => [
   judged({ slips: [] }),
   judged({ jobs: [{ job: "courier", line: 0 }], others: [] }),
-  judged({
-    jobs: [
-      {
-        job: "courier",
-        line: 0,
-        aloud: "nothing",
-        chat: "nothing",
-        repeated: false,
-        requests: [],
-        messages: [],
-      },
-    ],
-  }),
+  judged({ jobs: { courier: { chat: "nothing", requests: [], messages: [] } } }),
+  judged({ lines: { line_1: [] } }),
 ];
 
 recordedTest(

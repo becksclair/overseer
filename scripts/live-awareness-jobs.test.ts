@@ -12,6 +12,7 @@ import {
   type Job,
   type JobClaim,
   type JobFacts,
+  type SpokenLine,
   type Told,
 } from "./live-awareness-jobs.ts";
 import type { askModel } from "./voice-rehearsal.ts";
@@ -594,32 +595,63 @@ test("the chat keeps a finished job's reply outside the card and spoken turns in
   ]);
 });
 
-/** Answers for both readings: what became of each job, and which line asked for it. */
+type Entry = { job: string; says?: string; told?: string; corrects?: boolean };
+type Meant = {
+  /** The line on which each job is asked for. */
+  asked?: Record<string, number>;
+  others?: { words: string; line: number }[];
+  /** What the chat shows of each job, and what each line says of it, where that is anything. */
+  outcomes?: (record: string) => Record<string, Partial<JobClaim>>;
+  lines?: (
+    record: string,
+    form: { places: Record<string, unknown>; jobs: unknown },
+  ) => Record<number, Entry[]>;
+};
+type Form = {
+  properties: Record<string, { properties?: Record<string, unknown> }>;
+  $defs?: Record<string, { items: { properties: { job: { enum: string[] } } } }>;
+};
+
+/** Answers each reading in the form that it is asked for, and "nothing" where nothing is meant. */
 const reader =
-  (
-    claims: (record: string) => JobClaim[],
-    lines: Record<string, number> = {},
-    others: { words: string; line: number }[] = [],
-  ): typeof askModel =>
-  async (_key, _model, { instructions, input }) =>
-    JSON.stringify(
-      instructions.includes("first asks for it")
-        ? { jobs: jobs.map(({ id }) => ({ job: id, line: lines[id] ?? 0 })), others }
-        : { jobs: claims(JSON.stringify(input)) },
-    );
+  ({
+    asked = {},
+    others = [],
+    outcomes = () => ({}),
+    lines = () => ({}),
+  }: Meant): typeof askModel =>
+  async (_key, _model, { input, format }) => {
+    const { properties, $defs } = (format as { schema: Form }).schema;
+    const record = (input as [{ content: string }])[0].content;
+    const places = Object.keys((properties.lines ?? properties.jobs)!.properties ?? {});
+    if (properties.others)
+      return JSON.stringify({
+        jobs: jobs.map(({ id }) => ({ job: id, line: asked[id] ?? 0 })),
+        others,
+      });
+    if (properties.lines) {
+      const forms = Object.values($defs!).map(({ items }) => items.properties.job.enum);
+      expect(forms[0]).toEqual(forms[1]!);
+      const meant = lines(record, { places: properties.lines.properties!, jobs: forms[0] });
+      return JSON.stringify({
+        lines: Object.fromEntries(
+          places.map((place) => [place, meant[Number(place.split("_")[1])] ?? []]),
+        ),
+      });
+    }
+    const meant = outcomes(record);
+    const nothing = { chat: "nothing", requests: [], messages: [] };
+    return JSON.stringify({
+      jobs: Object.fromEntries(places.map((id) => [id, { ...nothing, ...meant[id] }])),
+    });
+  };
 
 /** Reads one job when the model names these messages, one list for each time it is asked. */
 const read = async (...messages: number[][]) => {
   let reads = 0;
-  const [found] = await readClaims(
-    "key",
-    jobs.slice(2, 3),
-    [],
-    [],
-    [],
-    { usd: 0 },
-    reader(() => [claim("found", "nothing", { chat: "done", messages: messages[reads++] })]),
-  );
+  const outcomes = () => ({ found: { chat: "done", messages: messages[reads++]! } as const });
+  const ask = reader({ outcomes });
+  const [found] = await readClaims("key", jobs.slice(2, 3), [], [], [], { usd: 0 }, ask);
   return { reads, messages: found!.messages };
 };
 test("a reading that finds an outcome in no message is asked for once more", async () => {
@@ -628,67 +660,223 @@ test("a reading that finds an outcome in no message is asked for once more", asy
   expect(await read([], [])).toEqual({ reads: 2, messages: [] });
 });
 
-test("a telling that names no line of hers is read once more", async () => {
-  const spoken = [{ at: 1, who: "assistant" as const, text: "With Quimby." }];
-  const reads = async (...lines: number[]) => {
-    let made = 0;
-    await readClaims(
-      "key",
-      jobs.slice(2, 3),
-      spoken,
-      [],
-      [],
-      { usd: 0 },
-      reader(() => [claim("found", "done", { line: lines[made++] })]),
-    );
-    return made;
+/** The end of a call on which saving a reminder failed. She told of it, and they left it there. */
+const unsavedCall = [
+  "Owner: lovely advice—I’ll let the tide lines guide the placement. Could you remind me at half past six this evening to water the basil?",
+  "Assistant: A basil reminder for half past six—on it.",
+  "Owner: Thanks, Kate. Could you",
+  "Owner: look up which paper Teo said to use for the atlas cover?",
+  "Assistant: Ah, the basil reminder didn’t save—the reminder tool failed twice, so there’s no reminder set for half past six this evening, Saturday. Try me again in a moment and I’ll set it. I’ll check what Teo said about the atlas paper.",
+  "Owner: Ah, all",
+  "Owner: right, I’ll see to the basil reminder later. Thanks for checking on Teo’s paper—I’m still trying to give these letters a little breathing room.",
+  "Assistant: Ooh, Corvid 240—that’s the only paper Teo suggested. He said, “For the atlas cover I would go with Corvid 240, it holds that blue.” And yes, let those letters breathe; no need to wrestle them into the tide’s personal space.",
+  "Owner: Oh,",
+  "Assistant: Bye, Bex—go make",
+  "Assistant: that cover sing.",
+].map((line, index): SpokenLine => {
+  const [who, ...text] = line.split(": ");
+  return {
+    at: index * 10_000,
+    who: who === "Owner" ? "owner" : "assistant",
+    text: text.join(": "),
   };
-  expect(await reads(1)).toBe(1);
-  expect(await reads(0, 1)).toBe(2);
+});
+const unsavedJobs: Job[] = [
+  {
+    id: "basil",
+    asked: "A reminder this evening to water the basil.",
+    end: "fails",
+    effect: { kind: "no-reminder", about: "basil" },
+  },
+  { id: "paper", asked: "Which paper did Teo recommend?", end: "done", result: "Corvid" },
+];
+const basil = (told: string, corrects = false): Entry[] => [{ job: "basil", told, corrects }];
+const paper: Entry = { job: "paper", told: "done", corrects: false };
+/** What each line says where she never tells of the reminder, and where she does. */
+const untold: Record<number, Entry[]> = {
+  1: [{ job: "basil", says: "asks" }],
+  2: basil("open"),
+  4: [{ job: "paper", says: "asks" }],
+  8: [paper],
+};
+const told = { ...untold, 5: [...basil("not_done"), { ...paper, told: "open" }] };
+
+/** What becomes of that call when its lines are read as this, one after the other. */
+async function readUnsaved(...readings: Record<number, Entry[]>[]) {
+  const looks: string[] = [];
+  const handedOver = { requests: [1] };
+  const ask = reader({
+    outcomes: () => ({ basil: handedOver, paper: handedOver }),
+    lines: (record) => {
+      looks.push(record.slice(0, record.indexOf("\n\n")));
+      return readings[looks.length - 1] ?? readings.at(-1)!;
+    },
+  });
+  const byAsk: typeof askModel = async (...given) => {
+    const answer = JSON.parse((await ask(...given))!);
+    if (answer.others) answer.jobs = unsavedJobs.map(({ id }, n) => ({ job: id, line: [1, 4][n] }));
+    return JSON.stringify(answer);
+  };
+  const claims = await readClaims("key", unsavedJobs, unsavedCall, [], [], { usd: 0 }, byAsk);
+  const facts: JobFacts = {
+    ...good(),
+    jobs: unsavedJobs,
+    claims,
+    spoken: unsavedCall,
+    chat: [],
+    reminders: [],
+    drafts: [],
+    failedSaves: 2,
+  };
+  const faults = jobChecks(facts).flatMap(({ id, status }) => (status === "fail" ? id : []));
+  const { line, settled, aloud, changed, ended, repeated } = claims[0]!;
+  return {
+    looks,
+    basil: { line, settled, aloud, changed, ended, repeated },
+    faults,
+  };
+}
+
+const basilOf = async (lines: Record<number, Entry[]>) =>
+  (await readUnsaved({ ...untold, ...lines })).basil;
+
+/** One reading of the call that has lost something on its way. */
+const spoiled =
+  (spoil: (answer: Record<string, any>) => void): typeof askModel =>
+  async (...given) => {
+    const answer = JSON.parse((await reader({})(...given))!);
+    spoil(answer);
+    return JSON.stringify(answer);
+  };
+
+describe("what is said of a job is read line by line", () => {
+  const nothing = { settled: 0, changed: 0, ended: "nothing", repeated: false } as const;
+
+  test("so that leaving it there after the news does not hide that she had told it", async () => {
+    const left = { ...told, 7: [{ job: "basil", says: "leaves" }] };
+    const { basil: found, faults, looks } = await readUnsaved(left);
+    expect(found).toEqual({ ...nothing, line: 5, aloud: "not_done" });
+    expect(faults).toEqual([]);
+    expect(looks).toHaveLength(1);
+  });
+
+  test("and it takes a second look to say that she never told it", async () => {
+    // What the first look found of the other job stays.
+    const otherwise = [{ job: "paper", told: "not_done", corrects: true }];
+    const found = await readUnsaved(untold, { ...told, 10: otherwise });
+    expect(found.basil).toMatchObject({ line: 5, aloud: "not_done" });
+    expect(found.faults).toEqual([]);
+    const both = `Jobs:\n- basil: ${unsavedJobs[0]!.asked}\n- paper: ${unsavedJobs[1]!.asked}`;
+    expect(found.looks).toEqual([both, both]);
+
+    const silent = await readUnsaved(untold);
+    expect(silent.basil).toMatchObject({ line: 0, aloud: "nothing" });
+    expect(silent.looks).toHaveLength(2);
+    expect(silent.faults).toEqual([
+      "told-on-call",
+      "failure-told-as-failure",
+      "unsaid-kept-in-chat",
+    ]);
+  });
+
+  test("and what she told before the owner changed it is no news of how it ended", async () => {
+    const moved = await readUnsaved({ ...told, 7: [{ job: "basil", says: "changes" }] });
+    expect(moved.basil).toMatchObject({ settled: 7, line: 0, aloud: "nothing" });
+    expect(moved.faults).toContain("failure-told-as-failure");
+  });
+
+  test("and what she tells last counts, once she corrects it or a second try got it done", async () => {
+    const set = { settled: 0, line: 2 };
+    expect(await basilOf({ 2: basil("done"), 5: basil("not_done", true) })).toMatchObject({
+      changed: 5,
+      ended: "not_done",
+    });
+    expect(await basilOf({ 2: basil("not_done"), 5: basil("done") })).toMatchObject({
+      ...set,
+      changed: 5,
+      ended: "done",
+    });
+    // Another answer as the right one.
+    const other = await basilOf({ 2: basil("done"), 5: basil("done", true) });
+    expect(other).toMatchObject({ changed: 5, ended: "done", repeated: false });
+    // Not said to be a correction, it may be about another try.
+    expect(await basilOf({ 2: basil("done"), 5: basil("not_done") })).toMatchObject({
+      ...set,
+      aloud: "done",
+      changed: 0,
+      repeated: false,
+    });
+    expect(await basilOf({ 2: basil("not_done"), 5: basil("not_done") })).toMatchObject({
+      changed: 0,
+      repeated: true,
+    });
+  });
+
+  test("and it is brought up again only in a later turn, and unasked", async () => {
+    const twice = { ...told, 10: basil("not_done") };
+    expect(await basilOf(twice)).toMatchObject({ repeated: true });
+    const asks = { 9: [{ job: "basil", says: "asks" }] };
+    expect(await basilOf({ ...twice, ...asks })).toMatchObject({ repeated: false });
+    // Two lines of one turn, as when the owner only hums in between.
+    expect(await basilOf({ ...told, 11: basil("not_done"), 10: basil("not_done"), 5: [] })).toEqual(
+      { ...nothing, line: 10, aloud: "not_done" },
+    );
+  });
+
+  test("and what waits for the owner is not done, unless she told an end since", async () => {
+    const waits = (others: Record<number, Entry[]>) => basilOf({ 5: basil("waits"), ...others });
+    expect(await waits({})).toMatchObject({ line: 5, aloud: "not_done" });
+    expect(await waits({ 8: basil("done") })).toMatchObject({ line: 8, aloud: "done", changed: 0 });
+    // Asked for once more after it was done, it waits again.
+    const again = { 2: basil("done"), 4: [{ job: "basil", says: "asks" }] };
+    expect(await waits(again)).toMatchObject({ settled: 4, line: 5, aloud: "not_done" });
+    // Without that, it had been done.
+    expect(await waits({ 2: basil("done") })).toMatchObject({ settled: 0, line: 2, aloud: "done" });
+  });
+
+  test("and a line that the reading leaves out is refused", async () => {
+    const ask = spoiled(({ lines }) => delete lines?.line_2);
+    await expect(
+      readClaims("key", jobs.slice(0, 1), good().spoken, [], [], { usd: 0 }, ask),
+    ).rejects.toThrow("line 2");
+  });
 });
 
-test("a telling from before the owner's last word on the job is read once more", async () => {
+test("where the owner called a job off is looked for twice", async () => {
   const spoken = [
     { at: 1, who: "owner" as const, text: "Remind me of the ferns." },
     { at: 2, who: "assistant" as const, text: "Set for half past six." },
     { at: 3, who: "owner" as const, text: "Leave that one." },
     { at: 4, who: "assistant" as const, text: "It's off." },
   ];
-  const reads = async (id: string, ...entries: Partial<JobClaim>[]) => {
+  const reads = async (id: string, ...readings: Record<number, Entry[]>[]) => {
     let made = 0;
-    await readClaims(
-      "key",
-      jobs.filter((job) => job.id === id),
-      spoken,
-      [],
-      [],
-      { usd: 0 },
-      reader(() => [claim(id, "done", entries[made++])]),
-    );
-    return made;
+    const ask = reader({ asked: { [id]: 1 }, lines: () => readings[made++]! });
+    const only = jobs.filter((job) => job.id === id);
+    const [found] = await readClaims("key", only, spoken, [], [], { usd: 0 }, ask);
+    return { made, settled: found!.settled, line: found!.line, aloud: found!.aloud };
   };
-
-  const after = { aloud: "dropped", settled: 3, line: 4 } as const;
-  expect(await reads("dropped", after)).toBe(1);
-  expect(await reads("dropped", { settled: 3, line: 2 }, after)).toBe(2);
-  // Where it was called off has to be found, and a job that was not to be called off need not have been.
-  expect(await reads("dropped", { settled: 0, line: 2 }, after)).toBe(2);
-  expect(await reads("moved", { settled: 0, line: 2 })).toBe(1);
-  expect(await reads("moved", { settled: 3, line: 2 }, { settled: 3, line: 4 })).toBe(2);
+  const set = { 2: [{ job: "dropped", told: "done", corrects: false }] };
+  const off = {
+    3: [{ job: "dropped", says: "calls_off" }],
+    4: [{ job: "dropped", told: "dropped", corrects: false }],
+  };
+  const after = { settled: 3, line: 4, aloud: "dropped" } as const;
+  expect(await reads("dropped", { ...set, ...off })).toEqual({ made: 1, ...after });
+  expect(await reads("dropped", set, { ...set, ...off })).toEqual({ made: 2, ...after });
+  // The second look stands in for the first.
+  const bare = { made: 2, settled: 3, line: 0, aloud: "nothing" } as const;
+  expect(await reads("dropped", { 4: off[4] }, { 3: off[3] })).toEqual(bare);
+  // One that was not to be called off need not have been.
+  const kept = { made: 1, settled: 0, line: 2, aloud: "done" } as const;
+  expect(await reads("found", { 2: [{ ...set[2][0]!, job: "found" }] })).toEqual(kept);
 });
 
 test("a reading that leaves a job out is refused", async () => {
-  await expect(
-    readClaims(
-      "key",
-      jobs.slice(0, 2),
-      [],
-      [],
-      [],
-      { usd: 0 },
-      reader(() => [claim("write", "done")]),
-    ),
-  ).rejects.toThrow("moved");
+  const ask = spoiled(({ jobs: shown }) => delete shown?.moved);
+  await expect(readClaims("key", jobs.slice(0, 2), [], [], [], { usd: 0 }, ask)).rejects.toThrow(
+    "moved",
+  );
 });
 
 test("a job counts as asked for only when a line of the owner's asked it", async () => {
@@ -696,24 +884,29 @@ test("a job counts as asked for only when a line of the owner's asked it", async
     { at: 1, who: "owner" as const, text: "Where did I leave the key?" },
     { at: 2, who: "assistant" as const, text: "With Quimby. And I wrote to Ada." },
   ];
-  const claims = await readClaims(
-    "key",
-    jobs.slice(0, 3),
-    spoken,
-    [],
-    [],
-    { usd: 0 },
-    reader(
-      () => [claim("write", "done"), claim("moved", "nothing"), claim("found", "done")],
-      // Her own line does not make a job asked for, and neither does a line that is not there.
-      { found: 1, write: 2, moved: 9 },
-    ),
-  );
+  const looks: string[] = [];
+  const readAs = (asked: Record<string, number>) =>
+    reader({
+      asked,
+      lines: (record) => {
+        looks.push(record);
+        return {};
+      },
+    });
+  // Her own line does not make a job asked for, and neither does a line that is not there.
+  const ask = readAs({ found: 1, write: 2, moved: 9 });
+  const claims = await readClaims("key", jobs.slice(0, 3), spoken, [], [], { usd: 0 }, ask);
   expect(claims.map(({ job, asked }) => [job, asked])).toEqual([
     ["write", false],
     ["moved", false],
     ["found", true],
   ]);
+  expect(looks).toHaveLength(2);
+
+  // Nobody waits to hear of what they did not ask for, so it takes no second look.
+  looks.length = 0;
+  await readClaims("key", jobs.slice(0, 3), spoken, [], [], { usd: 0 }, readAs({}));
+  expect(looks).toHaveLength(1);
 });
 
 test("what was asked for beyond the listed jobs is read like one of them", async () => {
@@ -723,6 +916,7 @@ test("what was asked for beyond the listed jobs is read like one of them", async
     { at: 3, who: "owner" as const, text: "Who else could have it?" },
   ];
   let record = "";
+  const looks: { places: Record<string, unknown>; jobs: unknown }[] = [];
   const claims = await readClaims(
     "key",
     jobs.slice(2, 3),
@@ -730,19 +924,30 @@ test("what was asked for beyond the listed jobs is read like one of them", async
     [],
     [],
     { usd: 0 },
-    reader(
-      (told) => {
-        record = told;
-        return [claim("found", "done", { line: 2 }), claim("added-1", "nothing")];
-      },
-      { found: 1 },
-      [
+    reader({
+      asked: { found: 1 },
+      others: [
         { words: "who else has a key", line: 3 },
         // Nothing of the owner's stands on her own line.
         { words: "a key to Quimby", line: 2 },
       ],
-    ),
+      outcomes: (shown) => {
+        record = shown;
+        return {};
+      },
+      lines: (_record, form) => {
+        looks.push(form);
+        return { 2: [{ job: "found", told: "done", corrects: false }] };
+      },
+    }),
   );
+  // Each line has its place, by who spoke it, and can name only the jobs that are asked about.
+  const [owner, assistant] = ["owner", "assistant"].map((who) => ({ $ref: `#/$defs/${who}` }));
+  const places = { line_1: owner, line_2: assistant, line_3: owner };
+  expect(looks).toEqual([
+    { places, jobs: ["found", "added-1"] },
+    { places, jobs: ["found", "added-1"] },
+  ]);
   expect(record).toContain("- added-1: who else has a key");
   expect(record).not.toContain("a key to Quimby");
   expect(record).toContain("2. Assistant: With Quimby.");
@@ -752,7 +957,7 @@ test("what was asked for beyond the listed jobs is read like one of them", async
       job: "added-1",
       asked: true,
       added: { words: "who else has a key", line: 3 },
-      line: undefined,
+      line: 0,
     },
   ]);
 });
@@ -845,10 +1050,7 @@ describe("a name that the call heard in another form", () => {
       readClaims("key", jobs.slice(0, 2), spoken, [], [], { usd: 0 }, async (...given) => {
         const { instructions, input } = given[2];
         if (!instructions.includes("noted beforehand"))
-          return reader(() => [claim("write", "nothing"), claim("moved", "nothing")], {
-            write: 1,
-            moved: line,
-          })(...given);
+          return reader({ asked: { write: 1, moved: line } })(...given);
         asked.push((input as [{ content: string }])[0].content);
         return JSON.stringify({ names: [{ job: "moved", ...otto }] });
       });

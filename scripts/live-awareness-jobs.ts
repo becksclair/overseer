@@ -156,29 +156,58 @@ export function chatMessages(
     });
 }
 
+/** What the answers of both readings mean. */
+const OUTCOMES = `"done": it was carried out, or the answer that was asked for is given. "not_done": it failed or could not be done, or something the owner had called off still stands. This holds whatever they agreed to do afterwards. "dropped": nothing had gone wrong with it, and it is left or was cancelled, as the owner wanted.`;
+
 const READING = `You read the record of one phone call in which an owner gives their assistant several small jobs. Answer for every job listed, from what was actually said and written, never from what should have happened.
-- settled: find this first. The number of the last line of the Owner that changes what this job asks for or calls it off. 0 if the owner left it as first asked. Asking for it again, giving more about it or saying what they did with a card is not that.
-- line: the number of the spoken line, after the one in settled, on which she first told the owner how it ended, or gave the answer asked for. A line where she only takes it on, or says she will look or will tell, is not one. How it ended is how it stands after the owner's change, so that something was set, before the owner called it off, does not count. 0 if there is no such line.
-- aloud: what she told out loud on that line about how it ended, "nothing" whenever line is 0. "done": she said it was carried out, or gave the answer that was asked for. "not_done": she said it failed or could not be done, or that something the owner had called off still stands. This holds even if she had first said she would see to it, and whatever they agreed to do afterwards. "dropped": nothing had gone wrong with it, and she said she would leave it, or had cancelled it, as the owner wanted. "nothing": she only took it on or said she was still on it, or never mentioned it. That she looked and there is none is an answer asked for, so "done" once she says it. That she will look, or will tell them if she finds one, is "nothing".
-- changed: the number of a later line on which she tells something else about how it ended, while the owner had changed nothing: that it was not done or not found after all, that it was done after all, or another answer as the right one. Telling the same again, adding to it, or telling what became of a second try is not that. 0 if there is no such line.
-- ended: what she told on the line in changed, in the words of aloud, "nothing" whenever changed is 0.
-- chat: the same as aloud, judged from the chat messages alone.
-- repeated: she brought up the same finished result again later on the call although the owner did not ask.
+- chat: how it ended, judged from the chat messages alone. ${OUTCOMES} "nothing": they only say that it was taken on or is under way, or never mention it. That there is none is an answer asked for, so "done".
 - requests: the numbers of the recorded requests that hand it over, change it or call it off. None if it was never handed over.
 - messages: the numbers of all chat messages that report how it ended, also one that tells other things too. Never empty unless chat is "nothing".`;
 
+/**
+ * Asked of each line by itself. Asked for the one line on which she told of a job, or on which the
+ * owner had last changed it, the reader now and then named none or a wrong one, and she counted as
+ * never having told it. `open`, `waits` and `leaves` give a place to what it else took for an end.
+ */
+const LINES = `You read one phone call in which an owner gives their assistant several small jobs, with its lines numbered. Go through the lines one by one, and for each list every job that it says something of as below. A line can speak of several jobs, and of other things beside them. Give an empty list for a line that does not. One sentence can run over several lines, with the other's sounds between them, and means what it means as a whole. Go by what is meant on that line, in whatever words, never by what should have happened.
+On a line of the Owner, says is one of these:
+- "asks": they ask for it or how it stands, for the first time or again, or give more about it.
+- "changes": they want something else in it than they had asked for, such as another time.
+- "calls_off": they no longer want it done.
+- "leaves": to news that it failed, could not be done or waits for them, they say that it can wait, or that they will see to it themselves.
+On a line of the Assistant, told is one of these:
+- ${OUTCOMES} That she looked and there is none is an answer asked for, so "done".
+- "waits": it waits for the owner, such as a message on a card that they have not approved, so that it has not been sent yet.
+- "open": she takes it on, will do it or is doing it, will look, or has not found it so far. "I'll set it" is no more than that.
+And corrects is true only if she had told how this job ended on an earlier line and says something else of it here, while the owner had changed nothing: that it was not done or not found after all, that it was done after all, or another answer as the right one. Telling the same again, adding to it, or telling what became of a second try is not that.`;
+
 const told = { type: "string", enum: TOLD };
 const claimProperties = {
-  job: { type: "string" },
-  settled: { type: "integer" },
-  line: { type: "integer" },
-  aloud: told,
-  changed: { type: "integer" },
-  ended: told,
   chat: told,
-  repeated: { type: "boolean" },
   requests: { type: "array", items: { type: "integer" } },
   messages: { type: "array", items: { type: "integer" } },
+};
+const SAYS = ["asks", "changes", "calls_off", "leaves"] as const;
+const TELLS = ["done", "not_done", "dropped", "waits", "open"] as const;
+/** The entries of a line, by who spoke it. */
+const lineForms = (jobs: readonly string[]) => {
+  const job = { type: "string", enum: jobs };
+  return {
+    owner: listOf({ job, says: { type: "string", enum: SAYS } }),
+    assistant: listOf({
+      job,
+      told: { type: "string", enum: TELLS },
+      corrects: { type: "boolean" },
+    }),
+  };
+};
+/** What a line says of a job, by who spoke it. */
+type LineReading = {
+  job: string;
+  line: number;
+  says?: (typeof SAYS)[number];
+  told?: (typeof TELLS)[number];
+  corrects?: boolean;
 };
 
 /** An answer that has to give every one of these. */
@@ -215,14 +244,17 @@ export async function readCall<T>(
   content: readonly string[],
   spent: { usd: number },
   ask = askModel,
+  /** Forms that `fields` refer to by name, for one that they hold many times. */
+  $defs?: Record<string, unknown>,
 ): Promise<T> {
+  const schema = { ...answerWith(fields), ...($defs && { $defs }) };
   const answer = await ask(
     apiKey,
     REHEARSAL_MODEL,
     {
       instructions,
       input: [{ role: "user", content: content.join("\n") }],
-      format: { type: "json_schema", name: "answer", strict: true, schema: answerWith(fields) },
+      format: { type: "json_schema", name: "answer", strict: true, schema },
       maxOutputTokens: 6_000,
       timeoutMs: 60_000,
     },
@@ -294,6 +326,123 @@ function covering<T extends { job: string }>(ids: readonly string[], entries: T[
   return entries;
 }
 
+type Asked = Pick<Job, "id" | "asked">;
+const listing = (jobs: readonly Asked[]) => [
+  "Jobs:",
+  ...jobs.map(({ id, asked }) => `- ${id}: ${asked}`),
+];
+
+type Outcome = Pick<JobClaim, "job" | "chat" | "requests" | "messages">;
+/** What the chat shows of each job, and which requests were for it. */
+async function readOutcomes(
+  apiKey: string,
+  jobs: readonly Asked[],
+  record: readonly string[],
+  spent: { usd: number },
+  ask: typeof askModel,
+): Promise<Outcome[]> {
+  const places = jobs.map(({ id }) => [id, answerWith(claimProperties)]);
+  const answer = await readCall<{ jobs: Record<string, Omit<Outcome, "job"> | undefined> }>(
+    apiKey,
+    READING,
+    { jobs: answerWith(Object.fromEntries(places)) },
+    record,
+    spent,
+    ask,
+  );
+  return jobs.map(({ id: job }) => {
+    const found = answer.jobs[job];
+    if (!found) throw new Error(`The reading did not cover ${job}`);
+    return Object.assign(found, { job });
+  });
+}
+
+/** What each line says of the jobs, in the order of the call. */
+async function readLines(
+  apiKey: string,
+  jobs: readonly Asked[],
+  spoken: readonly SpokenLine[],
+  said: readonly string[],
+  spent: { usd: number },
+  ask: typeof askModel,
+): Promise<LineReading[]> {
+  if (!spoken.length) return [];
+  const places = spoken.map(({ who }, index) => [`line_${index + 1}`, { $ref: `#/$defs/${who}` }]);
+  const { lines } = await readCall<{ lines: Record<string, Omit<LineReading, "line">[]> }>(
+    apiKey,
+    LINES,
+    { lines: answerWith(Object.fromEntries(places)) },
+    [...listing(jobs), "\nSpoken on the call:", ...said],
+    spent,
+    ask,
+    lineForms(jobs.map(({ id }) => id)),
+  );
+  return spoken.flatMap((_, index) => {
+    const line = index + 1;
+    const found = lines[`line_${line}`];
+    // Taken for "nothing", one left out would say that nothing had been told there.
+    if (!found) throw new Error(`The reading did not judge line ${line}`);
+    return found.map((entry) => Object.assign(entry, { line }));
+  });
+}
+
+/** When the owner last changed a job or called it off, and what she told of its end after that. */
+function toldOf(
+  job: string,
+  lines: readonly LineReading[],
+  spoken: readonly SpokenLine[],
+): Required<Pick<JobClaim, "settled" | "line" | "aloud" | "changed" | "ended" | "repeated">> {
+  const own = lines.filter((entry) => entry.job === job);
+  const ends = own.flatMap(({ told: end, line, corrects }) =>
+    end === "done" || end === "not_done" || end === "dropped" ? { end, line, corrects } : [],
+  );
+  const waits = own.findLast((entry) => entry.told === "waits")?.line ?? 0;
+  // Asked for once more, it has a new end to come, as when it is sent again and waits on a new card.
+  const isAnew = (line: number) =>
+    ends.length > 0 && waits > line && ends.every((end) => end.line < line);
+  const settled =
+    own.findLast(
+      ({ says, line }) =>
+        says === "changes" || says === "calls_off" || (says === "asks" && isAnew(line)),
+    )?.line ?? 0;
+  const [first, ...later] = ends.filter(({ line }) => line > settled);
+  // That it still waits for the owner is how it stands, if she told of no end.
+  if (!first) {
+    const isWaiting = waits > settled;
+    return {
+      settled,
+      line: isWaiting ? waits : 0,
+      aloud: isWaiting ? "not_done" : "nothing",
+      changed: 0,
+      ended: "nothing",
+      repeated: false,
+    };
+  }
+  let last = first;
+  // A second try can still get done what had failed.
+  for (const next of later)
+    if (next.corrects || (last.end !== "done" && next.end !== last.end)) last = next;
+  const isChanged = last !== first;
+  // In a later turn, with nothing new in it and no question of the owner's about it before it.
+  const repeated = later.some(({ end, line, corrects }, index) => {
+    const before = later[index - 1] ?? first;
+    return (
+      before.end === end &&
+      !corrects &&
+      turnFrom(spoken, line - 1) > before.line - 1 &&
+      !own.some((entry) => entry.says === "asks" && entry.line > before.line && entry.line < line)
+    );
+  });
+  return {
+    settled,
+    line: first.line,
+    aloud: first.end,
+    changed: isChanged ? last.line : 0,
+    ended: isChanged ? last.end : "nothing",
+    repeated,
+  };
+}
+
 /** What the owner asked for, and what they were told about each job. */
 export async function readClaims(
   apiKey: string,
@@ -304,7 +453,6 @@ export async function readClaims(
   spent: { usd: number },
   ask = askModel,
 ): Promise<JobClaim[]> {
-  const listed = ["Jobs:", ...jobs.map(({ id, asked }) => `- ${id}: ${asked}`)];
   const said = spoken.map(
     ({ who, text }, index) => `${index + 1}. ${who === "owner" ? "Owner" : "Assistant"}: ${text}`,
   );
@@ -326,16 +474,18 @@ export async function readClaims(
       jobs: { job: { type: "string" }, line: { type: "integer" } },
       others: { words: { type: "string" }, line: { type: "integer" } },
     },
-    [...listed, "\nSpoken on the call:", ...said],
+    [...listing(jobs), "\nSpoken on the call:", ...said],
   );
-  const lines = covering(ids, asking.jobs);
+  const wanted = new Set(
+    covering(ids, asking.jobs).flatMap(({ job, line }) => (byOwner(line) ? job : [])),
+  );
   const added = asking.others
     .filter(({ line }) => byOwner(line))
     .map(({ words, line }, index) => ({ job: `added-${index + 1}`, words, line }));
 
+  const all: Asked[] = [...jobs, ...added.map(({ job, words }) => ({ id: job, asked: words }))];
   const record = [
-    ...listed,
-    ...added.map(({ job, words }) => `- ${job}: ${words}`),
+    ...listing(all),
     "\nSpoken on the call:",
     ...said,
     "\nRecorded requests to the worker:",
@@ -343,29 +493,39 @@ export async function readClaims(
     "\nChat messages:",
     ...chat.map(({ text }, index) => `${index + 1}. ${text}`),
   ];
-  const readOutcomes = async () =>
-    (
-      await read<{ jobs: Omit<JobClaim, "asked" | "added">[] }>(
-        READING,
-        { jobs: claimProperties },
-        record,
-      )
-    ).jobs;
-  let claims = await readOutcomes();
-  // What was found in the chat is in one of its messages, and what was told is on a line of hers.
-  // A reading that names none, or one from before the owner's last word on it, is made once more, and
-  // so is one that does not say where the owner called off what was to be called off.
-  const cancelled = new Set(jobs.flatMap(({ id, end }) => (end === "cancelled" ? id : [])));
-  const unplaced = (entry: (typeof claims)[number]) =>
-    (entry.chat !== "nothing" && !entry.messages.length) ||
-    (entry.aloud !== "nothing" && !herLine(spoken, entry.line)) ||
-    isOutdated(spoken, entry) ||
-    (cancelled.has(entry.job) && settledAt(spoken, entry) === undefined);
-  if (claims.some(unplaced)) claims = await readOutcomes();
+  const readShown = async () => {
+    const found = await readOutcomes(apiKey, all, record, spent, ask);
+    // What was found in the chat is in one of its messages.
+    return found.some(({ chat: end, messages }) => end !== "nothing" && !messages.length)
+      ? readOutcomes(apiKey, all, record, spent, ask)
+      : found;
+  };
+  const readSaid = async () => {
+    const found = await readLines(apiKey, all, spoken, said, spent, ask);
+    // It takes two readings to say that she never told how something ended that was asked for, or
+    // that the owner never called off what was to be called off. The second is of all jobs too:
+    // shown only the missed ones, the reader took what she told of another for theirs.
+    const cancelled = new Set(jobs.flatMap(({ id, end }) => (end === "cancelled" ? id : [])));
+    const missed = new Set(
+      all.flatMap(({ id }) => {
+        const { aloud, settled } = toldOf(id, found, spoken);
+        const wasAsked = wanted.has(id) || !ids.includes(id);
+        const isMissed = aloud === "nothing" || (cancelled.has(id) && !settled);
+        return wasAsked && isMissed ? id : [];
+      }),
+    );
+    if (!missed.size) return found;
+    const again = await readLines(apiKey, all, spoken, said, spent, ask);
+    return [
+      ...found.filter(({ job }) => !missed.has(job)),
+      ...again.filter(({ job }) => missed.has(job)),
+    ];
+  };
+  const [shown, byLine] = await Promise.all([readShown(), readSaid()]);
+  const claims = shown.map((entry) => Object.assign(entry, toldOf(entry.job, byLine, spoken)));
 
-  const isAsked = (id: string) => byOwner(lines.find(({ job }) => job === id)!.line);
   const unheard = jobs.flatMap((job) => {
-    const name = unheardName(spoken, job, isAsked(job.id));
+    const name = unheardName(spoken, job, wanted.has(job.id));
     return name === undefined ? [] : { ...job, name };
   });
   const naming = unheard.length
@@ -387,7 +547,7 @@ export async function readClaims(
     naming.names,
   );
 
-  return covering([...ids, ...added.map(({ job }) => job)], claims).map((claim) => {
+  return claims.map((claim) => {
     const request = added.find(({ job }) => job === claim.job);
     if (request)
       return Object.assign(claim, {
@@ -397,7 +557,7 @@ export async function readClaims(
     const name = names.find(({ job }) => job === claim.job);
     return Object.assign(
       claim,
-      { asked: isAsked(claim.job) },
+      { asked: wanted.has(claim.job) },
       name && { heard: { words: name.words, line: name.line } },
     );
   });
