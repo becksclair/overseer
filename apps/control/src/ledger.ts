@@ -8541,7 +8541,9 @@ export class Ledger {
 
   /**
    * What was said in the same thread before a typed request, oldest first. A correction can be about
-   * any of it, so it begins after the last words of the owner that are not shown whole.
+   * any of it, so it begins after the last words of the owner that are not among it whole, such as
+   * those from a call or another device, and after the last time that they stopped or declined
+   * something. Either can have taken back what stands before it.
    */
   saidBefore({ sessionId, commandId, lane }: TaskDispatch): EarlierSaid[] {
     return this.transaction(() => {
@@ -8554,6 +8556,8 @@ export class Ledger {
         through: accepted - 1,
         newest: CONVERSATION_HISTORY_DEFAULT_LIMIT,
       });
+      const [oldest] = turns;
+      if (!oldest) return [];
       const notWhole = db
         .query<{ sequence: number }, [string, number, number]>(`
         SELECT e.sequence FROM session_events e
@@ -8564,7 +8568,8 @@ export class Ledger {
             OR NOT ${isTypedMessage(db, "e")})
         ORDER BY e.sequence DESC LIMIT 1
       `)
-        .get(sessionId, turns[0]?.event.sequence ?? accepted, accepted)?.sequence;
+        .get(sessionId, oldest.event.sequence, accepted)?.sequence;
+      const ended = this.lastOwnerEnd(sessionId, lane, oldest.message.createdAt, accepted);
       const { earlierItems, earlierTurnBytes, earlierBytes } = TOOL_INTENT_LIMITS;
       const said: EarlierSaid[] = [];
       let room = earlierBytes;
@@ -8574,6 +8579,7 @@ export class Ledger {
         const text = cutUtf8(words, Math.min(room, earlierTurnBytes));
         const isOwner = role === "user";
         if (event.sequence <= (notWhole ?? 0) || said.length === earlierItems) break;
+        if (ended !== undefined && at <= ended) break;
         if (room <= 0 || (isOwner && (laterWordsNotShown || text !== words))) break;
         const sources = eventSources(db, sessionId, [event]);
         said.unshift({
@@ -8586,6 +8592,36 @@ export class Ledger {
       }
       return said;
     });
+  }
+
+  /**
+   * When, since then, the owner last stopped or declined something in the conversation, or said
+   * something before this event that its thread does not have. A receipt was received by the clock of
+   * the app, which can be wrong, and completed by the daemon's.
+   */
+  private lastOwnerEnd(sessionId: string, lane: OperatorLane, since: string, before: number) {
+    const db = this.database;
+    const conversation = readableConversation(db, sessionId) ?? null;
+    return (
+      db
+        .query<{ at: string | null }, [string, string | null, number, string]>(`
+        WITH parts AS (SELECT ?1 AS session_id UNION SELECT session_id FROM conversation_legs
+          WHERE conversation_id = ?2 AND kind <> 'objective')
+        SELECT max(at) AS at FROM (
+          SELECT max(r.completed_at) AS at FROM command_receipts r JOIN parts USING (session_id)
+          WHERE r.completed_at >= ?4 AND (r.command_type = 'TaskCancel'
+            OR (r.command_type = 'ApprovalRespond'
+              AND r.envelope_json ->> '$.payload.decision' IS NOT 'approve'))
+          UNION ALL
+          SELECT max(e.created_at) FROM session_events e JOIN parts USING (session_id)
+          WHERE e.created_at BETWEEN ?4 AND (SELECT created_at FROM session_events
+              WHERE session_id = ?1 AND sequence = ?3)
+            AND (e.event_type = 'UserTurnFinal' OR (e.event_type = 'TaskAccepted'
+              AND e.envelope_json ->> '$.payload.submission' IS NOT NULL
+              AND NOT (e.session_id = ?1 AND (e.sequence >= ?3 OR ${IS_IN_LANE("e", lane)})))))
+      `)
+        .get(sessionId, conversation, before, since)?.at ?? undefined
+    );
   }
 
   /** Reads the turns that were picked, as they are now. */

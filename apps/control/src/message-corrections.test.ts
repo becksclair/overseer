@@ -155,9 +155,9 @@ test("a fresh request a week after confirmed delivery can repeat the message wit
 });
 
 /** Keeps a request out of what any model may be shown, as when the owner took it back out. */
-const exclude = (task: string) => `
+const exclude = (id: string) => `
   UPDATE session_events SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', 'exclude')
-  WHERE envelope_json ->> '$.taskId' = 'task-${task}'`;
+  WHERE envelope_json ->> '$.taskId' = 'task-${id}'`;
 
 /** What the check is told was said before, once a typed request makes it judge a message. */
 async function saidBefore(
@@ -294,6 +294,10 @@ test.each(["during the check", "between the check and the send"])(
   },
 );
 
+const job = (message: string, more: object = {}): Call => [
+  "spawn_agent",
+  { task_name: "Entry", message, plugins: ["messenger"], ...more },
+];
 test.each([
   ["adds_or_adjusts", "adds_or_adjusts", false],
   ["pays", "adds_or_adjusts", true],
@@ -326,8 +330,6 @@ test.each([
     });
     const owner = await work.owner(mac, undefined, CARDS);
     await owner.say("request", "Put choir in at noon.", [], [{ says: "Choir is in at noon." }]);
-    const job = (message: string, more: object = {}) =>
-      ["spawn_agent", { task_name: "Entry", message, plugins: ["messenger"], ...more }] as Call;
     const actions = [
       {
         plugin: "messenger",
@@ -354,3 +356,69 @@ test.each([
     expect(work.notes.includes("add_entry Enter choir at one")).toBe(!asks);
   },
 );
+
+type Prepare = Parameters<typeof saidBefore>[0];
+const asksToSend: Prepare = ({ owner }) =>
+  owner.say("request", wrong, [], [{ says: "Shall I send it?" }]);
+const onPhone = async (work: Parameters<Prepare>[0]["work"], id: string, words: string) => {
+  enrollPhone(work.ledger, "phone");
+  await (await work.owner("pocket", "phone")).say(id, words, [], []);
+};
+const speaks = ({ work, owner }: Parameters<Prepare>[0], words: string) =>
+  work.ledger.appendEvent(mac, owner.socket.epoch, {
+    eventId: "voice:rtc_mac:user:7",
+    source: "openai",
+    ingestionPolicy: "eligible",
+    type: "UserTurnFinal",
+    payload: { turnId: "voice:rtc_mac:user:7", text: words },
+  });
+
+test.each<[string, Prepare]>([
+  [
+    "typed on another device",
+    async (at) => {
+      await asksToSend(at);
+      await onPhone(at.work, "stop", stop);
+    },
+  ],
+  [
+    "said aloud",
+    async (at) => {
+      await asksToSend(at);
+      speaks(at, stop);
+    },
+  ],
+  [
+    "with the stop button",
+    async ({ work, owner }) => {
+      const release = work.keepBusy();
+      owner.socket.send(task(mac, owner.socket.epoch, "request", wrong));
+      await until(() => work.state("request") === "active");
+      owner.cancel("request");
+      await until(() => work.state("request") === "cancelled");
+      release();
+    },
+  ],
+  [
+    "with Deny on the card",
+    async ({ work, owner }) => {
+      const [name, args] = write("One works.");
+      const statement = { owner_asked: { messages: [{ to, text: "One works" }] } };
+      const asking = owner.say("request", wrong, [], [[name, { ...args, ...statement }]]);
+      owner.approve(await owner.card(), "deny");
+      await asking;
+      expect(work.notes).toEqual([]);
+    },
+  ],
+])("a request that the owner stopped %s explains no correction after it", async (_how, prepare) => {
+  expect(JSON.stringify((await saidBefore(prepare)) ?? "")).not.toContain("one works");
+});
+
+test("what they said elsewhere before the request leaves it as it is", async () => {
+  const earlier = await saidBefore(async (at) => {
+    await onPhone(at.work, "train", "What time is the last train?");
+    speaks(at, "And the first one?");
+    await asksToSend(at);
+  });
+  expect(earlier?.map(({ text: words }) => words)).toEqual([wrong, "Shall I send it?"]);
+});
