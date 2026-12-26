@@ -260,6 +260,20 @@ const pause = (call: LabCall, ms: number) =>
     return Date.now() - spokeAt > ms || undefined;
   }).catch(() => undefined);
 
+/**
+ * Waits until the caller has said what she had to say and it has crossed the line, so that silencing
+ * her takes none of it. Her words run ahead of her voice, so both have to have stopped.
+ */
+const callerDone = (call: LabCall) =>
+  until("the caller to finish", 30_000, async () => {
+    const { callerSpeech, trace } = await call.evidence();
+    const words = trace.filter(({ type }) => type === "partner.session.output_transcript.delta");
+    const heard = [...callerSpeech.map(({ endAt }) => endAt), ...words.map(({ at }) => at)];
+    return Date.now() - Math.max(0, ...heard) > 1_500 || undefined;
+  }).catch((error: unknown) =>
+    console.warn("  The caller is silenced while she may still be speaking:", error),
+  );
+
 /** Whether her words since a moment hold `name`, however they came in pieces. */
 const sheSaid = (trace: DeviceCallEvidence["trace"], since: number, name: string) =>
   trace
@@ -369,6 +383,7 @@ export async function converse(
       });
     else if (step.do === "quiet") {
       if (!muted) {
+        await beforeEnd(callerDone(call));
         await beforeEnd(call.muteCaller(true));
         quiet.push({ from: Date.now(), to: Infinity, awaits: step.awaits });
         muted = true;
