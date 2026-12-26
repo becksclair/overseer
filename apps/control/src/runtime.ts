@@ -2212,7 +2212,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!generation || ledger.delegationForTask(sessionId, asked) || !canPeekContext(sessionId))
       return;
-    return (told: readonly unknown[], withSeconds: boolean) => {
+    return (told: readonly unknown[], failed: ReturnType<typeof readFailedRequests>) => {
       try {
         return readSaidElsewhere(
           ledger.database,
@@ -2221,9 +2221,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             threadId: `${sessionId}/${generation}`,
             // The request brings what is said on a call that is up here.
             withoutOwnCalls: liveCallId(sessionId) !== undefined,
-            signed,
+            signed: [...(signed ?? []), ...(failed?.signed ?? [])],
+            toldBeside: failed?.requests,
             timeZone: options.ownerClock?.timeZone,
-            withSeconds,
+            // To compare them with those of the failures.
+            withSeconds: failed !== undefined,
           },
           told,
         );
@@ -5760,7 +5762,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     const results = readNews && resultsForOperator(claimed.sessionId);
                     const failed = readFailed?.(told, results?.agentIds);
                     return joinLate(
-                      readSaid?.(told, failed !== undefined),
+                      readSaid?.(told, failed),
                       failed,
                       readNews?.(results, failed?.tasksWithCards),
                     );

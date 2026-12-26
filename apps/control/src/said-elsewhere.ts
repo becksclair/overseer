@@ -744,6 +744,8 @@ export type SaidReader = {
   withoutOwnCalls?: boolean;
   /** Words that are not shown, of which the request already says that they followed it. */
   signed?: readonly number[] | undefined;
+  /** Requests of the session, by sequence, that the prompt tells of itself, with their signs. */
+  toldBeside?: ReadonlySet<number> | undefined;
   timeZone?: string | undefined;
   /** Gives the times to the second, to compare them with what else the prompt tells. */
   withSeconds?: boolean | undefined;
@@ -762,6 +764,7 @@ export function readSaidElsewhere(
     threadId,
     withoutOwnCalls = false,
     signed = [],
+    toldBeside,
     timeZone,
     withSeconds,
   }: SaidReader,
@@ -826,7 +829,8 @@ export function readSaidElsewhere(
     const followed = toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: !isOwn });
     const again = new Map([...watched.told, ...followed].map((sequence) => [sequence, !isOwn]));
     const requests = isOwn ? toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: true }) : [];
-    for (const sequence of requests) if (!again.has(sequence)) again.set(sequence, true);
+    for (const sequence of requests)
+      if (!again.has(sequence) && !toldBeside?.has(sequence)) again.set(sequence, true);
     const inThread = requests.length > 0 ? requestsInThread(database, sessionId) : undefined;
     for (const [sequence, withTyped] of again)
       for (const turn of readSharedTurns(database, sessionId, {

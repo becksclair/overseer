@@ -182,7 +182,7 @@ test("a request that was sent with the sign for hidden words is not brought agai
   expect(newest(2)).not.toContain(LATER_WORDS_NOT_SHOWN);
 });
 
-test("a request that failed before it was sent is brought whole, as the thread never had it", async () => {
+test("a request that failed and was followed by hidden words is told once, whole, with its reason and the sign", async () => {
   const { work, owner, newest, ledger, keyFile, state } = await busy();
   const mac = await owner("mac");
   await mac.say("before", "Which bakeries are there?", [], []);
@@ -194,9 +194,16 @@ test("a request that failed before it was sent is brought whole, as the thread n
   sayHidden(ledger, "mac");
   await mac.say("after", "Did you get that?", [], []);
   expect(work.requests).toHaveLength(2);
-  expect(newest(1)).toContain(`Owner: ${words} (This request failed`);
-  expect(newest(1)).toContain(LATER_WORDS_NOT_SHOWN);
-  expect(newest(1)).not.toContain("which you have");
+  expect(newest(1).split(words)).toHaveLength(2);
+  expect(newest(1).split(LATER_WORDS_NOT_SHOWN)).toHaveLength(2);
+  const [, afterwards] = newest(1).split(words);
+  expect(afterwards).toMatch(
+    /^[\\"]+ never reached you\. The chat gave the owner this reason: .+ \(Something was said after this that is not shown here\.\)/u,
+  );
+
+  await mac.say("later", "Thank you", [], []);
+  expect(newest(2)).not.toContain("The cake is for Sunday.");
+  expect(newest(2)).not.toContain(LATER_WORDS_NOT_SHOWN);
 });
 
 test("nothing is said of a wait in which no reply came", async () => {

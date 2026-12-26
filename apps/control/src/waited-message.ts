@@ -5,7 +5,7 @@ import type { TaskDispatch } from "./ledger.ts";
 import { EVENT_TASK, HISTORY_EVENT_TYPES } from "./main-conversation.ts";
 import { clockIn, conversationOf, isShared } from "./said-elsewhere.ts";
 import { callOf, LATER_WORDS_NOT_SHOWN } from "./source-labels.ts";
-import { shownTurns, voiceStarts } from "./spoken-order.ts";
+import { hiddenAfterTurns, voiceStarts } from "./spoken-order.ts";
 
 /** The requests that this thread answered after this one was made. */
 const answeredHere = (database: Database, sessionId: string, asked: number) => {
@@ -88,17 +88,6 @@ function countElsewhere(
   return { count: typed.size + onCalls, isExact: onCalls === 0 };
 }
 
-/** The owner's words that no model is shown and that followed this request before other words did. */
-function hiddenAfterTurn(database: Database, sessionId: string, asked: { sequence: number }) {
-  const cleared = readCleared(database, sessionId);
-  for (const { sequence, hiddenAfter } of shownTurns(database, sessionId, {
-    cleared,
-    withTyped: true,
-  }))
-    if (sequence === asked.sequence) return hiddenAfter;
-  return [];
-}
-
 const last = (count: number, isExact = true) =>
   count === 1
     ? `${isExact ? "" : "at least "}your last reply`
@@ -129,7 +118,11 @@ export function describeWait(
   const elsewhere = withElsewhere
     ? countElsewhere(database, sessionId, createdAt, answered)
     : { count: 0, isExact: true };
-  const hidden = hiddenAfterTurn(database, sessionId, asked);
+  const hidden =
+    hiddenAfterTurns(database, sessionId, [asked.sequence], {
+      cleared: readCleared(database, sessionId),
+      withTyped: true,
+    }).get(asked.sequence) ?? [];
   const count = here + elsewhere.count;
   if (count === 0 && hidden.length === 0) return;
   const replies = [
