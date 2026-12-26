@@ -503,8 +503,13 @@ export class UnheardAnswers {
   #heard: Utterance[] = [];
   /** By the turn of hers. */
   #corrections = new Map<object, Correction>();
-  /** When she was last given one, also if they have heard that by now. */
+  /** When she was last given one, or anything else that can have changed what one says. */
   newestAt = 0;
+
+  /** She was given something newer than all that is open. */
+  gaveNewer(): void {
+    this.newestAt = Date.now();
+  }
 
   /** The parts of one that is kept out are told apart by nothing, and a question is one thing. */
   sent(id: string | undefined, answer: UnheardAnswer): void {

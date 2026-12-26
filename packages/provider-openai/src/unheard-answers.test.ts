@@ -3392,6 +3392,52 @@ describe("what may no longer hold", () => {
     expect(c.notes().join()).not.toContain(ROSES);
   });
 
+  test("an update that she was given to say counts too", async () => {
+    const c = await call(() => "awaited");
+    await c.result(WAITING, 1_000);
+    c.gateway.enqueueIdleNudge({
+      voiceSessionId: "session",
+      providerSessionId: "provider",
+      content: "Nora wrote that she is on her way.",
+    });
+    await longSilence();
+    expect(c.contents("commentary").join()).toContain("Nora wrote");
+    await exchange(c, 60, "I see.");
+    expect(older(c.notes())).toHaveLength(1);
+  });
+
+  test("so does that work was called off", async () => {
+    const c = await call(() => "awaited");
+    await c.result(WAITING, 1_000);
+    await Bun.sleep(1_000);
+    await c.gateway.sendFunctionOutput({
+      voiceSessionId: "session",
+      providerSessionId: "provider",
+      providerCallId: "other",
+      output: { status: "cancelled" },
+    });
+    await exchange(c, 4, "I see.");
+    expect(c.notes()).toHaveLength(1);
+    expect(older(c.notes())).toHaveLength(1);
+  });
+
+  test("a card fact counts also once others have taken its place", async () => {
+    const c = await call(() => "awaited");
+    await c.result(WAITING, 1_000);
+    await Bun.sleep(1_000);
+    learns(c);
+    // The next one about the same card has not reached her yet.
+    c.gateway.noteWatch({
+      voiceSessionId: "session",
+      providerSessionId: "provider",
+      key: "card:1",
+      brief: "The plugin has not answered yet.",
+      bare: true,
+    });
+    await exchange(c, 4, "I see.");
+    expect(older(c.notes())).toHaveLength(1);
+  });
+
   test("a rule that Overseer enforces is no news on it", async () => {
     const c = await call(() => "awaited");
     await c.result(WAITING, 1_000);

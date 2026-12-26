@@ -4938,21 +4938,13 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * Whether she was given any other answer or update after this. It can have changed what the answer
-   * says, as when a card was approved that waited then. When she was given a rule is not kept.
+   * What she reads of one that is open, and that it is an older one once she was given anything
+   * newer: that can have changed what it says, as when a card was approved that waited then.
    */
-  private hasNewer(call: ActiveCall, sentAt: number): boolean {
-    return (
-      call.unheard.newestAt > sentAt ||
-      [...call.watchFacts.values()].some(({ givenAt = 0 }) => givenAt > sentAt)
-    );
-  }
-
-  /** What she reads of one that is open, and that it is an older one once she was given a newer. */
   private openWording(call: ActiveCall, answer: OpenAnswer) {
     const { sentAt } = answer;
     const wording = this.howOpen(call, answer);
-    if (sentAt === undefined || !this.hasNewer(call, sentAt)) return wording;
+    if (sentAt === undefined || call.unheard.newestAt <= sentAt) return wording;
     const older = openAiPrompts(call.locale).functionOutput.older(secondsSince(sentAt));
     return (about: string) => `${older} ${wording(about)}`;
   }
@@ -9164,6 +9156,8 @@ export class OpenAiLiveGateway {
     for (const fact of call.watchFacts.values())
       if (fact.append === append) {
         fact.takenAt ??= Date.now();
+        // When she was given a rule is not kept, and one is no news on anything.
+        if (fact.givenAt === undefined) call.unheard.gaveNewer();
         fact.givenAt ??= fact.takenAt;
       }
   }
@@ -10787,6 +10781,7 @@ export class OpenAiLiveGateway {
     }
     const { onSent } = call.idleNudges.shift()!;
     call.lastTranscriptAt = Date.now();
+    call.unheard.gaveNewer();
     onSent?.();
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
   }
@@ -11267,7 +11262,10 @@ export class OpenAiLiveGateway {
       // Only work that its owner did not cancel gives a reason.
       const reason = trimmed(output.reason);
       if (reason) deliverFailure(outputPrompts.failedWithReason(reason));
-      else deliver("conclude", outputPrompts.cancelled);
+      else {
+        deliver("conclude", outputPrompts.cancelled);
+        call.unheard.gaveNewer();
+      }
     } else if (output.status === "unavailable") {
       this.endWork(call, id);
       deliver("commentary", outputPrompts.unavailable);
