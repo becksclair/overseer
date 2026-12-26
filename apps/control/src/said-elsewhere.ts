@@ -866,8 +866,37 @@ export function readTypedElsewhere(
 }
 
 /**
- * What the owner typed after a time, in any session that this one may know, oldest first. `given` has
- * what came from another one, for the record of what a thread was lent.
+ * Which requests the thread of a session was sent after a time and still has word for word. A
+ * compaction can have taken what was sent before it.
+ */
+function requestsInThread(database: Database, sessionId: string, since: string) {
+  const found = new Set<string>();
+  if (!tableExists(database, "brain_transcript_entries")) return found;
+  const records = database
+    .query<{ kind: string; taskId: string | null }, [string, string]>(`
+      SELECT entry.kind, CASE entry.kind WHEN 'admission' THEN (
+          SELECT d.task_id FROM task_dispatches d
+          WHERE d.command_id = json_extract(entry.payload, '$.commandId')
+            AND json_extract(entry.payload, '$.message.content[0].text') = d.instruction) END AS taskId
+      FROM brain_transcript_entries entry JOIN operator_thread_bindings b
+        ON b.voice_session_id = entry.voice_session_id AND b.status = 'active'
+          AND b.thread_generation = entry.thread_generation
+      WHERE entry.voice_session_id = ? AND entry.committed_at > ?
+        AND entry.kind IN ('admission', 'compaction')
+      ORDER BY entry.sequence DESC
+    `)
+    .iterate(sessionId, since);
+  for (const { kind, taskId } of records) {
+    if (kind === "compaction") break;
+    if (taskId) found.add(taskId);
+  }
+  return found;
+}
+
+/**
+ * What the owner typed after a time, in any session that this one may know, oldest first, without
+ * what the thread of this one has already. `given` has what came from another one, for the record of
+ * what a thread was lent.
  */
 export function readTypedSince(database: Database, readerId: string, since: string) {
   const conversationId = conversationOf(database, readerId);
@@ -883,19 +912,32 @@ export function readTypedSince(database: Database, readerId: string, since: stri
       GROUP BY e.session_id
     `)
     .all(since, conversationId);
+  const inThread = requestsInThread(database, readerId, since);
   const typed = legs.flatMap(({ sessionId, sequences }) =>
-    readSharedTurns(database, sessionId, { sequences: JSON.parse(sequences) }).turns.map(
-      ({ event: { sequence }, message: { createdAt, text } }) => ({
-        sessionId,
-        sequence,
-        at: createdAt,
-        text: scrubOwnerPointerText(text, { preserveNewlines: true }),
-        isGiven: sessionId !== readerId,
-      }),
+    readSharedTurns(database, sessionId, { sequences: JSON.parse(sequences) }).turns.flatMap(
+      ({ event: { sequence, taskId }, message: { createdAt, text, laterWordsNotShown } }) => {
+        const isOwn = sessionId === readerId;
+        // The thread does not have the sign.
+        if (isOwn && !laterWordsNotShown && taskId && inThread.has(taskId)) return [];
+        return {
+          sessionId,
+          sequence,
+          at: createdAt,
+          text: scrubOwnerPointerText(text, { preserveNewlines: true }),
+          isGiven: !isOwn,
+          laterWordsNotShown,
+        };
+      },
     ),
   );
   return {
-    typed: typed.toSorted(byTime).flatMap(({ at, text }) => (text ? { createdAt: at, text } : [])),
+    typed: typed
+      .toSorted(byTime)
+      .flatMap(({ at, text, laterWordsNotShown }) =>
+        text
+          ? Object.assign({ createdAt: at, text }, laterWordsNotShown && { laterWordsNotShown })
+          : [],
+      ),
     given: givenIn(typed),
   };
 }

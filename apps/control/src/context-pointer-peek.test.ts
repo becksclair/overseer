@@ -18,7 +18,13 @@ import {
   type PeekContextUntrustedResult,
 } from "./context-pointer-peek.ts";
 import { type ContextPointer, ContextPointerStore } from "./context-pointers.ts";
-import { exchange, pointerTools, reset, startSession } from "./main-conversation-fixture.ts";
+import {
+  append,
+  exchange,
+  pointerTools,
+  reset,
+  startSession,
+} from "./main-conversation-fixture.ts";
 import { scheduleLearning } from "./learning-executor-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { BASE_NOW_MS, hasLoneSurrogate, isoOffset } from "./context-pointer-fixture.ts";
@@ -463,6 +469,59 @@ describe("quotes for a request from a long call", () => {
       inThisCall("Good morning."),
       eleven,
       inThisCall(QUESTION),
+    ]);
+  });
+
+  test("what the thread of the request has already is left out, until a summary may cover it", () => {
+    using call = calls();
+    const text = "The mural paint went to locker nine.";
+    call.type(text);
+    call.say(QUESTION);
+    expect(call.recall(QUESTION)).toEqual([earlier, typed(text)]);
+
+    const { database } = call.ledger;
+    const { taskId, sessionId, at } = database
+      .query<{ taskId: string; sessionId: string; at: string }, []>(`
+        SELECT json_extract(envelope_json, '$.taskId') AS taskId, session_id AS sessionId,
+          created_at AS at
+        FROM session_events WHERE event_type = 'TaskAccepted' ORDER BY sequence DESC LIMIT 1
+      `)
+      .get()!;
+    // The receipt of its command does not matter here.
+    database.run("PRAGMA foreign_keys = OFF");
+    database.run(
+      `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch, instruction,
+         state, created_at, updated_at) VALUES ('sent', ?, ?, 1, ?, 'completed', ?4, ?4)`,
+      [sessionId, taskId, text, at],
+    );
+    const record = (sequence: number, kind: string, payload: object) =>
+      database.run(
+        `INSERT INTO brain_transcript_entries
+           (voice_session_id, thread_generation, sequence, kind, payload, committed_at)
+         VALUES (?, 1, ?, ?, ?, ?)`,
+        [sessionId, sequence, kind, JSON.stringify(payload), at],
+      );
+    record(1, "admission", { commandId: "sent", message: { content: [{ type: "text", text }] } });
+    expect(call.recall(QUESTION)).toEqual([earlier]);
+    record(2, "compaction", {});
+    expect(call.recall(QUESTION)).toEqual([earlier, typed(text)]);
+  });
+
+  test("what was typed since says if words followed it that are not shown", () => {
+    using call = calls();
+    startSession(call.ledger, "phone");
+    call.type("I meant locker ten.", "phone");
+    append(call.ledger, "phone", {
+      eventId: "voice:other:user:1",
+      source: "openai",
+      ingestionPolicy: "exclude",
+      type: "UserTurnFinal",
+      payload: { turnId: "voice:other:user:1", text: "No, locker twelve." },
+    });
+    call.say(QUESTION);
+    expect(call.recall(QUESTION)).toEqual([
+      earlier,
+      { ...typed("I meant locker ten."), laterWordsNotShown: true },
     ]);
   });
 
