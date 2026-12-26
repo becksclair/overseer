@@ -60,7 +60,8 @@ export function forJudge({
   sources,
   request,
 }: Pick<UnheardAnswer, "about" | "sources" | "request">): HeardResult | undefined {
-  if (sources === "kept-out") return request ? { request: shortened(request) } : undefined;
+  if (sources === "kept-out")
+    return request ? { request: shortened(request), text: "(private)" } : undefined;
   return { text: shortened(about) };
 }
 

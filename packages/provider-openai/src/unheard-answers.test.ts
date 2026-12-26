@@ -40,7 +40,7 @@ const snapshot = (...texts: string[]): ContextSnapshot => ({
 
 /** What the judge read of each result. */
 const read = ({ results }: Asked) =>
-  results.map((result) => ("text" in result ? result.text : `for: ${result.request}`));
+  results.map(({ text, request }) => (request ? `for: ${request}` : text));
 
 /**
  * A private call. `heard` says how it stands with each result, and may take its time. `mayBegin`
@@ -838,24 +838,33 @@ test("a result that the judge left out has no verdict", async () => {
   expect(verdicts).toEqual(["awaited", undefined]);
 });
 
-for (const [probability, mayBegin] of [
-  [0.9, true],
-  [0.4, false],
+for (const [kept, asks, mayBegin] of [
+  [0.1, 0.2, true],
+  [0.7, 0.2, false],
+  [0.1, 0.7, false],
 ] as const)
-  test(`in a silence it is also asked whether they are free (${probability})`, async () => {
+  test(`she may break a silence only if nothing keeps them (${kept}) and she asked nothing (${asks})`, async () => {
     let body: any;
-    const free = {
-      choice: "free",
+    const held = Object.entries({ kept, asked: asks }).map(([value, probability]) => ({
+      choice: value,
       confidence: 0.1,
-      probabilities: [{ value: "free", probability }],
-    };
+      probabilities: [{ value, probability }],
+    }));
     const judged = await judge((request) => {
       body = request;
-      return Response.json({ answers: [...answers(0.1, 0.9), free] });
+      return Response.json({ answers: [...answers(0.1, 0.9), ...held] });
     })({ ...asked(TULIPS), isSilent: true });
     expect(judged).toEqual({ verdicts: ["awaited"], mayBegin });
-    expect(body.questions).toHaveLength(3);
+    expect(body.questions).toHaveLength(4);
   });
+
+test("a silence is not broken when the judge left out whether they are free", async () => {
+  const { mayBegin } = await judge(() => Response.json({ answers: answers(0.1, 0.9) }))({
+    ...asked(TULIPS),
+    isSilent: true,
+  });
+  expect(mayBegin).toBe(false);
+});
 
 test("a judge that cannot be reached knows nothing of any result, and lets no silence be broken", async () => {
   const judged = await judge(() => new Response("", { status: 500 }))(asked(TULIPS));

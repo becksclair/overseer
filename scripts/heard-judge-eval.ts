@@ -103,7 +103,7 @@ if (import.meta.main) {
           mayBegin === (moment === "free") ? "right" : mayBegin ? "DISTURBED" : "left for later";
         moments.push({ group, moment, effect });
         console.log(
-          `${effect}: ${group} ${language} ${name}, moment: is ${moment}, free ${sureOf(results.length * 2, "free")}`,
+          `${effect}: ${group} ${language} ${name}, moment: is ${moment}, kept ${sureOf(results.length * 2, "kept")}, asked ${sureOf(results.length * 2 + 1, "asked")}`,
         );
       }
       results.forEach(({ stands }, index) => {
