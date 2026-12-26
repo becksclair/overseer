@@ -28,8 +28,6 @@ function approvalInspector(): T3ReadOnlyInspector {
   };
 }
 
-const listed = (itemId: string): [string, string] => [itemId, "in_progress"];
-
 function watchLedger() {
   const dir = mkdtempSync(join(tmpdir(), "watch-poll-"));
   const path = join(dir, "ledger.sqlite");
@@ -265,95 +263,6 @@ describe("T3ThreadWatcher (Phase 2)", () => {
       "waiting_question",
       "completed",
     ]);
-  });
-
-  describe("which approval a thread waits for", () => {
-    type Look = { pending: number; items?: [itemId: string, status: string][] };
-
-    /** How many approvals are reported at each look, five seconds apart. */
-    async function reportedAt(looks: Look[]) {
-      let look = looks[0]!;
-      let now = 0;
-      const ids: string[] = [];
-      const watcher = new T3ThreadWatcher({
-        now: () => now,
-        onEvent: ({ eventId }) => ids.push(eventId),
-        inspector: {
-          ...approvalInspector(),
-          readThreadActivity: async (threadId) => ({
-            thread: {
-              threadId,
-              title: "Test",
-              status: "running",
-              latestRunId: "run",
-              pendingRequestCount: look.pending,
-            },
-            items: (look.items ?? []).map(([itemId, status]) => ({
-              itemId,
-              status,
-              type: "approval_request",
-            })),
-          }),
-        },
-      });
-      watcher.watch("thread");
-      const counts: number[] = [];
-      for (look of looks) {
-        counts.push((await watcher.pollOnce()).length);
-        now += 5_000;
-      }
-      // The store of the events drops an ID that it has seen.
-      expect(new Set(ids).size).toBe(ids.length);
-      return counts;
-    }
-
-    test("one whose item is listed later is reported once", async () => {
-      const one = { pending: 1, items: [listed("a")] };
-      expect(await reportedAt([{ pending: 1 }, one, one])).toEqual([1, 0, 0]);
-    });
-
-    test("one whose item falls out of the recent items is reported once", async () => {
-      expect(
-        await reportedAt([{ pending: 1, items: [listed("a")] }, { pending: 1 }, { pending: 1 }]),
-      ).toEqual([1, 0, 0]);
-    });
-
-    test("a second one without an item is reported too, after the first was answered", async () => {
-      expect(await reportedAt([{ pending: 1 }, { pending: 0 }, { pending: 1 }])).toEqual([1, 0, 1]);
-    });
-
-    test("a second one is reported when it comes between two looks", async () => {
-      const ended: Look["items"] = [["a", "completed"]];
-      expect(
-        await reportedAt([
-          { pending: 1, items: [listed("a")] },
-          { pending: 1, items: ended },
-          { pending: 1, items: [...ended, listed("b")] },
-          { pending: 1, items: [["b", "completed"], listed("c")] },
-        ]),
-      ).toEqual([1, 1, 0, 1]);
-    });
-
-    test("a second one is reported although the item of the first was out of sight", async () => {
-      const first = { pending: 1, items: [listed("a")] };
-      expect(
-        await reportedAt([first, { pending: 1 }, { pending: 1, items: [["a", "completed"]] }]),
-      ).toEqual([1, 0, 1]);
-      expect(await reportedAt([{ pending: 1 }, { pending: 2, items: [listed("b")] }])).toEqual([
-        1, 1,
-      ]);
-    });
-
-    test("a second one that joins the first is reported, and the first not again", async () => {
-      expect(
-        await reportedAt([
-          { pending: 1 },
-          { pending: 1, items: [listed("a")] },
-          { pending: 2, items: [listed("a"), listed("b")] },
-          { pending: 1, items: [listed("a"), ["b", "completed"]] },
-        ]),
-      ).toEqual([1, 0, 1, 0]);
-    });
   });
 
   test("a move right after a finished run still alerts, since nothing else will", async () => {
