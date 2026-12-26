@@ -103,7 +103,7 @@ describe("what the operator leaves for the voice", () => {
         output: { status: "partial", summary: `Nora wrote about lunch.\n\n${toAnswer}` },
       });
       expect(run.given()).not.toContain(tag);
-      expect(run.openAiRealtime.outputs[0]).toMatchObject({ notesToHer: [note] });
+      expect(run.openAiRealtime.outputs[0]).toMatchObject({ notesToHer: [toAnswer] });
     } finally {
       await run.close();
     }
@@ -240,8 +240,12 @@ describe("what the operator leaves for the voice", () => {
       operatorFail(run.operator, "run-2:failed");
       await until(() => run.types().includes("TaskFailed"));
       await until(() => run.given().includes('"status":"failed"'));
-      const { output } = run.openAiRealtime.outputs.at(-1) as { output: { message: string } };
-      expect(output.message).toEndWith(`\n\nA note of the first try.\n\n${note}`);
+      const last = run.openAiRealtime.outputs.at(-1)!;
+      const { message } = last.output as { message: string };
+      const first = `${controlPrompts("en").leftToVoice}\nA note of the first try.`;
+      expect(message).toEndWith(`\n\n${first}\n\n${note}`);
+      // Only the first stands behind the lead, and the second is known as hers as well.
+      expect(last).toMatchObject({ notesToHer: expect.arrayContaining([first, note]) });
     } finally {
       await run.close();
     }

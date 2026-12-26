@@ -700,8 +700,8 @@ const isUntold = (reply: Reply) => !isSpoken(reply) && !withdrawnReplies.has(rep
 function unspoken({ failedReplies = [], replies = [] }: ActiveTask) {
   const failed = [...failedReplies.filter(isUntold), ...failedReplies.filter(isSpoken)];
   const result = replies.filter((reply) => {
-    const words = forSpeaking([reply]);
-    const same = failed.findIndex((one) => forSpeaking([one]) === words);
+    const words = wholeReply(reply.text, reply.forVoice);
+    const same = failed.findIndex((one) => wholeReply(one.text, one.forVoice) === words);
     const [earlier] = same < 0 ? [] : failed.splice(same, 1);
     return isUntold(reply) && !(earlier && isSpoken(earlier));
   });
@@ -4180,9 +4180,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return undefined;
     }
   };
-  /** Only what was asked on a call has a delegation. What the owner types during one has none. */
-  const isFromCall = (asked: Pick<TaskDispatch, "sessionId" | "taskId">) =>
-    ledger.delegationForTask(asked.sessionId, asked.taskId) !== null;
   const deviceContext = (task: ActiveTask, operator: OperatorContract) => {
     const { sessionId } = task;
     const voice = currentVoice(sessionId);
@@ -4206,7 +4203,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (scene) task.holdsOthersText = true;
     const calendar = callCalendarContext(
       voice?.ambient?.slots,
-      isFromCall(task) ? voiceNoteTag(sessionId) : undefined,
+      ledger.isFromCall(task) ? voiceNoteTag(sessionId) : undefined,
     );
     return [local, calendar, scene].filter(Boolean).join("\n\n");
   };
@@ -4257,7 +4254,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       listsInNotes: !!options.dashboardRead?.(),
       usablePlugins: options.brainSubagents?.usablePlugins() ?? [],
       voiceHas: [...complete, ...partial],
-      voiceAnswersCalendar: isFromCall(task) && heldCalendars(slots).length > 0,
+      voiceAnswersCalendar: ledger.isFromCall(task) && heldCalendars(slots).length > 0,
       ...(isDesktopChat ? isAway && { desktopApp: "away" } : { desktopApp: "elsewhere" }),
     });
     return { text, accepted };
@@ -4353,9 +4350,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     replies: readonly object[],
   ): { output: Output; notesToHer?: string[] } => {
     const words = Object.values(output).filter((value) => typeof value === "string");
-    const notes = notesIn(replies as readonly Reply[])
-      .map((left) => voiceSummary(ledger, sessionId, left))
-      .filter((left) => words.some((told) => told.includes(left)));
+    const lead = controlPrompts(sessionLocale(sessionId)).leftToVoice;
+    // Of several together, only the first stands behind the lead.
+    const notes = notesIn(replies as readonly Reply[]).flatMap(
+      (left) =>
+        [replyForVoice("", left, lead), left]
+          .map((shown) => voiceSummary(ledger, sessionId, shown))
+          .find((shown) => words.some((told) => told.includes(shown))) ?? [],
+    );
     return { output, ...(notes.length && { notesToHer: notes }) };
   };
 
@@ -4365,6 +4367,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     try {
       const unheard = callRecords.unheard(sessionId, callId);
       if (!unheard) return none;
+      const lead = controlPrompts(sessionLocale(sessionId)).leftToVoice;
       const answers = stillUnheard(ledger.database, { sessionId, callId }, unheard).map(
         ({ kind, id, event, turns, states }) => {
           const isPartOnly = kind === "parts";
@@ -4374,9 +4377,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             event.type === "AssistantTurnFinal"
               ? {
                   status: "partial",
-                  summary: voiceSummary(ledger, sessionId, forSpeaking([event.payload])),
+                  summary: voiceSummary(ledger, sessionId, forSpeaking([event.payload], lead)),
                 }
-              : normalizedTerminalOutput(ledger, withoutParts(event, told));
+              : normalizedTerminalOutput(ledger, withoutParts(event, told), lead);
           return Object.assign(withNotesToHer(sessionId, output, [event.payload]), {
             sources: recordedSources(ledger.database, sessionId, task),
             request: event.commandId && requestOf(event.commandId),
@@ -4577,7 +4580,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isVisualTask(task) ||
       task.ingestionPolicy === "exclude" ||
       service.isWithheldTask(sessionId, task.taskId);
-    const outcome = normalizedTerminalOutput(ledger, event);
+    const prompts = controlPrompts(sessionLocale(sessionId));
+    const outcome = normalizedTerminalOutput(ledger, event, prompts.leftToVoice);
     const leftToHer = [...(task.notesInChat ?? [])]
       .map((left) => voiceSummary(ledger, sessionId, left))
       .filter((left) => outcome.status === "completed" && outcome.summary?.includes(left));
@@ -4585,7 +4589,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       voiceSessionId: sessionId,
       providerSessionId: connection.providerSessionId,
       key: `typed:${task.commandId}`,
-      brief: controlPrompts(sessionLocale(sessionId)).typedEndingBrief(
+      brief: prompts.typedEndingBrief(
         isPrivate
           ? { status: outcome.status }
           : { ...outcome, request: task.instruction, leftToHer },
@@ -6914,7 +6918,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             facts = turnSourceFacts(
               task,
               (rights === "held" && tools && task.requestTools?.names) || new Set(),
-              isFromCall(task) ? "read-only" : undefined,
+              ledger.isFromCall(task) ? "read-only" : undefined,
               !!tools && rights === "suspended",
             );
           const safeAction: Extract<OperatorAction, { kind: "prompt" }> = {

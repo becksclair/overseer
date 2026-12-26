@@ -397,8 +397,9 @@ test.each([
         threadId: c.operator.target.threadId,
       });
     await until(() => c.callback() === "sent");
-    const told = c.spoken().at(-1)!;
-    expect(told).toContain(why);
+    expect(c.spoken().at(-1)).toContain(why);
+    // The start of a long text comes in silent parts before the one that is spoken.
+    const told = c.sockets[0]!.sent.map(({ content }) => String(content ?? "")).join("\n");
     expect(told.split(RESULT)).toHaveLength(2);
     expect(told.split("Ask if that suits them.")).toHaveLength(2);
   },

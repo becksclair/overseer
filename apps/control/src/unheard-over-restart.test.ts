@@ -4,6 +4,7 @@
  */
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import { controlPrompts } from "./prompts/index.ts";
 import type { HeardState, StillUnheard } from "@overseer/provider-openai";
 import {
   androidCallTransport,
@@ -23,6 +24,8 @@ const REQUEST = "Count the files and name the branch";
 const COUNTED = "There are four files.";
 const BRANCH = "The branch is main.";
 const NOTE = "Ask which of them they want.";
+/** The same as the voice gets it. */
+const LEFT = `${controlPrompts("en").leftToVoice}\n${NOTE}`;
 
 const opened: { close: () => Promise<void> }[] = [];
 const cleanUp = async () => {
@@ -101,7 +104,7 @@ const answered = async ({ operator, gateway }: Calling, text = COUNTED) => {
 const toldPart = async ({ operator, gateway }: Calling, text = COUNTED) => {
   operatorReply(operator, "part", text);
   await until(() => gateway.outputs.length === 1);
-  const summary = text === noted ? `${COUNTED}\n\n${NOTE}` : text;
+  const summary = text === noted ? `${COUNTED}\n\n${LEFT}` : text;
   expect(gateway.outputs[0]!.output).toEqual({ status: "partial", summary });
 };
 /** The gateway learns more about what the owner has heard of an output. */
@@ -250,7 +253,7 @@ test("it goes on with every request that it can be to, and with what was left fo
     await until(() => one.gateway.outputs.length === 2);
     const known = {
       request: `${REQUEST}\nAnd who wrote the last commit?`,
-      notesToHer: [NOTE],
+      notesToHer: [LEFT],
     };
     expect(one.gateway.outputs[1]).toMatchObject(known);
     expect((await restarted(one)).still().answers).toMatchObject([known]);
