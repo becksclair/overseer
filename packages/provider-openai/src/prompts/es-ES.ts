@@ -408,6 +408,10 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     notHeardYet: (about) =>
       `Por lo que consta en esta llamada, todavía no te han oído decir esto: «${about}»`,
     maybeNotHeard: (about) => `Quizá no te han oído decir esto, o no todo: «${about}»`,
+    cameAfterYou: (about) =>
+      `Llegó después de lo último que dijiste, así que, salvo que ya se lo hubieras dicho antes, no te lo han oído decir: «${about}»`,
+    askedFor: (note, isSure) =>
+      `Esto es sobre algo que ha pedido${isSure ? " y, por lo que consta en esta llamada, todavía quiere saber" : ""}. ${note}`,
     leftToHer: (note) =>
       `Esto se te dejó a ti, y por lo que consta en esta llamada aún no te has ocupado: «${note}»`,
     maybeLeftToHer: (note) => `Esto se te dejó a ti. Puede que ya te hayas ocupado: «${note}»`,

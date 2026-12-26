@@ -88,6 +88,10 @@ export type FunctionOutputPrompts = {
   readonly notHeardYet: (about: string) => string;
   /** Nothing shows for certain whether she told it, or all of it. */
   readonly maybeNotHeard: (about: string) => string;
+  /** She has not spoken since, so that much is certain. */
+  readonly cameAfterYou: (about: string) => string;
+  /** Goes ahead of one of these. It is on a request of theirs that nothing has settled. */
+  readonly askedFor: (note: string, isSure: boolean) => string;
   /** The same of a note that was left for her and is not for them to hear. */
   readonly leftToHer: (note: string) => string;
   readonly maybeLeftToHer: (note: string) => string;
@@ -700,6 +704,10 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     notHeardYet: (about) =>
       `As far as this call shows, they have not heard this from you yet: “${about}”`,
     maybeNotHeard: (about) => `They may not have heard this from you, or not all of it: “${about}”`,
+    cameAfterYou: (about) =>
+      `It came after your last words, so unless you had told them before, they have not heard it from you: “${about}”`,
+    askedFor: (note, isSure) =>
+      `This is on a request of theirs${isSure ? ", and as far as this call shows they still want to know" : ""}. ${note}`,
     leftToHer: (note) =>
       `This was left for you to deal with, and as far as this call shows you have not yet: “${note}”`,
     maybeLeftToHer: (note) =>

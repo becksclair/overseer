@@ -101,7 +101,14 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   something, the owner hears that it failed, and one that is unsure can contradict the other.
 - **Which request it is to.** One run can take on several requests, and nothing says which of them a
   result answers. So a reminder names all of them, or none if they do not fit.
-- **What Kate reads of one that stays open.** The judge reads each part of an answer by itself.
+- **What Kate reads of one that stays open.** The judge reads each part of an answer by itself: what
+  its blank lines and the items of its lists set apart.
+  - She reads whether they asked for it and still want to know. She also reads that it came after her
+    last words, as long as she has not spoken since. Until then nothing counts as perhaps told, and
+    only a clear verdict closes it.
+  - A result that says what she had already told them by herself is given to her silently. If they had
+    heard her to the end, it is closed with that, and no later reading opens it again. One in several
+    parts stays open until each part is found told.
   - Silent notes come before her replies. If she has read two and somebody waits for it, the third is
     given to her to say as the owner finishes, unless something keeps them from listening. That happens
     once.

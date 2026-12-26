@@ -1648,17 +1648,19 @@ const appendId = (kind: string, count: number) => `overseer_${kind}_${count}`;
 const clip = (text: string, limit: number, more: string) =>
   text.length > limit ? `${text.slice(0, limit).trimEnd()}… ${more}` : text;
 
+const rankOf = ({ corrects, isForHer }: UnheardAnswer) => Number(Boolean(corrects?.() || isForHer));
 /**
- * By what a note says of them: those left for her to deal with, and those that prove the same words
- * of hers wrong, each apart from the others, which come first.
+ * By what a note says of them. Those left for her to deal with, and those that prove the same words
+ * of hers wrong, come after the others.
  */
 const apart = (answers: readonly UnheardAnswer[]): UnheardAnswer[][] => {
-  const byNote = new Map<string | boolean, UnheardAnswer[]>([[false, []]]);
+  const byNote = new Map<string, UnheardAnswer[]>();
   for (const answer of answers) {
-    const key = answer.corrects?.() ?? answer.isForHer === true;
+    const { isForHer, isFresh, wanted, request } = answer;
+    const key = JSON.stringify([answer.corrects?.(), isForHer, isFresh, request && wanted]);
     byNote.set(key, [...(byNote.get(key) ?? []), answer]);
   }
-  return [...byNote.values()].filter((together) => together.length > 0);
+  return [...byNote.values()].toSorted(([one], [other]) => rankOf(one!) - rankOf(other!));
 };
 
 /** What came of asking which answers the owner has not heard. */
@@ -4524,7 +4526,8 @@ export class OpenAiLiveGateway {
       const asked = requestsIn(request, REQUEST_CHARS);
       let of = "";
       if (task) of = forTask(clip(task, 150, ""), asked);
-      else if (isRest(parts) || parts.some(isShort)) of = forRequest(asked);
+      else if (isRest(parts) || parts.some((part) => isShort(part) || part.wanted))
+        of = forRequest(asked);
       const texts = parts.map((part) =>
         isShort(part)
           ? shortened(inShort(part.about, REMINDER_CHARS, { more: prompts.andMore }))
@@ -4761,11 +4764,15 @@ export class OpenAiLiveGateway {
   /** What she reads of one that is open. */
   private openWording(
     call: ActiveCall,
-    { isForHer, isUnclear }: Pick<UnheardAnswer, "isForHer" | "isUnclear">,
+    answer: Pick<UnheardAnswer, "isForHer" | "isUnclear" | "isFresh" | "wanted" | "request">,
   ) {
+    const { isForHer, isUnclear, isFresh, wanted, request } = answer;
     const { functionOutput: prompts } = openAiPrompts(call.locale);
     if (isForHer) return isUnclear ? prompts.maybeLeftToHer : prompts.leftToHer;
-    return isUnclear ? prompts.maybeNotHeard : prompts.notHeardYet;
+    const sure = isFresh ? prompts.cameAfterYou : prompts.notHeardYet;
+    const wording = isUnclear && !isFresh ? prompts.maybeNotHeard : sure;
+    if (!request || !wanted) return wording;
+    return (about: string) => prompts.askedFor(wording(about), wanted === "surely");
   }
 
   /** What she has passed over and somebody waits for, if nothing keeps them from hearing it. */
@@ -4861,8 +4868,12 @@ export class OpenAiLiveGateway {
     // came. One without a time is from an earlier connection. At last only a clear "told" counts.
     const hidden =
       at === "last" ? [] : recent.filter((turn) => turn.role === "assistant" && !isKept(turn));
+    // A reply of hers that has no time can hold it. None is open while this is asked.
+    const herLast = call.replies.at(-1);
+    const herLastMs = herLast ? (herLast.endMs ?? Infinity) : 0;
     const readable = answers.flatMap((answer) => {
       const { atMs = 0 } = answer;
+      answer.isFresh = atMs > herLastMs;
       const result = forJudge(answer);
       return result && !hidden.some(({ endMs = 0 }) => endMs > atMs) ? [{ answer, result }] : [];
     });
@@ -4914,6 +4925,7 @@ export class OpenAiLiveGateway {
           append: answer.sentAs ?? answer.id,
           part: answer.whole && answer.whole.parts.indexOf(answer) + 1,
           parts: answer.whole?.parts.length,
+          isAfterHerWords: answer.isFresh,
           ...readings?.[index],
           correctsTurn: corrects?.[index],
         })),
@@ -4934,7 +4946,9 @@ export class OpenAiLiveGateway {
           if (stands === "awaited") delete answer.isLeftToHer;
           // She also reads once that it has become unclear, however often she read that it is open.
           const due = noteDue(answer);
-          if (isUnclear?.[index]) answer.isUnclear = true;
+          if (isUnclear?.[index] && !answer.isFresh) answer.isUnclear = true;
+          const wanted = isUnclear?.[index] ? "perhaps" : "surely";
+          answer.wanted = stands === "awaited" ? wanted : undefined;
           if (at !== "last") call.unheard.readIn(answer, turns);
           return [{ answer, verdict: stands, due }];
         }
@@ -10357,13 +10371,14 @@ export class OpenAiLiveGateway {
   /**
    * Whether she has already told the owner what this result says. A question that the voice model
    * did not hand off is looked into all the same, since what she said to it may have been a guess.
-   * So this is only known once the result is there. While in doubt it is told.
+   * So this is only known once the result is there. While in doubt it is told. As long as she is
+   * still `telling` it, they can talk over it.
    */
   private async hasAnsweredHerself(
     call: ActiveCall,
     asked: DialogueTurn,
     result: Pick<UnheardAnswer, "about" | "sources">,
-  ): Promise<boolean> {
+  ): Promise<"told" | "telling" | false> {
     const recent = judgedTurns(call);
     // Without its words nobody can tell whether hers were right.
     const judged = result.sources === "kept-out" ? undefined : forJudge(result);
@@ -10374,6 +10389,7 @@ export class OpenAiLiveGateway {
       .map(({ role, text, startMs }) => ({ role, text, startMs }));
     // She can still be speaking when the result comes.
     const { assistant } = call.open;
+    const isTelling = (call.outputPlayoutUntil ?? 0) > Date.now();
     if (
       assistant?.text.trim() &&
       !assistant.visualAnswer &&
@@ -10410,7 +10426,8 @@ export class OpenAiLiveGateway {
         isLate: !answer,
         latencyMs: Date.now() - started,
       });
-      return verdict === "told";
+      if (verdict !== "told") return false;
+      return isTelling ? "telling" : "told";
     } catch (error) {
       this.opts.onError?.(error);
       return false;
@@ -10562,12 +10579,12 @@ export class OpenAiLiveGateway {
       summary && (output.status === "completed" || output.status === "partial")
         ? work?.asked
         : undefined;
-    let isAnswered = false;
+    let answered: "told" | "telling" | false = false;
     if (work && (asked || work.judging)) {
       const verdict = asked ? this.hasAnsweredHerself(call, asked, { about, sources }) : false;
       work.judging = Promise.all([work.judging, verdict]);
       await work.judging;
-      isAnswered = await verdict;
+      answered = await verdict;
       // Much can have changed meanwhile that would have kept the report from being handed over.
       if (this.reportedCall(input) !== call) throw new Error("voice session fencing failure");
       if (this.resets.get(call.voiceSessionId) !== resets) {
@@ -10584,10 +10601,10 @@ export class OpenAiLiveGateway {
         return "held_back";
     }
     input.beforeTold?.();
-    if (asked && isAnswered) {
+    if (asked && answered) {
       if (output.status === "completed") this.endWork(call, id);
-      // Hers to add to what she said. It does not make her speak. They can have talked over what
-      // she said, so it is followed like any other, from the question on and as noted once.
+      // Hers to add to what she said. It does not make her speak. It is followed like any other, from
+      // the question on and as noted once: they can talk over what she is still saying.
       const turns = call.dialogue.length - 1 - call.dialogue.indexOf(asked);
       const { onHeard, onTold } = input;
       answer = {
@@ -10606,6 +10623,7 @@ export class OpenAiLiveGateway {
         throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
       call.unheard.sent(appendId("thinking", call.appends), answer);
       told(summary);
+      if (answered === "told") call.unheard.saidBefore(answer);
     } else if (output.status === "completed" && output.earlierPartsTold) {
       this.endWork(call, id);
       if (summary) {

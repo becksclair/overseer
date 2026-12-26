@@ -118,10 +118,16 @@ export type UnheardAnswer = {
   isLikelyTold?: true;
   /** On one reading something spoke for her having told it, or a part. That stays so as well. */
   isUnclear?: true;
+  /** On the last reading she had not spoken since it came. */
+  isFresh?: boolean;
+  /** On the last reading they still lacked it, for sure or perhaps. */
+  wanted?: "surely" | "perhaps" | undefined;
   /** What she had told them that it proves wrong, as long as her words may be used. */
   corrects?: () => string | undefined;
   /** She has read all of it in a note that says so. */
   isNoted?: true;
+  /** She had told it before it came. It is settled once Live has confirmed these appends with it. */
+  toRead?: Set<string>;
   /** The appends of the last note about it. */
   note?: ReadonlySet<string>;
   /** How often she was told that it is open, and how many of these times were late ones. */
@@ -180,6 +186,17 @@ const isRule = (text: string) => !/[\p{L}\p{N}]/u.test(text);
 const isAside = (text: string) =>
   isRule(text) || FENCE.test(text.split("\n", 1)[0]!) || /^\([^]*\)$/u.test(text);
 
+const LIST_ITEM = /^(?:[-*•+]|\p{N}+[.)])\s/u;
+/** The items of a list, each with the lines under it, and what stands ahead of them. */
+function itemsOf(paragraph: string): string[] {
+  const items: string[] = [];
+  if (FENCE.test(paragraph.split("\n", 1)[0]!)) return [paragraph];
+  for (const line of paragraph.split("\n"))
+    if (!items.length || LIST_ITEM.test(line)) items.push(line);
+    else items.push(`${items.pop()}\n${line}`);
+  return items;
+}
+
 /** The text between blank lines. Those inside a block of code belong to it. */
 function paragraphsOf(text: string): string[] {
   const paragraphs = [""];
@@ -193,15 +210,15 @@ function paragraphsOf(text: string): string[] {
 }
 
 /**
- * The parts of a result by its own blank lines. One text can answer several requests, and they can
- * hear one answer and not the next. However short, a paragraph is a part of its own unless its form
- * ties it to a neighbour. Neighbours are joined until there are few enough.
+ * The parts of a result by its own blank lines and the items of its lists. One text can answer
+ * several requests, and they can hear one answer and not the next. However short, each is a part of
+ * its own unless its form ties it to a neighbour. Neighbours are joined until there are few enough.
  */
 export function partsOf(text: string): string[] {
   const parts: string[] = [];
   let leadIn = "";
   const addToLast = (more: string) => parts.push(`${parts.pop()}\n\n${more}`);
-  const paragraphs = paragraphsOf(text);
+  const paragraphs = paragraphsOf(text).flatMap(itemsOf);
   for (const [index, paragraph] of paragraphs.entries()) {
     const next = paragraphs[index + 1];
     const part = leadIn ? `${leadIn}\n\n${paragraph}` : paragraph;
@@ -331,16 +348,20 @@ export function forJudge({
   task,
   whole,
   isForHer,
-}: Pick<UnheardAnswer, "about" | "sources" | "request" | "task" | "whole" | "isForHer">):
-  | HeardResult
-  | undefined {
+  isFresh,
+}: Pick<
+  UnheardAnswer,
+  "about" | "sources" | "request" | "task" | "whole" | "isForHer" | "isFresh"
+>): HeardResult | undefined {
+  const isAfterHer = isFresh ? { cameAfterHerLastWords: true as const } : {};
   if (sources === "kept-out")
-    return request ? { request: shortened(request), text: "(private)" } : undefined;
+    return request ? { request: shortened(request), text: "(private)", ...isAfterHer } : undefined;
   return {
     text: shortened(about),
     ...((whole || task) && request && { partOfAnswerTo: shortened(request) }),
     ...(task && { helperTask: shortened(task) }),
     ...(isForHer && { isNoteToAssistant: true as const }),
+    ...isAfterHer,
   };
 }
 
@@ -460,7 +481,19 @@ export class UnheardAnswers {
 
   /** Live took this append. */
   confirmed(id: string): void {
-    for (const { unread } of this.#answers) unread?.delete(id);
+    for (const answer of this.#answers) {
+      answer.unread?.delete(id);
+      if (answer.toRead?.delete(id) && !answer.toRead.size) this.settle(answer);
+    }
+  }
+
+  /**
+   * She had said it before it came. What was said stays said, and a later reading, further from her
+   * words, could doubt it. So nothing of it is open once it is with her, in case it adds to that. Of
+   * one in several parts she may have told only some: they are followed by themselves.
+   */
+  saidBefore(answer: UnheardAnswer): void {
+    answer.toRead = new Set(answer.note);
   }
 
   /**

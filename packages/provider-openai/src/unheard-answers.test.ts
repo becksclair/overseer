@@ -248,7 +248,7 @@ test("an answer passed over is with her before she replies to the next words, un
         { role: "user", text: "What do the tulips cost?" },
         { role: "assistant", text: "Let me look." },
       ],
-      results: [{ text: TULIPS }],
+      results: [{ text: TULIPS, cameAfterHerLastWords: true }],
       isSilent: false,
       mayCorrect: [0],
     },
@@ -305,6 +305,16 @@ describe("a result that answers several requests", () => {
 
   test("is split at its own blank lines, into a few parts that hold all of it", () => {
     expect(partsOf(PLANTS)).toEqual([PLANTS]);
+    // So are the items of a list, each with the lines under it.
+    expect(partsOf(`All three:\n\n- ${PLANTS}\n- ${DRAFT}\n  It waits.\n\n${KEY}`)).toEqual([
+      `All three:\n\n- ${PLANTS}`,
+      `- ${DRAFT}\n  It waits.`,
+      KEY,
+    ]);
+    expect(partsOf(`Found:\n1. ${PLANTS}\n2. ${DRAFT}`)).toEqual([
+      `Found:\n\n1. ${PLANTS}`,
+      `2. ${DRAFT}`,
+    ]);
     expect(partsOf(`\n${PLANTS}\n \n\n${KEY}\n`)).toEqual([PLANTS, KEY]);
     // What only announces the next paragraph stays with it.
     for (const lead of ["# The key", "**The key**", "This is what I found:", "**The key:**"])
@@ -325,6 +335,7 @@ describe("a result that answers several requests", () => {
     ["a numbered question", [PLANTS, "1. Shall I send it?", KEY], [[0], [1], [2]]],
     ["the items of a list", ["1. Milk", "2. Eggs", "3. Bread"], [[0], [1], [2]]],
     ["code", [PLANTS, "```sh\nopen the-shed\n\n\ntake the-key\n```", KEY], [[0, 1], [2]]],
+    ["code with dashes", [PLANTS, "```\n- open: shed\n- take: key\n```", KEY], [[0, 1], [2]]],
     ["code that does not end", [PLANTS, `~~~\n${KEY}\n\n${DRAFT}`], [[0, 1]]],
     ["code ahead of all of it", ["```\nls\n```", PLANTS, KEY], [[0, 1], [2]]],
     [
@@ -365,11 +376,9 @@ describe("a result that answers several requests", () => {
     for (const { results } of c.asked)
       for (const result of results) expect(result.partOfAnswerTo).toBe(REQUEST);
     // The key is what the draft is not, something that they wait for.
-    expect(c.notes()).toEqual([
-      expect.stringContaining(rest(DRAFT)),
-      expect.stringContaining(rest(PLANTS, KEY)),
-      expect.stringContaining(rest(KEY)),
-    ]);
+    const [draft, ...waitedFor] = c.notes();
+    expect(draft).toContain(rest(DRAFT));
+    expect(`“${quoted(waitedFor)}”`).toBe(rest(PLANTS, `${KEY}About “${REQUEST}”: ${KEY}`));
     expect(c.states.at(-1)).toEqual(["unclear", "noted"]);
     expect(c.states).not.toContainEqual(["settled"]);
 
@@ -454,7 +463,7 @@ describe("a result that answers several requests", () => {
     });
     c.owner(2_000, 3_000, "So.");
     await turnEnds();
-    expect(c.asked[0]!.results).toEqual([{ text: prompt }]);
+    expect(c.asked[0]!.results).toMatchObject([{ text: prompt }]);
   });
 
   test("a short last point stays in the second reminder, after a long paragraph", async () => {
@@ -630,8 +639,10 @@ describe("a result that answers several requests", () => {
     await c.result(ALL, 1_000, { request: REQUEST, sources: "kept-out" });
     c.owner(2_000, 3_000, "So.");
     await turnEnds();
-    expect(c.asked[0]!.results).toEqual([{ request: REQUEST, text: "(private)" }]);
-    expect(c.notes()).toEqual([expect.stringContaining(`“${ALL}”`)]);
+    expect(c.asked[0]!.results).toEqual([
+      { request: REQUEST, text: "(private)", cameAfterHerLastWords: true },
+    ]);
+    expect(quoted(c.notes())).toBe(`About “${REQUEST}”: ${ALL}`);
   });
 });
 
@@ -864,7 +875,9 @@ test("a judge that is too late holds the last word back for one turn at most", a
 /** Of what she reads in several parts, all that is quoted. */
 const quoted = (notes: string[]) =>
   notes
-    .map((note) => /heard this from you(?: yet|, or not all of it)?: “(.*)”$/su.exec(note)?.[1])
+    .map(
+      (note) => /heard (?:this|it) from you(?: yet|, or not all of it)?: “(.*)”$/su.exec(note)?.[1],
+    )
     .join("");
 
 /** An answer of about 8,000 characters. */
@@ -1077,6 +1090,8 @@ test("what passed for a small thing is with her again once somebody waits for it
 test("one that becomes unclear after three notes waits no longer than others for the next", async () => {
   let asked = 0;
   const c = await call(() => (asked++ === 3 ? "unclear" : "awaited"));
+  // What she says as it comes may be of it.
+  c.she(900, 1_200, "Mm-hm.");
   await c.result(TULIPS, 1_000);
   expect(await readAt(c, 45)).toEqual([1, 2, 3, 15, 39]);
   expect(c.lastNotes()).toHaveLength(2);
@@ -1781,6 +1796,8 @@ test("one that she told in part after a note is told of once more", async () => 
 test("what was unclear once is not a fact later, and she reads it once", async () => {
   let asked = 0;
   const c = await call(() => (asked++ === 1 ? "unclear" : "awaited"));
+  // What she says as it comes may be of it.
+  c.she(900, 1_200, "Mm-hm.");
   await c.result(TULIPS, 1_000);
   c.owner(2_000, 3_000, "So.");
   await turnEnds();
@@ -1811,6 +1828,8 @@ test("the judge can still find that she has told it, or she reads once that it m
 
 test("she reads as a fact only what is sure, and of the rest that they may not have heard it", async () => {
   const c = await call((result) => (result === TULIPS ? "awaited" : "unclear"));
+  // What she says as it comes may be of it.
+  c.she(900, 1_200, "Mm-hm.");
   await c.result(TULIPS, 1_000);
   await c.result(ROSES, 1_100);
   c.owner(2_000, 3_000, "So.");
@@ -1827,6 +1846,8 @@ test("a silence brings up what is sure and what is not with one cue", async () =
   const c = await call((result, { isSilent }) =>
     !isSilent ? undefined : result === TULIPS ? "awaited" : "unclear",
   );
+  // What she says as it comes may be of it.
+  c.she(900, 1_200, "Mm-hm.");
   await c.result(TULIPS, 1_000);
   await c.result(ROSES, 1_100);
   c.owner(2_000, 3_000, "So.");
@@ -1865,7 +1886,7 @@ test("parts that had come in before a failure are followed with it until they ar
   ]);
   c.owner(2_000, 3_000, "So.");
   await turnEnds();
-  expect(c.asked[0]!.results).toEqual([{ text: "The shop is closed." }, { text: TULIPS }]);
+  expect(c.asked[0]!.results).toMatchObject([{ text: "The shop is closed." }, { text: TULIPS }]);
   expect(c.notes()).toEqual([expect.stringContaining(TULIPS)]);
 });
 
@@ -2158,6 +2179,86 @@ test("the log keeps the time of a judgement and says what prompted it", async ()
 });
 
 const isAbout = (result: string) => (result === TULIPS ? 1 : undefined);
+/** She had promised to look, and they say something light as it comes in. */
+async function justIn(...readings: (HeardVerdict | "unclear")[]) {
+  const c = await call(() => readings.shift() as HeardVerdict);
+  c.owner(0, 900, "How do things stand?");
+  await turnEnds();
+  c.she(1_500, 2_500, "I'll see how far it is.");
+  await turnEnds();
+  await c.result(TULIPS, 5_000, { request: "What do the tulips cost?" });
+  c.owner(5_500, 6_500, "Thanks, no rush.");
+  await turnEnds();
+  return c;
+}
+describe("a result that came after her last words", () => {
+  const AFTER = "came after your last words";
+  const WANTED =
+    "This is on a request of theirs, and as far as this call shows they still want to know.";
+
+  test("says that, and that they asked for it, until she has spoken again", async () => {
+    const c = await justIn("awaited", "awaited");
+    expect(c.asked[0]!.results).toMatchObject([{ text: TULIPS, cameAfterHerLastWords: true }]);
+    expect(c.notes()).toEqual([
+      `${WANTED} It ${AFTER}, so unless you had told them before, they have not heard it from you: “About “What do the tulips cost?”: ${TULIPS}”`,
+    ]);
+    c.she(8_000, 9_000, "Good luck with the hedge.");
+    await turnEnds();
+    c.owner(11_000, 12_000, "I'll need it.");
+    await turnEnds();
+    expect(c.asked[1]!.results[0]).not.toHaveProperty("cameAfterHerLastWords");
+    expect(c.notes()[1]).toStartWith(WANTED);
+    expect(c.notes()[1]).not.toContain(AFTER);
+  });
+
+  test("is not taken for perhaps told before she could tell it", async () => {
+    const c = await justIn("unclear", "awaited", "awaited");
+    expect(c.notes()).toEqual([expect.stringContaining(AFTER)]);
+    expect(c.notes()[0]).not.toContain("still want to know");
+    c.she(8_000, 9_000, "Good luck with the hedge.");
+    await turnEnds();
+    c.owner(11_000, 12_000, "I'll need it.");
+    await turnEnds();
+    expect(c.lastNotes()).toEqual([]);
+    expect(c.notes()).toHaveLength(2);
+    await longSilence();
+    expect(c.cues()).toHaveLength(1);
+  });
+
+  test("is not said to be asked for if nothing waits on it", async () => {
+    const c = await justIn("minor");
+    expect(c.notes()[0]).toStartWith(`It ${AFTER}`);
+  });
+
+  test("is not that if it came while she was speaking", async () => {
+    const c = await call(() => "awaited");
+    c.she(800, 2_000, "The tulips");
+    await c.result(TULIPS, 1_000);
+    await longSilence();
+    expect(c.asked.at(-1)!.results[0]).not.toHaveProperty("cameAfterHerLastWords");
+  });
+
+  test("is told apart from one that she may have told, and from one that they may not want", async () => {
+    const request = "What do the flowers cost?";
+    const c = await justIn("awaited", "awaited", "awaited", "unclear");
+    c.she(8_000, 9_000, "Good luck with the hedge.");
+    await turnEnds();
+    await c.result(ROSES, 10_000, { request });
+    await c.result("Lilies are three euros.", 10_100, { request });
+    c.owner(11_000, 12_000, "I'll need it.");
+    await turnEnds();
+    const [tulips, roses, lilies, ...others] = c.notes().slice(1);
+    expect(tulips).toStartWith(WANTED);
+    expect(tulips).not.toContain(AFTER);
+    expect(roses).toStartWith(`${WANTED} It ${AFTER}`);
+    expect(roses).toContain(ROSES);
+    expect(lilies).toContain(AFTER);
+    expect(lilies).toContain("Lilies");
+    expect(lilies).not.toContain("still want to know");
+    expect(others).toEqual([]);
+  });
+});
+
 describe("a result that proves her wrong", () => {
   const SAID = "The tulips are sold out.";
 
@@ -2245,6 +2346,8 @@ async function passedOverTwice(
   input: Parameters<Awaited<ReturnType<typeof call>>["result"]>[2] = {},
 ) {
   const c = await call(heard, { mayAdd: () => true, ...options });
+  // What she says as it comes may be of it.
+  c.she(900, 1_200, "Mm-hm.");
   await c.result(TULIPS, 1_000, input);
   const speak = async (from: number, turns: number) => {
     for (let turn = 0; turn < turns; turn += 1) {
@@ -2352,7 +2455,7 @@ describe("what was left for her to deal with", () => {
     await c.result(`${TULIPS}\n\n${NOTE}`, 1_000, { request: "the tulips", notesToHer: [NOTE] });
     c.owner(2_000, 3_000, "So.");
     await turnEnds();
-    expect(c.asked[0]!.results).toEqual([
+    expect(c.asked[0]!.results).toMatchObject([
       { text: TULIPS, partOfAnswerTo: "the tulips" },
       { text: NOTE, partOfAnswerTo: "the tulips", isNoteToAssistant: true },
     ]);
@@ -2366,7 +2469,7 @@ describe("what was left for her to deal with", () => {
     await c.result(NOTE, 1_000, { notesToHer: [NOTE] });
     c.owner(2_000, 3_000, "So.");
     await turnEnds();
-    expect(c.asked[0]!.results).toEqual([{ text: NOTE, isNoteToAssistant: true }]);
+    expect(c.asked[0]!.results).toMatchObject([{ text: NOTE, isNoteToAssistant: true }]);
     expect(c.notes()).toEqual([]);
     expect(c.contents("thinking").filter(isLeft)).toHaveLength(1);
   });
@@ -2494,8 +2597,8 @@ test("the log names each part and what was found of it, without its words", asyn
   await turnEnds();
   const judged = noted.find(({ type }) => type === "unheard")!;
   expect(judged.results).toMatchObject([
-    { part: 1, parts: 2, closed: 0.2 },
-    { part: 2, parts: 2, closed: 0.2 },
+    { part: 1, parts: 2, closed: 0.2, isAfterHerWords: true },
+    { part: 2, parts: 2, closed: 0.2, isAfterHerWords: true },
   ]);
   expect(JSON.stringify(judged)).not.toMatch(/tulips|roses|flowers/u);
 });
@@ -2608,6 +2711,20 @@ test("only what was hardly told at all is sure to be unheard", async () => {
   )(asked(TULIPS, ROSES, "Perhaps."));
   expect(verdicts).toEqual(["awaited", "awaited", "awaited"]);
   expect(isUnclear).toEqual([false, true, true]);
+});
+
+test("what speaks for having told it does not count before she has said a word since", async () => {
+  const { verdicts } = await judge(() =>
+    Response.json({ answers: [...answers(0.6, 0.9), ...answers(0.6, 0.9), ...answers(0.9, 0.9)] }),
+  )({
+    ...asked(),
+    results: [
+      { text: TULIPS },
+      { text: ROSES, cameAfterHerLastWords: true },
+      { text: "Done.", cameAfterHerLastWords: true },
+    ],
+  });
+  expect(verdicts).toEqual(["likely_told", "awaited", "told"]);
 });
 
 test("a result that the judge left out has no verdict", async () => {

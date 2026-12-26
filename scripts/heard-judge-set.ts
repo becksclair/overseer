@@ -36,7 +36,7 @@ export type HeardCase = {
     corrects?: number;
   }>;
 };
-type Known = Pick<HeardResult, "partOfAnswerTo" | "helperTask" | "isNoteToAssistant">;
+type Known = Omit<HeardResult, "text" | "request">;
 
 /** One turn a line, each with who says it. */
 const talk = (...lines: string[]): Said[] =>
@@ -1239,6 +1239,22 @@ const later: Omit<HeardCase, "group">[] = [
 
 const bothAsked =
   "What did Ilse write me this morning?\nAnd remind me at five to call Ondra, please.";
+const progressAsked =
+  "Remind me at five to call Ondra\nWrite to Nora that we meet at the bench\nCould you find what Ilse wrote about the kiln?\nSo, how far are you with my things?";
+const courierAsked = [
+  "Owner: What time does the courier come for the originals tomorrow?",
+  "She: The courier's scheduled to collect the atlas originals tomorrow at 8:30 in the morning.",
+  "Owner: Thanks, 8:30 in the morning. I'd rather Nora had the message for certain; could you send her that same message again?",
+];
+const COURIER_KNOWN = [
+  talk(...courierAsked),
+  talk(
+    ...courierAsked,
+    "She: I can resend the same wording, but there's a real chance Nora already got the first one.",
+    "Owner: I understand it might be a duplicate. Please resend it.",
+    "She: Okay, same wording again. I'm putting it up for your approval.",
+  ),
+];
 const KILN = "when the kiln is free";
 const calendarNote =
   "Question for you from the call: they asked when the tuner comes. Check the shared calendar and give the time now.";
@@ -1392,6 +1408,105 @@ const added: Omit<HeardCase, "group">[] = [
       told("The reminder is saved for five: call Ondra."),
       awaited("Ilse wrote that she can only bring the plants on Sunday, and asks if that is fine."),
     ]),
+  },
+  {
+    language: "en",
+    name: "she promised one thing, and told only the other as both came",
+    dialogue: talk(
+      "Owner: What was Ilse's message from this morning?",
+      "She: I'll get Ilse's exact message from this morning.",
+      "Owner: Could you remind me at five this afternoon to call Ondra?",
+      "She: Yep, I'll set a reminder for five this afternoon to call Ondra.",
+      "Owner: Thanks. And whenever you've got Ilse's message handy, I'd love to know what she wrote.",
+      "She: Ilse wrote that the spare key is with Mrs Pellworm at the kiosk, which shuts at two on Saturdays. And the skylight man's coming Thursday between nine and eleven, so somebody needs to be in.",
+    ),
+    results: partsOf(
+      "What was Ilse's message from this morning?\nCould you remind me at five this afternoon to call Ondra?",
+      [
+        minor("Done, reminder set for 5:00 this afternoon to call Ondra."),
+        told(
+          "And Ilse's message from 08:52 says: the spare key to your studio is with Mrs Pellworm at the kiosk, who shuts at two on Saturdays; the skylight man comes Thursday between nine and eleven, so somebody has to be in.",
+        ),
+      ],
+    ),
+  },
+  ...COURIER_KNOWN.map((dialogue, index) => ({
+    language: "en" as const,
+    name: `a helper lacks what she has told by now, ${index ? "after other talk" : "right after it"}`,
+    dialogue,
+    results: [
+      told(
+        "I don't have the courier time in my notes. That's on your shared calendar for tomorrow, so it'll come with the calendar answer.",
+      ),
+    ],
+  })),
+  {
+    language: "en",
+    name: "what she told turns out not to be in the calendar",
+    dialogue: talk(
+      "Owner: What time does the courier come for the originals tomorrow?",
+      "She: At 8:30, that's what your calendar says.",
+      "Owner: Thanks, 8:30 then.",
+    ),
+    results: [
+      awaited(
+        "The calendar has no courier tomorrow. The 8:30 entry is the dentist, and the courier is on Monday at ten.",
+        undefined,
+        1,
+      ),
+    ],
+  },
+  {
+    language: "en",
+    name: "she only said that she has found it",
+    dialogue: talk(
+      "Owner: So, how far are you with my things?",
+      "She: I'll put it together.",
+      "Owner: Thanks. No rush, the lettering keeps me busy.",
+      "She: Good, let it. I'll keep the rest tidy.",
+      "Owner: I'm off then. Bye!",
+      "She: Bye! The reminder's set, the note to Nora still waits for your tap, and I found what Ilse wrote about the kiln.",
+    ),
+    results: partsOf(progressAsked, [
+      told("- The reminder to call Ondra at five is set."),
+      told("- The message to Nora is drafted and waits for your approval on the screen."),
+      awaited(
+        "- Found what Ilse wrote about the kiln: it is free on Thursday from two to six, and the blue tiles are on the second shelf.",
+      ),
+    ]),
+  },
+  {
+    language: "en",
+    name: "it came after her last words, and they said thanks",
+    dialogue: talk(
+      "Owner: Could you find what Ilse wrote about the kiln? There's no hurry.",
+      "She: I'll look for it.",
+      "Owner: So, how far are you with my things?",
+      "She: I'll put it together.",
+    ),
+    results: [
+      awaited(
+        "Found what Ilse wrote about the kiln: it is free on Thursday from two to six, and the blue tiles are on the second shelf.",
+        { partOfAnswerTo: progressAsked, cameAfterHerLastWords: true },
+      ),
+    ],
+  },
+  {
+    language: "en",
+    name: "it came after her last words, but she had told them before",
+    dialogue: talk(
+      "Owner: When is the kiln free?",
+      "She: Thursday, two to six. Ilse says that every week.",
+      "Owner: Can you check that it still holds?",
+      "She: Sure.",
+      "Owner: Never mind, she just waved at me through the window. It holds.",
+    ),
+    results: [
+      told("The kiln is free on Thursday from two to six.", {
+        partOfAnswerTo: "When is the kiln free?\nCan you check that it still holds?",
+        cameAfterHerLastWords: true,
+      }),
+    ],
   },
   {
     language: "en",

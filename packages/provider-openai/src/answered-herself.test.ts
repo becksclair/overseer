@@ -84,6 +84,12 @@ async function asked(
     /** What she is given to say. */
     spoken: () => contents("commentary"),
     silent: () => contents("thinking"),
+    /** Live takes all that she was given silently, but for one. */
+    confirm: (refused?: unknown) => {
+      for (const { type, event_id } of socket.sent)
+        if (type === "session.thinking.append" && event_id !== refused)
+          socket.emit({ type: "session.thinking.appended", client_event_id: event_id });
+    },
     /** All that she is given, in order. */
     reports: () =>
       socket.sent.flatMap(({ type, content }) =>
@@ -448,6 +454,18 @@ test("a question that was answered on its card while it waited is not asked", as
   expect(c.given()).toEqual([expect.stringContaining(RESULT)]);
 });
 
+test("of one in several parts, what she did not tell stays open", async () => {
+  let now: HeardVerdict = "told";
+  const c = await asked({ heard: () => now });
+  await handedOver();
+  await c.answer({ summary: `${RESULT}\n\nHe needs the crate open.` });
+  c.confirm();
+  now = "awaited";
+  c.owner(20_000, 21_000, "Good.");
+  await turnEnds();
+  expect(c.judged.at(-1)!.results).toHaveLength(2);
+});
+
 for (const which of ["first", "last"] as const)
   test(`a long result that she reads silently is with her whole once if Live refuses its ${which} part`, async () => {
     const long = `${RESULT} ${"He rings twice and waits by the gate. ".repeat(30)}`.trim();
@@ -459,10 +477,12 @@ for (const which of ["first", "last"] as const)
         type === "session.thinking.append" && String(content).includes("already spoken about this"),
     );
     expect(parts.length).toBeGreaterThan(1);
+    const refused = parts.at(which === "first" ? 0 : -1)!.event_id;
+    c.confirm(refused);
     c.socket.emit({
       type: "error",
       event_id: "refused",
-      error: { client_event_id: parts.at(which === "first" ? 0 : -1)!.event_id, message: "No" },
+      error: { client_event_id: refused, message: "No" },
     });
     for (let turn = 0; turn < 3; turn++) {
       c.owner(20_000 + turn * 4_000, 21_000 + turn * 4_000, "And so on.");
@@ -475,9 +495,11 @@ for (const which of ["first", "last"] as const)
 
 test("what they talked over is brought back, though she had begun to answer", async () => {
   let now: HeardVerdict = "told";
-  const c = await asked({ heard: () => now });
+  const c = await asked({ heard: () => now }, "Let me think.");
   await handedOver();
+  c.she(9_000, 10_000, HERS);
   await c.answer({ summary: RESULT });
+  c.confirm();
   const read = () => c.silent().filter((text) => text.includes(RESULT));
   expect(read()).toHaveLength(1);
   now = "awaited";
@@ -489,8 +511,9 @@ test("what they talked over is brought back, though she had begun to answer", as
 
 test("one that stays open is with her three times in all, the first note included", async () => {
   let now: HeardVerdict = "told";
-  const c = await asked({ heard: () => now });
+  const c = await asked({ heard: () => now }, "Let me think.");
   await handedOver();
+  c.she(9_000, 10_000, HERS);
   await c.answer({ summary: RESULT });
   now = "awaited";
   for (let turn = 0; turn < 4; turn++) {
@@ -511,28 +534,33 @@ test("once her answer has left what the judge reads, it is only said that they m
       await turnEnds();
     }
   };
-  await goesOn(0, 8);
+  await goesOn(0, 7);
+  c.she(48_500, 49_500, "Did I say?");
   await c.answer({ summary: RESULT });
+  await turnEnds();
   now = undefined;
-  await goesOn(8, 20);
+  await goesOn(8, 24);
   expect(c.judged.at(-1)!.dialogue).not.toContainEqual({ role: "assistant", text: HERS });
   now = "awaited";
-  await goesOn(20, 45);
+  await goesOn(24, 49);
   const { length } = c.silent().filter((text) => /may not have heard/u.test(text));
   expect(length).toBeGreaterThan(0);
   expect(c.silent().filter((text) => /have not heard/u.test(text))).toEqual([]);
 });
 
-test("what she has told herself is not brought up again", async () => {
-  const c = await asked();
+test("what she has told herself is not brought up again, however a later reading takes it", async () => {
+  let now: HeardVerdict = "told";
+  const c = await asked({ heard: () => now });
   await handedOver();
-  await c.answer({ summary: RESULT });
+  await c.answer({ summary: "The time is not in my notes. It is in the calendar." });
+  c.confirm();
+  now = "awaited";
   c.owner(20_000, 21_000, "Good.");
   await turnEnds();
   c.owner(25_000, 26_000, "And what else?");
   await Bun.sleep(60_000);
-  expect(c.judged).toHaveLength(2);
-  expect(c.silent().filter((text) => text.includes(RESULT))).toHaveLength(1);
+  expect(c.judged).toHaveLength(1);
+  expect(c.silent().filter((text) => text.includes("not in my notes"))).toHaveLength(1);
   expect(c.spoken()).toEqual([]);
 });
 
