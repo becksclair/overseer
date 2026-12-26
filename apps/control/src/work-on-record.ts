@@ -344,6 +344,17 @@ const NEVER_CAME: ReadonlySet<string> = new Set([
   "superseded",
 ]);
 
+/** Whether a request was handed to a thread of T3, which keeps to itself what it did there. */
+const wentToT3 = (database: Database, sessionId: string, taskId: string) =>
+  database
+    .query(`
+      SELECT 1 FROM task_dispatches d JOIN operator_thread_bindings b
+        ON b.voice_session_id = d.session_id AND b.lane = d.lane
+      WHERE d.session_id = ? AND d.task_id = ? AND d.state NOT IN ('queued', 'pending')
+        AND b.status = 'active' AND b.driver = 't3' AND b.opencode_session_id IS NOT NULL
+    `)
+    .get(sessionId, taskId) !== null;
+
 /**
  * Whether a request may have done something that a second run of it would do twice, or has a card
  * that still can. What the daemon cannot tell counts as done.
@@ -359,6 +370,7 @@ export function mayHaveActed(database: Database, sessionId: string, taskId: stri
   ];
   const calls = ownCalls(database, sessionId, taskId);
   return (
+    wentToT3(database, sessionId, taskId) ||
     // A call is written down only once it has answered.
     workers.mayHaveUnrecorded ||
     // Without a record of any turn, what a worker did cannot be told.

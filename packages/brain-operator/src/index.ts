@@ -158,6 +158,7 @@ export type { BrainDiagnostic } from "./diagnostics.ts";
 export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
 import { RoutineBudget } from "./routine-budget.ts";
+import { ANSWER_LOST, mayHaveActed, NO_SUCH_TOOL, toolFailure } from "./tool-failure.ts";
 import {
   OLLAMA_CLOUD_BASE_URL,
   OLLAMA_CLOUD_PROVIDER,
@@ -2887,7 +2888,7 @@ class BrainOperator implements OperatorContract {
             observation.reportRejection(
               message.isError ? undefined : trustedAdapter ? "authority" : "tool_result",
             );
-            Object.assign(message, toolText(TOOL_FAILED, true));
+            Object.assign(message, toolText(toolFailure(), true));
           }
         }
         if (observation && message.role === "assistant" && !observation.current()) {
@@ -2908,7 +2909,7 @@ class BrainOperator implements OperatorContract {
           const refusal =
             this.#nonce && tools.some(({ name }) => name === message.toolName)
               ? fence(this.#nonce, DAEMON_SOURCE, argumentRefusal(message.content))
-              : TOOL_FAILED;
+              : NO_SUCH_TOOL;
           const reason = tools.length
             ? refusal
             : "No tools are available for this request. Do not retry tool calls.";
@@ -4664,7 +4665,7 @@ function splitActivity(args: unknown) {
   return { args: input, activity: caption(overseer_activity), review: caption(overseer_review) };
 }
 
-/** Pi's view of a dispatch's tools. Failures reach the model without their text. */
+/** Pi's view of a dispatch's tools. Failures reach the model without their own text. */
 function agentTools(
   binding: OperatorToolBinding,
   nonce: string,
@@ -4779,6 +4780,7 @@ function agentTools(
         // Pi's tool_execution_start also fires for invalid and truncated calls.
         const { args, activity, review } = captions ? splitActivity(raw) : { args: raw };
         let reviewing: string | undefined;
+        let hasEnded = false;
         progress(name, toolCallId, activity);
         try {
           const call = {
@@ -4798,17 +4800,18 @@ function agentTools(
             const reopened = name === PEEK && reopen?.(args);
             if (reopened) return reopened;
             const response = await binding.invoke(name, args, call);
+            hasEnded = true;
             if (isRecord(response) && response.kind === "untrusted" && response.data != null)
               reviewing = review;
             return toolResult(response, nonce);
           }, signal);
           if ("isError" in result && result.isError) reviewing = undefined;
           return result;
-        } catch {
+        } catch (error) {
           reviewing = undefined;
           if (signal?.aborted) observation?.reportRejection("authority");
-          // Includes a result that cannot be serialized: no failure's own text reaches the model.
-          return toolText(TOOL_FAILED, true);
+          // An answer that cannot be serialized fails here too, after the tool did its work.
+          return toolText(hasEnded ? ANSWER_LOST : toolFailure(error, signal?.aborted), true);
         } finally {
           if (activity || reviewing) progress(name, toolCallId, null, reviewing);
         }
@@ -4857,7 +4860,7 @@ function agentTools(
  * can still carry editable text such as a rule name. A denial is flagged as an error, fenced too.
  */
 function toolResult(result: unknown, nonce: string): AgentToolResult | Promise<AgentToolResult> {
-  const claimed = consumeComputerObservation(result, async () => toolText(TOOL_FAILED, true));
+  const claimed = consumeComputerObservation(result, async () => toolText(ANSWER_LOST, true));
   if (claimed) return claimed;
 
   const tagged = typeof result === "object" && result !== null && "kind" in result;
@@ -4867,7 +4870,7 @@ function toolResult(result: unknown, nonce: string): AgentToolResult | Promise<A
   if (tagged && result.kind === "untrusted" && "source" in result) {
     const source =
       typeof result.source === "string" && SOURCE.test(result.source) ? result.source : "unknown";
-    if (source === COMPUTER_SOURCE) return toolText(TOOL_FAILED, true);
+    if (source === COMPUTER_SOURCE) return toolText(ANSWER_LOST, true);
     const rawData = "data" in result ? result.data : null;
     if (source === "node-repl" && isRecord(rawData) && Array.isArray(rawData.images)) {
       const sanitizedImages: unknown[] = [];
@@ -4915,8 +4918,6 @@ export function fence(nonce: string, source: string, data: unknown): string {
   const tag = `untrusted_data_${nonce}`;
   return `<${tag} source="${source}">${text}</${tag}>`;
 }
-
-const TOOL_FAILED = "The tool failed";
 
 /** Why Pi did not run a call: the fields and what is wrong with them, without the arguments sent. */
 function argumentRefusal(content: AgentToolResult["content"]): string {
@@ -5159,11 +5160,12 @@ type Begun = {
 /** What the records of a thread have about a message. */
 type Origin = { record: number; commandId?: string | undefined; neverRan?: boolean };
 
-/** A refused call never ran. One that only broke off may have taken effect. */
+/** A refused call never ran. One that broke off may have taken effect, unless it is known not to. */
 function resultOf(message: Extract<AgentMessage, { role: "toolResult" }>, neverRan: boolean) {
   const [first] = message.content;
-  const hasBrokenOff = !neverRan && first?.type === "text" && first.text === TOOL_FAILED;
-  const outcome: ToolOutcome = !message.isError ? "finished" : hasBrokenOff ? "unknown" : "failed";
+  const told = !neverRan && first?.type === "text" ? first.text : "";
+  const hasEnded = !message.isError || told === ANSWER_LOST;
+  const outcome: ToolOutcome = hasEnded ? "finished" : mayHaveActed(told) ? "unknown" : "failed";
   return { id: message.toolCallId, outcome };
 }
 
