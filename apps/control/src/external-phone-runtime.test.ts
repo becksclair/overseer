@@ -44,6 +44,7 @@ import {
   openCall,
 } from "./phone-runtime-fixture.ts";
 import { OPERATOR_MODEL } from "./runtime-fixture.ts";
+import { HEARD, HEARD_FROM_CALLER } from "./source-facts.ts";
 import { until } from "@overseer/test-support";
 
 const OWNER_NUMBER = "+34669910242";
@@ -772,8 +773,13 @@ describe("external phone runtime integration", () => {
         await Bun.sleep(20);
         expect(fixture.realtime.backgrounds).toEqual([]);
 
-        const rawInstruction = `Please check the ${PASSPHRASE} status`;
-        const scrubbedInstruction = `Please check the ${REDACTED_PASSPHRASE_MARKER} status`;
+        // Someone the owner knows, with a name like the one that the caller gives.
+        fixture.ledger.reminders.create(
+          { title: "Call Ondra", dueAt: "2100-01-01T10:00:00.000Z", timezone: "UTC" },
+          Date.now(),
+        );
+        const rawInstruction = `This is Andra. Please check the ${PASSPHRASE} status`;
+        const scrubbedInstruction = `This is Andra. Please check the ${REDACTED_PASSPHRASE_MARKER} status`;
         await fixture.runtime.handleOpenAiFunctionCall(
           publicCall("delegate_to_operator", "delegate-public", {
             instruction: rawInstruction,
@@ -794,6 +800,10 @@ describe("external phone runtime integration", () => {
         expect(action.text).not.toContain(PASSPHRASE);
         expect("deviceContext" in action).toBe(false);
         expect(action.deviceContext).toBeUndefined();
+        // The name a caller gives was heard too. That the owner keeps names somewhere stays unsaid.
+        expect(action.hostNote).toEndWith(HEARD_FROM_CALLER);
+        expect(JSON.stringify(action)).not.toContain(HEARD);
+        expect(JSON.stringify(action)).not.toMatch(/contact|Ondra/u);
 
         const receipt = fixture.ledger.database
           .query<{ envelope_json: string }, [string]>(

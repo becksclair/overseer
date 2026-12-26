@@ -5,7 +5,7 @@ import { CollectiveMemory } from "./hindsight-collective.ts";
 import { HindsightSpeech, type OpenCall } from "./hindsight-live.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
 import { type HindsightMemory, memoryRecallInput, memoryRetainInput } from "./hindsight-memory.ts";
-import { RecallPages, type RecallPage } from "./hindsight-recall.ts";
+import { type Claim, RecallPages, type RecallPage } from "./hindsight-recall.ts";
 import {
   hindsightRetainRequest,
   type HindsightReceipts,
@@ -25,7 +25,7 @@ export type ReadHindsightCapture = (
 const recallTool = {
   name: "memory_recall",
   description:
-    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false.",
+    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false. `heard` marks what was said on a call and written down by speech recognition, so a name in it is spelled by its sound. What the owner said later, by `eventTime`, may correct it. `ownerSaidLater` means that something said after it is still to come.",
   risk: "read-only",
   inputSchema: memoryRecallInput,
 } as const;
@@ -52,6 +52,8 @@ export type HindsightBackgroundItem = {
   domain?: string;
   sourceRole?: "user" | "assistant";
   eventTime?: string;
+  /** Said on a call and written down by speech recognition. */
+  heard?: true;
   /** What it drew on outside. What it says of them is their claim. */
   sources?: readonly SourceLabel[];
 };
@@ -87,8 +89,10 @@ export class HindsightIntegration {
     private readonly onCaptureError?: (message: string) => void,
   ) {
     this.#speech = new HindsightSpeech(receipts);
-    if (memory instanceof CollectiveMemory)
+    if (memory instanceof CollectiveMemory) {
+      memory.receipts = receipts;
       this.ownerCard = memory.ownerCardCache(receipts.database);
+    }
   }
 
   get captureEnabled() {
@@ -337,20 +341,17 @@ export class HindsightIntegration {
     );
     assertOpen();
     const items: HindsightBackgroundItem[] = [];
-    for (const entry of results) {
+    for (const entry of results as readonly Claim[]) {
       const text = entry.text.trim();
       if (!text) continue;
+      const { domain, sourceRole, eventTime, heard, sources } = entry;
       items.push({
         text,
-        ...("domain" in entry && typeof entry.domain === "string" ? { domain: entry.domain } : {}),
-        ...("sourceRole" in entry &&
-        (entry.sourceRole === "user" || entry.sourceRole === "assistant")
-          ? { sourceRole: entry.sourceRole }
-          : {}),
-        ...("eventTime" in entry && typeof entry.eventTime === "string"
-          ? { eventTime: entry.eventTime }
-          : {}),
-        ...("sources" in entry && entry.sources?.length && { sources: entry.sources }),
+        ...(domain !== undefined && { domain }),
+        ...(sourceRole && { sourceRole }),
+        ...(eventTime !== undefined && { eventTime }),
+        ...(heard && { heard }),
+        ...(sources?.length && { sources }),
       });
       if (items.length >= limit) break;
     }

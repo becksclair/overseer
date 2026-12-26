@@ -29,6 +29,7 @@ import {
   type AmbientState,
 } from "./ambient-context.ts";
 import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
+import { mayCorrect } from "./hindsight-recall.ts";
 import { NOW_FOLLOWUP_NOTE_PATH, NOW_FOLLOWUP_SECTIONS } from "./now-followup-tool.ts";
 import { obsidianReadNoteToolName, type ObsidianReadBinding } from "./obsidian-read.ts";
 import {
@@ -780,6 +781,7 @@ export function formatHindsightMemories(
     maxBytes?: number;
     exclude?: ReadonlySet<string>;
     locale?: VoiceLocale;
+    timeZone?: string;
   } = {},
 ): AmbientItem[] {
   const maxItems = options.maxItems ?? 10;
@@ -787,7 +789,8 @@ export function formatHindsightMemories(
   const isEs = options.locale === "es-ES";
   const ordered = items.toSorted((a, b) => domainPriority(a.domain) - domainPriority(b.domain));
   const seen = new Set<string>(options.exclude);
-  const kept: AmbientItem[] = [];
+  const kept: (HindsightBackgroundItem & { body: string; domainTag: string })[] = [];
+  const left: HindsightBackgroundItem[] = [];
   let bytes = 0;
   for (const item of ordered) {
     const body = clean(item.text, 190);
@@ -804,7 +807,17 @@ export function formatHindsightMemories(
           ? "recuerdo"
           : "memory"
         : item.domain || (isEs ? "recuerdo" : "memory");
-    const { sources } = item;
+    // The room is for memories. What a tag adds must not push one out.
+    const size = Buffer.byteLength(`- (${domainTag}) ${body}`) + (kept.length > 0 ? 1 : 0);
+    if (left.length || kept.length >= maxItems || bytes + size > maxBytes) {
+      left.push(item);
+      continue;
+    }
+    bytes += size;
+    kept.push({ ...item, body, domainTag });
+  }
+  return kept.map((item) => {
+    const { sources, body, domainTag, eventTime = "" } = item;
     const kinds = (isCarried: boolean) => [
       ...new Set(sources?.flatMap((label) => (!!label.isCarried === isCarried ? label.kind : []))),
     ];
@@ -812,17 +825,31 @@ export function formatHindsightMemories(
     const held = kinds(true).filter((kind) => !read.includes(kind));
     const tags = [
       domainTag,
+      item.heard &&
+        (isEs ? "oído en una llamada, escrito como sonó" : "heard on a call, spelled by ear"),
       read.length && `${isEs ? "según" : "as claimed in"} ${read.join(", ")}`,
       held.length && `${isEs ? "puede venir de" : "may go back to"} ${held.join(", ")}`,
     ];
-    const text = `(${tags.filter(Boolean).join("; ")}) ${body}`;
-    // The room is for memories. What a tag adds must not push one out.
-    bytes += Buffer.byteLength(`- (${domainTag}) ${body}`) + (kept.length > 0 ? 1 : 0);
-    if (bytes > maxBytes) break;
-    kept.push({ key: text, text, ...(sources && { sources }) });
-    if (kept.length >= maxItems) break;
-  }
-  return kept;
+    const line = (...more: (string | false)[]) =>
+      `(${[...tags, ...more].filter(Boolean).join("; ")}) ${body}`;
+    const said = Date.parse(eventTime);
+    const told: AmbientItem = {
+      // The same memory, wherever the owner is and whatever fits beside it.
+      key: line(),
+      version: line(),
+      text: line(
+        // To the second, because a correction can follow at once.
+        !Number.isNaN(said) &&
+          new Date(said).toLocaleString("sv-SE", { timeZone: options.timeZone }),
+        left.some((later) => mayCorrect(later, item)) &&
+          (isEs
+            ? "algo que Bex dijo después no cabía aquí"
+            : "something Bex said later did not fit here"),
+      ),
+    };
+    if (sources) told.sources = sources;
+    return told;
+  });
 }
 
 function formatEventTime(
@@ -1585,10 +1612,10 @@ export class LiveContextBriefingBuilder {
     return found(items);
   }
 
-  async #recall({ nowMs, signal, locale, fresh }: Read): Promise<Loaded> {
+  async #recall({ nowMs, zone: timeZone, signal, locale, fresh }: Read): Promise<Loaded> {
     const { fixture, recallHindsight, recallRevision, recallGrant } = this.sources;
     const items = (memories: readonly HindsightBackgroundItem[]) =>
-      formatHindsightMemories(memories, { maxItems: 12, maxBytes: Infinity, locale });
+      formatHindsightMemories(memories, { maxItems: 12, maxBytes: Infinity, locale, timeZone });
     if (fixture) return found(items(fixture.hindsightStartupMemories));
     if (!recallHindsight) return disabled;
     const revision = recallRevision?.();

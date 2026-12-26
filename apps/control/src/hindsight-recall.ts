@@ -2,7 +2,7 @@ import { joinSources, type SourceLabel } from "@overseer/protocol";
 import { CollectiveMemory } from "./hindsight-collective.ts";
 import type { HindsightMemory } from "./hindsight-memory.ts";
 
-type Claim = {
+export type Claim = {
   text: string;
   context?: string;
   domain?: string;
@@ -14,9 +14,18 @@ type Claim = {
   sourceAuthor?: string;
   eventTime?: string;
   timeKind?: string;
+  /** Said on a call and written down by speech recognition. */
+  heard?: true;
   /** What it drew on outside. What it says of them is their claim. */
   sources?: readonly SourceLabel[];
 };
+type Dated = Pick<Claim, "sourceRole" | "eventTime" | "heard">;
+const saidAt = ({ eventTime = "" }: Dated) => Date.parse(eventTime);
+
+/** Whether this is what the owner said later, which can correct a name that was only heard. */
+export const mayCorrect = (later: Dated, heard: Dated) =>
+  heard.heard === true && later.sourceRole === "user" && saidAt(later) > saidAt(heard);
+
 type Snapshot = {
   results: Claim[];
   truncated?: boolean;
@@ -39,6 +48,8 @@ export type RecallPage = {
     partial: boolean;
     more: boolean;
     continuation?: string;
+    /** Still to come is what the owner said after something here that was only heard. */
+    ownerSaidLater?: true;
     truncated: boolean;
     omitted: number;
   };
@@ -126,7 +137,7 @@ export class RecallPages {
     const results: RecallPage["results"] = [];
     const next = crypto.randomUUID();
     const page = { partial: true, more: true, continuation: next, truncated, omitted };
-    let remaining = pageBytes - fenceBytes - bytes({ results, ...page });
+    let remaining = pageBytes - fenceBytes - bytes({ results, ...page, ownerSaidLater: true });
     while (index < claims.length) {
       const claim = claims[index]!;
       // Avoid repeatedly serializing an entire large result for each fragment.
@@ -152,7 +163,9 @@ export class RecallPages {
     const value: RecallPage = { source: "hindsight", trust: "untrusted", results };
     if (index < claims.length) {
       this.#pending.set(next, { query, snapshot, index, offset });
-      value.page = page;
+      const left = claims.slice(index);
+      const isCorrectable = results.some((heard) => left.some((later) => mayCorrect(later, heard)));
+      value.page = { ...page, ...(isCorrectable && { ownerSaidLater: true }) };
     } else {
       const partial = truncated || omitted > 0 || claims.some((claim) => claim.partial);
       if (continuation || partial) value.page = { partial, more: false, truncated, omitted };

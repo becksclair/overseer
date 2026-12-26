@@ -290,7 +290,15 @@ import {
 } from "./voice-call-tools.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
-import { NO_TOOLS, sourceFacts, toolFacts, withoutSources } from "./source-facts.ts";
+import {
+  HEARD,
+  HEARD_FROM_CALLER,
+  HEARD_TOO,
+  NO_TOOLS,
+  sourceFacts,
+  toolFacts,
+  withoutSources,
+} from "./source-facts.ts";
 import {
   callOf,
   ambientSources,
@@ -5416,17 +5424,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       effectiveTrigger,
                     )
                   : undefined;
+              // Only what was spoken has a delegation. What the owner types during a call has none.
+              const heard = asked && (isOutsideCaller ? HEARD_FROM_CALLER : HEARD);
+              const known =
+                driverOf(operator.target) === "brain" && !lookup
+                  ? [facts?.text, heard].filter(Boolean).join("\n\n")
+                  : "";
               const action =
-                facts?.text && cued.kind === "prompt"
+                known && cued.kind === "prompt"
                   ? {
                       ...cued,
                       // The context of the owner's device is not for an outside caller.
                       ...(isOutsideCaller
-                        ? { hostNote: facts.text }
+                        ? { hostNote: known }
                         : {
-                            deviceContext: [cued.deviceContext, facts.text]
-                              .filter(Boolean)
-                              .join("\n\n"),
+                            deviceContext: [cued.deviceContext, known].filter(Boolean).join("\n\n"),
                           }),
                     }
                   : cued;
@@ -6088,6 +6100,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         } else {
           // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
           const steerOwner = sessionTrustTier(claimed.sessionId) === "owner";
+          // Goes with what the request itself was told, which only Brain is.
+          const heard = driverOf(operator.target) === "brain" ? HEARD_TOO : undefined;
           answered = slot.beginSend(currentTask);
           recordTold(currentTask, driverOf(operator.target), [
             askedSources(ledger.database, claimed.sessionId, claimed.providerSessionId),
@@ -6095,7 +6109,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           result = await dispatchFollowup(operator, currentTask, {
             kind: "prompt",
             text: claimed.instruction,
-            ...(steerOwner ? { deviceContext: deviceContext(claimed.sessionId, operator) } : {}),
+            ...(steerOwner
+              ? {
+                  deviceContext: [deviceContext(claimed.sessionId, operator), heard]
+                    .filter(Boolean)
+                    .join("\n\n"),
+                }
+              : heard && { hostNote: heard }),
             commandId: claimed.steerId,
             ingestionPolicy: currentTask.ingestionPolicy,
             delivery: "steer",
@@ -11026,6 +11046,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       maxBytes: 700,
       exclude,
       locale,
+      timeZone: connection?.callDevice?.timeZone,
     });
     if (!current()) return;
     const lines = formatted.map(({ text }) => "- " + text).join("\n");
