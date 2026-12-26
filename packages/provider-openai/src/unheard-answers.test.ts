@@ -2551,6 +2551,7 @@ describe("an answer that she has passed over twice", () => {
   test("goes into her reply to their next words, once", async () => {
     const c = await passedOverTwice();
     await c.speak(2, 1);
+    expect(c.contents("thinking").join()).not.toContain("to choose from");
     expect(c.asked.map(({ isReplyDue }) => isReplyDue)).toEqual([...Array(3), true]);
     expect(c.cues()).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
     await c.speak(3, 6);
@@ -2953,6 +2954,9 @@ describe("only a turn that says it settles an answer", () => {
     }
     expect(c.notes().slice(4)).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
     expect(c.cues()).toEqual([expect.stringContaining(`“${ROSES}”`)]);
+    // She knows ahead of them that they are not a list to read out.
+    const several = c.contents("thinking").findIndex((text) => text.startsWith("The next 2 notes"));
+    expect(c.contents("thinking").slice(several + 1)).toEqual(c.notes().slice(4));
     for (let silence = 0; silence < 2; silence += 1) await longSilence();
     expect(c.cues()).toHaveLength(1);
   });

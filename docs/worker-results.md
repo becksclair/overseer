@@ -130,7 +130,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     finishing, in the pause that ends the turn. If these settle it, it is closed. If something keeps
     them from listening, or the judge is unsure or late, the third note is silent as well. So it is
     if the words may be for the camera or, with Computer Use on, for the computer. There is one such
-    cue, and no silence is broken for it after that.
+    cue, and no silence is broken for it after that. If several are open, only the last of them is
+    the cue, and a line ahead says that they are there to choose from, not to read out.
   - A note that the operator left for her (`notesToHer`) is a part of its own. She reads that it is
     still hers to deal with, not that the owner has not heard it. It is never given to her to say.
   - If a result shows that something she said is wrong, she reads all that she had said in that turn

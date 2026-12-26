@@ -4858,7 +4858,10 @@ export class OpenAiLiveGateway {
     kind: "thinking" | "commentary",
     onNoted: (answer: UnheardAnswer, isLate?: boolean) => void,
   ): void {
-    const { stillOpen } = openAiPrompts(call.locale).functionOutput;
+    const { stillOpen, severalOpen } = openAiPrompts(call.locale).functionOutput;
+    const count = groups.reduce((sum, { answers }) => sum + answers.length, 0);
+    if (kind === "commentary" && count > 1)
+      this.append(call, "thinking", undefined, severalOpen(count), []);
     for (const [index, { answers, isLate }] of groups.entries()) {
       const as = index === groups.length - 1 ? kind : "thinking";
       const wording = (answer: UnheardAnswer) => (about: string) => {
