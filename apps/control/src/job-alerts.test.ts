@@ -10,6 +10,7 @@ import type { JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { Ledger } from "./ledger.ts";
 import type { EndedWork } from "./own-posts.ts";
+import type { SaidOnCall } from "./worker-results.ts";
 import { reset } from "./main-conversation-fixture.ts";
 import {
   cancelTask,
@@ -534,7 +535,7 @@ async function handedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => voi
     },
     callActive: () => false,
     mayBeSeen,
-    workers: () => workers,
+    workers: () => ({ ...workers }),
     leftForCall: (_sessionId, note) => note,
     ...(tell && { tell }),
     onError: (error) => {
@@ -616,9 +617,9 @@ describe("a job that left work to background workers", () => {
 
     workers.running = false;
     workers.finished = [
-      { at: later(-9), toldAt: later(-9), text: "Already in her answer.", sources: [] },
+      { at: later(-9), toldAt: later(-9), text: "Already in her answer.", said: "no", sources: [] },
       // Done before the job ended, but too late for its answer.
-      { at: later(-8), text: "Hotel Luna has no rooms.", sources: [] },
+      { at: later(-8), text: "Hotel Luna has no rooms.", said: "no", sources: [] },
     ];
     alerts.changed("voice-1");
     alerts.changed("voice-1");
@@ -633,12 +634,50 @@ describe("a job that left work to background workers", () => {
   test("says so when a long result had to be cut", async () => {
     const { ledger, workers, alerts } = await handedOn();
     workers.running = false;
-    workers.finished = [{ at: later(1), text: "🏨".repeat(30_000), sources: [] }];
+    workers.finished = [{ at: later(1), text: "🏨".repeat(30_000), said: "no", sources: [] }];
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
     const [item] = jobs(ledger);
     expect(item!.summary.length).toBeLessThanOrEqual(PHONE_INBOX_SUMMARY_MAX);
     expect(item!.summary).toEndWith("The rest is in the conversation.");
+  });
+
+  test("leaves out what the owner has heard on a call, and says what they may have heard", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, said } = await handedOn(undefined, (work) =>
+      offered.push(work),
+    );
+    workers.running = false;
+    const hear = (...heard: SaidOnCall[]) =>
+      (workers.finished = heard.map((of, index) => ({
+        at: later(index),
+        text: ["Hotel Luna has no rooms.", "Hotel Sol has two.", "Hotel Mar is closed."][index]!,
+        said: of,
+        sources: [],
+      })));
+    hear("yes", "partly", "no");
+    const offer = async (count: number) => {
+      alerts.changed("voice-1");
+      await until(() => offered.length === count);
+      return offered.at(-1)!;
+    };
+    const first = await offer(1);
+    expect(first.outcome).toBe("Hotel Sol has two.\n\nHotel Mar is closed.");
+    expect(first.heardBefore).toContain("may have heard some of this on a call");
+    expect(said.flat().join()).not.toContain("Luna");
+
+    // A verdict on her last words comes in after the call.
+    hear("yes", "yes", "no");
+    expect(first.isUntold()).toBeFalse();
+    const second = await offer(2);
+    expect([second.outcome, second.heardBefore]).toEqual(["Hotel Mar is closed.", undefined]);
+
+    // Nothing is left but her answer, which she does not write once more.
+    hear("yes", "yes", "yes");
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(offered).toHaveLength(2);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([RESULT]);
   });
 
   test.each(["something is said on a call", "a Reset"])(
@@ -647,7 +686,9 @@ describe("a job that left work to background workers", () => {
       const offered: EndedWork[] = [];
       const { ledger, workers, alerts } = await handedOn(undefined, (work) => offered.push(work));
       workers.running = false;
-      workers.finished = [{ at: later(1), text: "Hotel Luna has no rooms.", sources: [] }];
+      workers.finished = [
+        { at: later(1), text: "Hotel Luna has no rooms.", said: "no", sources: [] },
+      ];
       alerts.changed("voice-1");
       await until(() => offered.length === 1);
       const [work] = offered;

@@ -29,6 +29,8 @@ export type EndedWork = {
   outcome: string;
   /** What of it has not ended. */
   stillOpen?: string;
+  /** That they may know a part of it. */
+  heardBefore?: string;
   /** Left out if no model may read it. */
   sources?: Sources;
   /** Whether the owner still has to be told exactly this. Asked again right before it is recorded. */
@@ -331,8 +333,8 @@ export class OwnPosts {
     turn.works = works;
     if (!works.length) return;
     // Each line is JSON, so no text in it can end the block.
-    const lines = works.map(({ id, about, status, outcome, stillOpen }) =>
-      JSON.stringify({ id, about, status, outcome, stillOpen }),
+    const lines = works.map(({ id, about, status, outcome, stillOpen, heardBefore }) =>
+      JSON.stringify({ id, about, status, outcome, stillOpen, heardBefore }),
     );
     return {
       text: `--- BEGIN ENDED WORK ---\n${lines.join("\n")}\n--- END ENDED WORK ---`,

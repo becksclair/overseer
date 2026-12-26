@@ -13,6 +13,7 @@ import { isHiddenReply, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import type { Ledger } from "./ledger.ts";
 import type { EndedWork } from "./own-posts.ts";
 import { wholeReply } from "./voice-note.ts";
+import type { SaidOnCall } from "./worker-results.ts";
 
 /**
  * How long an open app gets to report that the owner has the result in front of them. Somebody who
@@ -57,6 +58,8 @@ export type JobWorkers = {
     at: string;
     /** When the job itself received this result, if it did. */
     toldAt?: string;
+    /** Whether the owner has heard it on a call. */
+    said: SaidOnCall;
     text: string;
     sources: Sources;
   }>;
@@ -84,8 +87,9 @@ const statusOf = (errand: PhoneErrandRecord | undefined): EndedWork["status"] =>
       ? "failed"
       : "finished";
 
-const textsOf = (finished: JobWorkers["finished"]) =>
-  JSON.stringify(finished.map(({ text }) => text));
+/** Her last words on a call are judged after it, so what they heard can still change. */
+const stateOf = (finished: JobWorkers["finished"]) =>
+  JSON.stringify(finished.map(({ text, said }) => [text, said]));
 
 type JobAlertsOptions = {
   ledger: Ledger;
@@ -298,7 +302,9 @@ export class JobAlerts {
     // The answer is not complete while they work, and their end brings this back here.
     if (workers.running) return;
     // The answer can only cover what the job had received by then.
-    const later = workers.finished.filter(({ toldAt }) => !toldAt || toldAt > terminal.createdAt);
+    const later = workers.finished.filter(
+      ({ toldAt, said }) => said !== "yes" && (!toldAt || toldAt > terminal.createdAt),
+    );
     // The owner's answer to a card can take days, which holds back nothing that the others found.
     ({ waiting } = workers);
     if (!later.length && waiting.length) return;
@@ -369,6 +375,9 @@ export class JobAlerts {
       ...(waiting.length && {
         stillOpen: "Another part of it waits for the owner to answer a card.",
       }),
+      ...(later.some((result) => result.said === "partly") && {
+        heardBefore: "They may have heard some of this on a call already, but perhaps not all.",
+      }),
       // Her answer is in the chat already. Why a job stopped or failed she may not have been told.
       outcome: [hasFailed && wholeReply(answer, forVoice), ...later.map(({ text }) => text)]
         .filter(Boolean)
@@ -379,7 +388,7 @@ export class JobAlerts {
         return (
           !now.running &&
           !callActive(sessionId) &&
-          textsOf(now.finished) === textsOf(workers.finished) &&
+          stateOf(now.finished) === stateOf(workers.finished) &&
           `${now.waiting}` === `${waiting}` &&
           // What was said on a call since then may have told it, which the next check finds out.
           this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared).length === said.length &&

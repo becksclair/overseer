@@ -298,6 +298,9 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   the owner heard or read it while she wrote, or if it changed, nothing is posted and she is told so.
   An outcome that changed is offered again. The post, its inbox item and the end of the row are one
   transaction, so a restart neither loses the message nor sends a second one.
+- **Heard on a call.** A worker's result that she told on a call is not posted. One that they may have
+  heard only in part is still given to her, with a note that says so. Her last words are judged after
+  the hang-up, and a verdict that comes in while she writes counts too.
 - **Two minutes at most.** An outcome waits no longer than that for other work, for a call on another
   device or because she was interrupted, however often. The owner then gets it as it is, with an alert.
   Nothing begins that time anew except a restart. A card can hold the operator for days, so nothing

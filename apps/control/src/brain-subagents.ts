@@ -856,6 +856,7 @@ export class BrainSubagentCoordinator {
           return {
             at: updatedAt,
             toldAt: this.results.toldAt(result),
+            said: this.results.saidOnCall(job[0], result.handle),
             text: text.filter(Boolean).join("\n"),
             sources: result.sources,
           };
