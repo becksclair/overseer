@@ -1401,7 +1401,10 @@ async function startDaemon(
       note("error", { source: "live", error });
       console.error("OpenAI Live call operation failed", errorMessage(error));
     }),
-    onDiagnostic: noteLive,
+    onDiagnostic(event) {
+      if (event.type === "session.started") checks.recovered();
+      noteLive(event);
+    },
   });
   const { token, publish: publishControlToken } = await resolveControlToken({
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,

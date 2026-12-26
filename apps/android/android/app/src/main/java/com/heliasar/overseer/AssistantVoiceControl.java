@@ -25,6 +25,11 @@ final class AssistantVoiceControl extends WebSocketListener {
         return "Could not connect to GPT-Live voice.";
     }
 
+    static String controlEndReason(JSONObject frame) {
+        // Other reasons are internal notes from the assistant.
+        return OUT_OF_CREDITS.equals(frame.optString("reason")) ? OUT_OF_CREDITS : "Voice call ended.";
+    }
+
     static String mediaEndReason(JSONObject event) {
         String type = event.optString("type");
         if (!"error".equals(type) && !"session.closed".equals(type)) return null;

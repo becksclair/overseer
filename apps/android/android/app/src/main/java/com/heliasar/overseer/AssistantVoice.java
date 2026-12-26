@@ -412,7 +412,7 @@ final class AssistantVoice {
         if (current != this || !AssistantVoiceControl.matches(frame, controlBinding)) return;
         String type = frame.optString("type");
         if ("voice_call_ended".equals(type)) {
-            finish(frame.optString("reason", "Voice call ended."));
+            finish(AssistantVoiceControl.controlEndReason(frame));
         } else if ("phone.action".equals(type)) {
             localContext(frame);
         } else if (offered && frame.optString("captureId").equals(captureId)) {

@@ -8,6 +8,15 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 public final class AssistantVoiceControlTest {
+    @Test public void onlyCreditNoticesReachTheAssistantPanel() throws Exception {
+        JSONObject frame = new JSONObject().put("type", "voice_call_ended");
+        assertEquals("Voice call ended.", AssistantVoiceControl.controlEndReason(frame));
+        frame.put("reason", "The caller said goodbye.");
+        assertEquals("Voice call ended.", AssistantVoiceControl.controlEndReason(frame));
+        frame.put("reason", AssistantVoiceControl.OUT_OF_CREDITS);
+        assertEquals(AssistantVoiceControl.OUT_OF_CREDITS, AssistantVoiceControl.controlEndReason(frame));
+    }
+
     @Test public void creditsStopTheAssistantAtStartupOrOnEitherMediaEvent() throws Exception {
         String message = AssistantVoiceControl.startupFailure(new SecureCredentialPlugin.HttpStatusException(402));
         assertTrue(message.contains("out of credits"));

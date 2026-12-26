@@ -739,6 +739,32 @@ for (const [owner, event, code] of [
   });
 }
 
+test("the gateway reports the first credit failure even before a background check", async () => {
+  const local = localOpenAi();
+  const lines: string[] = [];
+  const checks = openAiChecks((line) => lines.push(line));
+  const liveErrors: unknown[] = [];
+  const report = checks.report((error) => liveErrors.push(error));
+  const refused = new LiveCreditsExhausted();
+  report(refused);
+  report(new LiveCreditsExhausted());
+  expect(liveErrors).toEqual([refused]);
+
+  const check = checks.wrap(local.fetch);
+  local.answer("insufficient_quota");
+  await expect(check("https://api.openai.com/v1/decisions")).rejects.toBeInstanceOf(
+    LiveCreditsExhausted,
+  );
+  expect(lines).toEqual([]);
+  local.answer();
+  expect((await check("https://api.openai.com/v1/decisions")).ok).toBeTrue();
+  report(refused);
+  expect(liveErrors).toEqual([refused, refused]);
+  checks.recovered();
+  report(refused);
+  expect(liveErrors).toHaveLength(3);
+});
+
 test("a refusal of background checks fails closed and logs once until a check succeeds", async () => {
   const local = localOpenAi();
   local.answer("credit_balance_exhausted");
