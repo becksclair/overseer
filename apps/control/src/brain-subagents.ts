@@ -940,6 +940,7 @@ export class BrainSubagentCoordinator {
           return {
             // Closing a worker changes its record, but not what it had found.
             at: this.results.finishedAt(result.handle) ?? updatedAt,
+            failed: result.outcome === "failed",
             toldAt: this.results.toldAt(result),
             said: this.results.saidOnCall(voiceSessionId, result.handle),
             text: text.filter(Boolean).join("\n"),

@@ -92,7 +92,9 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
 - **Done before the rest.** A request can save a reminder and then wait minutes for a card. Kate gets a
   silent note as soon as a tool has saved, changed or removed something: a reminder, a standing rule
   or the watch of a coding thread. It rests on the tool's own outcome and the records
-  (`done-so-far.ts`), so a refusal or a lookup gives none. A later change to the same thing replaces
+  (`done-so-far.ts`), so a lookup gives none, and neither does a refusal, except of a change to a
+  standing rule. The Brain has once answered "saved" to that, and its answer was all that the call
+  had. That note never quotes a new rule that was refused, as others can have written it. A later change to the same thing replaces
   its note. A call that starts while the request goes on gets the notes too, but not after a restart
   of the daemon. The result of the request can name the same again. The note says so, and that it is
   no news to an owner who has it from her. A note goes out only while the records still say the same,
@@ -367,6 +369,11 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   cannot see these background reports. Alongside each interrupted report she gets her answers
   since the interruption, with the same omissions and sources as chat history. If the separate
   chat received the report after the job ended, she knows she may have told the owner there.
+- **An answer while a result waits.** Before a writing turn, the job judge checks any new visible
+  answers to typed requests after the result arrived. Only if they clearly convey every outstanding
+  outcome does the job go straight to the quiet unread inbox. Decisions and failures, including a
+  worker's failure on a completed job, skip this check. In doubt or on an error, she still
+  gets the writing turn. The check leaves the operator free for another request or a call.
 - **Told once.** Whether each outcome is still untold is asked again in the transaction that posts. If
   the owner heard or read it while she wrote, or if it changed, nothing is posted and she is told so.
   An outcome that changed is offered again. The post, its inbox item and the end of the row are one
