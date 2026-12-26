@@ -77,6 +77,32 @@ Plugins that send messages rarely say what their answer leaves open. The WhatsAp
 means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record
 and `ownerApprovals` say what is known, and neither tells anyone how to word it.
 
+## A later look at a purchase
+
+After an approved click a shop can take a while to say what became of the order. Kate can start a
+plugin worker for that with `look_after_purchase` in `spawn_agent`, which takes the ID of the
+approval. It runs in the background, also after the request or the call has ended. She and the worker
+decide when and how often it looks, with `wait_to_look_again`. Its report reaches the owner like any
+other late result. The answer to the request does not wait for it.
+
+Code holds the limits, whatever access the plugin has:
+
+- It calls tools that the plugin marks as read-only.
+- It can also repeat a call that opened an address after the payment, with the same tool and exactly
+  the same arguments. Such a call has one argument that is an address as a whole, called `url`. Nobody
+  can tell which call paid, so the address must have been opened after the last call since the approval
+  that did more than open one, and never before that call. If there was no such call, opening an
+  address may itself have been the payment, and nothing can be opened again. Then the worker reads the
+  open tab and says that it may be out of date.
+- It cannot click, type, scroll, run a script or put up a card. A tool that the plugin asks the
+  owner about before each call stays closed too.
+- The click of that purchase counts as made and cannot be handed over any more.
+
+A look lives in memory with the approval. If Overseer restarts or the plugin is closed, it ends, and
+the owner is told that the look broke off and that the outcome is still open. That says nothing about
+the payment. A look takes one of the places for workers in its conversation. Computer Use on the
+desktop has no later look.
+
 ## Who holds what
 
 | Part                             | Job                                                                      |
