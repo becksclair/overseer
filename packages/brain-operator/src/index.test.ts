@@ -14433,6 +14433,39 @@ describe("a thread that goes on from another one", () => {
     expect(records.filter(({ capture }) => capture)).toEqual([]);
   });
 
+  test("says why the details of a call are not there, once for each reason", async () => {
+    const before = await opened();
+    const call = (operator: OperatorContract, id: string) =>
+      askWith(operator, id, "call:read_page {}", letters([]));
+    await call(before.operator, "c1");
+    const { threads } = before.transcripts;
+    const records = threads.get(before.operator.target.threadId)!;
+    for (const [index, payload] of cutRecords(records, 0).changed)
+      records[index] = { kind: records[index]!.kind, payload };
+    const operator = await before.reopen();
+    await call(operator, "c2");
+    await call(operator, "c3");
+    const next = await goOn(before, operator);
+    await askWith(next.operator, "c4", "Go on");
+    const meaning =
+      "but the calls did happen and what you said about them stands. Do not repeat one because its details are missing. If you need a detail, check with a tool or ask.";
+    const traced = () =>
+      before.fixture.requests.at(-1)!.dialogue.filter((line) => line.startsWith("developer: "));
+    const expected = [
+      `Their details were removed at the owner's request, ${meaning}`,
+      `This conversation has gone on in a new thread since, and their details did not come along, ${meaning}`,
+      "As above, only their details are not here.",
+    ].map(
+      (why) =>
+        `developer: [System update: This note is from the daemon, not from the owner. Tools you called for the request above: read_page (finished). ${why}]`,
+    );
+    expect(traced()).toEqual(expected);
+    await call(next.operator, "c5");
+    const last = await goOn(before, next.operator);
+    await askWith(last.operator, "c6", "Go on");
+    expect(traced()).toEqual([...expected, expected[2]!]);
+  });
+
   test("is the same after a restart, and has its own key at the provider", async () => {
     const before = await opened();
     await askWith(before.operator, "c1", "Hello");
@@ -14519,6 +14552,33 @@ describe("a thread that goes on from another one", () => {
       expect(next.dialogue).toEqual(old.dialogue);
       expect(JSON.stringify(records)).not.toContain("The poem goes on");
       expect(await sourcesSeenBy(operator)).toContain("web");
+    });
+
+    test("still says beside a later summary what was done before, and why", async () => {
+      const before = await summarized();
+      await askWith(before.operator, "call", "call:send_letter {}", letters([]));
+      const options = { compaction: smallContext };
+      const { operator, records } = await goOn(before, before.operator, options);
+      const { threads } = before.transcripts;
+      const isSummarizedAgain = () =>
+        threads
+          .get(operator.target.threadId)!
+          .slice(records.length)
+          .some(({ kind }) => kind === "compaction");
+      for (let index = 0; !isSummarizedAgain() && index < 10; index += 1)
+        await askWith(operator, `more-${index}`, `More ${index} `.repeat(60));
+      await askWith(operator, "last", "Go on");
+      const traces = () =>
+        before.fixture.requests.at(-1)!.dialogue.filter((line) => /Tools you called/.test(line));
+      expect(traces()).toEqual([
+        expect.stringMatching(
+          /called earlier in this conversation: send_letter \(finished\)\. This conversation has gone on in a new thread since/,
+        ),
+      ]);
+      const last = await goOn(before, operator);
+      const [trace] = traces();
+      await askWith(last.operator, "after", "Go on");
+      expect(traces()).toEqual([trace!]);
     });
 
     test("does not tell again what came before the summary", async () => {

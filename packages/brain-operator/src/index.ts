@@ -1270,11 +1270,14 @@ function syntheticCompactionMessage(
 
 /** A summary can leave out what was done, so the traces in what it covers go on beside it. */
 function coveredTrace(covered: readonly AgentMessage[], timestamp: number): AgentMessage[] {
-  const removed = covered.flatMap((message) => traces.get(message) ?? []);
-  if (!removed.length) return [];
-  const calls = removed.flatMap((trace) => trace.calls);
-  const isStopped = removed.some((trace) => trace.isStopped);
-  return [traceMessage({ calls, isStopped }, "summary", timestamp)];
+  const all = covered.flatMap((message) => traces.get(message) ?? []);
+  return [false, true].flatMap((isMoved) => {
+    const alike = all.filter((trace) => trace.isMoved === isMoved);
+    if (!alike.length) return [];
+    const calls = alike.flatMap((trace) => trace.calls);
+    const isStopped = alike.some((trace) => trace.isStopped);
+    return [traceMessage({ calls, isStopped, isMoved }, "summary", timestamp)];
+  });
 }
 
 /** What the host recorded with the prompts that a message is or stands for. */
@@ -4740,6 +4743,8 @@ type Removed = {
   /** The summary says what came of these calls, so only their names are on record. */
   areSummarized?: true;
   isStopped?: true;
+  /** It went on in a new thread, and nobody removed anything. */
+  isMoved?: true;
   result?: { id: string; outcome: ToolOutcome };
 };
 
@@ -4762,7 +4767,13 @@ function resultOf(message: Extract<AgentMessage, { role: "toolResult" }>, neverR
 }
 
 /** What a turn did before it was cut, and whether the cut stopped it. */
-type Trace = { calls: { id: string; name: string; outcome: ToolOutcome }[]; isStopped: boolean };
+type Trace = {
+  calls: { id: string; name: string; outcome: ToolOutcome }[];
+  isStopped: boolean;
+  isMoved: boolean;
+};
+
+const noTrace = (): Trace => ({ calls: [], isStopped: false, isMoved: false });
 
 /** The messages in a context that carry a trace. */
 const traces = new WeakMap<AgentMessage, Trace>();
@@ -4775,8 +4786,11 @@ const hasSystemMessagesInPlace = ({ api, compat }: Model<any>) =>
   "supportsMidConvoSystemMessages" in compat &&
   compat.supportsMidConvoSystemMessages === true;
 
-/** `again` is for a thread that already has a trace above, which said the rest. */
-function traceText({ calls, isStopped }: Trace, place: "turn" | "again" | "summary"): string {
+/** `again` is for a thread that already has such a trace above, which said the rest. */
+function traceText(
+  { calls, isStopped, isMoved }: Trace,
+  place: "turn" | "again" | "summary",
+): string {
   const counts = new Map<string, number>();
   for (const { name, outcome } of calls) {
     const call = `${name} (${outcome})`;
@@ -4787,10 +4801,14 @@ function traceText({ calls, isStopped }: Trace, place: "turn" | "again" | "summa
   if (list.length) {
     const where = place === "summary" ? "earlier in this conversation" : "for the request above";
     parts.push(`Tools you called ${where}: ${list.join(", ")}.`);
-    if (place === "again") parts.push("As above, only their details were removed.");
+    const why = isMoved
+      ? "This conversation has gone on in a new thread since, and their details did not come along"
+      : "Their details were removed at the owner's request";
+    if (place === "again")
+      parts.push(`As above, only their details ${isMoved ? "are not here" : "were removed"}.`);
     else
       parts.push(
-        "Their details were removed at the owner's request, but the calls did happen and what you said about them stands. Do not repeat one because its details are missing. If you need a detail, check with a tool or ask.",
+        `${why}, but the calls did happen and what you said about them stands. Do not repeat one because its details are missing. If you need a detail, check with a tool or ask.`,
       );
     if (calls.some(({ outcome }) => outcome === "unknown"))
       parts.push("Unknown means that it may or may not have taken effect.");
@@ -5005,14 +5023,17 @@ export function continuedRecords(
     ...(Object.keys(toldBefore).length && { toldBefore }),
   });
 
-  const writeTrace = ({ calls, isStopped }: Trace) =>
+  const writeTrace = ({ calls, isStopped, isMoved }: Trace) =>
     write("message", {
-      removed: { calls, ...(isStopped && { isStopped }) } satisfies Removed,
+      removed: {
+        calls,
+        ...(isStopped && { isStopped }),
+        ...(isMoved && { isMoved }),
+      } satisfies Removed,
       isTrace: true,
     });
   if (compaction) {
-    const [trace] = coveredTrace(covered, 0);
-    if (trace) writeTrace(traces.get(trace)!);
+    for (const trace of coveredTrace(covered, 0)) writeTrace(traces.get(trace)!);
     write("compaction", { ...compaction, firstKeptSequence: next.length + 1 });
   }
   for (const message of allMessages.slice(first)) {
@@ -5038,7 +5059,7 @@ export function continuedRecords(
     const said = spoken(message);
     const calls = neverRan ? [] : startedCalls(message);
     const removed: Removed = {
-      ...(calls.length && { calls }),
+      ...(calls.length && { calls, isMoved: true }),
       ...(message.role === "toolResult" && { result: resultOf(message, neverRan === true) }),
     };
     if (said || Object.keys(removed).length)
@@ -5163,14 +5184,15 @@ function restore(
       isEnding(event) ? { ...event, lastPromptId: event.lastPromptId ?? promptId } : event,
     );
   /** What was removed since the last answer or request, until it is clear how that turn ended. */
-  let trace: Trace = { calls: [], isStopped: false };
-  let hasTrace = false;
+  let trace = noTrace();
+  const hasTrace = { moved: false, removed: false };
   const settleTrace = () => {
     if (!trace.calls.length && !trace.isStopped) return;
     const timestamp = allMessages.at(-1)?.timestamp ?? 0;
-    allMessages.push(traceMessage(trace, hasTrace ? "again" : "turn", timestamp));
-    trace = { calls: [], isStopped: false };
-    hasTrace = true;
+    const kind = trace.isMoved ? "moved" : "removed";
+    allMessages.push(traceMessage(trace, hasTrace[kind] ? "again" : "turn", timestamp));
+    trace = noTrace();
+    hasTrace[kind] = true;
   };
   // Recovery reconstructs new objects. Apply the same exclusion as a live
   // cancellation, including prompts never sent before the process stopped.
@@ -5227,6 +5249,7 @@ function restore(
       for (const call of (!removed.areSummarized && removed.calls) || [])
         trace.calls.push({ outcome: "unknown", ...call });
       if (removed.isStopped) trace.isStopped = true;
+      if (removed.isMoved) trace.isMoved = true;
       const { result } = removed;
       const call = result && trace.calls.findLast(({ id }) => id === result.id);
       if (call) call.outcome = result.outcome;
