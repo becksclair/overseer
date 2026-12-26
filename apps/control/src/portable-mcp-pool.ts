@@ -1308,10 +1308,13 @@ export class PortableMcpPool {
       );
     }
 
-    if (options.onDraft && canSendMessage(rawTool["_meta"])) {
+    // A send card takes over from the saved label once review succeeds. A cancellation
+    // can need approval too, but the draft stays saved until the cancellation goes out.
+    const takeDraft = () => {
+      if (!options.onDraft) return;
       const subject = draftSubject(rawTool["_meta"], args.sent);
       if (subject) options.onDraft(fingerprint([id.plugin, id.server, ...subject]), "requested");
-    }
+    };
     const otherHints = hintsWithoutSending(rawTool["_meta"], args.sent);
     const tool = otherHints
       ? { ...cachedTool, annotations: { ...cachedTool.annotations, ...otherHints } }
@@ -1330,6 +1333,7 @@ export class PortableMcpPool {
               : installation.permissionTier,
           );
     const needsApproval = decision === "require_approval";
+    const asksToSend = needsApproval && !otherHints;
     const isCardForFollowUp =
       needsApproval && permission(installation.permissionTier) !== "require_approval";
     /** What the plugin has for the owner to read before this call. */
@@ -1357,6 +1361,7 @@ export class PortableMcpPool {
         // The owner may take minutes to answer, and the approved call needs this connection.
         allowed = await this.#use(conn, "cards", async () => {
           card = await readCard(conn);
+          if (asksToSend) takeDraft();
           const approved = await options.authorize!({
             plugin: id.plugin,
             server: id.server,
@@ -1507,6 +1512,7 @@ export class PortableMcpPool {
     const signal = card.reviewed ? undefined : options.signal;
     const timeoutMs = card.reviewed ? MAX_CALL_TIMEOUT_MS : limitMs;
     const started = performance.now();
+    if (!asksToSend) takeDraft();
     cameTo = "unknown";
     const owner = isAsked ? "The owner asked for this message" : "The owner approved this message";
     const maySend = card.reviewed
