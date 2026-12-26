@@ -3511,9 +3511,14 @@ describe("brain driver", () => {
       scrubFailed = true;
       expect(JSON.stringify(await ask("unavailable", question))).not.toContain("locker lilac");
       scrubFailed = false;
-      duringScrub = () => say(providerSessionId, "Correction, use locker amber.");
-      expect(JSON.stringify(await ask("in-flight", question))).not.toContain("locker lilac");
-      duringScrub = undefined;
+      // What the owner says since goes along, also if it is said while the quote is prepared.
+      duringScrub = () => {
+        duringScrub = undefined;
+        say(providerSessionId, "Correction, use locker amber.");
+      };
+      expect(JSON.stringify(await ask("in-flight", question))).toMatch(
+        /locker lilac.*Correction, use locker amber\./u,
+      );
       say("past_leg", "No, use amber.");
       const corrected = await ask("corrected", question);
       expect(corrected.tools).toContain("peek_context");
@@ -3522,7 +3527,9 @@ describe("brain driver", () => {
       say(providerSessionId, "No, use amber.");
       for (let i = 0; i < TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems; i++)
         say(providerSessionId, "New topic.");
-      expect(JSON.stringify(await ask("truncated", question))).not.toContain("locker lilac");
+      expect(JSON.stringify(await ask("truncated", question))).toMatch(
+        /locker lilac.*No, use amber\./u,
+      );
       expect(callbacks).toEqual([
         "first",
         "other",

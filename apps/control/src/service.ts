@@ -350,7 +350,7 @@ import {
 import {
   createContextPointerToolBinding,
   createSqliteContextPointerResolvers,
-  recallVoiceTurns,
+  readVoiceRecall,
   type ContextPointerPeekResolvers,
 } from "./context-pointer-peek.ts";
 import { refreshOpenPointers, refreshScopedPointers } from "./context-pointer-sources.ts";
@@ -8319,36 +8319,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   return;
                 const call = ledger.delegationForTask(sessionId, request.taskId);
                 if (call?.commandId !== dispatchId) return;
-                const sequence = ledger.sessionEventSequence(sessionId);
-                const turns = recallVoiceTurns(
-                  ledger.database,
-                  ledger.contextPointers,
+                const recall = await readVoiceRecall({
+                  database: ledger.database,
+                  store: ledger.contextPointers,
                   sessionId,
-                  request.instruction,
-                  {
+                  instruction: request.instruction,
+                  current: {
                     providerSessionId: call.providerSessionId,
                     userTurns: request.transcriptTail.items
                       .filter((item) => item.role === "user")
                       .map((item) => item.text),
                   },
-                );
-                if (!turns.length) return;
-                const scrub =
-                  options.phoneDataScrubber ??
-                  ((text: string) => phoneLinePassphrase.scrubPassphrase(text));
-                for (const turn of turns) turn.text = await scrub(turn.text);
-                turnTainted = true;
-                return {
-                  turns,
-                  isCurrent: () =>
-                    canRecall() &&
-                    !ledger.database
-                      .query(
-                        `SELECT 1 FROM session_events WHERE session_id = ? AND sequence > ?
-                         AND event_type = 'UserTurnFinal' LIMIT 1`,
-                      )
-                      .get(sessionId, sequence),
-                };
+                  canRecall,
+                  scrub:
+                    options.phoneDataScrubber ??
+                    ((text: string) => phoneLinePassphrase.scrubPassphrase(text)),
+                });
+                if (recall) turnTainted = true;
+                return recall;
               } catch {
                 return;
               }

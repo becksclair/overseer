@@ -19,6 +19,7 @@ import {
   type OperatorEvent,
   type OperatorToolBinding,
   type BrainSpeed,
+  type VoiceRecall,
 } from "@overseer/operator-contract";
 import { createModels, normalizeContext } from "@earendil-works/pi-ai";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-resources";
@@ -2473,6 +2474,7 @@ describe("brain tools", () => {
             laterWordsNotShown: true,
           },
         ],
+        again: async () => undefined,
       });
       tools.getSkillOverride = () => {
         if (revoke) current = false;
@@ -2493,12 +2495,47 @@ describe("brain tools", () => {
       // It hears that something is missing, or it would take the quote for the last word.
       expect(
         JSON.stringify(fixture.requests[0]).includes(
-          "the caller said something that no tool can show",
+          "the owner said something that no tool can show",
         ),
       ).toBe(!revoke);
       expect(JSON.stringify(fixture.requests[1])).not.toContain("old quote");
     },
   );
+
+  test("what is said before the first request is sent goes along with the quotes", async () => {
+    const { fixture, operator } = await setup();
+    const tools = modelTools(async () => ({ kind: "denied", reason: "Unavailable" }));
+    const said = ["old quote"];
+    const read = async (): Promise<VoiceRecall> => {
+      const turns = said.map((text, at) => ({
+        createdAt: "2026-01-01",
+        text,
+        ...(at === 0 ? { pointerId: "old" } : { fromThisCall: true as const }),
+      }));
+      return { turns, isCurrent: () => said.length === turns.length, again: read };
+    };
+    tools.recallVoiceTurns = read;
+    // The run asks for this between the admission of the prompt and its first request.
+    tools.getSkillOverride = () => {
+      if (said.length === 1) said.push("no, the other one");
+      return undefined;
+    };
+    const events = await subscribe(operator);
+    await operator.dispatch(
+      {
+        ...modelPrompt("recall"),
+        ingestionPolicy: "eligible",
+        transcriptTail: { ...voiceTail, metrics: { ...voiceTail.metrics, truncatedItems: 1 } },
+      },
+      { tools },
+    );
+    await untilTerminal(events);
+    const sent = JSON.stringify(fixture.requests[0]);
+    expect(sent).toContain("old quote");
+    expect(sent.indexOf("no, the other one")).toBeGreaterThan(sent.indexOf("old quote"));
+    expect(sent).toContain("what the owner said later, in this call");
+    expect(JSON.stringify(fixture.requests[1])).not.toContain("old quote");
+  });
 
   test("recent voice turns reach only the originating model request, fenced and separate from user words", async () => {
     const fixture = startCodexSseFixture();

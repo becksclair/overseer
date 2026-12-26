@@ -11,6 +11,7 @@ import {
   createContextPointerToolBinding,
   createSqliteContextPointerResolvers,
   fastPeekPointers,
+  readVoiceRecall,
   recallVoiceTurns,
   fenceUntrustedPointerExcerpt,
   type PeekContextOwnerResult,
@@ -248,6 +249,214 @@ test("words that were judged late are found where they were said", async () => {
   } finally {
     ledger.close();
   }
+});
+
+const WHEN = { createdAt: expect.any(String) };
+const inThisCall = (text: string) => ({ ...WHEN, text, fromThisCall: true as const });
+
+describe("quotes for a request from a long call", () => {
+  const ORIGINAL = "The mural paint is in locker lilac.";
+  const QUESTION = "Where is the lighthouse mural paint?";
+  const TALK = ["Good morning.", "Did it rain?", "What day is it?", "Any post?", "Is it late?"];
+
+  const earlier = { ...WHEN, pointerId: expect.any(String), text: ORIGINAL };
+
+  /** An earlier call that says where the paint is, and one that is up and asks for it. */
+  function calls() {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection("chat", "openai", "desktop");
+    const start = Date.now();
+    const at = (ms: number) => new Date(start + ms).toISOString();
+    const connect = (providerSessionId: string, ms: number, logicalCallId = providerSessionId) =>
+      ledger.usage.upsertVoiceUsage({
+        voiceSessionId: "chat",
+        providerSessionId,
+        logicalCallId,
+        firstSeenAt: at(ms),
+      });
+    let now = 0;
+    const say = (
+      text: string,
+      {
+        leg = "next",
+        startMs = now + 100,
+        isKept = true,
+        by = "user" as "user" | "assistant",
+      } = {},
+    ) => {
+      now = Math.max(now, startMs) + 100;
+      const turnId = voiceTurnId(leg, by, startMs);
+      ledger.appendEvent("chat", epoch, {
+        eventId: turnId,
+        createdAt: at(now),
+        source: "openai",
+        type: by === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
+        ingestionPolicy: isKept ? "eligible" : "exclude",
+        payload: { turnId, text },
+      });
+    };
+    connect("past", 0);
+    say(ORIGINAL, { leg: "past" });
+    ledger.contextPointers.upsertPointer({
+      parentSessionId: "chat",
+      kind: "episode",
+      state: "completed",
+      refId: "past",
+      providerSessionId: "past",
+      title: "Lighthouse mural",
+      summary: "The mural is ready.",
+      trust: "owner_memory",
+      createdAt: at(0),
+      completedAt: at(1_000),
+    });
+    connect("next", 1_000);
+    now = 1_000;
+    const from = (...userTurns: string[]) => ({
+      database: ledger.database,
+      store: ledger.contextPointers,
+      sessionId: "chat",
+      instruction: QUESTION,
+      current: { providerSessionId: "next", userTurns },
+    });
+    const recall = (...userTurns: string[]) => {
+      const { database, store, sessionId, instruction, current } = from(...userTurns);
+      return recallVoiceTurns(database, store, sessionId, instruction, current);
+    };
+    return { ledger, connect, say, from, recall, [Symbol.dispose]: () => ledger.close() };
+  }
+
+  test("the request holds only the end of the call, so the quotes come with all of it", () => {
+    using call = calls();
+    for (const text of [...TALK, QUESTION]) call.say(text);
+    // Nothing is missing, so nothing is added.
+    expect(call.recall(...TALK, QUESTION)).toEqual([earlier]);
+    expect(call.recall(...TALK.slice(3), QUESTION)).toEqual([
+      earlier,
+      ...[...TALK, QUESTION].map(inThisCall),
+    ]);
+  });
+
+  test("a correction in the part that the request leaves out comes with the quote", () => {
+    using call = calls();
+    const correction = "Actually, the paint went to locker amber.";
+    call.say(correction);
+    call.say("The club says it is in locker nine.", { by: "assistant" });
+    for (const text of [...TALK, QUESTION]) call.say(text);
+    const found = call.recall(...TALK, QUESTION);
+    expect(found).toEqual([earlier, ...[correction, ...TALK, QUESTION].map(inThisCall)]);
+    expect(JSON.stringify(found)).not.toContain("nine");
+  });
+
+  test.each([
+    [
+      "said since",
+      (call: ReturnType<typeof calls>) => call.say("No, amber."),
+      [QUESTION, "No, amber."],
+    ],
+    [
+      "judged late",
+      (call: ReturnType<typeof calls>) => call.say("No, amber.", { startMs: 1_050 }),
+      ["No, amber.", QUESTION],
+    ],
+  ] as const)("words that were %s stand where they were said", (_, speak, order) => {
+    using call = calls();
+    call.say(QUESTION);
+    speak(call);
+    expect(call.recall(QUESTION)).toEqual([earlier, ...[...order].map(inThisCall)]);
+  });
+
+  test("a turn that the request holds only in part comes whole", () => {
+    using call = calls();
+    const long = `${"Well, ".repeat(400)}it is in locker amber.`;
+    call.say(long);
+    call.say(QUESTION);
+    expect(call.recall(long.slice(0, 2_000), QUESTION)).toEqual([
+      earlier,
+      ...[long, QUESTION].map(inThisCall),
+    ]);
+  });
+
+  test("words from before the call reconnected are from this call", () => {
+    using call = calls();
+    call.say("Actually, locker amber.", { leg: "next" });
+    call.connect("again", 2_000, "next");
+    call.say(QUESTION, { leg: "again", startMs: 2_100 });
+    const { database, store, sessionId, instruction } = call.from();
+    const found = recallVoiceTurns(database, store, sessionId, instruction, {
+      providerSessionId: "again",
+      userTurns: [QUESTION],
+    });
+    expect(found.map(({ text }) => text)).toEqual([ORIGINAL, "Actually, locker amber.", QUESTION]);
+  });
+
+  test("words that are kept out leave their mark on what was said before them", () => {
+    using call = calls();
+    call.say("Good morning.");
+    call.say("The camera shows it in locker nine.", { isKept: false });
+    call.say(QUESTION);
+    const mark = { laterWordsNotShown: true as const };
+    // With nothing of this call beside it, the quote has the mark.
+    expect(call.recall("Good morning.", QUESTION)).toEqual([{ ...earlier, ...mark }]);
+    expect(call.recall(QUESTION)).toEqual([
+      earlier,
+      { ...inThisCall("Good morning."), ...mark },
+      inThisCall(QUESTION),
+    ]);
+  });
+
+  test("what is said while the quotes are read is there when they are read again", async () => {
+    using call = calls();
+    call.say(QUESTION);
+    let mayRecall = true;
+    let isFirst = true;
+    const read = () =>
+      readVoiceRecall({
+        ...call.from(QUESTION),
+        canRecall: () => mayRecall,
+        async scrub(text) {
+          if (isFirst) call.say("No, amber.");
+          isFirst = false;
+          return text.replace("lilac", "[number]");
+        },
+      });
+    const first = (await read())!;
+    expect(first.turns.map(({ text }) => text)).toEqual(["The mural paint is in locker [number]."]);
+    expect(first.isCurrent()).toBe(false);
+    const again = (await first.again())!;
+    expect(again.turns.map(({ text }) => text)).toEqual([
+      "The mural paint is in locker [number].",
+      QUESTION,
+      "No, amber.",
+    ]);
+    expect(again.isCurrent()).toBe(true);
+    // Once the call may not be read any more, there is nothing to read again.
+    mayRecall = false;
+    expect(again.isCurrent()).toBe(false);
+    expect(await again.again()).toBeUndefined();
+  });
+
+  test("quotes that cannot be read again are left out, and the request still goes", async () => {
+    using call = calls();
+    call.say(QUESTION);
+    let isBroken = false;
+    const recall = await readVoiceRecall({
+      ...call.from(QUESTION),
+      canRecall: () => true,
+      scrub(text) {
+        if (isBroken) throw new Error("The scrubber is gone");
+        return text;
+      },
+    });
+    isBroken = true;
+    expect(await recall!.again()).toBeUndefined();
+  });
+
+  test("a call too long to be given whole gives no quote, or a correction could be cut", () => {
+    using call = calls();
+    for (let turn = 0; turn < 10; turn++) call.say("Well, ".repeat(250));
+    call.say(QUESTION);
+    expect(call.recall(QUESTION)).toEqual([]);
+  });
 });
 
 describe("Speed 1: fastPeekPointers (silent local SQLite peek)", () => {

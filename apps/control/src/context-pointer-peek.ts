@@ -1,7 +1,18 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
-import type { OperatorToolBinding, TrustTier, VoiceQuote } from "@overseer/operator-contract";
-import { ContextSources, joinSources, type Objective, type Sources } from "@overseer/protocol";
+import type {
+  OperatorToolBinding,
+  TrustTier,
+  VoiceQuote,
+  VoiceRecall,
+} from "@overseer/operator-contract";
+import {
+  ContextSources,
+  joinSources,
+  voiceTurnLeg,
+  type Objective,
+  type Sources,
+} from "@overseer/protocol";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
 import type { BrainSubagentRecord, BrainSubagentStore } from "./brain-subagent-store.ts";
@@ -38,6 +49,7 @@ import { objectiveText } from "./objective-changes.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
 import { isSaidHandle, openSaid } from "./said-elsewhere.ts";
 import {
+  callOf,
   isHiddenReply,
   isHiddenTask,
   lentSources,
@@ -700,17 +712,23 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
   };
 }
 
+/** More than an owner says in a call. Beyond it no quote is given: a cut could hide a correction. */
+const CURRENT_CALL_MAX_CHARS = 12_000;
+
 /** Look only for details missing from a directly matched call summary. Never fall back
  * to a time window or the session as a whole when the provider leg is unknown. What it gives are the
  * owner's own words alone, so it does not matter what else the call heard. Those that are kept out of
- * memory leave only a mark on what was said before them. */
+ * memory leave only a mark on what was said before them.
+ *
+ * Anything said since can correct a quote. If the request, `current`, lacks any of what the owner
+ * said on its call, all of that follows the quotes, so that the order is plain. */
 export function recallVoiceTurns(
   database: Database,
   store: ContextPointerStore,
   sessionId: string,
   instruction: string,
-  current?: { providerSessionId: string; userTurns: string[] },
-) {
+  current?: { providerSessionId: string; userTurns: readonly string[] },
+): VoiceQuote[] {
   const query = tokenizePointerSearchText(instruction);
   if (query.length < 3) return [];
   const pointer = store.getLatestCompletedEpisode(sessionId);
@@ -745,8 +763,14 @@ export function recallVoiceTurns(
        ORDER BY e.sequence DESC`,
     )
     .iterate(sessionId);
+  const callId = current && callOf(database, sessionId, current.providerSessionId);
+  const sinceThen: VoiceQuote[] = [];
+  let sinceChars = 0;
+  let isIncomplete = false;
+  let isAnyHidden = false;
   const suffix: VoiceQuote[] = [];
   let isLaterHidden = false;
+  let next: string | undefined;
   let through = 0;
   let chars = 0;
   let recent = current?.userTurns.length ?? 0;
@@ -755,30 +779,80 @@ export function recallVoiceTurns(
       isLaterHidden = true;
       continue;
     }
-    if (current && row.eventId.startsWith(`voice:${current.providerSessionId}:user:`)) {
-      if (row.text !== current.userTurns[--recent]) return [];
+    // Words can be recorded after what followed them. They were said before it.
+    const createdAt: string = next && next < row.createdAt ? next : row.createdAt;
+    const from = voiceTurnLeg(row.eventId)!;
+    if (current && from !== leg && callOf(database, sessionId, from) === callId) {
+      isIncomplete ||= row.text !== current.userTurns[--recent];
+      isAnyHidden ||= isLaterHidden;
+      const text = scrubPointerText(row.text);
+      sinceChars += text.length;
+      sinceThen.push({
+        createdAt: (next = createdAt),
+        text,
+        fromThisCall: true,
+        ...(isLaterHidden && { laterWordsNotShown: true }),
+      });
+      isLaterHidden = false;
       continue;
     }
-    if (!row.eventId.startsWith(`voice:${leg}:user:`)) break;
+    if (from !== leg) break;
     const text = scrubPointerText(row.text);
     const words = new Set(tokenizePointerSearchText(text));
     if (!topic.some((token) => words.has(token))) break;
     if (query.filter((token) => words.has(token)).length < 2) break;
     chars += text.length;
     if (chars > DEFAULT_PEEK_MAX_CHARS) return [];
-    // Words can be recorded after what followed them. They were said before it.
-    const next = suffix.at(-1)?.createdAt;
-    const createdAt = next && next < row.createdAt ? next : row.createdAt;
     suffix.push({
       pointerId: pointer.pointerId,
-      createdAt,
+      createdAt: (next = createdAt),
       text,
       ...(isLaterHidden && { laterWordsNotShown: true }),
     });
     isLaterHidden = false;
     if (missing.some((token) => words.has(token))) through = suffix.length;
   }
-  return suffix.slice(0, through).toReversed();
+  if (through === 0) return [];
+  const quotes = suffix.slice(0, through).toReversed();
+  if (isIncomplete)
+    return sinceChars > CURRENT_CALL_MAX_CHARS ? [] : [...quotes, ...sinceThen.toReversed()];
+  // The request has the rest of the call, but not that something in it is missing.
+  if (isAnyHidden) quotes.at(-1)!.laterWordsNotShown = true;
+  return quotes;
+}
+
+/**
+ * The quotes for a request, for as long as nothing is said that they lack. Whoever sends them later
+ * than that reads them again.
+ */
+export async function readVoiceRecall(options: {
+  database: Database;
+  store: ContextPointerStore;
+  sessionId: string;
+  instruction: string;
+  current: { providerSessionId: string; userTurns: readonly string[] };
+  canRecall: () => boolean;
+  scrub: (text: string) => string | Promise<string>;
+}): Promise<VoiceRecall | undefined> {
+  const { database, store, sessionId, instruction, current, canRecall, scrub } = options;
+  if (!canRecall()) return;
+  const newest = () =>
+    database
+      .query<{ sequence: number | null }, [string]>(
+        `SELECT max(sequence) AS sequence FROM session_events
+         WHERE session_id = ? AND event_type = 'UserTurnFinal'`,
+      )
+      .get(sessionId)!.sequence;
+  const read = newest();
+  const turns = recallVoiceTurns(database, store, sessionId, instruction, current);
+  if (!turns.length) return;
+  for (const turn of turns) turn.text = await scrub(turn.text);
+  return {
+    turns,
+    isCurrent: () => canRecall() && newest() === read,
+    // A request goes without its quotes rather than not at all.
+    again: () => readVoiceRecall(options).catch(() => undefined),
+  };
 }
 
 function prioritizeLinesByFocus(lines: readonly string[], focus: string | undefined): string[] {
