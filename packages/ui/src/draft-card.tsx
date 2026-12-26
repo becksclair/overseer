@@ -1,6 +1,7 @@
 import { draftMessageSchema, type DraftCard as DraftCardState } from "@overseer/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { type StillUp, createAnsweredCard } from "./answered-card";
 import { Button } from "./button";
 
 type PendingDraft = Extract<DraftCardState, { state: "pending" }>;
@@ -269,12 +270,24 @@ export function DraftCard({
   );
 }
 
-export function mountDraftCard(host: HTMLElement, actions: DraftCardActions) {
+export function mountDraftCard(
+  host: HTMLElement,
+  actions: {
+    [Name in keyof DraftCardActions]: (
+      ...of: [...Parameters<DraftCardActions[Name]>, stillUp: StillUp]
+    ) => Promise<void>;
+  },
+) {
   const root = createRoot(host);
+  const answered = createAnsweredCard();
   let draft: DraftCardState | null = null;
   /** What the owner typed for this one is nowhere else yet, so it outlasts the draft. */
   let unsaved: DraftCardState | null = null;
   function render() {
+    // It drops an error with the revision that this was about.
+    answered.show(
+      draft?.state === "pending" ? `${draft.draftId} ${draft.revisionHash}` : undefined,
+    );
     const kept = unsaved && unsaved.draftId !== draft?.draftId ? unsaved : null;
     host.hidden = !draft && !kept;
     root.render(
@@ -284,7 +297,10 @@ export function mountDraftCard(host: HTMLElement, actions: DraftCardActions) {
             <DraftCard
               key={shown.draftId}
               draft={shown}
-              actions={actions}
+              actions={{
+                respond: (of, action) => actions.respond(of, action, answered.stillUp()),
+                edit: (of, change) => actions.edit(of, change, answered.stillUp()),
+              }}
               decided={shown === kept ? "This draft is not open here right now." : undefined}
               onEdit={onEdit}
             />

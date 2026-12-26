@@ -192,6 +192,14 @@ async function warnsAtTheButton(page, root) {
   }
 }
 
+/** The app has its connection, and has told the daemon what is in front of the owner. */
+async function isConnected(page) {
+  await page.waitForFunction(() => window.qaCall.connects.length > 0);
+  await page.waitForFunction(() =>
+    window.qaCall.sent.some(({ type }) => type === "conversation.attention"),
+  );
+}
+
 /** A card can be answered on every device, and closes on all of them with what was decided. */
 export async function proveCardsAnywhere(
   page,
@@ -209,10 +217,7 @@ export async function proveCardsAnywhere(
       await picture([name, "card", what, mode].filter(Boolean).join("-"));
     }
   };
-  await page.waitForFunction(() => window.qaCall.connects.length > 0);
-  await page.waitForFunction(() =>
-    window.qaCall.sent.some(({ type }) => type === "conversation.attention"),
-  );
+  await isConnected(page);
 
   const lamps = cardFrom(elsewhere, purchase());
   await line.show([lamps]);
@@ -341,6 +346,37 @@ export async function proveCardsAnywhere(
   });
   await form.waitFor({ state: "hidden" });
   await says(`Answered ${on}.`);
+}
+
+/** What went wrong with an answer is said once: on its card, or in the app if that has gone. */
+export async function proveRefusedAnswer(page, { theme, picture, name }) {
+  const refusal = "Nothing was done, and the card stays open. Try again in a moment.";
+  const root = page.locator("#action-approval-root");
+  const yes = root.getByRole("button", { name: "Allow once", exact: true });
+  await isConnected(page);
+  await page.evaluate((text) => (window.qaCall.refusesAnswers = text), refusal);
+  await showOwnCard(page, purchase().card);
+  await yes.click();
+  await root.getByRole("alert").getByText(refusal).waitFor();
+  for (const mode of ["light", "dark"]) {
+    await theme(mode);
+    await page.waitForTimeout(500);
+    await picture([name, "card", "refused", mode].filter(Boolean).join("-"));
+  }
+  assert.equal(await page.getByText(refusal).count(), 1, "Only the card says it");
+
+  // The connection goes while the answer is under way, and takes the card with it.
+  await page.evaluate(() => {
+    window.qaCall.slowAnswer = new Promise((resolve) => (window.qaCall.answer = resolve));
+  });
+  await yes.click();
+  await page.waitForFunction(
+    () => window.qaCall.sent.filter(({ type }) => type === "ApprovalRespond").length === 2,
+  );
+  await page.evaluate(() => window.qaCall.drop());
+  await root.waitFor({ state: "hidden" });
+  await page.evaluate(() => window.qaCall.answer());
+  await page.locator("#result, .chat-timeline").getByText(refusal).first().waitFor();
 }
 
 /** A computer leads a notification to its card, and says when the owner turns to something else. */

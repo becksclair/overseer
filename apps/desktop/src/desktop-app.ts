@@ -101,6 +101,7 @@ import {
   mountAnalysisCompanion,
   mountBtwDrawer,
   mountDraftCard,
+  type StillUp,
   mountOwnerCards,
   type OwnCard,
   mountHistoryPanel,
@@ -252,6 +253,7 @@ const denyButton = element<HTMLButtonElement>("#approval-deny");
 async function respondToApproval(
   pending: { approvalId: string; taskId: string },
   decision: "approve" | "deny",
+  stillUp: StillUp,
 ) {
   try {
     await sendCommand(
@@ -260,7 +262,8 @@ async function respondToApproval(
       pending.taskId,
     );
   } catch (error) {
-    showError(error);
+    // The card shows it. The chat does if that has gone meanwhile, as after a reconnect.
+    if (!stillUp()) showError(error);
     throw error;
   }
 }
@@ -354,7 +357,7 @@ const ownerCards = mountOwnerCards(ownerCardsRoot, {
 });
 const draftCardRoot = element<HTMLElement>("#draft-card-root");
 const draftCard = mountDraftCard(draftCardRoot, {
-  async respond(pending, action) {
+  async respond(pending, action, stillUp) {
     try {
       await sendCommand(
         "DraftRespond",
@@ -367,11 +370,11 @@ const draftCard = mountDraftCard(draftCardRoot, {
         pending.taskId,
       );
     } catch (error) {
-      showError(error);
+      if (!stillUp()) showError(error);
       throw error;
     }
   },
-  async edit(pending, change) {
+  async edit(pending, change, stillUp) {
     try {
       await sendCommand(
         "DraftEdit",
@@ -384,7 +387,7 @@ const draftCard = mountDraftCard(draftCardRoot, {
         pending.taskId,
       );
     } catch (error) {
-      showError(error);
+      if (!stillUp()) showError(error);
       throw error;
     }
   },

@@ -1,6 +1,7 @@
 import type { ReminderPause } from "@overseer/protocol";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { type StillUp, createAnsweredCard } from "./answered-card";
 import { Button } from "./button";
 
 type PendingPause = Extract<ReminderPause, { state: "pending" }>;
@@ -166,15 +167,23 @@ export function ReminderPauseCard({
 
 export function mountReminderPauseCard(
   host: HTMLElement,
-  respond: (pause: PendingPause, decision: Decision) => Promise<void>,
+  respond: (pause: PendingPause, decision: Decision, stillUp: StillUp) => Promise<void>,
 ) {
   const root = createRoot(host);
+  const answered = createAnsweredCard();
   let pause: ReminderPause | null = null;
   function show(next: ReminderPause | null) {
     pause = next;
+    answered.show(next?.state === "pending" ? next.approvalId : undefined);
     host.hidden = next === null;
     root.render(
-      next ? <ReminderPauseCard key={next.approvalId} pause={next} respond={respond} /> : null,
+      next ? (
+        <ReminderPauseCard
+          key={next.approvalId}
+          pause={next}
+          respond={(asked, decision) => respond(asked, decision, answered.stillUp())}
+        />
+      ) : null,
     );
   }
   return {

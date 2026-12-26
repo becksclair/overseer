@@ -1,6 +1,7 @@
 import type { ReminderCreateCard as Proposal } from "@overseer/protocol";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { type StillUp, createAnsweredCard } from "./answered-card";
 import { Button } from "./button";
 import { slotInZone } from "./reminder-pause-card";
 
@@ -96,15 +97,23 @@ export function ReminderCreateCard({
 
 export function mountReminderCreateCard(
   host: HTMLElement,
-  respond: (create: PendingCreate, decision: Decision) => Promise<void>,
+  respond: (create: PendingCreate, decision: Decision, stillUp: StillUp) => Promise<void>,
 ) {
   const root = createRoot(host);
+  const answered = createAnsweredCard();
   let create: Proposal | null = null;
   function show(next: Proposal | null) {
     create = next;
+    answered.show(next?.state === "pending" ? next.approvalId : undefined);
     host.hidden = next === null;
     root.render(
-      next ? <ReminderCreateCard key={next.approvalId} create={next} respond={respond} /> : null,
+      next ? (
+        <ReminderCreateCard
+          key={next.approvalId}
+          create={next}
+          respond={(asked, decision) => respond(asked, decision, answered.stillUp())}
+        />
+      ) : null,
     );
   }
   return {
