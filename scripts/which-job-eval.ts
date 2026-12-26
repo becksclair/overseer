@@ -6,7 +6,7 @@
  * Usage: OVERSEER_VOICE_PURPOSE="…" bun scripts/which-job-eval.ts [--group tuning|held] [--verbose]
  *   --own-only     only the turns said while nothing but the call's own work can be meant
  *   --kept         tell the classifier of saved rules too, as on a call of an owner who has some
- *   --corrections  only stops and corrections of a saved rule that are about the same
+ *   --corrections  only stops beside a rule, saved or new, that is about the same
  *   --answers      a file that keeps every answer of the classifier, so that what is asked in the
  *                  same words again costs nothing. For a change to what is made of the answers
  *   --limit 0.25   the most that may be noted for the purpose. Looked at before each request
@@ -27,6 +27,8 @@ import { asRequest, CALLS } from "./screen-look-eval.ts";
 import { meterCalls } from "./voice-spend.ts";
 import {
   KEPT_STOPS,
+  NEW_RULES,
+  REMINDERS_CALLED_OFF,
   type StopTurn,
   STOP_TURNS,
   STOPS_WITH_CORRECTIONS,
@@ -132,7 +134,7 @@ function kindOf({ wants, jobs }: StopTurn, got: string) {
 }
 
 const all = values.corrections
-  ? [...KEPT_STOPS, ...STOPS_WITH_CORRECTIONS]
+  ? [...KEPT_STOPS, ...STOPS_WITH_CORRECTIONS, ...NEW_RULES, ...REMINDERS_CALLED_OFF]
   : values.kept
     ? STOP_TURNS.map(withKept)
     : STOP_TURNS;
@@ -179,11 +181,16 @@ for (const kind of ["plain", "briefed", "Computer Use"]) {
         if (!has.includes("request")) requests.lost += 1;
       }
       if (!values.verbose) return;
-      const sure = [answer, answer?.whichJob, answer?.asksMore, answer?.changesKept].map(
-        (of) => of && `${of.choice} ${of.confidence.toFixed(2)}`,
-      );
+      const sure = [
+        answer,
+        answer?.whichJob,
+        answer?.asksMore,
+        answer?.changesKept,
+        answer?.stops,
+        answer?.calledOff,
+      ].map((of) => of && `${of.choice} ${of.confidence.toFixed(2)}`);
       console.log(
-        `${how.padEnd(8)} ${turn.group} ${kind}: "${turn.said}" [${jobs.map(({ id }) => id).join(", ")}] wants ${turn.wants}, got ${got}; ${intent}, ${sure[0]}, stops ${about?.chance.toFixed(2)}, which ${sure[1]}, more ${sure[2]}, changes what is kept ${sure[3]}, about talk ${about?.isAboutTalk}`,
+        `${how.padEnd(8)} ${turn.group} ${kind}: "${turn.said}" [${jobs.map(({ id }) => id).join(", ")}] wants ${turn.wants}, got ${got}; ${intent}, ${sure[0]}, stops ${about?.chance.toFixed(2)} (${sure[4]}), calls off ${sure[5]}, which ${sure[1]}, more ${sure[2]}, changes what is kept ${sure[3]}, about talk ${about?.isAboutTalk}`,
       );
     }),
   );

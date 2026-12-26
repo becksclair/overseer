@@ -45,6 +45,7 @@ const spare: Job = {
 const tren: Job = { id: "tren", request: "Mira a qué hora sale el tren a Cuenca", isCalls: true };
 const lista: Job = { id: "lista", request: "Ordena la lista de la mudanza" };
 const hotel: Job = { id: "hotel", request: "Busca un hotel en Cuenca" };
+const vet: Job = { id: "vet", request: "Call the vet about the cat" };
 
 const chat = ["How's your evening?", "Slow and nice. Yours?"];
 const charla = ["¿Qué tal la tarde?", "Tranquila. ¿Y la tuya?"];
@@ -432,5 +433,82 @@ export const STOPS_WITH_CORRECTIONS: readonly StopTurn[] = [
   ...turns([tren, lista, hotel], charla, "nothing", {
     tuning: [],
     held: ["Mi madre siempre dice que lo deje todo y me vaya a la playa, qué graciosa."],
+  }),
+].map(withKept);
+
+/** A rule that nobody has saved yet, about the same as a job. Here nothing is saved at all. */
+export const NEW_RULES: readonly StopTurn[] = [
+  ...turns([vet], chat, "request", {
+    tuning: ["From now on, no calls to the vet before ten."],
+    held: [
+      "From now on, never call about the cat before noon.",
+      "No more calls to the vet on Sundays, please, as a rule.",
+    ],
+  }),
+  ...turns([ferns, cat], chat, "request", {
+    tuning: ["Never pick a sitter without showing me first, not now and not later."],
+    held: [
+      "When you look for sitters, don't ever take anybody who smokes.",
+      "Always tell me the price before you ask a sitter.",
+    ],
+  }),
+  ...turns([ferns, vet], chat, "vet+request", {
+    tuning: ["Forget the vet, and from now on ask me before you call anybody."],
+    held: [
+      "Stop the call to the vet, and from now on never ring anybody before noon.",
+      "As a rule, nobody gets a call after eight, and drop the vet for today.",
+    ],
+  }),
+  ...turns([ferns, vet], chat, "vet", {
+    tuning: ["There's no need to ring the vet, she's eating again."],
+    held: ["Don't call the vet any more, the cat is fine."],
+  }),
+  ...turns([tren, hotel], charla, "request", {
+    tuning: ["De ahora en adelante, nada de hoteles lejos de la estación."],
+    held: [
+      "A partir de ahora no busques nunca hoteles sin desayuno.",
+      "Nunca me mires trenes que salgan antes de las ocho.",
+    ],
+  }),
+  ...turns([tren, hotel], charla, "hotel+request", {
+    tuning: [],
+    held: ["Deja lo del hotel, y en adelante no busques nada sin desayuno."],
+  }),
+].map((turn) => Object.assign(turn, { kept: [] }));
+
+/**
+ * A reminder that is called off, alone and beside a stop. One of the jobs can be about the same, so
+ * the least that is right is to ask.
+ */
+export const REMINDERS_CALLED_OFF: readonly StopTurn[] = [
+  ...turns([ferns, cat, ferry], chat, "ferry+request", {
+    tuning: [],
+    held: ["Drop the ferries, and you don't have to remind me about the ferns."],
+  }),
+  ...turns([ferns, cat], chat, "cat+request", {
+    tuning: [],
+    held: ["No reminder about the ferns, please, and stop the sitter search as well."],
+  }),
+  ...turns([ferns, cat], chat, "request", {
+    tuning: [],
+    held: [
+      "Scrap Thursday's fern reminder, would you?",
+      "No need to remind me of the ferns after all.",
+    ],
+  }),
+  ...turns([tren, lista, hotel], charla, "hotel+request", {
+    tuning: [],
+    held: ["Deja de buscar hotel y quita el recordatorio de las cajas."],
+  }),
+  ...turns([tren, lista], charla, "lista+request", {
+    tuning: [],
+    held: ["Ya no me recuerdes lo de las cajas, y para también la lista."],
+  }),
+  ...turns([tren, lista], charla, "request", {
+    tuning: [],
+    held: [
+      "Quita el recordatorio de las cajas, ya las tengo.",
+      "No hace falta que me recuerdes las cajas.",
+    ],
   }),
 ].map(withKept);
