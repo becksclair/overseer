@@ -1564,7 +1564,7 @@ describe("words that are judged again as they hang up", () => {
   /** What goes out for them if the judge's answers come in that order. */
   const judgedTwice = async (
     choice: string,
-    answers: Record<(typeof ORDERS)[number][number], Answers>,
+    inTurn: Record<(typeof ORDERS)[number][number], Answers>,
     order: (typeof ORDERS)[number],
     { atMac = false, ...options }: Parameters<typeof call>[1] & { atMac?: boolean },
   ) => {
@@ -1589,7 +1589,7 @@ describe("words that are judged again as they hang up", () => {
     await Bun.sleep(1_000);
     expect(Object.keys(requests).toSorted()).toEqual(["intent 0", "intent 1", "jobs 0", "jobs 1"]);
     for (const name of order) {
-      requests[name]!(answers[name]);
+      requests[name]!(inTurn[name]);
       await Bun.sleep(100);
     }
     await Bun.sleep(3_000);
