@@ -128,8 +128,11 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     word of it. It chooses only among turns that nobody has read for that part yet, also those from
     before the result came. So each turn is read once, and what they go on to talk about closes
     nothing that nobody has said. If it finds the part told and cannot name a turn, all of these
-    turns stay in doubt. That she said she would do it or look for it does not say that it is done or
-    what came of it. The judge has an answer of its own for that, which closes nothing.
+    turns stay in doubt. Beside that, it is asked plainly whether they still have to hear the part.
+    Both have to say that it is settled: the question for the turn alone sees one in words that only
+    sound alike, and the plain one alone counts turns that were read before. That she said she would
+    do it or look for it does not say that it is done or what came of it. The judge has an answer of
+    its own for that, which closes nothing.
   - A turn that had ended when the result came closes it only if the judge is sure of that. She could
     have told it there from what she knew, but mostly she had promised to look. So neither a doubt
     about such a turn nor a likely "told" that rests on it counts for anything.
@@ -140,6 +143,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     leaves such a doubt and does not close the part. That is kept with the turn, so it holds on a new connection
     too. Less than half a second over hers does not count, since it is a sound of listening or the
     edge of a turn.
+  - A turn that the result surely proves wrong does not close it, and neither do their words after
+    it. Only she can have put it right later. So the correction stays open until she has given it.
   - If she gave only some of a part, that stays known and the judge reads it with later turns. The
     rest is owed like any other. She reads that they may not have heard all of it.
   - Each part has a note of its own, with what was asked for.

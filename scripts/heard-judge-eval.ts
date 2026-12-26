@@ -4,44 +4,42 @@
  * wrongly open can be repeated. Losing is worse, and an unsure judge leaves a result open. It also
  * counts how often she would break a silence that she should not, and the other way round.
  *
- * Try a change on `--group tuning` alone, and ask `--group held` once it is final.
- * Results with the wording of 26 December 2026, one run of each. None was lost:
+ * Try a change on `--group tuning` alone, and ask the others once it is final.
+ * Results with the wording of the evening of 26 December 2026. A second run gives the same:
  *
- *              tuning            held
- *              right   unsure    right   unsure   repeated
- *   awaited    36      0         19      0        0
- *   told       14      7         3       2        3
- *   minor      2       1         0       1        0
+ *                      right   unsure   perhaps repeated   repeated   lost
+ *   tuning  awaited    36      0        0                  0          0
+ *           told       17      4        0                  0          0
+ *           done       2       1        0                  0          0
+ *   held    awaited    19      0        0                  0          0
+ *           told       2       5        1                  0          0
+ *           done       1       0        0                  0          0
+ *   unseen  told       0       0        0                  2          0
+ *   later   awaited    4       0        0                  0          0
+ *           told       3       3        0                  0          0
+ *   added   awaited    41      3        0                  0          1
+ *           told       15      14       0                  0          0
+ *           done       2       4        0                  0          1
+ *           minor      1       1        0                  0          2
+ *   passed  awaited    4       0        0                  0          0
+ *           told       4       0        1                  0          0
+ *           minor      1       0        0                  0          0
  *
- * The tuning part was asked again when the judge began to read 2,000 characters of a result. The
- * held part was asked with 750, which shortened its two long results.
+ * One more of `added` that was done was read as awaited. Of the four lost, three are nothing that
+ * they would miss: a greeting, an offer to do more, and a reminder that she had confirmed in
+ * passing. The fourth is a lone "Yes.", which comes to exactly the threshold.
  *
- * Two of the three repeated ones were told before the moment begins, and the owner only refers to
- * them. The same goes for the `unseen` ones, which are both wrong. On a call the judge has read the
- * turn in which she told it by then, and goes on asking only about what is still open. The third is a
- * password that the judge knows only by its request. It saw that none of the five hidden results that
- * were still open was told, but was sure of only two of the four that were.
+ * Of the silences and replies she would have disturbed 0 of 12 in `tuning`, 2 of 9 in `held` and 2
+ * of 5 in `added` that she should not have, and kept 2 of 40, 0 of 18 and 0 of 12 that were free.
+ * All 6 results that prove her wrong were found with the right turn, and none of the 80 others.
  *
- * Of the silences, she would have broken none of 12 and then 1 of 9 that she should not have, and
- * kept 1 of 40 and then 0 of 18 that she could have broken.
+ * Before, the judge was asked for the turn alone, and the rules stood after the call. That gave the
+ * turns up to 0.79 in what she had not told at all: 41 of the 108 awaited ones were unsure and 3
+ * lost, and she would have disturbed 8 times. Without the question for the turn it closed three
+ * answers step by step on a recorded call, as the talk went on.
  *
- * The `later` part was asked when she had been told that they had not heard a result which she had
- * told in full. The judge had read her words each time, with 0.78, 0.78, 0.69 and 0.39 for closed
- * as the talk went on. A result that was more likely told than not on one reading is no longer
- * called unheard on a later one, and what is unclear is not told to her as a fact. One run:
- *
- *                      closed          right   unsure   perhaps repeated   lost
- *   told (6)           0.43 to 0.88    2       2        2                  0
- *   not all told (4)   0.11 to 0.38    4       0        -                  0
- *
- * One of the two is the last of four readings of the same words, at 0.50. The first had 0.77, so on
- * a call nothing is said of it. The other is a result that only told her where the answer was.
- *
- * All of this was asked when the judge read every turn again at each reading, and said for each
- * result whether it was closed. Now it names the turn that settles one, and reads each turn once for
- * it (`newTurns`). What is `done` was `minor` then. Nothing has been asked since, and nothing at all of
- * the `added` and the `passed` part. The `added` part also counts how often a result was found to prove
- * her wrong. In doubt it is not, so what counts there is UNFOUNDED.
+ * In the `unseen` ones she told it before the moment begins. On a call the judge has read that turn
+ * by then, and goes on asking only about what is still open.
  *
  * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed] [--limit 0.01] [--price]
  *

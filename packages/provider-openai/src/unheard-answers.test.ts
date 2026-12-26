@@ -2723,6 +2723,22 @@ describe("a result that proves her wrong", () => {
     expect(c.contents("commentary").slice(length)).toEqual([expect.stringContaining(TULIPS)]);
   });
 
+  test("is told though the judge is as sure that these words were it", async () => {
+    const verdicts = judge(({ questions }) =>
+      Response.json({
+        answers: questions.map(({ name }: { name: string }) => {
+          if (name.startsWith("missed")) return likely({ missed: 0.9 });
+          return likely(name.startsWith("heard") ? { closed: 0.95 } : { turn_2: 0.95 });
+        }),
+      }),
+    );
+    const c = await corrected({ judgeHeard: verdicts });
+    c.owner(6_000, 7_000, "Sold out, I see.");
+    await turnEnds();
+    expect(quotes(c)).toHaveLength(1);
+    expect(c.notes()).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
+  });
+
   test("is no longer in doubt for what an earlier reading made of her wrong words", async () => {
     const readings = ["unclear", "likely_told", "awaited"];
     const c = await corrected({
@@ -4672,9 +4688,10 @@ const likely = (probabilities: Record<string, number>) => ({
     probability,
   })),
 });
-/** Its two answers about one result: whether the first turn settled it, and whether they miss it. */
+/** Its answers about one result: whether the first turn settled it, whether any did, and whether they miss it. */
 const answers = (settled: number, missed: number) => [
   likely({ turn_1: settled, none: 1 - settled }),
+  likely({ closed: settled, open: 1 - settled }),
   likely({ missed }),
 ];
 
@@ -4695,8 +4712,8 @@ test("the judge is asked once about all results, and one it is unsure of stays o
     dialogue: [{ role: "assistant", text: "The tulips are four euros." }],
   });
   expect(verdicts).toEqual(["told", "awaited", "likely_told", "minor"]);
-  expect(body.questions).toHaveLength(8);
-  expect(body.input.at(-2).content).toContain(`{"result":2,"text":"${ROSES}"}`);
+  expect(body.questions).toHaveLength(12);
+  expect(body.input.at(-1).content).toContain(`{"result":2,"text":"${ROSES}"}`);
 });
 
 test("what she had told before it came stays open if the connection ends before she has read it", () => {
@@ -4779,8 +4796,18 @@ for (const [kept, asks, mayBegin] of [
       return Response.json({ answers: [...answers(0.1, 0.9), ...held] });
     })({ ...asked(TULIPS), isSilent: true });
     expect(judged).toMatchObject({ verdicts: ["awaited"], doubtful: [[]], mayBegin });
-    expect(body.questions).toHaveLength(4);
+    expect(body.questions).toHaveLength(5);
   });
+
+test("she may break a silence after their words, which leave them nothing to answer", async () => {
+  let names: string[] = [];
+  const { mayBegin } = await judge((body) => {
+    names = body.questions.map(({ name }: { name: string }) => name);
+    return Response.json({ answers: [...answers(0.1, 0.9), likely({ kept: 0.1 })] });
+  })({ ...asked(TULIPS), dialogue: [{ role: "user", text: "Nice, isn't it?" }], isSilent: true });
+  expect(mayBegin).toBe(true);
+  expect(names).not.toContain("asked");
+});
 
 describe("which turn settles a result", () => {
   const dialogue: Asked["dialogue"] = [
@@ -4892,6 +4919,46 @@ describe("which turn settles a result", () => {
     });
   });
 
+  test.each([
+    ["is told if both say so", { turn_3: 0.7, none: 0.3 }, 0.9, "told", 2],
+    [
+      "is open if she has not said it, whatever turn sounds like it",
+      { turn_3: 0.9 },
+      0.1,
+      "awaited",
+      undefined,
+    ],
+    // It can have been told in one that was read before, and then the judge was not sure of it.
+    [
+      "is open if none of the new turns says it",
+      { turn_3: 0.1, none: 0.9 },
+      0.9,
+      "awaited",
+      undefined,
+    ],
+    ["is in doubt between the two", { turn_3: 0.9 }, 0.6, "likely_told", 2],
+  ] as const)("and it %s", async (_, result_1, closed, stands, turn) => {
+    const { verdicts, settledIn, readings } = await settled({ result_1, heard_1: { closed } });
+    expect(verdicts).toEqual([stands, "awaited"]);
+    expect(settledIn).toEqual([turn, undefined]);
+    expect(readings![0]!.closed).toBeCloseTo(Math.min(closed, stands === "awaited" ? 0.1 : 1));
+  });
+
+  describe("is none that the result proves wrong", () => {
+    const wrong = { corrects_1: { turn_2: 0.95 } };
+    const input = { unread: [[1, 2, 3], []], compare: [[1, 3], []] };
+
+    test.each([
+      ["", { turn_2: 0.95 }, "likely_told"],
+      ["nor their words on it", { turn_3: 0.95 }, "likely_told"],
+      ["but can be a later one of hers", { turn_4: 0.95 }, "told"],
+    ])("%s", async (_, result_1, stands) => {
+      const { verdicts, corrects } = await settled({ ...wrong, result_1 }, input);
+      expect(verdicts[0]).toBe(stands as HeardVerdict);
+      expect(corrects?.[0]).toBe(1);
+    });
+  });
+
   describe("and what they asked her has questions of its own", () => {
     const results = [{ text: "What would you try?", askedByUser: true as const }, { text: ROSES }];
     const input = { results, unread: [[3], [3]] };
@@ -4995,7 +5062,7 @@ describe("whether a result proves her wrong", () => {
         { value: "turn_3", probability: second },
       ];
       const found = { choice: "turn_1", confidence: 0.1, probabilities };
-      const replies = body.questions.length > 2 ? [found] : [];
+      const replies = body.questions.length > 3 ? [found] : [];
       return Response.json({ answers: [...answers(0.1, 0.9), ...replies] });
     })({ ...asked(TULIPS), dialogue, compare: [[0, 2]], ...input });
     return judged.then((result) => ({ ...result, questions }));
@@ -5005,9 +5072,9 @@ describe("whether a result proves her wrong", () => {
     const { corrects, readings, questions } = await compared(0.3, 0.6);
     expect(corrects).toEqual([2]);
     expect(readings).toMatchObject([{ closed: 0.1, missed: 0.9, corrects: expect.closeTo(0.9) }]);
-    expect(questions).toHaveLength(3);
-    expect(JSON.stringify(questions[2])).toContain("The tulips are sold out.");
-    expect(JSON.stringify(questions[2])).not.toContain("And the roses?");
+    expect(questions).toHaveLength(4);
+    expect(JSON.stringify(questions[3])).toContain("The tulips are sold out.");
+    expect(JSON.stringify(questions[3])).not.toContain("And the roses?");
   });
 
   test("stays unsaid if the judge is unsure of it", async () => {
@@ -5022,7 +5089,7 @@ describe("whether a result proves her wrong", () => {
   ])("is not asked if it is to be compared %s", async (_, compare) => {
     const { corrects, mayCorrect, questions } = await compared(1, 0, { compare });
     expect([corrects?.[0], mayCorrect?.[0]]).toEqual([undefined, undefined]);
-    expect(questions).toHaveLength(2);
+    expect(questions).toHaveLength(3);
   });
 
   test("stays unsaid if the judge left it out, and the rest counts", async () => {
@@ -5048,7 +5115,7 @@ test.each([
   })({ ...asked(TULIPS), isReplyDue: true });
   expect(judged).toMatchObject({ mayAdd, mayBegin: false });
   // What she had asked them does not matter, because they have replied to it.
-  expect(names).toHaveLength(3);
+  expect(names).toHaveLength(4);
 });
 
 test.each([
@@ -5075,7 +5142,9 @@ describe("thanks and a goodbye", () => {
   ];
   /** How likely each of these turns is said to settle it, as they finish the second. */
   const settles = (of: Record<string, number>, kept: Record<string, number>, isFresh = false) =>
-    judge(() => Response.json({ answers: [likely(of), likely({ missed: 0.93 }), likely(kept)] }))({
+    judge(() =>
+      Response.json({ answers: [likely(of), likely({}), likely({ missed: 0.93 }), likely(kept)] }),
+    )({
       ...asked(TULIPS),
       results: [{ text: TULIPS, ...(isFresh && { cameAfterHerLastWords: true }) }],
       dialogue,
