@@ -7841,9 +7841,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         };
         switch (tool) {
           case "open_link":
-          case PUBLIC_WEB_FETCH_TOOL_NAME:
-            // As it will be opened, which can differ from how it was written.
-            return aboutCall(["url"], { Address: URL.parse(String(url))?.href ?? url });
+          case PUBLIC_WEB_FETCH_TOOL_NAME: {
+            const written = aboutCall(["url"], { Address: url });
+            // As it will be opened, which can differ from how it was written. That form can also
+            // spell a secret so that nothing recognizes it, so an address with one stays as it was.
+            const opened = URL.parse(String(url))?.href;
+            return written?.details.length === 1 && opened
+              ? aboutCall(["url"], { Address: opened })
+              : written;
+          }
           case "run_android_intent": {
             const found = foundIntents.get(String(candidateId));
             const { names, lines } = inWords({
@@ -7946,8 +7952,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const runs = () => (isCurrentRun() && sameOwner()) || outlivesCall(name);
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
-          const isOffered = name === PUBLIC_WEB_FETCH_TOOL_NAME && ownerWeb?.isOffered?.(args);
-          const rule = progress?.().isOwnerSilent && !isOffered ? ruleOf(name) : "free";
+          const isSilent = progress?.().isOwnerSilent;
+          const needsNoCard =
+            isSilent &&
+            name === PUBLIC_WEB_FETCH_TOOL_NAME &&
+            (await ownerWeb?.needsNoCard?.(args));
+          const rule = isSilent && !needsNoCard ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
           // A change that is refused in any case is not worth a question.
