@@ -3,6 +3,7 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { lstat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { holdBackIfStopped } from "./portable-mcp-call.ts";
 import type { PortableMcpServerId, PortableMcpTarget } from "./portable-mcp-target.ts";
 
 const endpoint = new URL("https://camera.heliasar.com/mcp");
@@ -70,6 +71,7 @@ export function preferLocalCamKontrol(
     // The SDK also uses this fetch for OAuth discovery and token refresh.
     if (String(resource) !== endpoint.href) return remote(resource, init);
     const socket = typeof route === "string" ? undefined : await privateSocket(root, uid);
+    holdBackIfStopped(init);
     if (route === "remote") return remote(resource, init);
     if (
       route === "closed" ||
