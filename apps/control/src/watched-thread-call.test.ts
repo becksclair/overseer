@@ -20,6 +20,8 @@ type Look = {
   moved?: boolean;
   archived?: boolean;
   deleted?: boolean;
+  /** T3 Code takes this long to show the question about the colour. */
+  colour?: Promise<void>;
 };
 
 type Conversation = Awaited<ReturnType<typeof conversation>>;
@@ -63,7 +65,10 @@ async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, sh
           };
         },
         listPendingQuestions: async () => ({ requestIds: look.questions ?? [] }),
-        readPendingQuestion: async (_, id) => ({ questions: [{ question: `Which ${id}?` }] }),
+        readPendingQuestion: async (_, id) => {
+          if (id === "colour") await look.colour;
+          return { questions: [{ question: `Which ${id}?` }] };
+        },
       },
     }),
   );
@@ -259,6 +264,47 @@ test("news that comes while a call is still coming up is in the inbox at once", 
   expect(await call.heard()).toEqual([]);
 });
 
+test.each(["comes up", "wakes up"])(
+  "what a call missed that %s during the same look is in the inbox at once",
+  async (how) => {
+    await using call = await watchedCall();
+    let answered = async () => call.setStandby(false);
+    if (how === "comes up") {
+      await call.hangUp();
+      answered = call.dial();
+    } else call.setStandby(true);
+    const colour = Promise.withResolvers<void>();
+    const questions = ["branch", "colour"];
+    await call.shows({ questions, colour: colour.promise });
+    await answered();
+    colour.resolve();
+    await call.shows({ questions }, { talking: true });
+    const missed = [
+      ["needs_decision", "unread", "is waiting on your answer in T3 Code: Which branch?"],
+    ];
+    expect(call.inbox()).toEqual(missed);
+    expect(await call.heard()).toEqual(["Which colour"]);
+    await call.hangUp();
+    expect(call.inbox()).toEqual(missed);
+  },
+);
+
+test("what waits for a pause is still told on the call after it was connected anew", async () => {
+  await using call = await watchedCall();
+  const colour = Promise.withResolvers<void>();
+  const questions = ["branch", "colour"];
+  // The look lasts until it is connected again, so none falls between the two connections.
+  await call.shows({ questions, colour: colour.promise }, { talking: true });
+  await call.timers.through(call.call("DELETE", { reason: "media-recovery" }));
+  expect((await call.timers.through(call.call("POST"))).ok).toBe(true);
+  colour.resolve();
+  await call.shows({ questions }, { talking: true });
+  expect(call.inbox()).toEqual([]);
+  expect(await call.heard()).toEqual(["Which branch", "Which colour"]);
+  await call.hangUp();
+  expect(call.inbox()).toEqual([]);
+});
+
 test("a call with a public persona hears nothing of it", async () => {
   await using call = await watchedCall();
   call.ledger.database.run("UPDATE session_persona_snapshots SET persona_id = 'kate-public'");
@@ -332,7 +378,7 @@ test("a request that an admin client reports is in the inbox, however many badge
     ledger,
     rules,
     openRequests: () => [],
-    isOwnerOnCall: () => false,
+    isOnCall: () => false,
     onSaved: (_, key) => saved.push(key),
   });
   news.update();

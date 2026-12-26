@@ -222,12 +222,21 @@ export class T3ThreadWatcher {
       // One that is there has just told its end. The next run can start before it would look again.
       if (existing) {
         this.over.add(existing);
-        this.settle(existing);
+        try {
+          this.settle(existing);
+        } catch (error) {
+          // The next look ends it.
+          this.onError?.(error);
+        }
       }
       return { seen, requests };
     }
 
-    if (existing) return { watch: this.watch(id, undefined, entry), seen, requests };
+    if (existing) {
+      // An end that still waits to be told would end the watch that is wanted again now.
+      this.over.delete(existing);
+      return { watch: this.watch(id, undefined, entry), seen, requests };
+    }
     const pending = probe.pending.get(entry);
     if (pending) this.pending.set(entry, pending);
     const state = this.stateOf(entry);

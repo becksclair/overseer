@@ -26,15 +26,16 @@ type T3WatchNewsOptions = {
   rules: Pick<WatchRulesBroker, "unheardOfThreads" | "acknowledgeUnread">;
   /** The events that told of the requests that are still open in T3. */
   openRequests: () => string[];
-  /** Whether the owner is on a call that is told of news. */
-  isOwnerOnCall: () => boolean;
+  /** Whether a call that the owner is on was given this event, and can still tell them. */
+  isOnCall: (eventId: string) => boolean;
   /** Decides which devices a saved update alerts. */
   onSaved: (sessionId: string, dedupeKey: string) => void;
 };
 
 /**
  * Puts what a watched T3 thread had to tell into the owner's inbox, from where it alerts their
- * devices, unless they heard it on a call. Until a call is over, it can still be told there.
+ * devices, unless they heard it on a call. Until a call that was given it is over, it can still be
+ * told there.
  */
 export class T3WatchNews {
   /** The items that ask for something in T3, by their keys. */
@@ -54,14 +55,13 @@ export class T3WatchNews {
 
   /** Called after each look at the watched threads. */
   update(): void {
-    const { ledger, rules, isOwnerOnCall } = this.options;
+    const { ledger, rules, isOnCall } = this.options;
     const open = new Set(this.options.openRequests().map(keyOf));
     for (const [key, itemId] of this.#asking) {
       if (open.has(key)) continue;
       ledger.phoneErrands.markInboxItemReviewed(itemId, "acted");
       this.#asking.delete(key);
     }
-    if (isOwnerOnCall()) return;
     const sessionId = newestOwnerSession(ledger.database);
     if (!sessionId) return;
     const subjects = new Set<string>();
@@ -74,6 +74,7 @@ export class T3WatchNews {
         ? open.has(keyOf(event.eventId)) || !isFromWatch(event)
         : !event.subjectId || !subjects.has(event.subjectId);
       if (!isRequest && event.subjectId) subjects.add(event.subjectId);
+      if (isNews && isOnCall(event.eventId)) continue;
       if (isNews) this.#save(sessionId, event, isRequest);
       rules.acknowledgeUnread(event.eventId);
     }
