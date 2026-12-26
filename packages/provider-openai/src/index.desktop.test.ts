@@ -934,8 +934,7 @@ const answeredWith = (answers: Record<string, string>, confidence = 0.6) =>
     }) as unknown as typeof fetch,
   });
 
-// Skipped while `ASKS_PUTS_RIGHT` is off: the question takes talk for a correction.
-test.skip("a rule put right while the Mac is at work goes to the work, and the Mac goes on", async () => {
+test("a rule put right while the Mac is at work goes to the work, and the Mac goes on", async () => {
   const f = await fixture();
   f.state.intent = "desktop";
   f.speak("Open the photo of the harbour", "photo");

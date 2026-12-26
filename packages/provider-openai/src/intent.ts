@@ -616,12 +616,12 @@ const CHANGES_KEPT_MIN_CONFIDENCE = 0.3;
 const PUTS_RIGHT: Question = {
   name: "puts_right",
   instructions:
-    "Does the user's last turn put right or change something that they told the assistant before, and what is it?",
+    "What the user told the assistant before: does their last turn put any of it right or change it, or does all of it still hold?",
   choices: [
     {
       value: "arrangement",
       description:
-        "How the assistant is to do a kind of thing for them, or what it keeps for them: whom to ask, what to book, how to write or count something, when to remind them. In any words, also with a reason, a joke or what somebody else says about it, and also if they only name what is right instead",
+        "How the assistant is to do a kind of thing for them, or what it keeps for them: whom to ask, what to book, how to write or count something, when to remind them. From now on it no longer holds as it was, in any words, also with a reason, a joke or what somebody else says about it, and also if they only name what is right instead",
     },
     {
       value: "computer",
@@ -631,22 +631,17 @@ const PUTS_RIGHT: Question = {
     {
       value: "nothing",
       description:
-        "Neither. A remark, a story, a question, a request of its own, or words for somebody else",
+        "All of it still holds. The same said once more, agreement with it, praise for it or for how well it goes, a memory, a joke or an opinion about it, what other people do or like, a job of the assistant that is stopped or no longer needed, whatever the reason, a question, a request of its own, or words for somebody else",
     },
   ],
 };
 /**
  * A turn about the screen stays out of the conversation, so an unsure verdict counts only once the
  * words are known not to be about it. While she works on the Mac that is not asked, and in the count
- * the lowest such correction has 0.72.
+ * the lowest correction that is found by this alone has 0.69.
  */
 const PUTS_RIGHT_MIN_CONFIDENCE = { offScreen: 0.25, unasked: 0.6 };
 const OFF_SCREEN_MIN_CONFIDENCE = 0.5;
-/**
- * Off for now. The question takes talk that agrees with what is kept, or praises it, for a
- * correction, and no threshold tells the two apart. That talk then went to the work.
- */
-const ASKS_PUTS_RIGHT: boolean = false;
 
 /**
  * Asked beside the intent while the call holds today's plans. "Can you check whether..." reads as
@@ -1250,7 +1245,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       });
     // A look would take the place of Mac work that is running, so there it stays one more choice.
     const askScreen = allowVisual && !cameraOn && !desktopActive;
-    const asksPutsRight = ASKS_PUTS_RIGHT && !!kept?.length && desktopMode === "on";
+    const asksPutsRight = !!kept?.length && desktopMode === "on";
     const ordinaryContext =
       desktopMode === "read" &&
       !desktopActive &&
