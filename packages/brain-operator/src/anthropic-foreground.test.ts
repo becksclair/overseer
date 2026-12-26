@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import {
-  type OperatorAction,
   operatorModelSelectionSchema,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
@@ -25,6 +25,15 @@ const selection = (model = "claude-sonnet-5-6", effort = "high") => ({
   instanceId: "anthropic",
   model,
   options: [{ id: "reasoningEffort", value: effort }],
+});
+
+/** An attachment as the daemon hands one over, with its text or picture. */
+const attached = (filename: string, mime: string, content: string) => ({
+  filename,
+  mime,
+  sizeBytes: Buffer.byteLength(content),
+  dataBase64: Buffer.from(content).toString("base64"),
+  sha256: createHash("sha256").update(content).digest("hex"),
 });
 
 const BODY = {
@@ -162,7 +171,7 @@ test("a Claude Brain is told what it did before a cut, ahead of what it said abo
   ]);
 });
 
-test("a Claude Brain can pass an upload on, and is told that it cannot open one", async () => {
+test("a Claude Brain opens an upload, and has no other tool once it has", async () => {
   const history: unknown[] = [];
   const { fixture, manager } = await setup({
     transcripts: { load: () => [], commit: (_id, record) => void history.push(record) },
@@ -179,16 +188,16 @@ test("a Claude Brain can pass an upload on, and is told that it cannot open one"
         files: [{ reference: "upload:1", filename: "a.txt", mime: "text/plain", sizeBytes: 1 }],
         open: async () => {
           calls.push("opened");
-          return [];
+          return [attached("a.txt", "text/plain", "Twelve")];
         },
       },
     },
   );
   expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
-  expect(calls).toEqual([]);
+  expect(calls).toEqual(["opened"]);
   expect(JSON.stringify(history)).toContain("upload:1");
-  expect(JSON.stringify(history)).toContain("Only a Fireworks Brain model can look inside files");
-  expect(fixture.requests.at(-1)?.fields).toContain("tools");
+  expect(JSON.stringify(fixture.requests.at(-1)?.lastUserContent)).toContain("Twelve");
+  expect(fixture.requests.at(-1)?.fields).not.toContain("tools");
 });
 
 test("an answer from another model fails before any of it is delivered", async () => {
@@ -406,17 +415,28 @@ test("the route refuses other models, efforts, fields and beta features", async 
   expect(requestedModel(BODY, "claude-opus-5-6")).toBeUndefined();
 });
 
-test("an attachment is refused with the reason: only Fireworks models take them", async () => {
+test("a Claude Brain is given the owner's files", async () => {
   const { fixture, manager } = await setup();
   const operator = await manager.create("voice", 1, selection());
-  const answer = await operator.dispatch({
+  const picture = attached("b.png", "image/png", "not really a picture");
+  const events = (await operator.events())[Symbol.asyncIterator]();
+  await operator.dispatch({
     kind: "prompt",
     text: "Look",
     commandId: "c1",
-    attachments: [{ name: "a.txt", mediaType: "text/plain", data: "aGk=" }],
-  } as unknown as OperatorAction);
-  expect(answer).toMatchObject({ kind: "rejected", reason: expect.stringContaining("Fireworks") });
-  expect(fixture.requests).toHaveLength(0);
+    attachments: [attached("a.txt", "text/plain", "hi"), picture],
+  });
+  expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+  const sent = fixture.requests.at(-1)?.lastUserContent;
+  expect(sent).toContainEqual(
+    expect.objectContaining({ type: "text", text: expect.stringContaining('"hi"') }),
+  );
+  expect(sent).toContainEqual(
+    expect.objectContaining({
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: picture.dataBase64 },
+    }),
+  );
 });
 
 test("an ambient Anthropic setting stops a Claude Brain before it sends", async () => {

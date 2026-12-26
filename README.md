@@ -339,7 +339,7 @@ That model is the default. **Settings → Brain model** offers it with every oth
 
 [GLM 5.3 Flash](https://app.fireworks.ai/models/fireworks/glm-5p3-flash) uses the same Fireworks key and has the same three speeds. Output costs $1.25, $0.625 or $0.50 per million tokens. Ultrafast is a preview price. Cached input costs ten times as much as on DeepSeek. GLM always thinks, so its efforts are low, high and max, with high as the default. On lookups, low can answer before it opens the page with the details. Computer Use has not been tested with GLM.
 
-GPT-6.1 Terra runs on the Codex plan and needs `OVERSEER_BRAIN_CREDENTIALS`. Terra and the Claude models cannot control the Mac or read attachments.
+GPT-6.1 Terra runs on the Codex plan and needs `OVERSEER_BRAIN_CREDENTIALS`. Terra cannot control the Mac or read attachments. The Claude models cannot control the Mac.
 
 The first Brain task in a session generation pins its router. Existing bound threads keep that router across restarts. A new session or an unused generation picks up the new setting on its first task. Reset starts an empty generation. To switch new work back to 1017, keep the newer app, set `accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast` and restart. An unavailable router fails without trying another checkpoint. Scheduled learning and T3 coding keep their separate models.
 
@@ -359,7 +359,7 @@ OVERSEER_ANTHROPIC_CREDENTIALS=/absolute/path/to/anthropic-credentials.json
 Use `claude-opus-5-6` for Opus. The key file is the one described [under quietPrep](#on-anthropic), and the same ambient settings stop startup. Everything above about pinning applies: a bound thread keeps its model, and a new session or unused generation uses the new one. Keep `OVERSEER_FIREWORKS_KEY_FILE` set so earlier Fireworks sessions and the camera keep working.
 
 - **Effort** is `low`, `medium`, `high` (the default), `xhigh` or `max`. Claude's thinking cannot be turned off, and an answer with its thinking can use up to 32,000 output tokens.
-- **No Mac windows, Computer Use or file attachments.** While a Claude model is selected, Mac windows and Computer Use are off for every session, including earlier ones still on Fireworks. A Claude session cannot look inside attachments, but can hand one to a plugin worker to pass on.
+- **No Mac windows or Computer Use.** While a Claude model is selected, Mac windows and Computer Use are off for every session, including earlier ones still on Fireworks. Text files, PDFs and images you attach are read as they are with Fireworks.
 - **Pinned request.** Anthropic receives the Brain conversation, tool definitions and results. Requests go only to `https://api.anthropic.com`, use prompt caching and name no fallback model. An answer served by any other model fails before delivery. A request refused as overloaded (HTTP 503 or 529) is sent up to two more times within about a second; other errors are not resent.
 - **Retention.** Claude Opus 5.6 needs an Anthropic organization with 30-day data retention.
 

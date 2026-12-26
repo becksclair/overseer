@@ -521,7 +521,7 @@ export function brainChoice({ provider, model }: BrainModel): BrainChoice {
   const limits = "No Mac control or attachments.";
   const note =
     provider === ANTHROPIC_PROVIDER
-      ? `Experimental, billed to your Anthropic key. ${limits}`
+      ? "Experimental, billed to your Anthropic key. No Mac control."
       : provider === BRAIN_PROVIDER
         ? limits
         : model === FIREWORKS_GLM_MODEL

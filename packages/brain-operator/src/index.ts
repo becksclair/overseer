@@ -1744,7 +1744,6 @@ class BrainOperator implements OperatorContract {
             );
             if (
               asked?.role !== "user" ||
-              !deps.computerRoute ||
               estimateMessagesTokens(context.messages) + tokens > available
             ) {
               throw new Error(ATTACHMENT_OVERFLOW);
@@ -1765,21 +1764,24 @@ class BrainOperator implements OperatorContract {
               },
               {
                 ...streamOptions,
-                fetch: deps.computerRoute.fetchFor({
-                  image: images.length > 0,
-                  admit: () => !options?.signal?.aborted,
-                  validate(body) {
-                    const messages = body.messages as { role: string; content: unknown }[];
-                    const owner = messages.findLast(({ role }) => role === "user");
-                    const sent = Array.isArray(owner?.content)
-                      ? owner.content.filter((part) => part.type === "image_url")
-                      : [];
-                    if (
-                      sent.length !== images.length ||
-                      sent.some((part, i) => part.image_url?.url !== images[i])
-                    )
-                      throw new Error("Unexpected attachment image");
-                  },
+                // The Fireworks route checks each image on the request itself.
+                ...(deps.computerRoute && {
+                  fetch: deps.computerRoute.fetchFor({
+                    image: images.length > 0,
+                    admit: () => !options?.signal?.aborted,
+                    validate(body) {
+                      const messages = body.messages as { role: string; content: unknown }[];
+                      const owner = messages.findLast(({ role }) => role === "user");
+                      const sent = Array.isArray(owner?.content)
+                        ? owner.content.filter((part) => part.type === "image_url")
+                        : [];
+                      if (
+                        sent.length !== images.length ||
+                        sent.some((part, i) => part.image_url?.url !== images[i])
+                      )
+                        throw new Error("Unexpected attachment image");
+                    },
+                  }),
                 }),
               },
             );
@@ -2129,11 +2131,11 @@ class BrainOperator implements OperatorContract {
         }
         let attachments: Batch["attachments"];
         if (action.attachments?.length) {
-          if (!this.#deps.computerRoute) {
+          if (!this.#takesFiles) {
             return {
               kind: "rejected",
               commandId,
-              reason: "Attachments need a Fireworks Brain model.",
+              reason: "Attachments need a Fireworks or Claude Brain model.",
             };
           }
           if (
@@ -2426,8 +2428,10 @@ class BrainOperator implements OperatorContract {
       },
       invoke: async (name, args, call) => {
         if (name !== openAttachmentsTool.name) return binding.invoke(name, args, call);
-        if (!this.#deps.computerRoute)
-          return denied("Only a Fireworks Brain model can look inside files. Nothing was opened.");
+        if (!this.#takesFiles)
+          return denied(
+            "Only a Fireworks or Claude Brain model can look inside files. Nothing was opened.",
+          );
         const closed = uploads.files.some(({ mime }) => isRecording(mime));
         try {
           const readable = (await uploads.open()).filter(({ mime }) => !isRecording(mime));
@@ -3256,6 +3260,15 @@ class BrainOperator implements OperatorContract {
     } catch (error) {
       return { error };
     }
+  }
+
+  get #isClaude(): boolean {
+    return this.#deps.model.provider === ANTHROPIC_PROVIDER;
+  }
+
+  /** Whether this thread's model can be given the owner's files. */
+  get #takesFiles(): boolean {
+    return !!this.#deps.computerRoute || this.#isClaude;
   }
 
   /** Whether this thread can open a result of its own again by its pointer. */
