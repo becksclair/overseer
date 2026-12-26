@@ -656,6 +656,21 @@ describe("a result that answers several requests", () => {
     expect(known).toEqual([["unclear", "noted"]]);
   });
 
+  test("was brought up only once that is so of all that is open", () => {
+    const answers = new UnheardAnswers();
+    const states: (readonly HeardState[])[] = [];
+    answers.sent("append", { about: ALL, sources: [], onHeard: (known) => states.push(known) });
+    const [plants, ...rests] = answers.awaited();
+    answers.settle(plants!);
+    for (const part of rests) {
+      expect(states.at(-1)).not.toContain("raised");
+      part.isRaised = true;
+      answers.leansTold(part);
+      answers.report();
+    }
+    expect(states.at(-1)).toEqual(["likely", "unclear", "raised"]);
+  });
+
   test("stands on a new connection as it did when that began", () => {
     const old = new UnheardAnswers();
     const states: (readonly HeardState[])[] = [];
@@ -3275,6 +3290,31 @@ describe("as they are leaving", () => {
     expect(maybe(c)).toEqual([]);
   });
 
+  test("one that was brought up before the process restarted is not either", async () => {
+    let now: HeardVerdict = "awaited";
+    const learned: string[] = [];
+    const c = await call(() => now);
+    await c.result(TULIPS, 1_000, { onHeard: (states) => void learned.push(states.join()) });
+    await longSilence();
+    expect(c.cues()).toHaveLength(1);
+    now = "likely_told";
+    c.she(20_000, 21_000, "Oh, and about the tulips.");
+    await turnEnds();
+    c.owner(25_000, 26_000, "I see.");
+    await turnEnds();
+    expect(learned.at(-1)).toBe("likely,unclear,raised");
+
+    for (const [states, times] of [
+      [["likely", "unclear", "raised"], 0],
+      [["likely", "unclear"], 1],
+    ] as const) {
+      const next = await call(() => "likely_told", { ...storedAnswer(states), isLeaving });
+      next.she(100, 900, "Here I am again.");
+      await exchange(next, 2, BYE);
+      expect(maybe(next)).toHaveLength(times);
+    }
+  });
+
   test("the cue is what is surely open, and the rest comes ahead of it", async () => {
     const c = await call((text) => (text === ROSES ? "likely_told" : "awaited"), { isLeaving });
     for (const result of [TULIPS, ROSES]) await c.result(result, 1_000);
@@ -3373,6 +3413,31 @@ describe("as they are leaving", () => {
     expect(counts(c)).toEqual([2, 0, 0]);
     // Their words come after their voice.
     c.owner(12_300, 13_000, " Oh wait, one more thing.");
+    await turnEnds();
+    expect(counts(c)).toEqual([2, 0, 1]);
+  });
+
+  test("she has it once their voice has stopped, if the judge was faster", async () => {
+    const c = await passedOverTwice(() => "awaited", { isLeaving });
+    c.push("session.input_audio.speech_started");
+    c.owner(10_000, 11_000, BYE);
+    // Their words are there and read, and their voice is still heard.
+    await Bun.sleep(1_100);
+    expect(c.asked.at(-1)).toMatchObject({ isReplyDue: true });
+    expect(counts(c)).toEqual([2, 0, 0]);
+    c.push("session.input_audio.speech_stopped");
+    expect(counts(c)).toEqual([2, 0, 1]);
+    await turnEnds();
+    expect(counts(c)).toEqual([2, 0, 1]);
+  });
+
+  test("she does not have it once their voice has stopped if they are not leaving", async () => {
+    const c = await passedOverTwice(() => "awaited", { mayAdd: () => true });
+    c.push("session.input_audio.speech_started");
+    c.owner(10_000, 11_000, BYE);
+    await Bun.sleep(1_100);
+    c.push("session.input_audio.speech_stopped");
+    expect(counts(c)).toEqual([2, 0, 0]);
     await turnEnds();
     expect(counts(c)).toEqual([2, 0, 1]);
   });
