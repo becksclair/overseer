@@ -700,6 +700,57 @@ test("a window that gets smaller stays at the end, and only the reader leaves it
   handle.destroy();
 });
 
+test("what is in view is only the newest message if none was left out below it", async () => {
+  // Every message that is laid out is in view, and the end of the chat is far below.
+  const children: object[] = [];
+  const container = {
+    textContent: "",
+    classList: { add() {}, remove() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector: () => ({ children }),
+    getBoundingClientRect: () => ({ top: 0, bottom: 400 }),
+    clientHeight: 400,
+    scrollHeight: 100_000,
+    scrollTop: 0,
+  };
+  const computed = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (() => ({ scrollPaddingBottom: "0px" })) as never;
+  try {
+    renderedElements.length = 0;
+    const handle = mountChatTimeline(container as unknown as HTMLElement);
+    const add = async (from: number, to: number) => {
+      const rows = Array.from({ length: to - from }, (_, index) => ({
+        id: `row-${from + index}`,
+        role: "user" as const,
+        text: `Message ${from + index}`,
+        createdAt: new Date(Date.UTC(2026, 0, 1, 0, from + index)).toISOString(),
+      }));
+      handle.addHistory(rows, [], Number.NEGATIVE_INFINITY);
+      await Promise.resolve();
+      const html = renderToStaticMarkup(renderedElements.at(-1) as React.ReactElement);
+      const laidOut = html.match(/Message \d+/g) ?? [];
+      const row = { getBoundingClientRect: () => ({ top: 100, bottom: 200, height: 100 }) };
+      children.splice(0, Infinity, {}, ...laidOut.map(() => row));
+      return laidOut.at(-1);
+    };
+    await add(0, 10);
+    const { follower } = (renderedElements.at(-1) as React.ReactElement<{ follower: Follower }>)
+      .props;
+    follower.settle();
+    expect(follower.pinned()).toBe(false);
+    expect(await add(10, 20)).toBe("Message 19");
+    expect(handle.isRead()).toBe(true);
+
+    // More came than the chat lays out for somebody who reads further up.
+    expect(await add(20, 300)).not.toBe("Message 299");
+    expect(handle.isRead()).toBe(false);
+    handle.destroy();
+  } finally {
+    globalThis.getComputedStyle = computed;
+  }
+});
+
 test("opening an answer keeps it in place, and closing it follows the chat again", async () => {
   const container = {
     textContent: "",
