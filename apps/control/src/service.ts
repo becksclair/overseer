@@ -276,6 +276,7 @@ import {
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
 import { rm } from "node:fs/promises";
 import {
@@ -8144,7 +8145,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const namesInFull = !isAction && needsNameCheck(proposed.to);
           // On a call, what the owner said before is among the words that are judged.
           const dispatch = allowVoicePlugins ? undefined : judgedDispatch(ledger, expected);
-          let earlier: EarlierSaid[] | undefined;
+          const readEarlier = () => (dispatch ? ledger.saidBefore(dispatch) : []);
           const changed = "You have added something since.";
           for (let attempt = 0; attempt < 2; attempt++) {
             // The judge's timeout starts only once the owner has finished speaking. A normal
@@ -8156,8 +8157,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             const words = wordsToJudge(after);
             if (!words) return "Nobody could check that you asked for it.";
+            let earlier: EarlierSaid[] | undefined;
             const stillCurrent = () => {
               if (speechPending()) return false;
+              // What was said before can leave memory, and then nothing may rest on it.
+              if (earlier && !isDeepStrictEqual(readEarlier(), earlier)) return false;
               const now = wordsToJudge(after);
               return now?.revision === words.revision && now.additions === words.additions;
             };
@@ -8173,7 +8177,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               (isAction ? proposed.nth : 0) < (clean.get(statementKey(stated)) ?? 0)
             )
               return stillCurrent;
-            earlier ??= dispatch ? ledger.saidBefore(dispatch) : [];
+            earlier = readEarlier();
             const ownWords = [
               ...earlier.flatMap(({ by, text }) => (by === "owner" ? text : [])),
               words.instruction,

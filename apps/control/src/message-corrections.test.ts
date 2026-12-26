@@ -259,3 +259,37 @@ test("what the owner took out of memory stays out of the check too", async () =>
   });
   expect(earlier).toBeUndefined();
 });
+
+test.each(["during the check", "between the check and the send"])(
+  "earlier words that leave memory %s take the verdict with them",
+  async (when) => {
+    const judged: (string[] | undefined)[] = [];
+    const work = await startTypedWork({
+      judgeAskedMessage: async ({ earlier }) => {
+        judged.push(earlier?.map(({ text: words }) => words));
+        if (judged.length === 1 && when === "during the check") {
+          work.ledger.database.run(exclude("request"));
+          await owner.leave("train", "What time is the last train?", []);
+        }
+        return "aligned";
+      },
+    });
+    const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
+    await owner.say("request", wrong, [], [{ says: "Shall I send it?" }]);
+    if (when !== "during the check")
+      work.ledger.database.run(
+        `CREATE TEMP TRIGGER leaves AFTER INSERT ON main.approved_cards BEGIN ${exclude("request")}; END`,
+      );
+    const [name, args] = write(text);
+    const sending = owner.say("correction", "Noon, not one.", [], [[name, args]]);
+    if (when === "during the check") {
+      await sending;
+      expect(judged).toEqual([[wrong, "Shall I send it?"], undefined]);
+    } else {
+      const card = await Promise.race([owner.card(), sending.then(() => undefined)]);
+      expect(work.notes).toEqual([]);
+      owner.approve(card!, "deny");
+      await sending;
+    }
+  },
+);
