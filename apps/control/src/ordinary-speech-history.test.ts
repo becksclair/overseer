@@ -178,6 +178,15 @@ test("words recorded during the next call are read where they were said", async 
     const marked = said.toSpliced(3, 0, HIDDEN_QUESTION);
     expect(texts(ledger.taskDispatchForCommand("book")!.transcriptTail!.items)).toEqual(marked);
     expect(texts(ledger.transcriptTailNow("book")!.items)).toEqual(marked);
+    // What they add to it on the same call is there for whoever asks for that.
+    say("input", "Make it two tickets.", 1_300);
+    await timers.until(() => kept().includes("Make it two tickets."));
+    expect(texts(ledger.transcriptTailNow("book")!.items)).toEqual(marked);
+    expect(texts(ledger.transcriptTailWithAdded("book")!.items)).toEqual([
+      ...marked,
+      "Make it two tickets.",
+    ]);
+    said.push("Make it two tickets.");
     expect(texts(readBtwContextSnapshot(ledger.database, sessionId))).toEqual(said);
 
     expect((await timers.through(call("DELETE"))).ok).toBe(true);

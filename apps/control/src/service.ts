@@ -831,6 +831,8 @@ export type ControlServiceOptions = {
    */
   procedureDiscovery?: ReturnType<typeof procedureDiscovery>;
   judgeToolIntent?: ToolIntentJudge;
+  /** Holds a message that the owner is said to have asked for against their own words. */
+  judgeAskedMessage?: ToolIntentJudge;
   handoffPush?: HandoffPush;
   phoneLineWakePush?: PhoneLineWakePush;
   phoneInboxPush?: PhoneInboxPush;
@@ -7834,13 +7836,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const surfaceSignal = sceneHost?.surfaceSignal;
       // Others may be speaking to a public persona.
       const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
-      /** The owner's own words in this request, as they typed or said them, if they may be judged. */
-      const wordsToJudge = () => {
+      /**
+       * The owner's own words in this request, as they typed or said them, if they may be judged. What
+       * they have `added` to one is only known on a call, where each of their turns is kept.
+       */
+      const wordsToJudge = (added: boolean) => {
         const dispatch = judgedDispatch(ledger, expected);
-        if (!dispatch || trigger === "user") return dispatch?.instruction;
+        if (!dispatch) return;
+        if (trigger === "user") return added ? undefined : dispatch.instruction;
         // On a call the job is in the words of the one who passed it on.
-        const turns = ledger.transcriptTailNow(dispatchId)?.items ?? [];
-        return latestOwnerWords(turns, TOOL_INTENT_LIMITS.instructionChars);
+        const tail = added
+          ? ledger.transcriptTailWithAdded(dispatchId)
+          : ledger.transcriptTailNow(dispatchId);
+        return latestOwnerWords(tail?.items ?? [], TOOL_INTENT_LIMITS.instructionChars);
       };
       /**
        * What she said that the owner asked for before she had the words of anyone else, and how often
@@ -7854,24 +7862,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const clean = new Set(
           [...statedFirst].flatMap(([key, then]) => (then === additions ? [key] : [])),
         );
-        const hasChanged = () => progress?.().additions !== additions;
         return async (message, signal) => {
           const { to, text, subject } = message;
-          const mayBeOthers = !clean.has(statementKey(message));
-          // The words that it could be shown do not have what the owner added.
-          const instruction = mayBeOthers && !progress?.().additions && wordsToJudge();
+          const added = progress?.().additions;
+          const hasAdded = added !== additions;
+          if (!hasAdded && clean.has(statementKey(message))) return;
+          const instruction = wordsToJudge(!!added);
           const verdict =
             instruction &&
-            (await options.judgeToolIntent?.({
+            (await options.judgeAskedMessage?.({
               instruction,
               tool: "send_message",
               arguments: JSON.stringify({ recipient: to, text, ...(subject && { subject }) }),
               sources: sourceLabels(readFrom),
               signal,
             }));
-          if (hasChanged()) return "You have added something since.";
-          if (mayBeOthers && verdict !== "aligned")
-            return "Kate had read something before that is not from you.";
+          const isAligned = verdict === "aligned";
+          // What they said while it was under way was in none of the words it was shown.
+          if (progress?.().additions !== added || (hasAdded && !isAligned))
+            return "You have added something since.";
+          if (!isAligned) return "Kate had read something before that is not from you.";
         };
       };
       const approve = !ephemeralReplay

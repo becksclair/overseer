@@ -8151,11 +8151,25 @@ export class Ledger {
         ),
         sources: tail.sources,
       });
-    const cleared = readCleared(
-      this.database,
-      task.sessionId,
-      from.isSpoken ? from.callId : undefined,
-    );
+    return this.readPicked(task.sessionId, from, isOutside);
+  }
+
+  /** The same with what was said on the call since, for a request that the owner has added to. */
+  transcriptTailWithAdded(commandId: string): TaskSteerTranscriptTail | undefined {
+    return this.transaction(() => {
+      const task = this.storedTail(commandId);
+      const asked = task?.stored.from;
+      if (!task || !asked?.isSpoken) return;
+      const { last_event_sequence } = this.session(task.sessionId);
+      const pick = [task.sessionId, last_event_sequence, asked.callId, true] as const;
+      const { from } = this.pickTaskSteerTranscriptTailInside(...pick);
+      return from && this.readPicked(task.sessionId, from);
+    });
+  }
+
+  /** Reads the turns that were picked, as they are now. */
+  private readPicked(sessionId: string, from: TailPick, isOutside = false) {
+    const cleared = readCleared(this.database, sessionId, from.isSpoken ? from.callId : undefined);
     const turns = this.database
       .query<{ envelope_json: string }, [string, string]>(`
         SELECT envelope_json FROM json_each(?2) picked
@@ -8163,13 +8177,13 @@ export class Ledger {
         WHERE COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
         ORDER BY picked.key
       `)
-      .all(task.sessionId, JSON.stringify(from.turns))
+      .all(sessionId, JSON.stringify(from.turns))
       .map(({ envelope_json }) => parseEventEnvelope(JSON.parse(envelope_json)))
       .filter(isTurn)
       .filter((event) => !cleared.hides(event));
-    const marked = ownerTurnsBeforeHidden(this.database, task.sessionId, from.turns, { cleared });
+    const marked = ownerTurnsBeforeHidden(this.database, sessionId, from.turns, { cleared });
     const since = isOutside ? { isOutside } : undefined;
-    return this.readTailInside(task.sessionId, turns, from, marked, since);
+    return this.readTailInside(sessionId, turns, from, marked, since);
   }
 
   /**

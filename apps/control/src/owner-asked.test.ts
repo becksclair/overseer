@@ -238,7 +238,7 @@ async function owner(
     return {
       brainSubagents: workers,
       isPhoneCallSession: () => state.onPhoneLine,
-      judgeToolIntent: async ({ instruction: words, tool, sources, arguments: given }) => {
+      judgeAskedMessage: async ({ instruction: words, tool, sources, arguments: given }) => {
         state.judged.push({ instruction: words, tool, sources, arguments: JSON.parse(given) });
         state.whileJudging?.();
         return state.verdict;
@@ -767,12 +767,62 @@ test("what the owner adds meanwhile reopens it, also while the check runs", asyn
   expect((await unread.refusedOnCard(asked())).reason).toContain("You have added something since.");
 });
 
-test("what the owner added is not in the words that can be checked, so a card shows it", async () => {
+test("what the owner added to a typed request is not known word for word, so a card shows it", async () => {
   const at = await owner("Read Ilse's mail and tell her: yes, Tuesday works");
   at.state.givenSources = [{ kind: "mail" }];
   at.state.progress = { run: 1, additions: 1 };
   await at.refusedOnCard(asked());
   expect(at.state.judged).toEqual([]);
+});
+
+/** Turns of the owner on a call. */
+const spoken = (...turns: string[]) =>
+  ({ items: turns.map((text) => ({ role: "user", text })) }) as never;
+/** A call on which the owner has said another day since the request. */
+const correctedOnCall = async (verdict: "aligned" | "confirm" | undefined) => {
+  const at = await owner("Message Ilse about Tuesday");
+  at.as({ trigger: "read-only", voice: true });
+  at.ledger.transcriptTailNow = () => spoken("Tell Ilse Monday works.");
+  at.ledger.transcriptTailWithAdded = () => spoken("Tell Ilse Monday works.", "No, Tuesday.");
+  at.state.verdict = verdict;
+  return at;
+};
+
+test("what the owner added on a call is checked with the rest of their words", async () => {
+  const instruction = "Tell Ilse Monday works.\nNo, Tuesday.";
+  const once = { run: 1, additions: 1 };
+
+  // Before she states it, with a message by someone else read already.
+  const at = await correctedOnCall("aligned");
+  at.state.givenSources = [{ kind: "whatsapp" }];
+  at.state.progress = once;
+  await at.goes(asked());
+  expect(at.state.judged).toMatchObject([{ instruction }]);
+  expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
+
+  // After it, while the worker prepares the message. Nothing had been read.
+  const meanwhile = await correctedOnCall("aligned");
+  meanwhile.chat.onShown = () => (meanwhile.state.progress = once);
+  await meanwhile.goes(asked());
+  expect(meanwhile.state.judged).toMatchObject([{ instruction }]);
+  expect(meanwhile.chat.sent).toHaveLength(1);
+
+  // They took it back, or nobody can say.
+  for (const verdict of ["confirm", undefined] as const) {
+    const changed = await correctedOnCall(verdict);
+    changed.chat.onShown = () => (changed.state.progress = once);
+    const { reason } = await changed.refusedOnCard(asked());
+    expect(reason).toContain("You have added something since.");
+  }
+});
+
+test("a check that breaks off leaves it to the owner", async () => {
+  const at = await owner();
+  at.state.givenSources = [{ kind: "whatsapp" }];
+  at.state.whileJudging = () => {
+    throw new Error("The connection was lost");
+  };
+  expect((await at.refusedOnCard(asked())).reason).toContain("Nobody could check");
 });
 
 test("after an unknown outcome it is never sent again by itself", async () => {

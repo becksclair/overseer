@@ -709,6 +709,7 @@ Overseer sets speech wake at Live's default threshold of 0.5 when opening the ca
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `OVERSEER_RECORD_CALLS_DIR`  | Record every OpenAI call. OpenAI stores it for 30 days; a stereo WAV (user left, assistant right) is saved here after hang-up. Off unless set.                                                                                                                                                                                        |
 | `OVERSEER_REGISTER_ROUTING`  | Set to `0` to turn register routing off. On by default: after each user turn the Decisions API judges whether the user is flirting, chatting, asking for work or upset, and when that changes the voice model gets one standing instruction on how to pitch itself.                                                                   |
+| `OVERSEER_MESSAGE_CHECK`     | Set to `0` to turn off the check that a [message](#messages-to-other-people) is what you asked for. On by default.                                                                                                                                                                                                                    |
 | `OVERSEER_DESKTOP_PHRASES`   | Set to `1` on `overseerd` to run a few exact spoken scroll, tab and browser requests without a Brain turn while Computer Use is on. Off by default.                                                                                                                                                                                   |
 | `OVERSEER_BACKGROUND_CHECKS` | Set to `0` to turn background look-ups off. On by default.                                                                                                                                                                                                                                                                            |
 | `OVERSEER_CODE_EAR`          | Set to `0` to stop checking codes said aloud. On by default: when the voice says a code or long number, the daemon sends those few seconds of its own voice to OpenAI transcription and has it correct a digit, or a letter spelled with a word, that came out wrong. The other person's voice is not sent, and the clip is not kept. |
@@ -1371,8 +1372,7 @@ model, job ID when applicable and full instruction. **Allow once** applies only 
 card expires after two minutes. Cancelling the request, reconnecting or restarting invalidates it.
 Job status stays read-only.
 
-Set `OVERSEER_TOOL_INTENT_DECISIONS=1` to enable a metered OpenAI Decisions check. It covers
-[messages](#messages-to-other-people) and, as described here, the
+Set `OVERSEER_TOOL_INTENT_DECISIONS=1` to enable a metered OpenAI Decisions check. It covers the
 first coding action of each typed request after outside content. An earlier clean action
 uses up that opportunity. If the proposed text differs or the request omits a required job ID,
 the daemon goes straight to the card without calling OpenAI. Parallel proposals after outside
@@ -1457,12 +1457,23 @@ name in that plugin, until you remove the plugin.
 A mail can carry a false sender name. If somebody writes to you as "Ilse Brandt" and Kate finds only
 that mail, your answer to Ilse goes to them without a card.
 
-"Read Ilse's mail and tell her: yes, Tuesday works" needs no card either, because you had said it
-before Kate read anything. If she only knows what to send after reading something by someone else, such
-as a mail, a page, a calendar or a worker's result, the card appears unless
-`OVERSEER_TOOL_INTENT_DECISIONS=1` is set and the check confirms that the message is what you asked for. That check sends OpenAI your request (up to 1,000 characters, on a call your
-latest turns), the recipient, the text and the subject. It sends nothing that was read. The rules are
-in [ADR 0003](docs/adr/0003-tool-plane-mcp-and-portable-plugins.md).
+"Read Ilse's mail and tell her: yes, Tuesday works" needs no card either.
+
+Something by someone else can be there before Kate notes what you asked for: a mail, a page, a
+calendar, a worker's result, or messages that are unread as a call starts. OpenAI's metered Decisions
+API then checks that the message is what you asked for in your own words. It does the same if you add
+something on a call before the message goes out. The check is on by default. It gets:
+
+- your request as you typed it, or your latest turns on the call (up to 1,000 characters)
+- the recipient, the text and the subject
+- what kinds of things were read, such as "whatsapp" or "fastmail", and nothing of what they say
+  unless it stands in the message itself
+
+If the check says no, is unsure, fails or takes longer than four seconds, the card appears. Some
+requests skip the check and show the card: a typed one or a message of more than about 1,000
+characters, one with a file, one about what your screen or camera shows, and a typed one that you
+added to. Set `OVERSEER_MESSAGE_CHECK=0` to turn the check off. The card then appears in all these cases. The rules are in
+[ADR 0003](docs/adr/0003-tool-plane-mcp-and-portable-plugins.md).
 
 ### Offer portable status reads
 

@@ -921,7 +921,9 @@ export class PluginApprovals {
       if (message && asked && stated && !same && !acted.isOwnerSilent) {
         doubt = stated.differs;
         if (stated.asked && (!doubt || stated.unproven)) {
-          const other = await asked.doubt(stated.asked, signal);
+          const other = await asked
+            .doubt(stated.asked, signal)
+            .catch(() => "Nobody could check that you asked for it.");
           settlesRecipient = !!stated.unproven && !other;
           doubt = other ?? doubt;
         }
