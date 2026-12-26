@@ -4145,14 +4145,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
-   * The phone line names a session for each call. If one ever took the session of an app call, the
-   * gate of the caller would hear what is still to come of the owner's words there.
+   * The phone line names a session for each call. If an app call and a phone call ever shared one,
+   * what is still to come of the words of the first would be taken for words of the second: the gate
+   * of the caller would hear the owner's, or the caller's would be kept as the owner's own.
    */
-  const assertNoAppCall = (sessionId: string) => {
+  const assertNoOtherCall = (sessionId: string, channel: SessionChannel) => {
     const connection = openAiConnections.get(sessionId);
-    if (connection?.sessionChannel !== "standard" || phoneTrustSessions.has(sessionId)) return;
-    if (connection.state !== "closed" || lastWords.has(sessionId))
-      throw new Error("An app call on this session is not over yet");
+    if (!connection?.sessionChannel) return;
+    const other =
+      connection.sessionChannel === "phone_call" || phoneTrustSessions.has(sessionId)
+        ? "phone_call"
+        : "standard";
+    if (other === channel || (connection.state === "closed" && !lastWords.has(sessionId))) return;
+    throw new Error(
+      `${other === "phone_call" ? "A phone" : "An app"} call on this session is not over yet`,
+    );
   };
 
   const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
@@ -4164,7 +4171,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         throw new Error(`Recorded settings and persona snapshot disagree for ${session.sessionId}`);
     }
     if (session.sessionChannel === "phone_call") {
-      assertNoAppCall(session.sessionId);
+      assertNoOtherCall(session.sessionId, "phone_call");
       const meta: PhoneCallBootstrapMeta = {
         ...(session.nativeCall && { nativeCall: session.nativeCall }),
         ...(session.callerNumber !== undefined ? { callerNumber: session.callerNumber } : {}),
@@ -7814,7 +7821,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               : sessionChannel === "phone_call" || configuredPhoneCall
                 ? "phone_call"
                 : "standard";
-            if (resolvedSessionChannel === "phone_call") assertNoAppCall(sessionId);
+            if (!analysisSwap) assertNoOtherCall(sessionId, resolvedSessionChannel);
             const callDevice = existingConnection
               ? existingConnection.callDevice
               : voiceCallId
