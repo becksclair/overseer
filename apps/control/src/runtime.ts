@@ -58,6 +58,11 @@ import {
 import { openingReads, readAhead, type EarlyReads } from "./desktop-ahead.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
+import {
+  SEND_INPUT_TOOL_NAME,
+  SPAWN_AGENT_TOOL_NAME,
+  WAIT_AGENT_TOOL_NAME,
+} from "./brain-subagents.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
 import type { BusinessCallModels } from "./business-calls.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
@@ -465,8 +470,12 @@ type ActiveTask = TaskDispatch & {
   };
   /** How many of its tool calls are under way. */
   openToolCalls?: number;
-  /** The run is a follow-up of Overseer's own, and the owner has added nothing to it. */
-  isSentBack?: boolean;
+  /** How many of them have been under way for so long that no answer is about to come. */
+  slowToolCalls?: number;
+  /** It was sent back and has called nothing since. */
+  isJustSentBack?: boolean;
+  /** How often Overseer has sent it back, for the rest of it or for another try. */
+  sentBack?: number;
   /** The latest step the operator described, and when it began. */
   step?: { text: string; at: number };
   /** The operator's reply so far. */
@@ -615,6 +624,13 @@ type CallSurroundings = {
 
 /** How long a new call waits to learn whether the last one's final words belong in its history. */
 const LAST_WORDS_WAIT_MS = 1_000;
+/** A lookup beside a worker is mostly done by then. A card or a phone errand is not. */
+const SLOW_TOOL_CALL_MS = 3_000;
+const WAITS_FOR_WORKERS: ReadonlySet<string> = new Set([
+  SPAWN_AGENT_TOOL_NAME,
+  SEND_INPUT_TOOL_NAME,
+  WAIT_AGENT_TOOL_NAME,
+]);
 
 /** How long a call whose media dropped still counts as up while the client may recover it. */
 const CALL_RECOVERY_MS = 60_000;
@@ -1029,6 +1045,8 @@ export type OperatorRuntimeOptions = Omit<
    * unavailable. Each retry doubles it, up to 30 s.
    */
   recoveryRetryMs?: number;
+  /** After how long a tool call counts as slow, so that a worker's result waits for no answer. */
+  slowToolCallMs?: number;
   /** How long a Reset waits for the turn it cancelled to end. */
   resetWaitMs?: number;
   /** Short-lived, isolated Brain reads. There is no foreground operator fallback. */
@@ -5223,8 +5241,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         bound = names;
                         rights = left;
                       },
-                      voiceSteer: () => claimed.additions?.length ?? 0,
-                      isFollowUp: () => claimed.isSentBack === true,
+                      progress: () => ({
+                        run: claimed.sentBack ?? 0,
+                        additions: claimed.additions?.length ?? 0,
+                      }),
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
@@ -5280,12 +5300,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 foregroundTools?.isCurrent
               )
                 claimed.voiceTools = binding;
-              if (driverOf(operator.target) === "brain" && binding && canPromptAgain(claimed))
+              // An outside caller's part has them for one run only: what it saves for them, such as
+              // an appointment, knows of no follow-up and would be saved twice.
+              if (
+                driverOf(operator.target) === "brain" &&
+                binding &&
+                currentTrustTier !== "external_phone" &&
+                canPromptAgain(claimed)
+              )
                 claimed.requestTools = {
                   binding,
                   trustTier: currentTrustTier,
                   names: bound,
-                  // The tools of a phone call or of a selected lookup see to their own.
+                  // The tools of a selected lookup see to their own.
                   rights: rights ?? (() => "held"),
                 };
               const asked = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
@@ -5371,12 +5398,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     async invoke(name, args, call) {
       recordTaskSources(ledger.database, task.sessionId, task.taskId, call.sources ?? "unknown");
-      // It works on instead of answering, so what its last step found is not said yet.
-      if (!task.openToolCalls) releaseWorkerResults(task.sessionId, task.taskId);
+      // It works on instead of answering, so what its last step found is not said yet. A request
+      // that was sent back has its answer to it already, and may only look something up first.
+      if (!task.openToolCalls && !task.isJustSentBack)
+        releaseWorkerResults(task.sessionId, task.taskId);
+      task.isJustSentBack = false;
       task.openToolCalls = (task.openToolCalls ?? 0) + 1;
+      // Behind a card or a phone errand the answer can be minutes away. She then rather hears of a
+      // result twice than says that there is none yet. A wait for workers holds back nothing.
+      let isSlow = false;
+      const timer = WAITS_FOR_WORKERS.has(name)
+        ? undefined
+        : setTimeout(() => {
+            isSlow = true;
+            task.slowToolCalls = (task.slowToolCalls ?? 0) + 1;
+            const ambient = openAiConnections.get(task.sessionId)?.ambient;
+            if (ambient && !closing) noteWorkerResults(ambient);
+          }, options.slowToolCallMs ?? SLOW_TOOL_CALL_MS);
+      timer?.unref();
       try {
         return await binding.invoke(name, args, call);
       } finally {
+        clearTimeout(timer);
+        if (isSlow) task.slowToolCalls! -= 1;
         task.openToolCalls -= 1;
       }
     },
@@ -5749,6 +5793,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ledger.recordFollowupSend(task.commandId, action.commandId);
     const answered = slot.beginSend(task);
     const isSteer = action.delivery === "steer";
+    if (!isSteer) task.isJustSentBack = true;
     const followupTrustTier = sessionTrustTier(task.sessionId);
     // They stay the request's own, so they end where its rights end, and know what it already did.
     const rights =
@@ -5844,7 +5889,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           news?.accepted(action.commandId);
           facts?.accepted();
           (task.acceptedFollowups ??= []).push(action.commandId);
-          task.isSentBack = !isSteer;
+          if (!isSteer) task.sentBack = (task.sentBack ?? 0) + 1;
           if (tools) task.foregroundToolsClosed = false;
         }
       }
@@ -11161,7 +11206,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         sessionId,
         providerSessionId: call.providerSessionId,
       }))
-        for (const agentId of workers.awaited(owed)) onTheirWay.add(agentId);
+        if (slot.task?.taskId !== owed || !slot.task.slowToolCalls)
+          for (const agentId of workers.awaited(owed)) onTheirWay.add(agentId);
     const state = workerResultState(results, {
       locale,
       onTheirWay,

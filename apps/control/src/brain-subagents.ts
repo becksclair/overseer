@@ -482,6 +482,10 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
   };
 }
 
+/** What a worker may do is settled by the run that starts or prompts it. */
+const forWorker = (authorize: PortableMcpCallAuthorization | undefined) =>
+  authorize?.forThisRun?.() ?? authorize;
+
 /** Passes a worker's calls to the turn it works for, and counts the ones waiting for the owner. */
 function authorizeWorker(
   live: () => LiveSubagent | undefined,
@@ -500,8 +504,8 @@ function authorizeWorker(
     }
   };
   return Object.assign(authorize, {
-    mayRepeat: (call: Parameters<NonNullable<typeof authorize.mayRepeat>>[0]) =>
-      (live()?.currentAuthorize ?? spawnedWith)?.mayRepeat?.(call) === true,
+    repeats: (call: Parameters<NonNullable<typeof authorize.repeats>>[0]) =>
+      (live()?.currentAuthorize ?? spawnedWith)?.repeats?.(call),
   });
 }
 
@@ -514,7 +518,7 @@ export class BrainSubagentCoordinator {
   readonly #options: BrainSubagentCoordinatorOptions;
   readonly #live = new Map<string, LiveSubagent>();
   /** By request, the workers that its latest tool calls waited for. */
-  readonly #awaited = new Map<string, ReadonlySet<string>>();
+  readonly #awaited = new Map<string, Set<string>>();
   readonly #reservedSpawnsBySession = new Map<string, number>();
   readonly #sessionCloseEpoch = new Map<string, number>();
   readonly #pluginCloseEpoch = new Map<string, number>();
@@ -780,6 +784,13 @@ export class BrainSubagentCoordinator {
   #waitsFor(taskId: string | undefined, agentIds: readonly string[]) {
     if (taskId)
       this.#awaited.set(taskId, new Set([...(this.#awaited.get(taskId) ?? []), ...agentIds]));
+  }
+
+  /** The tool call is back. It brought nothing of a worker that is still at work. */
+  #waited(taskId: string | undefined, agentIds: readonly string[]) {
+    const awaited = taskId && this.#awaited.get(taskId);
+    if (!awaited) return;
+    for (const id of agentIds) if (this.#live.get(id)?.activeRun) awaited.delete(id);
   }
 
   /**
@@ -1444,7 +1455,7 @@ export class BrainSubagentCoordinator {
             threadGeneration,
             parsed.data,
             call.toolCallId,
-            params.authorizePluginCall,
+            forWorker(params.authorizePluginCall),
             call.signal,
             sessionContext,
             params.taskId,
@@ -1469,7 +1480,7 @@ export class BrainSubagentCoordinator {
             threadGeneration,
             parsed.data,
             call.toolCallId,
-            params.authorizePluginCall,
+            forWorker(params.authorizePluginCall),
             call.signal,
             sessionContext,
             params.taskId,
@@ -1783,6 +1794,7 @@ export class BrainSubagentCoordinator {
       this.#waitsFor(taskId, [agentId]);
       const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
       await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
+      this.#waited(taskId, [agentId]);
       const record = this.#options.store.get(agentId);
       if (!record)
         return { kind: "denied" as const, reason: "Subagent record is no longer present." };
@@ -1958,6 +1970,7 @@ export class BrainSubagentCoordinator {
     this.#waitsFor(taskId, [live.agentId]);
     const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
     await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
+    this.#waited(taskId, [live.agentId]);
     const record = this.#options.store.get(live.agentId);
     if (!record)
       return { kind: "denied" as const, reason: "Subagent record is no longer present." };
@@ -2242,6 +2255,7 @@ export class BrainSubagentCoordinator {
         }
       }
     }
+    this.#waited(taskId, validIds);
 
     const records = validIds
       .map((id) => this.#options.store.get(id))

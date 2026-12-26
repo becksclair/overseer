@@ -353,6 +353,7 @@ import { answeredCard, type CardListener, OwnerCards } from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
 import { readableConversation } from "./main-conversation.ts";
+import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 import { type LiveCall, restartEndsWork } from "./restart-loss.ts";
 import {
   parseOptionalCallerNumber,
@@ -7090,12 +7091,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
          * ask later which of its rights are left. That does not depend on whether a run is under way.
          */
         onBound?: (tools: ReadonlySet<string>, rights: () => RequestRights) => void;
-        voiceSteer?: () => number;
-        /**
-         * Whether Overseer itself asks for the rest of the request, and the owner has added nothing
-         * since. What the request already did is then not done a second time.
-         */
-        isFollowUp?: () => boolean;
+        /** How far the request has come, for what must not be done for it a second time. */
+        progress?: () => RequestProgress;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
         learnFromPrevious?: () => Promise<BrainReviewResult["status"]>;
         /**
@@ -7113,6 +7110,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const expected = heldScope(bound);
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
+      const { progress } = bindOptions ?? {};
       const sameOwner = () => sameDispatchOwner(expected);
       // The owner may hang up between handing the job over and this.
       if (!(isCurrentRun() && sameOwner()) && !bindOptions?.afterCall?.jobRuns()) return;
@@ -7491,7 +7489,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 codesAlone,
               ),
               codesAlone,
-              bindOptions?.isFollowUp,
+              progress,
             )
           : undefined;
       const desktopBrainTools = desktopBrain
@@ -7659,13 +7657,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)),
               ownerReturns: () => ownerTrusted() && ownerReturns(expected),
               goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
-              isFollowUp: bindOptions?.isFollowUp,
+              progress,
             },
           )
         : undefined;
       const authorizePluginCall =
         ownerVisuals && approve
-          ? authorizeSceneTools(approve, sceneHost, bindOptions?.voiceSteer, expected.taskId)
+          ? authorizeSceneTools(
+              approve,
+              sceneHost,
+              progress && (() => progress().additions),
+              expected.taskId,
+            )
           : approve;
       // Plugin subagents bind on typed user turns, live voice calls (explicitly opted in via
       // allowVoicePlugins, never attachment-downgraded turns or generic read-only wakes), and
@@ -7752,7 +7755,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.outboundErrandTool({
               sessionId,
               isCurrent,
-              isFollowUp: bindOptions?.isFollowUp,
+              progress,
               getPolicyContext: () =>
                 readPhoneContext?.() ??
                 (options.isPhoneCallSession?.(sessionId) === true ||
@@ -7771,7 +7774,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       // The owner decided that this needs no card on their own voice call (ADR 0003).
       const saveTool = ownCall ? saveReminderTool : undefined;
-      const savedReminders: SavedReminder[] = [];
+      const savedReminders = new RequestRecord<SavedReminder>(progress);
+      const answeredDrafts = new RequestRecord<string>(progress);
+      const answeredCreates = new RequestRecord<string>(progress);
       // Nor does a change, there or in their typed chat. Others may be speaking to a public persona.
       const changeTools =
         ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false)
@@ -7838,9 +7843,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               reminders,
               args,
               `voice:${dispatchId}:${call.toolCallId}`,
-              bindOptions?.isFollowUp?.() ? savedReminders : [],
+              savedReminders.earlier(),
             );
-            if ("saved" in result) savedReminders.push(result);
+            if ("saved" in result) savedReminders.add(result);
             return result;
           }
           const changeTool = changeTools.find((tool) => tool.name === name);
@@ -7932,7 +7937,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!scope) return denied;
             const parsed = draftMessageSchema.safeParse(args);
             if (!parsed.success) return { kind: "denied", reason: "Invalid draft arguments" };
-            const draft = drafts.propose(scope, parsed.data, bindOptions?.isFollowUp?.());
+            const draft = drafts.propose(scope, parsed.data, answeredDrafts.unasked());
             if (draft === "uncertain")
               return { kind: "denied", reason: "The previous draft's outcome is unknown" };
             refreshCards();
@@ -7943,6 +7948,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 isCurrent: cardsLive,
               });
             } finally {
+              answeredDrafts.add(draft.draftId);
               refreshCards();
             }
           }
@@ -7956,7 +7962,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 kind: "denied",
                 reason: `Invalid reminder: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`,
               };
-            const proposal = reminderCreates.propose(scope, parsed.data);
+            const proposal = reminderCreates.propose(scope, parsed.data, answeredCreates.unasked());
             if (proposal === "uncertain")
               return { kind: "denied", reason: "The previous reminder's outcome is unknown" };
             if (proposal === "elapsed")
@@ -7969,6 +7975,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 isCurrent: () => cardsLive() && ownerShowsReminderCreates(),
               });
             } finally {
+              answeredCreates.add(proposal.approvalId);
               refreshCards();
             }
           }

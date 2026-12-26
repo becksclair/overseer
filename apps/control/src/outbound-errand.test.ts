@@ -2593,15 +2593,15 @@ describe("strict owner-only security invariant", () => {
         phoneLineControl: control,
         researchSources: {},
       });
-      let isFollowUp = false;
+      const progress = { run: 0, additions: 0 };
       const bind = () =>
         orchestrator.bindOwnerTool({
           sessionId: "owner-session",
           isCurrent: () => true,
           getPolicyContext: () => ({ trustTier: "owner" }),
-          isFollowUp: () => isFollowUp,
+          progress: () => ({ ...progress }),
         });
-      const call = (binding: ReturnType<typeof bind>, goal: string) =>
+      const call = (binding: ReturnType<typeof bind>, goal: string, more = {}) =>
         binding.invoke(
           placeOutboundPhoneErrandToolName,
           {
@@ -2609,6 +2609,7 @@ describe("strict owner-only security invariant", () => {
             goal,
             venueName: "Kebab El Sol",
             phoneNumber: KEBAB_NUMBER,
+            ...more,
           },
           { toolCallId: crypto.randomUUID() },
         );
@@ -2622,7 +2623,7 @@ describe("strict owner-only security invariant", () => {
         timestamp: new Date().toISOString(),
       });
       expect(await call(request, "Confirm dinner")).toMatchObject({ reason: "No signal" });
-      isFollowUp = true;
+      progress.run += 1;
       control.placeCall = async (number) => {
         const ack = await place(number);
         if (phone === "answers") return ack;
@@ -2631,15 +2632,21 @@ describe("strict owner-only security invariant", () => {
       await call(request, "Confirm dinner");
       const { errandId } = orchestrator.pendingCalls()[0]!;
 
-      expect(await call(request, "Ask whether dinner is still on")).toEqual({
+      // Only the line holds this up, which is still in use.
+      const lineInUse = { reason: expect.stringContaining("pending call in progress") };
+      const again = "Ask whether dinner is still on";
+      expect(await call(request, again)).toMatchObject(lineInUse);
+      progress.run += 1;
+      const refused = {
         kind: "unavailable",
-        reason: `No second call was placed. This request already has the errand ${errandId} for ${KEBAB_NUMBER}.`,
-      });
+        reason: `No second call was placed. This request already has the errand ${errandId} for ${KEBAB_NUMBER}. If the owner asked for one more call to that number, place it with asksFor 'another'.`,
+      };
+      expect(await call(request, again)).toEqual(refused);
+      progress.additions += 1;
+      expect(await call(request, again)).toEqual(refused);
       expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
-      // The next request is only held up by the line, which is still in use.
-      expect(await call(bind(), "Ask whether dinner is still on")).toMatchObject({
-        reason: expect.stringContaining("pending call in progress"),
-      });
+      expect(await call(request, again, { asksFor: "another" })).toMatchObject(lineInUse);
+      expect(await call(bind(), again)).toMatchObject(lineInUse);
     },
   );
 

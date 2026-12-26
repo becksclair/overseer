@@ -860,7 +860,7 @@ export async function createPluginSubagentRuntime(
                 }
               : undefined;
             const wrappedAuthorize =
-              authorize && Object.assign(authorize, { mayRepeat: options.authorize?.mayRepeat });
+              authorize && Object.assign(authorize, { repeats: options.authorize?.repeats });
 
             let outcome;
             try {

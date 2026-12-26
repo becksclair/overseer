@@ -167,12 +167,13 @@ export class DaemonReminderCreates {
 
   /**
    * Shows the reminder for approval, replacing any open proposal from the same dispatch. The card
-   * lasts two minutes, or until the reminder's own time if that comes first. A reminder that the
-   * dispatch already created keeps its approval: asking for it again creates no second one.
+   * lasts two minutes, or until the reminder's own time if that comes first. If the owner already
+   * allowed or denied the same one among `standing`, their answer stands and that is returned.
    */
   propose(
     scope: DaemonToolScope,
     input: z.infer<typeof createReminderInput>,
+    standing: readonly string[] = [],
   ): { approvalId: string; expiresAt: number } | "elapsed" | "uncertain" {
     const runAt = Date.parse(input.dueAt);
     return this.database
@@ -184,13 +185,14 @@ export class DaemonReminderCreates {
           )
           .get(scope.dispatchId);
         if (last?.status === "claimed" || last?.status === "indeterminate") return "uncertain";
-        const created = this.database
+        const answered = this.database
           .query<CreateRow, [string, string, number]>(
             `SELECT * FROM daemon_reminder_creates
-             WHERE dispatch_id = ? AND status = 'created' AND title = ? AND run_at = ?`,
+             WHERE approval_id IN (SELECT value FROM json_each(?)) AND title = ? AND run_at = ?
+               AND status IN ('created', 'denied') ORDER BY seq DESC LIMIT 1`,
           )
-          .get(scope.dispatchId, input.title, runAt);
-        if (created) return { approvalId: created.approval_id, expiresAt: created.expires_at };
+          .get(JSON.stringify(standing), input.title, runAt);
+        if (answered) return { approvalId: answered.approval_id, expiresAt: answered.expires_at };
         const now = this.now();
         if (last?.status === "pending") {
           if (

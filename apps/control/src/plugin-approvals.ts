@@ -22,6 +22,7 @@ import { quotedLabel } from "./prompts/en.ts";
 import type { ReviewedFiles } from "./message-review.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import type { AllowedCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
+import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 
 export const pluginApprovalPrefix = "daemon:plugin:";
 
@@ -110,7 +111,8 @@ export const cameToNothing = (
   state === "not_run" || state === "refused" || state === "unreadable" || state === "unknown";
 
 /** What became of a call that the owner approved, or that needed no approval. */
-const BECAME: Record<"approved" | AllowedCallOutcome, string> = {
+const BECAME: Record<Acted["state"], string> = {
+  declined: refusals.declined,
   approved: "The call is under way.",
   done: "The plugin answered it, and the worker reports with what.",
   not_run: "It came to nothing before it reached the plugin, and that approval is used up.",
@@ -153,13 +155,13 @@ const shareOne = (some: readonly unknown[], others: readonly unknown[]) =>
 
 type ToolOfServer = { plugin: string; server: string; tool: CachedMcpTool };
 
-/** A call that the owner approved or that needed no approval, and what has become of it so far. */
+/** A call that was allowed, or that the owner declined, and what has become of it so far. */
 type Acted = {
   plugin: string;
   server: string;
   tool: string;
   matches: readonly unknown[];
-  state: "approved" | AllowedCallOutcome;
+  state: "approved" | "declined" | AllowedCallOutcome;
 };
 
 /**
@@ -383,11 +385,8 @@ export class PluginApprovals {
       ownerReturns?: () => boolean;
       /** Whether what needs no card goes on although the turn is over. */
       goesOn?: () => boolean;
-      /**
-       * Whether Overseer asks for the rest of the request. The owner has not asked for anything
-       * again, so what was done for it is not done a second time.
-       */
-      isFollowUp?: () => boolean;
+      /** How far the request has come. A follow-up of Overseer's own does nothing twice. */
+      progress?: () => RequestProgress;
       onDecision?: (entry: {
         plugin: string;
         server: string;
@@ -397,20 +396,22 @@ export class PluginApprovals {
         approved: boolean;
       }) => void;
     } = {},
+    /** The calls of this request that may have done something, or that the owner declined. */
+    acted = new RequestRecord<Acted>(options.progress),
   ): PortableMcpCallAuthorization {
-    /** The calls of this request that may have done something. */
-    const acted: Acted[] = [];
-    const standing = ({ plugin, server, tool }: ToolOfServer) =>
-      options.isFollowUp?.() && tool.annotations?.readOnlyHint !== true
-        ? acted.filter(
-            (one) =>
-              one.plugin === plugin &&
-              one.server === server &&
-              one.tool === tool.name &&
-              one.state !== "not_run" &&
-              one.state !== "refused",
-          )
-        : [];
+    const madeEarlier = ({ plugin, server, tool }: ToolOfServer) =>
+      tool.annotations?.readOnlyHint === true
+        ? []
+        : acted
+            .earlier()
+            .filter(
+              ({ what }) =>
+                what.plugin === plugin &&
+                what.server === server &&
+                what.tool === tool.name &&
+                what.state !== "not_run" &&
+                what.state !== "refused",
+            );
     const authorize: PortableMcpCallAuthorization = async ({
       plugin,
       server,
@@ -443,15 +444,15 @@ export class PluginApprovals {
       const to = message && recipients(message);
       const matches = matchesOf(subject, message, toolArgs);
       const own = [...matches, { args: toolArgs }];
-      const act = () => {
+      const record = (state: "approved" | "declined") => {
         if (tool.annotations?.readOnlyHint === true) return;
-        const call: Acted = { plugin, server, tool: tool.name, matches: own, state: "approved" };
-        acted.push(call);
-        void callOutcome?.then((state) => (call.state = state));
+        const call: Acted = { plugin, server, tool: tool.name, matches: own, state };
+        acted.add(call);
+        if (state === "approved") void callOutcome?.then((cameTo) => (call.state = cameTo));
       };
       const settle = (outcome: PluginApprovalOutcome) => {
         const approved = outcome === "approved";
-        if (approved) act();
+        if (outcome === "approved" || outcome === "declined") record(outcome);
         if (outcome !== "approved") refuse?.(refusals[outcome]);
         if (decision === "require_approval")
           answered?.({
@@ -474,10 +475,15 @@ export class PluginApprovals {
         });
         return approved;
       };
-      const same = standing({ plugin, server, tool }).find((one) => shareOne(one.matches, own));
-      if (same && valid()) {
+      const same = madeEarlier({ plugin, server, tool }).findLast(({ what }) =>
+        shareOne(what.matches, own),
+      );
+      if (same?.repeat === "unasked" && valid()) {
+        const { state } = same.what;
         refuse?.(
-          `This request already made exactly this call, so it was not made again. ${BECAME[same.state]}`,
+          state === "declined"
+            ? `This request already asked the owner for exactly this, so they were not asked again. ${BECAME.declined}`
+            : `This request already made exactly this call, so it was not made again. ${BECAME[state]}`,
         );
         return false;
       }
@@ -524,6 +530,11 @@ export class PluginApprovals {
             ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
             : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
       };
+      if (same)
+        candidate.reason +=
+          same.what.state === "declined"
+            ? " You declined exactly this before, in the same request."
+            : " The same request already did exactly this once.";
       const parsedCard = pluginMcpApprovalSchema.safeParse(candidate);
       const card: PluginMcpApproval = parsedCard.success
         ? parsedCard.data
@@ -625,7 +636,15 @@ export class PluginApprovals {
       return settle(outcome);
     };
     return Object.assign(authorize, {
-      mayRepeat: (call: ToolOfServer) => standing(call).length > 0,
+      forThisRun: () => this.bind(scope, current, screen, refresh, options, acted.forThisRun()),
+      repeats(call: ToolOfServer & { arguments: Record<string, unknown> }) {
+        const calls = madeEarlier(call);
+        const same = calls.findLast(({ what }) =>
+          shareOne(what.matches, [{ args: call.arguments }]),
+        );
+        if (same?.repeat === "unclear") return "ask" as const;
+        if (calls.some(({ what }) => what.state !== "declined")) return "used" as const;
+      },
     });
   }
 

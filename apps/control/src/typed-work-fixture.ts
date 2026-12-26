@@ -58,10 +58,13 @@ export async function startTypedWork(
   const messenger = await installMessenger(directory, ledger);
   const extra = typeof runtimeOptions === "function" ? runtimeOptions(ledger) : runtimeOptions;
 
+  /** What a worker waits for before it sends. */
+  let mayStart: Promise<void> | undefined;
   /** What each worker was told: its system prompt and its task. */
   const workers: { prompt: string; task: string }[] = [];
   const brain = makeFakeBrainFactory(async (_agentId, given, _turn, tools) => {
     workers.at(-1)!.task = given;
+    await mayStart;
     const call = { to: given, caption: "Here", media: { mime_type: "text/plain" } };
     const { prompt } = workers.at(-1)!;
     const [original, photo] = [/overseer-file:[^ ]+/, /overseer-file:[^ ]+-photo/].map((ref) =>
@@ -263,6 +266,15 @@ export async function startTypedWork(
     requests,
     /** Scripts what the model does next. */
     follow: (steps: Step[]) => void (script = steps),
+    /** Keeps the workers that start from now on from sending until the returned function runs. */
+    holdWorkers() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      mayStart = promise;
+      return () => {
+        mayStart = undefined;
+        resolve();
+      };
+    },
     /** Keeps her at work on her next request until the returned function runs. */
     keepBusy: () => model.hold(),
     state: (id: string) => ledger.taskDispatchForCommand(id)?.state,

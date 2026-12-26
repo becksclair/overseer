@@ -26,6 +26,7 @@ import {
   operatorReply,
   voiceTask,
 } from "./runtime-fixture.ts";
+import { toolDefinition } from "./phone-runtime-fixture.ts";
 import { ambientSources, recordSources } from "./source-labels.ts";
 import {
   REPORT_RESULT_TOOL_NAME,
@@ -1299,8 +1300,18 @@ describe("through the runtime", () => {
   });
 });
 
+const SEARCH = "public_web_search";
+const NEVER_SLOW_MS = 1_000_000_000;
+
 /** A call whose request has its real tools, and what reaches the voice, in order. */
-async function delegated(options: { send?: () => void; losesSendBack?: boolean } = {}) {
+async function delegated(
+  options: {
+    send?: () => void;
+    losesSendBack?: boolean;
+    isSentBack?: boolean;
+    slowToolCallMs?: number;
+  } = {},
+) {
   let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
   const files: ((decision: string) => void)[] = [];
   const { ledger, coordinator } = workers(
@@ -1319,6 +1330,8 @@ async function delegated(options: { send?: () => void; losesSendBack?: boolean }
       onChanged: () => voice?.workerResultsChanged(SESSION),
     },
   );
+  let isJudged = false;
+  const searches: (() => void)[] = [];
   let tools: OperatorToolBinding | undefined;
   const operator = new (class extends FakeOperator {
     override async dispatch(
@@ -1343,6 +1356,15 @@ async function delegated(options: { send?: () => void; losesSendBack?: boolean }
     openAiRealtime: realtime,
     onError: () => {},
     ...(options.losesSendBack && { judgeReply: async () => "partial" as const }),
+    ...(options.isSentBack && {
+      judgeReply: async () => (isJudged ? "complete" : ((isJudged = true), "partial")),
+    }),
+    // Only a test that asks for it waits until a call counts as slow.
+    slowToolCallMs: options.slowToolCallMs ?? NEVER_SLOW_MS,
+    ownerWeb: () => ({
+      tools: [toolDefinition(SEARCH)],
+      invoke: () => new Promise((resolve) => searches.push(() => resolve({ kind: "result" }))),
+    }),
   });
   cleanups.push(call.close);
   voice = call.runtime;
@@ -1353,16 +1375,24 @@ async function delegated(options: { send?: () => void; losesSendBack?: boolean }
     realtime,
     operator,
     files,
+    /** Each search that is under way, to be answered by the test. */
+    searches,
     /** Runs one of the request's own tools, as its model would. */
     use: (name: string, args: Record<string, unknown>) =>
       tools!.invoke(name, args, { toolCallId: `use-${++calls}`, sources: [] }) as Promise<Reply>,
     /** Ends the request with these words. */
     answer(text: string) {
-      operatorReply(operator, "reply", text);
-      operatorFinish(operator, "done");
+      const run = operator.actions.length;
+      operatorReply(operator, `reply-${run}`, text);
+      operatorFinish(operator, `done-${run}`);
     },
     /** Where each message that holds these words came. */
     places: (words: string) => heard.flatMap((text, at) => (text.includes(words) ? [at] : [])),
+    /** How each message that holds these words came. */
+    ways: (words: string) =>
+      heard.flatMap((text) =>
+        text.includes(words) ? [text.startsWith("SAY ") ? "to say" : "to know"] : [],
+      ),
     line: () => heard.findIndex((text) => text.startsWith("SAY ")),
     finished: (count: number) =>
       until(
@@ -1377,6 +1407,29 @@ describe("a result that the call is about to be given to say", () => {
   const FRAMER = "The framer still has to name a pickup day";
 
   const spawn = { task_name: "Notes", message: "What am I still waiting for?" };
+
+  /** Its worker is done while a search that it called at once is under way. */
+  async function besideSearch(slowToolCallMs?: number) {
+    const at = await delegated({ slowToolCallMs });
+    const searched = at.use(SEARCH, {});
+    const waited = at.use("spawn_agent", spawn);
+    await until(() => at.files.length === 1 && at.searches.length === 1);
+    at.files[0]!(FRAMER);
+    await waited;
+    return { ...at, searched };
+  }
+
+  /** It answered with what its worker found, and was sent back for the rest. */
+  async function sentBack(slowToolCallMs?: number) {
+    const at = await delegated({ isSentBack: true, slowToolCallMs });
+    const waited = at.use("spawn_agent", spawn);
+    await until(() => at.files.length === 1);
+    at.files[0]!(FRAMER);
+    await waited;
+    at.answer(`${FRAMER}.`);
+    await until(() => at.operator.actions.length === 2);
+    return at;
+  }
 
   test("reaches her with the line first, and only then among what she knows", async () => {
     const { heard, files, use, answer, places, line } = await delegated();
@@ -1425,6 +1478,71 @@ describe("a result that the call is about to be given to say", () => {
     expect(line()).toBe(places("Teo offered Friday")[0]!);
     // The other one was neither taken back nor told again.
     expect(places(FRAMER)).toHaveLength(1);
+  });
+
+  test.each(["spawn_agent", "wait_agent", "send_input"])(
+    "is known at once if the request had stopped waiting for its worker (%s)",
+    async (name) => {
+      const { files, use, ways } = await delegated();
+      const limit = { timeout_ms: 1_000 };
+      if (name === "spawn_agent") await use(name, { ...spawn, ...limit });
+      else {
+        const { agentId } = (await use("spawn_agent", { ...spawn, wait: false })).data;
+        await until(() => files.length === 1);
+        if (name === "wait_agent") await use(name, { targets: [agentId], ...limit });
+        else {
+          files[0]!("Nothing is open");
+          await until(() => ways("Nothing is open").length === 1);
+          await use(name, { target: agentId, message: "Look again", ...limit });
+        }
+      }
+      files.at(-1)!(FRAMER);
+      await until(() => ways(FRAMER).length > 0);
+      expect(ways(FRAMER)).toEqual(["to know"]);
+    },
+  );
+
+  describe("while something else that it called at once is under way", () => {
+    test("still comes with the line first if that is quick", async () => {
+      const { searches, searched, answer, ways } = await besideSearch();
+      expect(ways(FRAMER)).toEqual([]);
+      searches[0]!();
+      await searched;
+      answer(`${FRAMER}.`);
+      await until(() => ways(FRAMER).length === 2);
+      expect(ways(FRAMER)).toEqual(["to say", "to know"]);
+    });
+
+    test("is known without the line if that takes long", async () => {
+      const { ways } = await besideSearch(1);
+      await until(() => ways(FRAMER).length > 0);
+      expect(ways(FRAMER)).toEqual(["to know"]);
+    });
+  });
+
+  describe("once the request was sent back for the rest", () => {
+    test("comes with the line first although it looks something up before", async () => {
+      const { use, answer, ways } = await sentBack();
+      await use("list_agents", {});
+      expect(ways(FRAMER)).toEqual([]);
+      answer("And nothing in the mail.");
+      await until(() => ways(FRAMER).length === 2);
+      expect(ways(FRAMER)).toEqual(["to say", "to know"]);
+    });
+
+    test("is known without the line when it goes on after that", async () => {
+      const { use, ways } = await sentBack();
+      await use("list_agents", {});
+      await use("list_agents", {});
+      expect(ways(FRAMER)).toEqual(["to know"]);
+    });
+
+    test("is known without the line when what it looks up takes long", async () => {
+      const { use, ways } = await sentBack(1);
+      void use(SEARCH, {});
+      await until(() => ways(FRAMER).length > 0);
+      expect(ways(FRAMER)).toEqual(["to know"]);
+    });
   });
 
   test("does not take back what the same worker had found before", async () => {
