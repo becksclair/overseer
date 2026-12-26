@@ -1311,6 +1311,62 @@ describe("what she knew before a new session of the same call", () => {
     expect(times(take().split(toldBefore)[1]!, move)).toBe(1);
   });
 
+  test("tells that a plan was cancelled which had only just lost its mark", () => {
+    const day = call();
+    const { slots, at, flush, take } = day;
+    slots.update(until(300, declinedLunch("14:00")));
+    slots.update(until(100, phone("14:00")));
+    flush();
+    slots.update(until(300, declinedLunch("14:00", "")));
+    at(200);
+    restart(day);
+    flush();
+    expect(take()).toContain("- Changed to: 14:00: Lunch (was: 14:00: Lunch (declined))");
+
+    // One calendar alone does not cancel it.
+    const cancelled = "- Cancelled or taken off the calendar: 14:00";
+    const review = event("review", "16:00: Review", "review@16");
+    slots.update(until(300, agenda("calendar", [review])));
+    flush();
+    expect(take()).not.toContain(cancelled);
+    slots.update(until(300, agenda("deviceCalendar", [review])));
+    flush();
+    expect(times(take(), cancelled)).toBe(1);
+  });
+
+  test("does not tell a move again that the other calendar told since", () => {
+    const day = call();
+    const { slots, at, flush, take } = day;
+    slots.update(until(300, google("14:00")));
+    slots.update(until(100, phone("14:00")));
+    flush();
+    at(200);
+    restart(day);
+    flush();
+    take();
+    slots.update(until(300, google("15:00")));
+    flush();
+    expect(times(take(), "- Changed to: 15:00")).toBe(1);
+    slots.update(until(300, phone("15:00")));
+    flush();
+    expect(take().split(toldBefore)[0]).not.toContain("Changed to");
+  });
+
+  test("repeats after a compaction a move that she was told of after the one before", () => {
+    const { slots, at, flush, take } = call();
+    slots.update(until(100, google("14:00")));
+    flush();
+    at(200);
+    slots.compacted();
+    slots.update(until(300, google("15:00")));
+    flush();
+    const move = "- Changed to: 15:00: Lunch (was: 14:00: Lunch)";
+    expect(times(take(), move)).toBe(1);
+    slots.compacted();
+    flush();
+    expect(take().split(toldBefore)[1]).toContain(move);
+  });
+
   test("stays known over a second one that comes before the next read", () => {
     const day = call();
     const { slots, at, flush, take } = day;

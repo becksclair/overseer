@@ -74,8 +74,9 @@ test("Settings lists each speed of a model as its own entry and saves the one pi
   model.pick("deepseek priority");
   expect(options().reasoningEffort).toBe("none");
   expect(note.textContent).toContain("Half price.");
-  expect(note.textContent).toContain("Another model applies the next time you talk.");
-  expect(note.textContent).toContain("A new effort applies from your next request.");
+  expect(note.textContent).toContain(
+    "The Brain model and effort are for calls and other work. Typed chat can have its own. Another model applies the next time you talk. A new effort applies from the next request.",
+  );
   expect(options()).toMatchObject({ brainModel: "deepseek", "brainSpeed:deepseek": "priority" });
 
   saved = save();
