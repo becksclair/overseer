@@ -7,34 +7,29 @@ import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
 import { type FunctionCall, type LiveGatewayOptions, OpenAiLiveGateway } from "./index.ts";
-import type { HeardJudge, HeardVerdict, OpenTurnJudge } from "./intent.ts";
+import type { HeardJudge, HeardVerdict } from "./intent.ts";
 
 ownClock();
 
 const QUESTION = "When does the courier come tomorrow?";
 const HERS = "The courier comes at half past eight.";
 const RESULT = "The courier comes tomorrow at 8:30.";
-const NOTE = "The owner asks when the courier comes. Please answer from the shared calendar now.";
 
 const turnEnds = () => Bun.sleep(2_000);
 /** Until a question that was not handed off is given to the operator all the same. */
 const handedOver = () => Bun.sleep(10_000);
 
-type Judges = {
-  heard?: (input: Parameters<HeardJudge>[0]) => HeardVerdict | undefined | Promise<HeardVerdict>;
-  isOpen?: (input: Parameters<OpenTurnJudge>[0]) => boolean | Promise<boolean>;
-};
+type Heard = () => HeardVerdict | undefined | Promise<HeardVerdict>;
 
 /** She is asked something, and nothing is handed off. `reply` is what she says to it, if anything. */
 async function asked(
-  { heard = () => "told", isOpen = () => false }: Judges = {},
+  { heard = () => "told" }: { heard?: Heard } = {},
   reply: string | undefined = HERS,
   options: Partial<LiveGatewayOptions> = {},
 ) {
   const calls: FunctionCall[] = [];
   const errors: unknown[] = [];
   const judged: Parameters<HeardJudge>[0][] = [];
-  const opened: Parameters<OpenTurnJudge>[0][] = [];
   const socket = new FakeSocket();
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
@@ -45,13 +40,9 @@ async function asked(
       return socket;
     },
     classify: async ({ dialogue }) => (dialogue.at(-1)!.text === QUESTION ? "delegate" : "none"),
-    judgeOpenTurn: async (input) => {
-      opened.push(input);
-      return isOpen(input);
-    },
     judgeHeard: async (input) => {
       judged.push(input);
-      return { verdicts: [await heard(input)], mayBegin: false };
+      return { verdicts: [await heard()], mayBegin: false };
     },
     onFunctionCall: async (call) => void calls.push(call),
     onError: (error) => errors.push(error),
@@ -88,12 +79,16 @@ async function asked(
     calls,
     errors,
     judged,
-    opened,
     owner,
     she,
     /** What she is given to say. */
     spoken: () => contents("commentary"),
     silent: () => contents("thinking"),
+    /** All that she is given, in order. */
+    reports: () =>
+      socket.sent.flatMap(({ type, content }) =>
+        /^session\.\w+\.append$/.test(type) && content ? [String(content)] : [],
+      ),
     answer: (
       output: Record<string, unknown>,
       input: { sources?: "kept-out"; providerCallId?: string } = {},
@@ -164,23 +159,6 @@ test("a judge that fails or is too late keeps no result back", async () => {
   }
 });
 
-test("a note that asks her to answer is not given to her to say once she has answered", async () => {
-  const c = await asked({ heard: () => "awaited" });
-  await handedOver();
-  await c.answer({ summary: NOTE, isLeftToVoice: true });
-  expect(c.opened).toEqual([{ said: QUESTION, reply: HERS }]);
-  expect(c.judged).toEqual([]);
-  expect(c.spoken()).toEqual([]);
-  expect(c.silent().filter((text) => text.includes(NOTE))).toHaveLength(1);
-});
-
-test("a note that asks her to answer makes her answer if she has only said that she is looking", async () => {
-  const c = await asked({ isOpen: () => true }, "One moment, I am looking.");
-  await handedOver();
-  await c.answer({ summary: NOTE, isLeftToVoice: true });
-  expect(c.spoken()).toEqual([NOTE]);
-});
-
 test("no judge is asked if she said nothing to the question", async () => {
   const c = await asked({}, "");
   await handedOver();
@@ -209,7 +187,7 @@ test("a question that was forgotten goes to no judge", async () => {
   await handedOver();
   c.gateway.forgetConversation("session");
   await c.answer({ summary: RESULT });
-  expect([...c.judged, ...c.opened]).toEqual([]);
+  expect(c.judged).toEqual([]);
 });
 
 test("a question from long ago is not judged, and its result is told", async () => {
@@ -271,24 +249,19 @@ test("a result that also answers something they added is told", async () => {
   c.owner(20_000, 21_000, "And who sent it?");
   await handedOver();
   expect(c.calls.map(({ name }) => name)).toEqual(["delegate_to_operator", "steer_operator"]);
-  await c.answer({ summary: NOTE, isLeftToVoice: true });
-  expect(c.spoken()).toEqual([NOTE]);
+  await c.answer({ summary: RESULT });
+  expect(c.spoken()).toEqual([RESULT]);
 });
 
 test("what she said before the question is no answer to it", async () => {
-  const c = await asked({}, HERS);
+  const c = await asked();
   await handedOver();
-  expect(c.calls).toHaveLength(1);
   c.owner(20_000, 21_000, QUESTION);
-  await turnEnds();
-  c.she(22_000, 23_000, "Still half past eight.");
   await handedOver();
   expect(c.calls).toHaveLength(2);
-  await c.answer(
-    { summary: NOTE, isLeftToVoice: true },
-    { providerCallId: c.calls[1]!.providerCallId },
-  );
-  expect(c.opened).toEqual([{ said: QUESTION, reply: "Still half past eight." }]);
+  await c.answer({ summary: RESULT }, { providerCallId: c.calls[1]!.providerCallId });
+  expect(c.judged).toEqual([]);
+  expect(c.spoken()).toEqual([RESULT]);
 });
 
 test("the work is over once its result is there, told or not", async () => {
@@ -300,11 +273,36 @@ test("the work is over once its result is there, told or not", async () => {
   expect(c.spoken()).toHaveLength(length);
 });
 
-test("the judge does not read the words of a result that is kept out", async () => {
-  const c = await asked();
+test("a result that is kept out is told, since no judge may compare its words with hers", async () => {
+  const c = await asked({}, "It is violet, as far as I remember.");
   await handedOver();
   await c.answer({ summary: "The password is tulip." }, { sources: "kept-out" });
-  expect(c.judged[0]!.results).toEqual([{ request: QUESTION, text: "(private)" }]);
+  expect(c.spoken()).toEqual(["The password is tulip."]);
+  expect(c.judged).toEqual([]);
+});
+
+test("the judge reads a note that leaves the question to her, and all that was said since", async () => {
+  const note = "The reminder was not saved: a time is missing. Ask the owner for it.";
+  const c = await asked({ heard: () => "awaited" }, "Let me look.");
+  await handedOver();
+  c.owner(20_000, 21_000, "Nora comes on Friday, by the way.");
+  await turnEnds();
+  c.she(22_000, 23_000, "Lovely, Friday it is.");
+  await turnEnds();
+  await c.answer({ summary: note });
+  expect(c.judged).toEqual([
+    {
+      dialogue: [
+        { role: "user", text: QUESTION },
+        { role: "assistant", text: "Let me look." },
+        { role: "user", text: "Nora comes on Friday, by the way." },
+        { role: "assistant", text: "Lovely, Friday it is." },
+      ],
+      results: [{ text: note }],
+      isSilent: false,
+    },
+  ]);
+  expect(c.spoken()).toEqual([note]);
 });
 
 test("the rest of an answer does not overtake the part before it", async () => {
@@ -322,6 +320,55 @@ test("the rest of an answer does not overtake the part before it", async () => {
     expect.stringContaining("Two couriers come."),
     expect.stringContaining("The second comes at noon."),
   ]);
+});
+
+for (const [what, output] of [
+  ["a failure", { status: "failed", message: "The calendar is offline." }],
+  ["a question", { status: "question", prompt: "Which courier do you mean?" }],
+  ["a cancellation", { status: "cancelled", reason: "The calendar is offline." }],
+  ["the end without more to say", { summary: "", earlierPartsTold: true }],
+] as const)
+  test(`${what} does not overtake the part before it`, async () => {
+    const verdict = Promise.withResolvers<HeardVerdict>();
+    const c = await asked({ heard: () => verdict.promise });
+    await handedOver();
+    const before = c.reports().length;
+    const part = c.answer({ status: "partial", summary: "Two couriers come." });
+    const next = c.answer(output);
+    await Bun.sleep(100);
+    expect(c.reports()).toHaveLength(before);
+    verdict.resolve("awaited");
+    await Promise.all([part, next]);
+    const [first, ...later] = c.reports().slice(before);
+    expect(first).toContain("Two couriers come.");
+    expect(later).toHaveLength(1);
+  });
+
+test("what they talked over is brought back, though she had begun to answer", async () => {
+  let now: HeardVerdict = "told";
+  const c = await asked({ heard: () => now });
+  await handedOver();
+  await c.answer({ summary: RESULT });
+  const read = () => c.silent().filter((text) => text.includes(RESULT));
+  expect(read()).toHaveLength(1);
+  now = "awaited";
+  c.owner(20_000, 21_000, "Sorry, a van went by.");
+  await turnEnds();
+  expect(read()).toHaveLength(2);
+  expect(c.spoken()).toEqual([]);
+});
+
+test("what she has told herself is not brought up again", async () => {
+  const c = await asked();
+  await handedOver();
+  await c.answer({ summary: RESULT });
+  c.owner(20_000, 21_000, "Good.");
+  await turnEnds();
+  c.owner(25_000, 26_000, "And what else?");
+  await Bun.sleep(60_000);
+  expect(c.judged).toHaveLength(2);
+  expect(c.silent().filter((text) => text.includes(RESULT))).toHaveLength(1);
+  expect(c.spoken()).toEqual([]);
 });
 
 test("a call that ends while it is judged is told nothing, and that is reported", async () => {

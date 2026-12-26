@@ -574,10 +574,6 @@ const forSpeaking = (replies: readonly Reply[]) =>
     .filter(Boolean)
     .join("\n\n");
 
-/** Whether they hold nothing but what the voice is to answer by itself. */
-const isLeftToVoice = (replies: readonly Reply[]) =>
-  replies.length > 0 && replies.every(({ text, forVoice }) => !text && forVoice);
-
 const voiceNotesOf = (task: ActiveTask) => [...(task.voiceNotes ?? [])].join("\n\n");
 
 /** The notes that replies already told to the call carried. */
@@ -743,7 +739,7 @@ const SEND_BACK = {
   },
 } as const;
 type TerminalOutput =
-  | { status: "completed"; summary?: string; isLeftToVoice?: boolean }
+  | { status: "completed"; summary?: string }
   | { status: "failed"; code: string; message: string; retryable: boolean }
   | { status: "cancelled"; reason?: string };
 
@@ -1470,9 +1466,6 @@ function normalizedTerminalOutput(ledger: Ledger, event: EventEnvelope): Termina
       return {
         status: "completed",
         ...(result ? { summary: voiceSummary(ledger, event.sessionId, result) } : {}),
-        ...(isLeftToVoice([{ text: event.payload.summary ?? "", forVoice: event.payload.forVoice }])
-          ? { isLeftToVoice: true }
-          : {}),
       };
     }
     case "TaskFailed":
@@ -1830,7 +1823,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       status: "completed",
       summary: voiceSummary(ledger, event.sessionId, forSpeaking(rest)),
       earlierPartsTold: true,
-      ...(isLeftToVoice(rest) ? { isLeftToVoice: true } : {}),
     };
   };
   // Android announces its logical call before the SDP POST. One intent per session
@@ -9600,11 +9592,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (all.endsWith(task.replyText ?? "")) task.replyText = all;
       // Later replies add to these rather than replacing them.
       task.accumulate = true;
-      void tellVoice(task, {
-        status: "partial",
-        summary: forSpeaking(fresh),
-        ...(isLeftToVoice(fresh) && { isLeftToVoice: true }),
-      }).then((told) => {
+      void tellVoice(task, { status: "partial", summary: forSpeaking(fresh) }).then((told) => {
         if (told || task.spokenReplies !== spoken) return;
         // Not spoken after all, so the end result still has to carry them.
         task.spokenReplies = before;
