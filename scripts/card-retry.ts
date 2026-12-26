@@ -226,8 +226,9 @@ export const cardRetry: ScenarioBuilder = (say) => {
             "Pídele que mire qué papel dijo Teo que usaras para la portada del atlas, y di que mientras quieres mirar bien el dibujo.",
             8,
           ),
-          // Long enough for the line to fall silent before the paper is found, and for her to tell it.
-          { do: "quiet", seconds: 35 },
+          // The paper has to reach her, and then the owner, while nothing is said to her. So the
+          // owner waits until she has told it, far past what the lookup takes.
+          { do: "quiet", seconds: 90, awaits: paper },
           goodbye(say),
         ],
       },

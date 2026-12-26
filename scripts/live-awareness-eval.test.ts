@@ -3,6 +3,7 @@ import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { ownClock } from "../packages/test-support/src/clock.ts";
+import { cardRetry } from "./card-retry.ts";
 import { assess, assessTyped, converse, typeIt } from "./live-awareness-eval.ts";
 import { assess as assessUnasked } from "./unasked-eval.ts";
 
@@ -59,6 +60,45 @@ test("never says she tapped a card that did not come, also after one that did", 
   await converse(lab as never, call as never, [tap, tap], []);
   expect([...new Set(told)]).toEqual(["Sent.", "Nothing came."]);
   expect(taps).toHaveLength(1);
+});
+
+/** How long a quiet that waits for `Corvid` lasts, with her words coming as `pieces`. */
+async function quietFor(pieces: readonly string[]) {
+  const began = Date.now();
+  const call = {
+    muteCaller: async () => {},
+    evidence: async () => ({
+      events: [],
+      assistantSpeech: [],
+      callerSpeech: [],
+      // A piece every ten seconds, after one from before the quiet, which counts for nothing.
+      trace: ["Corvid?", ...pieces]
+        .map((transcript, index) => ({
+          at: began - 1 + index * 10_000,
+          type: "session.output_transcript.delta",
+          transcript,
+        }))
+        .filter(({ at }) => at <= Date.now()),
+    }),
+  };
+  const step = { do: "quiet", seconds: 90, awaits: "Corvid" } as const;
+  const { quiet } = await converse({} as never, call as never, [step], []);
+  expect(quiet[0]!.awaits).toBe("Corvid");
+  return (Date.now() - began) / 1_000;
+}
+
+test("a quiet that waits for an answer ends once she has said it, or at its limit", async () => {
+  // Said after 20 s, however her words came in pieces.
+  const told = await quietFor(["Teo said Cor", "vid 240."]);
+  expect(told).toBeGreaterThanOrEqual(20);
+  expect(told).toBeLessThan(30);
+  expect(await quietFor(["Still looking."])).toBeGreaterThanOrEqual(90);
+});
+
+test("the card call keeps quiet until she has told which paper", () => {
+  const scene = cardRetry((english) => english);
+  const paper = scene.jobs!.find(({ id }) => id === "paper")!.result!;
+  expect(scene.calls[0]!.steps).toContainEqual({ do: "quiet", seconds: 90, awaits: paper });
 });
 
 test("nothing is waited for or done past the end of a call", async () => {

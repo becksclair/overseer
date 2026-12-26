@@ -38,8 +38,11 @@ export type Step =
        */
       tap?: true;
     }
-  /** Nobody is on the caller's end of the line. */
-  | { do: "quiet"; seconds: number };
+  /**
+   * Nobody is on the caller's end of the line. With `awaits`, a name that only the answer being
+   * waited for holds, this lasts until she has said it, and `seconds` at most.
+   */
+  | { do: "quiet"; seconds: number; awaits?: string };
 
 export type LabCallPlan = {
   brief: string;

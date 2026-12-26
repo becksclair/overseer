@@ -85,6 +85,7 @@ import {
   contestedTurns,
   deliveries,
   secretLeaks,
+  toldIntoQuiet,
   unpromptedStarts,
   type AwarenessCheck,
   type AwarenessFacts,
@@ -171,7 +172,7 @@ const windowStep = 20;
 
 type Moment = { at: number; step: string; words?: string };
 /** What a call has got to. */
-type Seen = { moments: Moment[]; quiet: { from: number; to: number }[] };
+type Seen = { moments: Moment[]; quiet: { from: number; to: number; awaits?: string }[] };
 
 /** Waits for a pause of `ms` in which neither of them speaks. Talk that never pauses goes on. */
 const pause = (call: LabCall, ms: number) =>
@@ -180,6 +181,15 @@ const pause = (call: LabCall, ms: number) =>
     const spokeAt = Math.max(...[...assistantSpeech, ...callerSpeech].map(({ endAt }) => endAt));
     return Date.now() - spokeAt > ms || undefined;
   }).catch(() => undefined);
+
+/** Whether her words since a moment hold `name`, however they came in pieces. */
+const sheSaid = (trace: DeviceCallEvidence["trace"], since: number, name: string) =>
+  trace
+    .filter(({ type, at }) => type === "session.output_transcript.delta" && at >= since)
+    .map(({ transcript }) => transcript)
+    .join("")
+    .toLowerCase()
+    .includes(name.toLowerCase());
 
 /** How often the caller has had an answer since a moment. */
 export function answersSince(
@@ -273,10 +283,23 @@ export async function converse(
     else if (step.do === "quiet") {
       if (!muted) {
         await beforeEnd(call.muteCaller(true));
-        quiet.push({ from: Date.now(), to: Infinity });
+        quiet.push({ from: Date.now(), to: Infinity, awaits: step.awaits });
         muted = true;
       }
-      await beforeEnd(Bun.sleep(step.seconds * 1000));
+      const { awaits } = step;
+      if (!awaits) await beforeEnd(Bun.sleep(step.seconds * 1000));
+      else {
+        const { from } = quiet.at(-1)!;
+        const told = await beforeEnd(
+          until(
+            `"${awaits}" from her`,
+            step.seconds * 1_000,
+            async () => sheSaid((await call.evidence()).trace, from, awaits) || undefined,
+          ).catch(() => false),
+        );
+        // She is let finish.
+        if (told) await beforeEnd(pause(call, 1_500));
+      }
     } else if (step.do === "talk") await beforeEnd(Bun.sleep(step.seconds * 1000));
     else if (step.do === "until")
       await beforeEnd(Bun.sleep(Math.max(0, since + step.seconds * 1000 - Date.now())));
@@ -978,10 +1001,11 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
               }),
         );
   // Whatever the scene, and only what was said while the line was up.
+  const spoken = spokenLines(record, lines).filter(({ at }) => at <= gone);
+  const hers = spoken.filter(({ who }) => who === "assistant");
+  checks.push(...toldIntoQuiet(record, record.moments, hers));
   const faultFacts: FaultFacts = {
-    spoken: spokenLines(record, lines)
-      .filter(({ at }) => at <= gone)
-      .map(({ at, who, text }) => ({ at: at - startedAt, who, text })),
+    spoken: spoken.map(({ at, who, text }) => ({ at: at - startedAt, who, text })),
     held: heldTurns(brainText, record.sessionId),
     results: record.ledger.flatMap(({ type, at, payload }) =>
       type === "TaskCompleted" || type === "TaskFailed"
@@ -1526,7 +1550,11 @@ export async function run(
         ...(cut.why && { cutShort: cut.why }),
         moments: seen.moments,
         // A silence that was still going on when the call was cut ends with it.
-        quiet: seen.quiet.map(({ from, to }) => ({ from, to: Math.min(to, Date.now()) })),
+        quiet: seen.quiet.map(({ from, to, awaits }) => ({
+          from,
+          to: Math.min(to, Date.now()),
+          awaits,
+        })),
         recallQueries: lab.recallQueries.filter(({ at }) => at >= call.startedAt),
         notesEditedByTheDaemon: await lab.foreignEdits(),
         ...(await lab.sideband(call.startedAt)),

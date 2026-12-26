@@ -6,7 +6,7 @@
  * A text model reads what was said and answers by meaning, never by phrases. Code takes the times
  * from the records and compares the texts.
  */
-import { plain, type AwarenessCheck } from "./live-awareness-checks.ts";
+import { plain, seconds, type AwarenessCheck } from "./live-awareness-checks.ts";
 import { readLists, type SpokenLine } from "./live-awareness-jobs.ts";
 import type { askModel } from "./voice-rehearsal.ts";
 
@@ -48,7 +48,6 @@ List nothing if there is no such line.`;
 
 const number = { type: "integer" };
 const string = { type: "string" };
-const seconds = (at: number) => `${Math.round(at / 100) / 10} s`;
 
 /** Asks only about what there is something to read of. */
 export async function readFaults(

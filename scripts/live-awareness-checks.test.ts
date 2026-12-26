@@ -4,6 +4,7 @@ import {
   contestedTurns,
   deliveries,
   secretLeaks,
+  toldIntoQuiet,
   unpromptedStarts,
   type AwarenessFacts,
 } from "./live-awareness-checks.ts";
@@ -267,5 +268,54 @@ describe("the lab's day", () => {
     expect(whatsappAnswer([chat], messages, "get_unread_messages", {})).toMatchObject({
       chats: [{ messages: [{ id: "1" }] }],
     });
+  });
+});
+
+describe("a silence kept for an answer", () => {
+  const quiet = [{ from: 20_000, to: 110_000, awaits: "Corvid" }];
+  // The first cue is another question, the second the one that asks for the answer.
+  const moments = [
+    { at: 1_000, step: "cue: the courier" },
+    { at: 10_000, step: "cue: the paper" },
+  ];
+  const note = { at: 60_000, content: "Teo said Corvid 240.", kind: "commentary", eventId: "a" };
+  const read = (
+    hers: readonly { at: number; text: string }[],
+    appended: readonly (typeof note)[] = [note],
+  ) =>
+    toldIntoQuiet({ quiet, appended: appended as Appended[] }, moments, hers).map(
+      (check) => `${check.status}: ${check.detail}`,
+    )[0];
+
+  test("passes when she tells it into the silence, also in two pieces", () => {
+    expect(read([{ at: 64_000, text: "It is Corvid 240." }])).toBe(
+      'pass: "Corvid": She told it 44 s into the quiet',
+    );
+    expect(
+      read([
+        { at: 64_000, text: "It is Cor" },
+        { at: 65_000, text: "vid 240." },
+      ]),
+    ).toStartWith("pass:");
+  });
+
+  test("fails when it reached her and she told it only afterwards, or never", () => {
+    const failed =
+      'fail: "Corvid": It reached her 40 s into the 90 s of quiet, and she had not told it by its end';
+    expect(read([])).toBe(failed);
+    expect(read([{ at: 120_000, text: "Corvid 240, by the way." }])).toBe(failed);
+  });
+
+  test("shows nothing when it came too late or she had told it before", () => {
+    expect(read([], [])).toBe(
+      'unverified: "Corvid": It had not reached her by the end of the 90 s of quiet',
+    );
+    expect(read([], [{ ...note, at: 120_000 }])).toStartWith("unverified:");
+    expect(read([{ at: 12_000, text: "Corvid, I think." }])).toBe(
+      'unverified: "Corvid": She told it before the quiet began',
+    );
+    // Said before it was asked for, the name is another matter.
+    expect(read([{ at: 2_000, text: "Corvid?" }])).toStartWith("fail:");
+    expect(toldIntoQuiet({ quiet: [{ from: 0, to: 1 }], appended: [] }, [], [])).toEqual([]);
   });
 });

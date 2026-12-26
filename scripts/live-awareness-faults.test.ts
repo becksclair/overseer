@@ -172,11 +172,12 @@ test("a call is checked from its own log, what was said on it and what its work 
       { type: "TaskCompleted", at: 150_000, payload: { summary: "The key is at the kiosk." } },
       { type: "TaskFailed", at: 160_000, payload: { message: "No line to the shop." } },
     ],
-    appended: [],
+    appended: [{ at: 151_000, content: "The key is at the kiosk.", kind: "commentary" }],
     changes: [],
     changedBefore: [],
     moments: [],
-    quiet: [],
+    // Kept for an answer that reached her and that she never told.
+    quiet: [{ from: 120_000, to: 190_000, awaits: "kiosk" }],
     recallQueries: [],
   });
   const turn = (session: string, startMs: number) => ({
@@ -222,6 +223,7 @@ test("a call is checked from its own log, what was said on it and what its work 
     checks: { id: string; status: string }[];
   };
   expect(checks.find(({ id }) => id === "held-request-answered")?.status).toBe("fail");
+  expect(checks.find(({ id }) => id === "told-into-quiet")?.status).toBe("fail");
   expect(await readFile(join(folder, "reconcile.md"), "utf8")).toContain(
     `the card to Nora reads "${CARD}"`,
   );
