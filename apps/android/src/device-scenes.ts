@@ -6,12 +6,20 @@ type Activity = NonNullable<ChatTimelineOptions["sceneActivity"]>;
 
 export function deviceSceneActivity(read: Activity["read"]) {
   const listeners = new Set<() => void>();
+  const conversation = new Set<() => void>();
   let state = read();
   return {
     read: () => state,
     subscribe(notify: () => void) {
       listeners.add(notify);
       return () => listeners.delete(notify);
+    },
+    onConversationChange(notify: () => void) {
+      conversation.add(notify);
+      return () => conversation.delete(notify);
+    },
+    received() {
+      for (const notify of conversation) notify();
     },
     update() {
       const next = read();

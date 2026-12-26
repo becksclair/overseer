@@ -135,11 +135,12 @@ function ApparitionScene({
     }
     if (pending || closed || denied || offline) return;
     let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let revision: number | undefined;
     let delay = 2000;
     let retrying = false;
     async function read() {
+      timer = undefined;
       try {
         const state = apparitionStateSchema.parse(await request({ id, revision }));
         if (stopped) return;
@@ -162,11 +163,21 @@ function ApparitionScene({
       timer = setTimeout(read, delay);
     }
     void read();
+    // Wake a slow poll once per burst. Leave an in-flight read or an outage retry alone.
+    const unsubscribe = activity?.onConversationChange(() => {
+      if (retrying || delay <= 2000) return;
+      delay = 0;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        void read();
+      }
+    });
     return () => {
       stopped = true;
+      unsubscribe?.();
       clearTimeout(timer);
     };
-  }, [visible, pending, closed, id, request, mobile, denied, offline, handleRefusal]);
+  }, [visible, pending, closed, id, request, activity, mobile, denied, offline, handleRefusal]);
 
   // Cleanup belongs to the old layout. Never send it through a replacement connection.
   const mayClearLayout = useEffectEvent((owner?: object) => !denied && owner === connection);

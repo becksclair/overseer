@@ -1262,7 +1262,10 @@ const chat = createConversation({
     seenReporter.clear();
     updateComposer();
   },
-  onReceived: (sessionId, sequence) => seenReporter.received(sessionId, sequence),
+  onReceived(sessionId, sequence) {
+    seenReporter.received(sessionId, sequence);
+    sceneActivity.received();
+  },
   onMissed: applyToOwnWork,
   onReach(reach) {
     chatReach = reach;

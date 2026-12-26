@@ -184,6 +184,13 @@ test("mobile scenes observe coverage, call activity and a fresh connection after
   const stop = activity.subscribe(() => updates.push(activity.read()));
   activity.update();
   expect(activity.read()).toBe(initial);
+  let wakes = 0;
+  const unsubscribe = activity.onConversationChange(() => wakes++);
+  activity.received();
+  unsubscribe();
+  activity.received();
+  expect(wakes).toBe(1);
+  expect(activity.read()).toBe(initial);
   for (const change of [
     { covered: true },
     { covered: false },

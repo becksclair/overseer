@@ -78,6 +78,7 @@ export interface ChatTimelineOptions {
   sceneActivity?: {
     read(): { connection?: object; covered: boolean; onCall: boolean };
     subscribe(notify: () => void): () => void;
+    onConversationChange(notify: () => void): () => void;
     refused(error: unknown): boolean;
   };
   githubPreview?: (href: string) => Promise<GithubPreview | null>;
