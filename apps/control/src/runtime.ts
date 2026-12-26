@@ -1029,8 +1029,8 @@ export type OperatorRuntimeOptions = Omit<
     }): boolean;
     /**
      * The latest silent update about one watched thing; a newer one replaces it. `standing` marks a
-     * rule Overseer enforces, not outside data. `toSay` is asked for at the next
-     * pause, for her to say.
+     * rule Overseer enforces, not outside data. `toSay` is asked for once they
+     * are not speaking, for her to say.
      */
     noteWatch?(input: {
       voiceSessionId: string;

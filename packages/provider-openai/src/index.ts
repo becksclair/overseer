@@ -888,7 +888,7 @@ type WatchFact = {
   standing?: StandingRule;
   toldWhenSending?: true;
   bare?: boolean;
-  /** Still to be said at the next pause, as it holds by then. */
+  /** Still to be said once they are not speaking, as it holds by then. */
   toSay?: () => string | undefined;
   /** About the connection it was told to. One that takes its place does not get it from here. */
   thisConnectionOnly?: boolean;
@@ -7812,7 +7812,7 @@ export class OpenAiLiveGateway {
 
   /**
    * The same call on a new connection. It has been told nothing of this yet, and what she still has
-   * to say is said there, at a pause.
+   * to say is said there.
    */
   private carryOver(call: ActiveCall): void {
     const left = this.leftOver.get(call.voiceSessionId);
@@ -7858,24 +7858,33 @@ export class OpenAiLiveGateway {
 
   private isSomeoneSpeaking(call: ActiveCall): boolean {
     return (
-      call.open.user !== undefined ||
+      this.isOwnerSpeaking(call) ||
       call.open.assistant !== undefined ||
-      call.userSpeechStopped === false ||
       Date.now() < Math.max(call.ackDueUntil ?? 0, call.outputPlayoutUntil ?? 0)
     );
   }
 
+  private isOwnerSpeaking(call: ActiveCall): boolean {
+    return call.open.user !== undefined || call.userSpeechStopped === false;
+  }
+
   /**
    * She has it silently by now. Unless it was replaced or taken back, she gets to say it too. It
-   * waits out Analysis Mode, and goes on with the call to a new connection.
+   * waits out Analysis Mode, and goes on with the call to a new connection. Like any result it can
+   * come while she speaks: a brisk call may have no moment in which nobody does. Then it can be
+   * passed over as well, so it is followed until they have heard it.
    */
   private sayFact(call: ActiveCall, key: string, fact: WatchFact): void {
     if (call.closed || !fact.toSay) return;
     if (call.watchFacts.get(key) !== fact) return;
     const isAway = call.analysis || call.privateExit || call.standby;
-    if (!isAway && !this.isSomeoneSpeaking(call)) {
-      const content = fact.toSay();
-      if (!content || this.append(call, "commentary", undefined, content, fact.sources)) {
+    const isAckDue = Date.now() < (call.ackDueUntil ?? 0);
+    if (!isAway && !isAckDue && !this.isOwnerSpeaking(call)) {
+      const { toSay } = fact;
+      const content = toSay();
+      const isSent = content && this.append(call, "commentary", undefined, content, fact.sources);
+      if (isSent) this.followNews(call, fact.brief, () => toSay() !== undefined, fact.sources);
+      if (!content || isSent) {
         delete fact.toSay;
         return;
       }
@@ -7889,7 +7898,8 @@ export class OpenAiLiveGateway {
    * `standing` is for a rule Overseer itself enforces: she can rely on it, so it is not wrapped as
    * outside data, and it stays through a compaction. `bare` is for a fact Overseer itself states
    * about what is happening: it goes as it is, with no word on what to do with it. `toSay` is for
-   * one she should not keep to herself: she has it silently at once, and is given this at a pause.
+   * one she should not keep to herself: she has it silently at once, and is given this once they
+   * are not speaking.
    */
   noteWatch(input: {
     voiceSessionId: string;
@@ -9359,13 +9369,18 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * She was just given word of what became of a request, in Overseer's own words. Like a result, it
+   * She was just given word of what became of something, in Overseer's own words. Like a result, it
    * can be passed over, and then the owner waits for something that will not come.
    */
-  private followNews(call: ActiveCall, about: string, isPending?: () => boolean): void {
+  private followNews(
+    call: ActiveCall,
+    about: string,
+    isPending?: () => boolean,
+    sources: Sources = [],
+  ): void {
     const id = call.lastAppend!;
     const isPassing = !this.opts.judgeHeard || !this.isOwnersCall(call);
-    call.unheard.sent(id, { about, sources: [], isPending, unread: new Set([id]), isPassing });
+    call.unheard.sent(id, { about, sources, isPending, unread: new Set([id]), isPassing });
   }
 
   /**

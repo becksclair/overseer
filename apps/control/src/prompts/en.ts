@@ -54,8 +54,8 @@ export interface ControlPrompts {
   /**
    * State of an approval card, for a voice model that cannot see it. Every device of the owner with
    * the app open shows it, or `onlyHere` just the one that asked, because of a secret. `toSay`:
-   * worded for her to say at the next pause, when what the owner approved did not come about. With
-   * "new card", another one for the same is up by then.
+   * worded for her to say once they are not speaking, when what the owner approved did not come
+   * about. With "new card", another one for the same is up by then.
    */
   readonly approvalCardBrief: (
     change: PluginApprovalChange & { onlyHere?: boolean },
