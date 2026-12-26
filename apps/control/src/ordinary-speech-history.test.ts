@@ -182,10 +182,10 @@ test("words recorded during the next call are read where they were said", async 
     say("input", "Make it two tickets.", 1_300);
     await timers.until(() => kept().includes("Make it two tickets."));
     expect(texts(ledger.transcriptTailNow("book")!.items)).toEqual(marked);
-    expect(texts(ledger.transcriptTailWithAdded("book")!.items)).toEqual([
-      ...marked,
-      "Make it two tickets.",
-    ]);
+    expect(ledger.messageRequest("book", 1000)).toMatchObject({
+      instruction: "Is the fair on?\nGood, book it.\nMake it two tickets.",
+      hasNewSpeech: true,
+    });
     said.push("Make it two tickets.");
     expect(texts(readBtwContextSnapshot(ledger.database, sessionId))).toEqual(said);
 

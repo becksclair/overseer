@@ -97,6 +97,7 @@ import {
   type VoiceUpdateBatch,
   type Event,
   type EventEnvelope,
+  voiceTurnLeg,
   type VoiceProvider,
   type SessionOwner,
   type SessionCatalogCursor,
@@ -8155,16 +8156,47 @@ export class Ledger {
     return this.readPicked(task.sessionId, from, isOutside);
   }
 
-  /** The same with what was said on the call since, for a request that the owner has added to. */
-  transcriptTailWithAdded(commandId: string): TaskSteerTranscriptTail | undefined {
+  /**
+   * The owner's latest whole turns on the call that asked, including speech that never steered
+   * the task. The task's fitted tail can cut a condition off a turn or include a previous call.
+   */
+  messageRequest(commandId: string, maxChars: number) {
     return this.transaction(() => {
       const task = this.storedTail(commandId);
-      const asked = task?.stored.from;
-      if (!task || !asked?.isSpoken) return;
-      const { last_event_sequence } = this.session(task.sessionId);
-      const pick = [task.sessionId, last_event_sequence, asked.callId, true] as const;
-      const { from } = this.pickTaskSteerTranscriptTailInside(...pick);
-      return from && this.readPicked(task.sessionId, from);
+      const from = task?.stored.from;
+      if (!task || !from?.isSpoken || !from.callId) return;
+      const { sessionId } = task;
+      const cleared = readCleared(this.database, sessionId, from.callId);
+      type Words = Pick<EventEnvelope, "eventId" | "sequence" | "createdAt"> & {
+        text: string | null;
+      };
+      const rows = this.database
+        .query<Words, [string, number]>(`
+        SELECT event_id AS eventId, sequence, created_at AS createdAt,
+          CASE WHEN envelope_json ->> '$.ingestionPolicy' IS NOT 'exclude'
+            THEN envelope_json ->> '$.payload.text' END AS text
+        FROM session_events WHERE session_id = ? AND sequence > ? AND event_type = 'UserTurnFinal'
+        ORDER BY sequence DESC
+      `)
+        .iterate(sessionId, cleared.through);
+      const turns: string[] = [];
+      let instruction = "";
+      for (const row of inSpokenOrder(this.database, sessionId, rows)) {
+        const leg = voiceTurnLeg(row.eventId);
+        if (!leg) continue;
+        if ((this.usage.logicalCallForLeg(sessionId, leg) ?? leg) !== from.callId) break;
+        if (cleared.hides(row) || !row.text) break;
+        const whole = instruction ? row.text + "\n" + instruction : row.text;
+        if (whole.length > maxChars) break;
+        instruction = whole;
+        turns.push(row.eventId);
+      }
+      if (!instruction) return;
+      return {
+        instruction,
+        revision: JSON.stringify([turns, instruction]),
+        hasNewSpeech: !from.turns.includes(turns[0]!),
+      };
     });
   }
 

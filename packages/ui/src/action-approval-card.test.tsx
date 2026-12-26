@@ -360,3 +360,11 @@ test("an attached picture, recording or video can be looked at or played on the 
   expect(html).toContain('aria-label="Play clip.mp4"');
   expect(html.match(/ui-voice-play"/gu)).toHaveLength(1);
 });
+
+test("the owner sees what Send remembers and why a repeated message needs attention", () => {
+  for (const approval of [chatApproval(), emailApproval()]) {
+    const reason =
+      "Send also remembers this address for Mum. This request has already tried to send it.";
+    expect(render({ ...approval, reason } as ActionApproval)).toContain(reason);
+  }
+});

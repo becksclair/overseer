@@ -152,7 +152,7 @@ import {
   isPhoneLineLiveWsMessage,
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
-import { latestOwnerWords, statementKey, type AskedDoubt, type OwnerAsked } from "./owner-asked.ts";
+import { statementKey, type AskedDoubt, type OwnerAsked } from "./owner-asked.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
@@ -464,6 +464,7 @@ type SocketData = {
   /** It shows a summary of any length. Others refuse a card whose summary is not short. */
   longApprovalCards?: boolean;
   chatRepeatWarnings?: boolean;
+  messageApprovalReasons?: boolean;
   /** 1 shows pictures and plays audio, 2 also plays video. */
   approvalFilePreviews?: number;
   draftCards?: boolean;
@@ -2448,6 +2449,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return scope && { ...scope, connectionEpoch };
         },
         false,
+        socket.data.messageApprovalReasons,
       );
     });
   }
@@ -5933,6 +5935,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.pluginApprovalCards && value.messageApprovalCards === 1;
             data.chatApprovalCards = data.pluginApprovalCards && value.chatApprovalCards === 1;
             data.chatRepeatWarnings = value.chatRepeatWarnings === 1;
+            data.messageApprovalReasons = value.messageApprovalReasons === 1;
             data.longApprovalCards = data.pluginApprovalCards && value.longApprovalCards === 1;
             data.approvalFilePreviews = [1, 2].find(
               (version) => version === value.approvalFilePreviews,
@@ -6898,7 +6901,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const shows = data[ANSWERED_BY[answer.kind]] === true;
             if (!shows && (!lookup || isCoding)) throw new Error("No such card is available");
             const scope = () => daemonToolScope(command.sessionId, socket);
-            await settleAnswer(socket, command, () => answerCard(answer, owner, scope, lookup));
+            await settleAnswer(socket, command, () =>
+              answerCard(answer, owner, scope, lookup, data.messageApprovalReasons),
+            );
             return;
           }
           if (lookup) {
@@ -7843,15 +7848,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * The owner's own words in this request, as they typed or said them, if they may be judged. What
        * they have `added` to one is only known on a call, where each of their turns is kept.
        */
-      const wordsToJudge = (added: boolean) => {
+      const wordsToJudge = () => {
         const dispatch = judgedDispatch(ledger, expected);
         if (!dispatch) return;
-        if (trigger === "user") return added ? undefined : dispatch.instruction;
-        // On a call the job is in the words of the one who passed it on.
-        const tail = added
-          ? ledger.transcriptTailWithAdded(dispatchId)
-          : ledger.transcriptTailNow(dispatchId);
-        return latestOwnerWords(tail?.items ?? [], TOOL_INTENT_LIMITS.instructionChars);
+        const additions = progress?.().additions;
+        const words =
+          trigger === "user"
+            ? {
+                instruction: dispatch.instruction,
+                revision: dispatch.instruction,
+                hasNewSpeech: false,
+              }
+            : ledger.messageRequest(dispatchId, TOOL_INTENT_LIMITS.instructionChars);
+        if (!words) return;
+        return { ...words, additions };
       };
       /**
        * What she said that the owner asked for before she had the words of anyone else, and how often
@@ -7867,24 +7877,30 @@ export function createControlService(options: ControlServiceOptions = {}) {
         );
         return async (message, signal) => {
           const { to, text, subject } = message;
-          const added = progress?.().additions;
-          const hasAdded = added !== additions;
-          if (!hasAdded && clean.has(statementKey(message))) return;
-          const instruction = wordsToJudge(!!added);
-          const verdict =
-            instruction &&
-            (await options.judgeAskedMessage?.({
-              instruction,
+          const changed = "You have added something since.";
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const words = wordsToJudge();
+            if (!words) return "Nobody could check that you asked for it.";
+            const stillCurrent = () => {
+              const now = wordsToJudge();
+              return now?.revision === words.revision && now.additions === words.additions;
+            };
+            const hasAdded = words.additions !== additions || words.hasNewSpeech;
+            if (trigger === "user" && words.additions) return changed;
+            if (!attempt && !hasAdded && clean.has(statementKey(message))) return stillCurrent;
+            const verdict = await options.judgeAskedMessage?.({
+              instruction: words.instruction,
               tool: "send_message",
               arguments: JSON.stringify({ recipient: to, text, ...(subject && { subject }) }),
               sources: sourceLabels(readFrom),
               signal,
-            }));
-          const isAligned = verdict === "aligned";
-          // What they said while it was under way was in none of the words it was shown.
-          if (progress?.().additions !== added || (hasAdded && !isAligned))
-            return "You have added something since.";
-          if (!isAligned) return "Kate had read something before that is not from you.";
+            });
+            if (!stillCurrent()) continue;
+            if (verdict === "aligned") return stillCurrent;
+            if (hasAdded || attempt) return changed;
+            return "Kate had read something before that is not from you.";
+          }
+          return changed;
         };
       };
       const approve = !ephemeralReplay
@@ -7907,7 +7923,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ownerReturns: () => ownerTrusted() && ownerReturns(expected),
               goesOn: () => bindOptions?.afterCall?.ownerHolds() === true,
               progress,
-              ...(isOwnerAlone && { ownerAsks }),
+              ...(isOwnerAlone && {
+                ownerAsks,
+                spanish: personaLanguage(ledger.personaSnapshot(sessionId)) === "es-ES",
+              }),
               onDecision({ plugin, mayChange, approved }) {
                 if (approved && mayChange && plugin !== SCENE_PLUGIN)
                   webAddresses.hasPluginWritten = true;

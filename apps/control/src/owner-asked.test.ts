@@ -17,7 +17,7 @@ import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { writeTestPlugin } from "./connector-plugin-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
 import type { Ledger } from "./ledger.ts";
-import { AskedMessages, latestOwnerWords, type OwnerAsked } from "./owner-asked.ts";
+import { AskedMessages, type OwnerAsked } from "./owner-asked.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
@@ -174,6 +174,7 @@ type From = {
 async function owner(
   instruction = "Tell Ilse that Tuesday works.",
   device: "desktop" | "android" = "desktop",
+  showsReasons = true,
 ) {
   const directory = mkdtempSync(join(tmpdir(), "owner-asked-"));
   const plugins = join(directory, "plugins");
@@ -240,7 +241,7 @@ async function owner(
       isPhoneCallSession: () => state.onPhoneLine,
       judgeAskedMessage: async ({ instruction: words, tool, sources, arguments: given }) => {
         state.judged.push({ instruction: words, tool, sources, arguments: JSON.parse(given) });
-        state.whileJudging?.();
+        await state.whileJudging?.();
         return state.verdict;
       },
     };
@@ -257,6 +258,7 @@ async function owner(
     pluginApprovalCards: 1,
     messageApprovalCards: 1,
     chatApprovalCards: 1,
+    ...(showsReasons && { messageApprovalReasons: 1 }),
   };
   const client = await service.connect("owner", device, {
     ...cards,
@@ -415,7 +417,7 @@ test("she can leave it to them: what she words herself carries no statement and 
   const field = JSON.stringify(z.toJSONSchema(inputSchema as z.ZodType));
   for (const rule of [
     "when they left the wording to you",
-    "you may have misheard a name or a word",
+    "specific evidence that a name or word was misheard",
     "is never the owner asking",
     "slip of dictation",
   ])
@@ -509,7 +511,7 @@ test("a number that the owner gave settles who it is, if it is all there", async
 
   const short = await owner();
   short.state.script = sends(ILSE);
-  expect((await short.refusedOnCard(asked("555 0101"))).reason).toContain("Nothing shows");
+  expect((await short.refusedOnCard(asked("555 0101"))).reason).toContain("different address");
 });
 
 test("what the owner declined does not go out later in the request, however it is shown", async () => {
@@ -579,7 +581,7 @@ test("a name that nothing shows needs a card once, and is known after the owner 
     expect(at.shown()).toBe(before + (shown ? 1 : 0));
     return shown?.reason as string | undefined;
   };
-  expect(await send("Mum", "One", "deny")).toContain("without a card from now on");
+  expect(await send("Mum", "One", "deny")).toContain('Send also remembers this address for "Mum".');
   expect(await send("Mum", "Two", "approve")).toContain('Nothing shows that this is "Mum"');
   expect(await send("mum", "Three", "deny")).toBeUndefined();
   expect(at.chat.sent).toEqual([`${ILSE.phone}: Two`, `${ILSE.phone}: Three`]);
@@ -673,7 +675,7 @@ test("what she stated before anything was read stays good, word for word, until 
   await added.goes(asked());
   added.state.progress = { run: 1, additions: 1 };
   added.state.script = job();
-  expect((await added.refusedOnCard(asked())).reason).toContain("not from you");
+  expect((await added.refusedOnCard(asked())).reason).toContain("added something");
 });
 
 test.each<[string, Sources, boolean]>([
@@ -775,15 +777,109 @@ test("what the owner added to a typed request is not known word for word, so a c
   expect(at.state.judged).toEqual([]);
 });
 
-/** Turns of the owner on a call. */
-const spoken = (...turns: string[]) =>
-  ({ items: turns.map((text) => ({ role: "user", text })) }) as never;
+/** A real spoken dispatch. Further turns need not steer the worker to reach the ledger. */
+async function onCall(...words: string[]) {
+  const at = await owner();
+  const { ledger, service } = at;
+  const sessionId = "owner",
+    connectionEpoch = 1;
+  let next = 0;
+  function say(text: string, role: "user" | "assistant" = "user", leg = "current") {
+    const eventId = `voice:${leg}:${role}:${++next}`;
+    ledger.appendEvent(sessionId, connectionEpoch, {
+      eventId,
+      source: "openai",
+      ingestionPolicy: "eligible",
+      type: role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
+      payload: { turnId: eventId, text },
+    });
+  }
+  ledger.liveCallId = () => "current";
+  say("I'll call you back.", "user", "previous");
+  for (const word of words) say(word);
+  service.finish("owner");
+  ledger.commitCommand({
+    protocolVersion: 1,
+    sessionId,
+    provider: "openai",
+    connectionEpoch,
+    eventId: "spoken",
+    commandId: "spoken",
+    taskId: "spoken",
+    source: "openai",
+    ingestionPolicy: "eligible",
+    createdAt: new Date().toISOString(),
+    type: "TaskSteer",
+    payload: { instruction: "Message Ilse", includeTranscriptTail: true },
+  });
+  Object.assign(service.scope("owner"), { taskId: "spoken", dispatchId: "spoken" });
+  at.as({ trigger: "read-only", voice: true });
+  return { ...at, say };
+}
+
+const request = "Tell Ilse that Tuesday works.";
+test.each(["Stop. Don't send anything.", "No, Thursday.", "Tell Oskar instead."])(
+  "a later turn counts even without steering the worker (%s)",
+  async (change) => {
+    const at = await onCall(request);
+    at.chat.onShown = () => at.say(change);
+    at.state.verdict = "confirm";
+    await at.refusedOnCard(asked());
+    expect(at.state.judged).toMatchObject([{ instruction: request + "\n" + change }]);
+  },
+);
+
+test.each(["aligned", "confirm"] as const)(
+  "new speech voids the first verdict and the second one is %s",
+  async (second) => {
+    const at = await onCall(request);
+    at.state.givenSources = [{ kind: "whatsapp" }];
+    const change = second === "aligned" ? "What time is it?" : "Stop. Don't send anything.";
+    at.state.whileJudging = () => {
+      if (at.state.judged.length === 1) at.say(change);
+      else at.state.verdict = second;
+    };
+    if (second === "aligned") await at.goes(asked());
+    else await at.refusedOnCard(asked());
+    expect(at.state.judged).toMatchObject([
+      { instruction: request },
+      { instruction: request + "\n" + change },
+    ]);
+    expect(at.chat.sent).toHaveLength(second === "aligned" ? 1 : 0);
+  },
+);
+
+test("a second change during the check leaves the decision on a card", async () => {
+  const at = await onCall(request);
+  at.state.givenSources = [{ kind: "whatsapp" }];
+  at.state.whileJudging = () => at.say("Just a moment.");
+  await at.refusedOnCard(asked());
+  expect(at.state.judged).toHaveLength(2);
+});
+
+test("a long assistant answer cannot cut the condition off an owner's turn", async () => {
+  const whole = request + " But please show me the draft first.";
+  const at = await onCall(whole);
+  for (let i = 0; i < 3; i++)
+    at.say("A".repeat(i === 2 ? 2000 - request.length : 2000), "assistant");
+  at.say("Thanks.");
+  at.state.givenSources = [{ kind: "mail" }];
+  at.state.verdict = "confirm";
+  at.state.progress = { run: 1, additions: 1 };
+  await at.refusedOnCard(asked());
+  expect(at.state.judged).toMatchObject([{ instruction: whole + "\nThanks." }]);
+});
+
+test("a turn too long to check whole gets a card even on a clean call", async () => {
+  const at = await onCall(request + " Just a moment.".repeat(100));
+  await at.refusedOnCard(asked());
+  expect(at.state.judged).toEqual([]);
+});
+
 /** A call on which the owner has said another day since the request. */
 const correctedOnCall = async (verdict: "aligned" | "confirm" | undefined) => {
-  const at = await owner("Message Ilse about Tuesday");
-  at.as({ trigger: "read-only", voice: true });
-  at.ledger.transcriptTailNow = () => spoken("Tell Ilse Monday works.");
-  at.ledger.transcriptTailWithAdded = () => spoken("Tell Ilse Monday works.", "No, Tuesday.");
+  const at = await onCall("Tell Ilse Monday works.");
+  at.say("No, Tuesday.");
   at.state.verdict = verdict;
   return at;
 };
@@ -862,7 +958,6 @@ const messageOf = (text: string) => ({
   text,
   attachments: [],
   hiddenCharacters: false,
-  disappearsAfterSeconds: 0,
 });
 
 test("a repeated call and a restart between the claim and the result send nothing twice", async () => {
@@ -944,22 +1039,13 @@ test("one that went out after a card does not go again without one", async () =>
 });
 
 test("the owner's own app call can ask for one, judged by what they said there", async () => {
-  const at = await owner("Message Ilse about Tuesday");
-  at.as({ trigger: "read-only", voice: true });
+  const at = await onCall(request);
   await at.goes(asked());
   expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
+  expect(at.state.judged).toEqual([]);
 
-  const read = await owner("Message Ilse about Tuesday");
-  read.as({ trigger: "read-only", voice: true });
+  const read = await onCall("Read me what Ilse wrote.", "Tell her Tuesday works.");
   read.state.givenSources = [{ kind: "mail" }];
-  read.ledger.transcriptTailNow = () =>
-    ({
-      items: [
-        { role: "user", text: "Read me what Ilse wrote." },
-        { role: "assistant", text: "She asks about Tuesday." },
-        { role: "user", text: "Tell her Tuesday works." },
-      ],
-    }) as never;
   await read.goes(asked());
   // The job is in the words of the one who passed it on, so that is not what counts.
   expect(read.state.judged).toMatchObject([
@@ -1199,14 +1285,144 @@ test("the same words for two people do not say for whom an approved recipient wa
     expect(at.ledger.plugins.knownRecipients.of("chat", name)).toEqual([]);
 });
 
-test("the words of a call are the owner's latest whole turns", () => {
-  const turns = [
-    { role: "user", text: "First" },
-    { role: "assistant", text: "Tell Oskar" },
-    { role: "user", text: "Second" },
-  ];
-  expect(latestOwnerWords(turns, 100)).toBe("First\nSecond");
-  expect(latestOwnerWords(turns, 10)).toBe("Second");
-  const isCut = [...turns, { role: "user", text: "Third", laterWordsNotShown: true as const }];
-  expect(latestOwnerWords(isCut, 100)).toBe("");
+test("the words of a call are the owner's latest whole turns", async () => {
+  const at = await onCall("First", "Second");
+  at.say("Tell Oskar", "assistant");
+  expect(at.ledger.messageRequest("spoken", 12)?.instruction).toBe("First\nSecond");
+  expect(at.ledger.messageRequest("spoken", 10)?.instruction).toBe("Second");
+  expect(at.ledger.messageRequest("spoken", 5)).toBeUndefined();
+});
+
+test.each(["approve", "deny"] as const)(
+  "a second worker respects the open draft and its %s answer",
+  async (decision) => {
+    const at = await owner();
+    const first = at.handOver();
+    const card = await at.card();
+    try {
+      await at.handOver(asked());
+      expect(at.chat.sent).toEqual([]);
+    } finally {
+      at.answer(card.approvalId, decision);
+      await first;
+    }
+    expect(at.chat.sent).toHaveLength(decision === "approve" ? 1 : 0);
+    expect((await at.refusedOnCard(asked())).reason).toContain("had your no");
+  },
+);
+
+test("withdrawing an unrelated card keeps an unknown send in the next task's history", async () => {
+  const at = await owner();
+  const scope = at.service.scope("owner");
+  const approvals = new PluginApprovals(at.ledger);
+  cleanups.push(() => approvals.close());
+  const invoke = (text: string) => ({
+    plugin: "chat",
+    server: "chat",
+    tool: { name: "send_draft", annotations: { destructiveHint: true } } as never,
+    arguments: { id: crypto.randomUUID() },
+    permissionTier: "allow_low_risk" as const,
+    decision: "require_approval" as const,
+    message: messageOf(text) as OutgoingMessage,
+    outcome: Promise.resolve("unknown" as const),
+  });
+  const abort = new AbortController();
+  const pending = approvals.bind(
+    scope,
+    () => true,
+    () => "ready",
+    () => {},
+  )({
+    ...invoke("A different draft"),
+    signal: abort.signal,
+  });
+  expect(approvals.currentCard(scope)).toBeDefined();
+  const send = (taskId: string) =>
+    approvals.bind(
+      { ...scope, taskId },
+      () => true,
+      () => "no_screen",
+      () => {},
+      { ownerAsks: () => async () => undefined },
+    ).forThisRun!(asked(ILSE.phone))(invoke("Tuesday works."));
+  expect(await send(scope.taskId)).toBe(true);
+  expect(await send("before")).toBe(false);
+  abort.abort();
+  await pending;
+  expect(await send("after")).toBe(false);
+  expect(approvals.cards("owner", scope.threadGeneration).map((card) => card.state)).toEqual([
+    "unknown",
+  ]);
+});
+
+test.each(["ilse@example.com", ILSE.phone])(
+  "an explicit address %s cannot be learned as a different address",
+  (to) => {
+    const at = new AskedMessages(
+      [{ to, text: "Tuesday works.", ...(to.includes("@") && { subject: "Tuesday" }) }],
+      async () => undefined,
+      {
+        of: () => [],
+        add: () => {
+          throw new Error("An address was treated as a name");
+        },
+      },
+    );
+    const other = to.includes("@")
+      ? mail({ to: [{ email: "other@example.com" }] })
+      : ({
+          ...messageOf("Tuesday works."),
+          recipient: { kind: "person", number: OSKAR.phone, name: to },
+        } as OutgoingMessage);
+    const match = at.match(other, "plugin");
+    expect(match.differs).toBeDefined();
+    expect(match.unproven).toBeUndefined();
+    at.approved(match, "plugin");
+  },
+);
+
+test.each([["ilse@example.com"], [[{ email: "ilse@example.com" }]]])(
+  "a reply to the stated address needs no display name (%j)",
+  (from) => {
+    const at = asks({ to: "ilse@example.com", text: "Tuesday works." });
+    at.saw("mail", "get_email", {}, { from, subject: "Tuesday?" });
+    const reply = mail({ subject: "Re: Tuesday?" });
+    expect(at.match(reply, "mail").differs).toBeUndefined();
+    expect(at.match(mail({ subject: "Re: Wednesday?" }), "mail").differs).toBeDefined();
+  },
+);
+
+test("the worker reports no card while the message is being checked", async () => {
+  const at = await owner();
+  at.state.givenSources = [{ kind: "whatsapp" }];
+  const tools = at.as({});
+  const checking = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  at.state.whileJudging = () => {
+    checking.resolve();
+    return resume.promise;
+  };
+  const job = at.handOver(asked());
+  try {
+    await checking.promise;
+    const result = await tools.invoke("list_agents", {}, { toolCallId: crypto.randomUUID() });
+    expect(at.shown()).toBe(0);
+    expect(JSON.stringify(result)).toContain("This worker has no card waiting");
+  } finally {
+    resume.resolve();
+    await job;
+  }
+  expect(at.shown()).toBe(0);
+  expect(at.chat.sent).toHaveLength(1);
+});
+
+test("an older device that cannot show the association approves only one send", async () => {
+  const at = await owner("Tell Mum that Tuesday works.", "desktop", false);
+  at.state.script = sends(ILSE);
+  const sending = at.handOver(asked("Mum"));
+  const card = await at.card();
+  at.answer(card.approvalId, "approve");
+  await sending;
+  expect(at.chat.sent).toHaveLength(1);
+  expect(at.ledger.plugins.knownRecipients.of("chat", "mum")).toEqual([]);
 });

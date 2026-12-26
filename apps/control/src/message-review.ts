@@ -131,7 +131,7 @@ export function describeSendReviews(
     if (!review || "instead" in review) continue;
     notes.set(
       name,
-      "In Overseer this call is what puts the message in front of the owner. Unless the plugin has full access, it shows them the exact message, waits, and sends it only if they approve. If your job says that the owner asked for exactly this message, it goes out without that. With full access it sends at once.",
+      "Call this to send. Overseer checks the draft against the message the owner asked for. If it needs a card, Overseer shows the exact draft and sends it only if they approve. With full access it sends at once.",
     );
     notes.set(
       review.tool,

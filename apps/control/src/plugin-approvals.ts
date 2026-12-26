@@ -395,7 +395,7 @@ type Pending = {
   /** Shows the card again if it has to say something else of the tries before it by now. */
   review(): void;
   current(): boolean;
-  finish(outcome: PluginApprovalOutcome): void;
+  finish(outcome: PluginApprovalOutcome, showsMessageReasons?: boolean): void;
 };
 
 /** Writes out what a reader cannot see, so that nothing of it goes unnoticed. */
@@ -780,6 +780,7 @@ export class PluginApprovals {
        * job is handed over, and says later what the request itself leaves in doubt.
        */
       ownerAsks?: (asked: OwnerAsked) => AskedDoubt;
+      spanish?: boolean;
       onDecision?: (entry: {
         plugin: string;
         server: string;
@@ -825,6 +826,7 @@ export class PluginApprovals {
       refuse,
       answered,
       goesAsAsked,
+      onCard,
       outcome: callOutcome,
       ownOutcome,
       signal: callSignal,
@@ -857,9 +859,6 @@ export class PluginApprovals {
       const settle = (outcome: PluginApprovalOutcome, approvalId?: string, isAsked?: true) => {
         const approved = outcome === "approved";
         if (outcome === "approved" || outcome === "declined") record(outcome);
-        // Their no holds for the request, whatever a later try could show about the recipient.
-        if (outcome === "declined" && message)
-          this.#claim(scope, message, stated?.asked, false, Promise.resolve("not_run"));
         if (outcome !== "approved") refuse?.(refusals[outcome]);
         if (decision === "require_approval")
           answered?.({
@@ -919,17 +918,35 @@ export class PluginApprovals {
       };
       // What it did before, or after they had their answer, the card says.
       if (message && asked && stated && !same && !acted.isOwnerSilent) {
+        let stillCurrent: (() => boolean) | undefined;
         doubt = stated.differs;
         if (stated.asked && (!doubt || stated.unproven)) {
           const other = await asked
             .doubt(stated.asked, signal)
             .catch(() => "Nobody could check that you asked for it.");
-          settlesRecipient = !!stated.unproven && !other;
-          doubt = other ?? doubt;
+          if (typeof other === "function") stillCurrent = other;
+          if (typeof other === "string") doubt = other;
+          else if (stillCurrent && !stillCurrent()) doubt = "You have added something since.";
+          else settlesRecipient = !!stated.unproven;
         }
         // The owner's words do not outlast the request that they started.
         if (!doubt && !current() && !options.goesOn?.()) doubt = "That request is over.";
         const asksFor = { plugin: safePlugin, tool: safeTool, matches };
+        // A pending card owns the decision, even if another worker found a new draft ID.
+        if (
+          !doubt &&
+          [...this.#pending.values()].some(({ shown, card }) => {
+            const draft = card.args.message;
+            return (
+              this.#isTogether(session, shown.sessionId) &&
+              (isSame(shown, asksFor) ||
+                (draft &&
+                  contentKey(draft) === contentKey(message) &&
+                  shareOne(recipientKeys(draft), recipientKeys(message))))
+            );
+          })
+        )
+          return settle("busy");
         if (!doubt && mayBeDone(asksFor, this.#everywhere(session)))
           doubt = "Nobody knows whether an earlier try sent it.";
         if (!doubt) doubt = this.#claim(scope, message, stated.asked, true, callOutcome);
@@ -943,7 +960,7 @@ export class PluginApprovals {
           this.#save(sent, "add");
           this.#reviewWaiting();
           this.#follow(sent, callOutcome, (state) => this.#report({ ...change, state }));
-          goesAsAsked?.();
+          goesAsAsked?.(stillCurrent);
           return settle("approved", approvalId, true);
         }
       }
@@ -981,9 +998,13 @@ export class PluginApprovals {
           destructive,
           ...display,
         },
-        reason: destructive
-          ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
-          : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
+        reason: message
+          ? options.spanish
+            ? "Revisa el mensaje antes de enviarlo."
+            : "Review this message before sending."
+          : destructive
+            ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
+            : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
       };
       if (same)
         candidate.reason +=
@@ -993,8 +1014,13 @@ export class PluginApprovals {
       if (acted.isOwnerSilent)
         candidate.reason +=
           " This comes from a check after the last reply. You have not said anything since.";
-      if (doubt)
-        candidate.reason += ` You asked for this message, but it needs your look: ${doubt}`;
+      if (doubt) candidate.reason = doubt;
+      if (settlesRecipient && stated?.asked) {
+        const name = quotedLabel(stated.asked.to);
+        if (options.spanish) {
+          candidate.reason = `No se ha podido confirmar que sea ${name}. Al enviar, se recordará esta dirección para ${name}.`;
+        } else candidate.reason += ` Send also remembers this address for ${name}.`;
+      }
       const repeated = (became: string): PluginMcpApproval => ({
         ...candidate,
         args: {
@@ -1053,7 +1079,7 @@ export class PluginApprovals {
       };
       const outcome = await new Promise<PluginApprovalOutcome>((resolve) => {
         let settled = false;
-        const finish = (result: PluginApprovalOutcome) => {
+        const finish = (result: PluginApprovalOutcome, showsMessageReasons = false) => {
           if (settled) return;
           settled = true;
           clearInterval(timer);
@@ -1065,7 +1091,7 @@ export class PluginApprovals {
             const now = Date.now();
             this.#approvedAt = Math.max(now, this.#approvedAt + 1);
             if (message) this.#claim(scope, message, stated?.asked, false, callOutcome);
-            if (stated && settlesRecipient) asked?.approved(stated, plugin);
+            if (stated && settlesRecipient && showsMessageReasons) asked?.approved(stated, plugin);
             // Without an outcome to wait for, the operator makes the call itself and sees it.
             const isOwn = !callOutcome;
             Object.assign(shown, { state: result, at: this.#approvedAt, since: now });
@@ -1074,7 +1100,15 @@ export class PluginApprovals {
             if (isOwn && !shown.cutOff) shown.told = { state: result, at: now };
             // Before the call can start, so that a stop from here on cannot lose it.
             this.#save(shown, "add");
-          } else this.#cards.set(session, [...others]);
+          } else {
+            // Record a refusal before handing control back to any other worker.
+            if (result === "declined" && message)
+              this.#claim(scope, message, stated?.asked, false, Promise.resolve("not_run"));
+            this.#cards.set(
+              session,
+              (this.#cards.get(session) ?? []).filter((card) => card !== shown),
+            );
+          }
           resolve(result);
           if (this.#shutdown.signal.aborted) return;
           refresh();
@@ -1113,6 +1147,7 @@ export class PluginApprovals {
         };
         this.#pending.set(session, pending);
         this.#cards.set(session, [...others, shown]);
+        onCard?.();
         signal.addEventListener("abort", withdraw, { once: true });
         refresh();
         report("waiting");
@@ -1234,7 +1269,12 @@ export class PluginApprovals {
       .catch(() => undefined); // The session was deleted meanwhile, and the receipts with it.
   }
 
-  respond(command: DaemonApprovalCommand, owner: DaemonToolOwner | undefined, lookup: boolean) {
+  respond(
+    command: DaemonApprovalCommand,
+    owner: DaemonToolOwner | undefined,
+    lookup: boolean,
+    showsMessageReasons = false,
+  ) {
     const { approvalId, decision, response } = command.payload;
     if (response !== undefined) {
       throw new Error("Plugin approval requires Approve or Deny.");
@@ -1259,7 +1299,7 @@ export class PluginApprovals {
         this.ledger.completeDaemonApprovalReceipt(command, outcome);
       })
       .immediate();
-    pending.finish(decision === "approve" ? "approved" : "declined");
+    pending.finish(decision === "approve" ? "approved" : "declined", showsMessageReasons);
     return { duplicate: false, outcome };
   }
 }

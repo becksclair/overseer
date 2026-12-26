@@ -518,6 +518,7 @@ export function ActionApprovalCard({
         ) : (
           <EmailDetails message={message} loadFile={loadFile} />
         )}
+        <p>{approval.reason}</p>
         {actionsWith({ deny: "Don't send", approve: "Send" })}
       </section>
     );

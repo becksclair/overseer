@@ -873,6 +873,15 @@ export async function createPluginSubagentRuntime(
                       approved,
                       ...(answer?.isAsked && { isAsked: true }),
                       ...(answer?.doubt && { doubt: answer.doubt }),
+                      ...(invocation.message && {
+                        messageDecision: answer?.isAsked
+                          ? "No card because the message matches the owner's request."
+                          : !answer?.approvalId
+                            ? "Send blocked before approval."
+                            : !options.authorize?.askedMessages?.()
+                              ? "Card because the worker received no owner_asked field."
+                              : `Card because ${answer.doubt ?? "the request needs another approval."}`,
+                      }),
                       ...(answer && invocation.isCardForFollowUp && { isCardForFollowUp: true }),
                       ...(refusal && { refusal }),
                     });

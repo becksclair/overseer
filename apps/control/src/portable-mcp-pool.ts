@@ -417,7 +417,9 @@ export type PortableMcpCallAuthorization = ((invocation: {
   /** Says how it went with the owner. A call that needs no answer from them has nothing to say. */
   answered?: (answer: OwnerAnswer) => void;
   /** Says that no card was shown, because this is exactly what the owner had asked for. */
-  goesAsAsked?: () => void;
+  goesAsAsked?: (stillCurrent?: () => boolean) => void;
+  /** Called when there is an actual card for the owner to answer. */
+  onCard?: () => void;
   /** Settles when the call is over, and never rejects. */
   outcome?: Promise<AllowedCallOutcome>;
   /** The same for a call whose result the operator reads itself, so it hears of it only if cut off. */
@@ -1313,6 +1315,7 @@ export class PortableMcpPool {
     };
     let card: Awaited<ReturnType<typeof readCard>> = {};
     let isAsked = false;
+    let stillAsked: (() => boolean) | undefined;
     if (options.authorize) {
       let refusal: string | undefined;
       let allowed = false;
@@ -1334,7 +1337,8 @@ export class PortableMcpPool {
             refuse: (reason) => {
               refusal = reason;
             },
-            goesAsAsked: () => {
+            goesAsAsked: (stillCurrent) => {
+              stillAsked = stillCurrent;
               isAsked = true;
             },
             outcome: ended.promise,
@@ -1448,6 +1452,10 @@ export class PortableMcpPool {
         `MCP tool "${toolName}" is not marked readOnlyHint and cannot run in read-only mode.`,
       );
     }
+
+    // A reconnect or a slow check of the connection can outlast the owner's instruction.
+    if (stillAsked && !stillAsked())
+      throw new PortableMcpError(notRun("The owner's request changed before sending."));
 
     // Once the owner has approved a message, stopping halfway would only hide whether it went out.
     const signal = card.reviewed ? undefined : options.signal;
