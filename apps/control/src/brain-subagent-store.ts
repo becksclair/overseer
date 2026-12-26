@@ -84,6 +84,11 @@ export type WorkerCard = {
   /** When the owner answered, or when it was clear that they would not. */
   at: string;
   state: PluginApprovalOutcome | AllowedCallOutcome;
+  /**
+   * The record says what an answer to a message leaves open. A card from before that lacks this, and
+   * keeps the words that were stored as told: with others its result would count as news.
+   */
+  saysWhatSentMeans?: true;
 };
 
 export type BrainSubagentTranscriptTurn = {

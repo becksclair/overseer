@@ -458,7 +458,7 @@ test("the worker reads what the owner was shown and answered, whatever its scrip
     tool: "send_draft",
     answer: 'The owner was shown a card with this exact message to "Mara" and approved it there.',
     // What "sent" in the plugin's own answer does not say.
-    cameTo: expect.stringMatching(/accepted for sending\. .* no word on whether it arrived/u),
+    cameTo: expect.stringMatching(/accepted for sending\. .* does not say whether it arrived/u),
   });
   expect(Date.parse(approval!.at)).toBeGreaterThanOrEqual(before);
 
@@ -818,8 +818,8 @@ test.each([
   {
     what: "was approved and sent",
     decision: "approve",
-    says: "and approved it there. The plugin answered the call. If it says that the message was sent, that means accepted for sending. Overseer has no word on whether it arrived or was read.",
-    dice: "y la aprobó ahí. El plugin respondió a la llamada. Si dice que el mensaje se envió, eso significa que se aceptó para enviarlo. Overseer no tiene noticia de si llegó o se leyó.",
+    says: "and approved it there. The plugin answered the call. If it says that the message was sent, that means accepted for sending. That answer does not say whether it arrived or was read.",
+    dice: "y la aprobó ahí. El plugin respondió a la llamada. Si dice que el mensaje se envió, eso significa que se aceptó para enviarlo. Esa respuesta no dice si llegó o se leyó.",
   },
   {
     what: "was approved and came to nothing",

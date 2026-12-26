@@ -599,11 +599,11 @@ const minute = (at: string) => `${at.slice(0, 16).replace("T", " ")} UTC`;
  * if it had arrived, and a plugin seldom says that it cannot tell.
  */
 export const MESSAGE_ANSWERED =
-  "The plugin answered the call. If it says that the message was sent, that means accepted for sending. Overseer has no word on whether it arrived or was read";
+  "The plugin answered the call. If it says that the message was sent, that means accepted for sending. That answer does not say whether it arrived or was read";
 
 const words = {
   en: {
-    card: ({ plugin, tool, sendsMessage, to, at, state }: WorkerCard) => {
+    card: ({ plugin, tool, sendsMessage, saysWhatSentMeans, to, at, state }: WorkerCard) => {
       const what = sendsMessage
         ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
         : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
@@ -613,7 +613,7 @@ const words = {
       const notAsked = `the owner was not asked about ${what}`;
       const how = {
         approved: `${approved}. The call is under way`,
-        done: `${approved}. ${sendsMessage ? MESSAGE_ANSWERED : "The plugin answered the call"}`,
+        done: `${approved}. ${saysWhatSentMeans ? MESSAGE_ANSWERED : "The plugin answered the call"}`,
         refused: `${approved}. The plugin answered the call with an error`,
         not_run: `${approved}. The call then came to nothing before it reached the plugin`,
         unreadable: `${approved}. The plugin answered, but Overseer could not read the answer, so nobody knows whether it went through`,
@@ -662,7 +662,7 @@ const words = {
     profile: "Worker profile: ",
   },
   "es-ES": {
-    card: ({ plugin, tool, sendsMessage, to, at, state }: WorkerCard) => {
+    card: ({ plugin, tool, sendsMessage, saysWhatSentMeans, to, at, state }: WorkerCard) => {
       const what = sendsMessage
         ? `el mensaje ${to ? `para ${quotedLabel(to)} ` : ""}por ${quotedLabel(plugin)}`
         : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
@@ -672,7 +672,7 @@ const words = {
       const notAsked = `no se le preguntó por ${what}`;
       const how = {
         approved: `${approved}. La llamada está en marcha`,
-        done: `${approved}. El plugin respondió a la llamada${sendsMessage ? ". Si dice que el mensaje se envió, eso significa que se aceptó para enviarlo. Overseer no tiene noticia de si llegó o se leyó" : ""}`,
+        done: `${approved}. El plugin respondió a la llamada${saysWhatSentMeans ? ". Si dice que el mensaje se envió, eso significa que se aceptó para enviarlo. Esa respuesta no dice si llegó o se leyó" : ""}`,
         refused: `${approved}. El plugin respondió a la llamada con un error`,
         not_run: `${approved}. La llamada se quedó en nada antes de llegar al plugin`,
         unreadable: `${approved}. El plugin respondió, pero Overseer no pudo leer la respuesta, así que no se sabe si llegó a hacerse`,

@@ -49,7 +49,7 @@ with Overseer's own record of it, ahead of what the worker says:
 [ag_3d0f623c2dbd] Write to Mara. Overseer's own record, not the worker's: on 2026-12-25 18:32 UTC
 the owner was shown a card with the message to "Mara" through "mail" and approved it there. The
 plugin answered the call. If it says that the message was sent, that means accepted for sending.
-Overseer has no word on whether it arrived or was read. Answered: Sent, word for word. …
+That answer does not say whether it arrived or was read. Answered: Sent, word for word. …
 ```
 
 The record comes from the `owner_card` events of that worker, so it survives a restart. It also says

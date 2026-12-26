@@ -839,6 +839,7 @@ export async function createPluginSubagentRuntime(
                       plugin: invocation.plugin,
                       tool: invocation.tool.name,
                       sendsMessage: !!invocation.message,
+                      ...(invocation.message && { saysWhatSentMeans: true as const }),
                       ...(to && { to }),
                       at,
                     };
