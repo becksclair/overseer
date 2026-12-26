@@ -7,6 +7,29 @@ import { clockIn, conversationOf, isShared } from "./said-elsewhere.ts";
 import { callOf, LATER_WORDS_NOT_SHOWN } from "./source-labels.ts";
 import { hiddenAfterTurns, voiceStarts } from "./spoken-order.ts";
 
+/** Where the owner's request is in the events of its session. */
+const askedAt = (database: Database, sessionId: string, taskId: string) =>
+  database
+    .query<{ sequence: number }, [string, string]>(`
+      SELECT sequence FROM session_events e
+        INDEXED BY session_events_task_projection
+      WHERE session_id = ? AND event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?
+      ORDER BY sequence LIMIT 1
+    `)
+    .get(sessionId, taskId)?.sequence;
+
+/** The owner's words that no model is shown and that have followed this request until now. */
+export function hiddenAfterRequest(
+  database: Database,
+  { sessionId, taskId }: Pick<TaskDispatch, "sessionId" | "taskId">,
+): readonly number[] {
+  const asked = askedAt(database, sessionId, taskId);
+  if (asked === undefined) return [];
+  const cleared = readCleared(database, sessionId);
+  const found = hiddenAfterTurns(database, sessionId, [asked], { cleared, withTyped: true });
+  return found.get(asked) ?? [];
+}
+
 /** The requests that this thread answered after this one was made. */
 const answeredHere = (database: Database, sessionId: string, asked: number) => {
   const cleared = readCleared(database, sessionId);
@@ -104,25 +127,14 @@ export function describeWait(
   { sessionId, taskId, createdAt }: Pick<TaskDispatch, "sessionId" | "taskId" | "createdAt">,
   { withElsewhere, timeZone }: { withElsewhere: boolean; timeZone: string | undefined },
 ): { text: string; hidden: readonly number[] } | undefined {
-  const asked = database
-    .query<{ sequence: number }, [string, string]>(`
-      SELECT sequence FROM session_events e
-        INDEXED BY session_events_task_projection
-      WHERE session_id = ? AND event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?
-      ORDER BY sequence LIMIT 1
-    `)
-    .get(sessionId, taskId);
-  if (!asked) return;
-  const answered = answeredHere(database, sessionId, asked.sequence);
+  const asked = askedAt(database, sessionId, taskId);
+  if (asked === undefined) return;
+  const answered = answeredHere(database, sessionId, asked);
   const here = answered.size;
   const elsewhere = withElsewhere
     ? countElsewhere(database, sessionId, createdAt, answered)
     : { count: 0, isExact: true };
-  const hidden =
-    hiddenAfterTurns(database, sessionId, [asked.sequence], {
-      cleared: readCleared(database, sessionId),
-      withTyped: true,
-    }).get(asked.sequence) ?? [];
+  const hidden = hiddenAfterRequest(database, { sessionId, taskId });
   const count = here + elsewhere.count;
   if (count === 0 && hidden.length === 0) return;
   const replies = [

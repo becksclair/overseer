@@ -744,6 +744,8 @@ export type SaidReader = {
   withoutOwnCalls?: boolean;
   /** Words that are not shown, of which the request already says that they followed it. */
   signed?: readonly number[] | undefined;
+  /** Words like that which came too late for the sign, so that a later prompt has to give it. */
+  unsigned?: readonly number[] | undefined;
   /** Requests of the session, by sequence, that the prompt tells of itself, with their signs. */
   toldBeside?: ReadonlySet<number> | undefined;
   timeZone?: string | undefined;
@@ -764,6 +766,7 @@ export function readSaidElsewhere(
     threadId,
     withoutOwnCalls = false,
     signed = [],
+    unsigned = [],
     toldBeside,
     timeZone,
     withSeconds,
@@ -802,11 +805,13 @@ export function readSaidElsewhere(
     for (const sequence of watched.open) open.delete(sequence);
     const settled = [...open];
     if (gaps.length === 0 && settled.length === 0) continue;
-    const unsettled = gaps.flatMap(
-      (gap) =>
-        sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), gap).open,
+    // What is left out stays a gap for the next prompt.
+    const left = isOwn ? unsigned.map((sequence): Span => [sequence - 1, sequence]) : [];
+    const spans = left.length > 0 ? gapsBetween([...known, ...left], leg) : [...gaps];
+    const unsettled = spans.flatMap(
+      (span) =>
+        sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), span).open,
     );
-    const spans = [...gaps];
     said[sessionId] = {
       spans,
       ...(unsettled.length > 0 && { open: unsettled }),

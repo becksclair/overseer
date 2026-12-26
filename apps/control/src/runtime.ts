@@ -26,7 +26,7 @@ import {
 } from "./whatsapp-awareness.ts";
 import { localClock } from "./owner-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
-import { describeWait } from "./waited-message.ts";
+import { describeWait, hiddenAfterRequest } from "./waited-message.ts";
 import { mediaMime } from "./display-assets.ts";
 import {
   notShown,
@@ -2207,7 +2207,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** For a request that the owner typed: what was said on other devices and on calls meanwhile. */
   const saidElsewhere = (
     { sessionId, taskId: asked }: TaskDispatch,
-    signed: readonly number[] | undefined,
+    signed: readonly number[] = [],
   ) => {
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!generation || ledger.delegationForTask(sessionId, asked) || !canPeekContext(sessionId))
@@ -2221,7 +2221,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             threadId: `${sessionId}/${generation}`,
             // The request brings what is said on a call that is up here.
             withoutOwnCalls: liveCallId(sessionId) !== undefined,
-            signed: [...(signed ?? []), ...(failed?.signed ?? [])],
+            signed: [...signed, ...(failed?.signed ?? [])],
+            // More can have been said since the sign was written.
+            unsigned: hiddenAfterRequest(ledger.database, { sessionId, taskId: asked }).filter(
+              (sequence) => !signed.includes(sequence),
+            ),
             toldBeside: failed?.requests,
             timeZone: options.ownerClock?.timeZone,
             // To compare them with those of the failures.

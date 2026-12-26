@@ -427,6 +427,26 @@ describe("words of the owner that are not shown leave a sign", () => {
   );
 });
 
+test("hidden words that a prompt left out are told once if they may be told later", () => {
+  connect(MAC, "own");
+  const mac = threadOf(MAC);
+  exchange(MAC, "The paint is in locker lilac.", "Lilac, noted.");
+  mac.ask();
+  const turnId = sayHidden(MAC, "own", "No, it is in locker nine.");
+  limitCall(ledger.database, MAC, "own", { turnId });
+  const { sequence } = ledger.replay(MAC, 0).events.at(-1)!;
+  say(MAC, "own", "user", "Thank you.");
+  mac.marks.push(threadOf(MAC, { unsigned: [sequence] }).read()!.told);
+
+  clearTurn(ledger.database, MAC, "own", turnId);
+  ledger.setEventIngestionPolicy(turnId, "eligible");
+  recordSources(ledger.database, MAC, turnId, []);
+  expect(mac.lines().filter((line) => line.includes("Owner"))).toEqual([
+    "15:00 Owner: No, it is in locker nine.",
+  ]);
+  expect(mac.ask()).toBeUndefined();
+});
+
 describe("what is not shared is not told", () => {
   const SECRET = "marzipan submarine";
   test.each<[string, () => unknown]>([

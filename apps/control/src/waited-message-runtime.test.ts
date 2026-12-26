@@ -182,6 +182,33 @@ test("a request that was sent with the sign for hidden words is not brought agai
   expect(newest(2)).not.toContain(LATER_WORDS_NOT_SHOWN);
 });
 
+test("hidden words that come after the sign was decided are signed by the next request", async () => {
+  let isDue = false;
+  let ledger: Ledger;
+  const { owner, newest, ...work } = await busy({
+    // The tools are bound once the prompt is written, and before the thread takes it.
+    obsidianRead: () => {
+      if (isDue) sayHidden(ledger, "mac");
+      isDue = false;
+      return undefined;
+    },
+  });
+  ({ ledger } = work);
+  const mac = await owner("mac");
+  await mac.say("before", "Which bakeries are there?", [], []);
+  // With something to tell, the prompt also notes how far it told.
+  await (await owner("phone", HANDSET)).say("elsewhere", "Is the oven on?", [], []);
+  isDue = true;
+  await mac.say("asked", "The one by the station", [], []);
+  expect(newest(2)).toContain("Is the oven on?");
+  expect(newest(2)).not.toContain(LATER_WORDS_NOT_SHOWN);
+
+  await mac.say("after", "Did you get that?", [], []);
+  expect(newest(3)).toContain(`The one by the station ${LATER_WORDS_NOT_SHOWN}`);
+  await mac.say("later", "Thank you", [], []);
+  expect(newest(4)).not.toContain(LATER_WORDS_NOT_SHOWN);
+});
+
 test("a request that failed and was followed by hidden words is told once, whole, with its reason and the sign", async () => {
   const { work, owner, newest, ledger, keyFile, state } = await busy();
   const mac = await owner("mac");
