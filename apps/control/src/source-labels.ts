@@ -262,8 +262,9 @@ export const callOf = (database: Database, sessionId: string, leg: string): stri
  * What a model that reads after a call does not get, as it may repeat what a camera, a screen or
  * another private source showed: a spoken reply, or what a task said about its work, that is
  * `kept-out`. What nobody recorded anything for, as before there were labels, is told as before.
- * The request and the title stay, and the owner's own history keeps every word. The call that goes
- * on, `currentCallId`, keeps what it said.
+ * The request and the title stay, and the owner's own history keeps every word. A recap leaves the
+ * title out too, because her voice wrote it and other sessions read it. The call that goes on,
+ * `currentCallId`, keeps what it said.
  */
 
 /** Whether the replies, summary and other words of a task are kept from such a reader. */

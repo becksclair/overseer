@@ -1443,7 +1443,7 @@ export function createSqliteContextPointerResolvers(options: {
                     : row.event_type === "TaskCancelled"
                       ? "cancelled"
                       : "accepted",
-              ...(typeof payload.title === "string" ? { title: payload.title } : {}),
+              ...(typeof payload.title === "string" && !isHidden ? { title: payload.title } : {}),
               ...(typeof summary === "string" ? { summary } : {}),
             },
             isHidden ? undefined : envelope.taskId,

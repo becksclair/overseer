@@ -913,6 +913,35 @@ test("a recap that holds only the title of a task stays when the task is found t
   expect(realtime.created.at(-1)!.persona.effectiveLiveInstructions).toContain("order the kayak");
 });
 
+test("a job that knows what the camera showed has no title in the recap", async () => {
+  let connectionEpoch = await lookAtTheCamera();
+  for (const taskId of ["order", "note"]) {
+    const title = `The marzipan submarine: ${taskId}`;
+    append(ledger, "voice-1", { type: "TaskAccepted", payload: { title }, taskId });
+    recordSources(ledger.database, "voice-1", taskId, "kept-out");
+  }
+  append(ledger, "voice-1", {
+    type: "TaskCompleted",
+    payload: { summary: "The pistachio airship is written down." },
+    taskId: "note",
+  });
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+
+  const seen = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
+  expect(seen).toMatchObject({
+    summary: expect.stringMatching(/Completed: task\. .*not shown here/u),
+    openLoops: ["background task (accepted)"],
+  });
+  connectionEpoch = await connect("friday");
+  await openAiCall(runtime, "POST", { sessionId: "friday", connectionEpoch });
+  const { persona, greetingHint } = realtime.created.at(-1)!;
+  const opened = JSON.stringify(await pointerTools(ledger, "friday").peek(seen.pointerId));
+  for (const told of [persona.effectiveLiveInstructions, greetingHint, opened]) {
+    expect(told).toContain("background task (accepted)");
+    expect(told).not.toMatch(/marzipan|pistachio/u);
+  }
+});
+
 test("a reply found to draw on the camera after its call is recapped takes the recap with it", async () => {
   let connectionEpoch = await connect("voice-1");
   await openAiCall(runtime, "POST", { connectionEpoch });
@@ -1157,7 +1186,7 @@ test("a call with a look and a Reset gives neither to anything that comes later"
 
   const episode = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
   // Work asked for since the Reset keeps its title, and no result.
-  expect(episode.summary).toBe(`Completed: Report readiness; Report readiness. ${PARTIAL}`);
+  expect(episode.summary).toBe(`Completed: task; task. ${PARTIAL}`);
   // No word of it was read, so it draws on nothing, which is not the same as unknown.
   expect(episode.sources).toEqual([]);
 

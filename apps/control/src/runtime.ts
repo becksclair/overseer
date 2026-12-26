@@ -2627,9 +2627,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       [...tasksById.keys()].filter((id) => isHiddenTask(ledger.database, sessionId, id)),
     );
     const tasks = [...tasksById].map(([id, task]) =>
-      hiddenTasks.has(id) && task.summary !== undefined
-        ? { status: task.status, title: task.title, isHidden: true }
-        : task,
+      hiddenTasks.has(id) ? { status: task.status, isHidden: true } : task,
     );
     const isPartial = [...turns, ...tasks].some((said) => "isHidden" in said && said.isHidden);
     // Of work that may not be summarized, no model gets an answer to judge either.
@@ -2646,16 +2644,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
         : all,
       /** For what only the owner reads, the brief on the card, where that differs. */
-      whole: turns.some(({ isHidden }) => isHidden)
+      whole: isPartial
         ? {
             ...all,
             // The result of kept-out work, such as an opened password, stays out here too.
-            tasks,
+            tasks: [...tasksById].map(([id, task]) =>
+              hiddenTasks.has(id) && task.summary !== undefined
+                ? { status: task.status, title: task.title, isHidden: true }
+                : task,
+            ),
             turns: turns.map(({ role, text, createdAt }) => ({ role, text, createdAt })),
           }
         : undefined,
       sources: [
-        // Without a summary, or with one that is hidden, the recap has only the title of a task.
+        // Without a summary the recap has only the title of a task, and of a hidden one not even that.
         ...[...tasksById].map(([id, task]) =>
           task.summary === undefined || hiddenTasks.has(id) ? titleOnly(id) : id,
         ),
