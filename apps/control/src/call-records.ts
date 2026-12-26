@@ -76,6 +76,17 @@ export function purgeCallRecords(database: Database, sessionId: string): void {
   if (exists) database.query("DELETE FROM call_records WHERE voice_session_id = ?").run(sessionId);
 }
 
+/**
+ * The condition on a call that it was finished: its brief was tried, or is not to come. What it
+ * said is settled then, unless the call goes on after all, which makes it due again. An upgrade can
+ * ask before the column exists, and until then no call was finished.
+ */
+export const IS_FINISHED = (database: Database, sessionId: string, callId: string): string =>
+  database.query("SELECT 1 FROM pragma_table_info('call_records') WHERE name = 'brief_due'").get()
+    ? `EXISTS (SELECT 1 FROM call_records WHERE voice_session_id = ${sessionId}
+        AND call_id = ${callId} AND brief_due < ${BRIEF_STARTS})`
+    : "FALSE";
+
 /** A call that recovered has a leg for each connection. One from before logical calls has only itself. */
 const CALL_ID = (leg: string) => `COALESCE(${leg}.logical_call_id, ${leg}.provider_session_id)`;
 
