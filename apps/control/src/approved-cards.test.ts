@@ -135,7 +135,8 @@ test("the outcome of a message is kept, and nothing of what it says", async () =
   expect(at.start().news()?.text).toContain("The plugin answered it with an error.");
   const kept = JSON.stringify(at.ledger.database.query("SELECT * FROM approved_cards").all());
   expect(kept).toContain("Nora");
-  for (const words of [TEXT, "555", "draft-1"]) expect(kept).not.toContain(words);
+  // Whole, since a time or an id can hold any three digits.
+  for (const words of [TEXT, "555 0123", "5550123", "draft-1"]) expect(kept).not.toContain(words);
 });
 
 test("the same message on a new card is still known to be the same", async () => {
