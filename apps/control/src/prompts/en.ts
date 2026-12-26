@@ -119,7 +119,12 @@ export function withQuotedTitle(title: string, write: (quoted: string) => string
   return note;
 }
 
-const MAYBE_DONE: ReadonlySet<string | undefined> = new Set(["done", "unreadable", "unknown"]);
+const MAYBE_DONE: ReadonlySet<string | undefined> = new Set([
+  "done",
+  "done_and_unknown",
+  "unreadable",
+  "unknown",
+]);
 
 /** Whether an earlier card may have done what this one can still do, or may have done as well. */
 export const canBeRepeat = ({ state, earlier }: Pick<PluginApprovalChange, "state" | "earlier">) =>
@@ -240,20 +245,24 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           unreadable: unsure,
           unknown: unsure,
           done: "the plugin answered that without an error",
+          done_and_unknown:
+            "the plugin answered that without an error, and another's outcome is unknown",
         }[earlier];
       // The one place that says what the cards before this one came to, whatever became of this one.
       const before = became
         ? ` They approved an earlier card for the same, and ${became}${canBeRepeat(change) ? ", so this one can be a repeat" : ""}.`
         : "";
       const say = toSay
-        ? `${toSay === "new card" ? " A new card for it came up since and is not answered yet." : " No card waits for them now."} Unless they have heard it from you, it is of use to them now, with what could be done, in your own words.`
+        ? `${toSay === "new card" ? " A new card is up, not answered yet." : " No card waits for them now."} Unless they heard it from you, it is of use to them now, with what could be done, in your own words.`
         : "";
       // What she is to say comes after the same note without it, which has all of this.
       const rest = (more: string) => say || `${unseen} ${more}`;
+      // She needs this one again there, since she then speaks of what could be done.
+      const twice = " It is not tried again by itself: it could happen twice.";
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${onlyHere ? "only on this device, because of a secret" : "wherever they have Overseer open"}. ${nothing}. Only the buttons on the card can approve it, a spoken yes cannot.${before}${before && " You hear at once of an answer to this one, so a tap they speak of was on the earlier card."}`;
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${onlyHere ? "only on this device, because of a secret" : "wherever they have Overseer open"}. ${nothing}. Only its buttons can approve it, a spoken yes cannot.${before}${before && " You hear at once of an answer to this one, so a tap they speak of was on an earlier card."}`;
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":
@@ -264,7 +273,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           return `The owner approved it and the plugin answered with an error: ${subject}.${before}${rest("What the plugin said is in the task's result.")}`;
         case "unreadable":
         case "unknown":
-          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."}${before}${rest("It is not tried again by itself, it could happen twice.")}`;
+          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."}${before}${twice}${say || unseen}`;
         case "declined":
           return `The owner declined the card with ${subject}. ${nothing}.${before}`;
         case "unanswered":

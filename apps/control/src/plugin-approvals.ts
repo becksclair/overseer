@@ -93,9 +93,10 @@ export type PluginApprovalChange = {
   state: "waiting" | PluginApprovalOutcome | AllowedCallOutcome;
   /**
    * The owner approved cards for the same thing before this one, and this became of one of them: of
-   * all that is over, what says most about whether it was done already.
+   * all that is over, what says most about whether it was done already. Next to one that was done,
+   * another may have been as well.
    */
-  earlier?: AllowedCallOutcome;
+  earlier?: AllowedCallOutcome | "done_and_unknown";
 };
 
 /** A card that is up now, or one the owner approved and what has become of the call so far. */
@@ -623,10 +624,12 @@ export class PluginApprovals {
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;
         // One that is still under way says nothing yet, and may end while this card is up.
-        const before = others.filter((other) => isSame(other, shown));
-        const earlier = MOST_TELLING.find((outcome) =>
-          before.some((other) => other.state === outcome),
+        const before = new Set(
+          others.filter((other) => isSame(other, shown)).map((other) => other.state),
         );
+        const most = MOST_TELLING.find((outcome) => before.has(outcome));
+        const isAnotherUnknown = before.has("unknown") || before.has("unreadable");
+        const earlier = most === "done" && isAnotherUnknown ? "done_and_unknown" : most;
         this.onChange?.({ ...about, state, ...(earlier && { earlier }) });
       };
       // It asks because they had said nothing. Once they do, on a call, the request has to read that

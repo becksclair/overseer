@@ -1348,7 +1348,15 @@ test("a file that is not the one the draft names is never shown or sent", async 
   expect(mail.state.sent).toEqual([]);
 });
 
-const OUTCOMES = ["done", "refused", "not_run", "unreadable", "unknown"] as const;
+const OUTCOMES = [
+  "done",
+  "done_and_unknown",
+  "refused",
+  "not_run",
+  "unreadable",
+  "unknown",
+] as const;
+const TWICE = { en: "it could happen twice", "es-ES": "podría hacerse dos veces" };
 const EARLIER = { en: "approved an earlier card", "es-ES": "aprobó antes otra tarjeta" };
 
 for (const locale of ["en", "es-ES"] as const) {
@@ -1411,6 +1419,9 @@ for (const locale of ["en", "es-ES"] as const) {
             const long = told({ ...about, to: "🪴".repeat(250) }, toSay);
             expect(Buffer.byteLength(long)).toBeLessThanOrEqual(500);
             expect(long).toContain('…"');
+            // She is asked to speak of what could be done, so she has to know that as well.
+            const isUnsure = state === "unknown" || state === "unreadable";
+            expect(long.includes(TWICE[locale])).toBe(isUnsure);
             // Whatever became of this one, it says what the owner had approved before.
             expect(long.includes(EARLIER[locale])).toBe(earlier !== undefined);
           }

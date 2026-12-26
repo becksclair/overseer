@@ -18,6 +18,8 @@ type Note = [PluginApprovalChange["state"], keyof typeof EARLIER.en | "nothing e
 const EARLIER = {
   en: {
     "one went out": "an earlier card for the same, and the plugin answered that without an error",
+    "one went out, one is unknown":
+      "an earlier card for the same, and the plugin answered that without an error, and another's outcome is unknown",
     "one is unknown": "an earlier card for the same, and nobody knows whether that went through",
     "one failed": "an earlier card for the same, and the plugin answered with an error",
     "one never ran":
@@ -25,6 +27,8 @@ const EARLIER = {
   },
   "es-ES": {
     "one went out": "otra tarjeta para lo mismo, y el plugin respondió sin error",
+    "one went out, one is unknown":
+      "otra tarjeta para lo mismo, y el plugin respondió sin error, y de otra no se sabe",
     "one is unknown": "otra tarjeta para lo mismo, y no se sabe si llegó a hacerse",
     "one failed": "otra tarjeta para lo mismo, y el plugin respondió con un error",
     "one never ran": "otra tarjeta para lo mismo, y se quedó en nada antes de llegar al plugin",
@@ -33,11 +37,13 @@ const EARLIER = {
 const WORDS = {
   en: {
     any: "earlier card",
+    another: "another's outcome is unknown",
     repeat: "so this one can be a repeat",
     nothing: "Nothing was sent through this card",
   },
   "es-ES": {
     any: "otra tarjeta",
+    another: "de otra no se sabe",
     repeat: "así que esta puede ser una repetición",
     nothing: "Con esta tarjeta no se ha enviado nada",
   },
@@ -71,7 +77,18 @@ const ORDERS: [string, Step[], Partial<Record<Name, Note>>][] = [
   [
     "sent, unknown, sent",
     [...went("A", "done"), ...went("B", "unknown"), ...went("C", "done")],
-    { B: ["unknown", "one went out", "repeat"], C: ["done", "one went out", "repeat"] },
+    {
+      B: ["unknown", "one went out", "repeat"],
+      C: ["done", "one went out, one is unknown", "repeat"],
+    },
+  ],
+  [
+    "unknown, sent, unreadable",
+    [...went("A", "unknown"), ...went("B", "done"), ...went("C", "unreadable")],
+    {
+      B: ["done", "one is unknown", "repeat"],
+      C: ["unreadable", "one went out, one is unknown", "repeat"],
+    },
   ],
   [
     "never reached the plugin, answered with an error, sent",
@@ -206,6 +223,7 @@ test.each(ORDERS)("%s", async (_order, steps, expected) => {
       const words = WORDS[locale];
       if (earlier === "nothing earlier") expect(note).not.toContain(words.any);
       else expect(note).toContain(EARLIER[locale][earlier]);
+      expect(note.includes(words.another)).toBe(earlier === "one went out, one is unknown");
       expect(note.includes(words.repeat)).toBe(repeat !== undefined);
       // That nothing went out is only ever said of this one card.
       const isUnsent = ["waiting", "not_run", "declined", "withdrawn"].includes(state);

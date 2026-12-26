@@ -123,6 +123,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           unreadable: unsure,
           unknown: unsure,
           done: "el plugin respondió sin error",
+          done_and_unknown: "el plugin respondió sin error, y de otra no se sabe",
         }[earlier];
       const before = became
         ? ` Ya aprobó antes otra tarjeta para lo mismo, y ${became}${canBeRepeat(change) ? ", así que esta puede ser una repetición" : ""}.`
@@ -131,10 +132,11 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         ? `${toSay === "new card" ? " Después ha salido otra tarjeta, aún sin responder." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, ahora le sirve saberlo, con lo que se podría hacer, en tus propias palabras.`
         : "";
       const rest = (more: string) => say || `${unseen} ${more}`;
+      const twice = " No se vuelve a intentar solo: podría hacerse dos veces.";
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting":
-          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${onlyHere ? "solo en este dispositivo, por un secreto" : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con los botones de la tarjeta, no diciendo que sí de viva voz.${before}${before && " Si responde a esta, lo sabrás al momento, así que si dice que ya le dio, fue a la anterior."}`;
+          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${onlyHere ? "solo en este dispositivo, por un secreto" : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${before}${before && " Si responde a esta, lo sabrás al momento, así que si dice que ya le dio, fue a una anterior."}`;
         case "approved":
           return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.${before} ${once}`;
         case "done":
@@ -145,7 +147,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           return `Lo ha aprobado y el plugin ha respondido con un error: ${subject}.${before}${rest("Lo que dijo el plugin está en el resultado de la tarea.")}`;
         case "unreadable":
         case "unknown":
-          return `No se sabe si ${sendsMessage ? "se ha enviado" : "se ha hecho"}, aunque lo había aprobado: ${subject}. ${state === "unknown" ? "No llegó respuesta del plugin." : "El plugin respondió, pero Overseer no pudo leer la respuesta."}${before}${rest("No se vuelve a intentar solo: podría hacerse dos veces.")}`;
+          return `No se sabe si ${sendsMessage ? "se ha enviado" : "se ha hecho"}, aunque lo había aprobado: ${subject}. ${state === "unknown" ? "No llegó respuesta del plugin." : "La respuesta del plugin es ilegible."}${before}${twice}${say || unseen}`;
         case "declined":
           return `Ha rechazado la tarjeta con ${subject}. ${nothing}.${before}`;
         case "unanswered":
