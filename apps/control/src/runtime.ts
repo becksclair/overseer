@@ -12806,6 +12806,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               providerCallId: call.providerCallId,
               output: { status },
               restsOn: NOTHING,
+              isPending: isOpen,
             });
           await (status === "answer_refused" ? tell() : delivered(status, tell));
           return;

@@ -1188,6 +1188,8 @@ type ActiveCall = {
     kind: "conclude" | "commentary";
     analysis?: boolean;
     scene?: boolean;
+    /** They have to hear it, so it is followed like a result. */
+    isNews?: boolean;
   }>;
   /** Capture-armed window for exclusive visual routing (Phase 1a). */
   visualArm?: VisualArm;
@@ -1214,6 +1216,8 @@ type ActiveCall = {
   };
   workEndedAt?: number;
   appends: number;
+  /** The id of the last one. */
+  lastAppend?: string;
   /** The answers she was given to say that the owner may not have heard. */
   unheard: UnheardAnswers;
   /** The turn of theirs in which these were last judged, which is done once a turn. */
@@ -2756,8 +2760,8 @@ export class OpenAiLiveGateway {
           this.flushPendingInstructions(call);
           this.flushPendingAnalysisInstructions(call);
           this.flushPendingVisualAnswers(call);
-          for (const { delegationId, note, kind, analysis, scene } of call.untold.splice(0))
-            this.tell(call, delegationId, note, kind, analysis, scene);
+          for (const { delegationId, note, kind, analysis, scene, isNews } of call.untold.splice(0))
+            this.tell(call, delegationId, note, kind, analysis, scene, isNews);
         },
         message: (event, socket) => {
           // A detached socket cannot supply new desktop speech.
@@ -7620,6 +7624,9 @@ export class OpenAiLiveGateway {
           providerCallId,
           openAiPrompts(call.locale).acknowledged[error.status],
           failed ? "commentary" : "conclude",
+          undefined,
+          undefined,
+          failed,
         );
       }
       if (delegationId && (name === "queue_operator_task" || name === "cancel_operator_task"))
@@ -7635,8 +7642,10 @@ export class OpenAiLiveGateway {
           : error instanceof HeldByApproval
             ? openAiPrompts(call.locale).delegateHeldByApproval(error.isElsewhere)
             : openAiPrompts(call.locale).delegateFailed;
-      if (delegationId) this.tell(call, delegationId, failure);
-      else this.append(call, "commentary", undefined, failure, []);
+      if (delegationId)
+        this.tell(call, delegationId, failure, undefined, undefined, undefined, true);
+      else if (this.append(call, "commentary", undefined, failure, []))
+        this.followNews(call, failure);
     }
   }
 
@@ -9197,6 +9206,7 @@ export class OpenAiLiveGateway {
     if (kind === "conclude") kind = nativeId && !pending ? "commentary" : "thinking";
     try {
       const id = appendId(kind, ++call.appends);
+      call.lastAppend = id;
       const text = clip(content, MAX_APPEND_CHARS, openAiPrompts(call.locale).clipMore);
       call.socket.send(
         JSON.stringify({
@@ -9226,9 +9236,21 @@ export class OpenAiLiveGateway {
     kind: "conclude" | "commentary" = "conclude",
     analysis = call.analysis === true,
     scene = false,
+    isNews = false,
   ): void {
     if (!this.append(call, kind, delegationId, note, [], scene, analysis))
-      call.untold.push({ delegationId, note, kind, analysis, scene });
+      call.untold.push({ delegationId, note, kind, analysis, scene, isNews });
+    else if (isNews) this.followNews(call, note);
+  }
+
+  /**
+   * She was just given word of what became of a request, in Overseer's own words. Like a result, it
+   * can be passed over, and then the owner waits for something that will not come.
+   */
+  private followNews(call: ActiveCall, about: string, isPending?: () => boolean): void {
+    const id = call.lastAppend!;
+    const isPassing = !this.opts.judgeHeard || !this.isOwnersCall(call);
+    call.unheard.sent(id, { about, sources: [], isPending, unread: new Set([id]), isPassing });
   }
 
   /**
@@ -9324,7 +9346,7 @@ export class OpenAiLiveGateway {
     sources?: Sources;
     /** What the owner asked for. */
     request?: string;
-    /** For a question: whether it still waits for its answer. */
+    /** For a question, or an answer to one that was refused: whether the question is still open. */
     isPending?: () => boolean;
     /** Gives what has to come right before it, once nothing holds it back any more. */
     beforeTold?: () => void;
@@ -9482,6 +9504,8 @@ export class OpenAiLiveGateway {
     } else if (output.status === "unavailable") {
       this.endWork(call, id);
       deliver("commentary", outputPrompts.unavailable);
+      // By their next words the offer to hold it can be over.
+      this.followNews(call, prompts.delegateFailed);
     } else if (output.status === "queued") deliver("commentary", prompts.acknowledged.queued);
     else if (
       output.status === "not_queued" ||
@@ -9495,12 +9519,15 @@ export class OpenAiLiveGateway {
       // Retire only the unsuccessful addition. The operator's original task can still finish.
       if (call.work) call.work.folded = call.work.folded.filter((item) => item !== id);
       deliver("commentary", prompts.acknowledged[output.status]);
+      this.followNews(call, prompts.acknowledged[output.status]);
     } else if (output.status === "partial") {
       deliverResult(outputPrompts.partial(spoken(summary)));
       if (summary) told(`${prompts.partialResultMarker} ${summary}`);
     } else if (output.status === "answered") deliver("conclude", prompts.acknowledged.answered);
-    else if (output.status === "answer_refused") deliver("commentary", outputPrompts.answerRefused);
-    else if (output.status === "retrying") deliver("thinking", outputPrompts.retrying);
+    else if (output.status === "answer_refused") {
+      deliver("commentary", outputPrompts.answerRefused);
+      this.followNews(call, outputPrompts.answerRefused, input.isPending);
+    } else if (output.status === "retrying") deliver("thinking", outputPrompts.retrying);
     else if (output.status === "finishing") deliver("thinking", outputPrompts.finishing);
     else if (output.status === "question") {
       const choices = Array.isArray(output.choices)
