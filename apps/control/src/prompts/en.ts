@@ -3,12 +3,14 @@ import { APPEND_TOKENS } from "@overseer/provider-openai";
 import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
+import type { DoneThing } from "../done-so-far.ts";
 import type { CardPart, MessageOnCard } from "../message-on-card.ts";
 import type {
   ApprovedSender,
   MessageApprovalScreen,
   PluginApprovalChange,
 } from "../plugin-approvals.ts";
+import { spokenTime } from "../voice-reminders.ts";
 
 export interface ControlPrompts {
   readonly noDeviceBrain: string;
@@ -75,6 +77,8 @@ export interface ControlPrompts {
     /** What in the summary was left for her to deal with, and answers nothing for them. */
     leftToHer?: readonly string[];
   }) => string;
+  /** What a request has verifiably done, although it goes on. She is not to speak because of it. */
+  readonly workDoneBrief: (done: DoneThing) => string;
   /** What the message on a waiting card says. Each part is on one line, behind its label. */
   readonly approvalCardText: (change: PluginApprovalChange, message: MessageOnCard) => string;
   /** That she may not be told what it says, or with `isBegun` no more of it. */
@@ -239,6 +243,38 @@ export const canBeRepeat = ({ state, earlier }: Pick<PluginApprovalChange, "stat
 /** What names a card next to its plugin: who the message is for, or else the action. */
 export const namedOn = ({ sendsMessage, to, tool }: PluginApprovalChange) =>
   sendsMessage ? (to ?? "") : tool;
+
+/** What names a thing that was done: its own words, or for a thread without a title its ID. */
+export const nameOfDone = (done: DoneThing) => {
+  switch (done.kind) {
+    case "reminder":
+      return done.reminder.title;
+    case "rule":
+      return done.text;
+    case "thread":
+      return done.title ?? done.id;
+  }
+};
+
+function doneInWords(done: DoneThing, name: string) {
+  switch (done.kind) {
+    case "reminder": {
+      const { did, reminder } = done;
+      if (did === "deleted") return `the reminder ${name} was deleted`;
+      const { dueAt, cron, timezone } = reminder;
+      const when = [
+        cron && `it repeats on the cron schedule ${cron}`,
+        dueAt && `it is ${cron ? "next " : ""}due ${spokenTime(Date.parse(dueAt), timezone)}`,
+        "pausedAt" in reminder && "it is paused",
+      ].filter(Boolean);
+      return `the reminder ${name} was ${did}, and now ${when.join(" and ")} (${timezone})`;
+    }
+    case "rule":
+      return `the standing rule ${name} was ${done.did}`;
+    case "thread":
+      return `the coding thread ${name} is ${done.did === "watched" ? "now" : "no longer"} watched for them`;
+  }
+}
 
 export const EN_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer has no current conversation device.",
@@ -416,6 +452,12 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       : "";
     return `${what} ${became}${left}`;
   },
+  workDoneBrief: (done) =>
+    withQuotedNames(
+      ["", nameOfDone(done)],
+      (_, name) =>
+        `Already done for certain, while the request that it belongs to was still going on: ${doneInWords(done, name)}. This says nothing of what else that request is about. Its result can name this again: if they have it from you by then, it is not news to them.`,
+    ),
   approvalCardText: ({ plugin, to }, message) =>
     [
       withQuotedNames(

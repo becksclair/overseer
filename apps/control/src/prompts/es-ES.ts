@@ -1,12 +1,36 @@
+import type { DoneThing } from "../done-so-far.ts";
+import { spokenTime } from "../voice-reminders.ts";
 import {
   canBeRepeat,
   messageLines,
   namedOn,
+  nameOfDone,
   quotedNames,
   spelledDuration,
   withQuotedNames,
   type ControlPrompts,
 } from "./en.ts";
+
+function doneInWords(done: DoneThing, name: string) {
+  switch (done.kind) {
+    case "reminder": {
+      const { did, reminder } = done;
+      if (did === "deleted") return `el recordatorio ${name} se ha borrado`;
+      const { dueAt, cron, timezone } = reminder;
+      const when = [
+        cron && `se repite según el horario cron ${cron}`,
+        dueAt &&
+          `${cron ? "la próxima vez es" : "avisa"} el ${spokenTime(Date.parse(dueAt), timezone, "es-ES")}`,
+        "pausedAt" in reminder && "está en pausa",
+      ].filter(Boolean);
+      return `el recordatorio ${name} se ha ${did === "saved" ? "guardado" : "cambiado"}, y ahora ${when.join(" y ")} (${timezone})`;
+    }
+    case "rule":
+      return `la instrucción permanente ${name} se ha ${{ saved: "guardado", changed: "cambiado", deleted: "borrado" }[done.did]}`;
+    case "thread":
+      return `el hilo de código ${name} ${done.did === "watched" ? "queda en seguimiento" : "ya no está en seguimiento"}`;
+  }
+}
 
 export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer no tiene ningún dispositivo de conversación activo.",
@@ -162,6 +186,12 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${nothing}. ${none}${before}`;
       }
     }),
+  workDoneBrief: (done) =>
+    withQuotedNames(
+      ["", nameOfDone(done)],
+      (_, name) =>
+        `Ya está hecho con seguridad, mientras seguía en marcha la petición a la que pertenece: ${doneInWords(done, name)}. Esto no dice nada del resto de esa petición. Su resultado puede volver a nombrarlo: si para entonces ya se lo has contado, no es una novedad.`,
+    ),
   typedEndingBrief: ({ request, status, summary, message, reason = message, leftToHer = [] }) => {
     const what =
       request === undefined

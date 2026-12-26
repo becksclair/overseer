@@ -171,6 +171,7 @@ import {
 } from "./live-context-briefing.ts";
 import { parseCallMotion } from "./phone-actions.ts";
 import { cameToNothing, type PluginApprovalChange } from "./plugin-approvals.ts";
+import { doneKey, type WorkDone } from "./done-so-far.ts";
 import {
   drawsOnOutside,
   type HeardElsewhere,
@@ -2400,6 +2401,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     episodeId?: string;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
+  /** What the requests that still go on have done so far, by thing. */
+  const doneSoFar = new Map<string, WorkDone>();
   /** By call and card, how the card stood when the call was last given word of it. */
   const cardsNoted = new Map<
     string,
@@ -5019,6 +5022,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // The operator is free once the caller has let go of the task.
       drainSoon();
     }
+    if (terminalState)
+      for (const [key, { commandId }] of doneSoFar)
+        if (commandId === task.commandId) doneSoFar.delete(key);
     jobAlerts.changed(task.sessionId, task.taskId);
     return committed;
   };
@@ -8305,6 +8311,45 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (change.message) tellCardText(change, change.message, call);
     }
   };
+  /**
+   * Tells the calls that are up what a request has verifiably done, although it goes on. It is
+   * silent: she has it when they ask, and the result of the request still comes.
+   */
+  const noteWorkDone = (done: WorkDone) => {
+    const key = doneKey(done);
+    const task = ledger.taskDispatchForCommand(done.commandId);
+    // One that has ended can still finish what it was at. No later call needs to hear of that.
+    if (task && !task.completedAt) doneSoFar.set(key, done);
+    const isPrivate = () =>
+      !areNamed(recordedSources(ledger.database, done.sessionId, done.taskId)) ||
+      service.isWithheldTask(done.sessionId, done.taskId) ||
+      (!!task && (isVisualTask(task) || task.ingestionPolicy === "exclude"));
+    for (const call of callsForCard({ ...done, approvalId: key, state: "done" })) {
+      const { voiceSessionId, connection } = call;
+      const isHere = voiceSessionId === done.sessionId;
+      // What they asked for on this call is told there in any case, as its result will be.
+      const isCurrent = () =>
+        (isHere && !ledger.isTyped(done.commandId)) ||
+        (!isPrivate() && (isHere || service.showsTask(done.sessionId, done.taskId) === true));
+      if (!isCurrent()) continue;
+      options.openAiRealtime?.noteWatch?.({
+        voiceSessionId,
+        providerSessionId: connection.providerSessionId,
+        key,
+        brief: controlPrompts(sessionLocale(voiceSessionId)).workDoneBrief(done.what),
+        sources: joinSources([
+          cardSources(done, voiceSessionId),
+          // Anyone can have named the thread.
+          ...(done.what.kind === "thread" ? [from("coding")] : []),
+        ]),
+        restsOn: cardWork(done, voiceSessionId),
+        bare: true,
+        // A request that does much must not push out how a card stands.
+        isMinor: true,
+        isCurrent,
+      });
+    }
+  };
   /** A call that goes on over a restart of the daemon has not been told what came of its cards. */
   const recallApprovalCards = (sessionId: string, connection: OpenAiConnection) => {
     const callId = callIdForUsage(connection);
@@ -8493,6 +8538,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return reach && noted !== state ? { state: "behind" } : reach;
       },
       onPluginApproval: (change) => noteApprovalCard(change),
+      onWorkDone: noteWorkDone,
       onCardsMoved(waiting) {
         for (const change of waiting) noteApprovalCard(change, true);
       },
@@ -9862,6 +9908,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               if (!analysisSwap && !recoveringMediaConnection)
                 recallApprovalCards(sessionId, connection);
+              // What goes on has done this before the call. One that has it is not given it twice.
+              if (!analysisSwap) for (const done of doneSoFar.values()) noteWorkDone(done);
               // A card can have come up before the call, or on the connection before this one.
               if (analysisSwap !== "enter") service.retellWaitingCards(sessionId);
               for (const { task, event } of creation.typedEndings ?? [])

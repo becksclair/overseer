@@ -88,6 +88,14 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
 - **Not behind a slow call.** An approval card or a phone errand can take minutes. Once any other
   tool call of the request has taken three seconds, the call gets the result without its line. Kate
   may then hear of it twice, which is better than saying "not yet" about something that is done.
+- **Done before the rest.** A request can save a reminder and then wait minutes for a card. Kate gets a
+  silent note as soon as a tool has saved, changed or removed something: a reminder, a standing rule
+  or the watch of a coding thread. It rests on the tool's own outcome and the records
+  (`done-so-far.ts`), so a refusal or a lookup gives none. A later change to the same thing replaces
+  its note. A call that starts while the request goes on gets the notes too, but not after a restart
+  of the daemon. The result of the request can name the same again. The note says so, and that it is
+  no news to an owner who has it from her. Something typed that is private is not noted, nor is a
+  secret on another device. What waits for a card is told with that card instead.
 - **More than one worker.** The request says with `about` what a worker is to look up, and gives those
   the same words that look for the same thing in different places. A worker that found nothing
   is interim while another may still find it. One for something else, or one that waits for the owner's

@@ -47,8 +47,8 @@ export function offsetFault(dueAt: string, timezone: string) {
     return `${dueAt} is ${local} in ${timezone}. Give the offset that applies there at that time.`;
 }
 
-export const spokenTime = (instant: number, timeZone: string) =>
-  new Intl.DateTimeFormat("en-GB", { timeZone, dateStyle: "full", timeStyle: "short" }).format(
+export const spokenTime = (instant: number, timeZone: string, locale = "en-GB") =>
+  new Intl.DateTimeFormat(locale, { timeZone, dateStyle: "full", timeStyle: "short" }).format(
     instant,
   );
 

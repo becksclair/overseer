@@ -400,6 +400,7 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
+import { type WorkDone, watchForDone } from "./done-so-far.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
 import type { OwnCallOutcome } from "./portable-mcp-pool.ts";
 import {
@@ -726,6 +727,8 @@ export type ControlServiceOptions = {
   onVoiceCallToolEvent?: (event: VoiceCallToolEvent) => void;
   /** Hears when a plugin approval card appears on the owner's screen and what became of it. */
   onPluginApproval?: (change: PluginApprovalChange) => void;
+  /** Hears what a tool has verifiably saved, changed or removed, while its request goes on. */
+  onWorkDone?: (done: WorkDone) => void;
   /** Such cards wait, and another device may show them or no longer show them by now. */
   onCardsMoved?: (waiting: readonly PluginApprovalChange[]) => void;
   /** How far word of such a card has got on the call that is up. */
@@ -8442,9 +8445,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
       registry.invoke = (name, args, call) => {
         const ended = Promise.withResolvers<OwnCallOutcome>();
         outcomes.set(call, ended.promise);
+        const whatWasDone = watchForDone(
+          { reminders, rules: ledger.standingInstructions, watcher: options.t3Watcher },
+          name,
+          args,
+        );
         const result = Promise.resolve(invoke(name, args, call));
         ended.resolve(ownOutcome(result, call.signal));
-        return result;
+        if (!whatWasDone || !options.onWorkDone) return result;
+        return result.then((outcome) => {
+          try {
+            const what = whatWasDone(outcome);
+            const { taskId } = expected;
+            if (what) options.onWorkDone!({ sessionId, taskId, commandId: dispatchId, what });
+          } catch (error) {
+            // It is done all the same, and the request still gets its outcome.
+            options.onError?.(error);
+          }
+          return outcome;
+        });
       };
       for (const { name } of registry.tools)
         if (!SILENT_OWNER_RULES.has(name) && !isPortable(name))
