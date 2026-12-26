@@ -78,8 +78,10 @@ const planned = (plan: string) =>
   `# What the scene set out to do\n\nThis is the plan, written beforehand. Parts of it may never have happened. What did is below.\n\n${plan}`;
 
 /** How the messages stood in the end that she prepared, the first one first. */
-const draftsEnded = (drafts: readonly Draft[]) =>
-  `## The messages she prepared\n\n${numbered(drafts.map(draftLine)) || "None."}`;
+const draftsEnded = (drafts?: readonly Draft[]) =>
+  `## The messages she had prepared by the end\n\n${
+    drafts ? numbered(drafts.map(draftLine)) || "None." : "This record does not keep them."
+  }`;
 
 function cardsShown({ startedAt, cards, approvalCards, taps }: Reconciled) {
   const since = (at: number) => seconds(at - startedAt);
@@ -104,15 +106,21 @@ function cardsShown({ startedAt, cards, approvalCards, taps }: Reconciled) {
 
 const quoted = (text: string) => text.replace(/^/gmu, "> ");
 
+/** Instructions tell her how to speak, and facts, memories and how things stand as well. */
+const GIVEN: Record<string, string> = {
+  commentary: "for her to say",
+  thinking: "for her to know",
+  instructions: "as an instruction or background",
+};
+
 function updates({ startedAt, appended }: Reconciled) {
-  const given = appended.filter(({ kind }) => kind !== "instructions");
-  const entries = given.map(
+  const entries = appended.map(
     ({ at, kind, content }) =>
-      `**${seconds(at - startedAt)}**, ${kind === "commentary" ? "for her to say" : "for her to know"}:\n\n${quoted(content)}`,
+      `**${seconds(at - startedAt)}**, ${GIVEN[kind] ?? kind}:\n\n${quoted(content)}`,
   );
   return [
     "## What reached her during the call",
-    "Word for word, each with its time. Only how she was told to speak is left out.",
+    "Word for word, each with its time.",
     ...(entries.length ? entries : ["Nothing."]),
   ].join("\n\n");
 }
@@ -123,7 +131,7 @@ export const reconciled = (call: Reconciled, beside: readonly string[]) =>
     planned(call.plan),
     "# What the record of this call shows",
     cardsShown(call),
-    draftsEnded(call.drafts ?? []),
+    draftsEnded(call.drafts),
     ...beside,
     updates(call),
   ].join("\n\n") + "\n";

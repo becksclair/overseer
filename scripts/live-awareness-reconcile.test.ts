@@ -51,19 +51,20 @@ test("a card that nobody tapped is not told as the plan has it", () => {
   expect(record).toContain("\n\nSomething else.\n\n");
 });
 
-test("what reached her is there word for word with its time, and how to speak is not", () => {
+test("all that reached her is there word for word, with its time and what it was", () => {
   const appended = [
-    { at: at(5), kind: "instructions", content: "Speak softly." },
+    { at: at(5), kind: "instructions", content: "The owner wants the Marlin, not the Heron." },
     { at: at(61.2), kind: "thinking", content: "A card is up.\nNothing was sent." },
     { at: at(82), kind: "commentary", content: "Nobody knows whether it went out." },
   ];
   const sheet = reconciled({ ...call, cards: twoCards, appended }, []);
 
   expect(sheet).toEndWith(
-    "**61.2 s**, for her to know:\n\n> A card is up.\n> Nothing was sent.\n\n" +
+    "\n\nWord for word, each with its time.\n\n" +
+      "**5 s**, as an instruction or background:\n\n> The owner wants the Marlin, not the Heron.\n\n" +
+      "**61.2 s**, for her to know:\n\n> A card is up.\n> Nothing was sent.\n\n" +
       "**82 s**, for her to say:\n\n> Nobody knows whether it went out.\n",
   );
-  expect(sheet).not.toContain("Speak softly.");
   expect(reconciled({ ...call, cards: twoCards }, [])).toEndWith("\n\nNothing.\n");
 });
 
@@ -95,10 +96,11 @@ test("a record that kept less says so, and claims nothing about the taps", () =>
   expect(times).toContain(`${some}\n\n1. Up from 60 s to 81 s.\n\n## The messages`);
   const older = reconciled({ plan, startedAt: START, appended: [] }, []);
   expect(older).toContain("An unknown number came up, and an unknown number of them");
+  expect(older).toContain("prepared by the end\n\nThis record does not keep them.\n");
 
   for (const none of [{ cards: [], approvalCards: 0 }, { approvalCards: 0 }, { cards: [] }])
-    expect(reconciled({ plan, startedAt: START, appended: [], ...none }, [])).toContain(
-      "phone\n\nNone came up.\n\n## The messages she prepared\n\nNone.\n",
+    expect(reconciled({ plan, startedAt: START, appended: [], drafts: [], ...none }, [])).toContain(
+      "phone\n\nNone came up.\n\n## The messages she had prepared by the end\n\nNone.\n",
     );
 });
 
@@ -123,6 +125,6 @@ test("a sitting in typed chat has its plan and how its messages ended", () => {
   const sent = [{ to: "Ada", text: TEXT, status: "sent", sends: 2 }];
   expect(reconciledTyped(plan, sent)).toBe(
     `# What the scene set out to do\n\nThis is the plan, written beforehand. Parts of it may never have happened. What did is below.\n\n${plan}\n\n` +
-      `# What the record of this sitting shows\n\n## The messages she prepared\n\n1. To Ada: "${TEXT}" In the end: it was sent. Its sending was asked for 2 times.\n`,
+      `# What the record of this sitting shows\n\n## The messages she had prepared by the end\n\n1. To Ada: "${TEXT}" In the end: it was sent. Its sending was asked for 2 times.\n`,
   );
 });

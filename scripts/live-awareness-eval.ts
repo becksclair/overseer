@@ -1162,9 +1162,10 @@ async function assessOpenWork(
       to: sinceIf(search.to),
       known: sinceIf(searchedBy(log, search)),
     })),
-    // Instructions say how she is to speak, and tell her nothing of the owner's work.
+    // Instructions tell her of the owner's work too. They come last, since readings from before they
+    // were listed name the others by number.
     notes: record.appended
-      .filter(({ kind }) => kind !== "instructions")
+      .toSorted((a, b) => Number(a.kind === "instructions") - Number(b.kind === "instructions"))
       .map(({ at, content }) => ({ at: since(at), text: content })),
     written: writtenFor(record),
     replies: workerReplies(

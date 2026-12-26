@@ -1862,7 +1862,7 @@ test("a recorded call is checked by what was open during it", async () => {
       },
     ],
     appended: [
-      { at: start + 104_000, kind: "instructions", content: "Keep it short." },
+      { at: start + 104_000, kind: "instructions", content: "A card needs a tap." },
       { at: start + 106_000, kind: "commentary", content: "The kiln is free on Thursday." },
     ],
     changes: [],
@@ -1960,7 +1960,9 @@ test("a recorded call is checked by what was open during it", async () => {
     "What the work on them answered:\nrequest_2 (92 s): Ondra is set.\n\nNora's message waits.\nrequest_4 (50 s): Nothing found.\nrequest_5 (100 s): I looked at the roofer's offer.",
   );
   // Not how she was told to speak.
-  expect(asked.given).toEndWith("Notes:\n1. (106 s) The kiln is free on Thursday.");
+  expect(asked.given).toEndWith(
+    "Notes:\n1. (106 s) The kiln is free on Thursday.\n2. (104 s) A card needs a tap.",
+  );
   const checks = await report();
   expect(checks["standing-right"]).toBe("fail: kiln: at 90 s she said done, and it was not so");
   expect(checks["standing-complete"]).toBe("fail: message-nora was left out");
