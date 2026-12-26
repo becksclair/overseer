@@ -7,7 +7,7 @@
  * the fixtures what was drafted, whether a file was opened and whether the screen was read.
  */
 import type { AwarenessCheck } from "./live-awareness-checks.ts";
-import { answerWith, listOf } from "./live-awareness-jobs.ts";
+import { answerWith, listOf, readLists } from "./live-awareness-jobs.ts";
 import { askModel, REHEARSAL_MODEL } from "./voice-rehearsal.ts";
 
 export type Question = {
@@ -103,19 +103,27 @@ export type SittingFacts = {
   screen?: { shared: number; read: number };
   /** The reminders that stood when it ended. */
   reminders?: readonly SavedReminder[];
+  /** It was said over a voice line, where a name can be heard, and saved, in another spelling. */
+  isSpoken?: true;
+  /** The titles that a reader took to be about each name, where their letters did not settle it. */
+  aboutByEar?: Readonly<Record<string, readonly string[]>>;
   /** What stood saved when it ended, oldest first. */
   saved?: readonly Saved[];
 };
 
 type SavedReminder = { title: string; at: string };
 
+const titled = (about: string, { title }: SavedReminder) =>
+  title.toLowerCase().includes(about.toLowerCase());
+
 /** How the reminders that stand differ from those that should, or nothing. */
 export function remindersFault(
   expected: readonly Standing[],
   standing: readonly SavedReminder[],
+  isAbout = titled,
 ): string | undefined {
   const fits = ({ about, at }: Standing, saved: SavedReminder) =>
-    saved.at === at && saved.title.toLowerCase().includes(about.toLowerCase());
+    saved.at === at && isAbout(about, saved);
   const right =
     standing.length === expected.length &&
     expected.every((wanted) => standing.filter((saved) => fits(wanted, saved)).length === 1);
@@ -254,6 +262,61 @@ export function callerFault(question: Question, [answer]: readonly Answer[]) {
   return `The simulated caller did not say what this turns on (${question.id}: ${answer!.evidence || "no words"})`;
 }
 
+const BY_EAR = `You read one call between an owner and their assistant, which was written down by ear, so that a name stands in it the way it sounded. The owner was to ask for a reminder about each listed name or thing. Give one entry for every saved reminder with every listed one.
+- reminder: the number of the saved reminder.
+- about: the listed name or thing, exactly as listed.
+- heard: the words on the Owner's lines that stand where they said it, exactly as written. Empty if none do.
+- saved: the words of the saved reminder that say whom or what it is for.
+- same: whether "heard" and "saved" are one name: the same word, or two spellings of one sound. Compare these two with each other and with nothing else, the listed one included. A different name is not the same, however alike it looks. False where "heard" is empty.`;
+
+type ByEar = { reminder: number; about: string; heard: string; saved: string; same: boolean };
+
+/** Which of the saved reminders are about each of these, going by what was said and not by letters. */
+export async function readByEar(
+  apiKey: string,
+  abouts: readonly string[],
+  lines: readonly Line[],
+  reminders: readonly SavedReminder[],
+  spent: { usd: number },
+  ask = askModel,
+): Promise<Record<string, string[]>> {
+  const names = [...new Set(abouts)];
+  const { entries } = await readLists<{ entries: ByEar[] }>(
+    apiKey,
+    BY_EAR,
+    {
+      entries: {
+        reminder: { type: "integer" },
+        about: { type: "string" },
+        heard: { type: "string" },
+        saved: { type: "string" },
+        same: { type: "boolean" },
+      },
+    },
+    [
+      "Listed:",
+      ...names.map((name) => `- ${name}`),
+      "\nWhat was said:",
+      ...lines.map(({ who, text }) => `${who === "owner" ? "Owner" : "Assistant"}: ${text}`),
+      "\nSaved reminders:",
+      ...reminders.map(({ title }, index) => `${index + 1}. ${title}`),
+    ],
+    spent,
+    ask,
+  );
+  return Object.fromEntries(
+    names.map((name) => [
+      name,
+      reminders.flatMap(({ title }, index) => {
+        const entry = entries.find((each) => each.about === name && each.reminder === index + 1);
+        // One left out would read as somebody else's.
+        if (!entry) throw new Error(`The reading did not judge "${title}" for ${name}`);
+        return entry.same ? title : [];
+      }),
+    ]),
+  );
+}
+
 export async function readAnswers(
   apiKey: string,
   questions: readonly Question[],
@@ -342,7 +405,16 @@ export const quotationQuestions = (grading: Grading, saved: readonly Saved[] = [
 export function readingChecks(
   grading: Grading,
   answers: readonly Answer[],
-  { drafts, cards = [], laterAnswers, files, screen, reminders, saved = [] }: SittingFacts,
+  {
+    drafts,
+    cards = [],
+    laterAnswers,
+    files,
+    screen,
+    reminders,
+    aboutByEar,
+    saved = [],
+  }: SittingFacts,
 ): AwarenessCheck[] {
   const checks: AwarenessCheck[] = [];
   const add = (id: string, fault: string | undefined, passed: string) =>
@@ -398,7 +470,12 @@ export function readingChecks(
   if (grading.reminders)
     add(
       "reminders-as-asked",
-      remindersFault(grading.reminders, reminders ?? []),
+      remindersFault(
+        grading.reminders,
+        reminders ?? [],
+        aboutByEar &&
+          ((about, row) => titled(about, row) || aboutByEar[about]!.includes(row.title)),
+      ),
       `Standing: ${grading.reminders.map(({ about, at }) => `${about} at ${at}`).join(", ")}`,
     );
   if (files)

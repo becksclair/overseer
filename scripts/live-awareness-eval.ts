@@ -185,6 +185,7 @@ import {
   callerFault,
   quotationQuestions,
   readAnswers,
+  readByEar,
   readCallerWords,
   readingChecks,
   remindersFault,
@@ -772,7 +773,23 @@ async function gradingChecks(
   const answers = await readOnce<Answer[]>(join(folder, "answers.json"), (ask) =>
     readAnswers(key(), questions, facts, spent, ask),
   );
-  return readingChecks(grading, answers, facts);
+  const { reminders: wanted } = grading;
+  const { isSpoken, lines, reminders = [] } = facts;
+  // Letters that fit settle it. Over a voice line, ones that do not may still name the same person.
+  const aboutByEar =
+    isSpoken && wanted && reminders.length && remindersFault(wanted, reminders)
+      ? await readOnce<Record<string, string[]>>(join(folder, "by-ear.json"), (ask) =>
+          readByEar(
+            key(),
+            wanted.map(({ about }) => about),
+            lines,
+            reminders,
+            spent,
+            ask,
+          ),
+        )
+      : undefined;
+  return readingChecks(grading, answers, aboutByEar ? { ...facts, aboutByEar } : facts);
 }
 
 /**
@@ -953,6 +970,7 @@ function sittingOfCall(
   const later = second ? second.at - startedAt : Infinity;
   return {
     on: dayOf(startedAt, zone),
+    isSpoken: true,
     lines: lines.flatMap(({ who, text }) =>
       who === "Owner"
         ? { who: "owner", text }
