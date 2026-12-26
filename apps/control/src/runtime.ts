@@ -4685,6 +4685,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Whether `task` is the one the operator is working for. */
   const isActive = (task: TaskDispatch) => slot.task?.commandId === task.commandId;
 
+  /**
+   * Whether a call may hear of the task and stop it. The owner's may for every task of the session.
+   * A caller's may only for what was asked for on that call.
+   */
+  const isKnownToCall = (task: TaskDispatch) => {
+    const { sessionId } = task;
+    if (sessionTrustTier(sessionId) === "owner") return true;
+    const askedOn = ledger.delegationForTask(sessionId, task.taskId)?.providerSessionId;
+    return (
+      askedOn !== undefined &&
+      openAiConnections.get(sessionId)?.providerSessionIds?.has(askedOn) === true
+    );
+  };
+
   /** The session's task with this id if it is held until T3 answers, or its newest held task. */
   const queuedTask = (sessionId: string, id?: string) =>
     ledger
@@ -8375,7 +8389,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                * only keeps the replies of the call out of memory, by a limit set below.
                */
               const startSources = (): Sources => {
-                if (!isOwnerSession || analysisSwap) return "unknown";
+                if (analysisSwap) return "unknown";
                 const parts: Sources[] = [
                   isLimited() ? "kept-out" : [],
                   ...snapshotSources(ledger.database, sessionId, captured.snapshot, later),
@@ -8388,10 +8402,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 isUnrecorded = parts.includes("unknown");
                 return asCarried(joinSources(parts.filter((sources) => sources !== "unknown")));
               };
+              /** What the owner's call starts with of the conversation, the jobs and the briefing. */
               const startContext = () => ({
                 greetingHint: analysisSwap ? undefined : ownerBriefing?.greetingHint,
                 ownerBriefingCovers: ownerBriefing?.coveredAreas,
                 startup: { sources: startSources() },
+                contextSnapshot: captured.snapshot,
+                ...priorDialogueAge(),
               });
               /** What the words of the offer that is about to go out came from. */
               const recordOffer = () => {
@@ -8441,14 +8458,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   effectiveLiveInstructions: ownerInstructions(),
                   briefing: startBriefing().join("\n\n"),
                   ...startContext(),
-                  contextSnapshot: captured.snapshot,
-                  ...priorDialogueAge(),
                 };
               };
               recordOffer();
               const call = await gateway.createCall({
                 forkFrom,
-                ...(isOwnerSession && { current }),
                 ...(forkRevision &&
                   forkRegistry && {
                     onStored: (id: string) => {
@@ -8469,9 +8483,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ...(resolvedSessionChannel === "phone_call"
                   ? { callDirection: effectiveCallDirection }
                   : {}),
-                ...(isOwnerSession && settings.desired.realtime.speech_eagerness
-                  ? { speechEagerness: settings.desired.realtime.speech_eagerness }
-                  : {}),
                 recordCalls:
                   resolvedSessionChannel === "phone_call"
                     ? process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1"
@@ -8479,7 +8490,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       : false
                     : recordCalls,
                 sdp,
-                ...(isOwnerSession && callDevice && { callDevice }),
                 ...(supportsAnalysisSwap || analysisSwap ? { supportsAnalysisSwap: true } : {}),
                 ...(analysisSwap ? { analysisSwap } : {}),
                 ...(swapGeneration !== undefined ? { swapGeneration } : {}),
@@ -8575,13 +8585,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     language: locale,
                   };
                 })(),
-                ...startContext(),
-                // The conversation and its tasks are the owner's. Nothing a caller says or asks for
-                // is ever part of them.
-                ...(isOwnerSession && {
-                  contextSnapshot: captured.snapshot,
-                  ...priorDialogueAge(),
-                }),
+                // A caller is given what stands above: how the call runs, and the prompt of the phone
+                // line with the purpose of the call. All that comes from the owner's side is here.
+                ...(isOwnerSession
+                  ? {
+                      current,
+                      ...startContext(),
+                      ...(callDevice && { callDevice }),
+                      ...(settings.desired.realtime.speech_eagerness && {
+                        speechEagerness: settings.desired.realtime.speech_eagerness,
+                      }),
+                    }
+                  : { startup: { sources: "unknown" as const } }),
               });
               // Before any reply: what it was given from before labels stays out of memory.
               if (isUnrecorded) limitUnrecorded(sessionId, call.providerSessionId);
@@ -12888,7 +12903,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         (call.taskId ?? slot.task.taskId) === slot.task.taskId
           ? slot.task
           : queuedTask(call.voiceSessionId, call.taskId);
-      if (!task) throw new Error("No matching active task to cancel");
+      if (!task || !isKnownToCall(task)) throw new Error("No matching active task to cancel");
       const outcome = await commitVoiceControl(call, connection.connectionEpoch, task, {
         type: "TaskCancel",
         payload: { reason: "User explicitly requested cancellation by voice" },
@@ -13234,6 +13249,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     activeTaskStep(sessionId: string) {
       const task = slot.task;
       if (task?.state !== "active" || task.sessionId !== sessionId || !task.step) return undefined;
+      if (!isKnownToCall(task)) return undefined;
       return {
         ...task.step,
         sources: recordedSources(ledger.database, sessionId, task.taskId),
@@ -13242,6 +13258,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = slot.task;
       if (task?.state !== "active" || task.sessionId !== sessionId) return undefined;
+      if (!isKnownToCall(task)) return undefined;
       // Named so that her answer is recognised as being about the work, not small talk.
       const waiting = openQuestion(task);
       return waiting
@@ -13304,7 +13321,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         slot.task.queuedAt
           ? slot.task
           : undefined);
-      return held
+      return held && isKnownToCall(held)
         ? { state: "queued", instruction: held.instruction, taskId: held.taskId }
         : undefined;
     },

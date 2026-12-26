@@ -3,6 +3,7 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import { callLegs } from "./call-records.ts";
 import { liveContextFixtureSchema } from "./live-context-briefing.ts";
 import { putPhoneLineSettings } from "./phone-runtime-fixture.ts";
+import { FakeOperator } from "./runtime-fixture.ts";
 import { conversation } from "./spoken-conversation-fixture.ts";
 
 const OWNER_NUMBER = "+34600000001";
@@ -15,8 +16,9 @@ const phone = {
 const ownPhone = { ...phone, callerNumber: OWNER_NUMBER };
 
 /** The owner's session, with what the owner's own calls start with besides the conversation. */
-async function owner() {
+async function owner(more: Partial<Parameters<typeof conversation>[0]> = {}) {
   const talk = await conversation({
+    ...more,
     judgeScreen: async () => "ordinary",
     liveContext: liveContextFixtureSchema.parse({
       nowIso: "2026-12-19T08:45:00.000Z",
@@ -72,6 +74,12 @@ async function owner() {
       return {
         /** What the call was told as it started, and what it has been told since. */
         told: () => [created[at]!, ...sent.slice(before)].join("\n"),
+        /** All that the voice model starts from. */
+        opening: () => {
+          const { instructions, input } = JSON.parse(created[at]!).session;
+          expect(instructions).toBeString();
+          return { instructions, input };
+        },
       };
     },
     end: async (extra?: object) => {
@@ -168,6 +176,91 @@ test.each(kinds)("a caller on the owner's session is not told the owner's $kind"
   const caller = await start(phone);
   await timers.pass(10_000);
   expect(caller.told()).not.toContain(row.text);
+});
+
+/** What a caller hears on a session that nobody used before. */
+async function unusedOpening() {
+  await using talk = await owner();
+  return (await talk.start(phone)).opening();
+}
+
+test("a caller starts as on a session that nobody used, also on new media and after a restart", async () => {
+  const unused = await unusedOpening();
+  let talk = await owner();
+  try {
+    await talk.start();
+    for (const { leave } of kinds.filter(({ kind }) => kind !== "open jobs")) await leave?.(talk);
+    await talk.end();
+
+    expect((await talk.start(phone)).opening()).toEqual(unused);
+    await talk.end({ reason: "media-recovery" });
+    expect((await talk.start(phone)).opening()).toEqual(unused);
+
+    talk.timers[Symbol.dispose]();
+    await talk.stop();
+    talk = await owner({ goesOn: talk });
+    expect((await talk.start(phone)).opening()).toEqual(unused);
+  } finally {
+    await talk[Symbol.asyncDispose]();
+  }
+});
+
+test("a caller is told nothing of the owner's job, of its result or of news", async () => {
+  const operator = new FakeOperator();
+  await using talk = await owner({ operator });
+  const { timers, start, end, compact, runtime, ids, sessionId } = talk;
+  await start();
+  const delegated = runtime.handleOpenAiFunctionCall({
+    ...ids(),
+    providerCallId: "book",
+    name: "delegate_to_operator",
+    instruction: "Book the Aurora hotel",
+  });
+  await timers.through(delegated);
+  await timers.until(() => operator.actions.length === 1);
+  await end();
+  const restated = async (call: Awaited<ReturnType<typeof start>>) => {
+    const before = call.told().length;
+    compact();
+    await timers.until(() => call.told().slice(before).includes("state>>>"));
+    return call.told().slice(before);
+  };
+  expect(await restated(await start())).toContain("Book the Aurora hotel");
+  await end();
+
+  const caller = await start(phone);
+  expect(await restated(caller)).not.toContain("Aurora");
+  const cancelled = runtime.handleOpenAiFunctionCall({
+    ...ids(),
+    providerCallId: "stop",
+    name: "cancel_operator_task",
+  });
+  await expect(timers.through(cancelled)).rejects.toThrow("No matching active task to cancel");
+
+  runtime.watchRules.addRule({ name: "Parcels", source: "build", action: "nudge" });
+  for (const kind of ["failed", "log"])
+    await runtime.watchRules.ingest({
+      eventId: kind,
+      source: "build",
+      kind,
+      title: "Parcel",
+      summary: "The parcel is at Ada's.",
+    });
+  const { commandId: lastPromptId } = operator.actions[0]!;
+  const { threadId } = operator.target;
+  operator.emit({
+    kind: "assistant-text",
+    eventId: "text",
+    threadId,
+    messageID: "reply",
+    text: "Room 12 is booked",
+    finalized: true,
+  });
+  operator.emit({ kind: "completed", eventId: "done", threadId, lastPromptId });
+  const { ledger } = talk;
+  await timers.until(() => JSON.stringify(ledger.replay(sessionId, 0)).includes("Room 12"));
+  await timers.pass(10_000);
+  for (const text of ["Aurora", "Room 12", "Ada's"]) expect(caller.told()).not.toContain(text);
 });
 
 test("a caller does not go on with an app call that lost its connection", async () => {

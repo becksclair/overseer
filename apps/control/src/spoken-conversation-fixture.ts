@@ -54,6 +54,9 @@ export async function conversation({
     onFunctionCall() {},
     onVisualQuestion() {},
     isExternalPhoneSession: (session) => runtime.sessionTrustTier(session) !== "owner",
+    activeTask: (session) => runtime.activeTaskInstruction(session),
+    activeStep: (session) => runtime.activeTaskStep(session),
+    waitingTask: (session) => runtime.waitingTask(session),
     canInspectScreen: () => !camera,
     cameraOn: () => camera?.on ?? false,
     desktopMode: () => (mayUseComputer ? "read" : undefined),
@@ -138,6 +141,11 @@ export async function conversation({
     );
   /** The provider ends the call, before the app does. */
   const end = () => receive(JSON.stringify({ type: "session.closed", event_id: "end" }));
+  /** The provider shortens what the call remembers, so it is told again what it must not lose. */
+  const compact = () => {
+    for (const usage_ratio of [0.92, 0.31])
+      receive(JSON.stringify({ type: "session.usage.updated", context_window: { usage_ratio } }));
+  };
   /** What the ledger holds of the conversation, oldest first. */
   const kept = () =>
     ledger
@@ -187,6 +195,7 @@ export async function conversation({
     call,
     say,
     end,
+    compact,
     kept,
     created,
     sent,
