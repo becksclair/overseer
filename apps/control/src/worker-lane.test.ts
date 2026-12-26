@@ -2194,6 +2194,22 @@ describe("a stop of the request that started a job", () => {
     expect(ended).toEqual(["voice-1"]);
   });
 
+  test("is told of a run that began without an instruction, too", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const { lane, ended } = await startedFor(local);
+    Object.assign(local.state, { running: false, endedAs: "completed" });
+    await lane.start();
+    Object.assign(local.state, { run: 2, running: true });
+    request.stop();
+    await lane.afterStop();
+    await lane.start();
+    expect(ended).toEqual(["voice-1", "voice-1"]);
+    expect(savedEnds(local.ledger)).toContainEqual(
+      expect.objectContaining({ summary: expect.stringContaining("stopped along with") }),
+    );
+  });
+
   test("is told later if that could not be saved at once", async () => {
     using local = fixture();
     const { database } = local.ledger;

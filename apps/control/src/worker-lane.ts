@@ -438,7 +438,7 @@ export function createCodingWorkerLane(options: {
     const commit = () => {
       if (disposed) throw new LaneClosed();
       inOneTransaction(database, () => {
-        // It runs, so it got its task, even if T3 never confirmed that.
+        // They hear of this, even if nothing waited for the end of a run that began by itself.
         awaitCodingEnd(database, started);
         update(job.job_id, { stop_id: stopId });
       });
