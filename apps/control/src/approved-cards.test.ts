@@ -196,6 +196,107 @@ test.each(["card", "claim", "session"] as const)(
   },
 );
 
+test.each(["unknown", "unreadable"] as const)(
+  "a later answer does not say whether the first message arrived (%s)",
+  async (state) => {
+    const at = conversation();
+    const before = at.start();
+    await before.send(Promise.resolve(state));
+    await until(() => before.approvals.cards(SESSION, 1)[0]?.state === state);
+    before.news()!.accepted("first");
+    at.record("first");
+    const next = at.start();
+    await next.send(Promise.resolve("done"));
+    await until(() => next.approvals.cards(SESSION, 1)[1]?.state === "done");
+    const news = next.news()!;
+    expect(news.text).toContain("without an error");
+    expect(news.text).toContain("both copies");
+    expect(news.text).not.toContain("earlier attempt");
+    expect(news.taskIds).toEqual([at.scope.taskId]);
+    news.accepted("second");
+    expect(next.news()).toBeUndefined();
+  },
+);
+
+test.each(["refused", "not_run"] as const)(
+  "after hearing about %s the operator gets only the later outcome of the same job",
+  async (state) => {
+    const at = conversation();
+    const { send, approvals, news } = at.start();
+    await send(Promise.resolve(state));
+    await until(() => approvals.cards(SESSION, 1)[0]?.state === state);
+    const first = news()!;
+    expect(first.text).toContain(
+      state === "refused" ? "with an error" : "before it reached the plugin",
+    );
+    first.accepted("first");
+    at.record("first");
+    at.scope.dispatchId = "retry";
+    await send(Promise.resolve("done"));
+    await until(() => approvals.cards(SESSION, 1)[1]?.state === "done");
+    const later = news()!;
+    expect(later.taskIds).toEqual([at.scope.taskId]);
+    expect(later.text).toContain("This later attempt");
+    expect(later.text).toContain("without an error");
+    expect(later.text).not.toContain("both copies");
+    later.accepted("second");
+    expect(news()).toBeUndefined();
+  },
+);
+
+test("a later request cannot update an earlier error the operator already heard", async () => {
+  const at = conversation();
+  const { send, approvals, news } = at.start();
+  await send(Promise.resolve("refused"));
+  await until(() => approvals.cards(SESSION, 1)[0]?.state === "refused");
+  news()!.accepted("first");
+  at.record("first");
+  at.scope.taskId = "task-2";
+  await send(Promise.resolve("done"));
+  await until(() => approvals.cards(SESSION, 1)[1]?.state === "done");
+  expect(news()).toBeUndefined();
+});
+
+test("a cut-off correction reports the plugin's answer only once", async () => {
+  const at = conversation();
+  const { send, approvals, news } = at.start();
+  await send(Promise.resolve("not_run"));
+  await until(() => approvals.cards(SESSION, 1)[0]?.state === "not_run");
+  await send(Promise.resolve("done"));
+  await until(() => approvals.cards(SESSION, 1)[1]?.state === "done");
+  approvals.cutOff({ ...at.scope, since: 0, cause: "cancel" });
+  const text = news()!.text;
+  expect(text).toContain("before it reached the plugin");
+  expect(text).toContain("This later attempt");
+  expect(text.split("without an error")).toHaveLength(2);
+  expect(text).not.toContain("both copies");
+});
+
+test.each(["recipient", "text", "plugin", "another request", "another refusal"] as const)(
+  "a refused send is still reported after another attempt (%s)",
+  async (change) => {
+    const at = conversation();
+    const { send, approve, approvals, news } = at.start();
+    await send(Promise.resolve("refused"), TEXT, "draft");
+    await until(() => approvals.cards(SESSION, 1)[0]?.state === "refused");
+    const state = change === "another refusal" ? "refused" : "done";
+    const next = message(
+      Promise.resolve(state),
+      change === "text" ? "Friday works." : TEXT,
+      "draft",
+    );
+    if (change === "recipient") next.message.recipient.number = "+1 202 555 0146";
+    if (change === "another request") at.scope.taskId = "task-2";
+    await approve({ ...next, ...(change === "plugin" && { plugin: "another" }) });
+    await until(() => approvals.cards(SESSION, 1)[1]?.state === state);
+    const text = news()!.text;
+    expect(text).toContain("answered it with an error");
+    expect(text).not.toContain("earlier attempt");
+    expect(text).not.toContain("without an error");
+    expect(text.split("\n")).toHaveLength(state === "refused" ? 2 : 1);
+  },
+);
+
 test("a message under way when the daemon ends has an unknown outcome", async () => {
   const at = conversation();
   const { approvalId: id } = await at.start().send(never);

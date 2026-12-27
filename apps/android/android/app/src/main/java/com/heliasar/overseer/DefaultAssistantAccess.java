@@ -5,7 +5,6 @@ import android.app.role.RoleManager;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
-import android.os.Build;
 import android.provider.Settings;
 import com.getcapacitor.JSObject;
 
@@ -20,7 +19,6 @@ final class DefaultAssistantAccess {
     private DefaultAssistantAccess() {}
 
     static boolean isAssistantRoleHeld(Context context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false;
         RoleManager roles = context.getSystemService(RoleManager.class);
         return roles != null
             && roles.isRoleAvailable(RoleManager.ROLE_ASSISTANT)
@@ -28,11 +26,8 @@ final class DefaultAssistantAccess {
     }
 
     static JSObject status(Context context) {
-        boolean available = false;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            RoleManager roles = context.getSystemService(RoleManager.class);
-            available = roles != null && roles.isRoleAvailable(RoleManager.ROLE_ASSISTANT);
-        }
+        RoleManager roles = context.getSystemService(RoleManager.class);
+        boolean available = roles != null && roles.isRoleAvailable(RoleManager.ROLE_ASSISTANT);
         return new JSObject()
             .put("available", available)
             .put("enabled", available && isAssistantRoleHeld(context));

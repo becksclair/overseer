@@ -828,18 +828,12 @@ public class SecureCredentialPlugin extends Plugin {
                     scheduleResume(true);
                 }
             }
-            JSObject result = new JSObject().put("invoked", outcome.invoked()).put("launch", outcome.autoStart());
             if (outcome.invoked()) {
-                String captureId = outcome.autoStart() && getActivity() instanceof MainActivity activity
-                    ? activity.screenCaptureForLaunch(outcome.id()) : null;
                 synchronized (this) {
                     withdrawScreen();
-                    if (resume != null && resume.voiceCallId != null && "openai".equals(resume.provider))
-                        screenCaptureId = captureId;
                 }
-                if (captureId != null) result.put("captureId", captureId);
             }
-            call.resolve(result);
+            call.resolve(new JSObject().put("invoked", outcome.invoked()).put("launch", outcome.autoStart()));
         });
     }
 
@@ -1731,32 +1725,30 @@ public class SecureCredentialPlugin extends Plugin {
         result.put("mode", manager.getMode());
         result.put("microphoneMuted", manager.isMicrophoneMute());
         JSONArray recordings = new JSONArray();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            for (AudioRecordingConfiguration configuration : manager.getActiveRecordingConfigurations()) {
-                JSObject recording = new JSObject();
-                recording.put("sessionId", configuration.getClientAudioSessionId());
-                recording.put("clientAudioSource", configuration.getClientAudioSource());
-                recording.put("audioSource", configuration.getAudioSource());
-                recording.put("clientSilenced", configuration.isClientSilenced());
-                AudioDeviceInfo device = configuration.getAudioDevice();
-                if (device != null) {
-                    JSObject selected = new JSObject();
-                    selected.put("id", device.getId());
-                    selected.put("type", device.getType());
-                    selected.put("name", device.getProductName().toString());
-                    recording.put("device", selected);
-                }
-                JSObject format = new JSObject();
-                format.put("sampleRate", configuration.getFormat().getSampleRate());
-                format.put("channelMask", configuration.getFormat().getChannelMask());
-                format.put("encoding", configuration.getFormat().getEncoding());
-                recording.put("format", format);
-                JSONArray effects = new JSONArray();
-                for (AudioEffect.Descriptor effect : configuration.getEffects())
-                    effects.put(effect.name);
-                recording.put("effects", effects);
-                recordings.put(recording);
+        for (AudioRecordingConfiguration configuration : manager.getActiveRecordingConfigurations()) {
+            JSObject recording = new JSObject();
+            recording.put("sessionId", configuration.getClientAudioSessionId());
+            recording.put("clientAudioSource", configuration.getClientAudioSource());
+            recording.put("audioSource", configuration.getAudioSource());
+            recording.put("clientSilenced", configuration.isClientSilenced());
+            AudioDeviceInfo device = configuration.getAudioDevice();
+            if (device != null) {
+                JSObject selected = new JSObject();
+                selected.put("id", device.getId());
+                selected.put("type", device.getType());
+                selected.put("name", device.getProductName().toString());
+                recording.put("device", selected);
             }
+            JSObject format = new JSObject();
+            format.put("sampleRate", configuration.getFormat().getSampleRate());
+            format.put("channelMask", configuration.getFormat().getChannelMask());
+            format.put("encoding", configuration.getFormat().getEncoding());
+            recording.put("format", format);
+            JSONArray effects = new JSONArray();
+            for (AudioEffect.Descriptor effect : configuration.getEffects())
+                effects.put(effect.name);
+            recording.put("effects", effects);
+            recordings.put(recording);
         }
         result.put("activeRecordings", recordings);
         call.resolve(result);

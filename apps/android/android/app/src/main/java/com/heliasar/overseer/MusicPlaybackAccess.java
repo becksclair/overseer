@@ -10,11 +10,9 @@ import android.content.Intent;
 import android.media.session.MediaController;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
-import android.os.Build;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.service.notification.NotificationListenerService;
-import androidx.core.app.NotificationManagerCompat;
 import java.util.List;
 
 /** Identifies the user-granted listener to Android’s media session manager. */
@@ -24,22 +22,17 @@ public final class MusicPlaybackAccess extends NotificationListenerService {
     }
 
     static boolean enabled(Context context) {
-        if (Build.VERSION.SDK_INT >= 27) {
-            return context.getSystemService(NotificationManager.class)
-                .isNotificationListenerAccessGranted(component(context));
-        }
-        return NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.getPackageName());
+        return context.getSystemService(NotificationManager.class)
+            .isNotificationListenerAccessGranted(component(context));
     }
 
     static boolean openSettings(Activity activity) {
-        if (Build.VERSION.SDK_INT >= 30) {
-            try {
-                activity.startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
-                    .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, component(activity).flattenToString()));
-                return true;
-            } catch (ActivityNotFoundException | SecurityException ignored) {
-                // Some devices expose only the list of notification listeners.
-            }
+        try {
+            activity.startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
+                .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, component(activity).flattenToString()));
+            return true;
+        } catch (ActivityNotFoundException | SecurityException ignored) {
+            // Some devices expose only the list of notification listeners.
         }
         try {
             activity.startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));

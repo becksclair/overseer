@@ -611,6 +611,18 @@ test("ControlService binds plugin subagent tools on read-only voice turns while 
     expect(voiceNames).toContain("list_plugins");
     expect(voiceNames).toContain("spawn_agent");
     expect(voiceNames).toContain("send_input");
+    const listing = (await voiceTools!.invoke("list_plugins", {}, { toolCallId: "list" })) as {
+      data: { showingAMessageToTheOwner: string };
+    };
+    const { showingAMessageToTheOwner } = listing.data;
+    expect(showingAMessageToTheOwner).toContain("Each request covers one send");
+    expect(showingAMessageToTheOwner).toContain("ask again knowing that");
+    expect(showingAMessageToTheOwner).not.toContain("a fresh approval card");
+    for (const name of ["spawn_agent", "send_input"]) {
+      expect(voiceTools!.tools.find((tool) => tool.name === name)!.description).toContain(
+        showingAMessageToTheOwner,
+      );
+    }
 
     // Analysis Mode replay keeps strictly read-only inspection tools.
     const replayTools = service.bindOperatorTools(

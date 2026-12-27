@@ -1790,6 +1790,7 @@ export class Ledger {
     if (version < 84) this.transaction(() => addCodingSendTask(this.database));
     if (version < 90) this.transaction(() => addOperatorLanes(this.database));
     if (version < 91) this.transaction(() => addCodingStopId(this.database));
+    if (version < 92) this.transaction(() => StandingInstructionStore.migrate(this.database));
     if (version < 81 && !this.moveToMainConversation(version)) return;
     // Add later versions below. They never run on a ledger whose move failed.
     if (version < 82)
@@ -1834,7 +1835,7 @@ export class Ledger {
         settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
-    if (version < 91) this.database.exec("PRAGMA user_version = 91");
+    if (version < 92) this.database.exec("PRAGMA user_version = 92");
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */

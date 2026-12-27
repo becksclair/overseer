@@ -4,6 +4,7 @@ import type { CardsChanged, PluginApprovalChange } from "../plugin-approvals.ts"
 import { spokenTime } from "../voice-reminders.ts";
 import {
   canBeRepeat,
+  isRuleKept,
   messageLines,
   namedOn,
   nameOfDone,
@@ -253,7 +254,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     withQuotedNames(["", nameOfDone(done)], (_, name) =>
       done.did === "refused"
         ? `Se ha rechazado con seguridad, mientras seguía en marcha la petición a la que pertenece: ${done.text === undefined ? "una instrucción permanente nueva, que no está guardada" : `un cambio de la instrucción permanente ${name}, que sigue como estaba`}. Así están las cosas aunque el resultado de esa petición diga lo contrario. Si al final se guarda, se te dirá aquí.`
-        : `Ya está hecho con seguridad, mientras seguía en marcha la petición a la que pertenece: ${doneInWords(done, name)}. Esto no dice nada del resto de esa petición. Su resultado puede volver a nombrarlo: si para entonces ya se lo has contado, no es una novedad.`,
+        : `Ya está hecho con seguridad, mientras seguía en marcha la petición a la que pertenece: ${doneInWords(done, name)}.${isRuleKept(done) ? " Eso por sí solo no ha pedido ni enviado nada: vale para más adelante." : ""} Esto no dice nada del resto de esa petición. Su resultado puede volver a nombrarlo: si para entonces ya se lo has contado, no es una novedad.`,
     ),
   doneFact: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) => `Hecho: ${doneInWords(done, name)}.`),

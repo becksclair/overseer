@@ -890,7 +890,12 @@ export async function localCallFixture(
   };
 }
 
-export const operatorReply = (operator: FakeOperator, eventId: string, text: string) =>
+export const operatorReply = (
+  operator: FakeOperator,
+  eventId: string,
+  text: string,
+  lastPromptId?: string,
+) =>
   operator.emit({
     kind: "assistant-text",
     eventId,
@@ -898,6 +903,7 @@ export const operatorReply = (operator: FakeOperator, eventId: string, text: str
     messageID: eventId,
     text,
     finalized: true,
+    ...(lastPromptId !== undefined && { lastPromptId }),
   });
 export const operatorFail = (operator: FakeOperator, eventId: string, message = "T3 run failed") =>
   operator.emit({ kind: "failed", eventId, threadId: operator.target.threadId, message });

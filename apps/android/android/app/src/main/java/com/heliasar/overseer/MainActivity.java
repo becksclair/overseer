@@ -6,9 +6,7 @@ import android.app.KeyguardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
-import android.graphics.Color;
 import android.graphics.drawable.Drawable;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.os.SystemClock;
@@ -37,8 +35,6 @@ public class MainActivity extends BridgeActivity {
     private boolean creatingFromSavedState;
     private boolean deferredBackground;
     private final AssistantLaunchState assistantLaunch = new AssistantLaunchState();
-    private String assistantTicket;
-    private long acceptedScreenLaunchId;
     private volatile Intent pendingPhoneInboxAction;
     private final ActivityResultLauncher<Intent> screenAccess = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), result -> AssistantScreenPlugin.changed());
@@ -56,11 +52,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     void requestActivityRecognition() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            activityRecognitionGrant.launch(Manifest.permission.ACTIVITY_RECOGNITION);
-        } else {
-            phoneActions.motionPermissionResult();
-        }
+        activityRecognitionGrant.launch(Manifest.permission.ACTIVITY_RECOGNITION);
     }
 
     void openUpdateInstaller(Intent intent) { updateInstaller.launch(intent); }
@@ -93,11 +85,8 @@ public class MainActivity extends BridgeActivity {
             creatingFromSavedState = false;
         }
         splash.setOnExitAnimationListener(provider -> {
-            boolean animatorsEnabled =
-                Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ValueAnimator.areAnimatorsEnabled();
-            if (pageReady || isFinishing() || isDestroyed() || !animatorsEnabled) {
+            if (pageReady || isFinishing() || isDestroyed() || !ValueAnimator.areAnimatorsEnabled()) {
                 provider.remove();
-                // Android 12 reapplies the activity theme immediately before/during remove().
                 applySystemAppearance();
                 return;
             }
@@ -123,14 +112,10 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onNewIntent(Intent intent) {
         String action = intent == null ? null : intent.getAction();
-        boolean handoff = OverseerVoiceInteractionSession.HANDOFF.equals(action);
         boolean phoneInboxAction = PhoneInboxNotifications.ACTION_PHONE_INBOX.equals(action);
         boolean fromHistory = intent != null
             && (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
         long now = SystemClock.elapsedRealtime();
-        if (assistantTicket != null) AssistantScreenPlugin.clearCapture(assistantTicket);
-        assistantTicket = null;
-        acceptedScreenLaunchId = 0;
         if (phoneInboxAction) {
             // Never let the bridge, assistant launch state, or history retain an inbox token.
             Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
@@ -142,13 +127,6 @@ public class MainActivity extends BridgeActivity {
                 SecureCredentialPlugin.phoneInboxActionPending();
             }
             return;
-        }
-        if (handoff && !fromHistory && !creatingFromSavedState) {
-            String candidate = intent.getStringExtra(OverseerVoiceInteractionSession.TICKET);
-            if (AssistantScreenPlugin.state.claimLaunch(candidate, now)) {
-                assistantTicket = candidate;
-                action = AssistantLaunchState.ACTION_ASSIST;
-            }
         }
         if (Intent.ACTION_DIAL.equals(action) && !fromHistory && !creatingFromSavedState) {
             // Preserve the tel: dial target when holding ROLE_DIALER by routing to the native
@@ -178,8 +156,8 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         assistantLaunch.recordIntent(action, fromHistory, creatingFromSavedState, now);
-        if (handoff || AssistantLaunchState.isAssistantAction(action)) {
-            // Neither the bridge nor getIntent() should retain an assistant ticket or app extras.
+        if (AssistantLaunchState.isAssistantAction(action)) {
+            // Keep assistant intent extras out of the bridge and getIntent().
             Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
             super.onNewIntent(launcher);
             setIntent(launcher);
@@ -213,21 +191,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     AssistantLaunchState.Outcome consumeAssistantLaunch(Long expectedId) {
-        long now = SystemClock.elapsedRealtime();
-        var outcome = assistantLaunch.consume(expectedId, () -> assistantPreconditions(true), now);
-        if (outcome.invoked() && assistantTicket != null) {
-            if (outcome.autoStart() && AssistantScreenPlugin.state.accept(assistantTicket, now)) {
-                acceptedScreenLaunchId = outcome.id();
-                AssistantScreenPlugin.changed();
-            } else {
-                AssistantScreenPlugin.clearCapture(assistantTicket);
-            }
-        }
-        return outcome;
-    }
-
-    String screenCaptureForLaunch(long outcomeId) {
-        return outcomeId > 0 && outcomeId == acceptedScreenLaunchId ? assistantTicket : null;
+        return assistantLaunch.consume(expectedId, () -> assistantPreconditions(true), SystemClock.elapsedRealtime());
     }
 
     JSObject consumePhoneInboxAction() {
@@ -251,7 +215,7 @@ public class MainActivity extends BridgeActivity {
         view.postVisualStateCallback(0, new WebView.VisualStateCallback() {
             @Override
             public void onComplete(long requestId) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && view.isHardwareAccelerated()) {
+                if (view.isHardwareAccelerated()) {
                     view.getViewTreeObserver().registerFrameCommitCallback(() -> finishLaunch(true));
                     view.invalidate();
                 } else {
@@ -285,7 +249,7 @@ public class MainActivity extends BridgeActivity {
             Drawable cover = view.getForeground();
             view.setForeground(null);
             if (animate && cover != null && !isFinishing() && !isDestroyed()
-                    && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ValueAnimator.areAnimatorsEnabled())
+                    && ValueAnimator.areAnimatorsEnabled()
                     && view.getParent() instanceof ViewGroup parent) {
                 View fadeCover = new View(this);
                 fadeCover.setBackground(cover);
@@ -324,14 +288,7 @@ public class MainActivity extends BridgeActivity {
         if (bridge != null) bridge.getWebView().setBackgroundColor(canvas);
         Window window = getWindow();
         int splashBg = getColor(R.color.overseer_splash_bg);
-        int header = getColor(R.color.overseer_header);
         window.getDecorView().setBackgroundColor(pageReady ? canvas : splashBg);
-        // Android 15+ draws the WebView behind the transparent system bars.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            int appNavigation = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? canvas : Color.BLACK;
-            window.setStatusBarColor(pageReady ? header : splashBg);
-            window.setNavigationBarColor(pageReady ? appNavigation : splashBg);
-        }
         // The launch screen and the call field are dark in both system modes. The page switches the
         // icons when it shows a light surface behind them.
         WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(window, window.getDecorView());
@@ -339,7 +296,7 @@ public class MainActivity extends BridgeActivity {
         bars.setAppearanceLightNavigationBars(false);
         // Launch and configuration changes reset icon contrast.
         // The WebView owns the background on edge-to-edge devices.
-        if (pageReady && bridge != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+        if (pageReady && bridge != null) {
             bridge.triggerWindowJSEvent("overseer-system-bars-reset");
         }
     }
@@ -366,9 +323,6 @@ public class MainActivity extends BridgeActivity {
         if (!BuildConfig.DEBUG) ReleaseUpdates.pause(this);
         phoneActions.resumed = false;
         assistantLaunch.clear();
-        if (assistantTicket != null && (acceptedScreenLaunchId == 0 || !isUnlockedAndInteractive())) {
-            AssistantScreenPlugin.clearCapture(assistantTicket);
-        }
         // Transient pauses (permission dialogs, warm assistant re-delivery) stay visible and never reach onStop.
         // Drop foreground immediately only when the screen turns off or locks; real backgrounding reaches onStop.
         if (isUnlockedAndInteractive()) {
@@ -397,7 +351,6 @@ public class MainActivity extends BridgeActivity {
     public void onDestroy() {
         LiveCameraPlugin.stopFromSystem("destroyed");
         pendingPhoneInboxAction = null;
-        if (assistantTicket != null) AssistantScreenPlugin.clearCapture(assistantTicket);
         cancelSystemSplashExit();
         if (launchFadeCover != null) {
             launchFadeCover.animate().cancel();

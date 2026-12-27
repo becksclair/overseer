@@ -95,7 +95,7 @@ bun run release:verify vX.Y.Z --serial emulator-5554 --mac <ssh-alias>
 adb -s emulator-5554 emu kill
 ```
 
-The tag must be the current stable release. Start the emulator exactly like this. With `-port`, the checks cannot identify it and are skipped. Without `-gpu swangle`, emulator 37.2.5 draws with an old SwiftShader library that crashes while the app reopens after the calendar prompt. `-gpu host` avoids that crash too, but fails without a desktop session. If another emulator is already running, the new one takes the next serial, such as `emulator-5556`: check `adb devices` and use that one in both commands. Run the second command from any checkout on the host that has the emulator, with `OVERSEER_UPDATES_ORIGIN` configured there as above. Leave out `--mac` when that host is the Mac itself. Each check reports `PASSED`, `FAILED` or `SKIPPED` with the reason.
+The tag must be the current stable release. Use an Android 16 (API 36) or newer emulator and start it exactly like this. With `-port`, the checks cannot identify it and are skipped. Without `-gpu swangle`, emulator 37.2.5 draws with an old SwiftShader library that crashes while the app reopens after the calendar prompt. `-gpu host` avoids that crash too, but fails without a desktop session. If another emulator is already running, the new one takes the next serial, such as `emulator-5556`: check `adb devices` and use that one in both commands. Run the second command from any checkout on the host that has the emulator, with `OVERSEER_UPDATES_ORIGIN` configured there as above. Leave out `--mac` when that host is the Mac itself. Each check reports `PASSED`, `FAILED` or `SKIPPED` with the reason.
 
 - **Mac microphone grant** — The installed app has the released version, signing identity and main executable, its signature is valid, and macOS still grants it the microphone. This only reads. It never prompts, records, or restarts the app.
 - **Android release install** — The emulator has room for the APK, which is checked first. Android then holds the published bytes, and the app reaches its first screen.
@@ -112,6 +112,8 @@ Schema 90 gives the typed chat its own operator thread, and no older version can
 To go back, quit Overseer, move the ledger aside, copy that file to its name and install the older version. What was recorded since the upgrade is only in the ledger that you moved aside. The copy also keeps conversations that are deleted after the upgrade, so remove it once you no longer need it.
 
 ## First installation and verification
+
+The phone APK requires Android 16 (API 36) or newer. Phones below Android 16 receive no further updates.
 
 Install `dist/releases/vX.Y.Z/mac/Overseer.app` and the signed APK in `dist/releases/vX.Y.Z/channel/` once to bootstrap the release clients. On Linux, run `bun run release:linux --publishable --install` (or download `Overseer-X.Y.Z-linux-x64.tar.gz` from `stable/linux-x64.json`, extract `Overseer/` into `~/.local/opt/overseer`, symlink `~/.local/bin/overseer`, and install `com.heliasar.overseer.desktop`). If the artifacts are absent locally, download the Mac ZIP from `releases[0].updateTo.url` in `stable/mac-arm64.json`, the Linux tarball from `url` in `stable/linux-x64.json`, and the APK from `url` in `stable/android.json`. Extract the desktop archive before installing it.
 

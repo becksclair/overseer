@@ -6,7 +6,6 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
-import android.os.Build;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -276,11 +275,9 @@ final class LiveCameraOverlay {
             this.touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
 
             setElevation(restingElevationPx);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                int shadowTint = Color.rgb(0x0B, 0x07, 0x16);
-                setOutlineAmbientShadowColor(shadowTint);
-                setOutlineSpotShadowColor(shadowTint);
-            }
+            int shadowTint = Color.rgb(0x0B, 0x07, 0x16);
+            setOutlineAmbientShadowColor(shadowTint);
+            setOutlineSpotShadowColor(shadowTint);
         }
 
         void setControlsContainer(View controlsContainer) {

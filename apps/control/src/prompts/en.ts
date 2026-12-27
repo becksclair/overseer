@@ -305,6 +305,10 @@ export const canBeRepeat = ({ state, earlier }: Pick<PluginApprovalChange, "stat
 export const namedOn = ({ sendsMessage, isPurchase, to, tool }: PluginApprovalChange) =>
   sendsMessage || isPurchase ? (to ?? "") : tool;
 
+/** Whether a rule was kept, which can be about an order or a message without being one. */
+export const isRuleKept = ({ kind, did }: DoneThing) =>
+  kind === "rule" && (did === "saved" || did === "changed");
+
 /** What names a thing that was done: its own words, or for a thread without a title its ID. */
 export const nameOfDone = (done: DoneThing) => {
   switch (done.kind) {
@@ -576,7 +580,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     withQuotedNames(["", nameOfDone(done)], (_, name) =>
       done.did === "refused"
         ? `Refused for certain, while the request that it belongs to was still going on: ${done.text === undefined ? "a new standing rule, which is not saved" : `a change to the standing rule ${name}, which stays as it is`}. That is how it stands, even if the result of that request says otherwise. If it is saved after all, you are told here.`
-        : `Already done for certain, while the request that it belongs to was still going on: ${doneInWords(done, name)}. This says nothing of what else that request is about. Its result can name this again: if they have it from you by then, it is not news to them.`,
+        : `Already done for certain, while the request that it belongs to was still going on: ${doneInWords(done, name)}.${isRuleKept(done) ? " That by itself ordered and sent nothing: it holds for later." : ""} This says nothing of what else that request is about. Its result can name this again: if they have it from you by then, it is not news to them.`,
     ),
   doneFact: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) => `Done: ${doneInWords(done, name)}.`),

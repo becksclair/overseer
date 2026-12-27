@@ -20,7 +20,6 @@ import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
 import android.location.LocationRequest;
-import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -471,7 +470,7 @@ final class LiveCameraSession {
         locationManager = (LocationManager) activity.getSystemService(Context.LOCATION_SERVICE);
         if (locationManager == null) return;
         String provider = null;
-        if (Build.VERSION.SDK_INT >= 31 && locationManager.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
+        if (locationManager.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
             provider = LocationManager.FUSED_PROVIDER;
         } else if (fine && locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
             provider = LocationManager.GPS_PROVIDER;
@@ -496,7 +495,7 @@ final class LiveCameraSession {
                     lastLocation = cached;
                 }
             }
-            if (lastLocation == null && fine && Build.VERSION.SDK_INT >= 31) {
+            if (lastLocation == null && fine) {
                 // A balanced fused subscription can wait indefinitely without a cached fix.
                 LocationRequest request = new LocationRequest.Builder(1_000L)
                     .setMinUpdateDistanceMeters(1.0f)
@@ -867,9 +866,7 @@ final class LiveCameraSession {
     }
 
     private int readDisplaySurfaceRotation() {
-        Display display = Build.VERSION.SDK_INT >= 30
-            ? activity.getDisplay()
-            : activity.getWindowManager().getDefaultDisplay();
+        Display display = activity.getDisplay();
         return display != null ? display.getRotation() : Surface.ROTATION_0;
     }
 

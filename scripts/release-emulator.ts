@@ -132,6 +132,9 @@ export async function openEmulator(
   }).catch((error) => {
     throw error instanceof Skipped ? error : new Skipped(`${serial} did not finish booting`);
   });
+  const sdk = Number(await emulator.adb(["shell", "getprop", "ro.build.version.sdk"]));
+  if (!Number.isInteger(sdk) || sdk < 36)
+    throw new Skipped("The phone checks require an Android 16 (API 36) or newer emulator");
   // The store updates the WebView soon after boot, and Android then ends every app that shows one.
   const store = "com.android.vending";
   try {

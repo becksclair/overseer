@@ -209,6 +209,14 @@ class Release(unittest.TestCase):
         device.open.assert_not_called()
         device.click.assert_not_called()
 
+    def test_unsupported_phone_never_opens_updater(self):
+        device = Mock()
+        device.version.return_value = "1.2.2"
+        device.shell.return_value = "35"
+        with self.assertRaisesRegex(RuntimeError, "Android 16"):
+            update(device, "1.2.3", 60)
+        device.open.assert_not_called()
+
     def test_unrelated_or_unexpected_dialog(self):
         for nodes, package, offered in [
             (prompt("2.0.0"), APP, False),
@@ -224,7 +232,7 @@ class Release(unittest.TestCase):
     @patch("android_update.require_idle")
     def test_verified_upgrade(self, idle, sleep):
         device = Mock()
-        device.shell.side_effect = ["Xiaomi", "100.010", LAUNCH]
+        device.shell.side_effect = ["36", "Xiaomi", "100.010", LAUNCH]
         device.version.side_effect = ["1.2.2"] * 4 + ["1.2.3"]
         device.foreground.side_effect = ["launcher", APP, APP, INSTALLER, APP]
         device.screen.side_effect = [prompt(), confirm()]
@@ -240,6 +248,8 @@ class Release(unittest.TestCase):
         device = Mock()
 
         def shell(*args):
+            if args == ("getprop", "ro.build.version.sdk"):
+                return "36"
             if args[0] == "getprop":
                 return "Xiaomi"
             if args[0] == "date":
@@ -358,7 +368,7 @@ class Release(unittest.TestCase):
     @patch("android_update.check_stable")
     def test_silent_upgrade(self, stable, idle, sleep):
         device = Mock()
-        device.shell.return_value = "samsung"
+        device.shell.side_effect = ["37", "samsung"]
         device.version.side_effect = ["1.2.2", "1.2.2", "1.2.3"]
         device.foreground.return_value = APP
         self.assertIn("relaunched", update(device, "1.2.3", 60))
@@ -388,7 +398,7 @@ class Release(unittest.TestCase):
     def test_unexpected_stable_never_opens_app(self, idle, urlopen):
         device = Mock()
         device.version.return_value = "1.2.2"
-        device.shell.return_value = "Samsung"
+        device.shell.side_effect = ["36", "Samsung"]
         urlopen.return_value.__enter__.return_value.read.return_value = (
             b'{"versionName":"1.3.0"}'
         )

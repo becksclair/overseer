@@ -910,13 +910,13 @@ mise run android:build
 mise run android:test
 ```
 
-The app compiles against Android 37.2 and targets API 36. Capacitor uses the base 37.0 SDK. Capacitor bridge logging is disabled because plugin calls carry live session data.
+The phone app requires Android 16 (API 36) or newer. It compiles against Android 37.2 and targets API 36. Capacitor uses the base 37.0 SDK. Capacitor bridge logging is disabled because plugin calls carry live session data.
 
 The APK is `apps/android/android/app/build/outputs/apk/debug/app-debug.apk`. The build and JVM tests use the workspace Java 21 pin even when Android Studio or the shell uses another JDK.
 
 ### Wear OS companion
 
-Build the paired phone and watch debug APKs with `bun run wear:build`. Install each on its own device using the serials from `adb devices -l`:
+The watch app requires API 30 or newer. Build the paired phone and watch debug APKs with `bun run wear:build`. Install each on its own device using the serials from `adb devices -l`:
 
 ```bash
 adb -s "$PHONE_SERIAL" install -r apps/android/android/app/build/outputs/apk/debug/app-debug.apk

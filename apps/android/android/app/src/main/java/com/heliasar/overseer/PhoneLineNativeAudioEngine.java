@@ -11,7 +11,6 @@ import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
-import android.os.Build;
 import android.os.Process;
 import android.util.Log;
 import java.io.IOException;
@@ -429,27 +428,9 @@ final class PhoneLineNativeAudioEngine {
             anchor = (Context) atClass.getMethod("getSystemContext").invoke(at);
         }
         Context pkgCtx = anchor.createPackageContext(targetPackage, Context.CONTEXT_IGNORE_SECURITY);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            final AttributionSource attributed = new AttributionSource.Builder(uid)
-                .setPackageName(targetPackage)
-                .build();
-            return new ContextWrapper(pkgCtx) {
-                @Override
-                public String getPackageName() {
-                    return targetPackage;
-                }
-
-                @Override
-                public String getOpPackageName() {
-                    return targetPackage;
-                }
-
-                @Override
-                public AttributionSource getAttributionSource() {
-                    return attributed;
-                }
-            };
-        }
+        final AttributionSource attributed = new AttributionSource.Builder(uid)
+            .setPackageName(targetPackage)
+            .build();
         return new ContextWrapper(pkgCtx) {
             @Override
             public String getPackageName() {
@@ -459,6 +440,11 @@ final class PhoneLineNativeAudioEngine {
             @Override
             public String getOpPackageName() {
                 return targetPackage;
+            }
+
+            @Override
+            public AttributionSource getAttributionSource() {
+                return attributed;
             }
         };
     }
@@ -702,7 +688,7 @@ final class PhoneLineNativeAudioEngine {
     }
 
     private void applyCommunicationDevicePolicy(AudioManager am, boolean allowBluetoothListenIn) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am == null) return;
+        if (am == null) return;
         try {
             prevCommDevice = am.getCommunicationDevice();
             CommunicationDeviceCandidate current = prevCommDevice != null
@@ -766,7 +752,6 @@ final class PhoneLineNativeAudioEngine {
         if (forceClear) {
             commRouteRestored.set(true);
         }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
         AudioManager am = forceClear ? resolveAudioManagerForRestore(fallbackContext) : activeAudioManager;
         boolean modified = commRouteModified;
         commRouteModified = false;
@@ -806,12 +791,10 @@ final class PhoneLineNativeAudioEngine {
                 } catch (RuntimeException err) {
                     Log.w(TAG, "Unable to unmute mic on Take Over: " + err.getMessage());
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    try {
-                        am.clearCommunicationDevice();
-                    } catch (RuntimeException err) {
-                        Log.w(TAG, "Unable to clear communication device on Take Over: " + err.getMessage());
-                    }
+                try {
+                    am.clearCommunicationDevice();
+                } catch (RuntimeException err) {
+                    Log.w(TAG, "Unable to clear communication device on Take Over: " + err.getMessage());
                 }
             }
         } catch (Throwable err) {
@@ -960,9 +943,7 @@ final class PhoneLineNativeAudioEngine {
             .setAudioSource(MediaRecorder.AudioSource.VOICE_DOWNLINK)
             .setAudioFormat(fmt)
             .setBufferSizeInBytes(Math.max(minBuf * 4, rate / 2));
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            rb.setContext(ctx);
-        }
+        rb.setContext(ctx);
         AudioRecord record = rb.build();
         if (telephonyIn != null) {
             record.setPreferredDevice(telephonyIn);

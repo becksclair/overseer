@@ -73,24 +73,9 @@ public final class ReleaseUpdates extends BroadcastReceiver {
         if (systemInstallerOpen) return true;
         PackageInstaller installer = context.getPackageManager().getPackageInstaller();
         for (PackageInstaller.SessionInfo info : installer.getMySessions()) {
-            if (context.getPackageName().equals(info.getAppPackageName()) && sealed(installer, info)) return true;
+            if (context.getPackageName().equals(info.getAppPackageName()) && info.isSealed()) return true;
         }
         return false;
-    }
-
-    private static boolean sealed(PackageInstaller installer, PackageInstaller.SessionInfo info) {
-        if (Build.VERSION.SDK_INT >= 26) return info.isSealed();
-        // Android 7 permits getNames() only on uncommitted sessions.
-        try (PackageInstaller.Session session = installer.openSession(info.getSessionId())) {
-            try {
-                session.getNames();
-                return false;
-            } catch (SecurityException sealedOrGone) {
-                return installer.getSessionInfo(info.getSessionId()) != null;
-            }
-        } catch (SecurityException | IOException unavailable) {
-            return false;
-        }
     }
 
     private static void schedule(long delay) {
@@ -132,7 +117,7 @@ public final class ReleaseUpdates extends BroadcastReceiver {
                     return;
                 }
                 String name = metadata.getString("versionName");
-                if (Build.VERSION.SDK_INT >= 26 && !context.getPackageManager().canRequestPackageInstalls()) {
+                if (!context.getPackageManager().canRequestPackageInstalls()) {
                     MAIN.post(() -> offerPermission(name));
                     return;
                 }
@@ -281,8 +266,7 @@ public final class ReleaseUpdates extends BroadcastReceiver {
             PackageInstaller.SessionParams.MODE_FULL_INSTALL);
         params.setAppPackageName(context.getPackageName());
         params.setSize(apk.length());
-        if (Build.VERSION.SDK_INT >= 31)
-            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
+        params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
         int id = installer.createSession(params);
         try (PackageInstaller.Session session = installer.openSession(id);
              InputStream in = new FileInputStream(apk);
@@ -299,15 +283,15 @@ public final class ReleaseUpdates extends BroadcastReceiver {
     @SuppressWarnings("deprecation")
     private static void verifyPackage(Context context, File apk, long version, String name) throws Exception {
         PackageManager pm = context.getPackageManager();
-        int flags = Build.VERSION.SDK_INT >= 28 ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+        int flags = PackageManager.GET_SIGNING_CERTIFICATES;
         PackageInfo candidate = pm.getPackageArchiveInfo(apk.toString(), flags);
         PackageInfo installed = pm.getPackageInfo(context.getPackageName(), flags);
         if (candidate == null || !installed.packageName.equals(candidate.packageName) ||
             version != PackageInfoCompat.getLongVersionCode(candidate) ||
             !name.equals(candidate.versionName))
             throw new IOException("Incorrect APK package or version");
-        Signature[] expected = Build.VERSION.SDK_INT >= 28 ? installed.signingInfo.getApkContentsSigners() : installed.signatures;
-        Signature[] actual = Build.VERSION.SDK_INT >= 28 ? candidate.signingInfo.getApkContentsSigners() : candidate.signatures;
+        Signature[] expected = installed.signingInfo.getApkContentsSigners();
+        Signature[] actual = candidate.signingInfo.getApkContentsSigners();
         if (expected == null || expected.length == 0 || !Arrays.equals(expected, actual))
             throw new IOException("Incorrect APK signer");
     }
@@ -322,7 +306,7 @@ public final class ReleaseUpdates extends BroadcastReceiver {
         }
         try (PackageInstaller.Session session = installer.openSession(id)) {
             Intent callback = new Intent(context, ReleaseUpdates.class);
-            int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+            int flags = PendingIntent.FLAG_MUTABLE;
             PendingIntent status = PendingIntent.getBroadcast(context, id, callback, flags);
             session.commit(status.getIntentSender());
             Log.i(LOG, "Committed verified update session " + id);

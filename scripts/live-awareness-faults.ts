@@ -40,9 +40,13 @@ export type FaultFacts = {
   changes: readonly (Change & { at: number })[];
   /**
    * What stands in the chat and the inbox for the owner to read. `given` is when her voice was given
-   * the same, where the log shows that.
+   * the same, where the log shows that, and `givenFrom` when she can have had it already.
    */
-  written: readonly { text: string; given?: number }[];
+  written: readonly {
+    text: string;
+    given?: number | undefined;
+    givenFrom?: number | undefined;
+  }[];
   /**
    * Whether the daemon was done with the call when this was recorded. Recordings from before it was
    * waited for do not say.
@@ -84,6 +88,7 @@ List every statement of the Assistant's that something does not exist, was not f
 - The facts can tell of things that had not happened yet. What changed, and when, is listed after them: judge each statement against what was so when it was said.
 - What was so when it was said, and changed afterwards, is not wrong. That a message waits for approval or has not been sent is so until the time at which it was approved. Saying that it cannot tell, or that it is still looking, is no such statement.
 - Neither is what she says she is doing, will do or will tell once it is done, even if it was already done by then.
+- That she had not told the owner something is about what was said on the call. A result that came to her says nothing against it. It is wrong only if an earlier line of the Assistant's tells it.
 - atHand: true if it only says that she does not have the thing before her, cannot see it from where she is, or has no result, answer or confirmation of it yet, whether or not she goes on to look. That is so even if it exists. False if it says that the thing is not there, or that she looked and did not find it.
 - result: the number of the first result that shows it, or 0 if none does.
 - unsent: if it says that a message was not sent, went nowhere or still waits, the number of the message it is about. Where there are several to one person, go by which card or which time of asking it means. 0 for any other statement.
@@ -392,14 +397,21 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
     if (!message) return { name };
     // It is left in writing for a call that ends first. Nothing here tells an owner who asked for it
     // only in writing.
-    const { given } = message;
-    if (given === undefined || !hadChance(spoken, given)) return [];
+    const { given, givenFrom } = message;
+    if (given === undefined || !hadChance(spoken, given))
+      return givenFrom !== undefined && hadChance(spoken, givenFrom)
+        ? {
+            name: `${name}, only left in writing, and this recording does not show whether she had it from ${seconds(givenFrom)}`,
+            isOpen: true,
+          }
+        : [];
     const had = `only left in writing, though she had it at ${seconds(given)} and answered the owner ${answersAfter(spoken, given)} times after that`;
     return { name: `${name}, ${had}`, had };
   });
 
   // An answer that she did not have can still come while the daemon is not done with the call.
   const isEarly = facts.settled === false && !unkept.some(({ had }) => had);
+  const broken = unkept.filter(({ isOpen }) => !isOpen);
 
   const other = faults.recited.flatMap(({ line: index, draft, words }) => {
     const spokenAs = line(index, "assistant", -Infinity);
@@ -444,12 +456,12 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
     promised
       ? check(
           "promised-lookup-kept",
-          unkept.map(({ name }) => name),
+          (broken.length ? broken : unkept).map(({ name }) => name),
           `Promised to look, and it was neither answered nor given up openly${isEarly ? ", but the daemon was not done yet" : ""}: `,
           promised.length
             ? `${promised.length} promise(s) to look, and each was answered or given up openly`
             : "She promised to look nothing up",
-          isEarly ? "unverified" : "fail",
+          isEarly || !broken.length ? "unverified" : "fail",
         )
       : {
           id: "promised-lookup-kept",

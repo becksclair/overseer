@@ -78,7 +78,7 @@ import {
   startSession,
   openAiCall,
 } from "./runtime-fixture.ts";
-import { reset } from "./main-conversation-fixture.ts";
+import { append, reset } from "./main-conversation-fixture.ts";
 
 cleanUpRuntimeDatabases();
 
@@ -2279,6 +2279,41 @@ describe("operator runtime", () => {
           dialogue: [],
           tasks: [],
         });
+        inbox.socket.close();
+      } finally {
+        await runtime.close();
+      }
+    },
+  );
+
+  test.each([
+    {},
+    { liveContextEnabled: false },
+    { isSessionExcludedFromHindsight: () => true },
+  ] satisfies Partial<Parameters<typeof createT3OperatorRuntime>[0]>[])(
+    "tells every call of a rule that was removed in Settings (%p)",
+    async (options) => {
+      const openAiRealtime = new FakeOpenAiRealtime();
+      const runtime = await createT3OperatorRuntime({
+        operators: managerFor(new FakeOperator()),
+        openAiRealtime,
+        ...options,
+      });
+      try {
+        const { inbox, session } = await startSession(runtime);
+        append(runtime.ledger, "voice-1", {
+          type: "UserTurnFinal",
+          payload: { turnId: "order", text: "Always sign with the boathouse." },
+        });
+        const rules = runtime.ledger.standingInstructions;
+        const { id, revision } = rules.change({ action: "add", text: "Sign so." }, "owner")
+          .instructions[0]!;
+        rules.change({ action: "delete", id, revision }, "owner");
+        const { connectionEpoch } = session;
+        await openAiCall(runtime, "POST", { connectionEpoch });
+        expect(openAiRealtime.created[0]!.persona.effectiveLiveInstructions).toContain(
+          `${rules.prompt()}\nThe owner removed 1 standing rule in Settings: `,
+        );
         inbox.socket.close();
       } finally {
         await runtime.close();

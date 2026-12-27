@@ -15,7 +15,6 @@ import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -27,7 +26,6 @@ import android.telecom.TelecomManager;
 import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
 import android.util.Log;
-import androidx.annotation.RequiresApi;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -768,7 +766,6 @@ final class PhoneLineCallController {
     }
 
     private boolean isCompanionPreciseCallObserverAvailable() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false;
         synchronized (companionObserverLock) {
             if (privAppPreciseCallback != null) return true;
             if (shizukuPreciseCallbackRegistered
@@ -1725,7 +1722,7 @@ final class PhoneLineCallController {
         TelephonyManager telephony = context.getSystemService(TelephonyManager.class);
         if (telephony == null) return null;
 
-        if (accountHandle != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (accountHandle != null) {
             try {
                 TelephonyManager scoped = telephony.createForPhoneAccountHandle(accountHandle);
                 if (scoped != null) {
@@ -1757,18 +1754,16 @@ final class PhoneLineCallController {
             // Continue to multi-SIM slot fallback.
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            try {
-                int slots = telephony.getActiveModemCount();
-                for (int slot = 0; slot < slots; slot++) {
-                    String slotIso = PhoneLineNumberNormalizer.normalizeCountryIso(
-                        telephony.getNetworkCountryIso(slot)
-                    );
-                    if (slotIso != null) return slotIso;
-                }
-            } catch (RuntimeException ignored) {
-                // Fail closed: return null when telephony cannot provide a country ISO.
+        try {
+            int slots = telephony.getActiveModemCount();
+            for (int slot = 0; slot < slots; slot++) {
+                String slotIso = PhoneLineNumberNormalizer.normalizeCountryIso(
+                    telephony.getNetworkCountryIso(slot)
+                );
+                if (slotIso != null) return slotIso;
             }
+        } catch (RuntimeException ignored) {
+            // Fail closed: return null when telephony cannot provide a country ISO.
         }
         return null;
     }
@@ -1836,7 +1831,6 @@ final class PhoneLineCallController {
 
     /** Refreshes fallback TelephonyCallback registration when ROLE_DIALER & READ_PHONE_STATE are held. */
     void ensureTelephonyFallbackRegistered() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
         if (!isDialerRoleHeld(appContext)) return;
         if (appContext.checkSelfPermission(Manifest.permission.READ_PHONE_STATE)
                 != PackageManager.PERMISSION_GRANTED) {
@@ -1846,12 +1840,11 @@ final class PhoneLineCallController {
             if (telephonyCallback != null) return;
             TelephonyManager telephony = appContext.getSystemService(TelephonyManager.class);
             if (telephony == null) return;
-            registerTelephonyCallbackApi31(telephony);
+            registerTelephonyCallback(telephony);
         }
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.S)
-    private void registerTelephonyCallbackApi31(TelephonyManager telephony) {
+    private void registerTelephonyCallback(TelephonyManager telephony) {
         TelephonyCallback cb = new CallStateFallbackCallback();
         try {
             telephony.registerTelephonyCallback(controlExecutor, cb);
@@ -1861,7 +1854,6 @@ final class PhoneLineCallController {
         }
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.S)
     private final class CallStateFallbackCallback extends TelephonyCallback
             implements TelephonyCallback.CallStateListener {
         @Override
@@ -1940,7 +1932,7 @@ final class PhoneLineCallController {
             int type = device.getType();
             CharSequence product = device.getProductName();
             String name = product != null ? product.toString() : "";
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET) {
+            if (type == AudioDeviceInfo.TYPE_USB_HEADSET) {
                 return true;
             }
             if (type == AudioDeviceInfo.TYPE_USB_DEVICE) {
@@ -2071,9 +2063,6 @@ final class PhoneLineCallController {
     @SuppressLint("MissingPermission")
     @SuppressWarnings("deprecation")
     private CommandOutcome answerViaTelecomFallback() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            return CommandOutcome.failure("ROLE_DIALER is required to answer calls on this Android version");
-        }
         if (appContext.checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS)
                 != PackageManager.PERMISSION_GRANTED) {
             return CommandOutcome.failure("ANSWER_PHONE_CALLS permission is required to answer without ROLE_DIALER");
@@ -2175,9 +2164,6 @@ final class PhoneLineCallController {
     @SuppressLint("MissingPermission")
     @SuppressWarnings("deprecation")
     private CommandOutcome endViaTelecomFallback() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-            return CommandOutcome.failure("ROLE_DIALER is required to end calls on this Android version");
-        }
         if (appContext.checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS)
                 != PackageManager.PERMISSION_GRANTED) {
             return CommandOutcome.failure("ANSWER_PHONE_CALLS permission is required to end calls without ROLE_DIALER");
@@ -2507,9 +2493,6 @@ final class PhoneLineCallController {
     }
 
     private String ensureCompanionPreciseCallObserver() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            return "Outbound companion PreciseCallState requires Android 12 (API 31+)";
-        }
         synchronized (companionObserverLock) {
             if (privAppPreciseCallback != null) return null;
             if (appContext.checkSelfPermission(PERMISSION_READ_PRECISE_PHONE_STATE)
@@ -2517,7 +2500,7 @@ final class PhoneLineCallController {
                 TelephonyManager tm = appContext.getSystemService(TelephonyManager.class);
                 if (tm != null) {
                     try {
-                        registerPrivAppPreciseApi31Locked(tm);
+                        registerPrivAppPreciseLocked(tm);
                         return null;
                     } catch (Throwable err) {
                         Log.w(TAG, "Direct priv-app PreciseCallState registration failed: " + err.getMessage());
@@ -2557,8 +2540,7 @@ final class PhoneLineCallController {
         }
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.S)
-    private void registerPrivAppPreciseApi31Locked(TelephonyManager tm) {
+    private void registerPrivAppPreciseLocked(TelephonyManager tm) {
         privAppPreciseCallback = PhoneLinePreciseCallListener.register(
             tm,
             controlExecutor,
@@ -2685,7 +2667,7 @@ final class PhoneLineCallController {
             privAppPreciseCallback = null;
         }
         companionGuard.resetObservedCallState();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && privCb != null) {
+        if (privCb != null) {
             TelephonyManager tm = appContext.getSystemService(TelephonyManager.class);
             try {
                 PhoneLinePreciseCallListener.unregister(tm, privCb);
@@ -2818,19 +2800,14 @@ final class PhoneLineCallController {
     }
 
     static boolean isDialerRoleAvailable(Context context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            RoleManager roles = context.getSystemService(RoleManager.class);
-            return roles != null && roles.isRoleAvailable(RoleManager.ROLE_DIALER);
-        }
-        return context.getSystemService(TelecomManager.class) != null;
+        RoleManager roles = context.getSystemService(RoleManager.class);
+        return roles != null && roles.isRoleAvailable(RoleManager.ROLE_DIALER);
     }
 
     static boolean isDialerRoleHeld(Context context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            RoleManager roles = context.getSystemService(RoleManager.class);
-            if (roles != null && roles.isRoleAvailable(RoleManager.ROLE_DIALER)) {
-                return roles.isRoleHeld(RoleManager.ROLE_DIALER);
-            }
+        RoleManager roles = context.getSystemService(RoleManager.class);
+        if (roles != null && roles.isRoleAvailable(RoleManager.ROLE_DIALER)) {
+            return roles.isRoleHeld(RoleManager.ROLE_DIALER);
         }
         TelecomManager telecom = context.getSystemService(TelecomManager.class);
         return telecom != null && context.getPackageName().equals(telecom.getDefaultDialerPackage());
@@ -2849,11 +2826,9 @@ final class PhoneLineCallController {
 
     @SuppressWarnings("deprecation")
     static Intent createRequestDialerRoleIntent(Context context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            RoleManager roles = context.getSystemService(RoleManager.class);
-            if (roles != null && roles.isRoleAvailable(RoleManager.ROLE_DIALER)) {
-                return roles.createRequestRoleIntent(RoleManager.ROLE_DIALER);
-            }
+        RoleManager roles = context.getSystemService(RoleManager.class);
+        if (roles != null && roles.isRoleAvailable(RoleManager.ROLE_DIALER)) {
+            return roles.createRequestRoleIntent(RoleManager.ROLE_DIALER);
         }
         return new Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER)
             .putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, context.getPackageName());

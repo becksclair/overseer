@@ -6,7 +6,6 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ResolveInfo;
-import android.os.Build;
 import androidx.annotation.NonNull;
 import androidx.core.app.NotificationCompat;
 import androidx.work.Constraints;
@@ -81,7 +80,7 @@ public final class HandoffWorker extends Worker {
         OneTimeWorkRequest.Builder work = new OneTimeWorkRequest.Builder(HandoffWorker.class)
             .setInputData(new Data.Builder().putString("operation", operation).build())
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build());
-        if (urgent && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        if (urgent) {
             work.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST);
         }
         WorkManager.getInstance(context).enqueueUniqueWork("walking-handoff-" + operation, policy, work.build());
@@ -196,12 +195,9 @@ public final class HandoffWorker extends Worker {
     private static boolean walkingDirectionsEnabled(Context context) {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         if (!manager.areNotificationsEnabled()) return false;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Walking directions",
-                NotificationManager.IMPORTANCE_DEFAULT));
-            return manager.getNotificationChannel(CHANNEL).getImportance() != NotificationManager.IMPORTANCE_NONE;
-        }
-        return true;
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Walking directions",
+            NotificationManager.IMPORTANCE_DEFAULT));
+        return manager.getNotificationChannel(CHANNEL).getImportance() != NotificationManager.IMPORTANCE_NONE;
     }
 
     private static boolean post(Context context, WalkingHandoff handoff) {

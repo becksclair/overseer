@@ -210,7 +210,7 @@ test("what a message in the chat tells was given to her voice once its task was 
       { type: over, at: START + 8_100, taskId: "first" },
     ];
     const given = (at: number, events = ledger) =>
-      messageGiven(twoJobs, events, "this-call", START + at, []);
+      messageGiven(twoJobs, events, "this-call", START + at, []).given;
 
     expect(given(7_900)).toBe(START + 9_000);
     // A failure is its own message.
@@ -221,8 +221,21 @@ test("what a message in the chat tells was given to her voice once its task was 
   }
 });
 
-const resultSent = (at: number, status: string, delegationId = "a") =>
-  entry(at, "call.result_given", { delegationId, status });
+/** A result that was given, with the first and the last thing that went out with it. */
+const resultSent = (at: number, status: string, [first, last] = [0, 0], delegationId = "a") =>
+  entry(at, "call.result_given", {
+    delegationId,
+    status,
+    ...(last > 0 && { appends: { first, last }, providerSessionId: "voice" }),
+  });
+
+/** What went out to her voice, from the fourth thing on. */
+const went = (...contents: string[]) =>
+  contents.map((content, index) => ({
+    providerSessionId: "voice",
+    eventId: `overseer_thinking_${index + 4}`,
+    content,
+  }));
 
 test("an answer that was given while more of the work went on counts from then", () => {
   const KEY = "The spare key is at the kiosk.\n\nIt shuts at two.";
@@ -236,34 +249,62 @@ test("an answer that was given while more of the work went on counts from then",
     { type: "TaskAccepted", at: START + 1_050, taskId: "first" },
     answer(3_000, KEY),
     // Written while the one before it was going out.
-    answer(5_490, "Nora has it now."),
+    answer(5_490, KEY),
     answer(29_000, "The ferry leaves at six."),
     { type: "TaskCompleted", at: START + 30_000, taskId: "first" },
   ];
-  const log = [
-    request(1_000, "a"),
-    resultSent(4_000, "partial", "b"),
-    resultSent(5_500, "partial"),
-    resultSent(30_005, "completed"),
-  ];
-  const sent = (at: number, content: string) => ({ at: START + at, content });
-  const whole = [sent(5_495, `The rest is still being worked on: ${KEY}`)];
-  const inParts = [
-    sent(5_494, "The rest is still being worked on: The spare key"),
-    sent(5_494, "is at the kiosk. "),
-    sent(5_495, "This came in 3 parts. Its last part: It shuts at two."),
-  ];
-  const when = (at: number, appended: typeof whole) =>
-    messageGiven(log, ledger, "this-call", START + at, appended)! - START;
+  const when = (
+    at: number,
+    appended: ReturnType<typeof went>,
+    given = [resultSent(5_500, "partial", [5, 8])],
+  ) => {
+    const log = [request(1_000, "a"), ...given, resultSent(30_005, "completed")];
+    return messageGiven(log, ledger, "this-call", START + at, appended).given! - START;
+  };
 
-  for (const appended of [whole, inParts]) {
+  const before = "It is getting late.";
+  const whole = went(before, `The rest is still being worked on: ${KEY}`);
+  const inParts = went(
+    before,
+    "The rest is still being worked on: The spare key",
+    "is at the kiosk. ",
+    "This came in 3 parts. Its last part: It shuts at two.",
+  );
+  for (const appended of [whole, inParts, went(before, KEY)]) {
     expect(when(3_000, appended)).toBe(5_500);
-    expect(when(5_490, appended)).toBe(30_005);
+    expect(when(5_490, appended)).toBe(5_500);
     expect(when(29_000, appended)).toBe(30_005);
   }
-  // Nothing shows that it was in there, or only a part of it was.
-  for (const appended of [[], inParts.slice(1), inParts.slice(0, 2), [sent(2_000, KEY)]])
+  // Only a part of it was in there, or it went out before.
+  for (const appended of [[], inParts.toSpliced(1, 1), inParts.slice(0, 3), went(KEY, before)])
     expect(when(3_000, appended)).toBe(30_005);
+  // Its two halves went out with two results, one right after the other.
+  const halves = went("The spare key is at the kiosk.", "It shuts at two.");
+  expect(when(3_000, halves, [resultSent(5_500, "partial", [4, 5])])).toBe(5_500);
+  for (const id of ["a", "b"])
+    expect(
+      when(3_000, halves, [
+        resultSent(5_499, "partial", [4, 4], id),
+        resultSent(5_500, "partial", [5, 5]),
+      ]),
+    ).toBe(30_005);
+  // It went out for another request, or in another session of the call, which counts from one too.
+  expect(when(3_000, whole, [resultSent(5_500, "partial", [5, 5], "b")])).toBe(30_005);
+  const elsewhere = whole.map((part) => ({ ...part, providerSessionId: "the one after" }));
+  expect(when(3_000, elsewhere)).toBe(30_005);
+  expect(when(3_000, [...went(before, "Nothing yet."), ...elsewhere])).toBe(30_005);
+  // The log is from before it said what went out, so she can have had it with either of them.
+  const older = [
+    request(1_000, "a"),
+    resultSent(2_000, "partial"),
+    resultSent(5_500, "partial"),
+    resultSent(7_000, "partial"),
+    resultSent(30_005, "completed"),
+  ];
+  expect(messageGiven(older, ledger, "this-call", START + 3_000, whole)).toEqual({
+    given: START + 30_005,
+    givenFrom: START + 5_500,
+  });
 });
 
 const word = (at: number, more: Partial<LogEntry>) =>
@@ -484,6 +525,24 @@ test("a card can come while the second of two turns in a row is still to be deci
   expect(cardMayCome(asked, [...turns, routed(12_000), routed(16_000)])).toBe(false);
   // The words are there, and the log does not have their turn yet.
   expect(cardMayCome(asked, [turns[0]!, routed(12_000)])).toBe(true);
+});
+
+test("what they were already saying as they were given the motive is not what they ask", () => {
+  // It goes on past the motive and was answered, and only then do they ask.
+  const before = heard([9_950, "input"], [14_000, "input"], [16_000, "output"]);
+  expect(cardMayCome(before, [routed(9_950)])).toBe(true);
+  const asked = [...before, ...heard([22_000, "input"])];
+  expect(cardMayCome(asked, [routed(9_950)])).toBe(true);
+  expect(cardMayCome(asked, [routed(9_950), routed(22_000)])).toBe(false);
+
+  // They took the motive up as they spoke, and it began work that has ended.
+  const begun = entry(17_000, "turn.routed", { session: "this-call", startMs: 9_950, acted: true });
+  expect(cardMayCome(before, [begun])).toBe(false);
+  // That was held back, so nothing began.
+  expect(cardMayCome(before, [{ ...begun, heldBack: "She has it." }])).toBe(true);
+  // They took it up and nothing was to be done about it, and the call sleeps since.
+  expect(cardMayCome([...before, pausedAt(18_000)], [routed(9_950)])).toBe(false);
+  expect(cardMayCome([pausedAt(9_000), ...before], [routed(9_950)])).toBe(true);
 });
 
 const handoff = (at: number) => [
