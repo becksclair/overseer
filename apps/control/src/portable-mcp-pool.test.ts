@@ -415,6 +415,7 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
   let activeAccessToken = "initial-access-token";
   let refreshCount = 0;
   let refreshToken = "refresh-token-0";
+  let renewalDown = false;
   /** A request is being repeated with the renewed token. */
   const retrying = Promise.withResolvers<void>();
   /** The call that hears late of its expired token has dealt with it. */
@@ -489,6 +490,7 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
           });
         }
         if (form.get("grant_type") === "refresh_token") {
+          if (renewalDown) return new Response("down", { status: 503 });
           // Each refresh token works once. Using one again revokes the whole sign-in.
           if (form.get("refresh_token") !== refreshToken) {
             refreshToken = activeAccessToken = "revoked";
@@ -626,10 +628,20 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
     expect(together.map((result) => result.isError ?? false)).toEqual([false, false, false]);
     expect(refreshCount).toBe(2);
 
+    // A renewal that does not get through leaves the call unrun, and the next one renews.
+    activeAccessToken = "expired-while-down";
+    renewalDown = true;
+    await expect(pool.callTool(id, "now_playing", { room: "den" })).rejects.toThrow(
+      'MCP tool "now_playing" did not run. Plugin MCP server "oauth-bifrost/bifrost": the sign-in service could not be reached just now. This can be tried again.',
+    );
+    renewalDown = false;
+    expect((await pool.callTool(id, "now_playing", { room: "den" })).text).toContain("den");
+    expect(refreshCount).toBe(3);
+
     // Closing a connection renews nothing: a shutdown could end before the new token is saved.
     activeAccessToken = "expired-before-closing";
     await pool.evict(id);
-    expect(refreshCount).toBe(2);
+    expect(refreshCount).toBe(3);
   } finally {
     await pool.close();
     ledger.close();

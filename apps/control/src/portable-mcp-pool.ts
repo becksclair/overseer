@@ -75,6 +75,7 @@ import {
 import {
   createRuntimeOAuthProvider,
   PortableMcpAuthRequiredError,
+  PortableMcpSignInUnreachableError,
   PortableMcpScopeError,
   PortableMcpSignInChangedError,
   renewExpiredSignIn,
@@ -1658,7 +1659,7 @@ export class PortableMcpPool {
           ? new PortableMcpAuthRequiredError(id, notRun(unauthorized.message))
           : unauthorized;
       }
-      if (error instanceof JobStoppedError) {
+      if (error instanceof JobStoppedError || error instanceof PortableMcpSignInUnreachableError) {
         cameTo = "not_run";
         throw new PortableMcpError(notRun(error.message));
       }

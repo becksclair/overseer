@@ -6,6 +6,7 @@ import {
   type OAuthDiscoveryState,
 } from "@modelcontextprotocol/sdk/client/auth.js";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type {
   OAuthClientInformationMixed,
   OAuthClientMetadata,
@@ -50,6 +51,16 @@ export const scopeErrors = {
   requested:
     "This needs a wider permission than the sign-in gives. The owner has to sign in again.",
 };
+
+/** The sign-in could not be renewed for now. Nothing shows that the owner has to sign in again. */
+export class PortableMcpSignInUnreachableError extends PortableMcpError {
+  constructor(id: PortableMcpServerId) {
+    super(
+      `Plugin MCP server "${id.plugin}/${id.server}": the sign-in service could not be reached just now. This can be tried again.`,
+    );
+    this.name = "PortableMcpSignInUnreachableError";
+  }
+}
 
 export class PortableMcpScopeError extends UnauthorizedError {
   constructor(outcome: keyof typeof scopeErrors = "requested") {
@@ -351,6 +362,10 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
     return this.#path;
   }
 
+  get serverId(): PortableMcpServerId {
+    return this.#options.id;
+  }
+
   /** The sign-in this provider keeps to, which is the first one it read. Null when it had none. */
   get usedSignIn(): string | null | undefined {
     return this.#usedSignIn;
@@ -596,6 +611,7 @@ function replacesRefreshToken(body: string, token: string): boolean {
 /** A provider that names the stored sign-in it reads, which several connections can share. */
 export type StoredSignInProvider = OAuthClientProvider & {
   readonly signIn: string;
+  readonly serverId: PortableMcpServerId;
   recordScopeChallenge?: OverseerMcpOAuthProvider["recordScopeChallenge"];
   clearRefusalAfterSuccess?: OverseerMcpOAuthProvider["clearRefusalAfterSuccess"];
 };
@@ -627,12 +643,32 @@ async function replaceAccessToken(
     const stored = await provider.tokens();
     if (stored?.access_token !== rejected) return stored?.access_token;
     if (!stored.refresh_token) return;
-    await auth(provider, options);
+    await auth(provider, options).catch((error: unknown) => {
+      if (error instanceof TemporarilyUnavailableError)
+        throw new PortableMcpSignInUnreachableError(provider.serverId);
+      throw error;
+    });
     return (await provider.tokens())?.access_token;
   };
   const result = replace().finally(() => renewals.delete(provider.signIn));
   renewals.set(provider.signIn, { rejected, result });
   return result;
+}
+
+/**
+ * The MCP client asks the owner to sign in again when a renewal does not get through. It leaves the
+ * sign-in alone for a server that says it is temporarily unavailable, so this says that for it.
+ */
+function sayWhenUnavailable(baseFetch: FetchLike): FetchLike {
+  return async (resource, init) => {
+    const form = init?.body instanceof URLSearchParams ? init.body : undefined;
+    if (form?.get("grant_type") !== "refresh_token") return baseFetch(resource, init);
+    // Nothing back at all, as when the connection is cut or the time runs out.
+    const response = await baseFetch(resource, init).catch(() => undefined);
+    if (response && response.status < 500 && ![408, 429].includes(response.status)) return response;
+    await response?.body?.cancel();
+    throw new TemporarilyUnavailableError("The sign-in service could not be reached.");
+  };
 }
 
 function callIdentity(init?: RequestInit): string {
@@ -707,7 +743,7 @@ export function renewExpiredSignIn(
       const next = await replaceAccessToken(provider, rejected, !repeated, {
         serverUrl,
         ...extractWWWAuthenticateParams(response),
-        fetchFn: baseFetch,
+        fetchFn: sayWhenUnavailable(baseFetch),
       });
       if (!next) return response;
       if (repeated && next === rejected) {
