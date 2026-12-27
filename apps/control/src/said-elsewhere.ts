@@ -930,15 +930,17 @@ function legsFor(
 /** Stands where an entry is about Settings, which is in no session. */
 const NO_SESSION = "";
 
-/** What each reader is told where the owner removed rules in Settings. It never says which. */
+/**
+ * What each reader is told where the owner removed rules in Settings. It never says which. All of
+ * them have the list of those that hold, also if it is empty.
+ */
 const RULES_REMOVED = {
-  /** The Brain has the rules that hold with every request. */
   brain: (count: number) =>
     `The owner removed ${count === 1 ? "a standing rule" : `${count} standing rules`} here. Those that still hold are in the current list.`,
   en: (count: number) =>
-    `Bex removed ${count === 1 ? "a standing rule" : `${count} standing rules`} here. Whoever does the work has those that still hold.`,
+    `Bex removed ${count === 1 ? "a standing rule" : `${count} standing rules`} here. Those that still hold are in the current list.`,
   "es-ES": (count: number) =>
-    `Bex quitó aquí ${count === 1 ? "una instrucción permanente" : `${count} instrucciones permanentes`}. Quien hace el trabajo tiene las que siguen vigentes.`,
+    `Bex quitó aquí ${count === 1 ? "una instrucción permanente" : `${count} instrucciones permanentes`}. Las que siguen vigentes están en la lista actual.`,
 } as const;
 
 const rulesRemoved = (database: Database) =>

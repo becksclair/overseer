@@ -350,10 +350,10 @@ describe("a rule that the owner removed in Settings", () => {
   });
 
   test.each([
-    ["en", "Bex removed a standing rule here. Whoever does the work has those that still hold."],
+    ["en", "Bex removed a standing rule here. Those that still hold are in the current list."],
     [
       "es-ES",
-      "Bex quitó aquí una instrucción permanente. Quien hace el trabajo tiene las que siguen vigentes.",
+      "Bex quitó aquí una instrucción permanente. Las que siguen vigentes están en la lista actual.",
     ],
   ] as const)("is told to a call in %s with what was typed before it", (locale, line) => {
     const start = (sessionId: string) =>
