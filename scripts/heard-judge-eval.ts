@@ -35,8 +35,8 @@
  * With a card that still waits, she reads that it may be news to them although she has told them. It
  * is still open then, so to hear of it twice costs little.
  *
- * The date matters only for what they asked her or left to her, which is 31 of the 216 moments. 24 of
- * these fit every date, and 14 of them came out differently on some date, 4 of those only in how clear
+ * The date matters only for what they asked her or left to her, which is 31 of the 216 moments. 22 of
+ * these fit every date, and 13 of them came out differently on some date, 4 of those only in how clear
  * it was. Of the 12 that are open, none was read as told, but one or two on each date were not read as
  * awaited: "she gave the time of another day" on four dates, and "no question, and she has not done it
  * yet" on all five. Of the 18 that she had dealt with, one was read as awaited, on one date: "they no
@@ -138,14 +138,19 @@ export function counted(
   return table;
 }
 
-/** Those that did not come out the same on every date, with how close it was. */
+/**
+ * Those that did not come out the same, with how close it was: `byDate` if every run on a date agreed,
+ * and `byRun` if they did not, which says nothing of the date.
+ */
 export function differing(rows: readonly (Row & { closed?: number; missed?: number })[]) {
   const dated = rows.filter(({ date }) => date !== undefined);
   const all = [...new Set(dated.map(({ of }) => of))];
-  const lines = all.flatMap((of) => {
+  const byDate: string[] = [];
+  const byRun: string[] = [];
+  for (const of of all) {
     const those = dated.filter((row) => row.of === of);
     const effects = [...new Set(those.map(({ effect }) => effect))];
-    if (effects.length < 2) return [];
+    if (effects.length < 2) continue;
     const shares = (["closed", "missed"] as const).flatMap((share) => {
       const values = those.flatMap((row) => row[share] ?? []);
       return values.length ? `${share} ${range(values, (value) => value.toFixed(2))}` : [];
@@ -153,16 +158,22 @@ export function differing(rows: readonly (Row & { closed?: number; missed?: numb
     const came = effects.map(
       (effect) => `${effect} ${those.filter((row) => row.effect === effect).length}`,
     );
-    return `${of}: ${[...came, ...shares].join(", ")}`;
-  });
-  return { asked: all.length, lines };
+    const isSettled = those.every(({ date, effect }) =>
+      those.every((other) => other.date !== date || other.effect === effect),
+    );
+    (isSettled ? byDate : byRun).push(`${of}: ${[...came, ...shares].join(", ")}`);
+  }
+  return { asked: all.length, byDate, byRun };
 }
 
 /** What a table rests on. It goes ahead of each, so that none of them is read for more. */
-export const basisOf = (dates: readonly string[]) =>
-  dates.length > 1
+export function basisOf(rows: readonly Row[], dates: readonly string[]) {
+  if (dates.length < 2)
+    return `ON ONE DATE ONLY, ${dates[0]}. Another one can turn a verdict over, see --dates:`;
+  return rows.some(({ date }) => date !== undefined)
     ? `Over ${dates.length} dates, the least and the most on any of them:`
-    : `ON ONE DATE ONLY, ${dates[0]}. Another one can turn a verdict over, see --dates:`;
+    : "Nothing in this was asked on more than one date:";
+}
 
 if (import.meta.main) {
   const { values } = parseArgs({
@@ -334,14 +345,18 @@ if (import.meta.main) {
     ];
     for (const [rows, effects] of tables) {
       if (!rows.length) continue;
-      console.log(basisOf(dates));
+      console.log(basisOf(rows, dates));
       console.table(counted(rows, effects, dates));
     }
     if (values.dates)
       for (const [what, rows] of Object.entries({ results: judged, moments, corrections })) {
-        const { asked, lines } = differing(rows);
-        if (asked) console.log(`${lines.length} of ${asked} ${what} came out differently by date`);
-        for (const line of lines) console.log(`  ${line}`);
+        const { asked, byDate, byRun } = differing(rows);
+        if (!asked) continue;
+        console.log(`${byDate.length} of ${asked} ${what} came out differently by date`);
+        for (const line of byDate) console.log(`  ${line}`);
+        if (byRun.length)
+          console.log(`${byRun.length} did so from run to run on one date, whatever the date does`);
+        for (const line of byRun) console.log(`  ${line}`);
       }
     const sorted = took.toSorted((a, b) => a - b);
     const at = (share: number) => Math.round(sorted[Math.floor((sorted.length - 1) * share)]!);

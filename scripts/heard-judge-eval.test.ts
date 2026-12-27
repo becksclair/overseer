@@ -35,9 +35,9 @@ test("no request is planned twice, and every date that the judge is told is aske
   }
 });
 
-test("a moment that is asked on every date names none", () => {
+test("a moment that is asked on every date names none, and no week that it is in", () => {
   const month =
-    /\d (?:de )?(?:january|february|march|april|may|june|july|august|september|october|november|december|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\b/iu;
+    /\d (?:de )?(?:january|february|march|april|may|june|july|august|september|october|november|december|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\b|this week|esta semana/iu;
   const asked = planned(HEARD_CASES, DATES).filter(({ isOnAll }) => !isOnAll);
   expect(asked.length).toBeGreaterThan(DATES.length);
   for (const { asked: moment } of asked)
@@ -100,14 +100,34 @@ test("on one date it is one number, and it says so", () => {
   expect(counted(rows, ["right", "REPEATED"], [one])).toEqual({
     "left told": { right: "3", REPEATED: "0" },
   });
-  expect(basisOf([one])).toContain(`ON ONE DATE ONLY, ${one}`);
-  expect(basisOf([one])).toContain("--dates");
-  expect(basisOf(DATES)).toContain("Over 5 dates");
+  expect(basisOf(rows, [one])).toContain(`ON ONE DATE ONLY, ${one}`);
+  expect(basisOf(rows, [one])).toContain("--dates");
 });
 
 test("what came out differently is named, with its spread", () => {
   expect(differing(ROWS)).toEqual({
     asked: 2,
-    lines: ["the choir: right 2, REPEATED 1, closed 0.41–0.90"],
+    byDate: ["the choir: right 2, REPEATED 1, closed 0.41–0.90"],
+    byRun: [],
   });
+});
+
+test("what changes from run to run on one date is not put down to the date", () => {
+  const runs = [one, two].flatMap((date) => [
+    row("the vet", "right", date),
+    row("the vet", "LOST", date),
+    row("the choir", date === one ? "right" : "LOST", date),
+    row("the choir", date === one ? "right" : "LOST", date),
+  ]);
+  expect(differing(runs)).toEqual({
+    asked: 2,
+    byDate: ["the choir: right 2, LOST 2"],
+    byRun: ["the vet: right 2, LOST 2"],
+  });
+});
+
+test("a table says that it is over several dates only if something in it was asked on them", () => {
+  expect(basisOf(ROWS, DATES)).toContain("Over 5 dates");
+  const undated = ROWS.filter(({ date }) => date === undefined);
+  expect(basisOf(undated, DATES)).toBe("Nothing in this was asked on more than one date:");
 });

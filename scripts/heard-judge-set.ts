@@ -2563,6 +2563,7 @@ const left: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "two things, and one of them is answered",
+    today: "Monday, June 8, 2026",
     dialogue: talk(
       "Owner: When's the vet on Tuesday, and is the car going to the garage this week?",
       "She: The vet's at four on Tuesday.",
@@ -2578,6 +2579,7 @@ const left: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "two things, and both are answered",
+    today: "Monday, June 8, 2026",
     dialogue: talk(
       "Owner: When's the vet on Tuesday, and is the car going to the garage this week?",
       "She: The vet's at four on Tuesday, and the car goes in on Thursday morning.",
