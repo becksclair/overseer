@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { BrainOperatorManager, BrainTranscriptRecord } from "@overseer/brain-operator";
 import { brainThreadId } from "./brain-transcript-store.ts";
+import { CALENDAR_STOPPED } from "./call-calendars.ts";
 import { hasLegReads } from "./leg-reads.ts";
 import { tableExists } from "./main-conversation.ts";
 import { knownFromHistory } from "./said-elsewhere.ts";
@@ -85,7 +86,11 @@ function withoutVoiceNotes(record: BrainTranscriptRecord, sessionId: string) {
             ...part,
             text: part.text
               .split("\n\n")
-              .filter((of) => !of.includes(tag))
+              .flatMap((of) => {
+                if (!of.includes(tag)) return [of];
+                // Up to v17.13.3 this warning stood in one paragraph with the instruction.
+                return of.startsWith(CALENDAR_STOPPED) ? [CALENDAR_STOPPED] : [];
+              })
               .join("\n\n"),
           }
         : part,

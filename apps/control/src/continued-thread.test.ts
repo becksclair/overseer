@@ -17,6 +17,7 @@ import { brainRunReceipt } from "@overseer/brain-operator";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { ApprovedCardStore } from "./approved-cards.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
+import { CALENDAR_STOPPED, callCalendarContext } from "./call-calendars.ts";
 import { shareHistory } from "./continued-thread.ts";
 import { Ledger } from "./ledger.ts";
 import { withdrawPointer } from "./leg-reads.ts";
@@ -679,3 +680,37 @@ test("the first thread of the chat has what the work read at the same place", ()
   const { transcripts } = ledger.brainTranscripts;
   expect(brainRunReceipt(transcripts.load(`${CHAT}/2`))).toEqual({ admitted: [], open: false });
 });
+
+test.each([
+  ["before both had a paragraph of their own", " "],
+  ["since then", "\n\n"],
+])(
+  "the first thread of the chat still knows that a calendar is stopped, asked %s",
+  (_, between) => {
+    const ledger = new Ledger(":memory:");
+    onCleanup(() => ledger.close());
+    startSession(ledger, CHAT);
+    const instruction = callCalendarContext(
+      { knowledge: () => ({ complete: ["calendar"], partial: [] }), withdrawn: () => false },
+      voiceNoteTag(CHAT),
+    )!;
+    const context = [
+      "Device context: A phone.",
+      [CALENDAR_STOPPED, instruction].join(between),
+      "End.",
+    ];
+    const content = ["Is Sunday free?", context.join("\n\n")].map((text) => ({
+      type: "text",
+      text,
+    }));
+    const payload = JSON.stringify({ message: { role: "user", content, timestamp: 0 } });
+    shareHistory(ledger.database, { sessionId: CHAT, from: 1, to: 2 }, () => ({
+      records: [said("system", "Prompt"), { kind: "message", payload }],
+      placeOf: (count) => count,
+    }));
+    const copied = ledger.brainTranscripts.transcripts.load(`${CHAT}/2`);
+    expect(JSON.parse(copied[1]!.payload).message.content[1].text).toBe(
+      ["Device context: A phone.", CALENDAR_STOPPED, "End."].join("\n\n"),
+    );
+  },
+);

@@ -14,6 +14,9 @@ const REACH = {
 const SOURCES = ["deviceCalendar", "calendar"] as const satisfies (keyof typeof REACH)[];
 type Slots = Pick<AmbientSlots, "knowledge" | "withdrawn">;
 
+export const CALENDAR_STOPPED =
+  "This device has stopped sharing its calendar with the call. The voice assistant can no longer check it either. What was said about its plans earlier may be out of date by now, so do not offer it as an answer.";
+
 /** The calendars that the voice was given in full, and told how far they reach. */
 export function heldCalendars(slots: Slots | undefined) {
   const complete = slots?.knowledge().complete ?? [];
@@ -27,9 +30,7 @@ export function heldCalendars(slots: Slots | undefined) {
  */
 export function callCalendarContext(slots: Slots | undefined, tag?: string): string | undefined {
   const held = tag ? heldCalendars(slots) : [];
-  const stopped =
-    slots?.withdrawn("deviceCalendar") &&
-    "This device has stopped sharing its calendar with the call. The voice assistant can no longer check it either. What was said about its plans earlier may be out of date by now, so do not offer it as an answer.";
+  const stopped = slots?.withdrawn("deviceCalendar") && CALENDAR_STOPPED;
   if (held.length)
     return [
       stopped,
