@@ -246,17 +246,23 @@ test("an answer that was given while more of the work went on counts from then",
     resultSent(5_500, "partial"),
     resultSent(30_005, "completed"),
   ];
-  const sent = (at: number, content: string) => ({ at: START + at, content });
-  const whole = [sent(5_495, `The rest is still being worked on: ${KEY}`)];
+  const sent = (at: number, content: string, kind = "thinking", delegationId?: string) => ({
+    at: START + at,
+    kind,
+    content,
+    ...(delegationId && { delegationId }),
+  });
+  const whole = [sent(5_495, `The rest is still being worked on: ${KEY}`, "commentary", "a")];
   const inParts = [
     sent(5_494, "The rest is still being worked on: The spare key"),
     sent(5_494, "is at the kiosk. "),
-    sent(5_495, "This came in 3 parts. Its last part: It shuts at two."),
+    sent(5_495, "This came in 3 parts. Its last part: It shuts at two.", "commentary", "a"),
   ];
+  const noted = [sent(5_495, KEY)];
   const when = (at: number, appended: typeof whole) =>
     messageGiven(log, ledger, "this-call", START + at, appended)! - START;
 
-  for (const appended of [whole, inParts]) {
+  for (const appended of [whole, inParts, noted]) {
     expect(when(3_000, appended)).toBe(5_500);
     expect(when(5_490, appended)).toBe(30_005);
     expect(when(29_000, appended)).toBe(30_005);
@@ -264,6 +270,20 @@ test("an answer that was given while more of the work went on counts from then",
   // Nothing shows that it was in there, or only a part of it was.
   for (const appended of [[], inParts.slice(1), inParts.slice(0, 2), [sent(2_000, KEY)]])
     expect(when(3_000, appended)).toBe(30_005);
+  // Its two halves went out in answers to something else.
+  const half = "The spare key is at the kiosk.";
+  for (const [kind, id] of [
+    ["commentary", "b"],
+    ["commentary", undefined],
+    ["instructions", undefined],
+  ] as const) {
+    const apart = [
+      sent(3_500, `For now: ${half}`, kind, id),
+      sent(5_495, "It shuts at two.", "commentary", "a"),
+    ];
+    expect(when(3_000, apart)).toBe(30_005);
+  }
+  expect(when(3_000, [sent(3_500, KEY, "commentary", "b")])).toBe(30_005);
 });
 
 const word = (at: number, more: Partial<LogEntry>) =>
