@@ -89,6 +89,48 @@ const answeredBy = ({ requests }: { requests: FixtureRequest[] }) =>
     return prompt.startsWith("You are Overseer's operator brain.") ? "legwork" : prompt;
   });
 
+/** A thread that works on the owner's rules, also after a restart. */
+async function rulesThread() {
+  const sessionId = "rules";
+  const { openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+  let ledger = openLedger("brain");
+  let { runtime } = await start(ledger);
+  let owner = await connect(runtime.port!, sessionId, { type: "start", owner: "desktop" });
+  const stop = async () => {
+    owner.close();
+    await runtime.close();
+    ledger.close();
+  };
+  return {
+    rules: () => ledger.standingInstructions.list(),
+    async sourcesAfter(tool: string, args: object = {}) {
+      const id = `task-${outcomes(ledger, sessionId).length}`;
+      owner.send(task(sessionId, owner.epoch, id, `call:${tool} ${JSON.stringify(args)}`));
+      const done = await until(() =>
+        outcomes(ledger, sessionId).find(({ commandId }) => commandId === id),
+      );
+      expect(done.type).toBe("TaskCompleted");
+      return recordedSources(ledger.database, sessionId, done.taskId!);
+    },
+    /** Starts the daemon again, on records that `change` has altered. */
+    async restart(change: string) {
+      await stop();
+      ledger = openLedger("brain");
+      expect(ledger.database.run(change).changes).toBeGreaterThan(0);
+      ({ runtime } = await start(ledger));
+      owner = await connect(runtime.port!, sessionId, { type: "resume", owner: "desktop" });
+    },
+    stop,
+  };
+}
+
+/** An earlier version stored this beside the results of these tools. */
+const keptOut = (...tools: string[]) => `
+  UPDATE brain_transcript_entries
+  SET payload = json_set(payload, '$.message.details', 'exclude-from-memory')
+  WHERE json_extract(payload, '$.message.toolName') IN ('${tools.join("', '")}')
+`;
+
 describe("brain driver", () => {
   test("current model reports the typed task's wire effort through history and restart", async () => {
     const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
@@ -2924,6 +2966,52 @@ describe("brain driver", () => {
       } finally {
         await next.runtime.close();
         ledger.close();
+      }
+    },
+  );
+
+  test("work on the owner's rules keeps nothing of the thread's later work out", async () => {
+    const { rules, sourcesAfter, stop } = await rulesThread();
+    try {
+      const text = "From Fernhill Books I want paperbacks.";
+      expect(await sourcesAfter("list_standing_instructions")).toEqual([]);
+      expect(await sourcesAfter("add_standing_instruction", { text })).toEqual([]);
+      expect(rules()).toMatchObject([{ text }]);
+      expect(await sourcesAfter("add_standing_instruction", { text })).toEqual([]);
+
+      const { id, revision } = rules()[0]!;
+      expect(await sourcesAfter("delete_standing_instruction", { id, revision })).toEqual([]);
+      expect(rules()).toEqual([]);
+      expect(await sourcesAfter("get_current_model")).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
+
+  test.each([
+    ["only the rules were", keptOut("list_standing_instructions"), []],
+    [
+      "something else was too",
+      keptOut("list_standing_instructions", "get_daemon_health"),
+      "kept-out",
+    ],
+    [
+      "a prompt brought what was",
+      `UPDATE brain_transcript_entries SET payload = json_set(payload, '$.sources', 'kept-out')
+       WHERE kind = 'admission'`,
+      "kept-out",
+    ],
+  ] as const)(
+    "where %s kept out by an earlier version, the thread goes on with that",
+    async (_, change, expected) => {
+      const { sourcesAfter, restart, stop } = await rulesThread();
+      try {
+        await sourcesAfter("list_standing_instructions");
+        await sourcesAfter("get_daemon_health");
+        await restart(change);
+        expect(await sourcesAfter("get_current_model")).toEqual(expected);
+      } finally {
+        await stop();
       }
     },
   );
