@@ -525,7 +525,10 @@ export type PurchaseLook = PortableMcpCallAuthorization & {
    * to undo that if the look could not start.
    */
   begin: () => () => void;
-  /** The look that already runs is to check this purchase as well. */
+  /**
+   * The look that already runs was told to check this purchase as well. The click of that one then
+   * counts as made too, also if it was approved since that look began.
+   */
   joins: () => void;
 };
 

@@ -1541,6 +1541,62 @@ describe("a later look", () => {
     expect(at.shop.orders).toBe(2);
   });
 
+  test.each([
+    ["is told to check a settled purchase too", false, 3],
+    ["was not told of a settled purchase, as that was withdrawn", true, 4],
+  ])("that %s: whether a job that goes on is asked about it", async (_, isWithdrawn, orders) => {
+    let runs = 0;
+    let settled = "";
+    const at = await shopping(waiting().looks, async ({ asks, click, reports }) => {
+      const run = ++runs;
+      if (run > 2) return click();
+      const approved = await asks(run * 10);
+      await click();
+      if (run === 1) {
+        settled = approvalIn(approved);
+        await reports("Listed as PT-1001", true);
+      }
+      return approved;
+    });
+    const looksAtIt = () => {
+      if (isWithdrawn) {
+        const spy = spyOn(AlsoToCheck.prototype, "pass").mockImplementation(async () => {
+          spy.mockRestore();
+          return "withdrawn";
+        });
+      }
+      return spawn("Look again", { look_after_purchase: settled });
+    };
+    let told = "";
+    const goesOn = (request: string): Call => {
+      told = request;
+      const helpers = at.work.ledger.subagents.listForSession("mac");
+      const { agentId } = helpers.find(({ taskName }) => taskName === "Go on")!;
+      return ["send_input", { target: agentId, message: "Once more" }];
+    };
+    const said = at.desk.say(
+      "buy",
+      "Order notebooks, and then pens",
+      [],
+      [spawn("Buy"), spawn("Buy pens"), later, spawn("Go on"), looksAtIt, goesOn, "answers"],
+    );
+    const notebooks = await at.desk.card();
+    at.desk.approve(notebooks);
+    const pens = await at.desk.card(notebooks);
+    at.desk.approve(pens);
+    const card = await at.desk.card(pens);
+    expect(card.reason).toContain("EUR 20.00 at Paper & Twine");
+    at.desk.approve(card);
+    if (!isWithdrawn) {
+      const last = await at.desk.card(card);
+      expect(last.reason).toContain("EUR 10.00 at Paper & Twine");
+      at.desk.approve(last, "deny");
+    }
+    await said;
+    expect(told).toContain(isWithdrawn ? "was withdrawn" : "it was told to check this too");
+    expect(at.shop.orders).toBe(orders);
+  });
+
   test("leaves another purchase of the same request the click of its own approval", async () => {
     let bought = 0;
     const at = await shopping(waiting().looks, async ({ asks, click }) => {
