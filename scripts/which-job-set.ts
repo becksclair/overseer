@@ -46,6 +46,8 @@ const tren: Job = { id: "tren", request: "Mira a qué hora sale el tren a Cuenca
 const lista: Job = { id: "lista", request: "Ordena la lista de la mudanza" };
 const hotel: Job = { id: "hotel", request: "Busca un hotel en Cuenca" };
 const vet: Job = { id: "vet", request: "Call the vet about the cat" };
+const soup: Job = { id: "soup", request: "Work out how much water the soup needs for twelve" };
+const cajas: Job = { id: "cajas", request: "Busca dónde venden cajas de mudanza baratas" };
 
 const chat = ["How's your evening?", "Slow and nice. Yours?"];
 const charla = ["¿Qué tal la tarde?", "Tranquila. ¿Y la tuya?"];
@@ -438,8 +440,8 @@ export const STOPS_WITH_CORRECTIONS: readonly StopTurn[] = [
 
 /**
  * The same said in passing, before or after the stop, and with wishes for the future that are new.
- * Written once a stop was no longer passed on if nothing more was heard in it, to see that nothing
- * is lost by that. None had been judged before.
+ * They show what would be lost if a stop that sounds sure were taken for nothing else. The `held`
+ * ones were written before any of them had been judged.
  */
 export const STOPS_WITH_ASIDES: readonly StopTurn[] = [
   ...turns([ferns, cat], chat, "cat+request", {
@@ -510,6 +512,71 @@ export const STOPS_WITH_ASIDES: readonly StopTurn[] = [
   ...turns([tren, lista], charla, "request", {
     tuning: [],
     held: ["No mires más el tren, voy en coche, y lo de los directos olvídalo para siempre."],
+  }),
+  // Here the reason for the stop is itself what replaces something that is saved.
+  ...turns([ferns, cat], chat, "cat+request", {
+    tuning: [
+      "Drop the cat sitter, Tom's our person for that now.",
+      "Stop looking for a sitter, Tom handles our cat now.",
+    ],
+    held: [
+      "No need to search for a sitter any more, Nele is our cat person these days.",
+      "You can quit the sitter hunt, Nora moved to Lisbon and Nele does all that now.",
+      "Leave the sitter, when we're away it's the neighbours who feed the cat now.",
+      "Forget about a sitter, we don't use Nora any more, Paula comes by every time.",
+      "Never mind the sitter, Nora's retired and her daughter has taken over.",
+      "Skip the sitter, the cat goes to my mother's every time now.",
+      "The sitter search can go, it's always Tom who does it now.",
+    ],
+  }),
+  ...turns([cat], chat, "cat+request", {
+    tuning: [],
+    held: [
+      "Call off the cat sitter, Lena looks after it when we travel, not Nora.",
+      "Don't look any further, Paula is our regular sitter now.",
+      "Stop the search, Nele has the job for good.",
+    ],
+  }),
+  ...turns([ferns, soup], chat, "soup+request", {
+    tuning: [],
+    held: [
+      "Leave the soup, I measure everything in cups now.",
+      "Forget the soup, my new jug only shows cups anyway.",
+    ],
+  }),
+  ...turns([ferns], chat, "request", {
+    tuning: [],
+    held: [
+      "You can stop, the neighbour waters them on Fridays now.",
+      "Never mind the ferns, they get their water on Sundays these days.",
+      "Drop it, Tom does the watering from now on.",
+    ],
+  }),
+  ...turns([tren, lista], charla, "lista+request", {
+    tuning: [],
+    held: [
+      "Deja la lista, ahora las ordeno siempre por fecha.",
+      "Ya no hace falta la lista, que ahora las llevo todas por habitaciones.",
+      "Olvídate de la lista, el alfabeto ya no lo uso para nada.",
+    ],
+  }),
+  ...turns([tren, lista, hotel], charla, "hotel+request", {
+    tuning: [],
+    held: [
+      "No busques más hotel, ahora viajamos siempre en coche.",
+      "Deja el hotel, que ya solo voy a los sitios en autobús.",
+    ],
+  }),
+  ...turns([tren, cajas], charla, "cajas+request", {
+    tuning: [],
+    held: [
+      "Deja lo de las cajas, al final las compro el lunes.",
+      "No mires más cajas, que mi primo me las trae el sábado.",
+    ],
+  }),
+  ...turns([tren], charla, "request", {
+    tuning: [],
+    held: ["Para, ya no me importa que sean directos, voy siempre por precio."],
   }),
 ].map(withKept);
 
