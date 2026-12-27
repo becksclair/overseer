@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { areNamed, joinSources, type Sources } from "@overseer/protocol";
 import { ownCardsOf } from "./approved-cards.ts";
-import type { WorkerCard } from "./brain-subagent-store.ts";
+import { isUnanswered, type UnansweredCard, type WorkerCard } from "./brain-subagent-store.ts";
 import { scrubPointerText } from "./context-pointers.ts";
 import { EVENT_TASK, tableExists } from "./main-conversation.ts";
 import { clockIn } from "./owner-clock.ts";
@@ -25,7 +25,7 @@ type WorkerRun = {
 };
 type WorkerEvent =
   | { type: "completed"; at: string; detail: unknown }
-  | { type: "owner_card"; at: string; detail: WorkerCard }
+  | { type: "owner_card"; at: string; detail: WorkerCard | UnansweredCard }
   | { type: "mcp_call"; at: string; detail: McpCall };
 type McpCall = { plugin: string; tool: string; isError: boolean; mayChange?: boolean };
 
@@ -93,6 +93,7 @@ function doneByWorkers(
       }
       const tool = `the ${quotedLabel(detail.plugin)} action ${quotedLabel(detail.tool)}`;
       if (type === "owner_card") {
+        if (isUnanswered(detail)) continue;
         if (!isInRun && !cards.has(detail.id)) continue;
         if (!cards.has(detail.id)) asked.push(tool);
         // The call may end after the worker did.

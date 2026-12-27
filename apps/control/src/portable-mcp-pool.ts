@@ -405,6 +405,9 @@ export type OwnerAnswer = {
   doubt?: string;
 };
 
+/** A card that has no answer yet: its ID, and whom a message on it is for. */
+export type CardToAnswer = { approvalId: string; to?: string };
+
 /** A helper that wrote a message, and what it drew on: what it was told and had read by then. */
 export type MessageAuthor = { agentId: string; sources: Sources };
 
@@ -451,9 +454,9 @@ export type PortableMcpCallAuthorization = ((invocation: {
   /** A change after the last check invalidated permission to send without a card. */
   requestChanged?: boolean;
   /** Called when there is an actual card for the owner to answer. */
-  onCard?: () => void;
-  /** Called when it has to wait until a card of the other lane has been answered. */
-  onQueued?: () => void;
+  onCard?: (card: CardToAnswer) => void;
+  /** Called when it has to wait until the card of another request has been answered. */
+  onQueued?: (card: CardToAnswer) => void;
   /** Settles when the call is over, and never rejects. */
   outcome?: Promise<AllowedCallOutcome>;
   /** The same for a call whose result the operator reads itself, so it hears of it only if cut off. */

@@ -12164,7 +12164,10 @@ export class OpenAiLiveGateway {
       output.status === "queued_behind_card_elsewhere"
     )
       deliver("commentary", prompts.acknowledged[output.status]);
-    else if (
+    else if (output.status === "queued_after_card") {
+      const [what = ""] = requestsIn(spoken(output.what).replace(/\s+/gu, " "), REQUEST_CHARS);
+      deliver("commentary", outputPrompts.keptAfterCard(what));
+    } else if (
       output.status === "not_queued" ||
       output.status === "cancellation_requested" ||
       output.status === "cancellation_settled"

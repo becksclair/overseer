@@ -18,6 +18,7 @@ import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import type { WorkerCard } from "./brain-subagent-store.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import {
@@ -32,6 +33,7 @@ import {
 import { toolDefinition } from "./phone-runtime-fixture.ts";
 import { ambientSources, helperSource, recordSources } from "./source-labels.ts";
 import {
+  messagesLeftOpen,
   REPORT_RESULT_TOOL_NAME,
   workerReportSchema,
   workerResultState,
@@ -2992,3 +2994,33 @@ describe("a result that the call is about to be given to say", () => {
     expect(next).toContain(`Answered: ${FRAMER}`);
   });
 });
+
+test.each([
+  ["en", "was not sent, because you had not approved it yet", "Nobody knows whether"],
+  ["es-ES", "no se ha enviado, porque todavía no lo habías aprobado", "No se sabe si"],
+] as const)(
+  "a worker that was cut off says what became of its messages (%s)",
+  (locale, unsent, maybe) => {
+    const card = { id: "card", plugin: "messenger", tool: "send", at: "2026-01-03T18:00:00Z" };
+    const left = (state: WorkerCard["state"], more: Partial<WorkerCard> = {}) =>
+      messagesLeftOpen(
+        {
+          handle: "ag_1",
+          taskName: "Write to Nora",
+          plugins: ["messenger"],
+          number: 0,
+          outcome: "failed",
+          sources: [],
+          cards: [{ ...card, sendsMessage: true, to: "Nora", state, ...more }],
+        },
+        locale,
+      );
+    for (const state of ["withdrawn", "over"] as const) {
+      expect(left(state)).toEqual([expect.stringContaining(unsent)]);
+      expect(left(state)[0]).toContain("Nora");
+    }
+    expect(left("unknown")).toEqual([expect.stringContaining(maybe)]);
+    // What the plugin answered is told elsewhere, and other actions are no messages.
+    expect([left("done"), left("withdrawn", { sendsMessage: false })]).toEqual([[], []]);
+  },
+);

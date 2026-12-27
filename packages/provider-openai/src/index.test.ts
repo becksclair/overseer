@@ -1622,6 +1622,26 @@ describe("OpenAiLiveGateway", () => {
     },
   );
 
+  test.each([
+    ["en", "“I am tapping send now”", "nothing on hold to speak of"],
+    ["es-ES", "«I am tapping send now»", "no hay nada pendiente de lo que hablar"],
+  ] as const)(
+    "words kept after an answered card are named, and need not be a request (%s)",
+    async (language, words, nothing) => {
+      const live = harness({ language });
+      await live.start();
+      await live.gateway.sendFunctionOutput({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        providerCallId: "item_1",
+        output: { status: "queued_after_card", what: "I am tapping\n send now" },
+      });
+      const [{ content }] = live.appends("commentary") as [{ content: string }];
+      expect(content).toContain(words);
+      expect(content).toContain(nothing);
+    },
+  );
+
   test("restates work and recent results as a standing instruction after Live compacts", async () => {
     const live = harness();
     await live.start();

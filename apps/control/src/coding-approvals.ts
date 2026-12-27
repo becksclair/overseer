@@ -165,7 +165,7 @@ export class CodingApprovals {
     refresh: () => void,
     /** Whether a call may go without a card. */
     mayActAlone: () => boolean,
-    /** Waits until no request of the other lane has a card up. */
+    /** Waits until no other request has a card up. */
     turn?: (scope: DaemonToolScope, signal: AbortSignal) => Promise<void>,
   ): CodingConsent {
     return async (

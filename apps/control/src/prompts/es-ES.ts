@@ -186,7 +186,10 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) =>
     withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
-      const { sendsMessage, state, earlier, keptTo, isAsked } = change;
+      const { sendsMessage, state, earlier, keptTo, isAsked, hasEnded } = change;
+      const isIn = hasEnded
+        ? "llega por sí solo, en esta llamada o en el chat: a la petición en sí ya se respondió antes"
+        : "está en el resultado de la tarea";
       const { subject, nothing, did } = onCard(change, plugin, name);
       const tapped = `si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, puede que sea esta misma vez`;
       const unseen = ` Esta tarjeta no le mostró nada de esto: ${tapped}.`;
@@ -220,12 +223,12 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           case "not_run":
             return `${sendsMessage ? "No se ha enviado" : "No se ha hecho"}: ${subject}. Lo había pedido tal cual, pero no llegó al plugin. ${unshown}${sendsMessage ? " Si quiere otro intento, puedes hacer que le salga una tarjeta." : ""}${say}`;
           case "refused":
-            return `El plugin ha respondido con un error: ${subject}. ${why} ${unshown} Lo que dijo el plugin está en el resultado de la tarea.${say}`;
+            return `El plugin ha respondido con un error: ${subject}. ${why} ${unshown} Lo que dijo el plugin ${isIn}.${say}`;
           case "unreadable":
           case "unknown":
             return `No se sabe si se ha ${sendsMessage ? "enviado" : "hecho"}: ${subject}. ${why} ${state === "unknown" ? "No llegó respuesta del plugin." : "El plugin respondió, pero Overseer no pudo leer la respuesta."} ${unshown} No se vuelve a intentar solo: podría hacerse dos veces.${say}`;
           default:
-            return `El plugin ha respondido: ${subject}. ${why} Lo que dijo está en el resultado de la tarea.`;
+            return `El plugin ha respondido: ${subject}. ${why} Lo que dijo ${isIn}.`;
         }
       }
       switch (state) {
@@ -234,11 +237,11 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         case "approved":
           return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.${before} ${once}`;
         case "done":
-          return `Lo ha aprobado y el plugin ha respondido: ${subject}. Lo que dijo está en el resultado de la tarea.${before} ${once}`;
+          return `Lo ha aprobado y el plugin ha respondido: ${subject}. Lo que dijo ${isIn}.${before} ${once}`;
         case "not_run":
           return `${nothing}, aunque lo había aprobado: ${subject}. No llegó al plugin.${before}${rest("Esa aprobación ya está gastada. Si quiere otro intento, puedes hacer que le salga una tarjeta nueva.")}`;
         case "refused":
-          return `Lo ha aprobado y el plugin ha respondido con un error: ${subject}.${before}${rest("Lo que dijo el plugin está en el resultado de la tarea.")}`;
+          return `Lo ha aprobado y el plugin ha respondido con un error: ${subject}.${before}${rest(`Lo que dijo el plugin ${isIn}.`)}`;
         case "unreadable":
         case "unknown":
           return `No se sabe si ${sendsMessage ? "se ha enviado" : "se ha hecho"}, aunque lo había aprobado: ${subject}. ${state === "unknown" ? "No llegó respuesta del plugin." : "La respuesta del plugin es ilegible."}${before}${repeats}${say || unseen}`;

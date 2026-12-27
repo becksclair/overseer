@@ -62,7 +62,9 @@ export type AcknowledgedStatus =
   | "cancellation_settled"
   | "cancellation_refused"
   /** No result comes of it on this call, so nothing else tells that it is over. */
-  | "stopped";
+  | "stopped"
+  /** Kept until the work whose card they have just answered is done. */
+  | "queued_after_card";
 
 export type WaitingStatus = "offered" | "queued";
 
@@ -140,6 +142,8 @@ export type FunctionOutputPrompts = {
   readonly cancelled: string;
   /** The job in the owner's words, if the call may say it. */
   readonly stopped: (what: string) => string;
+  /** What she said is kept until work whose card she has just answered is done. */
+  readonly keptAfterCard: (what: string) => string;
   readonly unavailable: string;
   /**
    * `added` is what the owner has said since, which it does not answer. It can be a mere goodbye, so
@@ -458,6 +462,10 @@ export type FailedWork = {
 const behindCard = (isElsewhere: boolean) =>
   `Her request is kept, but it has not started. The reason is that earlier work is waiting for her approval on a card. ${isElsewhere ? "Because of a secret, that card opens only on the device she asked from, not on this one" : "That card is in the conversation on the device she is using, too"}. Once she has answered it and that work is done, her request starts by itself, so she need not ask again. Tell her this in a few words, with the reason.`;
 
+/** That words of hers wait for a moment. They can also ask for nothing, as "I'm tapping it now". */
+const keptAfterCard = (what = "") =>
+  `What she just said was taken for a request${what && `: “${what}”`}. It has not started yet, because the work that she has just answered a card for is still finishing. It goes on by itself right after that, so she need not say it again. Whether it asks for anything is yours to judge. If it does, tell her in a few words that it comes next. If not, there is nothing on hold to speak of: just answer what she said.`;
+
 const stopped = (what = "") =>
   `Something she wanted stopped has now stopped, and she has not been told. What it had already done stays done.${what && ` It was this: “${what}”`}`;
 
@@ -699,6 +707,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       "The work she asked you to cancel has already ended. How it ended is told to you separately, and that is the whole answer. No separate reply.",
     cancellation_refused: "The cancellation request failed. Tell her briefly.",
     stopped: stopped(),
+    queued_after_card: keptAfterCard(),
   },
   notWork:
     "This was taken for something you can answer yourself, so nothing was looked up or started for it. Answer her yourself, in your own voice.",
@@ -893,6 +902,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     finishedBefore: (parts) => `Before it failed, this much had come in: ${parts}`,
     cancelled: "That work was cancelled. Nothing more will come of it.",
     stopped,
+    keptAfterCard,
     unavailable:
       "Tell her briefly that you couldn't start this right now. Ask if she'd like you to hold the request and try when you can. Wait for a clear yes.",
     partial: (summary, added) =>

@@ -31,6 +31,7 @@ import {
   send,
   startTypedWork,
   type Step,
+  waitsAgain,
   write as writeToNora,
 } from "./typed-work-fixture.ts";
 
@@ -1672,7 +1673,7 @@ describe("the owner comes first while she writes", () => {
     // Only her turn is still held. What comes after it is not.
     work.holdRequests()();
     desk.approve(card);
-    await until(() => work.state("nora") === "completed");
+    await until(() => work.state("nora") === "completed" && work.notes.length > 0);
     expect([work.notes.at(-1), posts()]).toEqual(["send_message See you at eight", []]);
     work.follow([writes("The bakery opens at nine.")]);
     goOn();
@@ -1881,6 +1882,7 @@ describe("while something else has the operator", () => {
     async (when) => {
       const { work, pocket, goOn, finish, posts, items, isUntold, turns } = await busy([
         writeToNora("Hello Nora"),
+        waitsAgain,
       ]);
       if (when === "before") {
         finish();

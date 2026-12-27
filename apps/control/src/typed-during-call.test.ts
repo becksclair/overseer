@@ -17,7 +17,7 @@ import { TYPED_BEFORE, TYPED_ELSEWHERE, TYPED_TOO } from "./source-facts.ts";
 import { type DurableDelegationSteer, type Ledger, typedAdditionId } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
 import { savesOutdated } from "./standing-instructions.ts";
-import { type Call, type Card, type Step, write } from "./typed-work-fixture.ts";
+import { type Call, type Card, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -149,7 +149,7 @@ const STOP = otherWork(stopOtherWorkTool.name);
 describe("something typed during a call", () => {
   test("is answered at once while the work of the call waits for a card", async () => {
     const all = await onCall();
-    all.work.follow([write("See you at eight")]);
+    all.work.follow([write("See you at eight"), waitsAgain]);
     await all.ask("Tell Nora about eight");
     const card = await all.owner.card();
     const spoken = all.heard();
@@ -393,7 +393,7 @@ describe("a typed message about the work of the call", () => {
   test("is told that something they had approved is still on its way", async () => {
     const all = await onCall({ helperStopMs: 1 });
     const answer = all.work.holdAnswers();
-    all.work.follow([write("See you at eight")]);
+    all.work.follow([write("See you at eight"), waitsAgain]);
     await all.ask("Tell Nora about eight");
     all.owner.approve(await all.owner.card());
     await until(() => all.work.notes.length > 0);

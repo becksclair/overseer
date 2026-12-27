@@ -65,7 +65,11 @@ export interface ControlPrompts {
    * the owner approved did not come about. With "new card", another one for the same is up by then.
    */
   readonly approvalCardBrief: (
-    change: PluginApprovalChange & { keptTo?: "this device" | "another device" },
+    change: PluginApprovalChange & {
+      keptTo?: "this device" | "another device";
+      /** Its request was answered while the card was still up. */
+      hasEnded?: boolean;
+    },
     toSay?: "no card" | "new card",
   ) => string;
   /** That a card still waits for them, as something that they are to hear. */
@@ -477,7 +481,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) =>
     withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
-      const { sendsMessage, state, earlier, keptTo, isAsked } = change;
+      const { sendsMessage, state, earlier, keptTo, isAsked, hasEnded } = change;
+      const isIn = hasEnded
+        ? "comes by itself, on this call or in the chat: the request itself was answered before"
+        : "is in the task's result";
       const { subject, nothing, did } = onCard(change, plugin, name);
       const tapped = `if they say that they tapped ${sendsMessage ? "Send" : "it"}, it may be this same tap`;
       const unseen = ` This card showed them nothing of this: ${tapped}.`;
@@ -517,12 +524,12 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           case "not_run":
             return `${sendsMessage ? "Not sent" : "Not done"}: ${subject}. The owner had asked for exactly it, but it never reached the plugin. ${unshown}${sendsMessage ? " If they want another try, you can have a card put up for it." : ""}${say}`;
           case "refused":
-            return `The plugin answered with an error: ${subject}. ${why} ${unshown} What the plugin said is in the task's result.${say}`;
+            return `The plugin answered with an error: ${subject}. ${why} ${unshown} What the plugin said ${isIn}.${say}`;
           case "unreadable":
           case "unknown":
             return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}: ${subject}. ${why} ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."} ${unshown} It is not tried again by itself, it could happen twice.${say}`;
           default:
-            return `The plugin has answered: ${subject}. ${why} What it said is in the task's result.`;
+            return `The plugin has answered: ${subject}. ${why} What it said ${isIn}.`;
         }
       }
       switch (state) {
@@ -531,11 +538,11 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":
-          return `The owner approved it and the plugin has answered: ${subject}. What it said is in the task's result.${before} ${once}`;
+          return `The owner approved it and the plugin has answered: ${subject}. What it said ${isIn}.${before} ${once}`;
         case "not_run":
           return `${nothing}, although the owner approved it: ${subject}. It never reached the plugin.${before}${rest("That approval is used up. If they want another try, you can have a new card put up for it.")}`;
         case "refused":
-          return `The owner approved it and the plugin answered with an error: ${subject}.${before}${rest("What the plugin said is in the task's result.")}`;
+          return `The owner approved it and the plugin answered with an error: ${subject}.${before}${rest(`What the plugin said ${isIn}.`)}`;
         case "unreadable":
         case "unknown":
           return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, though the owner approved it: ${subject}. ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."}${before}${repeats}${say || unseen}`;

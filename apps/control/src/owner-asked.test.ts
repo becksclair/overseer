@@ -388,13 +388,15 @@ async function owner(
     )!;
   let tools = bind();
   /** Kate hands over a job, with what she says that the owner asked for. */
-  const handOver = (
+  const handOver = async (
     ownerAsked?: OwnerAsked,
     name = "spawn_agent",
     args: object = {},
     untrustedSources?: readonly string[],
-  ) =>
-    tools.invoke(
+  ): Promise<any> => {
+    // Another lane can have its turn meanwhile.
+    const { invoke } = tools;
+    const given = (await invoke(
       name,
       {
         ...(name === "spawn_agent" && {
@@ -407,7 +409,16 @@ async function owner(
         ...args,
       },
       { toolCallId: crypto.randomUUID(), ...(untrustedSources && { untrustedSources }) },
-    ) as Promise<any>;
+    )) as any;
+    // The first wait can end with a card. These tests are about what comes of the whole job.
+    if (given.data?.status !== "running") return given;
+    const waited = (await invoke(
+      "wait_agent",
+      { targets: [given.data.agentId] },
+      { toolCallId: crypto.randomUUID() },
+    )) as any;
+    return { ...waited, data: waited.data.agents[0] };
+  };
   const answered = new Set<string>();
   /** The card that waits for the owner now. */
   const waiting = () => {
