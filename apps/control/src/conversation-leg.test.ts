@@ -29,6 +29,7 @@ afterEach(() => {
   directories.clean();
   setSystemTime();
   inCall = undefined;
+  followsSettings = false;
 });
 
 const brain: BrainSelection = ({ operator }) => ({
@@ -37,9 +38,11 @@ const brain: BrainSelection = ({ operator }) => ({
   options: [],
 });
 let inCall: string | undefined;
+let followsSettings = false;
 const choose = (deviceId?: string) =>
   chooseLeg(ledger, deviceId, {
     brainSelection: brain,
+    followsSettings,
     hasLiveCall: (sessionId) => sessionId === inCall,
   });
 
@@ -68,6 +71,10 @@ function change(settings: (now: VoiceSettings) => VoiceSettings) {
   ledger.updateDefaultSettings(revision, settings(now));
 }
 
+const anotherBrain = (now: VoiceSettings) => ({
+  ...now,
+  operator: { ...now.operator, model: "another-model" },
+});
 const anotherVoice = (now: VoiceSettings) => {
   const { voices, voiceOptions } = ledger.personaPackage(now.persona_id);
   const voice = voiceOptions!.openai!.find(({ id }) => id !== voices.openai)!.id;
@@ -213,10 +220,7 @@ describe("a new leg begins", () => {
       }),
     ],
     ["voice", anotherVoice],
-    [
-      "Brain",
-      (now: VoiceSettings) => ({ ...now, operator: { ...now.operator, model: "another-model" } }),
-    ],
+    ["Brain", anotherBrain],
   ] as const)("once the %s was changed, and the old one is back with it", (_, settings) => {
     begin("before");
     const { settings: old } = ledger.defaultSettings();
@@ -239,6 +243,19 @@ describe("a new leg begins", () => {
       },
     }));
     expect(choose().sessionId).toBe("before");
+  });
+
+  test("not for another Brain that its thread takes over, unless somebody called in it", () => {
+    begin("before");
+    followsSettings = true;
+    change(anotherBrain);
+    expect(choose().sessionId).toBe("before");
+    const { isCallersThread } = ledger;
+    ledger.isCallersThread = (sessionId) => sessionId === "before";
+    expect(choose().mode).toBe("start");
+    ledger.isCallersThread = isCallersThread;
+    change(anotherVoice);
+    expect(choose().mode).toBe("start");
   });
 
   test("after a secret was opened, and a Reset takes that back", () => {

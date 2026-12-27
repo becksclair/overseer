@@ -923,6 +923,8 @@ export type ControlServiceOptions = {
   operatorAvailabilitySnapshot?: () => OperatorAvailability | undefined;
   reportDefaultModel?: () => Promise<OperatorModelChoice>;
   threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<SessionModel>;
+  /** Has the owner's thread in this session take over the model that Settings has now, if it can. */
+  followSettings?: (sessionId: string) => void;
   /** Live operator model catalog for the settings capabilities response. */
   operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
   /** Brain models new chats can run, with the daemon's configured one first. */
@@ -2295,6 +2297,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
       },
       (state) => socket.send(JSON.stringify(state)),
     );
+  }
+
+  /** Lets what belongs to the thread `from` go on with the one that has taken its place, if any. */
+  function goOnFrom(sessionId: string, from: number | undefined): boolean {
+    const to = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    if (!from || !to || from === to) return false;
+    goOn(sessionId, from, to);
+    return true;
+  }
+
+  /** Before the owner's work begins there, so that it runs on the model that they have picked. */
+  function followSettings(sessionId: string): void {
+    if (!options.followSettings) return;
+    const from = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    options.followSettings(sessionId);
+    if (goOnFrom(sessionId, from)) notifySettingsChanged([sessionId]);
   }
 
   /** Gives the thread of another model what is open of the one before, apart from what is stored. */
@@ -4892,6 +4910,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             body.settings,
           );
           notifySettingsChanged();
+          // An app that is open sees at once what the model can do.
+          for (const id of new Set([...clients.values()].flatMap((data) => data.sessionId ?? [])))
+            followSettings(id);
           return json(updated);
         } catch (error) {
           if (busy(error)) return ledgerBusy();
@@ -5577,8 +5598,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : undefined;
           const from = ledger.operatorGeneration(sessionId)?.threadGeneration;
           const result = await options.threadModel(sessionId, choice);
-          const to = ledger.operatorGeneration(sessionId)?.threadGeneration;
-          if (choice && from && to && from !== to) goOn(sessionId, from, to);
+          if (choice) goOnFrom(sessionId, from);
           if (request.method === "PATCH") notifySettingsChanged([sessionId]);
           return json(result);
         } catch (error) {
@@ -5794,7 +5814,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             // Test doubles may not persist a session timeline; the runtime still rejects
             // any call that cannot resolve an authenticated client owner.
           }
-          const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           const sessionChannel = parseSessionChannel(body.sessionChannel);
           const callerNumber = parseOptionalCallerNumber(body.callerNumber);
           const callDirection = parsePhoneCallDirection(body.callDirection);
@@ -5804,6 +5823,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             callerNumber !== undefined ||
             callDirection !== undefined ||
             outboundBrief !== undefined;
+          if (!requestsPhoneCall) followSettings(body.sessionId);
+          const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           if (requestsPhoneCall && authenticated.kind === "device") {
             const role = phoneLineControl.deviceRole(authenticated.deviceId);
             if (role === "disabled") {
@@ -7218,6 +7239,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               epoch: command.connectionEpoch,
             }));
           if (command.type === "TaskSteer") {
+            if (data.epoch === command.connectionEpoch) followSettings(command.sessionId);
             if (data.epoch !== command.connectionEpoch) {
               // An exact replay can receive its durable receipt across reconnects.
               if (!ledger.commandResult(command))

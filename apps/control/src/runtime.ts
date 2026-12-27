@@ -265,6 +265,8 @@ import {
   type VoiceLocale,
   voiceTurnId,
   voiceTurnLeg,
+  namedBrain,
+  resolveBrainEffort,
   type VoiceSettings,
   type LateOutcomeCandidate,
   type SessionCall,
@@ -2670,6 +2672,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       connection && (connection.state !== "closed" || connection.pendingMediaReplacement);
     return isUnended ? callIdForUsage(connection) : undefined;
   };
+  /** Also while the call is being set up, or can still go on. */
+  const isOnCall = (sessionId: string) =>
+    unendedCallId(sessionId) !== undefined || hasLiveCall(sessionId);
   // A task that asks for the transcript gets what the call that is up said, and no other one's.
   ledger.liveCallId = liveCallId;
   /** A hang-up that the provider has yet to confirm is no call that anyone is in. */
@@ -3125,6 +3130,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const model = operatorModel(settings);
           return options.operators.brainSelection?.(model) ?? model;
         },
+        followsSettings: pickedBrain() !== undefined,
         hasLiveCall,
       }),
     onError: options.onError,
@@ -5698,6 +5704,50 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const creatingThreads = new Map<string, Promise<OperatorContract>>();
 
+  /**
+   * The model that the owner has picked in Settings, with its effort. Undefined while they have
+   * picked none, or one that the daemon cannot run now.
+   */
+  const pickedBrain = (): OperatorModelChoice | undefined => {
+    const { options: saved } = ledger.defaultSettings().settings.operator;
+    const picked = namedBrain(saved, options.operators.brainChoices?.() ?? []);
+    const effort = picked?.effort && resolveBrainEffort(saved, picked.effort).value;
+    return (
+      picked && { instanceId: picked.provider, model: picked.model, ...(effort && { effort }) }
+    );
+  };
+
+  /** What a new thread of this session asks for. The owner's own takes what Settings has now. */
+  const askedModel = (sessionId: string): OperatorModelSelection =>
+    operatorModel(
+      isPrivateConversation(sessionId) && pickedBrain()
+        ? ledger.defaultSettings().settings
+        : ledger.sessionSettings(sessionId).desired,
+    );
+
+  /**
+   * Goes on with the model that the owner has picked in Settings, before their next work begins. The
+   * thread keeps its model while something needs it, and for good if somebody called in it.
+   */
+  const followSettings = (sessionId: string): void => {
+    try {
+      const picked = pickedBrain();
+      const binding = ledger.operatorBinding(sessionId);
+      if (!picked || !binding || driverOf(targetFromBinding(binding)) !== "brain") return;
+      const { providerId, modelId, threadGeneration } = binding;
+      if (providerId === picked.instanceId && modelId === picked.model) return;
+      if (!isPrivateConversation(sessionId) || ledger.isCallersThread(sessionId)) return;
+      const isHeld =
+        isOnCall(sessionId) ||
+        runningIn(sessionId).length > 0 ||
+        ledger.whatHoldsModel(sessionId, threadGeneration) !== undefined;
+      if (!isHeld) changeBrainModel(sessionId, threadGeneration, picked);
+    } catch (error) {
+      // The request goes on with the model from before.
+      options.onError?.(error);
+    }
+  };
+
   /** Goes on with another model in a new thread, which knows what the present one does. */
   const changeBrainModel = (
     sessionId: string,
@@ -5712,8 +5762,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const efforts = offered.effort?.values.map(String) ?? [];
     if (!choice.effort || !efforts.includes(choice.effort))
       throw new Error("Unsupported effort for this Brain model");
-    if (openAiConnections.has(sessionId) || hasLiveCall(sessionId))
-      throw new Error("End the call before changing the model");
+    if (isOnCall(sessionId)) throw new Error("End the call before changing the model");
     if (creatingThreads.has(`${sessionId}:${threadGeneration}`))
       throw new Error("Session changed. Reopen the model picker.");
     const model = {
@@ -5769,7 +5818,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const operator = await options.operators.create(
         sessionId,
         generation.threadGeneration,
-        callModel ?? operatorModel(settings),
+        callModel ?? askedModel(sessionId),
         settings.operator.runtime_mode,
         trustTier !== "owner" || callModel || lane === "chat"
           ? {
@@ -6155,7 +6204,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   options.operators.answerForClaude?.((threadId) => {
     const sessionId = parseThreadId(threadId).voiceSessionId;
     const binding = ledger.operatorBinding(sessionId);
-    const asked = operatorModel(ledger.sessionSettings(sessionId).desired);
+    const asked = askedModel(sessionId);
     const model = binding
       ? targetFromBinding(binding).model
       : (options.operators.brainSelection?.(asked) ?? asked);
@@ -8129,7 +8178,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** The Brain model a chat's first task will run on. */
   const unboundBrainModel = (sessionId: string) =>
     options.businessCalls?.model(sessionId) ??
-    options.operators.brainSelection?.(operatorModel(ledger.sessionSettings(sessionId).desired));
+    options.operators.brainSelection?.(askedModel(sessionId));
   const desktopAccess = options.desktop
     ? new DesktopAccess({
         preview: options.desktop.preview,
@@ -9929,6 +9978,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       operatorAvailability: () => options.operators.availability?.(),
       operatorAvailabilitySnapshot: () => options.operators.availabilitySnapshot?.(),
       reportDefaultModel: options.operators.reportDefaultModel?.bind(options.operators),
+      followSettings,
       threadModel: async (sessionId, choice) => {
         if (choice && runningIn(sessionId).length > 0)
           throw new Error("Wait for the operator to finish before changing models or effort");

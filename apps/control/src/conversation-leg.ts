@@ -76,15 +76,10 @@ export function connectionTime(database: Database, sessionId: string, now = Date
 
 export type BrainSelection = (settings: VoiceSettings) => OperatorModelSelection;
 
-/** What a leg keeps from its beginning. How fast or thoroughly the Brain works can change in it. */
-const frozen = (
-  settings: VoiceSettings,
-  persona: PersonaSnapshot,
-  brainSelection: BrainSelection,
-) => {
+/** What a leg keeps from its beginning, besides the model of its Brain. */
+const frozen = (settings: VoiceSettings, persona: PersonaSnapshot) => {
   const { realtime, operator } = settings;
   const { provider, model, voice, speech_eagerness } = realtime;
-  const brain = brainSelection(settings);
   return JSON.stringify([
     provider,
     model,
@@ -93,25 +88,27 @@ const frozen = (
     speech_eagerness,
     operator.runtime_mode,
     operator.settle_on_hangup,
-    brain.instanceId,
-    brain.model,
   ]);
 };
 
 /**
  * The leg that a device goes on with. The owner has one conversation, so no client asks them to
- * begin or pick one: a leg only ends where its persona, voice or Brain no longer is the one that
- * they chose. Nothing is written. A leg that has yet to begin has an ID that follows from what is
- * there, so it is the same one until it exists, for two requests at once and after a restart.
+ * begin or pick one: a leg only ends where its persona or voice no longer is the one that they
+ * chose, or its Brain model if the thread cannot follow. Nothing is written. A leg that has yet to
+ * begin has an ID that follows from what is there, so it is the same one until it exists, for two
+ * requests at once and after a restart.
  */
 export function chooseLeg(
   ledger: Ledger,
   deviceId: string | undefined,
   {
     brainSelection,
+    followsSettings = false,
     hasLiveCall,
   }: {
     brainSelection: BrainSelection;
+    /** Whether the owner's threads take over the model that Settings has now. */
+    followsSettings?: boolean;
     /** Also while the call is still being connected, or its media may recover. */
     hasLiveCall: (sessionId: string) => boolean;
   },
@@ -147,15 +144,21 @@ export function chooseLeg(
 
   const persona = ledger.personaPackage(settings.persona_id);
   const brain = brainSelection(settings);
-  const wanted = frozen(settings, persona, brainSelection);
+  const wanted = frozen(settings, persona);
+  const isChosen = ({ instanceId, model }: { instanceId: string; model: string }) =>
+    instanceId === brain.instanceId && model === brain.model;
   const fits = ({ sessionId, withheld, personaId, personaHash }: Candidate) => {
     // One opened secret would keep all that follows in this leg out of memory and the other legs.
     if (withheld || personaId !== persona.id || personaHash !== persona.hashes.package)
       return false;
     const { desired } = ledger.sessionSettings(sessionId);
-    if (frozen(desired, persona, brainSelection) !== wanted) return false;
+    if (frozen(desired, persona) !== wanted) return false;
+    if (followsSettings && !ledger.isCallersThread(sessionId)) return true;
     const thread = ledger.operatorBinding(sessionId);
-    return !thread || (thread.providerId === brain.instanceId && thread.modelId === brain.model);
+    return (
+      isChosen(brainSelection(desired)) &&
+      (!thread || isChosen({ instanceId: thread.providerId, model: thread.modelId }))
+    );
   };
   const fitting = legs.find(fits);
   if (fitting) return resume(fitting);

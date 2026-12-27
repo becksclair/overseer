@@ -6,10 +6,12 @@ import { BRAIN_PROVIDER, BrainOperatorManager, FIREWORKS_PROVIDER } from "@overs
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
+import { withBrainChoice } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import {
   connect,
   daemonParts,
+  enrollPhone,
   onCleanup,
   outcomes,
   RecordingT3,
@@ -23,6 +25,9 @@ import {
 } from "./session-plan-store.ts";
 
 const CHAT = "chat";
+/** What the owner has on their enrolled phone. */
+const POCKET = "pocket";
+const PHONE = "phone";
 const DEEPSEEK = { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL } as const;
 const TERRA = { provider: BRAIN_PROVIDER, model: DEFAULT_BRAIN_MODEL };
 
@@ -30,7 +35,9 @@ useBrainDaemon();
 
 /** Both providers, and a daemon on one ledger that can start again with another configured model. */
 async function twoProviders() {
-  const parts = await daemonParts(() => ({ kind: "admin" }));
+  const parts = await daemonParts((request) =>
+    request.headers.get("x-client-id") ? { kind: "device", deviceId: PHONE } : { kind: "admin" },
+  );
   const { directory, fixture: chatGpt } = parts;
   const fireworksKeyFile = join(directory, "fireworks.key");
   writeFileSync(fireworksKeyFile, "fw_synthetic\n", { mode: 0o600 });
@@ -39,6 +46,7 @@ async function twoProviders() {
   onCleanup(() => fireworks.stop());
   const ledger = parts.openLedger("brain");
   onCleanup(() => ledger.close());
+  enrollPhone(ledger, PHONE);
 
   const start = async (foreground?: typeof DEEPSEEK) => {
     const manager = new BrainOperatorManager({
@@ -70,17 +78,39 @@ async function twoProviders() {
       close: () => runtime.close(),
       async ask(text: string, sessionId = CHAT) {
         const isNew = !ledger.conversation.has(sessionId);
-        const owner = await connect(runtime.port!, sessionId, {
-          type: isNew ? "start" : "resume",
-          owner: "desktop",
-        });
+        const source = sessionId === POCKET ? "android" : "desktop";
+        const owner = await connect(
+          runtime.port!,
+          sessionId,
+          { type: isNew ? "start" : "resume", owner: source },
+          sessionId === POCKET ? `android:${PHONE}` : undefined,
+        );
         const asked = task(sessionId, owner.epoch, crypto.randomUUID(), text);
-        owner.send(asked);
+        owner.send({ ...asked, source });
         const outcome = await until(() =>
           outcomes(ledger, sessionId).find(({ taskId }) => taskId === asked.taskId),
         );
         owner.close();
         return outcome;
+      },
+      /** The session that the owner's phone goes on with. */
+      async goesOnWith() {
+        const page = await fetch(`http://127.0.0.1:${runtime.port}/v1/conversation`, {
+          headers: { "x-client-id": `android:${PHONE}` },
+        });
+        return ((await page.json()) as { leg: { sessionId: string } }).leg.sessionId;
+      },
+      /** The owner picks Terra in Settings, with the effort that they want of it. */
+      pickTerra() {
+        const { revision, settings } = ledger.defaultSettings();
+        const operator = {
+          ...settings.operator,
+          options: [{ id: "reasoningEffort", value: "high" }],
+        };
+        ledger.updateDefaultSettings(revision, {
+          ...settings,
+          operator: withBrainChoice(operator, TERRA.model, undefined),
+        });
       },
       moveToTerra: () =>
         fetch(`http://127.0.0.1:${runtime.port}/v1/sessions/${CHAT}/operator-model`, {
@@ -89,8 +119,17 @@ async function twoProviders() {
         }),
     };
   };
-  return { chatGpt, fireworks, start };
+  return { ledger, chatGpt, fireworks, start };
 }
+
+/** She writes down what is open. */
+const PLANS = {
+  toolCall: SESSION_PLAN_UPDATE_TOOL_NAME,
+  toolArguments: JSON.stringify({
+    expectedRevision: 0,
+    ops: [{ op: "add", text: "Write to Ottilie" }],
+  }),
+};
 
 /** What the chat gives as the reason for work that its provider refused. */
 const REFUSED = {
@@ -105,14 +144,7 @@ test.each([
   "with %s as the Brain, a refused DeepSeek thread goes on with Terra without asking Fireworks",
   async (_configured, foreground) => {
     const { chatGpt, fireworks, start } = await twoProviders();
-    const plans = {
-      toolCall: SESSION_PLAN_UPDATE_TOOL_NAME,
-      toolArguments: JSON.stringify({
-        expectedRevision: 0,
-        ops: [{ op: "add", text: "Write to Ottilie" }],
-      }),
-    };
-    fireworks.inspect((messages) => fireworks.end(messages.at(-1)?.role === "user" ? plans : {}));
+    fireworks.inspect((messages) => fireworks.end(messages.at(-1)?.role === "user" ? PLANS : {}));
     const before = await start(DEEPSEEK);
     const told = `Ottilie is my aunt. ${"She grows ferns. ".repeat(100)}`;
     expect(await before.ask(told)).toMatchObject({ type: "TaskCompleted" });
@@ -138,6 +170,42 @@ test.each([
     expect(fireworks.requests).toHaveLength(refused);
   },
 );
+
+test("the refused thread on the phone goes on with Terra once the owner has picked it", async () => {
+  const { ledger, chatGpt, fireworks, start } = await twoProviders();
+  fireworks.inspect((messages) => fireworks.end(messages.at(-1)?.role === "user" ? PLANS : {}));
+  const daemon = await start(DEEPSEEK);
+  const ask = (text: string) => daemon.ask(text, POCKET);
+  expect(await ask("Ottilie is my aunt.")).toMatchObject({ type: "TaskCompleted" });
+  fireworks.inspect(() => new Response("Suspended", { status: 412 }));
+  expect(await ask("Write to her")).toMatchObject(REFUSED);
+  const refused = fireworks.requests.length;
+
+  daemon.pickTerra();
+  chatGpt.callToolFor("What is still open?", SESSION_PLAN_READ_TOOL_NAME, {});
+  expect(await ask("What is still open?")).toMatchObject({ type: "TaskCompleted" });
+  const [asked, answered] = chatGpt.requests.slice(-2);
+  expect(asked).toMatchObject({ model: TERRA.model, reasoningEffort: "high" });
+  expect(ledger.operatorBinding(POCKET)?.variant).toContain("high");
+  expect(asked!.dialogue.join("\n")).toContain("Ottilie is my aunt");
+  expect(answered!.toolOutputs.at(-1)).toContain("Write to Ottilie");
+  expect(fireworks.requests).toHaveLength(refused);
+});
+
+test("another default alone leaves the thread on the phone, and begins a new session there", async () => {
+  const { ledger, fireworks, start } = await twoProviders();
+  const before = await start(DEEPSEEK);
+  expect(await before.ask("Ottilie is my aunt.", POCKET)).toMatchObject({ type: "TaskCompleted" });
+  expect(await before.goesOnWith()).toBe(POCKET);
+  await before.close();
+
+  const daemon = await start();
+  expect(await daemon.goesOnWith()).not.toBe(POCKET);
+  const asked = fireworks.requests.length;
+  expect(await daemon.ask("Hello", POCKET)).toMatchObject({ type: "TaskCompleted" });
+  expect(ledger.operatorBinding(POCKET)?.modelId).toBe(DEEPSEEK.model);
+  expect(fireworks.requests.length).toBeGreaterThan(asked);
+});
 
 test("with ChatGPT as the Brain a new chat runs on it", async () => {
   const { chatGpt, fireworks, start } = await twoProviders();

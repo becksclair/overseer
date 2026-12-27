@@ -3544,6 +3544,14 @@ export class Ledger {
     });
   }
 
+  /** Why the thread of a session has to keep its model for now. */
+  whatHoldsModel(sessionId: string, threadGeneration: number): string | undefined {
+    return (
+      this.sessionLifecycleBlockerInside(sessionId) ??
+      whatHoldsThread(this.database, sessionId, threadGeneration)
+    );
+  }
+
   /**
    * Goes on with another model in a new thread, which begins with the history of the present one and
    * takes over what it has open. A stop leaves either the old one or all of the new one.
@@ -3558,8 +3566,8 @@ export class Ledger {
     bindingOf: (generation: OperatorGeneration) => OperatorBinding,
   ): OperatorGeneration {
     return this.transaction(() => {
-      this.assertSessionLifecycleIdleInside(sessionId, "Changing the model");
-      const held = whatHoldsThread(this.database, sessionId, from);
+      this.assertSessionNotFrozenInside(sessionId);
+      const held = this.whatHoldsModel(sessionId, from);
       if (held) throw new Error(`Changing the model is blocked ${held}`);
       const old = this.database
         .query<
