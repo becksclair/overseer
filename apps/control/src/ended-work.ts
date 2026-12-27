@@ -5,6 +5,7 @@ import { EVENT_TASK, tableExists } from "./main-conversation.ts";
 import { CONTROL_PROMPTS_BY_LOCALE } from "./prompts/index.ts";
 import { END_REASON, STOPPED } from "./said-elsewhere.ts";
 import { TITLE_ONLY, untitledTasks } from "./source-labels.ts";
+import { type SaveOutdated, savesOutdated } from "./standing-instructions.ts";
 
 /** Why work ended as cancelled although its owner did not cancel it. */
 export const STOPPED_BY_ITSELF =
@@ -56,7 +57,7 @@ export const RUNS_NOW = `s.status = 'running' AND r.seq =
   (SELECT MAX(seq) FROM brain_worker_runs WHERE agent_id = r.agent_id)`;
 
 /** What ended, and how, in the words of a locale. The end has the reason too, if it can be told. */
-export type EndedWork = { title: string; end: string };
+export type EndedWork = { title: string; end: string; isRule?: true };
 export type RecappedCall = { sessionId: string; episodeId: string; endedAt: string };
 
 /** The call that a pointer has the recap of. */
@@ -70,15 +71,85 @@ export const recappedCall = ({
     ? { sessionId: parentSessionId, episodeId: refId, endedAt: completedAt }
     : undefined;
 
+/** What became of rules after the call that they were saved on, which is named before it. */
+const RULES_SINCE: Record<
+  VoiceLocale,
+  Record<"saved" | SaveOutdated["became"], (count: number) => string>
+> = {
+  en: {
+    saved: (count) =>
+      count === 1
+        ? "1 standing rule that was saved on it"
+        : `${count} standing rules that were saved on it`,
+    removed: (count) => `removed, no longer ${count === 1 ? "holds" : "hold"}`,
+    changed: (count) =>
+      `changed, the current list has ${count === 1 ? "it as it stands" : "them as they stand"} now`,
+  },
+  "es-ES": {
+    saved: (count) =>
+      count === 1
+        ? "1 instrucción permanente que se guardó en ella"
+        : `${count} instrucciones permanentes que se guardaron en ella`,
+    removed: (count) =>
+      count === 1 ? "quitada, ya no está vigente" : "quitadas, ya no están vigentes",
+    changed: (count) =>
+      count === 1
+        ? "cambiada, la lista actual la recoge tal como está ahora"
+        : "cambiadas, la lista actual las recoge tal como están ahora",
+  },
+};
+
 /**
- * Which work of a call ended after it, oldest first, and how. Nobody writes a recap again for that,
- * so it can still call the work open. A task that has no title in the recap has none here. The workers
- * of a task can go on after it, and then not everything that it was for is done.
+ * How many of the rules saved on a call were removed or changed after it. Its recap can still quote
+ * them, and it reads as if they held. It is never said which.
  */
-export function endedSince(
+function rulesSince(
   database: Database,
   { sessionId, episodeId, endedAt }: RecappedCall,
+  locale: VoiceLocale,
+): EndedWork[] {
+  for (const table of ["standing_instruction_words", "call_episode_summaries"])
+    if (!tableExists(database, table)) return [];
+  // The last words of a call can be recorded after it.
+  const said = database.query<unknown, [string, string, number]>(`
+    SELECT 1 FROM call_episode_summaries call JOIN session_events e
+      ON e.session_id = call.voice_session_id AND e.sequence = ?3
+    WHERE call.voice_session_id = ?1 AND call.episode_id = ?2
+      AND (e.created_at BETWEEN call.started_at AND call.ended_at
+        OR e.event_id GLOB 'voice:' || call.provider_session_id || ':*')
+  `);
+  const saves = savesOutdated(
+    database,
+    (word) => word.sessionId === sessionId && !!said.get(sessionId, episodeId, word.sequence),
+  ).filter(({ at }) => at > endedAt);
+  const words = RULES_SINCE[locale];
+  return (["changed", "removed"] as const).flatMap((became) => {
+    const { size } = new Set(
+      saves.filter((save) => save.became === became).map(({ ruleId }) => ruleId),
+    );
+    return size > 0 ? { title: words.saved(size), end: words[became](size), isRule: true } : [];
+  });
+}
+
+/**
+ * Which work of a call ended after it, oldest first, and how, and then what became of its rules.
+ * Nobody writes a recap again for that, so it can still call the work open. A task that has no title
+ * in the recap has none here. The workers of a task can go on after it, and then not everything that
+ * it was for is done.
+ */
+export const endedSince = (
+  database: Database,
+  call: RecappedCall,
   locale: VoiceLocale = "en",
+): EndedWork[] => [
+  ...workEndedSince(database, call, locale),
+  ...rulesSince(database, call, locale),
+];
+
+function workEndedSince(
+  database: Database,
+  { sessionId, episodeId, endedAt }: RecappedCall,
+  locale: VoiceLocale,
 ): EndedWork[] {
   if (!tableExists(database, "work_sources")) return [];
   const hasRunning = tableExists(database, "brain_worker_runs")

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import {
   CallEpisodeStore,
   endedSentence,
@@ -257,4 +257,92 @@ test("a short list names the last three, and an opened recap all of them", async
 
   const opened = JSON.stringify(await pointerTools(ledger, MAC).peek(pointer.pointerId));
   for (const name of names) expect(opened).toContain(`${name} (completed)`);
+});
+
+const store = () => ledger.standingInstructions;
+const says = (text: string, eventId: string = crypto.randomUUID()) =>
+  append(ledger, MAC, {
+    type: "UserTurnFinal",
+    payload: { turnId: text, text },
+    source: "openai",
+    eventId,
+  }).eventId;
+/** She saves a rule from these words. */
+const saves = (text: string, ...words: string[]) =>
+  store()
+    .change(
+      { action: "add", text },
+      "assistant",
+      undefined,
+      words.map((eventId) => ({ sessionId: MAC, eventId })),
+    )
+    .instructions.find((rule) => rule.text === text)!;
+const byHand = (change: Parameters<ReturnType<typeof store>["change"]>[0]) =>
+  store().change(change, "owner");
+
+describe("rules that were saved on a call", () => {
+  test.each([
+    [
+      "en",
+      " Ended after that call: 1 standing rule that was saved on it (changed, the current list has it as it stands now); 2 standing rules that were saved on it (removed, no longer hold).",
+    ],
+    [
+      "es-ES",
+      " Terminado después de esa llamada: 1 instrucción permanente que se guardó en ella (cambiada, la lista actual la recoge tal como está ahora); 2 instrucciones permanentes que se guardaron en ella (quitadas, ya no están vigentes).",
+    ],
+  ] as const)("and removed or changed after it are told with its recap, in %s", (locale, told) => {
+    const order = says("Three things from now on.");
+    const [boathouse, slices, matte] = ["Boathouse.", "Slices.", "Matte."].map((text) =>
+      saves(text, order),
+    );
+    const { episode } = recap([], []);
+    minutes(5);
+    // Said after the call, so its recap does not have it.
+    const later = saves("Later.", says("And one more thing."));
+    expect(since(episode)).toEqual([]);
+
+    byHand({ ...boathouse!, action: "delete" });
+    // At their words, and not in Settings.
+    store().change({ ...slices!, action: "delete" }, "assistant", undefined, [
+      { sessionId: MAC, eventId: says("Forget the slices.") },
+    ]);
+    byHand({ ...matte!, action: "update", text: "Glossy." });
+    byHand({ ...later, action: "delete" });
+    const sentence = endedSentence(since(episode, locale), locale);
+    expect(sentence).toBe(told);
+    expect(sentence).not.toMatch(/boathouse|slices|matte|glossy/iu);
+  });
+
+  test("in words that were recorded just after it are among them", () => {
+    const { episode } = recap([], []);
+    minutes(1);
+    const rule = saves("Boathouse.", says("Sign with the boathouse.", "voice:past:user:900"));
+    minutes(1);
+    byHand({ ...rule, action: "delete" });
+    expect(endedSentence(since(episode))).toBe(
+      " Ended after that call: 1 standing rule that was saved on it (removed, no longer holds).",
+    );
+  });
+
+  test("and removed while it was still up are left to its recap", () => {
+    byHand({ ...saves("Boathouse.", says("Sign with the boathouse.")), action: "delete" });
+    minutes(5);
+    expect(since(recap([], []).episode)).toEqual([]);
+  });
+
+  test("are no part of what was open when it ended", async () => {
+    const rule = saves("Boathouse.", says("Sign with the boathouse."));
+    accept("kayak", "Book the kayak");
+    const { episode, pointer } = recap(["Book the kayak (accepted)"], ["kayak"]);
+    minutes(5);
+    byHand({ ...rule, action: "delete" });
+    const { greetingHint, instructionsBlock } = await new LiveContextBriefingBuilder({
+      listRecentEpisodes: () => [episode],
+      recapPointer: () => pointer,
+      endedSince: () => since(episode),
+    }).prepareOwnerBriefing({ sessionId: MAC });
+    expect(greetingHint).toContain("Unfinished thread from then: Book the kayak (accepted).");
+    expect(greetingHint).not.toContain("standing rule");
+    expect(instructionsBlock).toContain("1 standing rule that was saved on it (removed,");
+  });
 });

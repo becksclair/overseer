@@ -1951,7 +1951,7 @@ export class ContextPointerStore {
     const call = recappedCall(pointer);
     const ended = call ? endedSince(this.#database, call, locale) : [];
     return isUntrustedPointerTrust(pointer.trust)
-      ? ended.map(({ title, end }) => ({ title: scrubPointerText(title), end }))
+      ? ended.map((work) => Object.assign(work, { title: scrubPointerText(work.title) }))
       : ended;
   }
 
