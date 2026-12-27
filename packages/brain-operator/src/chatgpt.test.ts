@@ -327,6 +327,7 @@ test.each<[string, object, [string, true | undefined]]>([
   ["a used-up plan", { code: "insufficient_quota" }, [chatGptUsedUp, true]],
   // Nobody asked again yet, so the task may.
   ["an overload", { code: "slow_down" }, [chatGptBusy, undefined]],
+  ["a full context", { code: "context_length_exceeded" }, [BRAIN_FAILURES.tooLong, true]],
   ["another error", { code: "invalid_prompt" }, [BRAIN_FAILURES.provider, undefined]],
 ])("%s in an answer that began ends it, and nothing is sent again", async (_, error, end) => {
   const { requests, baseUrl } = answering(failing(error));
@@ -392,7 +393,7 @@ test("a stop ends the wait itself, however long that is", async () => {
 });
 
 test("another error in the stream reaches Pi whole", async () => {
-  const text = event(failing({ code: "context_length_exceeded" }));
+  const text = event(failing({ code: "invalid_prompt" }));
   const base = (async () => new Response(text)) as unknown as typeof fetch;
   expect(await (await chatGptFetch(base)("http://127.0.0.1")).text()).toBe(text);
 });
@@ -531,6 +532,74 @@ test("a plan that is used up in Claude's place ends the task, and both reasons a
   expect(other).toMatchObject({ kind: "failed", message: claudeKey });
   expect(other).not.toHaveProperty("also");
   expect(other).not.toHaveProperty("isFinal");
+});
+
+/** The wording names no limit, so only the code can tell. */
+const TOO_LONG: Refusal = { error: { code: "context_length_exceeded", message: "Not this time." } };
+const asked = ({ requests }: ReturnType<typeof startCodexSseFixture>) =>
+  requests.map(({ lastUserText }) => (isSummary(lastUserText) ? "summary" : lastUserText));
+
+test.each<[string, Refusal]>([
+  ["in the stream", TOO_LONG],
+  ["as HTTP 400", { ...TOO_LONG, status: 400 }],
+])("a chat that is too long, told %s, is condensed and sent once more", async (_, refusal) => {
+  const { codex, operator, refused } = await setup();
+  await send(operator, "before");
+  codex.refuseNext(refusal);
+  const seen = await send(operator, "after");
+  expect(ending(seen)).toEqual(["completed"]);
+  expect(replies(seen)).toEqual(["Echo: after"]);
+  expect(asked(codex)).toEqual(["before", "after", "summary", "after"]);
+  expect(refused()).toMatchObject([{ errorCode: "context_length_exceeded" }]);
+});
+
+test.each<[string, Refusal, [string, true | undefined]]>([
+  ["its code", TOO_LONG, [BRAIN_FAILURES.tooLong, true]],
+  [
+    "its wording",
+    { error: { code: "invalid_prompt", message: "context_length_exceeded" } },
+    [BRAIN_FAILURES.provider, undefined],
+  ],
+])("a first request that is too long by %s, with nothing to condense", async (_, refusal, end) => {
+  const { codex, operator } = await setup();
+  codex.refuseNext({ ...refusal, status: 400 });
+  expect(ending(await send(operator, "hello"))).toEqual(end);
+  expect(codex.requests).toHaveLength(1);
+});
+
+test("a condensed chat that is still too long ends the task, and the next request can go on", async () => {
+  const { codex, operator } = await setup();
+  await send(operator, "before");
+  codex.answer((text) => {
+    if (!isSummary(text)) return undefined;
+    codex.refuseNext(TOO_LONG);
+    return "They talked.";
+  });
+  codex.refuseNext(TOO_LONG);
+  expect(ending(await send(operator, "after"))).toEqual([BRAIN_FAILURES.tooLong, true]);
+  expect(asked(codex)).toEqual(["before", "after", "summary", "after"]);
+  expect(replies(await send(operator, "next"))).toEqual(["Echo: next"]);
+});
+
+test("a step that is too long is condensed in the middle of the work, and none is repeated", async () => {
+  const { codex, operator } = await setup();
+  await send(operator, "before");
+  let runs = 0;
+  const tools = watering(() => {
+    runs++;
+    codex.refuseNext(TOO_LONG);
+  });
+  expect(ending(await send(operator, "call:water_plants {}", tools))).toEqual(["completed"]);
+  expect(asked(codex)).toContain("summary");
+  expect(runs).toBe(1);
+});
+
+test("ChatGPT in Claude's place gets the chat condensed too", async () => {
+  const { claude, codex, operator } = await setupClaude();
+  await send(operator, "before");
+  claude.fail(...BAD_KEY);
+  codex.refuseNext(TOO_LONG);
+  expect(replies(await send(operator, "after"))).toEqual(["Echo: after"]);
 });
 
 test("a used-up plan ends the summary of a long chat, and the request that waits for it", async () => {

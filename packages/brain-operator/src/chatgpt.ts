@@ -28,6 +28,7 @@ const USED_UP = new Set<unknown>([
   "spend_limit_reached",
 ]);
 const LIMITED = new Set<unknown>(["rate_limit_exceeded", "usage_limit_reached"]);
+const TOO_LONG = "context_length_exceeded";
 const OVERLOADED = new Set<unknown>(["overloaded_error", "server_is_overloaded", "slow_down"]);
 const UNAVAILABLE = new Set([502, 503, 504]);
 
@@ -50,7 +51,7 @@ const inMs = (seconds: unknown) => (typeof seconds === "number" ? seconds * 1000
 
 /**
  * What a refusal means, wherever it arrives: a short one, or one that lasts, and until when. Nothing
- * for an error that no waiting and no plan explains.
+ * for an error that no waiting, no plan and no size explains.
  */
 function refusalOf(
   response: Response,
@@ -60,6 +61,7 @@ function refusalOf(
   const { status, headers } = response;
   const names = [error.type, error.code];
   const has = (known: Set<unknown>) => names.some((name) => known.has(name));
+  if (names.includes(TOO_LONG)) return { reason: TOO_LONG, isShort: false };
   if (names.includes("usage_not_included"))
     return { reason: CHATGPT_FAILURES.chatGptNotIncluded, isShort: false };
 
@@ -113,14 +115,22 @@ export function chatGptFailure(error: unknown): ChatGptFailure | undefined {
 export const bothRefused = (claude: string | undefined, failure: ChatGptFailure) =>
   errorText({ ...failure, ...(claude && { claude }) });
 
+/**
+ * The error text of a request that is too long for the model. `isContextOverflowError` knows the
+ * code in it, so the chat is condensed.
+ */
+export const CHATGPT_TOO_LONG = `${TOO_LONG} ${MARK}`;
+
 const refused = ({ reason, isShort, until }: Refusal, hasBegun = false) =>
   new Error(
-    errorText({
-      message: reason,
-      ...(until && { until }),
-      // Nobody asked again yet if the answer had begun.
-      isFinal: !(hasBegun && isShort && !until),
-    }),
+    reason === TOO_LONG
+      ? CHATGPT_TOO_LONG
+      : errorText({
+          message: reason,
+          ...(until && { until }),
+          // Nobody asked again yet if the answer had begun.
+          isFinal: !(hasBegun && isShort && !until),
+        }),
   );
 
 /** What the log has of a value that is not of the kind expected there: only that it was there. */
@@ -247,7 +257,7 @@ async function beginning(
 /**
  * `base`, sending a request again that ChatGPT refused for a moment, before any answer began. A
  * request that stays refused, or is refused after its answer began, fails with one of
- * `CHATGPT_FAILURES`. Every other response passes as it came. `onRefusal` is told of each refusal, without its words, the account or the request.
+ * `CHATGPT_FAILURES` or as `CHATGPT_TOO_LONG`. Every other response passes as it came. `onRefusal` is told of each refusal, without its words, the account or the request.
  */
 export function chatGptFetch(
   base: typeof fetch | undefined,

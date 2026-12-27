@@ -140,6 +140,23 @@ test("a refusal that lasts ends the work plainly, and nothing in it is done twic
   expect(daemon.fixture.requests).toHaveLength(6);
 });
 
+test("a chat that stays too long is told so, without a second attempt", async () => {
+  await using daemon = await setup();
+  // There is nothing to condense before the first request, so it is sent once.
+  daemon.fixture.refuseNext({ error: { code: "context_length_exceeded" } });
+  daemon.ask("hello");
+  await until(() => daemon.ended().length);
+  expect(daemon.ended()).toMatchObject([
+    {
+      type: "TaskFailed",
+      payload: {
+        message: "There was more to read than the model can take at once, so this was not finished",
+      },
+    },
+  ]);
+  expect(daemon.fixture.requests).toHaveLength(1);
+});
+
 test("a plan that is used up in the middle of an answer is told, without a second attempt", async () => {
   await using daemon = await setup();
   daemon.fixture.refuseNext({ hasBegun: true, error: { code: "insufficient_quota" } });

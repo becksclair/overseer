@@ -148,7 +148,13 @@ import {
   retryAfterSeconds,
   waitForClaude,
 } from "./anthropic-foreground.ts";
-import { bothRefused, CHATGPT_FAILURES, chatGptFailure, chatGptFetch } from "./chatgpt.ts";
+import {
+  bothRefused,
+  CHATGPT_FAILURES,
+  CHATGPT_TOO_LONG,
+  chatGptFailure,
+  chatGptFetch,
+} from "./chatgpt.ts";
 import { EXCLUDE_CAPTURE, resultDetails, resultSources } from "./source-labels.ts";
 export {
   claudeBrainCatalog,
@@ -3132,6 +3138,7 @@ class BrainOperator implements OperatorContract {
             this.#isRefused = true;
             this.#backgroundCompactionAbort?.abort();
           }
+          const isTooLong = last.errorMessage === CHATGPT_TOO_LONG;
           const tryAgainInSeconds =
             claude && (this.#tryAgainInSeconds ?? this.#takeover?.tryAgainInSeconds);
           this.#terminal = {
@@ -3140,7 +3147,9 @@ class BrainOperator implements OperatorContract {
             message:
               this.#attachments && last.errorMessage === ATTACHMENT_OVERFLOW
                 ? ATTACHMENT_OVERFLOW
-                : (claude ?? chatGpt?.message ?? BRAIN_FAILURES.provider),
+                : isTooLong
+                  ? BRAIN_FAILURES.tooLong
+                  : (claude ?? chatGpt?.message ?? BRAIN_FAILURES.provider),
             ...(tryAgainInSeconds && { tryAgainInSeconds }),
             ...(chatGpt &&
               (claude
@@ -3151,7 +3160,7 @@ class BrainOperator implements OperatorContract {
                     },
                   }
                 : chatGpt.until && { until: chatGpt.until })),
-            ...(chatGpt?.isFinal && { isFinal: true }),
+            ...((isTooLong || chatGpt?.isFinal) && { isFinal: true }),
           };
         } else if (!this.#hasReply) {
           this.#terminal = {
@@ -5206,6 +5215,7 @@ export const BRAIN_FAILURES = {
   provider: "The brain's provider returned an error",
   run: "The brain run failed",
   turns: "turn_limit: maximum turns reached",
+  tooLong: "The request was too long for the model",
   noReply: "The brain finished without a reply",
   interrupted: "The brain run was interrupted before it answered",
   ...CLAUDE_FAILURES,
