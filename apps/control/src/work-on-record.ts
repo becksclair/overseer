@@ -213,7 +213,10 @@ const BECAME: Readonly<Record<string, string>> = {
   indeterminate: MAYBE,
 };
 
-/** The operator's own tool calls in a request, and how each one ended. */
+/**
+ * The operator's own tool calls in a request, and how each one ended. Undefined if its thread has no
+ * record of the request.
+ */
 function ownCalls(database: Database, sessionId: string, taskId: string) {
   const request = database
     .query<{ generation: number; first: number; end: number | null }, [string, string]>(`
@@ -230,7 +233,7 @@ function ownCalls(database: Database, sessionId: string, taskId: string) {
       ORDER BY first.thread_generation DESC, first.sequence LIMIT 1
     `)
     .get(sessionId, taskId);
-  if (!request) return [];
+  if (!request) return;
   const { generation, first, end } = request;
   const calls = new Map<string, { name: string; ended?: "done" | "failed" }>();
   for (const { payload } of database
@@ -259,13 +262,8 @@ function ownCalls(database: Database, sessionId: string, taskId: string) {
 
 const HOW_ENDED = { done: "ended", failed: "ended with an error" };
 
-/**
- * Calls that change nothing that a second run of the request would do twice: they only look, they
- * set what is already so, or a card asks the owner first and is counted as a card. What a worker does
- * is on its own record. Any tool that is not here may have acted.
- */
-const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
-  // They look.
+/** Calls that only look something up. */
+const LOOKS = [
   "calendar_list_upcoming",
   "coding_status",
   "contacts_find_name",
@@ -306,6 +304,15 @@ const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
   "search_pointers",
   "session_plan_read",
   "tool_search",
+];
+
+/**
+ * Calls that change nothing that a second run of the request would do twice: they only look, they
+ * set what is already so, or a card asks the owner first and is counted as a card. What a worker does
+ * is on its own record. Any tool that is not here may have acted.
+ */
+const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
+  ...LOOKS,
   // Workers.
   "close_agent",
   "list_agents",
@@ -371,7 +378,7 @@ export function mayHaveActed(database: Database, sessionId: string, taskId: stri
     ...cardsOfOverseer(database, sessionId, taskId),
     ...ownCardsOf(database, sessionId, taskId),
   ];
-  const calls = ownCalls(database, sessionId, taskId);
+  const calls = ownCalls(database, sessionId, taskId) ?? [];
   return (
     wentToT3(database, sessionId, taskId) ||
     // A call is written down only once it has answered.
@@ -388,6 +395,20 @@ export function mayHaveActed(database: Database, sessionId: string, taskId: stri
     )
   );
 }
+
+/**
+ * Whether it is certain that nothing came of a request: its thread has it on record with no call but
+ * those that look something up, and it brought no reply.
+ */
+export const isUntouched = (database: Database, sessionId: string, taskId: string): boolean =>
+  !mayHaveActed(database, sessionId, taskId) &&
+  ownCalls(database, sessionId, taskId)?.every(({ name }) => LOOKS.includes(name)) === true &&
+  database
+    .query(`
+      SELECT 1 FROM session_events e INDEXED BY session_events_task_projection
+      WHERE e.session_id = ? AND e.event_type = 'AssistantTurnFinal' AND ${EVENT_TASK("e")} = ?
+    `)
+    .get(sessionId, taskId) === null;
 
 function countSame(calls: readonly string[]): string {
   const times = new Map<string, number>();
@@ -440,7 +461,7 @@ export function workOnRecord(
     ownerCardBrief(isWaitingNamed ? card : { ...card, to: undefined }, clock),
   );
   const own = isElsewhere
-    ? ownCalls(database, sessionId, taskId).map(
+    ? (ownCalls(database, sessionId, taskId) ?? []).map(
         ({ name, ended }) => `${name} (${ended ? HOW_ENDED[ended] : "was cut off"})`,
       )
     : [];

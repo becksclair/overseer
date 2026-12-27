@@ -169,6 +169,38 @@ describe("a wish that should stay, heard on a call", () => {
     expect(voice.given.at(-2)).toBe(keptForWishBrief(0));
   });
 
+  test.each([
+    ["at once", [], true, true],
+    ["at once, and nobody heard a wish in it", [], false, true],
+    ["after it had only looked at the rules", [LISTS], true, true],
+    ["after it had saved it", [LISTS, "changes"], true, false],
+    ["after it had given a part", [{ says: "The Marlin is back.", call: LISTS }], true, false],
+  ] as const)(
+    "whose work fails is told to her as what it was, %s",
+    async (_, before, isLasting, isUntouched) => {
+      const { hands, follow, voice, ledger, changes } = await onCall();
+      const steps = before.map((step) => (step === "changes" ? changes : step));
+      // A request that fails gets one more try.
+      follow([...steps, "fails", "fails"] as Step[]);
+      await hands("delegate_to_operator", WORDS, isLasting);
+      await until(() => outcomes(ledger, "mac").length === 1);
+      const failure = () =>
+        voice.outputs.find(({ output }) => (output as { status: string }).status === "failed");
+      await until(() => failure() !== undefined);
+      const { request, output } = failure()!;
+      expect(request).toBe(WORDS);
+      expect(output).toMatchObject({ message: expect.stringContaining("AI service") });
+      expect({ isUntouched: false, isLasting: false, ...(output as object) }).toMatchObject({
+        isUntouched,
+        isLasting,
+      });
+      // What had been saved by then is not told as unsaved.
+      expect(voice.given.slice(-1)).toEqual(
+        isUntouched ? [] : [keptForWishBrief(before.length - 1)],
+      );
+    },
+  );
+
   test("is not what other work is", async () => {
     const { asks, voice } = await onCall();
     expect(await asks("Order the Marlin today.", [SAYS_SO], false)).not.toContain(HEARD_LASTING);
