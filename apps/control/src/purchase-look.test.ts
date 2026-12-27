@@ -470,11 +470,9 @@ function whenPassing() {
 describe("a later look", () => {
   test("goes on after her answer, reads the list again, and its result reaches the owner", async () => {
     const isAnswered = Promise.withResolvers<void>();
-    const hasRead = Promise.withResolvers<void>();
     const seen: string[] = [];
     const at = await shopping(async ({ opens, waits }) => {
       seen.push(await opens("/orders"));
-      hasRead.resolve();
       await isAnswered.promise;
       seen.push(await waits(), await opens("/orders"));
       return "The order is listed as PT-1001.";
@@ -487,7 +485,7 @@ describe("a later look", () => {
     await until(() => at.items().length === 1, "the answer to reach the inbox");
     expect(at.writing()).toEqual([]);
 
-    await hasRead.promise;
+    await until(() => seen.length === 1, "the first look to read the list");
     at.shop.isListed = true;
     at.work.follow([
       (request) => [
