@@ -210,6 +210,7 @@ import type { FinderScope } from "./finder-files.ts";
 import {
   AcknowledgementFailed,
   HeldByApproval,
+  HeldByWork,
   HIDDEN_QUESTION,
   OPENAI_LIVE_MODEL,
   type LiveGatewayOptions,
@@ -1555,8 +1556,8 @@ function decision(
   const active = slot.task;
   switch (command.type) {
     case "TaskSteer":
-      if (active) throw new Error(`Operator is already handling task ${active.taskId}`);
-      if (!slot.free) throw new Error("Operator is still settling the previous task");
+      if (active) throw new HeldByWork(`Operator is already handling task ${active.taskId}`);
+      if (!slot.free) throw new HeldByWork("Operator is still settling the previous task");
       return [taskAccepted(command)];
     case "TaskCancel":
     case "ApprovalRespond":
@@ -1999,6 +2000,10 @@ function actionFromDurable(action: DurableOperatorAction): OperatorAction {
     commandId: action.commandId,
   };
 }
+
+/** Whether a card in this state went ahead, and nobody was told that it came to nothing. */
+const isUnderWayOrDone = (state: PluginApprovalChange["state"]) =>
+  state === "approved" || state === "done";
 
 /** What was asked for did not happen, or may not have. */
 const NOT_DONE: ReadonlySet<AcknowledgementFailed["status"]> = new Set([
@@ -2678,11 +2683,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const cardsNoted = new Map<
     string,
     {
+      taskId: string;
       state: PluginApprovalChange["state"];
       /** Because of a secret, only the device that asked shows it. */
       isWithheld: boolean;
       /** The call has had a note of the card, and not only one that still waits to go out. */
       isGiven?: true;
+      /** It went without a card, since they had asked for exactly it. */
+      isAsked?: true;
+      /** Word of their tap has reached the call, whatever became of the note since. */
+      isTapGiven?: true;
       /** Whether the owner has heard on the call that the card waits. */
       heard?: readonly HeardState[];
     }
@@ -5199,6 +5209,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ? { status: outcome.status }
           : { ...outcome, request: task.instruction, leftToHer }),
         ...(!isHere && { askedOn: { ...askedOn, isSpoken: !isTyped } }),
+        ...(isAwaitingWordOf(voiceSessionId, connection, task.taskId) && { wasApproved: true }),
       });
     };
     options.openAiRealtime?.noteWatch?.({
@@ -9314,6 +9325,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   const cardNoteKey = (connection: OpenAiConnection, approvalId: string) =>
     `${callIdForUsage(connection)} ${approvalId}`;
+  /** Whether word of their tap on this card has reached a call, not only been left for it. */
+  const knowsOfTap = (voiceSessionId: string, connection: OpenAiConnection, approvalId: string) => {
+    const noted = cardsNoted.get(cardNoteKey(connection, approvalId));
+    if (!noted || noted.isAsked) return false;
+    const reach = options.openAiRealtime?.reachOf?.(voiceSessionId, approvalCardKey(approvalId));
+    if (isUnderWayOrDone(noted.state) && reach?.state === "given") noted.isTapGiven = true;
+    return noted.isTapGiven === true;
+  };
+  /** Whether a call knows that they approved a card of this work, and not yet how that went. */
+  const isAwaitingWordOf = (voiceSessionId: string, connection: OpenAiConnection, task: string) => {
+    const call = cardNoteKey(connection, "");
+    return [...cardsNoted].some(
+      ([key, card]) =>
+        key.startsWith(call) &&
+        card.taskId === task &&
+        isUnderWayOrDone(card.state) &&
+        knowsOfTap(voiceSessionId, connection, key.slice(call.length)),
+    );
+  };
   /**
    * Whether a call has had word of this card. A note that waits, as in Analysis Mode, has told it
    * nothing yet.
@@ -9498,6 +9528,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const noteKey = cardNoteKey(connection, change.approvalId);
       const before = cardsNoted.get(noteKey);
       if (ifMoved && (!before || before.isWithheld === isWithheld)) continue;
+      // Read before the next note takes the place of the one that told of it.
+      const isTapGiven = knowsOfTap(voiceSessionId, connection, change.approvalId);
       const isHere = voiceSessionId === change.sessionId;
       // A newer chat on that device shows the cards of its older ones.
       const isSameDevice =
@@ -9539,9 +9571,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       });
       if (!isNoted) continue;
       cardsNoted.set(noteKey, {
+        taskId: change.taskId,
         state: change.state,
         isWithheld,
         ...(before?.isGiven && { isGiven: true }),
+        ...(change.isAsked && { isAsked: true }),
+        ...(isTapGiven && { isTapGiven }),
         ...(before?.heard && { heard: before.heard }),
       });
       service.cardToldOnCall(change, callIdForUsage(connection));

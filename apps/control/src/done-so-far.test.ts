@@ -789,8 +789,8 @@ describe("a request from another device that ends during a call", () => {
   const ANSWER = "The ferry leaves at nine.";
 
   /** The owner is on a call at the Mac, unless it `starts` later, and has a phone as well. */
-  async function withPhone() {
-    const at = await onCall();
+  async function withPhone(...on: Parameters<typeof onCall>) {
+    const at = await onCall(...on);
     enrollPhone(at.work.ledger, "phone");
     const pocket = await at.work.owner("pocket", "phone", CARDS);
     const { epoch } = pocket.socket;
@@ -843,6 +843,92 @@ describe("a request from another device that ends during a call", () => {
     expect(endings()[0]!.isCurrent!()).toBe(true);
     recordTaskSources(work.ledger.database, "pocket", "task-far", "kept-out");
     expect(endings()[0]!.isCurrent!()).toBe(false);
+  });
+
+  /** As recorded: she was told of the tap, said that it had failed, and then got this. */
+  test.each(["approve", "deny"] as const)(
+    "says that she has not known how it went only if they approved its card (%s)",
+    async (answer) => {
+      const { work, voice, pocket, typesThere, over, endings } = await withPhone();
+      work.follow([MESSAGE, { says: "Nora has it." }]);
+      typesThere();
+      const card = await pocket.card();
+      const isTold = (words: string) => () =>
+        voice.noted.some(
+          ({ key, brief }) => key.startsWith("approval-card:") && brief.includes(words),
+        );
+      await until(isTold("Waiting for an answer"));
+      pocket.approve(card, answer);
+      await over();
+      const isApproved = answer === "approve";
+      expect(isTold("The owner approved")()).toBe(isApproved);
+      const [{ brief }] = endings() as [Voice["noted"][number]];
+      expect(brief).toContain("Nora has it.");
+      expect(brief.includes("until now not how that went")).toBe(isApproved);
+      expect(brief.startsWith("This is only for you to know")).toBe(!isApproved);
+    },
+  );
+
+  /** Notes of cards that say this are only left for the call, as while she speaks. */
+  class Busy extends Voice {
+    constructor(readonly leaves: RegExp) {
+      super();
+    }
+    override noteWatch(input: Voice["noted"][number]) {
+      if (this.leaves.test(input.brief)) this.waiting.add(input.key);
+      else this.waiting.delete(input.key);
+      return super.noteWatch(input);
+    }
+  }
+  test.each([
+    ["neither word of their tap has reached her", /^The owner approved/u, false],
+    ["the first word of it has reached her", /the plugin has answered/u, true],
+  ])("says so only of what she was given: %s", async (_, waits, isKnown) => {
+    const { work, voice, pocket, typesThere, over, endings } = await withPhone(new Busy(waits));
+    work.follow([MESSAGE, { says: "Nora has it." }]);
+    typesThere();
+    pocket.approve(await pocket.card());
+    await over();
+    expect(voice.waiting.size).toBe(1);
+    const [{ brief }] = endings() as [Voice["noted"][number]];
+    expect(brief.includes("until now not how that went")).toBe(isKnown);
+    expect(brief.startsWith("This is only for you to know")).toBe(!isKnown);
+  });
+
+  test("says nothing of a tap if it went without a card", async () => {
+    const { work, voice, typesThere, over, endings } = await withPhone(new Voice(), {
+      judgeAskedMessage: async () => "aligned",
+    });
+    const [name, args] = MESSAGE as [string, object];
+    const messages = [{ to: "+12025550101", text: "The tulips are fine." }];
+    work.follow([[name, { ...args, owner_asked: { messages } }], { says: "Nora has it." }]);
+    typesThere();
+    await over();
+    const cards = voice.noted.filter(({ key }) => key.startsWith("approval-card:"));
+    expect(cards.at(-1)!.brief).toContain("It went without a card");
+    const [{ brief }] = endings() as [Voice["noted"][number]];
+    expect(brief).toStartWith("This is only for you to know");
+    expect(brief).not.toContain("approved");
+  });
+
+  test.each([
+    [
+      "en",
+      `The request "${FERRY}", typed by the owner on their computer, has failed. On this call you were told that they approved its card, and until now not how that went. So whatever you have said of that, you said without knowing. The chat`,
+    ],
+    [
+      "es-ES",
+      "ha fallado. En esta llamada se te dijo que aprobó su tarjeta, y hasta ahora no cómo fue. Así que lo que hayas dicho de eso, lo dijiste sin saberlo. ",
+    ],
+  ] as const)("words that in %s", (locale, words) => {
+    const brief = controlPrompts(locale).endingBrief({
+      askedOn: { kind: "desktop", isSpoken: false },
+      request: FERRY,
+      status: "failed",
+      wasApproved: true,
+    });
+    expect(brief).toContain(words);
+    if (locale === "en") expect(brief).toStartWith(words);
   });
 
   /** It is asked for on a call there, which is over when it ends. */

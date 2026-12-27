@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { CONTROL_CALL_ELSEWHERE, CONTROL_TAKEN_OVER } from "@overseer/protocol";
+import { HeldByWork } from "@overseer/provider-openai";
 import { arrival, roundTrip, until } from "@overseer/test-support";
 import type {
   OperatorAction,
@@ -392,7 +393,7 @@ test("what she asked for as she hung up reaches her phone if it cannot start", a
   await using job = await delegatedJob({ lastWordsWaitMs: 20 });
   await job.hangUp();
   const asked = job.lastWords("Look up the museum's hours");
-  await expect(asked).rejects.toThrow("already handling");
+  await expect(asked).rejects.toBeInstanceOf(HeldByWork);
   expect(job.alerts()).toMatchObject([
     { title: "Look up the museum's hours", job: { status: "failed" }, state: "unread" },
   ]);

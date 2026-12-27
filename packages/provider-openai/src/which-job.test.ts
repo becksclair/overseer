@@ -8,6 +8,7 @@ import { FakeSocket } from "./gateway-fixture.ts";
 import {
   AcknowledgementFailed,
   type FunctionCall,
+  HeldByWork,
   type LiveGatewayOptions,
   OpenAiLiveGateway,
   type OpenWork,
@@ -98,7 +99,11 @@ const TOLD = "none of the jobs: [";
 
 async function call(
   open: OpenWork[],
-  { onFunctionCall, ...options }: Partial<LiveGatewayOptions> = {},
+  {
+    onFunctionCall,
+    language,
+    ...options
+  }: Partial<LiveGatewayOptions> & { language?: "en" | "es-ES" } = {},
 ) {
   const calls: FunctionCall[] = [];
   const dropped: string[] = [];
@@ -174,7 +179,12 @@ async function call(
   await gateway.createCall({
     voiceSessionId: "session",
     sdp: "v=0\r\n",
-    persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
+    persona: {
+      effectiveLiveInstructions: "Be Kate.",
+      assistantName: "Kate",
+      voice: "marin",
+      language,
+    },
   });
   const push = (type: string, data: object) =>
     socket.emit({ type, event_id: crypto.randomUUID(), ...data });
@@ -229,6 +239,37 @@ async function call(
 }
 
 const STOP = "Stop that one, please.";
+
+// Recorded: she was told that "that request" could not be started, took it for the message that was
+// on its way, and said that this had failed.
+test.each([
+  [
+    "en",
+    "I've put the pen down, and I'm tapping send now.",
+    "About her words “I've put the pen down, and I'm tapping send now.”. This was taken for a new request, and nothing was started for it, because other work was still going on. It is not kept and will not be tried later.\n",
+  ],
+  [
+    "es-ES",
+    "He soltado el boli y le doy a enviar.",
+    "Sobre sus palabras «He soltado el boli y le doy a enviar.». Esto se ha tomado por una petición nueva y no se ha iniciado nada para ello, porque aún había otro trabajo en marcha. No queda guardado ni se intentará más tarde.\n",
+  ],
+] as const)(
+  "words that nothing was started for are named, beside the message that is on its way (%s)",
+  async (language, words, note) => {
+    const c = await call([FERRY], {
+      language,
+      onFunctionCall: () => Promise.reject(new HeldByWork("Operator is already handling a task")),
+    });
+    await c.hears(words, { intent: ["delegate", 0.56] }, "item");
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: words }]);
+    const [given, ...more] = c.given("item");
+    expect(more).toEqual([]);
+    expect(given).toStartWith(note);
+    const { states } = openAiPrompts(language).openWork;
+    const running = states({ since: "", when: "", question: "" }).running;
+    expect(given).toMatch(new RegExp(`- "${FERRY.what}".*${running}`, "u"));
+  },
+);
 
 describe("with two at work, a stop", () => {
   test.each([
@@ -926,7 +967,10 @@ describe("beside the work of an earlier call, to which nothing said here is adde
     const c = await cued({ onFunctionCall: () => Promise.reject(new Error("closed")) });
     await c.hears(CACTUS, { intent: ["steer"], chance: 0 }, "item");
     await Bun.sleep(10_000);
-    expect(c.given("item")).toEqual([delegateFailed]);
+    const [note, ...more] = c.given("item");
+    expect(more).toEqual([]);
+    expect(note).toStartWith(`${heldWords(CACTUS)} ${delegateFailed(false)}\n`);
+    expect(note).toContain(FERNS.what!);
   });
 
   test("she asks what is to stop, though it is likely to be that", async () => {

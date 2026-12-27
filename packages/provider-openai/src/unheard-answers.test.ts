@@ -10,6 +10,7 @@ import { budget, FakeSocket } from "./gateway-fixture.ts";
 import {
   type HeardState,
   type LiveGatewayOptions,
+  type TurnIntent,
   type LiveTurn,
   OpenAiLiveGateway,
   openAiPrompts,
@@ -5713,7 +5714,7 @@ describe("that a request came to nothing is open until they have heard it", () =
   test.each([
     ["an addition did not get through", { status: "steer_refused" }, "did not reach"],
     ["nobody knows whether one did", { status: "steer_unconfirmed" }, "could not confirm"],
-    ["the operator is away", { status: "unavailable" }, "could not be started"],
+    ["the operator is away", { status: "unavailable" }, "Nothing has been started for this so far"],
     ["their answer did not get through", { status: "answer_refused" }, "did not get through"],
     ["their answer was to one of two questions", { status: "answer_unclear" }, "still waits for"],
   ])("when %s", async (_what, output, words) => {
@@ -5730,17 +5731,33 @@ describe("that a request came to nothing is open until they have heard it", () =
     expect(c.notes()).toHaveLength(1);
   });
 
-  test("when it could not be started", async () => {
+  const { heldWords, delegateFailed, steerFailed, restStands } = openAiPrompts("en");
+  const ferry = "Find the ferry";
+  test.each<[string, string, string, TurnIntent, Partial<LiveGatewayOptions>]>([
+    [
+      "it could not be started",
+      delegateFailed(false),
+      ferry,
+      "delegate",
+      { openWork: () => [{ what: ferry, state: "running", sources: [] }] },
+    ],
+    ["it did not reach the work", steerFailed, restStands, "steer", { activeTask: () => ferry }],
+  ])("when %s, without how the rest stood then", async (_, came, rest, intent, options) => {
     const c = await call(() => "awaited", {
       classify: async ({ dialogue }) =>
-        dialogue.at(-1)!.text.startsWith("What") ? "delegate" : "none",
+        dialogue.at(-1)!.text.startsWith("What") ? intent : "none",
       onFunctionCall: () => Promise.reject(new Error("offline")),
+      ...options,
     });
     c.owner(0, 900, "What do the tulips cost?");
     await longSilence();
-    expect(c.contents("commentary")).toEqual([expect.stringContaining("could not be started")]);
+    const failure = `${heldWords("What do the tulips cost?")} ${came}`;
+    expect(c.contents("commentary")).toEqual([expect.stringContaining(failure)]);
+    expect(c.contents("commentary")[0]).toContain(rest);
     await passedOver(c);
-    expect(c.notes()).toEqual([expect.stringContaining("could not be started")]);
+    expect(c.notes()).toEqual([expect.stringContaining(failure)]);
+    // By then the ferry may have been found.
+    expect(c.notes()[0]).not.toContain(rest);
   });
 
   test("but not a question that they have answered on a card since", async () => {
