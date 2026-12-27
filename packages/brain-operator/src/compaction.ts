@@ -204,23 +204,61 @@ function assistantUsageTokens(message: MessageLike): number {
   return input + cacheRead + cacheWrite + output;
 }
 
+type ToolLike = { name?: unknown } | null | undefined;
+
+const changesTools = (message: unknown): boolean => {
+  const { role, toolsAdded, toolsRemoved } = asMessage(message) ?? {};
+  return role === "system" && !!(toolsAdded || toolsRemoved);
+};
+
 /**
- * `messages` as far as they are sent: a tool that comes back as it was last declared is sent by its
- * name (`tools-again.ts`).
+ * `messages` with each tool that is only named when they are sent, and not defined again, as its
+ * name. It follows Claude's rule in `tools-again.ts`: the first list has the tool as it is, and
+ * nothing has redefined it since. ChatGPT is sent no more than that.
  */
-function withToolsOnce(messages: readonly unknown[]): readonly unknown[] {
-  const declared = new Map<unknown, string>();
+function asSent(messages: readonly unknown[]): readonly unknown[] {
+  let first: Map<unknown, string> | undefined;
   return messages.map((message) => {
     const msg = asMessage(message);
-    if (msg?.role !== "system" || !Array.isArray(msg.toolsAdded)) return message;
-    const toolsAdded = msg.toolsAdded.map((tool: { name: unknown }) => {
-      const definition = safeJsonStringify(tool);
-      if (declared.get(tool.name) === definition) return tool.name;
-      declared.set(tool.name, definition);
-      return tool;
-    });
+    if (msg?.role !== "system" || !Array.isArray(msg.toolsAdded) || !msg.toolsAdded.length)
+      return message;
+    const tools = msg.toolsAdded.map((tool: ToolLike) => ({
+      tool,
+      name: tool?.name,
+      definition: safeJsonStringify(tool),
+    }));
+    if (!first) {
+      first = new Map(tools.map(({ name, definition }) => [name, definition]));
+      return message;
+    }
+    const toolsAdded: unknown[] = [];
+    for (const { tool, name, definition } of tools) {
+      const isNamed = first.get(name) === definition;
+      if (!isNamed) first.delete(name);
+      toolsAdded.push(isNamed ? name : tool);
+    }
     return { ...msg, toolsAdded };
   });
+}
+
+/** The tools at the end of `messages`, in one message, as they lead what is kept after a cut there. */
+function toolsAfter(messages: readonly unknown[]): MessageLike {
+  const tools = new Map<unknown, ToolLike>();
+  for (const message of messages) {
+    if (!changesTools(message)) continue;
+    const { toolsAdded, toolsRemoved } = message as MessageLike;
+    for (const tool of (toolsRemoved ?? []) as ToolLike[]) tools.delete(tool?.name);
+    for (const tool of (toolsAdded ?? []) as ToolLike[]) tools.set(tool?.name, tool);
+  }
+  return { role: "system", toolsAdded: [...tools.values()] };
+}
+
+/** What the messages from `index` on take once all before them is cut. */
+function keptTokensFrom(messages: readonly unknown[], index: number): number {
+  const lead = toolsAfter(messages.slice(0, index));
+  return asSent([lead, ...messages.slice(index)])
+    .slice(1)
+    .reduce<number>((total, message) => total + estimateMessageTokens(message), 0);
 }
 
 /**
@@ -258,7 +296,7 @@ export function estimateMessagesTokens(messages: readonly unknown[]): number {
 
   // Without any usage, the last index is -1 and all of them are estimated.
   let total = lastUsageTokens;
-  for (const message of withToolsOnce(messages).slice(lastUsageIndex + 1)) {
+  for (const message of asSent(messages).slice(lastUsageIndex + 1)) {
     total += estimateMessageTokens(message);
   }
   return total;
@@ -352,16 +390,21 @@ export function selectCut<T>(
   if (nonSystemCount <= 2) return undefined;
 
   const budget = Math.max(0, keepRecentTokens);
-  const sent = withToolsOnce(messages);
   let keptTokens = 0;
+  // Without the messages that change the tools, so it only grows on the way back.
+  let saidTokens = 0;
   let cutIndex = messages.length;
   for (let i = messages.length - 1; i >= startIndex; i--) {
-    const tokens = estimateMessageTokens(sent[i]);
-    if (cutIndex < messages.length && keptTokens + tokens > budget) {
-      break;
+    if (changesTools(messages[i])) {
+      // Another list before the cut changes which of the later tools are defined again.
+      keptTokens = keptTokensFrom(messages, i);
+    } else {
+      const tokens = estimateMessageTokens(messages[i]);
+      keptTokens += tokens;
+      saidTokens += tokens;
     }
-    keptTokens += tokens;
-    cutIndex = i;
+    if (cutIndex < messages.length && saidTokens > budget) break;
+    if (cutIndex === messages.length || keptTokens <= budget) cutIndex = i;
   }
 
   // Index toolCallId -> assistant message index for O(1) lookup.

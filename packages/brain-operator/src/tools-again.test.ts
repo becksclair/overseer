@@ -229,3 +229,14 @@ test("Claude is given a definition that changed, and no reference to one it repl
   expect(times(last(), CHAT.search)).toBe(2);
   expect(times(last(), CHAT.remind)).toBe(1);
 });
+
+test("Claude is given in full what its own list lacks, each time", async () => {
+  const { start, last } = await claude();
+  const operator = await start();
+  await ask(operator, "report", toolbox(REPORT));
+  await ask(operator, "one", toolbox(CHAT));
+  await ask(operator, "another report", toolbox(REPORT));
+  await ask(operator, "two", toolbox(CHAT));
+  expect(times(last(), CHAT.search)).toBe(2);
+  expect(times(last(), REPORT.write_to_owner)).toBe(1);
+});
