@@ -258,7 +258,10 @@ const WAS_HANDED =
 
 /** With a no, for a job that can have had an approval from before. */
 const NO_APPROVAL_HOLDS =
-  " No approval of a purchase from earlier in this request holds any more, for any order or any job, so the next one needs a new card. An order whose click was already made may still have gone through.";
+  " No approval of a purchase from earlier in this request holds any more, for any order or any job, so the next one needs a new card.";
+/** The answer to a later question says nothing about a click that was made before it. */
+export const BOUGHT_BEFORE =
+  "The owner approved a purchase earlier in this request. If its click was made, that order may have gone through.";
 
 /** Every field that tells one order from another, and `changed` does not. */
 const HOW_TO_CHANGE =
@@ -1028,8 +1031,6 @@ export class PluginApprovals {
             );
     const holds = ({ state, purchase }: Acted) =>
       state === "approved" && purchase !== undefined && !purchase.isClosed;
-    /** Why a purchase that the owner said no to is not made. */
-    const afterNo = () => refusals.declined + (acted.some(holds) ? "" : NO_APPROVAL_HOLDS);
     const authorize: PortableMcpCallAuthorization = async ({
       plugin,
       server,
@@ -1213,11 +1214,19 @@ export class PluginApprovals {
       const withClaims = () => [...freeClaims().map(({ id }) => id), ...matches];
       /** The card tells the owner for whom this person was taken, and nothing else is in doubt. */
       let settlesRecipient = false;
+      const whyNot = (outcome: Exclude<PluginApprovalOutcome, "approved">) => {
+        const isBefore = acted.some(
+          (what) => what.state === "approved" && what.purchase !== undefined,
+        );
+        if (!purchase || !isBefore) return refusals[outcome];
+        const ended = outcome === "declined" && !acted.some(holds) ? NO_APPROVAL_HOLDS : "";
+        return `${refusals[outcome]}${ended} ${BOUGHT_BEFORE}`;
+      };
       const settle = (
         outcome: PluginApprovalOutcome,
         card?: Pick<PluginMcpApproval, "approvalId">,
         isAsked?: true,
-        refusal = outcome === "approved" ? "" : refusals[outcome],
+        refusal = outcome === "approved" ? "" : whyNot(outcome),
       ) => {
         const approved = outcome === "approved";
         // An answer on a card was already recorded synchronously as the owner gave it.
@@ -1294,7 +1303,7 @@ export class PluginApprovals {
         if (!isChanged || !(isShown || (mustShow && click.compared >= COMPARES))) {
           if (mustShow) click.compared++;
           const notTheirs = NOT_YOUR_CLICK + (click.handed ? WAS_HANDED : CAN_BE_HANDED);
-          const why = state === "declined" ? afterNo() : isTheirs ? ONE_CLICK : notTheirs;
+          const why = state === "declined" ? whyNot(state) : isTheirs ? ONE_CLICK : notTheirs;
           if (mustShow && click.handed === "waits") refuse?.(compared(click.shown));
           else refuse?.(isReworded || mustShow ? why + inOtherWords(click.shown) : why);
           return false;
@@ -1712,8 +1721,7 @@ export class PluginApprovals {
         refresh();
         report("waiting");
       });
-      const refusal = purchase && outcome === "declined" ? afterNo() : undefined;
-      const isApproved = settle(outcome, candidate, undefined, refusal);
+      const isApproved = settle(outcome, candidate);
       if (openOrder) this.#openOrders.delete(openOrder);
       answer.resolve(outcome);
       return isApproved;
@@ -1743,12 +1751,12 @@ export class PluginApprovals {
         if (held.hasOwnerAdded)
           return "The owner has said something since that approval, so it cannot be handed over. Ask them again.";
         const click = held.what.purchase!;
+        if (click.isClosed)
+          return "That approval no longer holds for any job, so there is nothing to hand over. That click needs a new card.";
         if (click.handed)
           return "That approval was handed over before, which can be done only once. Its click is for the job that got it then, and for no other.";
         if (click.worker !== from)
           return "That approval is another job's. Only that job can hand it over.";
-        if (click.isClosed)
-          return "That approval no longer holds, because the owner has answered a later question about a purchase since. There is nothing to hand over, and that click needs a new card.";
         return () => {
           click.worker = to;
           click.handed = "waits";

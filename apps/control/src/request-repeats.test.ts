@@ -48,10 +48,11 @@ async function request(permissionTier: (typeof TIERS)[number]) {
   let cards = 0;
   let answer: "approve" | "deny" | undefined = "approve";
   let reason = "";
+  let isOver = false;
   const bind = (asker: DaemonToolScope) =>
     approvals.bind(
       asker,
-      () => true,
+      () => !isOver,
       () => "ready",
       () => {
         const card = approvals.currentCard(asker);
@@ -100,6 +101,8 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     approves: () => void (answer = "approve"),
     looksAway: () => void (answer = undefined),
     sentBack: () => void (progress.run += 1),
+    /** The request has ended. */
+    ends: () => void (isOver = true),
     ownerAdds: () => void (progress.additions += 1),
     /** Asks before the last click of a purchase. */
     handOver: authorize.handOver!,
@@ -296,6 +299,44 @@ describe("an approval of a purchase that the owner has answered a later question
       });
       expect(hands()).toContain("no longer holds");
       await needsCard(at, worker);
+    });
+
+    test("is not said to be another job's, or good for whoever got it", async () => {
+      for (const isHandedOver of [false, true]) {
+        const at = await request(tier);
+        const approvalId = idOf(await at.asksToBuy(12, { worker: "worker-1" }));
+        if (isHandedOver)
+          (at.handOver({ approvalId, from: "worker-1", to: "another" }) as () => void)();
+        at.declines();
+        await at.asksToBuy(14, { worker: "worker-2", changed });
+        for (const from of [undefined, "worker-1", "another"])
+          expect(at.handOver({ approvalId, to: "worker-3", ...(from && { from }) })).toContain(
+            "no longer holds for any job",
+          );
+      }
+    });
+
+    test("leaves open what came of a click that was made with it", async () => {
+      const at = await request(tier);
+      await approved(at);
+      await at.use("next");
+      const answers = [];
+      for (const [total, more] of [[14, { changed }], [12], [12]] as const) {
+        at.declines();
+        answers.push(await at.asksToBuy(total, more));
+      }
+      // The last one gets no answer at all.
+      at.looksAway();
+      const asked = at.asksToBuy(20);
+      at.ends();
+      answers.push(await asked);
+      for (const answer of answers) {
+        expect(answer).toMatchObject({
+          kind: "denied",
+          reason: expect.stringMatching(/that order may have gone through.*Buying again needs/u),
+        });
+        expect(JSON.stringify(answer)).not.toContain("was not bought");
+      }
     });
 
     test("leaves the click itself to the usual cards of the plugin", async () => {
