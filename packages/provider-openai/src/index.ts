@@ -7077,6 +7077,7 @@ export class OpenAiLiveGateway {
         shown: answer?.shown,
         answersTo: answer?.answersTo,
         asked: answer?.asked,
+        reply: answer?.reply,
         asksState: answer?.asksState,
         calledOff: answer?.calledOff,
         changesKept: answer?.changesKept,

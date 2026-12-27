@@ -8211,16 +8211,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
           const steerOwner = taskTrustTier(task) === "owner";
           const isBrain = driverOf(operator.target) === "brain";
+          // Brain gets the recent talk with every addition, as with a new request: an answer to her
+          // question says nothing without the question.
           const transcriptTail =
-            steerOwner && claimed.afterHiddenQuestion
-              ? ledger.saidSinceHidden(claimed.sessionId, claimed.providerSessionId, !isBrain)
+            steerOwner && (isBrain || claimed.afterHiddenQuestion)
+              ? ledger.saidOnCall(
+                  claimed.sessionId,
+                  claimed.providerSessionId,
+                  claimed.afterHiddenQuestion ? { isOutside: !isBrain } : undefined,
+                )
               : undefined;
           // Goes with what the request itself was told, which only Brain is.
           const heard = isBrain
             ? [
                 isTypedAddition(claimed) ? TYPED_TOO : HEARD_TOO,
                 isLasting && HEARD_LASTING,
-                transcriptTail && AFTER_HIDDEN_QUESTION,
+                claimed.afterHiddenQuestion && transcriptTail && AFTER_HIDDEN_QUESTION,
               ]
                 .filter(Boolean)
                 .join("\n\n")
@@ -16071,7 +16077,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (waiting) {
         // A label would hide that nobody knows whether the words are an answer to this at all.
         const transcriptTail = call.afterHiddenQuestion
-          ? ledger.saidSinceHidden(call.voiceSessionId, call.providerSessionId, true)
+          ? ledger.saidOnCall(call.voiceSessionId, call.providerSessionId, { isOutside: true })
           : undefined;
         const said = forT3(sanitizedInstruction, transcriptTail && afterHidden(transcriptTail));
         const picks =
