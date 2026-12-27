@@ -1,3 +1,4 @@
+import type { AskedOn } from "@overseer/provider-openai";
 import type { DoneThing } from "../done-so-far.ts";
 import type { CardsChanged, PluginApprovalChange } from "../plugin-approvals.ts";
 import { spokenTime } from "../voice-reminders.ts";
@@ -74,6 +75,13 @@ function onCard(
   const did = isPurchase ? "pedido" : sendsMessage ? "enviado" : "hecho";
   return { subject, did, nothing: `Con esta tarjeta no se ha ${did} nada` };
 }
+
+const whereAsked = (askedOn: AskedOn | undefined, device: string) => {
+  if (!askedOn) return "en este chat";
+  const devices = { desktop: "ordenador", phone: "teléfono", watch: "reloj", ipad: "iPad" };
+  const { name, kind } = askedOn;
+  return `en ${name ? device : kind ? `su ${devices[kind]}` : "otro dispositivo"}`;
+};
 
 export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer no tiene ningún dispositivo de conversación activo.",
@@ -256,6 +264,11 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       const { subject, nothing, did } = onCard(change, plugin, name);
       return `Aún sin ${{ pedido: "pedir", enviado: "enviar", hecho: "hacer" }[did]}: ${subject}. Espera a que le dé un toque en una tarjeta que está abierta. ${nothing}.`;
     }),
+  typedBrief: ({ askedOn, request }) => {
+    return withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
+      return `Esto es solo para que lo sepas, por si sale el tema. La usuaria acaba de pedir algo por escrito ${whereAsked(askedOn, device)}${request === undefined ? ", sobre algo privado" : `: ${quoted}`}. Se le responde allí por escrito, y aquí se te cuenta en qué queda.`;
+    });
+  },
   endingBrief: ({
     askedOn,
     request,
@@ -265,13 +278,10 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     reason = message,
     leftToHer = [],
   }) => {
-    const { isSpoken = false, name, kind } = askedOn ?? {};
-    const devices = { desktop: "ordenador", phone: "teléfono", watch: "reloj", ipad: "iPad" };
+    const isSpoken = askedOn?.isSpoken === true;
     const asked = isSpoken ? "de viva voz en una llamada" : "por escrito";
-    const what = withQuotedNames([name ?? "", request ?? ""], (device, quoted) => {
-      const where = !askedOn
-        ? "en este chat"
-        : `en ${name ? device : kind ? `su ${devices[kind]}` : "otro dispositivo"}`;
+    const what = withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
+      const where = whereAsked(askedOn, device);
       return `Lo que ha pedido ${asked} ${where}, ${request === undefined ? "sobre algo privado" : quoted},`;
     });
     const isRead = isSpoken ? "No se sabe si lo ha oído." : "El chat se lo muestra.";

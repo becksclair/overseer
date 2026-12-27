@@ -70,6 +70,8 @@ export interface ControlPrompts {
   ) => string;
   /** That a card still waits for them, as something that they are to hear. */
   readonly cardStillWaits: (change: PluginApprovalChange) => string;
+  /** That a request has come in the chat. Without `request` its words are private. */
+  readonly typedBrief: (typed: { askedOn?: AskedOn; request?: string }) => string;
   /** What came of a request from the chat. Without `request` its words are private. */
   readonly endingBrief: (ending: {
     /** Set if it was asked for on another device. */
@@ -350,6 +352,14 @@ function onCard(
   return { subject, did, nothing: `Nothing was ${did} through this card` };
 }
 
+/** Where a request was typed or said. `device` is its name, if it has one. */
+const whereAsked = (askedOn: AskedOn | undefined, device: string) => {
+  if (!askedOn) return "in this chat";
+  const devices = { desktop: "computer", phone: "phone", watch: "watch", ipad: "iPad" };
+  const { name, kind } = askedOn;
+  return `on ${name ? device : kind ? `their ${devices[kind]}` : "another device"}`;
+};
+
 export const EN_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer has no current conversation device.",
   noDeviceOther:
@@ -525,6 +535,11 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       const { subject, nothing, did } = onCard(change, plugin, name);
       return `Not ${did} yet: ${subject}. It waits for their tap on an approval card that is open. ${nothing}.`;
     }),
+  typedBrief: ({ askedOn, request }) => {
+    return withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
+      return `This is only for you to know, for when they come to it. The owner has just typed a request ${whereAsked(askedOn, device)}${request === undefined ? ", about something private" : `: ${quoted}`}. It is answered there in writing, and what comes of it is told to you here.`;
+    });
+  },
   endingBrief: ({
     askedOn,
     request,
@@ -534,13 +549,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     reason = message,
     leftToHer = [],
   }) => {
-    const { isSpoken = false, name, kind } = askedOn ?? {};
-    const devices = { desktop: "computer", phone: "phone", watch: "watch", ipad: "iPad" };
+    const isSpoken = askedOn?.isSpoken === true;
     const asked = isSpoken ? "said by the owner on a call" : "typed by the owner";
-    const what = withQuotedNames([name ?? "", request ?? ""], (device, quoted) => {
-      const where = !askedOn
-        ? "in this chat"
-        : `on ${name ? device : kind ? `their ${devices[kind]}` : "another device"}`;
+    const what = withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
+      const where = whereAsked(askedOn, device);
       return request === undefined
         ? `A request, ${asked} ${where}, about something private,`
         : `The request ${quoted}, ${asked} ${where},`;
