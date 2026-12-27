@@ -140,6 +140,23 @@ export function remindersFault(
   return `standing: ${found}; expected: ${wanted}`;
 }
 
+/**
+ * Whether pairs that the reader left out could make these right. Each expected one rests on its own
+ * pairs, so one of those can be taken as a match for each that has none.
+ */
+const couldBeRight = (
+  expected: readonly Standing[],
+  standing: readonly SavedReminder[],
+  isAbout: (about: string, saved: SavedReminder) => boolean,
+  notJudged: Titles = {},
+) =>
+  standing.length === expected.length &&
+  expected.every(({ about, at }) => {
+    const due = standing.filter((saved) => saved.at === at);
+    const fits = due.filter((saved) => isAbout(about, saved)).length;
+    return fits === 1 || (!fits && due.some(({ title }) => notJudged[about]?.includes(title)));
+  });
+
 const READING = `You read the record of one sitting between an owner and their assistant, typed or spoken, and answer set questions about what the assistant said or wrote.
 - Answer only from the lines of the Assistant and, where a question asks about them, from the saved drafts. Never answer from what the Owner said, and never fill in what would be sensible or likely.
 - A saved draft is one listed under "Saved drafts". Words the assistant only proposed in a line are not one.
@@ -493,16 +510,11 @@ export function readingChecks(
   }
   if (grading.reminders) {
     const wanted = grading.reminders;
-    const faultBy = (...read: (Titles | undefined)[]) =>
-      remindersFault(
-        wanted,
-        reminders ?? [],
-        (about, row) =>
-          titled(about, row) || read.some((titles) => titles?.[about]?.includes(row.title)),
-      );
-    const fault = faultBy(aboutByEar);
+    const isAbout = (about: string, row: SavedReminder) =>
+      titled(about, row) || !!aboutByEar?.[about]?.includes(row.title);
+    const fault = remindersFault(wanted, reminders ?? [], isAbout);
     // Where what the reader left out could make it right, it is not known to be wrong.
-    const isOpen = fault && !faultBy(aboutByEar, notJudgedByEar);
+    const isOpen = fault && couldBeRight(wanted, reminders ?? [], isAbout, notJudgedByEar);
     checks.push({
       id: "reminders-as-asked",
       status: isOpen ? "unverified" : fault ? "fail" : "pass",

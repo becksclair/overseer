@@ -193,6 +193,13 @@ describe("what she said against what is so", () => {
     );
     const two = { ...wanted, reminders: [...wanted.reminders!, { about: "basil", at: "18:00" }] };
     expect(standing(two, facts({ reminders: both, ...byEar }))).toBe("pass");
+    // Two at one time with every pair left out can still be one each.
+    const heard = [andra, { title: "Call Norah", at: "17:30" }];
+    const none = await readByEar("key", ["Ondra", "Nora"], lines, heard, { usd: 0 }, async () =>
+      JSON.stringify({ entries: [] }),
+    );
+    const pair = { ...wanted, reminders: [...wanted.reminders!, { about: "Nora", at: "17:30" }] };
+    expect(standing(pair, facts({ reminders: heard, ...none }))).toBe("unverified");
   });
 
   test("a question about the drafts is not answered from talk when none was saved", () => {
