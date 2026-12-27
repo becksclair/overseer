@@ -22,10 +22,12 @@ import { hostname, networkInterfaces, homedir, tmpdir, userInfo } from "node:os"
 import { basename, dirname, join, resolve } from "node:path";
 import { freePort } from "../packages/test-support/src/index.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
+import { shiftClock } from "./lab-clock.ts";
 import type { Ask } from "./lab-wall-probe.ts";
 import {
   assertPlain,
   assertWall,
+  blankSignIns,
   emptySandbox,
   glance,
   labDatabase,
@@ -35,6 +37,8 @@ import {
   spawnWalled,
   WALLED_PROJECT,
   WALLED_SKY_CUA,
+  walledSignIn,
+  withoutSignIns,
 } from "./lab-wall.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
@@ -510,9 +514,6 @@ test.skipIf(!canWall)("nothing that would open the wall is mounted", async () =>
     write: [join(runs, "one", "private")],
   });
   expect(await walled.exited).toBe(0);
-  await expect(start({ env: { OVERSEER_BRAIN_CREDENTIALS: "/nowhere" } })).rejects.toThrow(
-    "ChatGPT sign-in",
-  );
 });
 
 test.skipIf(!canWall)(
@@ -762,3 +763,309 @@ test.skipIf(!canWall)(
   },
   120_000,
 );
+
+const HOUR_MS = 60 * 60_000;
+const invented = (what: string) => `invented-${what}-${crypto.randomUUID()}`;
+/** As long as `part`, and nothing of it. */
+const starred = (part: string) => "*".repeat(part.length);
+
+/** A ChatGPT sign-in as it is stored, invented throughout. */
+async function signInFile(expires = Date.now() + 240 * HOUR_MS) {
+  const file = join(await scratch(tmpdir(), "lab-sign-in-"), "brain-credentials.json");
+  const access = [invented("head"), invented("claims"), invented("proof")].join(".");
+  const refresh = invented("renewal");
+  const entry = { type: "oauth", access, refresh, expires, accountId: "invented-account" };
+  const text = JSON.stringify({ "openai-codex": entry, "another-provider": entry }, null, 2);
+  await writeFile(file, text, { mode: 0o600 });
+  return { file, access, refresh, expires, text };
+}
+
+test("a walled sign-in holds what a request needs, and nothing that renews the one it is from", async () => {
+  const { file, access, refresh, expires, text } = await signInFile();
+  const signIn = await walledSignIn(file);
+  expect(signIn.access).toBe(access);
+  expect(JSON.parse(signIn.line)).toEqual({
+    "openai-codex": {
+      type: "oauth",
+      access,
+      refresh: expect.any(String),
+      expires,
+      accountId: "invented-account",
+    },
+  });
+  expect(signIn.line).not.toContain(refresh);
+  expect(signIn.line).not.toContain("\n");
+  expect(await readFile(file, "utf8")).toBe(text);
+
+  // A run has two hours, and ten minutes over.
+  await expect(walledSignIn(file, expires - 2 * HOUR_MS)).rejects.toThrow(
+    `good until ${new Date(expires).toISOString()}, and a run needs it until`,
+  );
+  expect(await walledSignIn(file, expires - 3 * HOUR_MS)).toBeDefined();
+
+  // What cannot be used is refused, and never quoted.
+  const refusal = async (content: string) => {
+    await writeFile(file, content);
+    const error = await walledSignIn(file).then(
+      () => new Error("it was taken"),
+      (thrown: Error) => thrown,
+    );
+    expect(Bun.inspect(error)).not.toContain("invented-");
+    return error.message;
+  };
+  expect(await refusal(text.slice(0, -20))).toStartWith("No ChatGPT sign-in can be read from");
+  expect(await refusal("{}")).toEndWith("holds no ChatGPT sign-in");
+  expect(await refusal(text.replaceAll('"oauth"', '"api_key"'))).toEndWith("sign-in");
+  await expect(walledSignIn(`${file}.none`)).rejects.toThrow("(ENOENT)");
+});
+
+/** What stands where the daemon stands and looks at the sign-in it was given. */
+const LOOK_AT_SIGN_IN = `
+  const fs = require("node:fs");
+  const { createHash } = require("node:crypto");
+  const { lookup } = require("node:dns/promises");
+  const home = process.env.HOME;
+  const file = process.env.OVERSEER_BRAIN_CREDENTIALS;
+  const found = { given: file ?? "none", plan: process.env.OVERSEER_LAB_CHATGPT_PLAN ?? "none" };
+  if (file) {
+    const { BrainOperatorManager } = await import(process.cwd() + "/packages/brain-operator/src/index.ts");
+    const why = (credentialsFile) =>
+      new BrainOperatorManager({ credentialsFile }).unavailable("openai-codex");
+    const stored = fs.readFileSync(file, "utf8");
+    const mine = JSON.parse(stored)["openai-codex"];
+    Object.assign(found, {
+      mode: fs.statSync(file).mode & 0o777,
+      access: createHash("sha256").update(mine.access).digest("hex"),
+      refresh: mine.refresh,
+      accepted: (await why(file)) ?? "yes",
+      written: (() => { try { fs.writeFileSync(file, "{}"); return "written"; } catch (error) { return error.code; } })(),
+    });
+    // As the daemon would find it once it had run out, which makes it renew.
+    const runOut = home + "/run-out.json";
+    fs.writeFileSync(runOut, JSON.stringify({ "openai-codex": { ...mine, expires: 0 } }), { mode: 0o600 });
+    found.renewed = (await why(runOut)) ?? "yes";
+    fs.rmSync(runOut);
+    found.renewsAt = (await lookup("auth.openai.com")).address;
+    found.asked = await fetch("https://auth.openai.com/oauth/token", { method: "POST" }).then(
+      (response) => "answered " + response.status,
+      (error) => error.code,
+    );
+    if (process.env.OVERSEER_PROJECT_DIR)
+      fs.writeFileSync(process.env.OVERSEER_PROJECT_DIR + "/said.log", "Bearer " + mine.access + "\\n");
+  }
+  fs.writeFileSync(home + "/found.json", JSON.stringify(found));
+`;
+
+test.skipIf(!canWall)(
+  "the daemon takes a copy of the ChatGPT sign-in, which cannot renew or reach the owner's",
+  async () => {
+    const { file, access, refresh, text } = await signInFile();
+    const run = async (env: NodeJS.ProcessEnv, write: string[] = []) => {
+      const home = await scratch(tmpdir(), "lab-wall-home-");
+      const walled = await spawnWalled({
+        command: ["bun", "--no-env-file", "-e", LOOK_AT_SIGN_IN],
+        home,
+        write,
+        env: { OVERSEER_BRAIN_CREDENTIALS: file, ...env },
+        calls: [],
+        serves: [],
+        output: 2,
+      });
+      // Nothing that the wall made on this side holds the token.
+      for (const folder of readdirSync(tmpdir()).filter((name) =>
+        name.startsWith("overseer-wall-"),
+      ))
+        for (const name of readdirSync(join(tmpdir(), folder))) {
+          const held = await readFile(join(tmpdir(), folder, name), "utf8").catch(() => "");
+          expect([name, held.includes(access)]).toEqual([name, false]);
+        }
+      return { walled, found: () => Bun.file(join(home, "found.json")).json() };
+    };
+
+    const terra = await run({ OVERSEER_BRAIN_MODEL: "gpt-6.1-terra" });
+    expect(await terra.walled.exited).toBe(0);
+    const found = await terra.found();
+    expect(found).toMatchObject({
+      plan: "1",
+      mode: 0o600,
+      access: new Bun.CryptoHasher("sha256").update(access).digest("hex"),
+      accepted: "yes",
+      written: "EROFS",
+      renewsAt: "127.0.0.1",
+      asked: "ECONNREFUSED",
+    });
+    expect(found.refresh).not.toContain(refresh);
+    expect(found.renewed).not.toBe("yes");
+    expect(await readFile(file, "utf8")).toBe(text);
+
+    // A run on a model that takes a key is given nothing of it.
+    const keyed = await run({ OVERSEER_BRAIN_MODEL: "accounts/fireworks/models/invented" });
+    expect(await keyed.walled.exited).toBe(0);
+    expect(await keyed.found()).toEqual({ given: "none", plan: "none" });
+
+    // A token that ends up in a folder of the lab is blanked there, and the run fails.
+    const evidence = await scratch(tmpdir(), "lab-evidence-");
+    const leaking = await run(
+      { OVERSEER_BRAIN_MODEL: "gpt-6.1-terra", OVERSEER_PROJECT_DIR: evidence },
+      [evidence],
+    );
+    await expect(leaking.walled.exited).rejects.toThrow(
+      `The ChatGPT access token was in ${join(evidence, "said.log")}`,
+    );
+    const [, claims, proof] = access.split(".");
+    const said = await readFile(join(evidence, "said.log"), "utf8");
+    expect(said).toStartWith("Bearer invented-head-");
+    expect(said).not.toContain(claims!);
+    expect(said).not.toContain(proof!);
+    expect(said).toHaveLength(`Bearer ${access}\n`.length);
+  },
+  120_000,
+);
+
+test("the end of a sign-in is judged by the real clock, also where a scene shifts the date", async () => {
+  const short = await signInFile(Date.now() + HOUR_MS);
+  const long = await signInFile(Date.now() + 3 * HOUR_MS);
+  const real = Date;
+  try {
+    shiftClock(-30 * 24 * HOUR_MS);
+    await expect(walledSignIn(short.file)).rejects.toThrow("Nothing starts");
+    shiftClock(30 * 24 * HOUR_MS);
+    expect(await walledSignIn(long.file)).toBeDefined();
+  } finally {
+    globalThis.Date = real;
+  }
+});
+
+test("what the runner copied out of a lab is looked through too, and no link leads out", async () => {
+  const { file, access } = await signInFile();
+  await walledSignIn(file);
+  const [, claims, proof] = access.split(".");
+  const run = await scratch(tmpdir(), "lab-run-");
+  const outside = await scratch(tmpdir(), "lab-outside-");
+  const copy = join(run, "typed", "private", "typed.json");
+  await mkdir(dirname(copy), { recursive: true });
+  await writeFile(join(outside, "kept"), access);
+  await symlink(join(outside, "kept"), join(run, "typed", "link"));
+  await symlink(outside, join(run, "typed", "folder"));
+
+  await blankSignIns(run);
+
+  // Twice in one file, and each time all of both parts.
+  await writeFile(copy, `{"why":"Bearer ${access}","again":"${proof}"}`, { mode: 0o600 });
+  await expect(blankSignIns(run)).rejects.toThrow(
+    `The ChatGPT access token was in ${copy}. It is blanked there now.`,
+  );
+  expect(await readFile(copy, "utf8")).toBe(
+    `{"why":"Bearer ${access.split(".")[0]}.${starred(claims!)}.${starred(proof!)}","again":"${starred(proof!)}"}`,
+  );
+  expect((await stat(copy)).mode & 0o777).toBe(0o600);
+  expect(await readFile(join(outside, "kept"), "utf8")).toBe(access);
+  await blankSignIns(run);
+  expect(withoutSignIns(`refused ${access}`)).not.toContain(claims!);
+
+  // One file that cannot be read does not end the scan, and is not passed over in silence.
+  const shut = join(run, "a-shut");
+  await writeFile(shut, access, { mode: 0o000 });
+  await writeFile(copy, access);
+  await expect(blankSignIns(run)).rejects.toThrow(
+    `${copy}. Not all of ${run} could be scanned and blanked, so the access token may remain there.`,
+  );
+  expect(await readFile(copy, "utf8")).not.toContain(proof!);
+});
+
+test.skipIf(!canWall)(
+  "a sign-in is blanked also in folders that the wall could not clean, and the run says so",
+  async () => {
+    const { file, access } = await signInFile();
+    const [, claims, proof] = access.split(".");
+    const home = await scratch(tmpdir(), "lab-wall-home-");
+    const lab = await scratch("/var/tmp", "lab-wall-root-");
+    const evidence = join(lab, "runs", "one", "private");
+    const outside = await scratch(tmpdir(), "lab-outside-");
+    await mkdir(evidence, { recursive: true });
+    await writeFile(join(outside, "kept"), access);
+    // It leaves the token in both folders, a link to a file outside that cannot be taken out, and
+    // a folder that cannot be looked into.
+    const leaves = `
+      const fs = require("node:fs");
+      const file = process.env.OVERSEER_BRAIN_CREDENTIALS;
+      const { access } = JSON.parse(fs.readFileSync(file, "utf8"))["openai-codex"];
+      const evidence = process.env.OVERSEER_PROJECT_DIR;
+      fs.writeFileSync(evidence + "/said", access);
+      fs.writeFileSync(process.env.HOME + "/said", access);
+      fs.mkdirSync(evidence + "/held");
+      fs.symlinkSync(${JSON.stringify(join(outside, "kept"))}, evidence + "/held/link");
+      fs.chmodSync(evidence + "/held", 0o500);
+      fs.mkdirSync(process.env.HOME + "/shut");
+      fs.chmodSync(process.env.HOME + "/shut", 0);
+    `;
+    using spawn = spyOn(Bun, "spawn");
+    const walled = await spawnWalled({
+      command: ["bun", "--no-env-file", "-e", leaves],
+      home,
+      write: [evidence],
+      env: {
+        OVERSEER_BRAIN_CREDENTIALS: file,
+        OVERSEER_BRAIN_MODEL: "gpt-6.1-terra",
+        OVERSEER_PROJECT_DIR: evidence,
+      },
+      calls: [],
+      serves: [],
+      output: 2,
+    });
+    made.push(`${home}.unclean`);
+    for (const [command] of spawn.mock.calls)
+      for (const argument of command as unknown as string[])
+        if (argument.endsWith("/rules.nft")) made.push(dirname(argument));
+    const moved = [join(`${evidence}.unclean`, "said"), join(`${home}.unclean`, "said")];
+    try {
+      const failed = await walled.exited.then(
+        () => undefined,
+        (error: Error) => error,
+      );
+      expect(failed?.message).toContain("nothing in its folders is to be read");
+      expect(failed?.message).toContain(`The ChatGPT access token was in ${moved.join(", ")}.`);
+      expect(failed?.message).toContain("so the access token may remain there.");
+      // The cleanup's own error stays with it.
+      expect(failed?.cause).toMatchObject({ code: "EACCES" });
+      for (const path of moved) {
+        const left = await readFile(path, "utf8");
+        expect(left).not.toContain(claims!);
+        expect(left).not.toContain(proof!);
+      }
+      expect(await readFile(join(outside, "kept"), "utf8")).toBe(access);
+    } finally {
+      await chmod(join(`${home}.unclean`, "shut"), 0o700);
+      await chmod(join(`${evidence}.unclean`, "held"), 0o700);
+    }
+  },
+  120_000,
+);
+
+test.skipIf(!canWall)("a sign-in goes inside only for a run that may have it", async () => {
+  const { file, expires } = await signInFile(Date.now() + HOUR_MS);
+  const home = await scratch(tmpdir(), "lab-wall-home-");
+  const start = (model: string | undefined, programTool?: boolean) =>
+    spawnWalled({
+      command: ["bun", "--version"],
+      home,
+      env: { OVERSEER_BRAIN_CREDENTIALS: file, OVERSEER_BRAIN_MODEL: model },
+      calls: [],
+      serves: [],
+      output: 2,
+      programTool,
+    });
+  // The refusals hold whether or not this machine has the program tool installed.
+  const kept = process.env.SKY_CUA_ROOT;
+  process.env.SKY_CUA_ROOT = join(home, "no-program-tool");
+  try {
+    await expect(start(undefined)).rejects.toThrow("names its model");
+    await expect(start("gpt-6.1-terra", true)).rejects.toThrow("never goes with a ChatGPT sign-in");
+    await expect(start("gpt-6.1-terra")).rejects.toThrow(
+      `good until ${new Date(expires).toISOString()}`,
+    );
+  } finally {
+    if (kept === undefined) delete process.env.SKY_CUA_ROOT;
+    else process.env.SKY_CUA_ROOT = kept;
+  }
+});

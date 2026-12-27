@@ -97,7 +97,7 @@ import { Database } from "bun:sqlite";
 import { seedCallback, callbackEvidence } from "./phone-callback-fixture.ts";
 import { constants, readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, join, resolve } from "node:path";
 import {
   SUPPORTED_VOICE_LOCALES,
@@ -141,6 +141,7 @@ import { freePort } from "../packages/test-support/src/index.ts";
 import { freshDesktop } from "./desktop-freshness.ts";
 import {
   assertWall,
+  blankSignIns,
   isCodexBrainModel,
   labDatabase,
   labOpen,
@@ -817,6 +818,43 @@ export function paidExtras() {
   return { spent, add, addUsd, addLedger };
 }
 
+/**
+ * Which models answered for her daemon, with their tokens, and why any of their answers failed. A
+ * plan's tokens cost no dollars, and they are counted all the same.
+ */
+export function brainRecord(ledger: Database, since = 0) {
+  const from = new Date(since).toISOString();
+  const models = ledger
+    .query<
+      {
+        provider: string;
+        model: string;
+        requests: number;
+        inputTokens: number;
+        cachedInputTokens: number;
+        cacheWriteTokens: number;
+        outputTokens: number;
+      },
+      [string]
+    >(
+      `SELECT provider, model, count(*) AS requests, sum(input_tokens) AS inputTokens,
+          sum(cached_input_tokens) AS cachedInputTokens,
+          sum(cache_write_tokens) AS cacheWriteTokens, sum(output_tokens) AS outputTokens
+        FROM usage_events WHERE created_at >= ? GROUP BY provider, model ORDER BY provider, model`,
+    )
+    .all(from);
+  // ChatGPT's route gives no HTTP status, so what it said is the only reason there is.
+  const failures = ledger
+    .query<{ why: string }, [string]>(
+      `SELECT payload ->> '$.message.errorMessage' AS why FROM brain_transcript_entries
+        WHERE kind = 'message' AND committed_at >= ? AND payload ->> '$.message.stopReason' = 'error'
+        ORDER BY committed_at`,
+    )
+    .all(from)
+    .map(({ why }) => why);
+  return { models, ...(failures.length && { failures }) };
+}
+
 /** About the longest a call should take, to reserve its cost before it is placed. */
 export function plannedCallSeconds(
   selected: Pick<VoiceSelftestOptions, "partner" | "says" | "conversePort">,
@@ -842,6 +880,13 @@ export async function loadSelftestBrainEnv(
     currentEnv?: NodeJS.ProcessEnv;
     /** Loads nothing where there is no such file, for a run that the environment can serve. */
     optional?: boolean;
+    /**
+     * Set by a caller whose environment goes behind the wall, which takes a copy of a ChatGPT
+     * sign-in that cannot renew it. Only such a run is given the stored one when nothing names one.
+     */
+    walled?: boolean;
+    /** Where that sign-in is stored. */
+    signIn?: string | undefined;
   } = {},
 ): Promise<Record<string, string>> {
   // The installed daemon's file holds its keys.
@@ -871,8 +916,21 @@ export async function loadSelftestBrainEnv(
     if (typeof existing === "string" && existing.length > 0) continue;
     if (parsed.value.length > 0) loaded[parsed.key] = parsed.value;
   }
-  if (isCodexBrainModel(currentEnv.OVERSEER_BRAIN_MODEL || loaded.OVERSEER_BRAIN_MODEL))
+  const model = currentEnv.OVERSEER_BRAIN_MODEL || loaded.OVERSEER_BRAIN_MODEL;
+  if (isCodexBrainModel(model)) {
     delete loaded.OVERSEER_FIREWORKS_KEY_FILE;
+    const named = currentEnv.OVERSEER_BRAIN_CREDENTIALS || loaded.OVERSEER_BRAIN_CREDENTIALS;
+    if (model && !named) {
+      if (!options.walled)
+        throw new Error(
+          `${model} signs in with ChatGPT, and OVERSEER_BRAIN_CREDENTIALS names no sign-in. Only a run behind the wall takes the stored one, as a copy that cannot renew it.`,
+        );
+      // The account's own, whatever `HOME` says, and only for a run that says what it is for.
+      const stored = join(userInfo().homedir, ".overseer", "brain-credentials.json");
+      const { signIn = opensKeys() ? stored : undefined } = options;
+      if (signIn) loaded.OVERSEER_BRAIN_CREDENTIALS = signIn;
+    }
+  }
   return loaded;
 }
 
@@ -2601,7 +2659,7 @@ export async function placeCall(
     Boolean(options?.isolatedHome || selected.apparitionLab || selected.line === "rehearsal");
   if (walled) assertWall();
   freshDesktop({ reuseOnly: !selected.build });
-  const brainEnv = selected.withBrain ? await loadSelftestBrainEnv() : {};
+  const brainEnv = selected.withBrain ? await loadSelftestBrainEnv({ walled }) : {};
   const inherited = selftestEnvironment(process.env);
   const openAiKey = projectOpenAiKey();
   const mergedEnv: NodeJS.ProcessEnv = {
@@ -3684,6 +3742,7 @@ export async function placeCall(
     extras.addLedger(ledger);
     note?.settle({ usd, seconds, ...extras.spent });
     Object.assign(report.voices as object, extras.spent);
+    report.brain = brainRecord(ledger);
     if (selected.apparitionLab) report.labUsage = labUsage(ledger);
     if (callbackPhone) report.callbackOutcome = callbackEvidence(ledger);
     report.events = ledger
@@ -3914,6 +3973,8 @@ export async function placeCall(
     const safeReport = redactSecretFromReport(report, selected.ownerPassphrase);
     Object.assign(report, safeReport);
     await writeFile(join(evidence, "report.json"), `${JSON.stringify(safeReport, null, 2)}\n`);
+    // The report is written from what this side had read, which the daemon's folders are not.
+    await blankSignIns(evidence);
   }
   if (unrecorded) throw unrecorded.error;
 

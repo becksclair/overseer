@@ -58,11 +58,15 @@ export type JobWorkers = {
   running: boolean;
   /** All that still run wait for the owner to answer a card, which can take them long. */
   onCard: boolean;
-  /** Oldest first. Workers that were stopped on purpose are left out. */
+  /** All that still run look later at what became of a purchase, which can take them long too. */
+  onlyLooks: boolean;
+  /** Oldest first. Workers that were stopped on purpose are left out, but for those that are owed. */
   finished: ReadonlyArray<{
     at: string;
     /** The parent can finish successfully even when this worker failed. */
     failed?: boolean;
+    /** They are told of it although they called the job off, as something is still open for them. */
+    isOwed?: boolean;
     /** When the job itself received this result, if it did. */
     toldAt?: string;
     /** Whether the owner has heard it on a call. */
@@ -304,15 +308,16 @@ export class JobAlerts {
     if (!terminalSequence || callActive(sessionId)) return;
     const terminal = this.#event(sessionId, terminalSequence);
     const drop = () => this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [key]);
+    if (!terminal) return void drop();
     // What the owner cancelled is no news to them. Work that stopped by itself says why.
-    const stopped = terminal?.type === "TaskCancelled" && terminal.payload.reason;
-    if (!terminal || (terminal.type === "TaskCancelled" && !stopped)) return void drop();
+    const stopped = terminal.type === "TaskCancelled" && terminal.payload.reason;
+    const isCalledOff = terminal.type === "TaskCancelled" && !stopped;
 
     const checkedAt = new Date().toISOString();
     const readWorkers = () => this.options.workers(sessionId, key);
     const workers = readWorkers();
     // The answer is not complete while they work, and their end brings this back here.
-    if (workers.running && !workers.onCard) return;
+    if (workers.running && (isCalledOff || (!workers.onCard && !workers.onlyLooks))) return;
     // What finished in this very millisecond could not be told from what follows it.
     if (workers.running && workers.finished.some(({ at }) => at === checkedAt)) {
       await Bun.sleep(1);
@@ -330,10 +335,11 @@ export class JobAlerts {
         item?.();
       })();
 
-    const isAnswerTold = toldThrough !== null && terminal.createdAt <= toldThrough;
+    const isAnswerTold = isCalledOff || (toldThrough !== null && terminal.createdAt <= toldThrough);
     // The answer can only cover what the job had received by then.
     const later = workers.finished.filter(
-      ({ at, toldAt, said }) =>
+      ({ at, toldAt, said, isOwed }) =>
+        (!isCalledOff || isOwed) &&
         said !== "yes" &&
         (!toldAt || toldAt > terminal.createdAt) &&
         (!toldThrough || at >= toldThrough),
@@ -404,9 +410,11 @@ export class JobAlerts {
     // Her answer is in the chat already. Why a job stopped or failed she may not have been told.
     const outcome = (reports: string[]) =>
       [hasFailed && wholeReply(answer, forVoice), ...reports].filter(Boolean).join("\n\n");
-    const stillOpen = workers.running
+    const stillOpen = workers.onCard
       ? "Another part of it waits for the owner to answer a card."
-      : undefined;
+      : workers.running
+        ? "A worker still looks at what became of the purchase, and tells what it finds by itself."
+        : undefined;
     const readable = isReadable();
     const offered = stateOf(workers.finished);
     this.options.tell({
@@ -429,6 +437,7 @@ export class JobAlerts {
           readable === isReadable() &&
           now.running === workers.running &&
           now.onCard === workers.onCard &&
+          now.onlyLooks === workers.onlyLooks &&
           !callActive(sessionId) &&
           stateOf(now.finished) === offered &&
           // What was said on a call since then may have told it, which the next check finds out.

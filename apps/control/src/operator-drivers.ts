@@ -274,18 +274,29 @@ export function fireworksServiceTierFromEnvironment(
   return undefined;
 }
 
-/** Validate the pair before opening the ledger. A stray key never switches providers. */
+/** Whether this names a model that runs without Fireworks. */
+const isOtherBrainModel = (id: string | undefined): boolean =>
+  isClaudeBrainModel(id) ||
+  brainCatalog().providers.some(({ models }) => models.some((model) => model.id === id));
+
+/**
+ * The Fireworks key file, checked before the ledger opens. A Fireworks Brain needs it. Beside any
+ * known model it stays usable for the camera, for sessions already on Fireworks and as a choice in
+ * Settings. It never selects the provider: `OVERSEER_BRAIN_MODEL` alone does, so a key without a
+ * model, or with a misspelt one, stops startup.
+ */
 export function fireworksKeyFromEnvironment(
   environment: NodeJS.ProcessEnv,
   requireForPluginRoute = false,
 ) {
   const file = environment.OVERSEER_FIREWORKS_KEY_FILE;
   const foregroundFireworks = isForegroundModel(environment.OVERSEER_BRAIN_MODEL);
-  // On a Claude model the key stays usable for the camera and for sessions already on Fireworks.
-  const optional = isClaudeBrainModel(environment.OVERSEER_BRAIN_MODEL);
-  if (!foregroundFireworks && !requireForPluginRoute && !(optional && file)) {
-    if (file) throw new Error("OVERSEER_FIREWORKS_KEY_FILE requires the Fireworks Brain model");
-    return undefined;
+  if (!foregroundFireworks && !requireForPluginRoute) {
+    if (!file) return undefined;
+    if (!isOtherBrainModel(environment.OVERSEER_BRAIN_MODEL))
+      throw new Error(
+        "With OVERSEER_FIREWORKS_KEY_FILE set, OVERSEER_BRAIN_MODEL must name a Fireworks, ChatGPT or Claude Brain model",
+      );
   }
   if (!file || !isAbsolute(file))
     throw new Error("Fireworks Brain needs an absolute OVERSEER_FIREWORKS_KEY_FILE");

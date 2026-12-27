@@ -1477,15 +1477,23 @@ const brainSpeedOption = (model: string) => `brainSpeed:${model}`;
 const brainEffortOption = (model: string) => `brainEffort:${model}`;
 
 /**
- * The Brain model these settings choose, or the daemon's own default, listed first, when they name
- * none it can run. The older `provider_instance_id` and `model` fields never choose it.
+ * The Brain model these settings name, if the daemon can run it. The older `provider_instance_id`
+ * and `model` fields never name it.
  */
-export function chosenBrain<T extends { model: string }>(
+export function namedBrain<T extends { model: string }>(
   options: OperatorSettings["options"],
   choices: readonly T[],
 ): T | undefined {
   const model = options.find((option) => option.id === BRAIN_MODEL_OPTION)?.value;
-  return choices.find((choice) => choice.model === model) ?? choices[0];
+  return choices.find((choice) => choice.model === model);
+}
+
+/** The Brain model these settings name, or else the daemon's own default, which is listed first. */
+export function chosenBrain<T extends { model: string }>(
+  options: OperatorSettings["options"],
+  choices: readonly T[],
+): T | undefined {
+  return namedBrain(options, choices) ?? choices[0];
 }
 
 export function chosenBrainSpeed(

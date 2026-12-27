@@ -91,7 +91,7 @@ A thread stays pinned to its model. A change starts a new thread in the same lan
 
 All of it is saved in one transaction with the new binding (`continued-thread.ts`), so after a crash either the old or the new thread is current. Deletion covers both. Turns of the old thread that memory has not saved yet are still saved from there.
 
-**The owner is told to wait** during a call, while a task of the session is unfinished, while a helper is running and while a phone errand is being dialled or is on the line. Those last two act with the permission of the thread that they began in.
+**The owner is told to wait** during a call, while a task of the session is unfinished, while a helper is running and while a phone errand is being dialled or is on the line. Those last two act with the permission of the thread that they began in. A model saved in Settings waits for the same things without a word, and then takes over with the next request.
 
 **What it costs.** The new model has nothing cached, so its first request writes the whole history to its cache.
 
@@ -102,7 +102,7 @@ The `chat` thread of an existing session begins in the same way, from its presen
 ## Order, each step shipping alone
 
 1. **Lanes in the data, one slot in use.** Built. Nothing visible changes. _Tests:_ migration with a row in every state, `verify:task-dispatch` with two lanes, all present tests unchanged.
-2. **Start a thread from saved history,** used for changing model. Built, for the `work` thread, which has every request until step 3. The apps cannot choose a model for an existing session yet, only `PATCH /v1/sessions/<id>/operator-model` can. _Tests:_ names, plans and open loops survive. A finished action is not repeated. A kept-out source stays out, and a web page read before still blocks `node_repl`. A helper's result arrives once. A stop before and after the change, which is one commit.
+2. **Start a thread from saved history,** used for changing model. Built, for the `work` thread, which has every request until step 3. The Brain model saved in Settings takes over the `work` thread of each session in the owner's conversation before its next request or call. `PATCH /v1/sessions/<id>/operator-model` changes one session, until its next work if Settings names another model. _Tests:_ names, plans and open loops survive. A finished action is not repeated. A kept-out source stays out, and a web page read before still blocks `node_repl`. A helper's result arrives once. A stop before and after the change, which is one commit.
 3. **The `chat` thread, still one task at a time.** Built. _Tests:_ something agreed on a call is known in text and the other way round. Each thing is told once, also after a stop at any commit. Still open: in rehearsal calls, work is no worse without the typed history in its thread.
 4. **Both lanes at once.** Built. _Tests:_ a typed question is answered while a job from a call runs. A Cancel, crash, lost connection or waiting approval in one lane leaves the other and its helpers alone. The owner stops either job or both by voice, and an unclear stop leads to a question. Mac control turned off during a chat. A reused helper stops with its present task only.
 5. **Joining a run, and handing over.** _Tests:_ a second question during her own long job. A helper that finishes after a restart is reported once.

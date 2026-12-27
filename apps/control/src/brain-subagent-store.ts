@@ -677,6 +677,17 @@ export class BrainSubagentStore {
     );
   }
 
+  /** What a subagent was given in this field, as it was started and with each instruction since. */
+  given(agentId: string, field: string): (string | null)[] {
+    return this.#ready()
+      .query<{ value: string | null }, [string, string]>(
+        `SELECT detail_json ->> ? AS value FROM brain_subagent_events
+         WHERE agent_id = ? AND event_type IN ('spawn', 'input') ORDER BY seq`,
+      )
+      .all(field, agentId)
+      .map(({ value }) => value);
+  }
+
   listEvents(agentId: string, limit = 50): BrainSubagentEventRecord[] {
     const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
     return this.#ready()

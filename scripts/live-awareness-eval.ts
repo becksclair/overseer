@@ -181,7 +181,15 @@ import {
 } from "./live-awareness-lab.ts";
 import { spendDesk } from "./lab-spend-gate.ts";
 import type { DraftKept } from "./synthetic-whatsapp.ts";
-import { assertPlain, glance, labDatabase, labWrite } from "./lab-wall.ts";
+import {
+  assertPlain,
+  blankSignIns,
+  glance,
+  isCodexBrainModel,
+  labDatabase,
+  labWrite,
+  withoutSignIns,
+} from "./lab-wall.ts";
 import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
   callerFault,
@@ -212,6 +220,8 @@ import {
   analyzeRecording,
   FEMALE_PARTNER_VOICES,
   mixToMono,
+  brainRecord,
+  loadSelftestBrainEnv,
   paidExtras,
   readBrainEvidence,
   until,
@@ -636,6 +646,8 @@ type CallRecord = Omit<
   notSaved?: true;
   /** When she ended it, if the caller had not yet been given all there was to say. */
   endedEarly?: number;
+  /** What answered for her during it. */
+  brain?: ReturnType<typeof brainRecord>;
 };
 
 type LedgerEntry = ReturnType<Lab["ledgerEvents"]>[number];
@@ -689,6 +701,8 @@ type TypedRecord = {
    * out on.
    */
   beforeOkay?: { sent: ReturnType<Lab["drafts"]> };
+  /** What answered for her during it. */
+  brain?: ReturnType<typeof brainRecord>;
 };
 
 const asEvents = (entries: readonly LedgerEntry[]) =>
@@ -1720,6 +1734,18 @@ export async function run(
   }
   const language = languages[personaId];
   const scenario = build(sayIn(language));
+  const sittings = [scenario.typed, scenario.typedAfter];
+  if (sittings.some((sitting) => sitting?.turns.some(({ files }) => files?.length))) {
+    const named =
+      process.env.OVERSEER_BRAIN_MODEL ||
+      (await loadSelftestBrainEnv({ optional: true, walled: true })).OVERSEER_BRAIN_MODEL;
+    if (isCodexBrainModel(named)) {
+      console.error(
+        `${id}: not started. It attaches files, which ${named ?? "her default model"} does not take.`,
+      );
+      return [2];
+    }
+  }
   let zone: string;
   if (typeof scenario.hour === "number") zone = zoneAt(scenario.hour);
   else {
@@ -1937,13 +1963,21 @@ export async function run(
     } finally {
       desk?.close();
       closed = true;
-      await lab.close();
+      // This side copied from the lab into folders of the run that the daemon never had.
+      await lab.close().finally(() => blankSignIns(evidence));
     }
     closedAt = Date.now();
     // Made now that the daemon has ended, when nothing can swap what they read and write.
     for (const make of packets.splice(0)) await make();
   };
   const { keepsMemory } = scenario.day;
+  /** What answered for her since a moment. A failure is said here too, so that a run can stop. */
+  const brainSince = (since: number) => {
+    const brain = lab.brain(since);
+    for (const why of brain.failures ?? [])
+      console.log(`  Her model failed: ${withoutSignIns(why)}`);
+    return brain;
+  };
   /** A look that breaks says nothing of her, and must not cost the evidence of a paid call. */
   const looked = <T>(look: Promise<T>) =>
     cut.of(
@@ -1959,6 +1993,7 @@ export async function run(
   ) => {
     const folder = join(evidence, name, "private");
     await mkdir(folder, { recursive: true });
+    const began = Date.now();
     const record = await typeIt(lab, sitting, zone, cut, lab.drafts().length);
     // What a later conversation could find. The last sitting is held against it.
     const notSaved = keepsMemory && !(await looked(lab.memorySettled(record.sessionId)));
@@ -1972,6 +2007,7 @@ export async function run(
           ...revisionOfTheRun(),
           ...(programTool && { programTool }),
           ...record,
+          brain: brainSince(began),
           ...(keepsMemory && name === "typed-after" && { saved: await lab.savedMemories() }),
           ...(notSaved && { notSaved }),
           ...(cut.why && { cutShort: cut.why }),
@@ -2097,6 +2133,7 @@ export async function run(
         notesEditedByTheDaemon: await lab.foreignEdits(),
         ...(await lab.sideband(call.startedAt)),
         ledger: lab.ledgerEvents(call.sessionId),
+        brain: brainSince(call.startedAt),
         leftForHer: lab.leftForHer(),
         ...(settled !== undefined && { settled }),
         ...(workWentOn.length && { workWentOn }),

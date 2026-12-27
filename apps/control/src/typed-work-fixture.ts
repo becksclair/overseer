@@ -83,11 +83,13 @@ export async function startTypedWork(
   /** What each worker was told: its system prompt and its task. */
   const workers: { prompt: string; task: string }[] = [];
   /** What the workers do instead of the file work below. */
-  let helper: ((tools: OperatorToolBinding, given: string) => Promise<string>) | undefined;
-  const brain = makeFakeBrainFactory(async (agentId, given, _turn, tools) => {
+  let helper:
+    | ((tools: OperatorToolBinding, given: string, signal: AbortSignal) => Promise<string>)
+    | undefined;
+  const brain = makeFakeBrainFactory(async (agentId, given, _turn, tools, signal) => {
     workers.at(-1)!.task = given;
     await mayStart;
-    if (helper) return helper(tools as OperatorToolBinding, given);
+    if (helper) return helper(tools as OperatorToolBinding, given, signal!);
     if (given === "Break off") throw new Error("The worker's model broke off");
     if (given.startsWith("Write ")) {
       // The statement and instructions appended to the job aren't part of the text.
@@ -157,6 +159,7 @@ export async function startTypedWork(
   /** Requests reach their threads, and nobody can tell. */
   let losesReceipts = false;
   let runtime: Awaited<ReturnType<typeof start>>["runtime"] | undefined;
+  let coordinator: BrainSubagentCoordinator;
   async function startDaemon() {
     const manager = new BrainOperatorManager({
       projectId: BRAIN_PROJECT_ID,
@@ -165,7 +168,7 @@ export async function startTypedWork(
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: model.baseUrl,
     });
-    const coordinator = new BrainSubagentCoordinator({
+    coordinator = new BrainSubagentCoordinator({
       brain: hasRealWorkers ? manager : brain,
       store: ledger.subagents,
       ...workersOf,
@@ -354,6 +357,9 @@ export async function startTypedWork(
     get runtime() {
       return runtime!;
     },
+    get coordinator() {
+      return coordinator;
+    },
     outages,
     /** The model's made-up key. Without it nothing can be sent. */
     keyFile,
@@ -374,6 +380,8 @@ export async function startTypedWork(
     loseAnswers: messenger.loseAnswers,
     installBrowser: messenger.installBrowser,
     workers,
+    /** The threads of the workers that were cleared away. */
+    discarded: brain.discarded,
     /** Scripts what the workers that start from now on do with their tools. */
     helpWith: (does: typeof helper) => void (helper = does),
     stored,

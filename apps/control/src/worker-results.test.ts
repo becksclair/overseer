@@ -703,7 +703,12 @@ describe("the workers of one job", () => {
     const first = made.turns[0]!({ ...answered, decision: "Hotel Sol" });
     await until(() => !job("hotels").running);
     expect(job("hotels").finished).toMatchObject([{ text: "Hotel Sol" }]);
-    expect(job("trains")).toEqual({ running: true, onCard: false, finished: [] });
+    expect(job("trains")).toEqual({
+      running: true,
+      onCard: false,
+      onlyLooks: false,
+      finished: [],
+    });
 
     await Promise.all([first, made.turns[1]!({ ...answered, decision: "The 9:40" })]);
     await until(() => !job("trains").running);

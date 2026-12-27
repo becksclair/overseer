@@ -1,6 +1,9 @@
 /** Where a job puts the ID of an approval to hand its one click over. */
 export const HAND_OVER_FIELD = "purchase_approval";
 
+/** Where the ID goes for a later look at what became of the purchase. */
+export const LOOK_FIELD = "look_after_purchase";
+
 /** What a question about a purchase asks for. */
 export type PurchaseOrder = {
   shop: string;

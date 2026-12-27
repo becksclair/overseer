@@ -4,6 +4,7 @@
  */
 import type { Database } from "bun:sqlite";
 import { RUNS_NOW } from "../apps/control/src/ended-work.ts";
+import { LOOK_FIELD } from "../apps/control/src/purchase-order.ts";
 import { tableExists } from "../apps/control/src/main-conversation.ts";
 import { wholeReply } from "../apps/control/src/voice-note.ts";
 import { alertedCard, type PhoneInboxItem } from "../packages/protocol/src/phone-inbox.ts";
@@ -299,13 +300,17 @@ export function isThinking(log: readonly LogEntry[]): boolean {
   );
 }
 
+/** The workers that were started to look at what became of a purchase. */
+const LOOKS = `SELECT agent_id FROM brain_subagent_events
+  WHERE event_type = 'spawn' AND detail_json ->> '${LOOK_FIELD}' IS NOT NULL`;
+
 /** The jobs of the workers that have not ended. */
-const workingFor = (ledger: Database) =>
+const workingFor = (ledger: Database, besidesLooks = false) =>
   tableExists(ledger, "brain_worker_runs")
     ? ledger
         .query<{ task: string | null }, []>(
           `SELECT r.task_id AS task FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
-           WHERE ${RUNS_NOW}`,
+           WHERE ${RUNS_NOW} ${besidesLooks ? `AND agent_id NOT IN (${LOOKS})` : ""}`,
         )
         .all()
         .map(({ task }) => task)
@@ -316,9 +321,21 @@ const isQueued = (ledger: Database) =>
   tableExists(ledger, "task_dispatches") &&
   ledger.query("SELECT 1 FROM task_dispatches WHERE state = 'queued' LIMIT 1").get() !== null;
 
-/** Whether anything of hers runs, or is still to begin. */
-export const isAtWork = (ledger: Database, log: readonly LogEntry[]) =>
-  isThinking(log) || workingFor(ledger).length > 0 || isQueued(ledger);
+/** The later looks at a purchase that she has started, and whether one of them still runs. */
+export const purchaseLooks = (ledger: Database) => ({
+  started: tableExists(ledger, "brain_subagent_events") ? ledger.query(LOOKS).all().length : 0,
+  stillRuns: workingFor(ledger).length > workingFor(ledger, true).length,
+});
+
+/**
+ * Whether anything of hers runs, or is still to begin. A look at a purchase can wait for hours, and
+ * with `besidesLooks` one that waits does not count.
+ */
+export const isAtWork = (
+  ledger: Database,
+  log: readonly LogEntry[],
+  { besidesLooks = false } = {},
+) => isThinking(log) || workingFor(ledger, besidesLooks).length > 0 || isQueued(ledger);
 
 const handoffOf = ({ event }: DeviceCallEvidence["events"][number]) =>
   event.type === "session.delegation.created" ? (event.delegation as { id: string }).id : undefined;

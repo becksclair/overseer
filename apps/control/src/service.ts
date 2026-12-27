@@ -53,7 +53,8 @@ import {
 } from "@overseer/protocol";
 import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
-import { LANES } from "./operator-lanes.ts";
+import { asOfThread, type DeliveryThread } from "./delivery-thread.ts";
+import { goesOnStill, LANES } from "./operator-lanes.ts";
 import { localClock, OwnerClock } from "./owner-clock.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
@@ -301,6 +302,7 @@ import {
   parseCommandEnvelope,
   parseClientDeliveryControlClientMessage,
   parseClientDeliveryControlServerMessage,
+  type ClientDeliveryControlServerMessage,
   sessionDeletionStatusSchema,
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
   OPERATOR_RUNTIME_MODES,
@@ -504,6 +506,10 @@ type SocketData = {
   androidScreen?: AndroidScreenCapture;
   sessionId?: string;
   epoch?: number;
+  /** The thread that the app was told of when it connected. */
+  thread?: DeliveryThread;
+  /** The device goes on with another session. */
+  isVisit?: boolean;
   /** Its camera, video and desktop access were given up, as it closed or was displaced. */
   isReleased?: boolean;
   owner?: SessionOwner;
@@ -923,6 +929,8 @@ export type ControlServiceOptions = {
   operatorAvailabilitySnapshot?: () => OperatorAvailability | undefined;
   reportDefaultModel?: () => Promise<OperatorModelChoice>;
   threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<SessionModel>;
+  /** Has the owner's thread in this session take over the model that Settings has now, if it can. */
+  followSettings?: (sessionId: string) => void;
   /** Live operator model catalog for the settings capabilities response. */
   operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
   /** Brain models new chats can run, with the daemon's configured one first. */
@@ -1387,6 +1395,32 @@ function principal(value: boolean | AuthPrincipal): AuthPrincipal | undefined {
   return value === false ? undefined : value;
 }
 
+/**
+ * The present thread of a connection whose app was told of an earlier one, if the conversation goes
+ * on from that one. An app hears of its thread only when it connects, and refuses what names
+ * another, so a change of model would cost it all results until it connects again.
+ */
+function threadSince(
+  ledger: Ledger,
+  { sessionId, thread }: SocketData,
+): DeliveryThread | undefined {
+  const now = sessionId && thread ? ledger.operatorGeneration(sessionId) : undefined;
+  if (!now || now.threadGeneration === thread!.threadGeneration) return;
+  return goesOnStill(ledger.database, sessionId!, thread!.threadGeneration) ? now : undefined;
+}
+
+/** Sends an app something about its results, in terms of the thread that it knows. */
+function sendDelivery(
+  ledger: Ledger,
+  socket: { send(data: string): unknown },
+  data: SocketData,
+  message: ClientDeliveryControlServerMessage,
+): void {
+  const parsed = parseClientDeliveryControlServerMessage(message);
+  const known = threadSince(ledger, data) && data.thread;
+  socket.send(JSON.stringify(known ? asOfThread(parsed, known) : parsed));
+}
+
 function handleClientDeliveryMessage(
   ledger: Ledger,
   socket: { send(data: string): unknown },
@@ -1404,30 +1438,34 @@ function handleClientDeliveryMessage(
     fence.connectionEpoch !== data.epoch
   )
     throw new Error("Client delivery identity does not match the authenticated socket");
-  const response =
-    message.type === "client.delivery.read"
-      ? parseClientDeliveryControlServerMessage({
-          type: "client.delivery.batch",
-          batch: ledger.clientDeliveries(message.request),
-        })
-      : message.type === "client.delivery.ack"
-        ? parseClientDeliveryControlServerMessage({
-            type: "client.delivery.receipt",
-            receipt: ledger.acknowledgeClientDelivery(message.ack),
-          })
-        : (() => {
-            const recovered = ledger.claimLatestLateOutcomeRecovery(message.request);
-            return recovered
-              ? parseClientDeliveryControlServerMessage({
-                  type: "client.delivery",
-                  delivery: recovered.delivery,
-                })
-              : parseClientDeliveryControlServerMessage({
-                  type: "client.late_outcome.empty",
-                  result: message.request,
-                });
-          })();
-  socket.send(JSON.stringify(response));
+  const now = threadSince(ledger, data);
+  if (
+    now &&
+    fence.expectedThreadGeneration === data.thread?.threadGeneration &&
+    fence.expectedContextEpoch === data.thread.contextEpoch
+  ) {
+    fence.expectedThreadGeneration = now.threadGeneration;
+    fence.expectedContextEpoch = now.contextEpoch;
+  }
+  if (message.type === "client.delivery.read")
+    return sendDelivery(ledger, socket, data, {
+      type: "client.delivery.batch",
+      batch: ledger.clientDeliveries(message.request),
+    });
+  if (message.type === "client.delivery.ack")
+    return sendDelivery(ledger, socket, data, {
+      type: "client.delivery.receipt",
+      receipt: ledger.acknowledgeClientDelivery(message.ack),
+    });
+  const recovered = ledger.claimLatestLateOutcomeRecovery(message.request);
+  sendDelivery(
+    ledger,
+    socket,
+    data,
+    recovered
+      ? { type: "client.delivery", delivery: recovered.delivery }
+      : { type: "client.late_outcome.empty", result: message.request },
+  );
 }
 
 function readCallDevice(
@@ -2297,6 +2335,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
     );
   }
 
+  /** Lets what belongs to the thread `from` go on with the one that has taken its place, if any. */
+  function goOnFrom(sessionId: string, from: number | undefined): boolean {
+    const to = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    if (!from || !to || from === to) return false;
+    goOn(sessionId, from, to);
+    return true;
+  }
+
+  /** Before the owner's work begins there, so that it runs on the model that they have picked. */
+  function followSettings(sessionId: string): void {
+    if (!options.followSettings) return;
+    const from = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    options.followSettings(sessionId);
+    if (goOnFrom(sessionId, from)) notifySettingsChanged([sessionId]);
+  }
+
   /** Gives the thread of another model what is open of the one before, apart from what is stored. */
   function goOn(sessionId: string, from: number, to: number): void {
     pluginApprovals.goOn(sessionId, from, to);
@@ -2830,14 +2884,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       payload: { kind: "voice_update_batch", batch },
     });
     if (!result.duplicate)
-      (socket as any).send(
-        JSON.stringify(
-          parseClientDeliveryControlServerMessage({
-            type: "client.delivery",
-            delivery: result.delivery,
-          }),
-        ),
-      );
+      sendDelivery(ledger, socket as any, data, {
+        type: "client.delivery",
+        delivery: result.delivery,
+      });
   };
 
   const notifyDecisionWaiters = () => {
@@ -4892,6 +4942,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             body.settings,
           );
           notifySettingsChanged();
+          // An app that is open sees at once what the model can do.
+          for (const { sessionId, isVisit } of clients.values())
+            if (sessionId && !isVisit) followSettings(sessionId);
           return json(updated);
         } catch (error) {
           if (busy(error)) return ledgerBusy();
@@ -5577,8 +5630,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : undefined;
           const from = ledger.operatorGeneration(sessionId)?.threadGeneration;
           const result = await options.threadModel(sessionId, choice);
-          const to = ledger.operatorGeneration(sessionId)?.threadGeneration;
-          if (choice && from && to && from !== to) goOn(sessionId, from, to);
+          if (choice) goOnFrom(sessionId, from);
           if (request.method === "PATCH") notifySettingsChanged([sessionId]);
           return json(result);
         } catch (error) {
@@ -5794,7 +5846,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             // Test doubles may not persist a session timeline; the runtime still rejects
             // any call that cannot resolve an authenticated client owner.
           }
-          const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           const sessionChannel = parseSessionChannel(body.sessionChannel);
           const callerNumber = parseOptionalCallerNumber(body.callerNumber);
           const callDirection = parsePhoneCallDirection(body.callDirection);
@@ -5804,6 +5855,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             callerNumber !== undefined ||
             callDirection !== undefined ||
             outboundBrief !== undefined;
+          if (!requestsPhoneCall) followSettings(body.sessionId);
+          const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           if (requestsPhoneCall && authenticated.kind === "device") {
             const role = phoneLineControl.deviceRole(authenticated.deviceId);
             if (role === "disabled") {
@@ -6243,6 +6296,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }
             })();
             const generation = ledger.operatorGeneration(init.sessionId);
+            data.thread = generation;
+            data.isVisit = init.visit;
             const acceptsCalendar =
               value.callCalendar === 1 &&
               !!voiceCallId &&
@@ -6306,14 +6361,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 expectedContextEpoch: generation.contextEpoch,
                 afterCursor: 0,
               }))
-                socket.send(
-                  JSON.stringify(
-                    parseClientDeliveryControlServerMessage({
-                      type: "client.delivery",
-                      delivery,
-                    }),
-                  ),
-                );
+                sendDelivery(ledger, socket, data, { type: "client.delivery", delivery });
             data.sessionChannel = init.sessionChannel;
             const phoneLineDeviceId =
               init.sessionChannel === "phone_call"
@@ -7218,6 +7266,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               epoch: command.connectionEpoch,
             }));
           if (command.type === "TaskSteer") {
+            if (data.epoch === command.connectionEpoch) followSettings(command.sessionId);
             if (data.epoch !== command.connectionEpoch) {
               // An exact replay can receive its durable receipt across reconnects.
               if (!ledger.commandResult(command))
@@ -9106,14 +9155,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         owner: data.owner,
       });
       if (!result.duplicate)
-        (socket as any).send(
-          JSON.stringify(
-            parseClientDeliveryControlServerMessage({
-              type: "client.delivery",
-              delivery: result.delivery,
-            }),
-          ),
-        );
+        sendDelivery(ledger, socket as any, data, {
+          type: "client.delivery",
+          delivery: result.delivery,
+        });
       return result;
     },
     /** `rest` is what is left to tell of it, if the call has been told a part. */
@@ -9154,14 +9199,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         rest,
       );
       if (result && !result.duplicate)
-        (socket as any).send(
-          JSON.stringify(
-            parseClientDeliveryControlServerMessage({
-              type: "client.delivery",
-              delivery: result.delivery,
-            }),
-          ),
-        );
+        sendDelivery(ledger, socket as any, data, {
+          type: "client.delivery",
+          delivery: result.delivery,
+        });
       return result;
     },
     broadcastPluginsChanged(fingerprint: string): void {

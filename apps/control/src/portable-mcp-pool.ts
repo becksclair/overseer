@@ -88,6 +88,7 @@ import {
   type PortableMcpServerId,
   type PortableMcpTarget,
 } from "./portable-mcp-target.ts";
+import type { Reopening } from "./purchase-look.ts";
 import type { PurchaseOrder } from "./purchase-order.ts";
 import { Refused, withHandedFiles, withoutHandedBytes, type HandedFile } from "./worker-files.ts";
 
@@ -129,7 +130,7 @@ export function evaluatePluginToolPermission(
  * Whether a tool says that it only reads, or that it neither destroys anything nor reaches beyond
  * its plugin. A hint that is missing says the opposite, as in the MCP specification.
  */
-const isHarmless = (hints: CachedMcpToolAnnotations | undefined): boolean =>
+export const isHarmless = (hints: CachedMcpToolAnnotations | undefined): boolean =>
   onlyReads(hints) || (hints?.destructiveHint === false && hints.openWorldHint === false);
 
 /**
@@ -421,6 +422,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   files?: ReviewedFiles;
   /** The helper that wrote `message`. Without one, the operator did. */
   author?: MessageAuthor;
+  /** The helper that makes this call, if one does. */
+  by?: string;
   /** What the call is about, in the plugin's words, when its arguments alone do not say. */
   details?: ActionDetails;
   /** The plugin has other servers, which can offer a tool of the same name. */
@@ -461,7 +464,9 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * said nothing since the last reply, so only a tool that says it is harmless goes without a card,
    * whatever their settings. `low_risk`: an earlier run acted with this tool, so full access does
    * not cover what would need approval without it. `ask`: an earlier run made exactly this call, and
-   * the owner has said something since, so only they know whether they want it again.
+   * the owner has said something since, so only they know whether they want it again. `harmless` also
+   * holds where a call could pay once more for a purchase that the owner approved. `by` is the helper
+   * that makes the call, if one does.
    */
   followUpLimit?:
     | ((call: {
@@ -469,6 +474,7 @@ export type PortableMcpCallAuthorization = ((invocation: {
         server: string;
         tool: CachedMcpTool;
         arguments: Record<string, unknown>;
+        by?: string;
       }) => "ask" | "harmless" | "low_risk" | undefined)
     | undefined;
   /**
@@ -491,6 +497,23 @@ export type PortableMcpCallAuthorization = ((invocation: {
   handOver?:
     | ((purchase: { approvalId: string; from?: string; to?: string }) => string | (() => void))
     | undefined;
+  /** What a later look at an approved purchase may do with these plugins, or why there is none. */
+  lookAfter?:
+    | ((approvalId: string, plugins: readonly string[]) => string | PurchaseLook)
+    | undefined;
+};
+
+/** Allows only reading, and opening again what was opened after the payment. */
+export type PurchaseLook = PortableMcpCallAuthorization & {
+  /** The request, which has one look at a time. */
+  taskId: string;
+  mayOpen: () => readonly Reopening[];
+  /**
+   * From now on the click of every purchase that was approved in this request counts as made. It is
+   * called before anything of the look is prepared, so that no click comes in between. Gives back how
+   * to undo that if the look could not start.
+   */
+  begin: () => () => void;
 };
 
 export type PortableMcpCallOutcome = {

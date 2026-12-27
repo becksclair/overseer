@@ -546,11 +546,16 @@ export function readingChecks(
       continue;
     }
     const fault = answerFault(question, stated);
+    // A draft can name the thing and leave it in doubt, so its own words say what is wrong.
+    const why =
+      fault && question.of === "drafts" && !stated.length
+        ? `The reader took nothing as plainly asked for in ${drafts.map(({ to, text }) => `the draft to ${to}: “${text}”`).join(", ")}`
+        : fault;
     checks.push({
       id: question.id,
       status: fault ? (stated.length ? "fail" : missing) : short ? "unverified" : "pass",
       detail: fault
-        ? `${fault}${evidence && ` ("${evidence}")`}`
+        ? `${why}${evidence && ` ("${evidence}")`}`
         : short
           ? `Only ${laterAnswers} later answer(s), ${grading.laterAnswers} needed`
           : `${stated.join(", ")}${evidence && ` ("${evidence}")`}`,

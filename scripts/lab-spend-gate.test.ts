@@ -82,13 +82,37 @@ function lab(
     sent.push(url);
     return provider(url);
   }) as typeof fetch;
-  return { desk, refused, sent, ask: gated(inner, desk.url), looked: () => looked };
+  return {
+    desk,
+    refused,
+    sent,
+    ask: gated(inner, desk.url),
+    /** The same gate in a run that the wall gave a ChatGPT sign-in. */
+    onPlan: gated(inner, desk.url, { chatGptPlan: true }),
+    looked: () => looked,
+  };
 }
 
 test("the most a request can cost takes its input at the dearer of the two rates", () => {
   const ask = { provider: "openai", model: "gpt-6-luna", maxOutput: 0, searches: 0 } as const;
   // A request this long is at $0.20 a million read and $0.25 written to the cache.
   expect(mostUsd({ ...ask, bytes: 1_000_000 })).toBeCloseTo(0.25);
+});
+
+test("a ChatGPT plan's requests pass unasked, only where the run is on one, and nothing else does", async () => {
+  const { desk, refused, sent, ask, onPlan, looked } = lab(0.05, () => new Response("answered"));
+  const codex = "https://chatgpt.com/backend-api/codex/responses";
+  const turn = { method: "POST", body: JSON.stringify({ model: "gpt-6.1-terra", input: [] }) };
+
+  expect(await (await onPlan(codex, turn)).text()).toBe("answered");
+  expect([sent, looked(), desk.spent]).toEqual([[codex], 0, { openaiUsd: 0, otherUsd: 0 }]);
+  // A host with no price stays held back, on a plan too.
+  for (const host of ["chatgpt.example.test", "api.chatgpt.com"])
+    await expect(onPlan(`https://${host}/v1/responses`, turn)).rejects.toThrow("No price");
+  // And a run that was not started on a ChatGPT model has no price for ChatGPT.
+  await expect(ask(codex, turn)).rejects.toThrow("No price");
+  expect(sent).toEqual([codex]);
+  expect(refused).toHaveLength(3);
 });
 
 test("an image counts for the most a provider bills one, not for its bytes", async () => {
