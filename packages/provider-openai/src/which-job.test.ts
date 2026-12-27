@@ -481,8 +481,7 @@ describe("a rule or a reminder that is changed", () => {
     expect(rest).toHaveLength(1);
   });
 
-  // Skipped while `ASKS_PUTS_RIGHT` is off: the question takes talk for a correction.
-  test.skip("both also happen on the Mac if only the question of what they put right tells", async () => {
+  test("both also happen on the Mac if only the question of what they put right tells", async () => {
     const onMac = { desktopMode: () => "on" as const, snapshotConnectionEpoch: () => 1 };
     const c = await call([FERNS, CAT], { ...options, ...onMac });
     const words = "Stop one of those two, and from now on it's Tom before Nora.";
@@ -494,6 +493,58 @@ describe("a rule or a reminder that is changed", () => {
     expect(rest).toHaveLength(1);
     // The jobs are judged again by somebody who knows what is saved.
     expect(c.askedOfJobs().map(({ input }) => input.includes(TOLD))).toEqual([false, true]);
+  });
+
+  describe("on the Mac, with the answers that were counted", () => {
+    const onMac = { desktopMode: () => "on" as const, snapshotConnectionEpoch: () => 1 };
+
+    // The other questions say no here, if hardly, and the judge of the jobs hears nothing more in it. So
+    // a stop is not taken for one alone, though now and then a mere stop goes to the work as well.
+    test("both also happen if the reason for the stop is what replaces the rule", async () => {
+      const c = await call([FERNS, CAT], { ...options, ...onMac });
+      const words = "Drop the cat sitter, Tom's our person for that now.";
+      await c.hears(
+        words,
+        {
+          intent: ["cancel", 0.28],
+          stops: ["job_2"],
+          chance: 0.97,
+          needs_screen: ["no"],
+          asks_more: ["no", 0.66],
+          changes_kept: ["no", 0.12],
+          lasting_wish: ["no", 0.9],
+          puts_right: ["arrangement", 0.6],
+        },
+        "item",
+      );
+      expect(c.stopped()).toEqual(["cat"]);
+      const rest = c.calls.filter(({ name }) => name !== "cancel_operator_task");
+      expect(rest).toMatchObject([{ name: "steer_operator", instruction: words, isLasting: true }]);
+      expect(rest).toHaveLength(1);
+    });
+
+    test("she asks which one is to stop, and the correction is not lost", async () => {
+      const c = await call([CAT, FERRY], { ...options, ...onMac });
+      const words = "Stop one of those two, and from now on it's Tom before Nora.";
+      await c.hears(
+        words,
+        {
+          intent: ["cancel", 0.19],
+          stops: ["unclear"],
+          chance: 0.83,
+          needs_screen: ["no"],
+          asks_more: ["yes", 0.94],
+          changes_kept: ["no", 0],
+          puts_right: ["arrangement", 0.46],
+        },
+        "item",
+      );
+      expect(c.calls).toMatchObject([
+        { name: "delegate_to_operator", instruction: words, isLasting: true },
+      ]);
+      expect(c.calls).toHaveLength(1);
+      expect(c.given().join()).toContain(stopUnclear);
+    });
   });
 
   test("both also happen if other words have started work meanwhile", async () => {
