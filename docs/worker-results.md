@@ -96,10 +96,13 @@ Code holds the limits, whatever access the plugin has:
 - Nobody can tell which call paid. So the address must have been opened after the last call since the
   approval that did more than open one, and nothing until then may have named its path, in whatever
   argument of whatever call. The path counts as it is written and as a browser asks for it, so
-  `/shop/./checkout` is `/shop/checkout`. That is a comparison of text, so it can also rule out an
-  address that has nothing to do with the payment. If there was no such call, opening an address may itself
-  have been the payment, and nothing can be opened again. The same goes once a second purchase was
-  approved in the request. Then the worker reads the open tab and says that it may be out of date.
+  `/shop/./checkout` is `/shop/checkout`. An argument that is an address is taken as a whole. In any
+  other one, such as a script, the parts with a slash between spaces, quotes and signs like `=` count.
+  That is a comparison of text, so it can also rule out an address that has nothing to do with the
+  payment, and it can miss a path that a script writes in another way or puts together. If there was no
+  such call, opening an address may itself have been the payment, and nothing can be opened again. The
+  same goes once a second purchase was approved in the request. Then the worker reads the open tab and
+  says that it may be out of date.
 - It cannot click, type, scroll, run a script or put up a card. A tool that the plugin asks the
   owner about before each call stays closed too.
 - Once a look begins, every approval of a purchase in that request is closed: of any order, for any job

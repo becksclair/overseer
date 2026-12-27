@@ -161,6 +161,52 @@ describe("what a look may open again", () => {
     expect(again(script, approval, call(), opens(plain))).toEqual([]);
   });
 
+  test("is no address that was opened before, whatever characters stand in it", () => {
+    const pay = `${SITE}/shop/pay`;
+    for (const same of [
+      `${SITE}/shop/last step/../pay`,
+      `${SITE}/shop/pen's/../pay`,
+      `${SITE}/shop/item=red/../pay`,
+      `${SITE}/shop/a&b/../pay`,
+      `${SITE}/shop/<"a">/../pay`,
+      `${SITE}/shop/a\\/../../pay`,
+      `${SITE}/shop/p\na\ty`,
+      `${SITE}/shop/./pay`.replaceAll("/", "\\"),
+      `${SITE}/shop/./pay`.replace("//", ""),
+    ])
+      for (const [before, since] of [
+        [same, pay],
+        [pay, same],
+        [same, same],
+      ] as const)
+        for (const earlier of [opens(before), navigates({ url: before, initScript: "pay()" })])
+          expect(again(earlier, approval, call(), opens(since), opens(ORDERS))).toEqual([ORDERS]);
+  });
+
+  test("looks at a long argument once, and only at its parts with a slash", () => {
+    const words = "word ".repeat(20_000);
+    const checkout = opens(`${SITE}/shop/checkout`);
+    const parse = spyOn(URL, "parse");
+    try {
+      for (const [text, parts] of [
+        ["a".repeat(100_000), 0],
+        [words, 0],
+        [`${words}/shop/./checkout ${words}`, 1],
+        ["/shop/./checkout ".repeat(5_000), 5_000],
+      ] as const) {
+        parse.mockClear();
+        const found = again(navigates({ text }), approval, call(), checkout);
+        expect(found).toEqual(parts ? [] : [`${SITE}/shop/checkout`]);
+        const looked = parse.mock.calls.map(([address]) => String(address));
+        // Beside the parts: the text as a whole, and the address that is compared.
+        expect(looked.length).toBe(parts + 2);
+        expect(looked.join("").length).toBeLessThan(2 * text.length + 100);
+      }
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
   test("is nothing once a second purchase was approved, as it may belong to that one", () => {
     const other = call({ purchase: {}, state: "approved" });
     const declined = call({ purchase: {}, state: "declined" });

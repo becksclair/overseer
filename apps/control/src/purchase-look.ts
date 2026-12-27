@@ -47,15 +47,21 @@ export function openingOf(tool: string, args: Record<string, unknown>): Opening 
   return { address: url, arguments: args };
 }
 
-/** The path of an address as a browser asks for it, also of one that names no host. */
-const pathOf = (address: string) => URL.parse(address, "http://host")?.pathname ?? "";
+/** The path of an address as a browser asks for it. Only one that names no host needs a base. */
+const pathOf = (address: string, base?: string) => URL.parse(address, base)?.pathname ?? "";
 const spellings = (path: string) => [path, unescape(path)];
 /** A script can have a backslash before each slash, and a shop can take two slashes for one. */
 const plain = (text: string) => text.replaceAll("\\", "").replaceAll(/\/+/gu, "/").toLowerCase();
 
-/** The paths that a text names, as far as they stand on their own in it, in a script for example. */
-const pathsIn = (text: string) =>
-  (text.replaceAll("\\/", "/").match(/[^\s"'`<>?#&=]*\/[^\s"'`<>?#&=]*/gu) ?? []).map(pathOf);
+/** The path of a text that is an address, and those that stand on their own in it, as in a script. */
+const pathsIn = (text: string) => [
+  pathOf(text),
+  ...text
+    .replaceAll("\\/", "/")
+    .split(/[\s"'`<>?#&=]/u)
+    .filter((part) => part.includes("/"))
+    .map((part) => pathOf(part, "http://host")),
+];
 
 /** All that calls were given, as it is written and with each path in it as a browser asks for it. */
 const textOf = (calls: readonly RequestCall[]) =>
