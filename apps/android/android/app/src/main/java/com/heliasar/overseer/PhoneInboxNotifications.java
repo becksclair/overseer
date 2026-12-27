@@ -10,7 +10,6 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.service.notification.StatusBarNotification;
@@ -356,7 +355,6 @@ public final class PhoneInboxNotifications {
 
     private static boolean canPost(NotificationManager manager) {
         if (manager == null || !manager.areNotificationsEnabled()) return false;
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true;
         NotificationChannel hidden = manager.getNotificationChannel(HIDDEN_CHANNEL_ID);
         NotificationChannel channel = new NotificationChannel(
             CHANNEL_ID,

@@ -7,7 +7,6 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Binder;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
@@ -17,7 +16,6 @@ import android.telephony.PreciseCallState;
 import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
 import androidx.annotation.Keep;
-import androidx.annotation.RequiresApi;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONException;
@@ -29,7 +27,7 @@ import org.json.JSONObject;
  * - bridge cellular {@code VOICE_DOWNLINK} RX and {@code incall_music_uplink} TX audio directly
  *   through kernel pipes to {@link PhoneLineNativeWebRtcSession} (with Bluetooth listen-in control),
  * - observe exact {@code PreciseCallState} transitions via {@code TelephonyCallback.PreciseCallStateListener}
- *   (API 31+, {@code READ_PRECISE_PHONE_STATE}), and
+ *   ({@code READ_PRECISE_PHONE_STATE}), and
  * - place / end outbound companion calls via {@code TelecomManager} without holding {@code ROLE_DIALER}.
  */
 @Keep
@@ -164,11 +162,6 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
                 out.put("error", "PreciseCallState callback is required");
                 return out.toString();
             }
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                out.put("ok", false);
-                out.put("error", "PreciseCallState requires Android 12 (API 31+)");
-                return out.toString();
-            }
             synchronized (preciseLock) {
                 unregisterPreciseCallCallbackLocked();
                 Context privCtx = PhoneLineNativeAudioEngine.resolveAudioContext(baseContext);
@@ -178,7 +171,7 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
                     out.put("error", "TelephonyManager unavailable in privileged context");
                     return out.toString();
                 }
-                registerPreciseApi31Locked(tm, callback);
+                registerPreciseLocked(tm, callback);
             }
             out.put("ok", true);
         } catch (Throwable err) {
@@ -187,8 +180,7 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
         return out.toString();
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.S)
-    private void registerPreciseApi31Locked(
+    private void registerPreciseLocked(
         TelephonyManager tm,
         IPhoneLinePreciseCallCallback callback
     ) throws Exception {
@@ -267,8 +259,7 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
         }
         preciseDeathRecipient = null;
         remotePreciseCallback = null;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-                && registeredTelephonyManager != null
+        if (registeredTelephonyManager != null
                 && registeredPreciseCallback instanceof TelephonyCallback cb) {
             try {
                 registeredTelephonyManager.unregisterTelephonyCallback(cb);
@@ -314,11 +305,6 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
     public String endCallPrivileged() {
         JSONObject out = new JSONObject();
         try {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-                out.put("ok", false);
-                out.put("error", "TelecomManager.endCall requires Android 9+");
-                return out.toString();
-            }
             Context privCtx = PhoneLineNativeAudioEngine.resolveAudioContext(baseContext);
             TelecomManager telecom = (TelecomManager) privCtx.getSystemService(Context.TELECOM_SERVICE);
             if (telecom == null) {
@@ -337,7 +323,6 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
         return out.toString();
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.S)
     private static final class PreciseCallback extends TelephonyCallback
             implements TelephonyCallback.PreciseCallStateListener {
         private final IPhoneLinePreciseCallCallback target;

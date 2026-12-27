@@ -243,14 +243,13 @@ async function main() {
       payload: run.enrollmentPayload,
       emulatorLoopback: true,
     });
-    if (Number((await adb("shell", "getprop", "ro.build.version.sdk")).text().trim()) >= 33)
-      await adb(
-        "shell",
-        "pm",
-        "grant",
-        ANDROID_DEBUG_APPLICATION_ID,
-        "android.permission.POST_NOTIFICATIONS",
-      );
+    await adb(
+      "shell",
+      "pm",
+      "grant",
+      ANDROID_DEBUG_APPLICATION_ID,
+      "android.permission.POST_NOTIFICATIONS",
+    );
     await ui("open", ANDROID_DEBUG_APPLICATION_ID, "--relaunch");
     await ui("wait", "text", "Start voice", "20000");
     console.log("Enrolled; ready for voice.");

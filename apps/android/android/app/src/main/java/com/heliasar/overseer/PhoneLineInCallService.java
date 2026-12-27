@@ -8,11 +8,9 @@ import android.app.PendingIntent;
 import android.app.Person;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.os.Build;
 import android.os.IBinder;
 import android.os.OutcomeReceiver;
 import android.telecom.Call;
-import android.telecom.CallAudioState;
 import android.telecom.CallEndpoint;
 import android.telecom.CallEndpointException;
 import android.telecom.DisconnectCause;
@@ -22,7 +20,6 @@ import android.telecom.TelecomManager;
 import android.telecom.VideoProfile;
 import android.util.Log;
 import androidx.annotation.NonNull;
-import androidx.annotation.RequiresApi;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -91,7 +88,7 @@ public final class PhoneLineInCallService extends InCallService {
     private final Map<String, Call> idToCall = new LinkedHashMap<>();
     private final Map<Call, Call.Callback> callCallbacks = new HashMap<>();
     private final ConcurrentHashMap<String, Object> dtmfLocks = new ConcurrentHashMap<>();
-    private final AtomicReference<Map<String, Object>> api34EndpointsById =
+    private final AtomicReference<Map<String, CallEndpoint>> endpointsById =
         new AtomicReference<>(Map.of());
     private final ExecutorService routeExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "overseer-phone-route-cb");
@@ -146,7 +143,7 @@ public final class PhoneLineInCallService extends InCallService {
             }
         }
         dtmfLocks.clear();
-        api34EndpointsById.set(Map.of());
+        endpointsById.set(Map.of());
     }
 
     @Override
@@ -229,63 +226,27 @@ public final class PhoneLineInCallService extends InCallService {
     }
 
     @Override
-    @RequiresApi(api = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     public void onCallEndpointChanged(@NonNull CallEndpoint callEndpoint) {
         super.onCallEndpointChanged(callEndpoint);
         String id = callEndpoint.getIdentifier().toString();
-        Map<String, Object> next = new HashMap<>(api34EndpointsById.get());
+        Map<String, CallEndpoint> next = new HashMap<>(endpointsById.get());
         next.put(id, callEndpoint);
-        api34EndpointsById.set(Collections.unmodifiableMap(next));
+        endpointsById.set(Collections.unmodifiableMap(next));
         controller().onActiveAudioEndpointChanged(endpointInfo(callEndpoint));
     }
 
     @Override
-    @RequiresApi(api = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     public void onAvailableCallEndpointsChanged(@NonNull List<CallEndpoint> availableEndpoints) {
         super.onAvailableCallEndpointsChanged(availableEndpoints);
-        Map<String, Object> next = new HashMap<>(availableEndpoints.size());
+        Map<String, CallEndpoint> next = new HashMap<>(availableEndpoints.size());
         List<PhoneLineAudioRouteSelector.EndpointInfo> infos = new ArrayList<>(availableEndpoints.size());
         for (CallEndpoint ep : availableEndpoints) {
             String id = ep.getIdentifier().toString();
             next.put(id, ep);
             infos.add(endpointInfo(ep));
         }
-        api34EndpointsById.set(Collections.unmodifiableMap(next));
+        endpointsById.set(Collections.unmodifiableMap(next));
         controller().onAvailableAudioEndpointsChanged(infos);
-    }
-
-    @Override
-    @SuppressWarnings("deprecation")
-    public void onCallAudioStateChanged(CallAudioState audioState) {
-        super.onCallAudioStateChanged(audioState);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE || audioState == null) {
-            return;
-        }
-        List<PhoneLineAudioRouteSelector.EndpointInfo> available = new ArrayList<>();
-        int supported = audioState.getSupportedRouteMask();
-        if ((supported & CallAudioState.ROUTE_WIRED_HEADSET) != 0) {
-            available.add(new PhoneLineAudioRouteSelector.EndpointInfo(
-                "legacy-wired", "Wired Headset", PhoneLineAudioRouteSelector.ROUTE_WIRED_HEADSET
-            ));
-        }
-        if ((supported & CallAudioState.ROUTE_EARPIECE) != 0) {
-            available.add(new PhoneLineAudioRouteSelector.EndpointInfo(
-                "legacy-earpiece", "Earpiece", PhoneLineAudioRouteSelector.ROUTE_EARPIECE
-            ));
-        }
-        if ((supported & CallAudioState.ROUTE_SPEAKER) != 0) {
-            available.add(new PhoneLineAudioRouteSelector.EndpointInfo(
-                "legacy-speaker", "Speaker", PhoneLineAudioRouteSelector.ROUTE_SPEAKER
-            ));
-        }
-        if ((supported & CallAudioState.ROUTE_BLUETOOTH) != 0) {
-            available.add(new PhoneLineAudioRouteSelector.EndpointInfo(
-                "legacy-bluetooth", "Bluetooth", PhoneLineAudioRouteSelector.ROUTE_BLUETOOTH
-            ));
-        }
-        controller().onAvailableAudioEndpointsChanged(available);
-        controller().onActiveAudioEndpointChanged(legacyActiveEndpoint(audioState.getRoute()));
-        controller().onMuteStateChanged(audioState.isMuted());
     }
 
     PhoneLineCallController.CommandOutcome answerCall(String requestedCallId) {
@@ -299,7 +260,6 @@ public final class PhoneLineInCallService extends InCallService {
         return PhoneLineCallController.CommandOutcome.success(target.getKey());
     }
 
-    @SuppressWarnings("deprecation")
     PhoneLineCallController.CommandOutcome endCall(String requestedCallId) {
         Map.Entry<String, Call> target = (requestedCallId != null && !requestedCallId.isBlank())
             ? resolveCall(requestedCallId, call -> callStateOf(call) != Call.STATE_DISCONNECTED)
@@ -310,11 +270,7 @@ public final class PhoneLineInCallService extends InCallService {
         Call call = target.getValue();
         int state = callStateOf(call);
         if (state == Call.STATE_RINGING || state == Call.STATE_SIMULATED_RINGING) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                call.reject(Call.REJECT_REASON_DECLINED);
-            } else {
-                call.reject(false, null);
-            }
+            call.reject(Call.REJECT_REASON_DECLINED);
         } else {
             call.disconnect();
         }
@@ -357,44 +313,20 @@ public final class PhoneLineInCallService extends InCallService {
         }
     }
 
-    @SuppressWarnings("deprecation")
     PhoneLineCallController.CommandOutcome requestAudioRoute(String targetRoute) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            PhoneLineAudioRouteSelector.EndpointInfo match =
-                PhoneLineAudioRouteSelector.selectForTargetRoute(targetRoute, controller().availableEndpoints());
-            if (match == null) {
-                return PhoneLineCallController.CommandOutcome.failure(
-                    "Requested audio route unavailable: " + targetRoute
-                );
-            }
-            return requestEndpointById(match.id());
+        PhoneLineAudioRouteSelector.EndpointInfo match =
+            PhoneLineAudioRouteSelector.selectForTargetRoute(targetRoute, controller().availableEndpoints());
+        if (match == null) {
+            return PhoneLineCallController.CommandOutcome.failure(
+                "Requested audio route unavailable: " + targetRoute
+            );
         }
-        int legacyRoute = switch (targetRoute == null ? "" : targetRoute) {
-            case PhoneLineAudioRouteSelector.ROUTE_SPEAKER -> CallAudioState.ROUTE_SPEAKER;
-            case PhoneLineAudioRouteSelector.ROUTE_EARPIECE -> CallAudioState.ROUTE_EARPIECE;
-            case PhoneLineAudioRouteSelector.ROUTE_BLUETOOTH -> CallAudioState.ROUTE_BLUETOOTH;
-            default -> CallAudioState.ROUTE_WIRED_OR_EARPIECE;
-        };
-        setAudioRoute(legacyRoute);
-        return PhoneLineCallController.CommandOutcome.success(controller().currentCallState().callId());
+        return requestEndpointById(match.id());
     }
 
     PhoneLineCallController.CommandOutcome requestEndpointById(String endpointId) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            return requestEndpointByIdApi34(endpointId);
-        }
-        return switch (endpointId == null ? "" : endpointId) {
-            case "legacy-speaker" -> requestAudioRoute(PhoneLineAudioRouteSelector.ROUTE_SPEAKER);
-            case "legacy-earpiece" -> requestAudioRoute(PhoneLineAudioRouteSelector.ROUTE_EARPIECE);
-            case "legacy-bluetooth" -> requestAudioRoute(PhoneLineAudioRouteSelector.ROUTE_BLUETOOTH);
-            default -> requestAudioRoute(PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET);
-        };
-    }
-
-    @RequiresApi(api = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    private PhoneLineCallController.CommandOutcome requestEndpointByIdApi34(String endpointId) {
-        Object raw = endpointId != null ? api34EndpointsById.get().get(endpointId) : null;
-        if (!(raw instanceof CallEndpoint target)) {
+        CallEndpoint target = endpointId != null ? endpointsById.get().get(endpointId) : null;
+        if (target == null) {
             return PhoneLineCallController.CommandOutcome.failure("Unknown audio endpoint: " + endpointId);
         }
         if (routeExecutor.isShutdown()) {
@@ -546,7 +478,6 @@ public final class PhoneLineInCallService extends InCallService {
     }
 
     private void ensureCallNotificationChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager == null) return;
 
@@ -577,7 +508,6 @@ public final class PhoneLineInCallService extends InCallService {
         }
     }
 
-    @SuppressWarnings("deprecation")
     private void updateCallNotification(String callId, int callState, String callerLabel) {
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager == null) return;
@@ -592,8 +522,7 @@ public final class PhoneLineInCallService extends InCallService {
         if (!plan.postIncoming() && !plan.postOngoing()) {
             return;
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
             return;
         }
@@ -628,10 +557,7 @@ public final class PhoneLineInCallService extends InCallService {
             ? INCOMING_CALL_NOTIFICATION_ID
             : ONGOING_CALL_NOTIFICATION_ID;
 
-        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-            ? new Notification.Builder(this, channelId)
-            : new Notification.Builder(this);
-
+        Notification.Builder builder = new Notification.Builder(this, channelId);
         builder.setSmallIcon(android.R.drawable.sym_action_call)
             .setContentTitle(ringing ? "Incoming call" : "Active call")
             .setContentText(callerLabel)
@@ -643,20 +569,11 @@ public final class PhoneLineInCallService extends InCallService {
         if (ringing) {
             builder.setFullScreenIntent(openUiIntent, true);
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            Person caller = new Person.Builder().setName(callerLabel).setImportant(true).build();
-            Notification.CallStyle style = ringing
-                ? Notification.CallStyle.forIncomingCall(caller, declineIntent, answerIntent)
-                : Notification.CallStyle.forOngoingCall(caller, hangupIntent);
-            builder.setStyle(style);
-        } else {
-            if (ringing) {
-                builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", declineIntent);
-                builder.addAction(android.R.drawable.sym_action_call, "Answer", answerIntent);
-            } else {
-                builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Hang Up", hangupIntent);
-            }
-        }
+        Person caller = new Person.Builder().setName(callerLabel).setImportant(true).build();
+        Notification.CallStyle style = ringing
+            ? Notification.CallStyle.forIncomingCall(caller, declineIntent, answerIntent)
+            : Notification.CallStyle.forOngoingCall(caller, hangupIntent);
+        builder.setStyle(style);
 
         try {
             manager.notify(notificationId, builder.build());
@@ -679,15 +596,13 @@ public final class PhoneLineInCallService extends InCallService {
 
     @SuppressWarnings("deprecation")
     private static int callStateOf(Call call) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            Call.Details details = call.getDetails();
-            if (details != null) return details.getState();
-        }
+        Call.Details details = call.getDetails();
+        if (details != null) return details.getState();
         return call.getState();
     }
 
     private static String directionOf(Call.Details details, int state) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && details != null) {
+        if (details != null) {
             int dir = details.getCallDirection();
             if (dir == Call.Details.DIRECTION_INCOMING) return PhoneLineCallState.DIRECTION_INBOUND;
             if (dir == Call.Details.DIRECTION_OUTGOING) return PhoneLineCallState.DIRECTION_OUTBOUND;
@@ -723,7 +638,6 @@ public final class PhoneLineInCallService extends InCallService {
         };
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     private static PhoneLineAudioRouteSelector.EndpointInfo endpointInfo(CallEndpoint ep) {
         String type = switch (ep.getEndpointType()) {
             case CallEndpoint.TYPE_EARPIECE -> PhoneLineAudioRouteSelector.ROUTE_EARPIECE;
@@ -739,23 +653,5 @@ public final class PhoneLineInCallService extends InCallService {
             name != null ? name.toString() : "",
             type
         );
-    }
-
-    @SuppressWarnings("deprecation")
-    private static PhoneLineAudioRouteSelector.EndpointInfo legacyActiveEndpoint(int route) {
-        return switch (route) {
-            case CallAudioState.ROUTE_WIRED_HEADSET -> new PhoneLineAudioRouteSelector.EndpointInfo(
-                "legacy-wired", "Wired Headset", PhoneLineAudioRouteSelector.ROUTE_WIRED_HEADSET
-            );
-            case CallAudioState.ROUTE_SPEAKER -> new PhoneLineAudioRouteSelector.EndpointInfo(
-                "legacy-speaker", "Speaker", PhoneLineAudioRouteSelector.ROUTE_SPEAKER
-            );
-            case CallAudioState.ROUTE_BLUETOOTH -> new PhoneLineAudioRouteSelector.EndpointInfo(
-                "legacy-bluetooth", "Bluetooth", PhoneLineAudioRouteSelector.ROUTE_BLUETOOTH
-            );
-            default -> new PhoneLineAudioRouteSelector.EndpointInfo(
-                "legacy-earpiece", "Earpiece", PhoneLineAudioRouteSelector.ROUTE_EARPIECE
-            );
-        };
     }
 }

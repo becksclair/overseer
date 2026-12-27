@@ -31,7 +31,7 @@ public final class AssistantScreenPlugin extends Plugin {
     }
 
     private static boolean available(Context context) {
-        return Build.VERSION.SDK_INT >= 31 && VoiceInteractionService.isActiveService(context,
+        return VoiceInteractionService.isActiveService(context,
             new ComponentName(context, OverseerVoiceInteractionService.class));
     }
 
@@ -92,7 +92,7 @@ public final class AssistantScreenPlugin extends Plugin {
         boolean active = available(context);
         boolean on = enabled(context);
         JSObject result = new JSObject().put("available", active).put("enabled", on);
-        if (Build.VERSION.SDK_INT >= 31 && !active && DefaultAssistantAccess.isAssistantRoleHeld(context))
+        if (!active && DefaultAssistantAccess.isAssistantRoleHeld(context))
             result.put("needsReselection", true);
         boolean granted = active && systemAllowed(context);
         if (Build.VERSION.SDK_INT >= 37) result.put("systemAllowed", granted);

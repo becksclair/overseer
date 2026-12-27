@@ -10,7 +10,6 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.location.LocationManager;
-import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -304,12 +303,10 @@ final class PhoneActions {
         NotificationManager notifications = activity.getSystemService(NotificationManager.class);
         if (!notifications.areNotificationsEnabled())
             return unavailable("Allow Overseer notifications or bring the app to the foreground.");
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            notifications.createNotificationChannel(new NotificationChannel(
-                CHANNEL, "Requested phone actions", NotificationManager.IMPORTANCE_DEFAULT));
-            if (notifications.getNotificationChannel(CHANNEL).getImportance() == NotificationManager.IMPORTANCE_NONE)
-                return unavailable("Enable notifications for requested phone actions.");
-        }
+        notifications.createNotificationChannel(new NotificationChannel(
+            CHANNEL, "Requested phone actions", NotificationManager.IMPORTANCE_DEFAULT));
+        if (notifications.getNotificationChannel(CHANNEL).getImportance() == NotificationManager.IMPORTANCE_NONE)
+            return unavailable("Enable notifications for requested phone actions.");
         PendingIntent open = PendingIntent.getActivity(activity, requestId.hashCode(), destination,
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT);
         notifications.notify(requestId, 1, new NotificationCompat.Builder(activity, CHANNEL)
@@ -386,7 +383,7 @@ final class PhoneActions {
         intentDiscovery.shutdownNow();
         intentChoices.clear();
         if (location != null) location.end(unavailable("The phone activity closed."));
-        locality.destroy();
+        locality.clear();
         for (var done : startupOffers) done.accept(locationPreferences());
         startupOffers.clear();
         for (var done : motionOffers) done.accept(motionPreferences());

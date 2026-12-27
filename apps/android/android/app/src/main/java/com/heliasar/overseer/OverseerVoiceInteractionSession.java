@@ -14,8 +14,6 @@ import android.os.SystemClock;
 import android.service.voice.VoiceInteractionSession;
 
 final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
-    static final String HANDOFF = "com.heliasar.overseer.ASSISTANT_HANDOFF";
-    static final String TICKET = "assistantTicket";
     private static final long CALLBACK_TIMEOUT_MS = 3_000;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable expire = () -> waiting = false;
@@ -83,7 +81,7 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
     }
 
     @Override public void onHandleAssist(AssistState data) {
-        if (Build.VERSION.SDK_INT < 31 || !waiting || !data.isFocused()) return;
+        if (!waiting || !data.isFocused()) return;
         waiting = false;
         try {
             if (!AssistantScreenPlugin.state.expectsCapture(ticket, SystemClock.elapsedRealtime())

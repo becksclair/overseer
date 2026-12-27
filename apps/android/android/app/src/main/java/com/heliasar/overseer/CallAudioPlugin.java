@@ -5,7 +5,6 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.media.AudioManager;
-import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import androidx.activity.OnBackPressedCallback;
@@ -155,7 +154,6 @@ public final class CallAudioPlugin extends Plugin {
     @PluginMethod public void offerNotifications(PluginCall call) {
         main.post(() -> {
             if ((getActivity() instanceof MainActivity activity && activity.phoneActions.permissionDialog) ||
-                Build.VERSION.SDK_INT < 33 ||
                 getContext().checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED ||
                 getContext().getSharedPreferences("call-audio", 0).getBoolean("offered-notifications", false)) {
                 call.resolve();

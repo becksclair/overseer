@@ -56,7 +56,7 @@ test("ACTION_PHONE_INBOX is consumed once from a resumed activity without direct
   );
 
   const branchStart = activity.indexOf("if (phoneInboxAction) {");
-  const branchEnd = activity.indexOf("if (handoff && !fromHistory", branchStart);
+  const branchEnd = activity.indexOf("\n        }", branchStart);
   expect(branchStart).toBeGreaterThan(-1);
   expect(branchEnd).toBeGreaterThan(branchStart);
   const branch = activity.slice(branchStart, branchEnd);

@@ -104,9 +104,7 @@ describe("Android T3 Chat theme", () => {
       '<item name="windowSplashScreenAnimatedIcon">@drawable/launch_orb</item>',
     );
     expect(styles).toContain('<item name="android:windowLightStatusBar">false</item>');
-    expect(styles).toContain(
-      '<item name="android:windowLightNavigationBar" tools:targetApi="27">false</item>',
-    );
+    expect(styles).toContain('<item name="android:windowLightNavigationBar">false</item>');
     expect(styles).not.toContain("windowSplashScreenBrandingImage");
     expect(styles).not.toContain("launch_orbit_motion");
 

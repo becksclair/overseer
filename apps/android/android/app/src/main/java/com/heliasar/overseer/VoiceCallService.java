@@ -11,7 +11,6 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.net.Uri;
-import android.os.Build;
 import android.os.IBinder;
 
 /**
@@ -59,8 +58,7 @@ public final class VoiceCallService extends Service {
         updateForeground(false, true);
         if (!watchingScreen) {
             IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
-            if (Build.VERSION.SDK_INT >= 33) registerReceiver(screen, filter, Context.RECEIVER_NOT_EXPORTED);
-            else registerReceiver(screen, filter);
+            registerReceiver(screen, filter, Context.RECEIVER_NOT_EXPORTED);
             watchingScreen = true;
         }
     }
@@ -84,15 +82,10 @@ public final class VoiceCallService extends Service {
         String id = activeCallId;
         if (id == null) return;
         NotificationManager manager = getSystemService(NotificationManager.class);
-        Notification.Builder builder;
-        if (Build.VERSION.SDK_INT >= 26) {
-            manager.createNotificationChannel(
-                new NotificationChannel(CHANNEL, "Active voice calls", NotificationManager.IMPORTANCE_LOW)
-            );
-            builder = new Notification.Builder(this, CHANNEL);
-        } else {
-            builder = new Notification.Builder(this);
-        }
+        manager.createNotificationChannel(
+            new NotificationChannel(CHANNEL, "Active voice calls", NotificationManager.IMPORTANCE_LOW)
+        );
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL);
         int immutable = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
         boolean assistant = AssistantVoice.owns(this);
         Intent end = new Intent(this, VoiceCallService.class).setAction(END)
@@ -129,13 +122,9 @@ public final class VoiceCallService extends Service {
         ).build());
         Notification notification = builder.build();
         try {
-            if (Build.VERSION.SDK_INT >= 30) {
-                int serviceTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-                if (withCamera) serviceTypes |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
-                startForeground(NOTIFICATION, notification, serviceTypes);
-            } else {
-                startForeground(NOTIFICATION, notification);
-            }
+            int serviceTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            if (withCamera) serviceTypes |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+            startForeground(NOTIFICATION, notification, serviceTypes);
         } catch (RuntimeException error) {
             if (withCamera || starting) throw error;
             // Demoting from camera+mic back to mic-only while backgrounded/locked on Android 14+

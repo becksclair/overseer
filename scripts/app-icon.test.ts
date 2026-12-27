@@ -36,25 +36,21 @@ describe("Overseer application icon", () => {
     }
   });
 
-  test("provides complete legacy and adaptive Android density sets", async () => {
-    for (const [density, launcher, foreground] of [
-      ["mdpi", 48, 108],
-      ["hdpi", 72, 162],
-      ["xhdpi", 96, 216],
-      ["xxhdpi", 144, 324],
-      ["xxxhdpi", 192, 432],
+  test("provides adaptive Android icons at every density", async () => {
+    const res = resolve(projectRoot, "apps/android/android/app/src/main/res");
+    for (const name of ["ic_launcher", "ic_launcher_round"]) {
+      const icon = await readFile(resolve(res, "mipmap-anydpi", `${name}.xml`), "utf8");
+      expect(icon).toContain("<adaptive-icon");
+      expect(icon).toContain("@mipmap/ic_launcher_foreground");
+    }
+    for (const [density, foreground] of [
+      ["mdpi", 108],
+      ["hdpi", 162],
+      ["xhdpi", 216],
+      ["xxhdpi", 324],
+      ["xxxhdpi", 432],
     ] as const) {
-      const root = resolve(projectRoot, `apps/android/android/app/src/main/res/mipmap-${density}`);
-      expect(await pngMetadata(resolve(root, "ic_launcher.png"))).toEqual({
-        width: launcher,
-        height: launcher,
-        colorType: 6,
-      });
-      expect(await pngMetadata(resolve(root, "ic_launcher_round.png"))).toEqual({
-        width: launcher,
-        height: launcher,
-        colorType: 6,
-      });
+      const root = resolve(res, `mipmap-${density}`);
       expect(await pngMetadata(resolve(root, "ic_launcher_foreground.png"))).toEqual({
         width: foreground,
         height: foreground,
