@@ -16,6 +16,7 @@ import { excludeTask, reset } from "./main-conversation-fixture.ts";
 import { TYPED_BEFORE, TYPED_ELSEWHERE, TYPED_TOO } from "./source-facts.ts";
 import { type DurableDelegationSteer, type Ledger, typedAdditionId } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
+import { savesUndone } from "./standing-instructions.ts";
 import { type Call, type Card, type Step, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -504,6 +505,33 @@ describe.each(["the same device", "another device"])(
       expect(count(first!, `${TYPED_BEFORE}\\nOwner: ${correction}`)).toBe(1);
       expect(first).not.toContain(TYPED_TOO);
       expect(all.steers()).toEqual([{ state: "completed", instruction: correction }]);
+    });
+
+    test("is among the words that a rule was saved from", async () => {
+      const all = await corrected({ judgeRuleChange: async () => true });
+      all.work.follow([
+        { says: "The ferns are noted." },
+        ["list_standing_instructions"],
+        ["add_standing_instruction", { text: "Water the orchid." }],
+        { says: "Kept." },
+      ]);
+      all.release();
+      await until(() => all.heard().filter((status) => status === "completed").length === 2);
+      const { database, standingInstructions } = all.ledger;
+      // This call hands over its wish without a turn, so that it is known that words are missing.
+      expect(
+        database
+          .query(
+            "SELECT session_id AS id, event_id AS event FROM standing_instruction_words ORDER BY event_id",
+          )
+          .all(),
+      ).toEqual([
+        { id: MAC, event: "" },
+        { id: isElsewhere ? KITCHEN : MAC, event: "accepted:change" },
+      ]);
+      const { id, revision } = standingInstructions.list()[0]!;
+      standingInstructions.change({ action: "delete", id, revision }, "owner");
+      expect(savesUndone(database, () => true)).toEqual([]);
     });
 
     test("comes in the order in which they were typed, also within one millisecond", async () => {

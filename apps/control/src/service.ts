@@ -8,7 +8,7 @@ import {
   workerProfileSettingsSchema,
 } from "@overseer/protocol";
 import { outsideSources } from "@overseer/brain-operator";
-import { bindStandingTools, standingTools } from "./standing-instructions.ts";
+import { bindStandingTools, type RuleWord, standingTools } from "./standing-instructions.ts";
 import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
   PUBLIC_WEB_TOOL_NAMES,
@@ -7867,9 +7867,32 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       };
       const runStandingTool = bindStandingTools(ledger.standingInstructions, standingChanged);
-      const standing: OperatorToolBinding = {
+      /**
+       * The owner's words that the request has by now. More can be added while a call waits. A turn
+       * without a record stays among them, so that nobody takes the rest for all of them.
+       */
+      const requestWords = (): RuleWord[] => {
+        const {
+          isTyped,
+          turns,
+          passedOn = [],
+        } = bindOptions?.said?.() ?? { isTyped: true, turns: [] };
+        return [
+          ...(isTyped ? [`accepted:${dispatchId}`] : []).concat(turns).map((eventId) => ({
+            sessionId,
+            eventId,
+          })),
+          ...passedOn,
+        ];
+      };
+      const standing = {
         tools: ownerToolsAllowed ? standingTools : [],
-        async invoke(name, args, call) {
+        async invoke(
+          name: string,
+          args: unknown,
+          call: Parameters<OperatorToolBinding["invoke"]>[2],
+          words: readonly RuleWord[],
+        ) {
           if (
             !ownerToolsAllowed ||
             !(await admissionAccepted) ||
@@ -7882,7 +7905,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               reason:
                 "Standing instructions require a direct owner request in a trusted conversation.",
             };
-          return runStandingTool(name, args);
+          return runStandingTool(name, args, words);
         },
       };
       const denied = REQUEST_OVER;
@@ -8672,6 +8695,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(portable?.tools ?? []),
         ],
         async invoke(name, args, call) {
+          const words = requestWords();
           const runs = () => (isCurrentRun() && sameOwner()) || outlivesCall(name);
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
@@ -8724,7 +8748,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (actions.tools.some((tool) => tool.name === name))
             return actions.invoke(name, args, call);
           if (standingTools.some((tool) => tool.name === name))
-            return standing.invoke(name, args, call);
+            return standing.invoke(name, args, call, words);
           const reader = [ownerWeb, threadWatches].find((group) =>
             group?.tools.some((tool) => tool.name === name),
           );

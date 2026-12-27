@@ -25,6 +25,62 @@ export const changesByHand = (db: Database): ChangeByHand[] =>
     )
     .all();
 
+/** Where the owner said something, by its event. */
+export type RuleWord = { sessionId: string; eventId: string };
+
+type Word = { sessionId: string; sequence: number };
+/** When a rule was saved that the owner has since removed in Settings, and where its words are. */
+export type SaveUndone = {
+  ruleId: string;
+  savedAt: string;
+  removedAt: string;
+  words: Word[];
+};
+
+/**
+ * Those of which all words are shown. Nobody knows which of several parts asked for the rule, so with
+ * one missing the rest could tell of something that is kept out. A rule that was saved and then
+ * changed from the same words was saved once.
+ */
+export function savesUndone(db: Database, isShown: (word: Word) => boolean): SaveUndone[] {
+  type Row = Omit<SaveUndone, "words"> & { sessionId: string; sequence: number | null };
+  const rows = db
+    .query<Row, []>(`
+      SELECT words.rule_id AS ruleId, words.at AS savedAt, removal.at AS removedAt,
+        words.session_id AS sessionId, event.sequence
+      FROM standing_instruction_changes removal
+      JOIN standing_instruction_words words ON words.rule_id = removal.rule_id
+      LEFT JOIN session_events event ON event.event_id = words.event_id
+      WHERE removal.action = 'delete'
+      ORDER BY words.at, words.rule_id, event.sequence
+    `)
+    .all();
+  const requests = new Map<string, Row[]>();
+  for (const row of rows) {
+    const request = `${row.ruleId} ${row.savedAt}`;
+    requests.set(request, [...(requests.get(request) ?? []), row]);
+  }
+  const saves: SaveUndone[] = [];
+  for (const parts of requests.values()) {
+    const { ruleId, savedAt, removedAt } = parts[0]!;
+    const words = parts.flatMap(({ sessionId, sequence }) =>
+      sequence !== null && isShown({ sessionId, sequence }) ? { sessionId, sequence } : [],
+    );
+    if (words.length < parts.length) continue;
+    const isIn = (word: Word, some: readonly Word[]) =>
+      some.some((one) => one.sessionId === word.sessionId && one.sequence === word.sequence);
+    const before = saves.find(
+      (save) => save.ruleId === ruleId && words.some((word) => isIn(word, save.words)),
+    );
+    if (!before) saves.push({ ruleId, savedAt, removedAt, words });
+    else {
+      before.savedAt = savedAt;
+      before.words.push(...words.filter((word) => !isIn(word, before.words)));
+    }
+  }
+  return saves;
+}
+
 export class StandingInstructionStore {
   constructor(private readonly db: Database) {}
 
@@ -37,7 +93,18 @@ export class StandingInstructionStore {
     CREATE TABLE IF NOT EXISTS standing_instruction_changes (
       sequence INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL,
       action TEXT NOT NULL CHECK (action IN ('add', 'update', 'delete')), rule_id TEXT NOT NULL
-    ) STRICT`);
+    ) STRICT;
+    -- Where the owner said what a rule was saved from, and when that was. A turn of a call can be
+    -- recorded after the rule. What was said stays in its event.
+    CREATE TABLE IF NOT EXISTS standing_instruction_words (
+      rule_id TEXT NOT NULL, at TEXT NOT NULL,
+      session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      event_id TEXT NOT NULL, PRIMARY KEY (rule_id, at, event_id)
+    ) STRICT;
+    -- The parts of one request can be from two sessions. Once one is deleted, the rest are not all.
+    CREATE TRIGGER IF NOT EXISTS standing_instruction_words_deleted
+      AFTER DELETE ON standing_instruction_words
+      BEGIN DELETE FROM standing_instruction_words WHERE rule_id = OLD.rule_id AND at = OLD.at; END`);
   }
 
   get byHand(): ChangeByHand[] {
@@ -56,6 +123,7 @@ export class StandingInstructionStore {
     change: StandingInstructionChange,
     author: StandingInstruction["createdBy"],
     reviewed?: readonly StandingInstruction[],
+    words: readonly RuleWord[] = [],
   ): StandingInstructions & { alreadySaved?: true } {
     return inOneTransaction(this.db, () => {
       const current = this.list();
@@ -110,6 +178,16 @@ export class StandingInstructionStore {
         this.db
           .query("INSERT INTO standing_instruction_changes (at, action, rule_id) VALUES (?, ?, ?)")
           .run(now, change.action, id);
+      // They asked for this one to go, so what they said last about it holds.
+      else if (change.action === "delete")
+        this.db.query("DELETE FROM standing_instruction_words WHERE rule_id = ?").run(id);
+      else
+        for (const { sessionId, eventId } of words)
+          this.db
+            .query(
+              "INSERT OR IGNORE INTO standing_instruction_words (rule_id, at, session_id, event_id) VALUES (?, ?, ?, ?)",
+            )
+            .run(id, now, sessionId, eventId);
       return { instructions: this.list() };
     });
   }
@@ -159,7 +237,8 @@ export const standingTools = [
 
 export function bindStandingTools(store: StandingInstructionStore, changed: () => void) {
   let reviewed: StandingInstruction[] = [];
-  return (name: string, args: unknown) => {
+  /** `words` are those that the request had when it called the tool. */
+  return (name: string, args: unknown, words?: readonly RuleWord[]) => {
     const tool = standingTools.find((t) => t.name === name);
     const input = tool?.inputSchema.safeParse(args);
     if (!input?.success)
@@ -172,7 +251,7 @@ export function bindStandingTools(store: StandingInstructionStore, changed: () =
       action: name.split("_")[0],
       ...input.data,
     });
-    const result = store.change(change, "assistant", reviewed);
+    const result = store.change(change, "assistant", reviewed, words);
     if (result.alreadySaved || (change.action === "add" && result.conflict === "duplicate"))
       return { alreadySaved: true };
     if (result.conflict === "duplicate")

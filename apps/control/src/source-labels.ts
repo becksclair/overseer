@@ -467,8 +467,11 @@ export const eventSources = (
   events: readonly SaidEvent[],
 ): Sources => joinSources(events.map((event) => saidSources(database, sessionId, event)));
 
-/** Which call reads what was said before. The replies of other calls can be hidden from it. */
-export type LaterCall = { callId?: string | undefined };
+/**
+ * Which call reads what was said before, with the owner's time zone. The replies of other calls can
+ * be hidden from it.
+ */
+export type LaterCall = { callId?: string | undefined; timeZone?: string | undefined };
 
 /** What each part of the dialogue and tasks that a new call starts with drew on. */
 export function snapshotSources(

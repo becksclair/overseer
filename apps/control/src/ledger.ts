@@ -1,4 +1,4 @@
-import { wasSent } from "./said-elsewhere.ts";
+import { clockIn, wasSent } from "./said-elsewhere.ts";
 import { mayHaveActed } from "./work-on-record.ts";
 import {
   inSpokenOrder,
@@ -6,7 +6,7 @@ import {
   ownerTurnsBeforeHidden,
   turnsAfterHidden,
 } from "./spoken-order.ts";
-import { StandingInstructionStore } from "./standing-instructions.ts";
+import { savesUndone, StandingInstructionStore } from "./standing-instructions.ts";
 import {
   operatorTargetSchema,
   type OperatorLane,
@@ -34,6 +34,7 @@ import {
   COORDINATOR_REPORT_POLICY_VERSION,
   COORDINATOR_REPORT_LIMITS,
   CONTEXT_SNAPSHOT_LIMITS,
+  RULES_REMOVED_BYTES,
   CONTEXT_SNAPSHOT_SCHEMA_VERSION,
   LATE_OUTCOME_LIMITS,
   LATE_OUTCOME_POLICY_VERSION,
@@ -1790,7 +1791,7 @@ export class Ledger {
     if (version < 84) this.transaction(() => addCodingSendTask(this.database));
     if (version < 90) this.transaction(() => addOperatorLanes(this.database));
     if (version < 91) this.transaction(() => addCodingStopId(this.database));
-    if (version < 92) this.transaction(() => StandingInstructionStore.migrate(this.database));
+    if (version < 93) this.transaction(() => StandingInstructionStore.migrate(this.database));
     if (version < 81 && !this.moveToMainConversation(version)) return;
     // Add later versions below. They never run on a ledger whose move failed.
     if (version < 82)
@@ -1835,7 +1836,7 @@ export class Ledger {
         settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
-    if (version < 92) this.database.exec("PRAGMA user_version = 92");
+    if (version < 93) this.database.exec("PRAGMA user_version = 93");
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */
@@ -8838,6 +8839,7 @@ export class Ledger {
           snapshot: this.markTurns(
             contextSnapshotSchema.parse(JSON.parse(existing.snapshot_json)),
             cleared,
+            later?.timeZone,
           ),
         };
       }
@@ -8980,18 +8982,32 @@ export class Ledger {
         );
       return {
         duplicate: false,
-        snapshot: this.markTurns(snapshot, cleared),
+        snapshot: this.markTurns(snapshot, cleared, later?.timeZone),
         allTasksTerminal: taskState.outstanding === 0,
       };
     });
   }
 
+  /** Rules saved from these turns of a session that the owner has removed in Settings since. */
+  private savesUndoneIn(id: string, turns: readonly { sequence: number }[]) {
+    const shown = new Set(turns.map(({ sequence }) => sequence));
+    return savesUndone(
+      this.database,
+      ({ sessionId, sequence }) => sessionId === id && shown.has(sequence),
+    );
+  }
+
   /**
    * Says after which words of the owner some are missing, before which turn the voice said
-   * something private, what was typed and what they spoke over.
+   * something private, what was typed, what they spoke over, and from which of their words a rule was
+   * saved that they have since removed in Settings.
    * The stored snapshot does not, because an older version could not read it.
    */
-  private markTurns(snapshot: ContextSnapshot, cleared?: Cleared): ContextSnapshot {
+  private markTurns(
+    snapshot: ContextSnapshot,
+    cleared?: Cleared,
+    timeZone?: string,
+  ): ContextSnapshot {
     const turns = this.database
       .query<
         { eventId: string; sequence: number; isTyped: number; isSpokenOver: number | null },
@@ -9019,10 +9035,20 @@ export class Ledger {
       snapshot.voiceSessionId,
       snapshot.dialogue,
     );
+    const clock = clockIn(timeZone);
+    const undone = this.savesUndoneIn(snapshot.voiceSessionId, turns);
     return {
       ...snapshot,
       dialogue: snapshot.dialogue.map((turn) => {
         const { eventId, isTyped, isSpokenOver } = events.get(turn.sequence)!;
+        const saves = undone.filter(({ words }) =>
+          words.some(({ sequence }) => sequence === turn.sequence),
+        );
+        const removed = saves.length > 0 && {
+          count: saves.length,
+          at: clock.span(saves.map(({ removedAt }) => removedAt)),
+        };
+        const isInParts = saves.some(({ words }) => words.length > 1);
         return Object.assign(
           {},
           turn,
@@ -9030,6 +9056,7 @@ export class Ledger {
           isAfterHidden.has(turn) && { hiddenReplyBefore: true },
           isTyped && { typed: true },
           isSpokenOver && { spokenOver: true },
+          removed && { rulesRemoved: Object.assign(removed, isInParts && { isInParts }) },
         );
       }),
     };
@@ -9159,11 +9186,20 @@ export class Ledger {
     taskCount: number,
     cleared?: Cleared,
   ): ContextSnapshot {
+    const { maxItems, ...limits } = CONTEXT_SNAPSHOT_LIMITS.dialogue;
+    const newest = dialogueEvents.slice(0, maxItems);
+    // The notes about rules that were removed take their room from the words.
+    const noted = new Set(
+      this.savesUndoneIn(request.voiceSessionId, newest).flatMap(({ words }) =>
+        words.map(({ sequence }) => sequence),
+      ),
+    );
+    const maxUtf8Bytes = limits.maxUtf8Bytes - noted.size * RULES_REMOVED_BYTES;
     const dialogue: ContextSnapshot["dialogue"] = [];
     let dialogueBytes = 0;
     const shortened = new Set<ContextSnapshot["dialogue"][number]>();
-    for (const event of dialogueEvents.slice(0, CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems)) {
-      const remaining = CONTEXT_SNAPSHOT_LIMITS.dialogue.maxUtf8Bytes - dialogueBytes;
+    for (const event of newest) {
+      const remaining = maxUtf8Bytes - dialogueBytes;
       if (remaining <= 0) break;
       const text = cutUtf8(event.payload.text, remaining);
       if (!text && event.payload.text) break;
@@ -9189,7 +9225,6 @@ export class Ledger {
         { cleared, withTyped: true },
       );
     if (question) {
-      const { maxItems, maxUtf8Bytes } = CONTEXT_SNAPSHOT_LIMITS.dialogue;
       const oldestUser = dialogue.findLastIndex(({ role }) => role === "user");
       if (oldestUser >= 0) dialogue.length = oldestUser + 1;
       else {

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { standingInstructionsSchema } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
+import { savesUndone } from "./standing-instructions.ts";
 import { createControlService } from "./service.ts";
 
 test("standing instructions survive a daemon restart and reject stale edits across clients", async () => {
@@ -73,7 +74,9 @@ test("what the owner changed in Settings is known after a restart, and never wha
     ledger = new Ledger(file);
   };
   try {
-    ledger.database.exec("DROP TABLE standing_instruction_changes; PRAGMA user_version = 91");
+    ledger.database.exec(
+      "DROP TABLE standing_instruction_words; DROP TABLE standing_instruction_changes; PRAGMA user_version = 91",
+    );
     reopen();
     const rules = ledger.standingInstructions;
     const { id, revision } = rules.change({ action: "add", text: "Use metric." }, "owner")
@@ -89,6 +92,29 @@ test("what the owner changed in Settings is known after a restart, and never wha
     expect(ledger.standingInstructions.byHand).toEqual(changes);
     const stored = ledger.database.query("SELECT * FROM standing_instruction_changes").all();
     expect(JSON.stringify(stored)).not.toContain("metric");
+  } finally {
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a rule from before its words were kept stays, and so does what was done to it in Settings", () => {
+  const dir = mkdtempSync(join(tmpdir(), "standing-"));
+  const file = join(dir, "ledger.sqlite");
+  let ledger = new Ledger(file);
+  try {
+    ledger.database.exec("DROP TABLE standing_instruction_words; PRAGMA user_version = 92");
+    const rules = ledger.standingInstructions;
+    const { id, revision } = rules.change({ action: "add", text: "Use metric." }, "assistant")
+      .instructions[0]!;
+    rules.change({ action: "update", id, revision, text: "Use Celsius." }, "owner");
+    const before = { rules: rules.list(), byHand: rules.byHand };
+    ledger.close();
+    ledger = new Ledger(file);
+    const now = ledger.standingInstructions;
+    expect({ rules: now.list(), byHand: now.byHand }).toEqual(before);
+    now.change({ action: "delete", id, revision: 2 }, "owner");
+    expect(savesUndone(ledger.database, () => true)).toEqual([]);
   } finally {
     ledger.close();
     rmSync(dir, { recursive: true, force: true });

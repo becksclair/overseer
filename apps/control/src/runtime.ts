@@ -7329,7 +7329,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       }),
                       givenSources: () => claimed.givenSources ?? [],
                       promisedAt: () => claimed.promisedAt,
-                      said: () => ({ isTyped: !heardOnCall, turns: claimed.said ?? [] }),
+                      said: () => ({
+                        isTyped: !heardOnCall,
+                        turns: claimed.said ?? [],
+                        passedOn: additionsTo(claimed).flatMap((steer) => {
+                          const typed =
+                            isTypedAddition(steer) &&
+                            claimed.additions?.includes(steer.steerId) &&
+                            typedAt(steer);
+                          return typed
+                            ? { sessionId: typed.sessionId, eventId: `accepted:${typed.commandId}` }
+                            : [];
+                        }),
+                      }),
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
@@ -10377,6 +10389,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   : recoveringMediaConnection
                     ? callIdForUsage(recoveringMediaConnection)
                     : knownCallId({ voiceCallId, desktopAttemptId }),
+              timeZone: options.ownerClock?.timeZone,
             };
             // Whatever was cut short is over by now, and this call is told of it.
             if (!analysisSwap) finishCutShort({ sessionId, callId: later.callId });

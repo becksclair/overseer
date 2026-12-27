@@ -41,7 +41,13 @@ import {
   type ThreadOf,
   threadKey,
 } from "./operator-lanes.ts";
-import { type ChangeByHand, changesByHand } from "./standing-instructions.ts";
+import {
+  type ChangeByHand,
+  changesByHand,
+  type RuleWord,
+  type SaveUndone,
+  savesUndone,
+} from "./standing-instructions.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { saidPiece } from "./said-reads.ts";
 import {
@@ -224,10 +230,17 @@ export function clockIn(timeZone: string | undefined, withSeconds = false) {
     formats.set(key, format);
   }
   const { day, time } = format;
+  const dayAndTime = (at: string) => `${day.format(new Date(at))}, ${time.format(new Date(at))}`;
   return {
     zone: day.resolvedOptions().timeZone,
     day: (at: string) => day.format(new Date(at)),
     time: (at: string) => time.format(new Date(at)),
+    dayAndTime,
+    /** From the first of these times to the last. */
+    span(times: readonly string[]) {
+      const sorted = times.toSorted();
+      return [...new Set([sorted[0]!, sorted.at(-1)!].map(dayAndTime))].join(" – ");
+    },
   };
 }
 type Clock = ReturnType<typeof clockIn>;
@@ -748,6 +761,18 @@ class Newest {
     this.entries = all.slice(first);
   }
 
+  /** Whether these still fit with so many bytes beside them. */
+  holds(entries: readonly Entry[], more: number): boolean {
+    return entries.reduce((sum, entry) => sum + sizeOf(entry) + 8, more) <= this.room;
+  }
+
+  /** Leaves out the entries before this one. */
+  dropBefore(first: number) {
+    if (first <= 0) return;
+    this.omit({ from: this.entries[0]!.at, to: this.entries[first - 1]!.at });
+    this.entries = this.entries.slice(first);
+  }
+
   omit(times: Stretch) {
     this.omitted = this.omitted ? spanning(this.omitted, times) : times;
   }
@@ -913,18 +938,47 @@ function legsFor(
 
 /** Stands where an entry is about Settings, which is in no session. */
 const NO_SESSION = "";
+const settingsLine = (at: string, text: string): Entry => ({
+  sessionId: NO_SESSION,
+  sequence: 0,
+  at,
+  place: "Settings",
+  text,
+  note: "",
+  isGiven: false,
+  isSpoken: false,
+  sources: [],
+});
 
 /**
- * What each reader is told where the owner removed rules in Settings. It never says which. All of
- * them have the list of those that hold, also if it is empty.
+ * What each reader is told where the owner removed rules in Settings, and where one of those had been
+ * saved. It never says which. All of them have the list of those that hold, also if it is empty.
  */
 const RULES_REMOVED = {
-  brain: (count: number) =>
-    `The owner removed ${count === 1 ? "a standing rule" : `${count} standing rules`} here. Those that still hold are in the current list.`,
-  en: (count: number) =>
-    `Bex removed ${count === 1 ? "a standing rule" : `${count} standing rules`} here. Those that still hold are in the current list.`,
-  "es-ES": (count: number) =>
-    `Bex quitó aquí ${count === 1 ? "una instrucción permanente" : `${count} instrucciones permanentes`}. Las que siguen vigentes están en la lista actual.`,
+  brain: {
+    removed: (count: number) =>
+      `The owner removed ${count === 1 ? "a standing rule" : `${count} standing rules`} here. Those that still hold are in the current list.`,
+    saved: (count: number, removedAt: string) =>
+      count === 1
+        ? `A standing rule was saved here from what was said. The owner removed it in Settings: ${removedAt}.`
+        : `${count} standing rules were saved here from what was said. The owner removed them in Settings: ${removedAt}.`,
+  },
+  en: {
+    removed: (count: number) =>
+      `Bex removed ${count === 1 ? "a standing rule" : `${count} standing rules`} here. Those that still hold are in the current list.`,
+    saved: (count: number, removedAt: string) =>
+      count === 1
+        ? `A standing rule was saved here from what was said. Bex removed it in Settings: ${removedAt}.`
+        : `${count} standing rules were saved here from what was said. Bex removed them in Settings: ${removedAt}.`,
+  },
+  "es-ES": {
+    removed: (count: number) =>
+      `Bex quitó aquí ${count === 1 ? "una instrucción permanente" : `${count} instrucciones permanentes`}. Las que siguen vigentes están en la lista actual.`,
+    saved: (count: number, removedAt: string) =>
+      count === 1
+        ? `Aquí se guardó una instrucción permanente a partir de lo que se dijo. Bex la quitó en los ajustes: ${removedAt}.`
+        : `Aquí se guardaron ${count} instrucciones permanentes a partir de lo que se dijo. Bex las quitó en los ajustes: ${removedAt}.`,
+  },
 } as const;
 
 const rulesRemoved = (database: Database) =>
@@ -932,39 +986,84 @@ const rulesRemoved = (database: Database) =>
 
 /**
  * What was said, with every rule in its place that the owner removed in Settings after the first of
- * it. An order that a rule was made from would otherwise read as if it still held. It is asked of the
- * ledger each time that old words are shown, so nobody has to note who was shown what. `untold` are
- * removals that are news whatever is shown.
+ * it. An order that a rule was made from would otherwise read as if it still held, so a line also
+ * stands where such a rule was saved. It is asked of the ledger each time that old words are shown,
+ * so nobody has to note who was shown what. `untold` are removals that are news whatever is shown.
+ * Between two messages there is at most one line of each kind, for all of them, at the last.
  */
 function withRemovals(
   database: Database,
   words: readonly Entry[],
-  tell: (count: number) => string,
+  tell: (typeof RULES_REMOVED)[keyof typeof RULES_REMOVED],
+  clock: Clock,
   untold?: ReadonlySet<number>,
 ): Entry[] {
-  const [first] = words.toSorted(byTime);
-  const lines = rulesRemoved(database)
-    .filter(({ sequence, at }) => (first && at >= first.at) || untold?.has(sequence))
-    .map(({ at }): Entry => ({
-      sessionId: NO_SESSION,
-      sequence: 0,
-      at,
-      place: "Settings",
-      text: "",
-      note: "",
-      isGiven: false,
-      isSpoken: false,
-      sources: [],
-    }));
+  const sorted = words.toSorted(byTime);
+  const [first] = sorted;
+  const placeOf = new Map(
+    sorted.map((entry, place) => [`${entry.sessionId}:${entry.sequence}`, place]),
+  );
+  type Gap = { removals: string[]; saves: SaveUndone[] };
+  /** What was done to the rules before the first message, and after each. */
+  const gaps = Array.from({ length: sorted.length + 1 }, (): Gap => ({ removals: [], saves: [] }));
+  /** After whatever was said by then, also within the same millisecond. */
+  const gapAt = (time: string) => gaps[sorted.findLastIndex(({ at }) => at <= time) + 1]!;
+  for (const { sequence, at } of rulesRemoved(database))
+    if ((first && at >= first.at) || untold?.has(sequence)) gapAt(at).removals.push(at);
+  const placeOfWord = (word: SaveUndone["words"][number]) =>
+    placeOf.get(`${word.sessionId}:${word.sequence}`);
+  for (const save of savesUndone(database, (word) => placeOfWord(word) !== undefined)) {
+    // The clock can have gone back since the words, and the line belongs after them.
+    const spokenAt = sorted[Math.max(...save.words.map((word) => placeOfWord(word)!))]!.at;
+    if (save.savedAt < spokenAt) save.savedAt = spokenAt;
+    gapAt(save.savedAt).saves.push(save);
+  }
   const all: Entry[] = [];
-  let count = 0;
-  for (const entry of [...words, ...lines].toSorted(byTime)) {
-    count = entry.sessionId === NO_SESSION ? count + 1 : 0;
-    // Several with nothing said in between are one line, at the time of the last.
-    if (count > 1) all.pop();
-    all.push(count > 0 ? { ...entry, text: tell(count) } : entry);
+  for (const [place, { removals, saves }] of gaps.entries()) {
+    if (place > 0) all.push(sorted[place - 1]!);
+    const lines: Entry[] = [];
+    const savedAt = saves
+      .map((save) => save.savedAt)
+      .toSorted()
+      .at(-1);
+    if (savedAt !== undefined) {
+      const rules = new Set(saves.map(({ ruleId }) => ruleId)).size;
+      const removedAt = clock.span(saves.map((save) => save.removedAt));
+      lines.push(settingsLine(savedAt, tell.saved(rules, removedAt)));
+    }
+    const removedAt = removals.at(-1);
+    if (removedAt !== undefined) lines.push(settingsLine(removedAt, tell.removed(removals.length)));
+    all.push(...lines.toSorted(byTime));
   }
   return all;
+}
+
+/**
+ * The newest of these messages that fit together with the lines about rules among them, and `others`,
+ * which are told in any case. What is left out is named with its time, like whatever else is.
+ */
+function fitWithRemovals(
+  newest: Newest,
+  others: readonly Entry[],
+  place: (entries: readonly Entry[]) => Entry[],
+  clock: Clock,
+): Entry[] {
+  const { entries } = newest;
+  const from = (first: number) => [...entries.slice(first), ...others].toSorted(byTime);
+  const lengthOf = (some: readonly Entry[]) => bytes(render(some, clock).text);
+  const fits = (first: number) => {
+    const kept = from(first);
+    return newest.holds(entries.slice(first), lengthOf(place(kept)) - lengthOf(kept));
+  };
+  let [first, last] = [0, others.length > 0 ? entries.length : entries.length - 1];
+  if (!fits(0))
+    while (first < last) {
+      const middle = Math.floor((first + last) / 2);
+      if (fits(middle)) last = middle;
+      else first = middle + 1;
+    }
+  newest.dropBefore(first);
+  return from(first);
 }
 
 /**
@@ -1003,7 +1102,7 @@ export function describeRemovals(
   const removed = removedSinceWords(database, sessionId);
   if (removed.length === 0) return;
   const clock = clockIn(timeZone);
-  const times = removed.map(({ at }) => `${clock.day(at)}, ${clock.time(at)}`).join("; ");
+  const times = removed.map(({ at }) => clock.dayAndTime(at)).join("; ");
   const isOne = removed.length === 1;
   // As a figure, also for one: a voice that has the old order in view overlooked "a standing rule".
   return `The owner removed ${removed.length} standing ${isOne ? "rule" : "rules"} in Settings: ${times} (${clock.zone}). The words that ${isOne ? "it was" : "they were"} made from can still stand in what was said before.`;
@@ -1148,11 +1247,7 @@ export function readSaidElsewhere(
     }
   }
 
-  const { omitted } = newest;
   const limit = Math.min(MESSAGE_BYTES, Math.floor(SAID_BYTES / (late.length || 1)));
-  const entries = [...newest.entries, ...late.map((entry) => shorten(entry, limit, more))].toSorted(
-    byTime,
-  );
   // The thread can have old words without a line in their place. So it is told once of each removal,
   // where that is news, and has all of them beside its rules.
   const known = new Set(told.flatMap((one) => markSchema.safeParse(one).data?.removed ?? []));
@@ -1163,6 +1258,16 @@ export function readSaidElsewhere(
           known.has(sequence) ? [] : sequence,
         ),
   );
+  const clock = clockIn(timeZone, withSeconds);
+  const place = (some: readonly Entry[]) =>
+    withRemovals(database, some, RULES_REMOVED.brain, clock, untold);
+  const entries = fitWithRemovals(
+    newest,
+    late.map((entry) => shorten(entry, limit, more)),
+    place,
+    clock,
+  );
+  const { omitted } = newest;
   if (entries.length === 0 && untold.size === 0) {
     if (isIdle) return;
     return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [], stated: [] };
@@ -1175,7 +1280,6 @@ export function readSaidElsewhere(
     ...(times && { times: omitted ? spanning(times, omitted) : times }),
     ...(untold.size > 0 && { removed: [...untold] }),
   };
-  const clock = clockIn(timeZone, withSeconds);
   const recaps = omitted ? recapsIn(database, readerId, omitted) : [];
   const given = recaps.slice(0, MAX_RECAPS).filter(({ isGiven }) => isGiven);
   const text = [
@@ -1198,7 +1302,7 @@ export function readSaidElsewhere(
         ]
       : []),
     ...(entries.some(({ isNamed }) => isNamed) ? [NOT_REPEATED_COST] : []),
-    render(withRemovals(database, entries, RULES_REMOVED.brain, untold), clock).text,
+    render(place(entries), clock).text,
     "--- END WHAT WAS SAID ELSEWHERE ---",
   ].join("\n");
 
@@ -1360,11 +1464,15 @@ export function readTypedElsewhere(
         ),
     );
   }
-  const { entries, omitted } = newest;
+  const clock = clockIn(timeZone);
+  const place = (some: readonly Entry[]) =>
+    withRemovals(database, some, RULES_REMOVED[locale], clock);
+  const entries = fitWithRemovals(newest, [], place, clock);
+  const { omitted } = newest;
   if (entries.length === 0) return;
   const lines = [
     ...(omitted ? [texts.omitted(handleOf(new Date(0).toISOString(), newestAt(database)))] : []),
-    render(withRemovals(database, entries, RULES_REMOVED[locale]), clockIn(timeZone)).text,
+    render(place(entries), clock).text,
   ].map((line) => line.replaceAll(/>{3,}/gu, ">").replaceAll(/<{3,}/gu, "<"));
   return {
     text: [texts.header, "<<<typed", ...lines, "typed>>>"].join("\n"),
@@ -1619,8 +1727,15 @@ export function describePromise(
   ].join(" ");
 }
 
-/** Where the owner's words for a request are: typed with it, or in turns on a call, by their events. */
-export type RequestWords = { isTyped: boolean; turns: readonly string[] };
+/**
+ * Where the owner's words for a request are: typed with it, or in turns on a call, by their events.
+ * `passedOn` were typed as a request of their own, maybe on another device, and given to this one.
+ */
+export type RequestWords = {
+  isTyped: boolean;
+  turns: readonly string[];
+  passedOn?: readonly RuleWord[];
+};
 
 /**
  * The conversation that a session is part of, oldest first, for a judge of what the owner wants. Of
@@ -1882,9 +1997,10 @@ export function openSaid(
   const earlier = isMore
     ? `Earlier messages are in ${handleOf(from, at, { sessionId, sequence: oldest })}\n`
     : "";
+  const clock = clockIn(timeZone);
   const { text, spans } = render(
-    withRemovals(database, entries, RULES_REMOVED.brain),
-    clockIn(timeZone),
+    withRemovals(database, entries, RULES_REMOVED.brain, clock),
+    clock,
   );
   const page = cut(earlier + text);
   const shown = spans
