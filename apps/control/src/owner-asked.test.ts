@@ -64,6 +64,7 @@ function chatPlugin() {
     pageSize: 50,
     drafts: [] as { to: Contact; text: string }[],
     sent: [] as string[],
+    needsFormat: false,
     /** What the plugin does with a send that arrived. */
     answer: "sent" as "sent" | "error" | "none" | "lateError" | "lostReply",
     /** What was put into the owner's calendar, or taken out of it. */
@@ -172,11 +173,13 @@ function chatPlugin() {
     server.registerTool(
       "send_draft",
       {
-        inputSchema: { id: z.string(), proof: z.string() },
+        inputSchema: { id: z.string(), proof: z.string(), format: z.literal("plain").optional() },
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
         _meta: { [REVIEW]: { tool: "show_draft", arguments: ["id", "proof"], digest: "proof" } },
       },
-      async ({ id, proof: given }) => {
+      async ({ id, proof: given, format }) => {
+        if (state.needsFormat && !format)
+          return { ...json("Missing format. Use plain. Nothing was sent."), isError: true };
         if (state.answer === "error" || given !== proof(Number(id)))
           return { ...json("Not sent."), isError: true };
         const { to, text } = state.drafts[Number(id)]!;
@@ -1352,6 +1355,8 @@ test("after a lost reply a full access worker is told not to retry on its own", 
   at.chat.answer = "lostReply";
   await at.goes();
   expect(at.state.replies[0].error.message).toContain("Do not retry on your own.");
+  expect(at.state.replies[0].error.message).toContain("may or may not have been sent");
+  expect(at.state.replies[0].error.message).not.toContain("correct the call");
   expect(at.chat.sent).toHaveLength(1);
   expect(at.shown()).toBe(0);
 });
@@ -1439,6 +1444,41 @@ test("a full access follow-up card says nothing about cards on the next request"
     `${ILSE.phone}: Thursday works too.`,
   ]);
 });
+
+test.each(["card", "direct", "full_access"] as const)(
+  "a missing argument can be corrected without changing the message (%s)",
+  async (firstSend) => {
+    const at = await owner();
+    if (firstSend === "full_access") at.ledger.plugins.setPermissionTier("chat", firstSend);
+    at.chat.needsFormat = true;
+    if (firstSend === "card") {
+      at.state.verdict = "confirm";
+      const first = at.handOver(asked());
+      at.answer((await at.cardOf(first)).approvalId, "approve");
+      await first;
+      at.state.verdict = "aligned";
+    } else await at.goes(asked());
+    const reason = at.state.replies[0].error.message;
+    expect(reason).toContain("Missing format");
+    expect(reason).toContain("correct the call");
+    expect(reason).toContain("same recipient and text");
+    expect(at.chat.sent).toEqual([]);
+
+    at.state.script = `${looksUp("Ilse")}
+      const draft = JSON.parse(await tools.chat.create_draft({phone: "${ILSE.phone}", text: "Tuesday works."}));
+      await tools.chat.send_draft({...draft, format: "plain"});`;
+    if (firstSend === "full_access") await at.goes(asked());
+    else {
+      const corrected = at.handOver(asked());
+      const card = await at.cardOf(corrected);
+      expect(card.args.message?.text).toBe("Tuesday works.");
+      at.answer(card.approvalId, "approve");
+      await corrected;
+    }
+    expect(at.shown()).toBe({ card: 2, direct: 1, full_access: 0 }[firstSend]);
+    expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
+  },
+);
 
 test("an answer with an error, or a draft that changed, leaves another try to the owner", async () => {
   for (const fails of ["error", "change"] as const) {

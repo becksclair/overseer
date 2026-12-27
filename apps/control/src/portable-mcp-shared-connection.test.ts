@@ -856,12 +856,12 @@ describe("a card", () => {
     const said = await sending.result.then(({ text }) => text, String);
     expect(said).toContain("No such chat");
     expect(said).not.toContain("no answer");
-    if ("error" in answer) {
-      expect(said).toContain("one attempt only");
-      expect(said).toContain("Do not retry on your own.");
-      expect(said).not.toContain("duplicate");
-      expect(said).not.toContain("approval card");
-    }
+    expect(said).toContain("If the error shows that nothing was sent");
+    expect(said).toContain("correct the call");
+    expect(said).toContain("If delivery is unclear");
+    expect(said).toContain("Do not retry on your own.");
+    expect(said).not.toContain("duplicate");
+    expect(said).not.toContain("approval card");
     expect(await sending.cameTo).toBe("refused");
   });
 
