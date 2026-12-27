@@ -677,15 +677,15 @@ export class BrainSubagentStore {
     );
   }
 
-  /** Whether a subagent was started with this field. Its other events do not push that out of sight. */
-  wasStartedWith(agentId: string, field: string): boolean {
+  /** What a subagent was started with. Its other events do not push that out of sight. */
+  startedWith(agentId: string, field: string): string | undefined {
     return (
       this.#ready()
-        .query(
-          `SELECT 1 FROM brain_subagent_events
-           WHERE agent_id = ? AND event_type = 'spawn' AND detail_json ->> ? IS NOT NULL`,
+        .query<{ value: string | null }, [string, string]>(
+          `SELECT detail_json ->> ? AS value FROM brain_subagent_events
+           WHERE agent_id = ? AND event_type = 'spawn'`,
         )
-        .get(agentId, field) !== null
+        .get(field, agentId)?.value ?? undefined
     );
   }
 

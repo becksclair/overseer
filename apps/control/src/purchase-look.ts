@@ -135,22 +135,73 @@ const lookSchema = z.strictObject({
 export const waitToLookTool = {
   name: "wait_to_look_again",
   description:
-    "Wait before you look again. You decide how long and how often. It goes on although the request or the call has ended.",
+    "Wait before you look again. You decide how long and how often. It goes on although the request or the call has ended. If there is something else to check meanwhile, it returns at once with that in `also_check`. Your report then has to cover both.",
   inputSchema: lookSchema,
   validateRawArguments: true as const,
 };
 
+type Passed = "taken" | "over" | "withdrawn";
+
+/** What a look is to check as well, once it runs. It gets that when it waits, and then waits no longer. */
+export class AlsoToCheck {
+  readonly #unread = new Set<{ message: string; settle: (as: Passed) => void }>();
+  /** Aborts once there is something to take. */
+  came = new AbortController();
+  /** A look that has ended, whichever way, takes nothing more. */
+  isOver = false;
+
+  /** Resolves once the look has taken it, has ended without it, or was not to get it any more. */
+  async pass(message: string, signal: AbortSignal | undefined): Promise<Passed> {
+    if (signal?.aborted) return "withdrawn";
+    if (this.isOver) return "over";
+    const { promise, resolve } = Promise.withResolvers<Passed>();
+    const one = { message, settle: resolve };
+    const withdraw = () => {
+      this.#unread.delete(one);
+      resolve("withdrawn");
+    };
+    signal?.addEventListener("abort", withdraw, { once: true });
+    this.#unread.add(one);
+    this.came.abort();
+    return promise.finally(() => signal?.removeEventListener("abort", withdraw));
+  }
+
+  take(): string[] {
+    return this.#empty("taken");
+  }
+  end(): void {
+    this.isOver = true;
+    this.#empty("over");
+  }
+
+  #empty(as: Passed): string[] {
+    const unread = [...this.#unread];
+    this.#unread.clear();
+    this.came = new AbortController();
+    for (const { settle } of unread) settle(as);
+    return unread.map(({ message }) => message);
+  }
+}
+
 /** The clock of a computer that slept is ahead of its timers, so it is read again now and then. */
 const CLOCK_CHECK_MS = 60_000;
 
-export async function waitToLook(rawArgs: unknown, signal: AbortSignal | undefined) {
+export async function waitToLook(
+  rawArgs: unknown,
+  signal: AbortSignal | undefined,
+  also: AlsoToCheck,
+) {
   const parsed = lookSchema.safeParse(rawArgs);
   if (!parsed.success) return { kind: "denied" as const, reason: z.prettifyError(parsed.error) };
   const due = Date.now() + parsed.data.minutes * 60_000;
   for (let left = due - Date.now(); left > 0; left = due - Date.now()) {
-    await sleepUntilAbort(Math.min(left, CLOCK_CHECK_MS), signal);
+    const ends = signal ? AbortSignal.any([signal, also.came.signal]) : also.came.signal;
+    await sleepUntilAbort(Math.min(left, CLOCK_CHECK_MS), ends);
     if (signal?.aborted)
       return { kind: "denied" as const, reason: "The look was stopped while it waited." };
+    const more = also.take();
+    if (more.length)
+      return { kind: "done" as const, now: new Date().toISOString(), also_check: more };
   }
   return { kind: "done" as const, now: new Date().toISOString() };
 }

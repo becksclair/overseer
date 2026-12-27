@@ -41,7 +41,13 @@ import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
 import type { HandedFile } from "./worker-files.ts";
 import { draftText, MESSAGE_ANSWERED, type PendingDraft } from "./worker-results.ts";
 import { askToBuy, askToBuyTool, purchaseRule } from "./purchase.ts";
-import { lookRule, waitToLook, waitToLookTool, type Reopening } from "./purchase-look.ts";
+import {
+  type AlsoToCheck,
+  lookRule,
+  waitToLook,
+  waitToLookTool,
+  type Reopening,
+} from "./purchase-look.ts";
 
 const CODEMODE_TOOL_NAME = "codemode";
 const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
@@ -286,7 +292,7 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   store: BrainSubagentStore;
   authorize?: PortableMcpCallAuthorization;
   /** Its job only looks at what became of a purchase. This is what it may open again for that. */
-  look?: { mayOpen: () => readonly Reopening[] } | undefined;
+  look?: { mayOpen: () => readonly Reopening[]; also: AlsoToCheck } | undefined;
   /**
    * Asked as a call to a plugin starts, for whether the turn that makes it was stopped since, by
    * itself or with its job, so that it may begin nothing more.
@@ -659,7 +665,7 @@ export async function createPluginSubagentRuntime(
       if (name === waitToLookTool.name && options.look) {
         if (closed) return NOT_ACTIVE;
         note("purchase.look_waits", { session: voiceSessionId, agentId });
-        const waited = await waitToLook(rawArgs, call.signal);
+        const waited = await waitToLook(rawArgs, call.signal, options.look.also);
         return closed ? NOT_ACTIVE : waited;
       }
       if (name === askToBuyTool.name) {

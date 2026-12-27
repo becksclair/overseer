@@ -116,10 +116,15 @@ Code holds the limits, whatever access the plugin has:
   before it.
 - The question about a purchase goes by the same rule. It does not say of a closed or used approval
   that it stands, but asks the owner again.
-- A request has one look at a time. A second start, or an instruction to another look of that request,
-  goes to the one that runs. That one gives up its wait and goes on with it at once, and the owner is
-  told of its end once. An approval that the owner gave since that look began stays as it was. After
-  the look has ended, she can start another.
+- A look is one worker with one turn. It has ended once it filed its result, answered, failed or was
+  stopped, and then it takes no more instructions. To look again, she starts a new one in the same
+  request, with its own finding and its own notice. In a later request that approval is not known, so
+  there she uses an ordinary worker.
+- A request has one look at a time. A second start, or an instruction to the look that runs, reaches it
+  when it waits. It then gives up that wait and reports on both, to the request that started it. If it
+  ends before it waits again, a second start begins a new look and an instruction is refused. Until one
+  or the other is clear, that call waits. An approval that the owner gave since the look began stays as
+  it was.
 - If a worker holds the approval and nothing but reading followed it, its click was not made. Then no
   look starts, and she is told so. For an approval that she holds herself nobody can tell, because the
   record does not show what she does on the screen.
@@ -128,10 +133,10 @@ A look lives in memory with the approval. If Overseer restarts or the plugin is 
 ends, and the owner is told that the look broke off and that the outcome is still open. If the owner
 stops it, alone or with its request, they are told that it was stopped, and the same. That is
 Overseer's own sentence, so it also reaches them when nothing else of that plugin may. It says nothing
-about the payment. Each turn of a look is told once, by how it ended itself, so a second turn that is
-stopped is not hidden behind what the first one had found. What a later finding or a further turn took
-the place of is left out. A look takes one of the places for workers in its conversation. Computer Use
-on the desktop has no later look.
+about the payment. Each look is told once. If the owner could not be told of one before the next look
+at the same purchase ended, for example during a call, they are told of both. If that next one filed an
+answer, they are told only that. A look takes one of the places for workers in its conversation.
+Computer Use on the desktop has no later look.
 
 What this does not cover:
 

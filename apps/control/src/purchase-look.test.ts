@@ -7,10 +7,12 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { onOwnClock } from "@overseer/test-support/clock";
+import { recordLegReads, withdrawLeg } from "./leg-reads.ts";
 import { onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import {
+  AlsoToCheck,
   LOOK_BROKE_OFF,
   LOOK_STOPPED,
   openingOf,
@@ -233,24 +235,57 @@ describe("waiting between two looks", () => {
   test("takes as long as she says", async () => {
     await onOwnClock(async () => {
       const before = Date.now();
-      expect(await waitToLook({ minutes: 0.05 }, undefined)).toMatchObject({ kind: "done" });
+      expect(await waitToLook({ minutes: 0.05 }, undefined, new AlsoToCheck())).toMatchObject({
+        kind: "done",
+      });
       expect(Date.now() - before).toBe(3_000);
     });
   });
 
   test("ends at once if the look is stopped", async () => {
     const stop = new AbortController();
-    const waited = waitToLook({ minutes: 600 }, stop.signal);
+    const waited = waitToLook({ minutes: 600 }, stop.signal, new AlsoToCheck());
     stop.abort();
     expect(await waited).toMatchObject({ kind: "denied" });
     // Neither does one that was stopped before begin to wait.
-    expect(await waitToLook({ minutes: 600 }, stop.signal)).toMatchObject({ kind: "denied" });
+    const next = waitToLook({ minutes: 600 }, stop.signal, new AlsoToCheck());
+    expect(await next).toMatchObject({ kind: "denied" });
+  });
+
+  test("ends at once if there is something else to check, and waits again after that", async () => {
+    const also = new AlsoToCheck();
+    const stop = new AbortController();
+    const waited = waitToLook({ minutes: 600 }, stop.signal, also);
+    const passed = ["The pens", "The ink"].map((message) => also.pass(message, undefined));
+    expect(await waited).toMatchObject({ kind: "done", also_check: ["The pens", "The ink"] });
+    expect(await Promise.all(passed)).toEqual(["taken", "taken"]);
+    const next = waitToLook({ minutes: 600 }, stop.signal, also);
+    stop.abort();
+    expect(await next).toMatchObject({ kind: "denied" });
+  });
+
+  test("says of what else there was to check whether the look got it", async () => {
+    const also = new AlsoToCheck();
+    const calledOff = new AbortController();
+    const passed = also.pass("The pens", calledOff.signal);
+    calledOff.abort();
+    expect(await passed).toBe("withdrawn");
+    expect(await also.pass("The pens", calledOff.signal)).toBe("withdrawn");
+    const late = also.pass("The paper", undefined);
+    expect(also.isOver).toBe(false);
+    also.end();
+    expect(await late).toBe("over");
+    expect(await also.pass("The paper", undefined)).toBe("over");
+    expect(also.isOver).toBe(true);
+    expect(also.take()).toEqual([]);
   });
 
   test.each([[{}], [{ minutes: 0 }], [{ minutes: -5 }], [{ minutes: "soon" }]])(
     "is refused for %j",
     async (args) => {
-      expect(await waitToLook(args, undefined)).toMatchObject({ kind: "denied" });
+      expect(await waitToLook(args, undefined, new AlsoToCheck())).toMatchObject({
+        kind: "denied",
+      });
     },
   );
 });
@@ -298,8 +333,14 @@ function handsOf(binding: OperatorToolBinding, url: string, signal: AbortSignal)
     });
   return {
     names: binding.tools.map(({ name }) => name),
-    reports: (decision: string) =>
-      invoke(REPORT_RESULT_TOOL_NAME, { outcome: "unknown", decision, uncertain: "The outcome." }),
+    /** What it found, or else what it saw while the outcome is still open. */
+    reports: (decision: string, isFound = false) =>
+      invoke(
+        REPORT_RESULT_TOOL_NAME,
+        isFound
+          ? { outcome: "answered", decision, reference: `${url}/orders` }
+          : { outcome: "unknown", decision, uncertain: "The outcome." },
+      ),
     asks: (total = 23.4, changed?: string) =>
       invoke(PURCHASE_CARD_TOOL, {
         shop: "Paper & Twine",
@@ -363,6 +404,33 @@ async function shopping(looks: Does, buys: Does = BUYS, writesAfterMs = 0) {
       work.ledger.phoneErrands
         .listInboxItems({ kind: "job_result" })
         .map(({ summary }) => summary ?? ""),
+    /** How often a text reached the inbox. */
+    count(text: string) {
+      return this.told().join("\n").split(text).length - 1;
+    },
+    isSettled: () =>
+      until(
+        () => !work.ledger.database.query("SELECT 1 FROM job_alerts").get(),
+        "the owner to have the outcome",
+      ),
+    /** The looks, oldest first. */
+    looks: () =>
+      work.ledger.database
+        .query<{ id: string }, []>(
+          "SELECT agent_id AS id FROM brain_subagents WHERE task_name LIKE 'Look%' ORDER BY rowid",
+        )
+        .all()
+        .map(({ id }) => work.ledger.subagents.get(id)!),
+    /** Ends the look that runs. */
+    async ends(how: "stopped" | "closed" | "restarted") {
+      const { coordinator } = work;
+      if (how === "restarted") return work.restart();
+      if (how === "closed") return coordinator.closeForPlugin("messenger");
+      for (const { agentId } of this.looks()) {
+        const job = coordinator.jobOf(agentId);
+        if (job) await coordinator.stop(job.id, () => true)!.done;
+      }
+    },
     writing: () => work.requests.filter(({ tools }) => tools.includes("write_to_owner")),
   };
 }
@@ -377,6 +445,21 @@ function waiting() {
     return "Looked";
   };
   return { looks, ends, begun: begun.promise };
+}
+
+/** Resolves once somebody wants a look to check something else as well. */
+function whenPassing() {
+  const { promise: begun, resolve } = Promise.withResolvers<void>();
+  const { pass } = AlsoToCheck.prototype;
+  const spy = spyOn(AlsoToCheck.prototype, "pass").mockImplementation(function (
+    this: AlsoToCheck,
+    ...message
+  ) {
+    const passed = pass.apply(this, message);
+    resolve();
+    return passed;
+  });
+  return { begun, [Symbol.dispose]: () => spy.mockRestore() };
 }
 
 describe("a later look", () => {
@@ -625,14 +708,15 @@ describe("a later look", () => {
 
   test("runs once for a request, also for two purchases, and is told what else to check", async () => {
     let bought = 0;
-    let looks = 0;
     const tried: string[] = [];
-    const second = waiting();
-    const first = waiting();
+    const [begun, goesOn] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
     const at = await shopping(
-      async (tools) => {
-        tried.push(await tools.opens("/orders"));
-        return (looks++ ? second : first).looks(tools);
+      async ({ opens, waits }) => {
+        tried.push(await opens("/orders"));
+        begun.resolve();
+        tried.push(await waits(600), await opens("/orders"));
+        goesOn.resolve();
+        return waits(600);
       },
       async ({ asks, click, opens }) => {
         const approved = await asks(++bought * 10);
@@ -653,46 +737,73 @@ describe("a later look", () => {
     );
     const card = await at.desk.card();
     at.desk.approve(card);
-    await first.begun;
+    await begun.promise;
     at.desk.approve(await at.desk.card(card));
     const requests = await said;
-    await second.begun;
-    const found = ledger.subagents
-      .listForSession("mac")
-      .filter(({ taskName }) => taskName.startsWith("Look"));
-    expect(found).toHaveLength(1);
-    const [{ agentId }] = found as [(typeof found)[0]];
+    await goesOn.promise;
+    const { agentId } = at.looks()[0]!;
+    expect(at.looks()).toHaveLength(1);
+    expect(coordinator.results.tiers(agentId)).toHaveLength(1);
     expect(requests.at(-1)!.text).toContain("it was told to check this too");
-    expect(requests.at(-1)!.text).not.toContain(LOOK_STOPPED);
+    expect(tried[1]).toContain('"also_check":["Look for the pens too"]');
     expect(JSON.stringify(ledger.subagents.listEvents(agentId))).toContain("Look for the pens too");
     // The list may belong to either purchase, so it is not opened again from then on.
     expect(tried[0]).toContain("No orders");
-    expect(tried[1]).toContain("did not run");
-    await coordinator.stop(coordinator.jobOf(agentId)!.id, () => true)!.done;
-    const isSettled = () => !ledger.database.query("SELECT 1 FROM job_alerts").get();
-    await until(isSettled, "the owner to have the outcome");
-    expect(at.told().join("\n").split(LOOK_STOPPED)).toHaveLength(2);
+    expect(tried[2]).toContain("did not run");
+    await at.ends("stopped");
+    await at.isSettled();
+    expect(at.count(LOOK_STOPPED)).toBe(1);
     expect(at.shop.orders).toBe(2);
   });
 
-  test("can be started again after one that ended, and gets what that one is told from then on", async () => {
-    let looks = 0;
-    const second = waiting();
-    const at = await shopping(async (tools) => (looks++ ? second.looks(tools) : "Still open"));
-    let first = "";
+  test.each([
+    [
+      "files its result",
+      // It is over by that, although it goes on for a while.
+      async ({ reports, waits }: ReturnType<typeof handsOf>) =>
+        (await reports("Still open")) + (await waits(600)),
+    ],
+    ["ends without one", async () => "Still open"],
+    ["is over already", undefined],
+  ])("that %s is over: another start begins a new one, a message is refused", async (_, ends) => {
+    using passing = whenPassing();
+    const second: string[] = [];
+    let runs = 0;
+    const at = await shopping(async (tools) => {
+      if (runs++) {
+        second.push(await tools.waits(600));
+        return "Still open";
+      }
+      if (!ends) return "Still open";
+      await passing.begun;
+      return ends(tools);
+    });
+    const message = (): Call => [
+      "send_input",
+      { target: at.looks()[0]!.agentId, message: "Look for the pens too" },
+    ];
+    const waits = (): Call => ["wait_agent", { targets: [at.looks()[0]!.agentId] }];
+    let beforeThird = "";
     const requests = await at.order([
       spawn("Buy"),
       later,
-      (request) => ["wait_agent", { targets: [(first = agentsIn(request).at(-1)!)] }],
+      ...(ends ? [] : [waits]),
       later,
-      () => ["send_input", { target: first, message: "Look once more" }],
+      message,
+      (request) => {
+        beforeThird = request;
+        return spawn("Look for the ink", { look_after_purchase: approvalIn(request) });
+      },
       "answers",
     ]);
-    expect(at.work.workers).toHaveLength(3);
-    const told = requests.at(-1)!.text;
-    expect(told).toContain("it was told to check this too");
-    expect(agentsIn(told).at(-1)).not.toBe(first);
-    await until(() => looks === 3);
+    expect(at.looks()).toHaveLength(2);
+    for (const { agentId } of at.looks())
+      expect(at.work.coordinator.results.tiers(agentId)).toHaveLength(1);
+    expect(beforeThird).not.toContain("it was told to check this too");
+    expect(beforeThird).toContain("That look has ended and cannot go on. To look again, start");
+    // The new one runs, so a third start goes to that.
+    expect(requests.at(-1)!.text).toContain("it was told to check this too");
+    expect(second[0]).toContain("Look for the ink");
   });
 
   test.each([
@@ -734,7 +845,7 @@ describe("a later look", () => {
     ["Overseer restarts", LOOK_BROKE_OFF, true],
     ["the owner stops it", LOOK_STOPPED, false],
   ])(
-    "that found something before tells how it ended when %s: %s, by a raw text: %p",
+    "after one that found something tells how it ended when %s: %s, by a raw text: %p",
     async (how, told, isRaw) => {
       const FOUND = "The order is not listed yet.";
       const second = waiting();
@@ -742,188 +853,214 @@ describe("a later look", () => {
       const at = await shopping(async (tools) =>
         runs++ ? second.looks(tools) : tools.reports(FOUND),
       );
-      const { coordinator, ledger } = at.work;
+      const { ledger } = at.work;
       if (isRaw) ledger.setOwnWriting(ledger.ownWriting().revision, false);
-      let agent = "";
-      await at.order([
-        spawn("Buy"),
-        later,
-        (request) => ["wait_agent", { targets: [(agent = agentsIn(request).at(-1)!)] }],
-        () => ["send_input", { target: agent, message: "Look again", wait: false }],
-        "answers",
-      ]);
+      const waits = (): Call => ["wait_agent", { targets: [at.looks()[0]!.agentId] }];
+      await at.order([spawn("Buy"), later, waits, later, "answers"]);
       await second.begun;
       await at.leaves();
       await until(() => at.told().length > 0, "the answer to reach the inbox");
       if (how.includes("disabled")) ledger.plugins.setEnabled("messenger", false);
-      if (how.includes("stops"))
-        await coordinator.stop(coordinator.jobOf(agent)!.id, () => true)!.done;
-      else if (how.includes("plugin")) await coordinator.closeForPlugin("messenger");
-      else await at.work.restart();
-      const isTold = () => at.told().some((text) => text.includes(told));
-      await until(isTold, "the end of the second turn to reach the inbox");
-      const all = at.told().join("\n");
-      expect(all.split(told)).toHaveLength(2);
+      await at.ends(
+        how.includes("stops") ? "stopped" : how.includes("plugin") ? "closed" : "restarted",
+      );
+      await until(() => at.count(told) > 0, "the end of the second look to reach the inbox");
+      expect(at.count(told)).toBe(1);
       // She was given what it had found before she answered, so that is not told as news.
-      expect(all).not.toContain(FOUND);
-      const [result] = coordinator.results.list("mac", ledger.currentGenerations("mac")).slice(-1);
-      expect(result).toMatchObject({ outcome: "unknown", decision: FOUND });
+      expect(at.count(FOUND)).toBe(0);
     },
   );
 
-  test.each(["filed", "said"])(
-    "tells once what it %s, and once how its next turn ended",
-    async (how) => {
-      const FOUND = "The order is not listed yet.";
-      const second = waiting();
+  // How two looks at one purchase end, and what of that the owner should be told, once each.
+  const [LISTED, OPEN] = ["The order is listed as PT-1001.", "The order is not listed yet."];
+  const [NEWER, STILL] = ["The order PT-1001 is on its way.", "The list does not load any more."];
+  test.each([
+    // Nothing could be told in between.
+    ["files", OPEN, "", "files", STILL, [OPEN, STILL]],
+    ["files", OPEN, "", "says", STILL, [OPEN, STILL]],
+    ["says", OPEN, "", "files", STILL, [OPEN, STILL]],
+    ["says", OPEN, "", "says", STILL, [OPEN, STILL]],
+    // Neither takes back what the one before it had found.
+    ["finds", LISTED, "", "files", STILL, [LISTED, STILL]],
+    ["finds", LISTED, "", "says", STILL, [LISTED, STILL]],
+    ["finds", LISTED, "", "is stopped", LOOK_STOPPED, [LISTED, LOOK_STOPPED]],
+    ["says", LISTED, "", "is stopped", LOOK_STOPPED, [LISTED, LOOK_STOPPED]],
+    ["finds", LISTED, "", "is closed", LOOK_BROKE_OFF, [LISTED, LOOK_BROKE_OFF]],
+    ["is stopped", LOOK_STOPPED, "", "files", STILL, [LOOK_STOPPED, STILL]],
+    // What the newer one found takes its place.
+    ["files", OPEN, "", "finds", NEWER, [NEWER]],
+    ["says", OPEN, "", "finds", NEWER, [NEWER]],
+    ["finds", LISTED, "", "finds", NEWER, [NEWER]],
+    ["is stopped", LOOK_STOPPED, "", "finds", NEWER, [NEWER]],
+    // The owner heard the first one on the call while the second one ran.
+    ["files", OPEN, "heard", "files", STILL, [STILL]],
+    ["says", OPEN, "heard", "says", STILL, [STILL]],
+    ["finds", LISTED, "heard", "is stopped", LOOK_STOPPED, [LOOK_STOPPED]],
+    // She had it before she answered.
+    ["files", OPEN, "given", "files", STILL, [STILL]],
+    ["says", OPEN, "given", "says", STILL, [STILL]],
+  ])(
+    "of which the first %s %p %s, and the second %s %p, tells what is news",
+    async (first, found, meanwhile, second, next, news) => {
+      const [begun, isAnswered] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      const does = [
+        [first, found],
+        [second, next],
+      ] as const;
       let runs = 0;
-      const at = await shopping(async (tools) => {
-        if (runs++) return second.looks(tools);
-        if (how === "filed") await tools.reports(FOUND);
-        return FOUND;
-      });
-      const { coordinator, ledger } = at.work;
+      const at = await shopping(
+        async ({ reports, waits }) => {
+          const isSecond = runs === 1;
+          const [how, text] = does[runs++]!;
+          if (isSecond) {
+            begun.resolve();
+            await isAnswered.promise;
+          }
+          if (how.startsWith("is ")) return waits(600);
+          if (how !== "says") await reports(text, how === "finds");
+          return how === "says" ? text : "Looked";
+        },
+        async (tools) => {
+          if (runs === 0) return BUYS(tools);
+          // The first one ends before she goes on, and she is not told so.
+          if (first === "is stopped") await at.ends("stopped");
+          await until(() => at.looks()[0]!.status !== "running", "the first look to end");
+          return "Nothing more to buy";
+        },
+      );
+      const { coordinator, ledger, runtime } = at.work;
       ledger.setOwnWriting(ledger.ownWriting().revision, false);
-      const count = (text: string) => at.told().join("\n").split(text).length - 1;
-      const lookOf = () =>
-        ledger.subagents.listForSession("mac").find(({ taskName }) => taskName === "Look");
-      const lookAgain = (): Call => [
-        "send_input",
-        { target: lookOf()!.agentId, message: "Look again", wait: false },
-      ];
-      await at.order();
-      await until(() => count(FOUND) === 1, "what it found to reach the inbox");
-      // It takes that turn for another request.
-      await at.desk.say("more", "Look again", [], [lookAgain, "answers"]);
-      await second.begun;
-      await coordinator.stop(coordinator.jobOf(lookOf()!.agentId)!.id, () => true)!.done;
-      await until(() => count(LOOK_STOPPED) > 0, "the end of its next turn to reach the inbox");
-      expect([count(FOUND), count(LOOK_STOPPED)]).toEqual([1, 1]);
+      // While the owner is on a call, nothing is told beside it.
+      const onCall = { sessionId: "mac", connectionEpoch: at.desk.socket.epoch };
+      await openCall(runtime, "mac", onCall.connectionEpoch, { sessionChannel: "standard" });
+      const waits = (): Call => ["wait_agent", { targets: [at.looks()[0]!.agentId] }];
+      const meanwhileAsks = meanwhile === "given" ? waits : spawn("Buy more");
+      let approval = "";
+      const looksFirst = (request: string) =>
+        spawn("Look", { look_after_purchase: (approval = approvalIn(request)) });
+      const looksAgain = () => spawn("Look", { look_after_purchase: approval });
+      await at.order([spawn("Buy"), looksFirst, meanwhileAsks, looksAgain, "answers"]);
+      await begun.promise;
+      if (meanwhile === "heard") {
+        const { results } = coordinator;
+        const [look] = at.looks();
+        const answer = answerId(results.get(look!)!);
+        expect(results.noteSaid("mac", look!.agentId, answer, "yes")).toBe(true);
+      }
+      isAnswered.resolve();
+      if (second === "is stopped") await at.ends("stopped");
+      if (second === "is closed") await at.ends("closed");
+      await until(() => at.looks()[1]!.status !== "running", "the second look to end");
+      expect(at.told()).toEqual([]);
+      await openAiCall(runtime, "DELETE", onCall);
+      await at.isSettled();
+      expect([found, next].filter((text) => at.count(text) > 0)).toEqual([...news]);
+      for (const text of news) expect(at.count(text)).toBe(1);
     },
   );
 
-  test("tells how its next turn ended before she answered, but not again what she was given", async () => {
-    const FOUND = "The order is not listed yet.";
-    const second = waiting();
-    let looks = 0;
-    const at = await shopping(async (tools) =>
-      looks++ ? second.looks(tools) : tools.reports(FOUND),
+  test("that a later request joins is told of once, for the request that started it", async () => {
+    const begun = Promise.withResolvers<void>();
+    const heard: string[] = [];
+    const at = await shopping(async ({ waits }) => {
+      begun.resolve();
+      heard.push(await waits(600));
+      return waits(600);
+    });
+    at.work.ledger.setOwnWriting(at.work.ledger.ownWriting().revision, false);
+    await at.order();
+    await begun.promise;
+    const { agentId } = at.looks()[0]!;
+    const requests = await at.desk.say(
+      "more",
+      "Look for the pens too",
+      [],
+      [["send_input", { target: agentId, message: "Look for the pens too" }], "answers"],
     );
-    const { coordinator, ledger } = at.work;
-    ledger.setOwnWriting(ledger.ownWriting().revision, false);
-    let agent = "";
-    let release: (() => void) | undefined;
-    at.work.follow([
-      spawn("Buy"),
-      later,
-      (request) => ["wait_agent", { targets: [(agent = agentsIn(request).at(-1)!)] }],
-      () => ["send_input", { target: agent, message: "Look again", wait: false }],
-      () => {
-        release = at.work.keepBusy();
-        return undefined;
-      },
-    ]);
-    at.desk.socket.send(task("mac", at.desk.socket.epoch, "buy", "Order two blue notebooks"));
-    at.desk.approve(await at.desk.card());
-    await second.begun;
-    await until(() => release !== undefined);
-    await coordinator.stop(coordinator.jobOf(agent)!.id, () => true)!.done;
-    release!();
-    await until(() => at.told().join().includes(LOOK_STOPPED), "the end of the look");
-    expect(at.told().join()).not.toContain(FOUND);
+    expect(requests.at(-1)!.text).toContain("it was told to check this too");
+    expect(heard[0]).toContain("Look for the pens too");
+    // What that request had read may be repeated in the message.
+    const isGivenBy = at.work.ledger.database.query(
+      "SELECT 1 FROM work_sources WHERE ref_id = ? AND source = 'task-more'",
+    );
+    expect(isGivenBy.get(agentId)).not.toBeNull();
+    // The later request being over does not end the look.
+    expect(at.looks()).toMatchObject([{ status: "running" }]);
+    expect(at.work.coordinator.jobOf(agentId)!.taskId).toBe("task-buy");
+    await at.ends("stopped");
+    await at.isSettled();
+    expect(at.count(LOOK_STOPPED)).toBe(1);
   });
 
-  test("tells the end of a turn only for the request that it was for", async () => {
-    let looks = 0;
+  test("gets nothing that was withdrawn before it could take it", async () => {
+    using passing = whenPassing();
+    const heard: string[] = [];
+    const goesOn = Promise.withResolvers<void>();
+    const at = await shopping(async ({ waits }) => {
+      await goesOn.promise;
+      heard.push(await waits());
+      return "Looked";
+    });
+    const { database } = at.work.ledger;
+    await at.order();
+    const { agentId, threadGeneration } = at.looks()[0]!;
+    at.work.follow([["send_input", { target: agentId, message: "Look for the pens too" }]]);
+    at.desk.socket.send(task("mac", at.desk.socket.epoch, "more", "Look for the pens too"));
+    await passing.begun;
+    // It may repeat what she read in another conversation, which is Reset now.
+    const read = { pointerId: "word:1", parentSessionId: "phone", kind: "said", refId: "1" };
+    const thread = { sessionId: "mac", threadId: `mac/${threadGeneration}` };
+    recordLegReads(database, thread, [read as Parameters<typeof recordLegReads>[2][number]]);
+    withdrawLeg(database, "phone");
+    goesOn.resolve();
+    await until(() => heard.length > 0, "the look to go on");
+    expect(heard[0]).not.toContain("also_check");
+    expect(at.looks()).toHaveLength(1);
+  });
+
+  test("tells of each purchase what the look for that one found", async () => {
     let bought = 0;
-    const second = waiting();
+    let runs = 0;
     const at = await shopping(
-      async (tools) => (looks++ ? second.looks(tools) : "The order is not listed yet."),
-      async (tools) => (bought++ ? tools.asks(12) : BUYS(tools)),
+      async ({ reports }) => reports(["PT-1001 is listed.", "PT-1002 is listed."][runs++]!, true),
+      async (tools) => {
+        if (bought < 2) {
+          const approved = await tools.asks(++bought * 10);
+          await tools.click();
+          return approved;
+        }
+        await until(() => at.looks()[0]!.status === "completed", "the first look to end");
+        return "Nothing more to buy";
+      },
     );
-    const { coordinator, ledger } = at.work;
+    const { ledger, runtime } = at.work;
     ledger.setOwnWriting(ledger.ownWriting().revision, false);
-    let agent = "";
+    const onCall = { sessionId: "mac", connectionEpoch: at.desk.socket.epoch };
+    await openCall(runtime, "mac", onCall.connectionEpoch, { sessionChannel: "standard" });
+    const approvals: string[] = [];
+    const buysPens = (request: string): Call => {
+      approvals.push(approvalIn(request));
+      return spawn("Buy pens");
+    };
+    const looksAtFirst = (request: string) => {
+      approvals.push(approvalIn(request));
+      return spawn("Look", { look_after_purchase: approvals[0] });
+    };
+    const looksAtSecond = () => spawn("Look", { look_after_purchase: approvals[1] });
     const said = at.desk.say(
       "buy",
       "Order notebooks, and then pens",
       [],
-      [
-        spawn("Buy"),
-        later,
-        (request) => ["wait_agent", { targets: [(agent = agentsIn(request).at(-1)!)] }],
-        // Its card stays open, so the first request still waits for news.
-        spawn("Buy pens", { wait: false }),
-        "answers",
-      ],
+      [spawn("Buy"), buysPens, looksAtFirst, spawn("Buy more"), looksAtSecond, "answers"],
     );
     const first = await at.desk.card();
     at.desk.approve(first);
-    const open = await at.desk.card(first);
+    at.desk.approve(await at.desk.card(first));
     await said;
-    await at.desk.say(
-      "more",
-      "Look again",
-      [],
-      [() => ["send_input", { target: agent, message: "Look again", wait: false }], "answers"],
-    );
-    await second.begun;
-    await coordinator.stop(coordinator.jobOf(agent)!.id, () => true)!.done;
-    const ends = () => at.told().join("\n").split(LOOK_STOPPED).length - 1;
-    await until(() => ends() > 0, "the end of that turn to reach the inbox");
-    at.desk.approve(open, "deny");
-    const isSettled = () => !ledger.database.query("SELECT 1 FROM job_alerts").get();
-    await until(isSettled, "the owner to have the outcome of both requests");
-    expect(ends()).toBe(1);
-  });
-
-  test.each([
-    ["filed", "nothing could be told in between", 1],
-    ["said", "nothing could be told in between", 1],
-    ["filed", "the owner heard it on the call", 0],
-    ["filed", "she had it before she answered", 0],
-  ])("tells a request what it %s for that one: %s", async (how, meanwhile, times) => {
-    const found = ["The order is not listed yet.", "The order is listed as PT-1001."];
-    let looks = 0;
-    const at = await shopping(async (tools) => {
-      const text = found[looks++]!;
-      if (how === "filed") await tools.reports(text);
-      return text;
-    });
-    const { coordinator, ledger, runtime } = at.work;
-    ledger.setOwnWriting(ledger.ownWriting().revision, false);
-    const lookOf = () =>
-      ledger.subagents.listForSession("mac").find(({ taskName }) => taskName === "Look")!;
-    const hasEnded = () => until(() => lookOf().status === "completed", "the look to end");
-    // While the owner is on a call, nothing is told beside it.
-    const onCall = { sessionId: "mac", connectionEpoch: at.desk.socket.epoch };
-    await openCall(runtime, "mac", onCall.connectionEpoch, { sessionChannel: "standard" });
-    const waits = (): Call => ["wait_agent", { targets: [lookOf().agentId] }];
-    const isGiven = meanwhile.startsWith("she had it");
-    await at.order([spawn("Buy"), later, ...(isGiven ? [waits] : []), "answers"]);
-    await hasEnded();
-    const hears = () => {
-      if (!meanwhile.includes("heard it")) return;
-      const { results } = coordinator;
-      const answer = answerId(results.get(lookOf())!);
-      expect(results.noteSaid("mac", lookOf().agentId, answer, "yes")).toBe(true);
-    };
-    hears();
-    const lookAgain = (): Call => [
-      "send_input",
-      { target: lookOf().agentId, message: "Look again" },
-    ];
-    // The same goes for what it finds then, which must not take the place of that.
-    await at.desk.say("more", "Look again", [], [lookAgain, waits, "answers"]);
-    hears();
-    expect(looks).toBe(2);
-    expect(at.told()).toEqual([]);
+    await until(() => at.looks()[1]?.status === "completed", "the second look to end");
     await openAiCall(runtime, "DELETE", onCall);
-    const isSettled = () => !ledger.database.query("SELECT 1 FROM job_alerts").get();
-    await until(isSettled, "the owner to have the outcome of both requests");
-    const told = at.told().filter((text) => text.includes(found[0]!));
-    expect(told).toHaveLength(times);
-    expect(told.join()).not.toContain(found[1]!);
+    await at.isSettled();
+    expect([at.count("PT-1001 is listed."), at.count("PT-1002 is listed.")]).toEqual([1, 1]);
   });
 
   test.each([
@@ -1095,14 +1232,14 @@ describe("a later look", () => {
       [],
       [["send_input", { target: agent, message: "Look" }], "answers"],
     );
-    expect(said.at(-1)!.text).toContain("cannot be resumed");
+    expect(said.at(-1)!.text).toContain("That look has ended and cannot go on.");
     expect(at.shop.orders).toBe(1);
   });
 
   test("keeps to reading if she sends it another instruction", async () => {
     const tried: string[] = [];
-    const at = await shopping(async ({ click }) => {
-      tried.push(await click());
+    const at = await shopping(async ({ waits, click }) => {
+      tried.push(await waits(600), await click());
       return "Looked";
     });
     await at.order([
@@ -1110,17 +1247,13 @@ describe("a later look", () => {
       later,
       (request) => [
         "send_input",
-        { target: agentsIn(request).at(-1), message: "Look once more", interrupt: true },
+        { target: agentsIn(request).at(-1), message: "Click again", interrupt: true },
       ],
       "answers",
     ]);
-    // The first turn can have been cut off before or during its click, or have ended.
-    const isDone = () =>
-      at.work.ledger.subagents
-        .listForSession("mac")
-        .some(({ taskName, status }) => taskName === "Look" && status === "completed");
-    await until(isDone, "the end of the second turn");
-    expect(tried.at(-1)).toContain("did not run");
+    await until(() => at.looks()[0]!.status === "completed", "the end of the look");
+    expect(tried[0]).toContain("Click again");
+    expect(tried[1]).toContain("did not run");
     expect(at.shop.orders).toBe(1);
   });
 });

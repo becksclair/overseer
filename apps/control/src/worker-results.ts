@@ -263,7 +263,7 @@ const toldAs = (item: ResultItem) => ({
 /** The error of a run that ended without anyone recording why. */
 const STOPPED = "It stopped before finishing.";
 const clean = (text?: string) => (text ? scrubOwnerPointerText(text) : null);
-export const filed = (outcome: string | undefined) =>
+const filed = (outcome: string) =>
   outcome === "answered" || outcome === "empty" || outcome === "unknown";
 
 /** Whether the owner has heard a result on a call, all of it or some. */
@@ -276,10 +276,10 @@ export const answerId = ({
   decision,
   uncertain,
   error,
-}: Pick<WorkerResult, "handle" | "number" | "outcome" | "error"> & {
-  decision?: string | null | undefined;
-  uncertain?: string | null | undefined;
-}): string => {
+}: Pick<
+  WorkerResult,
+  "handle" | "number" | "outcome" | "decision" | "uncertain" | "error"
+>): string => {
   const words = JSON.stringify([outcome, decision ?? "", uncertain ?? "", error ?? ""]);
   return `${handle}/${number}/${createHash("sha256").update(words).digest("hex").slice(0, 16)}`;
 };
@@ -295,10 +295,7 @@ function threadParts(thread: string): [string, number] {
 }
 
 /** A run whose worker stopped without settling it, as after a restart. */
-function settledState({
-  state,
-  status,
-}: Pick<RunRow, "state" | "status">): WorkerOutcome | undefined {
+function settledState({ state, status }: RunRow): WorkerOutcome | undefined {
   if (state !== "running") return state;
   if (status === "interrupted" || status === "failed") return "failed";
   if (status === "cancelled" || status === "closed") return "cancelled";
@@ -462,12 +459,8 @@ export class WorkerResultStore {
       taskId?: string;
       /** A follow-up without it goes on with what the worker was started for. */
       about?: string;
-      /**
-       * For a worker whose turns are told one by one: what to tell of this one if nobody records how
-       * it ended. What was told and heard of the turns before it is then kept with it, as the first
-       * run only has that of the last one.
-       */
-      ifBrokenOff?: string;
+      /** What to tell of this turn if the daemon is gone before it can record how it ended. */
+      ifBrokenOff?: string | undefined;
     } = {},
   ): number {
     const { agentId, voiceSessionId, threadGeneration } = worker;
@@ -479,11 +472,9 @@ export class WorkerResultStore {
     const { lastInsertRowid } = this.#db().run(
       `INSERT INTO brain_worker_runs
        (agent_id, voice_session_id, thread_generation, state, project, profile, requested_tier,
-        task_id, error, about, started_at, told_at, said)
-       VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, ?8, COALESCE(?9, (SELECT about
-         FROM brain_worker_runs WHERE agent_id = ?1 ORDER BY seq DESC LIMIT 1)), ?10,
-         (SELECT told_at FROM brain_worker_runs WHERE agent_id = ?1 AND ?8 NOTNULL ORDER BY seq LIMIT 1),
-         (SELECT said FROM brain_worker_runs WHERE agent_id = ?1 AND ?8 NOTNULL ORDER BY seq LIMIT 1))`,
+        task_id, error, about, started_at)
+       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, COALESCE(?, (SELECT about FROM brain_worker_runs
+         WHERE agent_id = ? ORDER BY seq DESC LIMIT 1)), ?)`,
       [
         agentId,
         voiceSessionId,
@@ -494,6 +485,7 @@ export class WorkerResultStore {
         taskId ?? null,
         ifBrokenOff ?? null,
         clean(about),
+        agentId,
         new Date().toISOString(),
       ],
     );
@@ -545,7 +537,7 @@ export class WorkerResultStore {
       return `This job is about project "${run.project}". Records of "${source.project}" cannot answer it.`;
     this.#db().run(
       `UPDATE brain_worker_runs SET state = ?, decision = ?, reference = ?, uncertain = ?,
-         error = NULL, sources = ?, used = coalesce(used, '[]'), project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
+         sources = ?, used = coalesce(used, '[]'), project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
       [
         report.outcome,
         clean(report.decision),
@@ -663,69 +655,6 @@ export class WorkerResultStore {
         )
         .get(agentId)?.at ?? undefined
     );
-  }
-
-  /**
-   * Every turn of a worker by itself, oldest first, with the request it was part of. One that is not
-   * over has no outcome, and one that a stopped daemon left has no time. `text` is what it filed, or
-   * else what was recorded of its end.
-   */
-  turns(agentId: string) {
-    type Turn = RunRow & { task_id: string | null; finished_at: string | null };
-    let number = 0;
-    return this.#db()
-      .query<Turn, [string]>(
-        `SELECT r.*, s.status
-         FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
-         WHERE r.agent_id = ? ORDER BY r.seq`,
-      )
-      .all(agentId)
-      .map((run) => {
-        const outcome = settledState(run);
-        const isFiled = filed(outcome);
-        if (isFiled) number++;
-        const { decision, uncertain } = run;
-        const error = run.error ?? undefined;
-        return {
-          taskId: run.task_id ?? undefined,
-          outcome,
-          text: isFiled ? [decision, uncertain].filter(Boolean).join("\n") : error,
-          sources: isFiled ? parseSources(run.sources) : [],
-          at: run.finished_at ?? undefined,
-          said:
-            outcome &&
-            this.#heard({
-              handle: agentId,
-              number,
-              outcome,
-              decision,
-              uncertain,
-              ...((outcome === "failed" || outcome === "cancelled") && { error }),
-            }),
-        };
-      });
-  }
-
-  /** Whether the owner has heard an answer on a call, also if its worker has another one by now. */
-  #heard(answer: Parameters<typeof answerId>[0]): SaidOnCall {
-    const { said } = this.#db()
-      .query<{ said: "yes" | "partly" | null }, [string, string]>(
-        // "yes" is the greater of the two.
-        `SELECT MAX(said ->> '$.said') AS said FROM brain_worker_runs
-         WHERE agent_id = ? AND said ->> '$.answer' = ?`,
-      )
-      .get(answer.handle, answerId(answer))!;
-    return said ?? "no";
-  }
-
-  /** When the Brain thread was first told anything of this worker from `at` on. */
-  toldSince(agentId: string, at: string): string | undefined {
-    return this.#db()
-      .query<{ told_at: string }, [string, string]>(
-        `SELECT told_at FROM brain_worker_runs WHERE agent_id = ? AND told_at >= ?
-         ORDER BY told_at LIMIT 1`,
-      )
-      .get(agentId, at)?.told_at;
   }
 
   /** When the Brain thread was told this result as its worker last filed it, if it was. */
