@@ -5082,7 +5082,7 @@ function toolText(text: string, isError = false): AgentToolResult<undefined> {
 const denied = (reason: string) => ({ kind: "denied", reason });
 
 const HELD_FOR_OWNER =
-  "Not started: something was added to this request that you have not read yet. What was asked before still stands unless the addition changes it. Read the addition first, then make this call again if it is still wanted.";
+  "Not started: something was added to this request that you have not read yet. What was asked before still stands unless the addition changes it. Read the addition first, then make this call again if it is still wanted. The calls of one response are taken up together, and more may be added before your next one, so put in one response every call that does not need another's result.";
 
 const isRecording = (mime: string) => /^(?:audio|video)\//.test(mime);
 
