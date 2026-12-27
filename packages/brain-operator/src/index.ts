@@ -143,6 +143,7 @@ import {
   claudeWait,
   isClaudeBrainModel,
   isClaudeBrainSelection,
+  ownError,
   passesInTime,
   refusesTheAccount,
   retryAfterSeconds,
@@ -3893,7 +3894,8 @@ class BrainOperator implements OperatorContract {
     const reason = await this.#claudeReason(errorMessage);
     if (!reason) return false;
     // A missing key shows in no error text, and the run's end reads the reason from there.
-    if (!claudeFailure(errorMessage)) refusal.error.errorMessage = `${reason}: ${errorMessage}`;
+    if (!claudeFailure(errorMessage))
+      refusal.error.errorMessage = `${ownError(reason)}: ${errorMessage}`;
     const isAccount = refusesTheAccount(reason);
     if (!isAccount && !passesInTime(reason)) return false;
     const wait = Math.max(1_000, retryAfterMs ?? (this.#heldMs || FIRST_HOLD_MS));

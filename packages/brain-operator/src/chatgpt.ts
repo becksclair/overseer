@@ -3,7 +3,7 @@
  * HTTP 429 a used-up plan, although most are over in a moment. What a refusal means is read from
  * its status, its type and code, and the limits it reports, never from its words.
  */
-import { retryAfterSeconds, waitForClaude as wait } from "./anthropic-foreground.ts";
+import { OWN_MARK, retryAfterSeconds, waitForClaude as wait } from "./anthropic-foreground.ts";
 
 /** Waits before the same request is sent again. */
 const RESEND_DELAYS_MS = [250, 750, 2_000, 5_000];
@@ -99,16 +99,13 @@ type ChatGptFailure = {
   claude?: string;
 };
 
-/** Only this process knows it, so nothing that a provider writes can pass for one of these errors. */
-const MARK = crypto.randomUUID();
-
 /** Pi keeps only the text of an error, so the failure is written there as data. */
-const errorText = (failure: ChatGptFailure) => JSON.stringify({ mark: MARK, ...failure });
+const errorText = (failure: ChatGptFailure) => JSON.stringify({ mark: OWN_MARK, ...failure });
 
 /** The failure in the text of an error, if this route wrote it. */
 export function chatGptFailure(error: unknown): ChatGptFailure | undefined {
   const { mark, ...failure } = typeof error === "string" ? parsed(error) : {};
-  return mark === MARK ? (failure as ChatGptFailure) : undefined;
+  return mark === OWN_MARK ? (failure as ChatGptFailure) : undefined;
 }
 
 /** The error text of a request that ChatGPT refused with `failure`, after Claude with `claude`. */
@@ -119,7 +116,7 @@ export const bothRefused = (claude: string | undefined, failure: ChatGptFailure)
  * The error text of a request that is too long for the model. `isContextOverflowError` knows the
  * code in it, so the chat is condensed.
  */
-export const CHATGPT_TOO_LONG = `${TOO_LONG} ${MARK}`;
+export const CHATGPT_TOO_LONG = `${TOO_LONG} ${OWN_MARK}`;
 
 const refused = ({ reason, isShort, until }: Refusal, hasBegun = false) =>
   new Error(

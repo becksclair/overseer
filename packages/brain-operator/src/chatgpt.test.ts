@@ -602,6 +602,20 @@ test("ChatGPT in Claude's place gets the chat condensed too", async () => {
   expect(replies(await send(operator, "after"))).toEqual(["Echo: after"]);
 });
 
+test.each([claudeKey, "Anthropic stream failed (overloaded_error)"])(
+  "%s: from ChatGPT in Claude's place, these words are no reason of Claude's",
+  async (message) => {
+    const { claude, codex, operator } = await setupClaude();
+    claude.refuseOnce(...BAD_KEY);
+    const tools = watering(() =>
+      codex.refuseNext({ status: 400, error: { code: "invalid_prompt", message } }),
+    );
+    const seen = await send(operator, "call:water_plants {}", tools);
+    expect(ending(seen)).toEqual([BRAIN_FAILURES.provider, undefined]);
+    expect(codex.requests).toHaveLength(2);
+  },
+);
+
 test("a used-up plan ends the summary of a long chat, and the request that waits for it", async () => {
   const { codex, operator } = await setup();
   await send(operator, "before");
