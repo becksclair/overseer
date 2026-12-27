@@ -8,10 +8,11 @@ import { HeldByWork } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
-import { MAC, session } from "./chat-lane-fixture.ts";
+import { MAC, note as noting, session } from "./chat-lane-fixture.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { Realtime } from "./outbound-errand-fixture.ts";
-import { FakePhoneRealtime } from "./phone-runtime-fixture.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { openAiCall } from "./runtime-fixture.ts";
 import { type Call, send, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 import { answerId } from "./worker-results.ts";
 
@@ -19,6 +20,7 @@ useBrainDaemon();
 
 type Followed = Parameters<NonNullable<Realtime["followResult"]>>[1];
 type Note = Parameters<NonNullable<Realtime["noteWatch"]>>[0];
+type Nudge = Parameters<NonNullable<Realtime["enqueueIdleNudge"]>>[0];
 
 const STAYS = "The card stays up after your answer";
 const UNSENT = "The message to Nora was not sent, because you had not approved it yet.";
@@ -433,6 +435,99 @@ describe.each(["her own words", "the plain result"])(
     });
   },
 );
+
+test.each(["the answer", "what a worker brings after it"])(
+  "%s on the same call comes with the time since when it is known what came of the message",
+  async (what) => {
+    const c = await at();
+    const isAnswer = what === "the answer";
+    if (!isAnswer)
+      c.work.helpWith(async (...given) => {
+        await filesOnce("See you at eight")(...given);
+        const told = { outcome: "answered", decision: "Nora has it.", reference: "Her chat" };
+        await given[0].invoke("report_result", told, { toolCallId: "told" });
+        return "Filed.";
+      });
+    await c.begin();
+    await c.say("nora", "Tell Nora about eight", [
+      write("See you at eight"),
+      ...(isAnswer ? [waitsAgain] : []),
+      { says: isAnswer ? "It is out." : "It waits." },
+    ]);
+    const desk = await c.owner();
+    const card = await desk.card();
+    if (!isAnswer) await until(() => c.ends() === 1);
+    const given = () => (isAnswer ? c.realtime.outputs : c.followed);
+    // Until they tap it, there is nothing to know.
+    expect(given().map(({ outcomeKnownAt }) => outcomeKnownAt)).toEqual(
+      given().map(() => undefined),
+    );
+    const [before, tappedAt] = [given().length, Date.now()];
+    desk.approve(card);
+    await until(() => given().length > before);
+    const { outcomeKnownAt } = given().at(-1)!;
+    expect(outcomeKnownAt).toBeGreaterThanOrEqual(tappedAt);
+    expect(outcomeKnownAt).toBeLessThanOrEqual(Date.now());
+  },
+);
+
+/** The owner is on a call on the phone. What she has to say goes out at once, and nobody hears it. */
+async function elsewhere() {
+  const c = await at();
+  const pocket = await c.work.owner("pocket", "phone");
+  const { epoch } = pocket.socket;
+  await openCall(c.runtime, "pocket", epoch);
+  Object.assign(c.realtime, {
+    enqueueIdleNudge({ content, onSent }: Nudge) {
+      const words = typeof content === "function" ? content() : content;
+      if (words) onSent?.();
+      return Boolean(words);
+    },
+  });
+  return {
+    ...c,
+    ended: () => c.followed.find(({ id }) => id?.startsWith("ended:")),
+    hangUp: () => openAiCall(c.runtime, "DELETE", { sessionId: "pocket", connectionEpoch: epoch }),
+  };
+}
+
+describe("a call on another device", () => {
+  test.each([
+    ["sent", "that means accepted for sending"],
+    ["refused", "answered the call with an error"],
+    ["unknown", "nobody knows whether it went"],
+  ])("learns since when it is known what came of a message: %s", async (what, toHer) => {
+    const c = await elsewhere();
+    if (what === "unknown") c.work.loseAnswers();
+    c.type("nora", "Tell Nora when it closes", [
+      write(what === "refused" ? "Refused at ten" : "It closes at ten"),
+      { says: "It waits." },
+    ]);
+    const card = await c.desk.card();
+    await c.isOver("nora");
+    const tappedAt = Date.now();
+    c.desk.approve(card);
+    c.desk.socket.close();
+    await until(() => c.ended());
+    const { outcomeKnownAt } = c.ended()!;
+    expect(outcomeKnownAt).toBeGreaterThanOrEqual(tappedAt);
+    expect(outcomeKnownAt).toBeLessThanOrEqual(Date.now());
+    // Nobody has found it told there, so it is hers to write after the call.
+    await c.hangUp();
+    await until(() => toTell(c).includes(toHer));
+  });
+
+  test("learns no such time for work that needed no approval", async () => {
+    const c = await elsewhere();
+    const release = c.work.holdWorkers();
+    c.type("ferns", "Note the ferns", [noting("Ferns"), { says: "I am at it." }]);
+    await c.isOver("ferns");
+    c.desk.socket.close();
+    release();
+    await until(() => c.ended());
+    expect(c.ended()!.outcomeKnownAt).toBeUndefined();
+  });
+});
 
 test("a card that expires while she writes of something else is told in her own words too", async () => {
   const c = await at();

@@ -207,6 +207,20 @@ test("what it does not know of the cards is asked by when it was written", async
   }
 });
 
+test("since when it was known what came of an approval is asked by when it ended", async () => {
+  using known = spyOn(PluginApprovals.prototype, "outcomeKnownAt").mockReturnValue(1_234);
+  try {
+    const one = await calling();
+    await answered(one);
+    const endedAt = completedAt(one);
+    const [answer] = (await restarted(one)).still().answers;
+    expect(answer!.outcomeKnownAt).toBe(1_234);
+    expect(known).toHaveBeenLastCalledWith("voice-1", expect.any(String), endedAt);
+  } finally {
+    await cleanUp();
+  }
+});
+
 test("what was known of it goes on with it, over a second restart too", async () => {
   try {
     const one = await calling();

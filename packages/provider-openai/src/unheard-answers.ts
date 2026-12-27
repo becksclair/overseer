@@ -38,6 +38,7 @@ export type StoredAnswer = Pick<
   | "isPending"
   | "isKnown"
   | "changedSince"
+  | "outcomeKnownAt"
   | "onTold"
   | "sentAt"
 > & {
@@ -139,6 +140,11 @@ export type UnheardAnswer = {
   isKnown?: (() => boolean) | undefined;
   /** What has changed since it was written that it does not know of, if anything has. */
   changedSince?: (() => string | undefined) | undefined;
+  /**
+   * It says what came of something that they approved, which was known from this time on. That they
+   * approved it tells them nothing of that. Only what she has said since then can have.
+   */
+  outcomeKnownAt?: number | undefined;
   /** It asks them something, or is about a question that still waits for its answer. */
   isQuestion?: boolean;
   result?: KeptResult;

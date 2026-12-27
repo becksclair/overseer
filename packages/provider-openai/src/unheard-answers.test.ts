@@ -4514,6 +4514,108 @@ describe("while they wait for other work", () => {
   });
 });
 
+/** A judge took the owner's word for the tap as word of what came of it. */
+describe("what came of something that they approved", () => {
+  const CALL = { voiceSessionId: "session", providerSessionId: "provider" };
+  const TAPPED = "I've sent Nora's message now.";
+  const BYE = "Nora's message is sent, so that's all. Bye!";
+  const isLeaving = (asked: Asked) => finishes(asked, BYE);
+  const OUTCOMES = [
+    ["sent", "The message to Nora went out.", "It is out to Nora."],
+    ["refused", "The message to Nora did not go out: the messenger refused it.", "It was refused."],
+    ["unknown", "Nobody knows whether the message to Nora went out.", "Nobody knows if it is out."],
+  ] as const;
+  /** They tap the card and say so. What came of that is known from then on. */
+  async function tapped(
+    hers: string,
+    { stands = "told", ...options }: { stands?: HeardVerdict } & Parameters<typeof call>[1] = {},
+  ) {
+    const heard = (result: string, asked: Asked) =>
+      newTo(result, asked).some((text) => [TAPPED, BYE, hers].includes(text)) ? stands : "minor";
+    const c = await call(heard, { isLeaving, ...options });
+    let at = -5;
+    /** Every five seconds, by the clock of the call as well. */
+    const trade = async (theirs: string, reply?: string) => {
+      await Bun.sleep(1_000);
+      await exchange(c, (at += 5), theirs, reply);
+    };
+    await trade("Write to Nora that I am late.", "It waits for your tap.");
+    await trade(TAPPED, "Good.");
+    const outcomeKnownAt = Date.now();
+    const told: string[] = [];
+    const isGiven = (about: string) =>
+      c.gateway.followResult(CALL, {
+        ...late().result,
+        about,
+        outcomeKnownAt,
+        onTold: () => told.push(about),
+      });
+    return { ...c, told, trade, isGiven };
+  }
+
+  test.each(OUTCOMES)("is not known from their word for the tap: %s", async (_, about, hers) => {
+    const c = await tapped(hers);
+    c.isGiven(about);
+    await c.trade("How is the drawing?", "It has nerve.");
+    await c.trade(BYE, "Bye!");
+    expect(c.cues()).toEqual([expect.stringContaining(about)]);
+    void c.gateway.closeCall("session");
+    await verdict();
+    expect(c.told).toEqual([]);
+  });
+
+  test.each(
+    OUTCOMES.flatMap(([what, about, hers]) =>
+      (["before", "after"] as const).map((when) => [what, when, about, hers] as const),
+    ),
+  )("is known once she has said it: %s, %s she was given it", async (_, when, about, hers) => {
+    const c = await tapped(hers);
+    if (when === "after") c.isGiven(about);
+    await c.trade("Did it work?", hers);
+    if (when === "before") c.isGiven(about);
+    await c.trade("Fine.");
+    expect(c.told).toEqual([about]);
+    await c.trade(BYE, "Bye!");
+    expect(c.cues()).toEqual([]);
+  });
+
+  test("is not known from what she said before it was", async () => {
+    const [, about] = OUTCOMES[1];
+    const c = await tapped("Good.");
+    c.isGiven(about);
+    await c.trade("Fine.");
+    expect([c.asked.at(-1)!.unread, c.told]).toEqual([[[]], []]);
+  });
+
+  test("stays open if she has only perhaps said it, and is hers to say as they leave", async () => {
+    const [, about, hers] = OUTCOMES[1];
+    const c = await tapped(hers, { stands: "likely_told", isMissed: () => false });
+    c.isGiven(about);
+    await c.trade("Did it work?", hers);
+    await c.trade("Fine.");
+    await c.trade(BYE, "Bye!");
+    expect(maybe(c)).toEqual([expect.stringContaining(about)]);
+    expect(c.told).toEqual([]);
+  });
+
+  test("says nothing of a question that was left to her with it", async () => {
+    const [, about] = OUTCOMES[0];
+    const words = "Ask whether Paul should know as well.";
+    const c = await tapped("", { stands: "awaited" });
+    await c.result(`${about}\n\n${words}`, 7_000, {
+      outcomeKnownAt: Date.now(),
+      notesToHer: [{ shown: words, words }],
+    });
+    await c.trade("Paul knows already.", "Good.");
+    await c.trade("Fine.");
+    const { results, unread, dialogue } = c.asked.findLast((each) => each.results.length > 1)!;
+    const isNew = unread!.map((turns) => turns.map((turn) => dialogue[turn]!.text));
+    expect(results.map(({ text }) => text)).toEqual([about, words]);
+    expect(isNew[0]).toEqual(["Good."]);
+    expect(isNew[1]).toContain("Paul knows already.");
+  });
+});
+
 describe("what was left for her to deal with", () => {
   const WORDS = "Check the shared calendar and give the time now.";
   /** As she reads it. What says how to take it is no part of what they want to know. */

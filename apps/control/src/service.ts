@@ -9364,6 +9364,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
     cardsChangedSince: (...asked: Parameters<PluginApprovals["changedSince"]>) =>
       pluginApprovals.changedSince(...asked),
+    cardOutcomeKnownAt: (...asked: Parameters<PluginApprovals["outcomeKnownAt"]>) =>
+      pluginApprovals.outcomeKnownAt(...asked),
     isCardOpen: (card: PluginApprovalChange) => pluginApprovals.isOpen(card),
     retellWaitingCards: (sessionId: string) => pluginApprovals.retellWaiting(sessionId),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),

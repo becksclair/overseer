@@ -104,6 +104,7 @@ async function asked(
         request?: string;
         providerCallId?: string;
         isPending?: () => boolean;
+        outcomeKnownAt?: number;
       } = {},
     ) =>
       gateway.sendFunctionOutput({
@@ -139,6 +140,18 @@ test("a result that says what she has just said is not given to her to say again
   ]);
   expect(c.errors).toEqual([]);
 });
+
+test.each([true, false])(
+  "she can have told what came of an approval only once that was known: %p",
+  async (wasKnown) => {
+    const before = Date.now();
+    const c = await asked();
+    await handedOver();
+    await c.answer({ summary: RESULT }, { outcomeKnownAt: wasKnown ? before : Date.now() });
+    expect(c.spoken()).toEqual(wasKnown ? [] : [RESULT]);
+    expect(c.judged.map(({ unread }) => unread)).toEqual(wasKnown ? [[[1]]] : []);
+  },
+);
 
 test("the log names the request of every result that is with her, spoken or only noted", async () => {
   for (const [heard, spoken] of [

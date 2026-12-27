@@ -2037,6 +2037,10 @@ const mayBeLast = (answer: UnheardAnswer) =>
     ? answer.isMissed === true && !answer.isRaised && !answer.wasRaised
     : !answer.isRaised || !answer.isDone);
 
+/** It says what came of something that they approved. What was left for her to deal with does not. */
+const isOutcome = ({ outcomeKnownAt, isForHer }: UnheardAnswer) =>
+  outcomeKnownAt !== undefined && !isForHer;
+
 /** This had been said to its end when it came. She can have told it there only if she knew it. */
 const cameAfter = ({ atMs = -Infinity }: UnheardAnswer, turn?: DialogueTurn) =>
   (turn?.endMs ?? Infinity) <= atMs;
@@ -5556,9 +5560,11 @@ export class OpenAiLiveGateway {
     // if they settle it, and are read again as a turn.
     const unread = asked.map(({ answer }) => [
       ...read.flatMap((turn, index) =>
-        answer.read?.has(turn) || index <= askedAt(answer) ? [] : [index],
+        answer.read?.has(turn) || index <= askedAt(answer) || !this.canTell(call, turn, answer)
+          ? []
+          : [index],
       ),
-      ...(words ? [read.length] : []),
+      ...(words && !isOutcome(answer) ? [read.length] : []),
     ]);
     // Each turn of hers is compared once as well. What was left for her says what to do, and nothing
     // that she can have told them wrongly.
@@ -5637,7 +5643,8 @@ export class OpenAiLiveGateway {
             : [];
         }
         const settled = read[settledIn?.[index] ?? -1];
-        const isMissed = judged.isMissed?.[index] === true;
+        // By their own word that they approved something, they would not seem to miss how it ended.
+        const isMissed = judged.isMissed?.[index] === true || isOutcome(answer);
         // What was left for her she can have answered before that. A result she told only since.
         const isBefore = (turn?: DialogueTurn) => !answer.isForHer && cameAfter(answer, turn);
         const isFromBefore = said === "likely_told" && isBefore(settled);
@@ -5697,7 +5704,7 @@ export class OpenAiLiveGateway {
           return [{ answer, verdict: "likely_told", due: undefined, isOpenEnded }];
         }
         // Nobody would miss what only confirms something, but they have to hear that it was wrong.
-        const isWaited = answer.corrects || isTalkedOver || verdict === "done";
+        const isWaited = answer.corrects || isTalkedOver || verdict === "done" || isOutcome(answer);
         const stands: HeardVerdict = isWaited ? "awaited" : verdict;
         answer.isDone = verdict === "done" && !answer.corrects;
         if (stands === "awaited") delete answer.isLeftToHer;
@@ -5712,6 +5719,21 @@ export class OpenAiLiveGateway {
       this.opts.onError?.(error);
       return NOTHING_JUDGED;
     }
+  }
+
+  /**
+   * Whether they can know the answer from this turn. "I've sent it" is their word for the tap, and
+   * says nothing of what came of it. Nor does what she said before that was known.
+   */
+  private canTell(
+    { inputClockOrigin }: ActiveCall,
+    { role, startMs }: Pick<DialogueTurn, "role" | "startMs">,
+    answer: UnheardAnswer,
+  ): boolean {
+    if (!isOutcome(answer)) return true;
+    // One from an earlier connection has no time, so nobody can tell what was known by then.
+    if (role === "user" || startMs === undefined || inputClockOrigin === undefined) return false;
+    return inputClockOrigin + startMs >= answer.outcomeKnownAt!;
   }
 
   /** Some of their words were over hers, so they may not have heard them. */
@@ -11860,7 +11882,7 @@ export class OpenAiLiveGateway {
   private async hasAnsweredHerself(
     call: ActiveCall,
     asked: DialogueTurn,
-    result: Pick<UnheardAnswer, "about" | "sources" | "request">,
+    result: Pick<UnheardAnswer, "about" | "sources" | "request" | "outcomeKnownAt">,
   ): Promise<"heard" | "told" | false> {
     const recent = judgedTurns(call);
     // Without its words nobody can tell whether hers were right.
@@ -11884,7 +11906,10 @@ export class OpenAiLiveGateway {
     const hasReplied = dialogue.some(
       ({ role, startMs = -Infinity }) => role === "assistant" && startMs >= askedMs,
     );
-    if (!hasReplied) return false;
+    const unread = dialogue.flatMap((turn, index) =>
+      (turn.startMs ?? -Infinity) >= askedMs && this.canTell(call, turn, result) ? [index] : [],
+    );
+    if (!hasReplied || !unread.length) return false;
     const { voiceSessionId, providerSessionId } = call;
     const started = Date.now();
     let timer: Timer | undefined;
@@ -11897,11 +11922,7 @@ export class OpenAiLiveGateway {
           {
             dialogue: dialogue.map(({ role, text }) => ({ role, text })),
             results: [judged],
-            unread: [
-              dialogue.flatMap(({ startMs = -Infinity }, index) =>
-                startMs >= askedMs ? [index] : [],
-              ),
-            ],
+            unread: [unread],
             isSilent: false,
           },
           { voiceSessionId, providerSessionId },
@@ -11967,6 +11988,8 @@ export class OpenAiLiveGateway {
     isPending?: () => boolean;
     /** What has changed since it was written that it does not know of, if anything has. */
     changedSince?: (() => string | undefined) | undefined;
+    /** Since when it was known what came of something that they approved, if it tells them that. */
+    outcomeKnownAt?: number | undefined;
     /** Gives what has to come right before it, once nothing holds it back any more. */
     beforeTold?: () => void;
     /**
@@ -11999,7 +12022,7 @@ export class OpenAiLiveGateway {
     const prompts = openAiPrompts(call.locale);
     const outputPrompts = prompts.functionOutput;
     const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
-    const { sources = "unknown", request, notesToHer } = input;
+    const { sources = "unknown", request, notesToHer, outcomeKnownAt } = input;
     const finishedParts = trimmed(output.finishedParts);
     const about = wordsOf(output, call.locale, request);
     const failed = failureOf(output, call.locale, request);
@@ -12047,6 +12070,7 @@ export class OpenAiLiveGateway {
         notesToHer,
         isPending: input.isPending,
         changedSince: input.changedSince,
+        outcomeKnownAt,
         isQuestion: output.status === "question",
         unread: unread.add(last),
         isPassing: !this.opts.judgeHeard || !this.isOwnersCall(call),
@@ -12098,7 +12122,7 @@ export class OpenAiLiveGateway {
     let answered: "heard" | "told" | false = false;
     if (work && (asked || work.judging)) {
       const verdict = asked
-        ? this.hasAnsweredHerself(call, asked, { about, sources, request })
+        ? this.hasAnsweredHerself(call, asked, { about, sources, request, outcomeKnownAt })
         : false;
       work.judging = Promise.all([work.judging, verdict]);
       await work.judging;
@@ -12137,6 +12161,7 @@ export class OpenAiLiveGateway {
         sources,
         request,
         notesToHer,
+        outcomeKnownAt,
         atMs: asked.startMs,
         turns,
         notes: 1,

@@ -1170,6 +1170,7 @@ export type OperatorRuntimeOptions = Omit<
       notesToHer?: readonly NoteToHer[];
       isPending?: () => boolean;
       changedSince?: (() => string | undefined) | undefined;
+      outcomeKnownAt?: number | undefined;
       beforeTold?: () => void;
       onHeard?: (states: readonly HeardState[]) => void;
       onTold?: () => void;
@@ -4879,6 +4880,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             states,
             sentAt: Date.parse(event.createdAt),
             changedSince: cardsChangedSince(sessionId, writtenAt(ledger.database, event, told)),
+            outcomeKnownAt: service.cardOutcomeKnownAt(
+              sessionId,
+              task,
+              Date.parse(event.createdAt),
+            ),
             // The source of a part can be taken back while the rest still runs.
             isPending: isPartOnly
               ? () => !callRecords.unheard(sessionId, callId)?.parts[id]?.includes("settled")
@@ -5358,6 +5364,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         providerCallId: claimed.providerCallId,
         beforeTold: noteBeforeResult,
         changedSince,
+        outcomeKnownAt: service.cardOutcomeKnownAt(
+          claimed.sessionId,
+          claimed.taskId,
+          Date.parse(event.createdAt),
+        ),
         onHeard,
         onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId),
         ...withNotesToHer(claimed.sessionId, output, [event.payload, ...repliesOf(task)]),
@@ -6627,6 +6638,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               about: forCall,
               sources,
               request: request && work.about,
+              outcomeKnownAt: service.cardOutcomeKnownAt(sessionId, work.taskId),
               states: [],
               isPending,
               onHeard: () => {},
@@ -12743,6 +12755,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         changedSince: replies.length
           ? cardsChangedSince(task.sessionId, oldestOf(replies, Date.now()))
           : undefined,
+        outcomeKnownAt: replies.length
+          ? service.cardOutcomeKnownAt(task.sessionId, task.taskId)
+          : undefined,
         onHeard: (states) => keepStates(delegation, "parts", eventsOf(replies), states),
         restsOn: hasWords ? { tasks: [task.taskId] } : NOTHING,
       });
@@ -15161,6 +15176,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const changedSince = finishedAt
           ? cardsChangedSince(sessionId, Date.parse(finishedAt))
           : undefined;
+        const outcomeKnownAt = service.cardOutcomeKnownAt(
+          sessionId,
+          options.brainSubagents?.results.requestOf(handle),
+          finishedAt ? Date.parse(finishedAt) : undefined,
+        );
         // What it was to find is worded by the request that started it, like its name.
         const named = helperNameSources({ ledger, service }, sessionId, handle);
         const task = named && (result.about ?? result.taskName);
@@ -15177,6 +15197,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             isPending,
             isKnown,
             changedSince,
+            outcomeKnownAt,
             onHeard,
             onTold,
           },

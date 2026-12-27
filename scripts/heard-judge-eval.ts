@@ -31,12 +31,18 @@
  *           told       0       2        1                  0          0
  *   card    awaited    15      0        0                  0          0
  *           told       12      0        1                  0          0
+ *   outcome awaited    8       0        0                  0          0
+ *           told       2       1        1                  0          0
  *
  * The question about a card is one of its own (`waitsForUser`). With the general one, a card that she
  * or they had already spoken of was open in all of these moments, and she was given it once more as
  * they left. The last eight moments were written after its wording was final, and seven are right.
  * The other one only hints that the card waits for them. These numbers are of 27 December 2026.
  * A card is asked about in a request of its own, so it changes nothing for any other result.
+ *
+ * What came of an approval (`outcome`) is looked for only in what she has said since it was known.
+ * With all turns, as before, the judge was unsure of 7 of the 8 that are open, because of the owner's
+ * "I've sent it" or of what she had said ahead of it. On a recorded call that had counted as told.
  *
  * The date matters only for what they asked her or left to her, which is 31 of the 216 moments. 22 of
  * these fit every date, and 13 of them came out differently on some date, 4 of those only in how clear
@@ -66,7 +72,7 @@
  * In the `unseen` ones she told it before the moment begins. On a call the judge has read that turn
  * by then, and goes on asking only about what is still open.
  *
- * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved|card] [--dates] [--limit 0.01] [--price]
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved|card|outcome] [--dates] [--limit 0.01] [--price]
  *
  * `--dates` asks on five fixed dates and gives the least and the most of each count over them.
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
@@ -248,7 +254,9 @@ if (import.meta.main) {
           ),
         ),
         unread: results.map(({ newTurns = dialogue.length }) =>
-          [...dialogue.keys()].slice(-newTurns),
+          [...dialogue.keys()]
+            .slice(-newTurns)
+            .filter((turn) => group !== "outcome" || dialogue[turn]!.role === "assistant"),
         ),
         // The readings of the recorded calls came after a turn of theirs.
         isSilent: group !== "later" && group !== "added" && reply === undefined,
