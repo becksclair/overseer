@@ -102,6 +102,8 @@ function fixture() {
   const state = {
     binding: workerBinding as CodingWorkerBinding | undefined,
     running: true,
+    /** The thread that a launch makes. */
+    launched: "worker-thread",
     /** How many runs its thread has had. Without one, reads do not name it. */
     run: 0,
     endedAs: "interrupted",
@@ -130,7 +132,7 @@ function fixture() {
       event?.();
       return state.binding;
     },
-    launch: record("launch", () => "worker-thread"),
+    launch: record("launch", () => state.launched),
     async send(threadId: string, message: string, requestId: string, commit?: () => void) {
       during.preflight?.();
       commit?.();
@@ -1983,6 +1985,7 @@ test.each([
         .query("SELECT send_id, send_text, delivery_unknown FROM coding_worker_jobs")
         .all(),
     ).toEqual([{ send_id: null, send_text: null, delivery_unknown: unknown }]);
+    expect(waitingEnds(local.ledger)).toHaveLength(failure === "definite" ? 0 : 1);
   },
 );
 
@@ -2180,19 +2183,31 @@ describe("a stop of the request that started a job", () => {
     },
   );
 
-  test("does not tell a result again for a follow-up that never arrived", async () => {
-    using local = fixture();
-    const request = runningRequest(local);
-    const { lane, tools, jobId, ended } = await startedFor(local);
-    Object.assign(local.state, { running: false, endedAs: "completed" });
-    await lane.start();
-    local.fail.send = "ambiguous";
-    await tools(local.scope()).invoke("coding_steer", goOn(jobId), call("go-on"));
-    request.stop();
-    await lane.afterStop();
-    expect(local.outstanding()).toBe(false);
-    expect(ended).toEqual(["voice-1"]);
-  });
+  test.each([
+    { name: "completed", tells: 1 },
+    { name: "completed, and has left the inbox since", tells: 1 },
+    { name: "was cancelled", tells: 0 },
+  ])(
+    "tells nothing more of a run that $name, if a follow-up never arrived",
+    async ({ name, tells }) => {
+      using local = fixture();
+      const request = runningRequest(local);
+      const { lane, tools, jobId, ended } = await startedFor(local);
+      const { invoke } = tools(local.scope());
+      if (name === "was cancelled") await invoke("coding_cancel", { jobId }, call("cancel"));
+      else {
+        Object.assign(local.state, { running: false, endedAs: "completed" });
+        await lane.start();
+      }
+      if (name.includes("inbox")) local.ledger.database.run("DELETE FROM phone_inbox_items");
+      local.fail.send = "ambiguous";
+      await invoke("coding_steer", goOn(jobId), call("go-on"));
+      request.stop();
+      await lane.afterStop();
+      expect(local.outstanding()).toBe(false);
+      expect(ended).toHaveLength(tells);
+    },
+  );
 
   test("is told of a run that began without an instruction, too", async () => {
     using local = fixture();
@@ -2224,6 +2239,42 @@ describe("a stop of the request that started a job", () => {
     await lane.start();
     expect(local.outstanding()).toBe(false);
     expect(savedEnds(local.ledger)).toHaveLength(1);
+  });
+
+  test("leaves the end to be told if that stop was refused and T3 never confirmed the task", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    local.fail.send = "ambiguous";
+    const { lane, ended } = await startedFor(local);
+    request.cancel();
+    local.ledger.database.run("UPDATE operator_actions SET state = 'failed'");
+    await lane.afterStop();
+    expect([stopsSent(local), local.outstanding(), ended]).toEqual([0, true, []]);
+    Object.assign(local.state, { running: false, endedAs: "completed" });
+    await lane.start();
+    await lane.start();
+    expect(ended).toEqual(["voice-1"]);
+    expect(savedEnds(local.ledger)).toMatchObject([
+      { summary: expect.stringContaining("The coding job is done.") },
+    ]);
+  });
+
+  test("leaves nothing to tell of a follow-up that never arrived, if that stop was refused", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const { lane, tools, jobId, ended } = await startedFor(local);
+    Object.assign(local.state, { running: false, endedAs: "completed" });
+    await lane.start();
+    local.fail.send = "ambiguous";
+    await tools(local.scope()).invoke("coding_steer", goOn(jobId), call("go-on"));
+    request.cancel();
+    local.ledger.database.run("UPDATE operator_actions SET state = 'failed'");
+    await lane.start();
+    const reads = local.names().filter((name) => name === "read").length;
+    await lane.start();
+    // Nobody waits for an end any more, so it is not looked at again.
+    expect(local.names().filter((name) => name === "read")).toHaveLength(reads);
+    expect(ended).toEqual(["voice-1"]);
   });
 
   test("stops nothing if that stop was refused", async () => {
@@ -2450,18 +2501,92 @@ describe("an instruction that waits for consent", () => {
     expect(isSent(local)).toBe(true);
   });
 
-  test("is given up at the stop of a request that has had the job go on since", async () => {
+  test.each([
+    { failure: undefined, how: "certainly" },
+    { failure: "ambiguous", how: "perhaps" },
+  ] as const)(
+    "is given up at the stop of a request that $how had it go on",
+    async ({ failure }) => {
+      using local = fixture();
+      const { lane, tools, jobId, answer } = await waitingSteer(local, true);
+      const next = runningRequest(local, 3);
+      const third = { ...local.scope(), taskId: "task-3", dispatchId: "dispatch-3" };
+      if (failure) local.fail.send = failure;
+      await tools(third).invoke("coding_steer", goOn(jobId), call("go-on"));
+      delete local.fail.send;
+      Object.assign(local.state, { run: 2, running: true });
+      next.stop();
+      await lane.afterStop();
+      expect(local.outstanding()).toBe(false);
+      expect(await answer("asked")).toMatchObject(dropped);
+      expect(isSent(local)).toBe(false);
+    },
+  );
+
+  test.each(["definite", "unreachable"] as const)(
+    "still takes the job up again after another one did not reach it (%s)",
+    async (failure) => {
+      using local = fixture();
+      const { tools, jobId, answer } = await waitingSteer(local, true);
+      const { invoke } = tools(otherRequest(local));
+      local.fail.send = failure;
+      expect(await invoke("coding_steer", goOn(jobId), call("failed"))).toMatchObject({
+        kind: "denied",
+      });
+      delete local.fail.send;
+      expect(await answer("approved")).toMatchObject({ status: "sent" });
+      expect(isSent(local)).toBe(true);
+    },
+  );
+
+  test.each([undefined, "ambiguous"] as const)(
+    "takes the job up again if it was written after a stop that came during an earlier send (%s)",
+    async (failure) => {
+      using local = fixture();
+      const first = runningRequest(local);
+      const { lane, tools, jobId } = await startedFor(local);
+      let stopped: Promise<void> | undefined;
+      let resumed: Promise<unknown> | undefined;
+      if (failure) local.fail.send = failure;
+      local.during.send = () => {
+        first.stop();
+        stopped = lane.afterStop();
+        runningRequest(local, 2);
+        resumed = tools(otherRequest(local)).invoke("coding_steer", goOn(jobId), call("waiting"));
+      };
+      await tools(local.scope()).invoke("coding_steer", goOn(jobId), call("earlier"));
+      delete local.fail.send;
+      await stopped;
+      expect(await resumed).toMatchObject({ status: "sent" });
+      expect(isSent(local)).toBe(true);
+    },
+  );
+
+  test("still takes the job up again after another stopped job has gone on", async () => {
     using local = fixture();
-    const { lane, tools, jobId, answer } = await waitingSteer(local, true);
-    const next = runningRequest(local, 3);
-    const third = { ...local.scope(), taskId: "task-3", dispatchId: "dispatch-3" };
-    await tools(third).invoke("coding_steer", goOn(jobId), call("go-on"));
-    Object.assign(local.state, { run: 2, running: true });
-    next.stop();
+    const request = runningRequest(local);
+    const { lane, tools, jobId } = await startedFor(local);
+    const { invoke } = tools(local.scope());
+    local.state.launched = "other-thread";
+    const other = await invoke("delegate_coding", { task: "Lint it" }, call("other"));
+    request.stop();
     await lane.afterStop();
-    expect(local.outstanding()).toBe(false);
-    expect(await answer("asked")).toMatchObject(dropped);
-    expect(isSent(local)).toBe(false);
+    const later = otherRequest(local);
+    const steer = lane
+      .bind(
+        later,
+        () => true,
+        async () => {
+          await tools(later).invoke(
+            "coding_steer",
+            goOn((other as Started).jobId),
+            call("other-goes-on"),
+          );
+          return "asked";
+        },
+      )!
+      .invoke("coding_steer", goOn(jobId), { ...call("waiting"), untrustedSources: ["gmail"] });
+    expect(await steer).toMatchObject({ status: "sent" });
   });
 
   test("is not given up at a stop of another job", async () => {
@@ -2508,6 +2633,87 @@ describe("an instruction that waits for consent", () => {
       )!
       .invoke("coding_steer", goOn(jobId), { ...call("waiting"), untrustedSources: ["gmail"] });
     expect(await steer).toMatchObject({ status: "sent" });
+  });
+});
+
+/** The jobs whose end the owner still has to hear of. */
+const awaitedEnds = ({ ledger }: ReturnType<typeof fixture>) =>
+  waitingEnds(ledger).filter(({ task_id: id }) => id.startsWith("coding:"));
+
+describe("an instruction that T3 never confirmed", () => {
+  const finish = { running: false, endedAs: "completed" };
+  /** A job whose run has ended and been told. A follow-up of its request comes next. */
+  const told = async (local: ReturnType<typeof fixture>) => {
+    const request = runningRequest(local);
+    const started = await startedFor(local);
+    Object.assign(local.state, finish);
+    await started.lane.start();
+    expect(started.ended).toHaveLength(1);
+    return {
+      ...started,
+      refuseStop() {
+        request.cancel();
+        local.ledger.database.run("UPDATE operator_actions SET state = 'failed'");
+      },
+      followUp: (id: string) =>
+        started.tools(local.scope()).invoke("coding_steer", goOn(started.jobId), call(id)),
+    };
+  };
+  test("does not have an earlier end told again after a restart", async () => {
+    using local = fixture();
+    const { lane, ended, refuseStop, followUp } = await told(local);
+    local.fail.send = "ambiguous";
+    await followUp("go-on");
+    refuseStop();
+    lane[Symbol.dispose]();
+    await local.lane(local.ledger, {}, (sessionId) => ended.push(sessionId));
+    expect([ended.length, awaitedEnds(local)]).toEqual([1, []]);
+  });
+
+  test("leaves nothing to wait for if T3 refused it after all", async () => {
+    using local = fixture();
+    const { refuseStop, followUp } = await told(local);
+    local.fail.send = "definite";
+    local.during.send = refuseStop;
+    expect(await followUp("go-on")).toMatchObject({ kind: "denied" });
+    expect(awaitedEnds(local)).toEqual([]);
+  });
+
+  test("does not hide the end of a run that takes the next one along", async () => {
+    using local = fixture();
+    const { lane, ended, refuseStop, followUp } = await told(local);
+    local.fail.send = "ambiguous";
+    await followUp("go-on");
+    refuseStop();
+    await lane.start();
+    delete local.fail.send;
+    // It works again by itself.
+    Object.assign(local.state, { run: 2, running: true });
+    expect(await followUp("next")).toMatchObject({ status: "sent" });
+    Object.assign(local.state, finish);
+    await lane.start();
+    expect(ended).toHaveLength(2);
+  });
+
+  test("does not hide the end of a run that is over just as the next one is refused", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    local.fail.send = "ambiguous";
+    const { lane, tools, jobId, ended } = await startedFor(local);
+    request.cancel();
+    local.ledger.database.run("UPDATE operator_actions SET state = 'failed'");
+    local.fail.send = "definite";
+    // The first look finds it running, and the second one over.
+    local.during.read = () => {
+      local.during.read = () => void Object.assign(local.state, finish);
+    };
+    const { invoke } = tools(local.scope());
+    expect(await invoke("coding_steer", goOn(jobId), call("next"))).toMatchObject({
+      kind: "denied",
+    });
+    expect(ended).toEqual([]);
+    await lane.start();
+    expect(ended).toHaveLength(1);
   });
 });
 

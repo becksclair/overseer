@@ -612,8 +612,10 @@ describe("she and a helper", () => {
       [],
       [
         ASKS,
-        [PURCHASE_CARD_TOOL, { ...RED, changed: "These are the red ones" }],
         (request) => spawn({ message: "Blue", purchase_approval: approvals(request)[0] }),
+        // A yes to a question that says what is different ends the approval before it.
+        waiting,
+        [PURCHASE_CARD_TOOL, { ...RED, changed: "These are the red ones" }],
         (request) =>
           spawn({
             message: "Red",

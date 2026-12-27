@@ -150,7 +150,10 @@ export function codingResultSources(database: Database, sessionId: string, dedup
   return thread ? codingWorkSources(database, sessionId, thread) : undefined;
 }
 
-export function awaitCodingEnd(database: Database, job: StartedJob): void {
+export function awaitCodingEnd(
+  database: Database,
+  job: Pick<StartedJob, "job_id" | "session_id">,
+): void {
   database.run(
     "INSERT OR IGNORE INTO job_alerts (task_id, session_id, created_at) VALUES (?, ?, ?)",
     [awaited(job.job_id), job.session_id, new Date().toISOString()],
@@ -286,7 +289,7 @@ type PendingSend = { job_id: string; session_id: string; thread_id: string | nul
 
 /**
  * Takes back a saved instruction, so that nothing sends it again. It was saved just before its
- * send, so whether it arrived stays unknown.
+ * send, so whether it arrived stays unknown. If it did, the owner has to hear how that ends.
  */
 export function dropPendingSend(database: Database, job: PendingSend): void {
   inOneTransaction(database, () => {
@@ -300,6 +303,7 @@ export function dropPendingSend(database: Database, job: PendingSend): void {
       { sessionId: job.session_id, kind: "t3_thread", refId: job.thread_id! },
       true,
     );
+    awaitCodingEnd(database, job);
   });
 }
 

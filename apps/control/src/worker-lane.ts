@@ -189,6 +189,8 @@ export function createCodingWorkerLane(options: {
   let offered: CodingWorkerBinding | undefined;
   let disposed = false;
   const waitingSteers = new Set<WaitingSteer>();
+  /** The last run of a job whose end is told or needs no telling. */
+  const settledRuns = new Map<string, string>();
   /** Every host call goes through this, so nothing touches the ledger once the lane is closed. */
   const settle = <T>(call: Promise<T>): Promise<T> =>
     call.finally(() => {
@@ -332,12 +334,20 @@ export function createCodingWorkerLane(options: {
     if (!authorized()) return "stale";
     let outcome: Delivery = "sent";
     let earlier = job.delivery_unknown;
+    const wasAwaited = awaitsCodingEnd(database, job.job_id);
+    let waiting: WaitingSteer[] = [];
+    /** The job has something to do again, so the next stop is a new one for what waited then, too. */
+    const worksAgain = () => {
+      for (const steer of waiting) steer.isAfterStop = false;
+    };
     const thread = threadOf(job);
     try {
       await settle(
         host.send(job.thread_id!, fresh?.text ?? job.send_text!, fresh?.id ?? job.send_id!, () => {
           if (!authorized()) throw new StaleInstruction();
           earlier = row(job.job_id)!.delivery_unknown;
+          // Another stop can come before the answer does, and what is written then is after that one.
+          waiting = [...waitingSteers].filter(({ jobId }) => jobId === job.job_id);
           // From here on the thread may know what the task asked, and show it in all it says later.
           if (fresh)
             inOneTransaction(database, () => {
@@ -353,9 +363,6 @@ export function createCodingWorkerLane(options: {
                 // An earlier stop is not about this.
                 stop_id: null,
               });
-              // It works again, so the next stop is a new one for what still waits, too.
-              for (const steer of waitingSteers)
-                if (steer.jobId === job.job_id) steer.isAfterStop = false;
             });
         }),
       );
@@ -367,7 +374,10 @@ export function createCodingWorkerLane(options: {
         if (isOutstanding(job)) unreachable(job);
         return fresh ? "stale" : "unknown";
       }
-      if (isAmbiguousWorkerFailure(error)) return "unconfirmed";
+      if (isAmbiguousWorkerFailure(error)) {
+        worksAgain();
+        return "unconfirmed";
+      }
       onError?.(error);
       // Unreachable or signed out: nothing was delivered. An earlier attempt stays pending for
       // a later replay; a fresh one is dropped, never sent later on its own.
@@ -385,8 +395,10 @@ export function createCodingWorkerLane(options: {
         delivery_unknown: earlier,
         ...(outcome !== "sent" && job.state === "stopped" && { state: "stopped" }),
       });
-      if (outcome === "sent") awaitCodingEnd(database, { ...job, thread_id: job.thread_id! });
+      if (outcome === "sent") awaitCodingEnd(database, job);
+      else if (!wasAwaited) forgetCodingEnd(database, job.job_id);
     });
+    if (outcome === "sent") worksAgain();
     return outcome;
   }
 
@@ -453,21 +465,23 @@ export function createCodingWorkerLane(options: {
     if (!isAwaited && !isStopped) return;
     const worker = await readBound(job);
     if (!worker || worker.running || worker.status === "idle") return;
-    // Its run proves that the job got an instruction which T3 never confirmed.
-    const isProven =
-      (job.send_id !== null || job.delivery_unknown === 1) &&
-      worker.runId !== undefined &&
-      !isCodingEndSaved(database, jobId, worker.runId);
-    const isOwed = isAwaited || isProven;
+    const { runId } = worker;
+    // Without a run since then, an instruction that T3 never confirmed did not arrive.
+    const isSettled =
+      runId !== undefined &&
+      (settledRuns.get(jobId) === runId || isCodingEndSaved(database, jobId, runId));
+    const isOwed = isAwaited && !isSettled;
     const wasCutOff =
       worker.status === "interrupted" &&
-      worker.runId !== undefined &&
-      job.stop_id === stopOfRun(job, worker.runId);
+      runId !== undefined &&
+      job.stop_id === stopOfRun(job, runId);
     const end = wasCutOff ? { ...worker, status: STOPPED_WITH_REQUEST } : worker;
     inOneTransaction(database, () => {
       if (isStopped) update(jobId, { state: "stopped" });
       if (isOwed) saveCodingEnd(ledger, { ...job, thread_id: job.thread_id! }, end);
+      else forgetCodingEnd(database, jobId);
     });
+    if (runId !== undefined) settledRuns.set(jobId, runId);
     if (isOwed) options.onEnded?.(job.session_id);
   }
 
@@ -850,6 +864,8 @@ export function createCodingWorkerLane(options: {
                 );
               if (!worker) return denied("The coding job cannot be reached in T3 Code now");
               if (!worker.runId) return denied("This job never got its task, so start a new one");
+              if (!worker.running && !awaitsCodingEnd(database, job.job_id))
+                settledRuns.set(job.job_id, worker.runId);
             }
             const previous = await deliver(job);
             if (previous !== "sent" && previous !== "refused")

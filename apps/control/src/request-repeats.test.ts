@@ -28,7 +28,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
   const messenger = await installMessenger(directory, ledger);
   ledger.plugins.upsertInstallation({ plugin: "messenger", enabled: true, permissionTier });
   const connectionEpoch = ledger.startSessionConnection("mac", "openai", "desktop");
-  const approvals = new PluginApprovals(ledger);
+  let approvals = new PluginApprovals(ledger);
   cleanups.push(async () => {
     approvals.close();
     await messenger.close();
@@ -116,6 +116,12 @@ async function request(permissionTier: (typeof TIERS)[number]) {
       return asksToBuy(undefined, {
         from: bind({ ...scope, sessionId: "phone", connectionEpoch: epoch, taskId: "task-2" }),
       });
+    },
+    /** The same request as a new daemon on the same ledger has it. */
+    afterRestart() {
+      approvals.close();
+      approvals = new PluginApprovals(ledger);
+      return bind(scope);
     },
     /** Runs a tool, and returns what the model is told if it did not run. */
     async use(tool: string, args: object = {}, by?: string) {
@@ -447,8 +453,48 @@ describe("once a look has begun, no approval from before lets anybody click", ()
     expect(await clicks(at, "worker-2")).toBe(true);
     expect(await clicks(at, "worker-2")).toBe(false);
     // Handing it over does not make it good for another.
-    handsOver(at, second, "worker-2", "worker-3");
-    expect(await clicks(at, "worker-3")).toBe(false);
+    expect(at.handOver({ approvalId: second, from: "worker-2", to: "worker-3" })).toContain(
+      "no longer holds",
+    );
+  });
+
+  test("and of those answered after that, only the last one counts, if it was a yes", async () => {
+    const other = { shop: "Pens & Co" };
+    for (const isHandedOver of [false, true])
+      for (const isApproved of [false, true]) {
+        const at = await request("full_access");
+        expect(at.lookAfter(await asks(at, 23.4))).toBeFunction();
+        const second = await asks(at, 12, { ...other, worker: "worker-1" });
+        const buyer = isHandedOver ? "worker-2" : "worker-1";
+        if (isHandedOver) handsOver(at, second, "worker-1", buyer);
+        if (!isApproved) at.declines();
+        // A yes counts for the job that asked, also to a question that does not say what changed.
+        const last = isApproved ? "worker-3" : buyer;
+        const answer = await at.asksToBuy(14, { ...other, worker: last });
+        expect(answer.kind).toBe(isApproved ? "approved" : "denied");
+        for (const by of ["worker-1", "worker-2"]) expect(await clicks(at, by)).toBe(false);
+        expect(await clicks(at, "worker-3")).toBe(isApproved);
+        expect(await clicks(at, "worker-3")).toBe(false);
+      }
+  });
+
+  test("and the question about a purchase says the same as the gate", async () => {
+    const at = await request("full_access");
+    expect(at.lookAfter(await asks(at, 23.4))).toBeFunction();
+    for (const _ of ["closed by the look", "used up since"]) {
+      const cards = at.cards();
+      // It is not told that the approval stands, but gets a card, which warns of the first order.
+      await asks(at, 23.4);
+      expect(at.cards()).toBe(cards + 1);
+      expect(at.reason()).toContain("You already approved EUR 23.40 at Paper & Twine");
+      // As long as it can still be used, it stands for that one click in both.
+      expect(await at.asksToBuy(23.4)).toMatchObject({
+        reason: expect.stringContaining("still stands"),
+      });
+      expect(at.cards()).toBe(cards + 1);
+      expect(await clicks(at)).toBe(true);
+      expect(await clicks(at)).toBe(false);
+    }
   });
 
   test("until the owner approves it anew", async () => {
@@ -459,5 +505,149 @@ describe("once a look has begun, no approval from before lets anybody click", ()
     await asks(at, 23.4);
     expect(await clicks(at)).toBe(true);
     expect(await clicks(at)).toBe(false);
+  });
+});
+
+describe("an approval of a purchase that the owner has answered a later question after", () => {
+  const changed = "Delivery was added. That click was not made.";
+  type At = Awaited<ReturnType<typeof request>>;
+  /** Asks at the first price, and returns how that approval can be handed over. */
+  async function approved(at: At, worker?: string) {
+    const answer = await at.asksToBuy(12, { worker });
+    expect(answer.kind).toBe("approved");
+    const approvalId = idOf(answer);
+    return () => at.handOver({ approvalId, to: "another", ...(worker && { from: worker }) });
+  }
+  /** A new card comes up for whoever asks at the first price again. */
+  async function needsCard(at: At, worker?: string) {
+    const before = at.cards();
+    at.approves();
+    expect((await at.asksToBuy(12, { worker })).kind).toBe("approved");
+    expect(at.cards()).toBe(before + 1);
+  }
+
+  describe.each(TIERS)("under %s", (tier) => {
+    test.each([[undefined], ["worker-1"]])("no longer holds after a no, for %p", async (worker) => {
+      const at = await request(tier);
+      const hands = await approved(at, worker);
+      at.declines();
+      expect(await at.asksToBuy(14, { worker, changed })).toMatchObject({
+        kind: "denied",
+        reason: expect.stringMatching(/chose not to go ahead.*No approval of a purchase from/u),
+      });
+      expect(hands()).toContain("no longer holds");
+      await needsCard(at, worker);
+    });
+
+    test("is not said to be another job's, or good for whoever got it", async () => {
+      for (const isHandedOver of [false, true]) {
+        const at = await request(tier);
+        const approvalId = idOf(await at.asksToBuy(12, { worker: "worker-1" }));
+        if (isHandedOver)
+          (at.handOver({ approvalId, from: "worker-1", to: "another" }) as () => void)();
+        at.declines();
+        await at.asksToBuy(14, { worker: "worker-2", changed });
+        for (const from of [undefined, "worker-1", "another"])
+          expect(at.handOver({ approvalId, to: "worker-3", ...(from && { from }) })).toContain(
+            "no longer holds for any job",
+          );
+      }
+    });
+
+    test("leaves open what came of a click that was made with it", async () => {
+      const at = await request(tier);
+      await approved(at);
+      await at.use("next");
+      const answers = [];
+      for (const [total, more] of [[14, { changed }], [12], [12]] as const) {
+        at.declines();
+        answers.push(await at.asksToBuy(total, more));
+      }
+      // The last one gets no answer at all.
+      at.looksAway();
+      const asked = at.asksToBuy(20);
+      at.ends();
+      answers.push(await asked);
+      for (const answer of answers) {
+        expect(answer).toMatchObject({
+          kind: "denied",
+          reason: expect.stringMatching(/that order may have gone through.*Buying again needs/u),
+        });
+        expect(JSON.stringify(answer)).not.toContain("was not bought");
+      }
+    });
+
+    test("leaves the click itself to the usual cards of the plugin", async () => {
+      const at = await request(tier);
+      await approved(at);
+      at.declines();
+      await at.asksToBuy(14, { changed });
+      await at.use("next");
+      expect(at.cards()).toBe(tier === "full_access" ? 2 : 3);
+      expect(at.calls).toEqual(tier === "full_access" ? ["next"] : []);
+    });
+  });
+
+  test("no longer holds after a yes to what has changed", async () => {
+    const at = await request("full_access");
+    const hands = await approved(at);
+    expect(await at.asksToBuy(14, { changed })).toMatchObject({ kind: "approved" });
+    expect(hands()).toContain("no longer holds");
+    await needsCard(at);
+  });
+
+  test("no longer holds for a job that it was handed to, whoever asked the later question", async () => {
+    for (const isTakenUp of [false, true]) {
+      const at = await request("full_access");
+      const hands = await approved(at);
+      (hands() as () => void)();
+      if (isTakenUp) await at.asksToBuy(12, { worker: "another" });
+      expect(at.cards()).toBe(1);
+      at.declines();
+      await at.asksToBuy(14, { worker: "worker-1", changed });
+      await needsCard(at, "another");
+    }
+  });
+
+  test("cannot be passed on by a handing over that had begun before the answer", async () => {
+    const at = await request("full_access");
+    const goes = (await approved(at))() as () => void;
+    at.declines();
+    await at.asksToBuy(14, { changed });
+    goes();
+    await needsCard(at, "another");
+  });
+
+  test("no longer holds after a no to another order either", async () => {
+    const at = await request("full_access");
+    await approved(at);
+    at.declines();
+    await at.asksToBuy(30, { shop: "Pens & Co" });
+    await needsCard(at);
+  });
+
+  test("holds after a yes to a second order, and while a question is open", async () => {
+    const at = await request("full_access");
+    const hands = await approved(at);
+    expect((await at.asksToBuy(30, { shop: "Pens & Co" })).kind).toBe("approved");
+    at.looksAway();
+    void at.asksToBuy(14, { changed });
+    expect(at.cards()).toBe(3);
+    expect(await at.asksToBuy(12)).toMatchObject({
+      reason: expect.stringContaining("still stands"),
+    });
+    expect(hands()).toBeFunction();
+  });
+
+  test("is not brought back by a restart", async () => {
+    const at = await request("full_access");
+    const approvalId = idOf(await at.asksToBuy(12));
+    at.declines();
+    await at.asksToBuy(14, { changed });
+    const after = at.afterRestart();
+    expect(after.handOver!({ approvalId, to: "another" })).toContain("no approval of a purchase");
+    at.approves();
+    expect((await at.asksToBuy(12, { from: after })).kind).toBe("approved");
+    expect(at.cards()).toBe(3);
   });
 });
