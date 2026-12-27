@@ -24,8 +24,7 @@ import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operat
 import { codingTask } from "./purchase.ts";
 import { createCodingWorkerLane } from "./worker-lane.ts";
 
-/** A tool call, or several of the same in one answer. */
-export type Call = [name: string, args?: Record<string, unknown>, times?: number];
+export type Call = [name: string, args?: Record<string, unknown>];
 /**
  * What the model does with one request: a tool call, which can depend on the request, an answer that
  * ends its run, or an error. `says` is the answer, or what comes with the call.
@@ -253,12 +252,9 @@ export async function startTypedWork(
     const spoken = typeof step === "object" && "says" in step ? step : undefined;
     const next =
       typeof step === "function" ? step(text) : Array.isArray(step) ? (step as Call) : spoken?.call;
-    const [toolCall, toolArguments = {}, times = 1] = next ?? [];
+    const [toolCall, toolArguments = {}] = next ?? [];
     model.end({
-      ...(toolCall && {
-        toolCall: Array<string>(times).fill(toolCall),
-        toolArguments: JSON.stringify(toolArguments),
-      }),
+      ...(toolCall && { toolCall, toolArguments: JSON.stringify(toolArguments) }),
       toolCallId: `call_${requests.length}`,
     });
     model.answer(() => spoken?.says ?? (next ? "" : "Done"));

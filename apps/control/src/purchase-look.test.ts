@@ -320,11 +320,6 @@ const spawn = (message: string, more: object = {}): Call => [
 const agentsIn = (text: string) => text.match(/\bag_\w+/gu)!;
 const approvalIn = (text: string) => text.match(/daemon:plugin:[\w-]+/gu)!.at(-1)!;
 const later = (request: string) => spawn("Look", { look_after_purchase: approvalIn(request) });
-/** She is told once that it can open no address again, and starts it all the same. */
-const asItIs = [later, later];
-/** How often she was told so in the last of these requests to the model. */
-const putOff = (requests: { text: string }[]) =>
-  requests.at(-1)!.text.split("No follow-up look has started").length - 1;
 
 type Does = (tools: ReturnType<typeof handsOf>) => Promise<string>;
 /** What a scripted worker does with its tools. */
@@ -372,13 +367,6 @@ const BUYS: Does = async ({ opens, asks, click }) => {
   const answer = await asks();
   await click();
   return `${answer} ${await opens("/orders")}`;
-};
-
-/** The same, but it gets to no list, or only with a click. */
-const BUYS_BY_LINK: Does = async ({ asks, click }) => {
-  const answer = await asks();
-  await click();
-  return answer;
 };
 
 async function shopping(looks: Does, buys: Does = BUYS, writesAfterMs = 0) {
@@ -559,7 +547,7 @@ describe("a later look", () => {
         return answer;
       },
     );
-    await at.order([spawn("Buy"), ...asItIs, "answers"]);
+    await at.order();
     await until(() => tried.length === 1);
     expect(tried[0]).toContain("may be out of date");
     expect(at.shop.opened).toBe(1);
@@ -601,62 +589,7 @@ describe("a later look", () => {
     expect(at.shop.orders).toBe(1);
   });
 
-  test("that could open nothing says so before it closes an approval, and can open the list after that", async () => {
-    const seen: string[] = [];
-    let isAsked = false;
-    const at = await shopping(
-      async ({ opens }) => {
-        seen.push(await opens("/orders"));
-        return "Looked";
-      },
-      async (tools) => {
-        if (isAsked) return `${await tools.click()} ${await tools.opens("/orders")}`;
-        isAsked = true;
-        const approved = await tools.asks();
-        await tools.uses("remember", { text: "Something else" });
-        return approved;
-      },
-    );
-    let startedBefore = -1;
-    const requests = await at.order([
-      spawn("Buy"),
-      later,
-      (request) => {
-        startedBefore = at.looks().length;
-        return ["send_input", { target: agentsIn(request)[0]!, message: "Go on" }];
-      },
-      later,
-      "answers",
-    ]);
-    expect(putOff(requests)).toBe(1);
-    expect(requests.at(-1)!.text).toMatch(/can_open_again\W+\[\]/u);
-    expect(startedBefore).toBe(0);
-    await until(() => seen.length === 1, "the look to open the list");
-    expect(seen[0]).toContain("No orders");
-    // The click that was still to come ran on its own approval, with no other card.
-    expect(at.shop.orders).toBe(1);
-    expect(at.desk.socket.errors).toEqual([]);
-    expect(at.looks()).toHaveLength(1);
-  });
-
-  test("goes ahead at the next start, but not at one of the same answer", async () => {
-    const at = await shopping(async () => "Looked", BUYS_BY_LINK);
-    let startedBefore = -1;
-    const requests = await at.order([
-      spawn("Buy"),
-      (request) => ["spawn_agent", later(request)[1], 2],
-      (request) => {
-        startedBefore = at.looks().length;
-        return later(request);
-      },
-      "answers",
-    ]);
-    expect(startedBefore).toBe(0);
-    expect(putOff(requests)).toBe(2);
-    expect(at.looks()).toHaveLength(1);
-  });
-
-  test("goes by the plugins it asked for, whatever another one has opened", async () => {
+  test("is not told of what a plugin has opened that it was not given", async () => {
     let isBought = false;
     const at = await shopping(
       async () => "Looked",
@@ -666,77 +599,19 @@ describe("a later look", () => {
           return tools.runs(`return await tools.browser.browser_navigate(${list});`);
         }
         isBought = true;
-        return BUYS_BY_LINK(tools);
+        const approved = await tools.asks();
+        await tools.click();
+        return approved;
       },
     );
     await at.work.installBrowser();
-    const requests = await at.order([
+    await at.order([
       spawn("Buy"),
       spawn("Open the list", { plugins: ["browser"] }),
-      later,
       later,
       "answers",
     ]);
     expect(at.shop.opened).toBe(1);
-    expect(putOff(requests)).toBe(1);
-    expect(at.work.workers.at(-1)!.prompt).toContain("There is no address that you can open again");
-  });
-
-  test("is refused for a plugin that is off, before anything else is said of it", async () => {
-    const at = await shopping(async () => "Looked", BUYS_BY_LINK);
-    await at.work.installBrowser();
-    at.work.ledger.plugins.setEnabled("browser", false);
-    const requests = await at.order([
-      spawn("Buy"),
-      (request) =>
-        spawn("Look", {
-          look_after_purchase: approvalIn(request),
-          plugins: ["messenger", "browser"],
-        }),
-      "answers",
-    ]);
-    expect(requests.at(-1)!.text).toContain("currently disabled");
-    expect(putOff(requests)).toBe(0);
-    expect(at.looks()).toHaveLength(0);
-  });
-
-  test("starts at once if the plugin needs a card for every address", async () => {
-    const at = await shopping(async () => "Looked", BUYS_BY_LINK);
-    const requests = await at.order([
-      spawn("Buy"),
-      (request) => {
-        at.work.ledger.plugins.setPermissionTier("messenger", "allow_low_risk");
-        return later(request);
-      },
-      "answers",
-    ]);
-    expect(putOff(requests)).toBe(0);
-    expect(at.looks()).toHaveLength(1);
-  });
-
-  test("starts at once after an earlier look, as an address needs a card by then", async () => {
-    let isBought = false;
-    const at = await shopping(
-      async () => "Looked",
-      async (tools) => {
-        // After this the list cannot be opened again.
-        if (isBought) return tools.uses("remember", { text: "A note" });
-        isBought = true;
-        return BUYS(tools);
-      },
-    );
-    const waits = (): Call => ["wait_agent", { targets: [at.looks()[0]!.agentId] }];
-    const requests = await at.order([
-      spawn("Buy"),
-      later,
-      waits,
-      spawn("Take a note"),
-      later,
-      "answers",
-    ]);
-    expect(at.work.notes).toContain("remember A note");
-    expect(putOff(requests)).toBe(0);
-    expect(at.looks()).toHaveLength(2);
     expect(at.work.workers.at(-1)!.prompt).toContain("There is no address that you can open again");
   });
 
@@ -802,7 +677,7 @@ describe("a later look", () => {
         return approved;
       },
     );
-    await at.order([spawn("Buy"), ...asItIs, "answers"]);
+    await at.order();
     await until(() => answer !== "");
     expect(answer).toContain("did not run");
     expect(at.shop.orders).toBe(1);
@@ -889,7 +764,7 @@ describe("a later look", () => {
           return approved;
         },
       );
-      await at.order([spawn("Buy"), ...asItIs, "answers"]);
+      await at.order();
       await until(() => answer !== "");
       expect(answer).toContain("did not run");
       expect(at.shop.checkouts).toBe(2);

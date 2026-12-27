@@ -94,22 +94,6 @@ export function mayHavePaid(calls: readonly RequestCall[], approval: RequestCall
 }
 
 /**
- * The last call since the approval that did more than open an address, which is the last that can have
- * paid. Without one, nothing can be opened again, whatever is opened from now on. The same goes if more
- * than one purchase was approved.
- */
-function lastActOf(ran: readonly RequestCall[]): number | undefined {
-  const approvals = ran.filter(({ purchase }) => purchase);
-  const lastAct = ran.findLastIndex(
-    ({ opens, purchase, isRead }) => !opens && !purchase && !isRead,
-  );
-  return approvals.length === 1 && lastAct > ran.indexOf(approvals[0]!) ? lastAct : undefined;
-}
-
-/** Whether an address that is opened now could be one that a look may open again. */
-export const canReopen = (calls: readonly RequestCall[]) => lastActOf(toRun(calls)) !== undefined;
-
-/**
  * What a look may open again. Nobody can tell which call paid, so it takes the last one since the
  * approval that did more than open an address: whichever paid came no later. An address counts if it
  * was opened after that and its path is nowhere in what any call until then was given. Without such a
@@ -118,8 +102,11 @@ export const canReopen = (calls: readonly RequestCall[]) => lastActOf(toRun(call
  */
 export function reopenable(calls: readonly RequestCall[]): Reopening[] {
   const ran = toRun(calls);
-  const lastAct = lastActOf(ran);
-  if (lastAct === undefined) return [];
+  const lastAct = ran.findLastIndex(
+    ({ opens, purchase, isRead }) => !opens && !purchase && !isRead,
+  );
+  const approvals = ran.filter(({ purchase }) => purchase);
+  if (approvals.length !== 1 || lastAct < ran.indexOf(approvals[0]!)) return [];
   const given = textOf(ran.slice(0, lastAct + 1));
   const found = new Map<string, Reopening>();
   for (const call of ran.slice(lastAct + 1)) {

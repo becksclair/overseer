@@ -207,12 +207,6 @@ const noLook = (reason: string) => ({
   kind: "denied" as const,
   reason: `No look was started. ${reason}`,
 });
-/** What she hears before anything is closed, while the list can still be opened without a new card. */
-const NOTHING_TO_OPEN = {
-  kind: "not_started" as const,
-  can_open_again: [],
-  note: `No follow-up look has started. To start a look as it is, repeat this call in your next response. It could then open no address again, only read the page as it is open now, and that may never show an order that is listed later. A look can open an address again that was opened as an address after the payment, if nothing had named it before and only reading followed. Reaching a page with a click does not count. So a plugin worker can first open the list of orders by its address, in another tab than the payment, and do nothing else, because the click of this purchase was made or may have been made. Only a worker that is started with ${LOOK_FIELD} is held to reading. This attempt changed no approvals. You are told this once.`,
-};
 
 const spawnAgentArgsSchema = z.strictObject({
   task_name: z.string().trim().min(1).max(120),
@@ -688,8 +682,6 @@ export class BrainSubagentCoordinator {
   readonly #reservedSpawnsBySession = new Map<string, number>();
   /** By request, the start of a look that is under way. */
   readonly #startingLooks = new Map<string, Promise<unknown>>();
-  /** The approvals whose look was put off once because it could open nothing. */
-  readonly #toldOfLook = new Set<string>();
   readonly #sessionCloseEpoch = new Map<string, number>();
   readonly #pluginCloseEpoch = new Map<string, number>();
   #allPluginsCloseEpoch = 0;
@@ -2010,10 +2002,6 @@ export class BrainSubagentCoordinator {
           );
           if (!parsed.success) return { kind: "denied", reason: "Invalid spawn_agent arguments." };
           const { input, authorize } = asWorkerInput(parsed.data, params.authorizePluginCall);
-          const purchase = input[LOOK_FIELD];
-          // Calls of one answer all arrive before the first of them is done, so a parallel start is
-          // told the same.
-          const isToldOfLook = purchase !== undefined && this.#toldOfLook.has(purchase);
           if (
             !(await this.#whenReplaced(sessionId, parsed.data.plugins ?? [], call.signal)) ||
             !isCurrent()
@@ -2030,8 +2018,8 @@ export class BrainSubagentCoordinator {
               sessionContext,
               params.taskId,
               call.ownerAdded,
-              isToldOfLook,
             );
+          const purchase = input[LOOK_FIELD];
           if (!purchase) return spawn();
           return this.#oneLook(sessionId, params.taskId, async (running) => {
             if (!running) return spawn();
@@ -2185,7 +2173,6 @@ export class BrainSubagentCoordinator {
     sessionContext: SessionChannelContext,
     taskId: string | undefined,
     ownerAdded?: () => boolean,
-    isToldOfLook = false,
   ) {
     const activeCount = this.#activeCount(sessionId);
     const reservedCount = this.#reservedSpawnsBySession.get(sessionId) ?? 0;
@@ -2242,24 +2229,6 @@ export class BrainSubagentCoordinator {
       if (!mayRead) return noLook("Its report could not reach the owner from this session.");
       const allowed = authorizePluginCall?.lookAfter?.(purchase, requestedPlugins);
       if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
-      const installed = requestedPlugins.map((name) =>
-        this.#options.stateStore.getInstallation(name),
-      );
-      // Any other plugin asks the owner before it opens an address, and a look puts up no card.
-      const opens = installed.flatMap((one) =>
-        one?.permissionTier === "full_access" ? one.plugin : [],
-      );
-      if (
-        !isToldOfLook &&
-        // One that is not there is refused below.
-        installed.every((one) => one?.enabled) &&
-        opens.length &&
-        !allowed.mayOpen().some(({ plugin }) => opens.includes(plugin)) &&
-        allowed.canOpenMore()
-      ) {
-        this.#toldOfLook.add(purchase);
-        return NOTHING_TO_OPEN;
-      }
       look = Object.assign(allowed, { also: new AlsoToCheck() });
     }
     const authorizeCalls = look ?? authorizePluginCall;
