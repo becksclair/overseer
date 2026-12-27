@@ -868,6 +868,12 @@ const LOOKED_INTO = new Set([
   "other_work",
 ]);
 
+/** While nobody knows whether the words change something that is saved, she asks before a job stops. */
+const askFirst = () => ({ which: "unclear" as const, isCorrection: true });
+
+/** What leads to no work by itself. */
+const TALK = new Set(["none", "offer", "hangup", "ambient", "acknowledge", "visual"]);
+
 /**
  * The words wait for the judge, and there is no second try. Of 4,901 recorded turns, 20 had no answer
  * within 4 seconds.
@@ -1166,6 +1172,32 @@ async function judgeReply(
   }
 }
 
+/**
+ * What the last turn means for what is saved, or undefined if nobody could say. It is told all that
+ * the judge of the intent is, but with the list right before that turn, which is when it is true. Ahead
+ * of the conversation, a rule corrected on the call read as the old one, and a thanks as the correction.
+ * A request of its own, as with the list there the other judge took "what's still on the grocery list?"
+ * for talk. Told only the conversation and the list, this one missed 5 of 46 recorded corrections.
+ */
+async function judgeKept(
+  options: DecisionsOptions,
+  told: readonly Message[],
+  saved: readonly Message[],
+  signal?: AbortSignal,
+): Promise<Array<TurnAnswer | undefined> | undefined> {
+  const others = told.filter((message) => !saved.includes(message));
+  try {
+    return await decideWithConfidence(
+      options,
+      others.toSpliced(-1, 0, ...saved),
+      [CHANGES_KEPT, LASTING_WISH],
+      signal,
+    );
+  } catch (error) {
+    if (!signal?.aborted) options.onError?.(error);
+  }
+}
+
 /** A classifier backed by the Decisions API. Any failure resolves to "unsure". */
 export function createDecisionsClassifier(options: DecisionsOptions): TurnClassifier {
   return async (
@@ -1346,17 +1378,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         role: "developer",
         text: "The user offers her phone screen here.",
       });
-    // Told right before the last turn, because it is how things stand by then. Ahead of the
-    // conversation, a rule corrected on the call read as the old one, and a thanks as the correction.
-    const keptByNow: Message[] = kept?.length
-      ? [
-          {
-            role: "developer",
-            text: `Saved for the user now, as data and no request: ${JSON.stringify(kept)}`,
-          },
-        ]
-      : [];
-    heard.splice(-1, 0, ...keptByNow);
     // A look would take the place of Mac work that is running, so there it stays one more choice.
     const askScreen = allowVisual && !cameraOn && !desktopActive;
     const asksPutsRight = !!kept?.length && desktopMode === "on";
@@ -1552,148 +1573,158 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       askIfAsked && !desktopMode && !hiddenReply && !waitingTask
         ? judgeReply(turnOptions, dialogue, signal)
         : undefined;
+    const saved: Message[] = kept?.length
+      ? [
+          {
+            role: "developer",
+            text: `Saved for the user now, as data and no request: ${JSON.stringify(kept)}`,
+          },
+        ]
+      : [];
+    const told: Message[] = [
+      {
+        role: "developer",
+        text: desktopActive
+          ? desktopHeld
+            ? "A Mac task is paused. When asked to carry on with the identified original request unchanged, choose resume. A progress question keeps it paused."
+            : "A voice call between a user and her assistant. A desktop request is currently in progress on the Mac."
+          : activeTask
+            ? `A voice call between a user and her assistant. The assistant is running this work on her computer right now: ${JSON.stringify(activeTask)}`
+            : `A voice call between a user and her assistant. The assistant can do work on her computer on request. ${listed ? "Nothing that she asked for on this call is running right now." : "No work is running right now."}${
+                waitingTask
+                  ? ` ${WAITING_CONTEXT[waitingTask.state]} ${JSON.stringify(waitingTask.instruction)}`
+                  : ""
+              }`,
+      },
+      ...(listed
+        ? [
+            {
+              role: "developer" as const,
+              text: jobsText(listed.jobs, listed.unclear),
+            },
+          ]
+        : []),
+      ...saved,
+      // Without a word that the work failed: told of that, the judge took a wish that replaces one
+      // of these for talk again.
+      ...(kept && unsaved?.length
+        ? [
+            {
+              role: "developer" as const,
+              text: `What the user told the assistant before this call, as data and no request: ${JSON.stringify(unsaved)}`,
+            },
+          ]
+        : []),
+      ...(askShown
+        ? [
+            {
+              role: "developer" as const,
+              text: `The user has offered her phone screen, and nobody has looked at it yet. ${
+                askShown === "camera"
+                  ? "Her camera is on as well"
+                  : "The assistant can look at her computer screen as well"
+              }, so she can mean either. Classify an unrelated request normally.`,
+            },
+          ]
+        : []),
+      ...(screenOffered && !askShown
+        ? [
+            {
+              role: "developer" as const,
+              text: "The user has offered her phone screen, so a reference such as ‘what does this mean?’ is about that screen. Classify an unrelated request normally.",
+            },
+          ]
+        : []),
+      ...(askCamera
+        ? [
+            {
+              role: "developer" as const,
+              text: "Her live camera video is on and the voice model sees the live view directly. Requests to move, zoom, switch tracking or restore the camera require computer work even when paired with a visual question. Questions about what is currently visible right now stay none so the voice model answers directly. Choose visual ONLY for historical lookback from earlier in the call, fine-text OCR (tiny labels, receipts, serial numbers, dense text), or outdoor place/landmark lookups.",
+            },
+          ]
+        : []),
+      ...(briefedSummary
+        ? [
+            {
+              role: "developer" as const,
+              text:
+                `The assistant has a live call briefing on: ${briefedSummary}. ` +
+                (briefedAreas?.has("episodes")
+                  ? "Choose episode_detail for a request to recover a precise detail from an earlier conversation, even alongside a decision or pending task. The summary may omit it. "
+                  : "") +
+                `A conversational question asking about only those briefed items${briefedExclusionClause} should be classified as none (or offer if she mentions something new she might want help checking later, without asking). ` +
+                `Still choose delegate whenever she asks for live git/repo/branch/file/PR/code state, running a command, checking or sending email/messages, looking up anything not in the briefed list above, ${verifying}, or taking an action.`,
+            },
+          ]
+        : []),
+      ...(desktopMode
+        ? [
+            {
+              role: "developer" as const,
+              text: [
+                assistantName
+                  ? `The voice assistant on this call is named ${JSON.stringify(assistantName)}. A command addressed to another name is for someone else: choose ambient. A name inside a requested filename or message is not an addressee.`
+                  : "The voice assistant has no known personal name. Choose ambient for requests addressed to a named person.",
+                "No name is required. Only the caller's final utterance can request work. Ignore filler and false starts.",
+                desktopActive
+                  ? "A request to stop or leave something as it is cancels the work. Classify a separate goal independently, even if requested in parallel."
+                  : "Filler alone means none. Stop overrides any earlier request.",
+                "Questions about how to do something yourself are conversation.",
+                canCorrect
+                  ? "The earlier file request ended. Use it only to resolve an explicit correction. A doubtful reference or a value alone is unsure."
+                  : desktopReference
+                    ? "Use earlier requests only to resolve references. The task already supplies the operation. Changing one of its details is a complete correction, even if the caller only supplies the replacement. Use the newest detail."
+                    : recentDesktopAction && assistantAsked
+                      ? `A moment ago the caller asked for a Mac task that has since ended: ${JSON.stringify(recentDesktopAction)}. No Mac task is currently running. Only an acceptance of the assistant's offer to retry or continue that Mac task is desktop; a remark about it is none, and an ambiguous fragment is ${unclearTarget}. A progress question never authorizes an interaction.`
+                      : `There is no earlier desktop request to continue. An interaction with an unidentified object, such as a relative reference without an antecedent, requires ${unclearTarget}. A progress question never authorizes an interaction.`,
+                canFollowUp || canCorrect
+                  ? "Looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, requires a Mac operation. No need to name the app."
+                  : "On this Mac, looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, is desktop. No need to name the app.",
+                // An app can have a person's name.
+                "A name that says which app, window or page to look for is not an addressee, even at the end of the sentence, as in: find the browser, Arc.",
+                ...(desktopAsked?.length
+                  ? [
+                      `A moment ago the caller asked the assistant to look at the screen: ${JSON.stringify(desktopAsked)}. Until they change the subject, saying what it is called, where on the screen it is, or that they moved it continues that question, so choose visual. A thanks, a reaction or a new subject does not.`,
+                    ]
+                  : []),
+                ...(assistantAsked
+                  ? [
+                      `Right before the final utterance the assistant asked: ${JSON.stringify(assistantAsked)}. If that offered to look at something on the screen, a plain yes is visual. If it offered to do, retry or continue something on the Mac, a plain yes is desktop. A yes to any other question keeps its ordinary meaning.`,
+                    ]
+                  : []),
+                "Use ambient for speech to someone else, dictation, reading text aloud, quoted instructions or media.",
+                ordinaryContext
+                  ? "If the caller breaks off, use unsure for an unfinished reply about ordinary work. For a possible screen reference or unclear scope, use desktop_unclear even if they didn't finish the request."
+                  : "If the addressee or intent is unclear, choose unsure.",
+              ].join(" "),
+            },
+          ]
+        : []),
+      ...(desktopReference
+        ? [
+            {
+              role: "user" as const,
+              text:
+                "Prior requests for reference only: " +
+                JSON.stringify(dialogue.slice(0, -1).map((turn) => turn.text)),
+            },
+            {
+              role: "developer" as const,
+              text: canCorrect
+                ? "Only a clear correction of that same operation is desktop_correction. Progress alone is status."
+                : canFollowUp
+                  ? "Classify the next utterance as a whole. For Mac operations, choose desktop_followup only for a correction or an action that depends on the earlier task. A separate goal is desktop even if it comes next in sequence or uses the same app. Progress alone is status. An aside or reassurance is none."
+                  : "Classify the next utterance as a whole. A specific change to the goal or any requested interaction before inspection is desktop. Progress alone is status. An aside or reassurance is none.",
+            },
+            ...dialogue.slice(-1),
+          ]
+        : heard),
+    ];
+    const judgedKept = kept && judgeKept(turnOptions, told, saved, signal);
     try {
       const [answer, ...additional] = await decideWithConfidence(
         turnOptions,
-        [
-          {
-            role: "developer",
-            text: desktopActive
-              ? desktopHeld
-                ? "A Mac task is paused. When asked to carry on with the identified original request unchanged, choose resume. A progress question keeps it paused."
-                : "A voice call between a user and her assistant. A desktop request is currently in progress on the Mac."
-              : activeTask
-                ? `A voice call between a user and her assistant. The assistant is running this work on her computer right now: ${JSON.stringify(activeTask)}`
-                : `A voice call between a user and her assistant. The assistant can do work on her computer on request. ${listed ? "Nothing that she asked for on this call is running right now." : "No work is running right now."}${
-                    waitingTask
-                      ? ` ${WAITING_CONTEXT[waitingTask.state]} ${JSON.stringify(waitingTask.instruction)}`
-                      : ""
-                  }`,
-          },
-          ...(listed
-            ? [
-                {
-                  role: "developer" as const,
-                  text: jobsText(listed.jobs, listed.unclear),
-                },
-              ]
-            : []),
-          // Without a word that the work failed: told of that, the judge took a wish that replaces
-          // something saved for talk again.
-          ...(kept && unsaved?.length
-            ? [
-                {
-                  role: "developer" as const,
-                  text: `What the user told the assistant before this call, as data and no request: ${JSON.stringify(unsaved)}`,
-                },
-              ]
-            : []),
-          ...(askShown
-            ? [
-                {
-                  role: "developer" as const,
-                  text: `The user has offered her phone screen, and nobody has looked at it yet. ${
-                    askShown === "camera"
-                      ? "Her camera is on as well"
-                      : "The assistant can look at her computer screen as well"
-                  }, so she can mean either. Classify an unrelated request normally.`,
-                },
-              ]
-            : []),
-          ...(screenOffered && !askShown
-            ? [
-                {
-                  role: "developer" as const,
-                  text: "The user has offered her phone screen, so a reference such as ‘what does this mean?’ is about that screen. Classify an unrelated request normally.",
-                },
-              ]
-            : []),
-          ...(askCamera
-            ? [
-                {
-                  role: "developer" as const,
-                  text: "Her live camera video is on and the voice model sees the live view directly. Requests to move, zoom, switch tracking or restore the camera require computer work even when paired with a visual question. Questions about what is currently visible right now stay none so the voice model answers directly. Choose visual ONLY for historical lookback from earlier in the call, fine-text OCR (tiny labels, receipts, serial numbers, dense text), or outdoor place/landmark lookups.",
-                },
-              ]
-            : []),
-          ...(briefedSummary
-            ? [
-                {
-                  role: "developer" as const,
-                  text:
-                    `The assistant has a live call briefing on: ${briefedSummary}. ` +
-                    (briefedAreas?.has("episodes")
-                      ? "Choose episode_detail for a request to recover a precise detail from an earlier conversation, even alongside a decision or pending task. The summary may omit it. "
-                      : "") +
-                    `A conversational question asking about only those briefed items${briefedExclusionClause} should be classified as none (or offer if she mentions something new she might want help checking later, without asking). ` +
-                    `Still choose delegate whenever she asks for live git/repo/branch/file/PR/code state, running a command, checking or sending email/messages, looking up anything not in the briefed list above, ${verifying}, or taking an action.`,
-                },
-              ]
-            : []),
-          ...(desktopMode
-            ? [
-                {
-                  role: "developer" as const,
-                  text: [
-                    assistantName
-                      ? `The voice assistant on this call is named ${JSON.stringify(assistantName)}. A command addressed to another name is for someone else: choose ambient. A name inside a requested filename or message is not an addressee.`
-                      : "The voice assistant has no known personal name. Choose ambient for requests addressed to a named person.",
-                    "No name is required. Only the caller's final utterance can request work. Ignore filler and false starts.",
-                    desktopActive
-                      ? "A request to stop or leave something as it is cancels the work. Classify a separate goal independently, even if requested in parallel."
-                      : "Filler alone means none. Stop overrides any earlier request.",
-                    "Questions about how to do something yourself are conversation.",
-                    canCorrect
-                      ? "The earlier file request ended. Use it only to resolve an explicit correction. A doubtful reference or a value alone is unsure."
-                      : desktopReference
-                        ? "Use earlier requests only to resolve references. The task already supplies the operation. Changing one of its details is a complete correction, even if the caller only supplies the replacement. Use the newest detail."
-                        : recentDesktopAction && assistantAsked
-                          ? `A moment ago the caller asked for a Mac task that has since ended: ${JSON.stringify(recentDesktopAction)}. No Mac task is currently running. Only an acceptance of the assistant's offer to retry or continue that Mac task is desktop; a remark about it is none, and an ambiguous fragment is ${unclearTarget}. A progress question never authorizes an interaction.`
-                          : `There is no earlier desktop request to continue. An interaction with an unidentified object, such as a relative reference without an antecedent, requires ${unclearTarget}. A progress question never authorizes an interaction.`,
-                    canFollowUp || canCorrect
-                      ? "Looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, requires a Mac operation. No need to name the app."
-                      : "On this Mac, looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, is desktop. No need to name the app.",
-                    // An app can have a person's name.
-                    "A name that says which app, window or page to look for is not an addressee, even at the end of the sentence, as in: find the browser, Arc.",
-                    ...(desktopAsked?.length
-                      ? [
-                          `A moment ago the caller asked the assistant to look at the screen: ${JSON.stringify(desktopAsked)}. Until they change the subject, saying what it is called, where on the screen it is, or that they moved it continues that question, so choose visual. A thanks, a reaction or a new subject does not.`,
-                        ]
-                      : []),
-                    ...(assistantAsked
-                      ? [
-                          `Right before the final utterance the assistant asked: ${JSON.stringify(assistantAsked)}. If that offered to look at something on the screen, a plain yes is visual. If it offered to do, retry or continue something on the Mac, a plain yes is desktop. A yes to any other question keeps its ordinary meaning.`,
-                        ]
-                      : []),
-                    "Use ambient for speech to someone else, dictation, reading text aloud, quoted instructions or media.",
-                    ordinaryContext
-                      ? "If the caller breaks off, use unsure for an unfinished reply about ordinary work. For a possible screen reference or unclear scope, use desktop_unclear even if they didn't finish the request."
-                      : "If the addressee or intent is unclear, choose unsure.",
-                  ].join(" "),
-                },
-              ]
-            : []),
-          ...(desktopReference
-            ? [
-                {
-                  role: "user" as const,
-                  text:
-                    "Prior requests for reference only: " +
-                    JSON.stringify(dialogue.slice(0, -1).map((turn) => turn.text)),
-                },
-                ...keptByNow,
-                {
-                  role: "developer" as const,
-                  text: canCorrect
-                    ? "Only a clear correction of that same operation is desktop_correction. Progress alone is status."
-                    : canFollowUp
-                      ? "Classify the next utterance as a whole. For Mac operations, choose desktop_followup only for a correction or an action that depends on the earlier task. A separate goal is desktop even if it comes next in sequence or uses the same app. Progress alone is status. An aside or reassurance is none."
-                      : "Classify the next utterance as a whole. A specific change to the goal or any requested interaction before inspection is desktop. Progress alone is status. An aside or reassurance is none.",
-                },
-                ...dialogue.slice(-1),
-              ]
-            : heard),
-        ],
+        told,
         [
           {
             name: "intent",
@@ -1758,14 +1789,13 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(askIfAsked ? [ASKED] : []),
           ...(onAsksNoState ? [ASKS_STATE] : []),
           ...(asksPutsRight ? [PUTS_RIGHT] : []),
-          ...(kept ? [CHANGES_KEPT, LASTING_WISH] : []),
           CALLED_OFF,
         ],
         signal,
       );
       const calledOff = additional.pop();
-      const lastingWish = kept && additional.pop();
-      const changesKept = kept && additional.pop();
+      const aboutKept = await judgedKept;
+      const [changesKept, lastingWish] = aboutKept ?? [];
       const putsRight = asksPutsRight ? additional.pop() : undefined;
       const asksState = onAsksNoState && additional.pop();
       const asked = askIfAsked ? additional.pop() : undefined;
@@ -1808,7 +1838,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       let aboutJobs = await judgedJobs;
       // A mere correction sounds like a stop to somebody who does not know what is saved, also where
       // nobody knows whether the words are about the screen.
-      if (!changesKeptThings && !soundsLikeCorrection) {
+      if (kept && !aboutKept) {
+        if (aboutJobs) tellVerdict(aboutJobs, askFirst);
+      } else if (!changesKeptThings && !soundsLikeCorrection) {
         if (aboutJobs) tellVerdict(aboutJobs);
       } else if (isForSomebodyElse && !isWish) {
         if (aboutJobs) tellVerdict(aboutJobs, () => ({ chance: 0 }));
@@ -1867,6 +1899,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       // Only what was taken for no work waits for the second look.
       const reply =
         answer?.choice === "none" || answer?.choice === "offer" ? await judgedReply : undefined;
+      const goesAhead =
+        reply?.choice === "goes_ahead" && reply.confidence >= GOES_AHEAD_MIN_CONFIDENCE;
       onAnswer?.(
         answer && {
           ...answer,
@@ -1919,6 +1953,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       if (isWish || (correctsKept && !isForSomebodyElse)) onLasting?.();
       if (isWish || (changesKeptThings && !isForSomebodyElse))
         return activeTask ? "steer" : "delegate";
+      // Nobody knows whether there is a wish in what sounds like talk, so she can still hand it over.
+      if (kept && !aboutKept && !goesAhead && TALK.has(answer.choice)) return "unsure";
       if (answer.choice === "visual") return "none";
       // Only a choice offered for this turn can reach here. The selected intent
       // routes the words. It cannot grant access, unlock a held task by itself,
@@ -1969,7 +2005,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         onDesktopPhrase?.(DESKTOP_PHRASES[instant.choice].phrase);
       if (reply?.choice === "goes_ahead") {
         onThreshold?.("GOES_AHEAD_MIN_CONFIDENCE", GOES_AHEAD_MIN_CONFIDENCE);
-        if (reply.confidence >= GOES_AHEAD_MIN_CONFIDENCE) return activeTask ? "steer" : "delegate";
+        if (goesAhead) return activeTask ? "steer" : "delegate";
       }
       // What sounds like a stop may only be for her to be quiet, or be said to somebody else. A
       // verdict that was given came from somebody who knows what is saved, even if it is open.
@@ -1979,9 +2015,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       // After a Reset nothing is left to tell anybody.
       if (signal?.aborted) return "unsure";
       options.onError?.(error);
-      // Nobody knows whether they change something that is saved, so she asks before a job stops.
-      if (judgedJobs)
-        tellVerdict(await judgedJobs, () => ({ which: "unclear", isCorrection: true }));
+      if (judgedJobs) tellVerdict(await judgedJobs, askFirst);
       return "unsure";
     }
   };

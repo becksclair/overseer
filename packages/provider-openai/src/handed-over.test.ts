@@ -835,7 +835,7 @@ describe("a correction of what is saved for the owner", () => {
     c.says(CORRECTION);
     if (isHandedOver) c.sheHandsOver();
     await Bun.sleep(6_000);
-    expect(c.questions.at(-1)).toContain("changes_kept");
+    expect(c.questions.flat()).toContain("changes_kept");
     expect(c.calls).toMatchObject([{ name, instruction: CORRECTION }]);
     expect(c.told()).not.toContain(answerHer);
   });
@@ -1091,28 +1091,41 @@ describe("words that nobody could judge", () => {
   });
 });
 
-const answers = (wish: Verdict, intent = TALK) =>
-  Response.json({ answers: [intent, NO, wish, verdict("nothing", 0.9)] });
-/** Each question to the judge waits until it is settled here. */
+const answers = (wish: Verdict, intent = TALK) => [
+  Response.json({ answers: [intent, verdict("nothing", 0.9)] }),
+  Response.json({ answers: [NO, wish] }),
+];
+type Settled = ReturnType<typeof Promise.withResolvers<Response>>;
+/** Each time the judge is asked, what is saved in a request of its own, waits until it is settled here. */
 const withJudge = async () => {
-  const asked: {
-    signal: AbortSignal;
-    settle: ReturnType<typeof Promise.withResolvers<Response>>;
-  }[] = [];
+  type Waiting = { signal: AbortSignal; settle: Settled };
+  const ofIntent: Waiting[] = [];
+  const ofKept: Waiting[] = [];
+  const asked = () =>
+    ofIntent.map((one, index) => {
+      const both = [one, ofKept[index]!];
+      return {
+        isAborted: both.every(({ signal }) => signal.aborted),
+        answer: (responses: Response[]) =>
+          both.forEach(({ settle }, at) => settle.resolve(responses[at]!)),
+        fail: () => both.forEach(({ settle }) => settle.reject(new Error("The service failed"))),
+      };
+    });
   const c = await call(TALK, {
     kept: () => [],
     classify: createDecisionsClassifier({
       apiKey: "fixture",
-      fetch: ((_: string, { signal }: RequestInit) => {
+      fetch: ((_: string, { signal, body }: RequestInit) => {
         const settle = Promise.withResolvers<Response>();
-        asked.push({ signal: signal!, settle });
+        const isOfKept = String(body).includes('"changes_kept"');
+        (isOfKept ? ofKept : ofIntent).push({ signal: signal!, settle });
         return settle.promise;
       }) as unknown as typeof fetch,
     }),
   });
   c.says(TALK_WORDS);
   await Bun.sleep(5_000);
-  expect(asked).toHaveLength(1);
+  expect(asked()).toHaveLength(1);
   return { ...c, asked };
 };
 
@@ -1120,10 +1133,10 @@ describe("words that are still with the judge", () => {
   test("are not sent to it again after a Reset", async () => {
     const { asked, resets, calls } = await withJudge();
     resets();
-    expect(asked[0]!.signal.aborted).toBe(true);
-    asked[0]!.settle.reject(new Error("The service failed"));
+    expect(asked()[0]!.isAborted).toBe(true);
+    asked()[0]!.fail();
     await Bun.sleep(6_000);
-    expect([asked.length, calls]).toEqual([1, []]);
+    expect([asked().length, calls]).toEqual([1, []]);
   });
 
   test.each([
@@ -1133,12 +1146,12 @@ describe("words that are still with the judge", () => {
     const { asked, hangsUp, calls } = await withJudge();
     hangsUp();
     await Bun.sleep(0);
-    expect(asked).toHaveLength(2);
-    const { settle } = asked[0]!;
-    if (wish) settle.resolve(answers(wish));
-    else settle.reject(new Error("The service failed"));
+    expect(asked()).toHaveLength(2);
+    const [before, last] = asked();
+    if (wish) before!.answer(answers(wish));
+    else before!.fail();
     await Bun.sleep(100);
-    asked[1]!.settle.resolve(answers(NO));
+    last!.answer(answers(NO));
     await Bun.sleep(100);
     expect(calls).toEqual([]);
   });
@@ -1147,8 +1160,9 @@ describe("words that are still with the judge", () => {
     const { asked, hangsUp, calls } = await withJudge();
     hangsUp();
     await Bun.sleep(0);
-    asked[1]!.settle.resolve(answers(NO, verdict("delegate", 0.9)));
-    asked[0]!.settle.resolve(answers(YES));
+    const [before, last] = asked();
+    last!.answer(answers(NO, verdict("delegate", 0.9)));
+    before!.answer(answers(YES));
     await Bun.sleep(100);
     expect(calls).toHaveLength(1);
     expect(calls[0]).not.toHaveProperty("isLasting");

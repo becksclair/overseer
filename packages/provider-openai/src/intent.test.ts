@@ -1367,42 +1367,92 @@ test("a wish that was never saved is told beside what is kept, and nowhere else"
   expect(await sentWith({ unsaved })).not.toContain("take the Heron.");
 });
 
-test("what is saved by now is told right before the last turn, after the talk that changed it", async () => {
-  const input: Partial<TurnIntentRequest> = {
-    kept: ["Order the Marlin on Fridays."],
-    unsaved: ["Always take oat milk."],
+const NOT_KEPT = [
+  { choice: "no", confidence: 0.9 },
+  { choice: "no", confidence: 0.9 },
+];
+type AskedOf = { input: { content: unknown }[]; questions: { name: string }[] };
+/** The verdict where what is saved has a judge of its own, which `aboutKept` answers. */
+const judgeBeside = async (
+  intent: string,
+  aboutKept: () => Response | Promise<Response>,
+  input: Partial<TurnIntentRequest> = {},
+) => {
+  const asked: AskedOf[] = [];
+  const errors: unknown[] = [];
+  let isLasting = false;
+  const verdict = await createDecisionsClassifier({
+    apiKey: "dummy-key",
+    onError: (error) => void errors.push(error),
+    fetch: (async (_: string, { body }: RequestInit) => {
+      const request = JSON.parse(String(body)) as AskedOf;
+      asked.push(request);
+      return request.questions[0]!.name === "changes_kept"
+        ? await aboutKept()
+        : Response.json({
+            answers: request.questions.map(({ name }) =>
+              name === "intent"
+                ? { choice: intent, confidence: 0.9 }
+                : name === "reply"
+                  ? { choice: "goes_ahead", confidence: 0.9 }
+                  : name === "stops"
+                    ? { choice: "yes", confidence: 0.9 }
+                    : name === "which_job"
+                      ? { choice: "job_1", confidence: 0.9 }
+                      : { choice: "nothing", confidence: 0.9 },
+            ),
+          });
+    }) as unknown as typeof fetch,
+  })({
     dialogue: [
       { role: "user", text: "Not the Heron. I meant the other one." },
       { role: "assistant", text: "I'll change your rule." },
       { role: "user", text: "Thanks, you're a star." },
     ],
-  };
-  const asItHappened = ["oat milk", "Not the Heron", "Order the Marlin", "a star"];
-  const inOrder = async (extra: Partial<TurnIntentRequest>) => {
-    const sent = await sentWith({ ...input, ...extra });
-    return asItHappened
-      .map((words) => ({ words, at: sent.indexOf(words) }))
-      .toSorted((one, other) => one.at - other.at)
-      .map(({ words, at }) => (at < 0 ? `${words} is missing` : words));
-  };
-
-  expect(await inOrder({})).toEqual(asItHappened);
-  // On the Mac, the earlier turns are told as one block.
-  expect(await inOrder({ desktopMode: "on", desktopReference: true })).toEqual(asItHappened);
-  // The place where the phone's screen was offered stays where it was.
-  const shared = await sentWith({
+    kept: ["Order the Marlin on Fridays."],
+    onLasting: () => void (isLasting = true),
     ...input,
-    allowVisual: true,
-    cameraOn: true,
-    screenOffered: true,
-    saidSinceOffer: 2,
   });
-  expect(shared.indexOf("offers her phone screen here")).toBeLessThan(
-    shared.indexOf("I'll change your rule."),
-  );
-  expect(shared.indexOf("offers her phone screen here")).toBeGreaterThan(
-    shared.indexOf("Not the Heron"),
-  );
+  return { verdict, asked, errors, isLasting };
+};
+
+test("what is saved by now is told after the talk that changed it, but not to the judge of the intent", async () => {
+  const { asked } = await judgeBeside("none", () => Response.json({ answers: NOT_KEPT }), {
+    unsaved: ["Always take oat milk."],
+  });
+  const told = ["oat milk", "Not the Heron", "I'll change", "Order the Marlin", "a star"];
+  const inOrder = ({ input }: AskedOf) => {
+    const sent = input.map(({ content }) => JSON.stringify(content));
+    return told.toSorted(
+      (one, other) =>
+        sent.findIndex((text) => text.includes(one)) -
+        sent.findIndex((text) => text.includes(other)),
+    );
+  };
+  const ofKept = asked.find(({ questions }) => questions[0]!.name === "changes_kept")!;
+  const ofIntent = asked.find(({ questions }) => questions[0]!.name === "intent")!;
+
+  expect(ofKept.questions.map(({ name }) => name)).toEqual(["changes_kept", "lasting_wish"]);
+  expect(inOrder(ofKept)).toEqual(told);
+  expect(ofIntent.questions.map(({ name }) => name)).not.toContain("changes_kept");
+  expect(inOrder(ofIntent)).toEqual([
+    "Order the Marlin",
+    "oat milk",
+    "Not the Heron",
+    "I'll change",
+    "a star",
+  ]);
+});
+
+const fails = () => Response.json({}, { status: 500 });
+test("if nobody can say whether something saved has to change, talk is left open and work goes on", async () => {
+  for (const intent of ["none", "offer", "hangup"]) {
+    const { verdict, errors, isLasting } = await judgeBeside(intent, fails);
+    expect([intent, verdict, errors.length, isLasting]).toEqual([intent, "unsure", 1, false]);
+  }
+  expect((await judgeBeside("delegate", fails)).verdict).toBe("delegate");
+  // A yes to her offer has a judge of its own as well.
+  expect((await judgeBeside("none", fails, { askIfAsked: true })).verdict).toBe("delegate");
 });
 
 const isWrittenWish = (...answers: unknown[]) =>
@@ -1723,7 +1773,12 @@ const lookedTwice = async (
     apiKey: "dummy-key",
     fetch: (async (_url: unknown, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body));
-      if (body.questions[0].name !== "reply")
+      const [{ name }] = body.questions;
+      if (name === "changes_kept") {
+        const no = { choice: "no", confidence: 0.9 };
+        return Response.json({ answers: [no, no] });
+      }
+      if (name !== "reply")
         return Response.json({ answers: [{ choice: intent, confidence: 0.7 }] });
       looks.push(body);
       return reply === "fails"

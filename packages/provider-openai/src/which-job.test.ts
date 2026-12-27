@@ -108,7 +108,7 @@ async function call(
   /** Several can be judged at once as the call ends. */
   const byWords = new Map<string, Verdicts>();
   let isDownForJobs: boolean | "once told" = false;
-  let isDownForIntent = false;
+  let isDownFor: string | undefined;
   let whileJudged: (() => void) | undefined;
   const socket = new FakeSocket();
   let atMs = 0;
@@ -140,7 +140,7 @@ async function call(
             [],
         });
         if (questions.some(({ name }) => name === "stops")) whileJudged?.();
-        if (isDownForIntent && questions.some(({ name }) => name === "intent"))
+        if (questions.some(({ name }) => name === isDownFor))
           return new Response(null, { status: 503 });
         if (
           (isDownForJobs === true || (isDownForJobs && isTold)) &&
@@ -196,7 +196,7 @@ async function call(
     askedOfJobs: () => asked.filter(({ names }) => names.includes("stops")),
     gateway,
     failsOnJobs: (when: typeof isDownForJobs = true) => void (isDownForJobs = when),
-    failsOnIntent: () => void (isDownForIntent = true),
+    failsOnAsked: (question: string) => void (isDownFor = question),
     /** Runs while the judge of the jobs still has the words. */
     whileJudged: (run: () => void) => void (whileJudged = run),
     sheSays: (text: string) => speaks("output", text),
@@ -603,12 +603,19 @@ describe("a rule or a reminder that is changed", () => {
     expect(c.given().join()).toContain(stopUnclear);
   });
 
-  test.each(["item", undefined])(
-    "stops nothing, goes on, and she asks, if nobody can tell that it is one (%p)",
-    async (handoff) => {
+  test.each([
+    ["intent", "steer", "item"],
+    ["intent", "steer", undefined],
+    ["changes_kept", "cancel", "item"],
+    ["changes_kept", "cancel", undefined],
+    ["changes_kept", "none", "item"],
+    ["changes_kept", "none", undefined],
+  ])(
+    "stops nothing, goes on, and she asks, if nobody can tell that it is one (%s, %s, %p)",
+    async (question, intent, handoff) => {
       const c = await call([FERNS, CAT], options);
-      c.failsOnIntent();
-      await c.hears(CORRECTION, { intent: ["steer"], stops: ["job_2"], ...corrects }, handoff);
+      c.failsOnAsked(question);
+      await c.hears(CORRECTION, { intent: [intent], stops: ["job_2"], ...corrects }, handoff);
       expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: CORRECTION }]);
       expect(c.calls).toHaveLength(1);
       expect(c.given().join()).toContain(stopUnclear);
