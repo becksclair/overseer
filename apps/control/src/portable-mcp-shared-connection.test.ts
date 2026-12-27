@@ -77,6 +77,17 @@ function pluginServer() {
     send,
     {
       ...send,
+      name: "confirm_draft",
+      _meta: {
+        "heliasar/message-review": {
+          ...send["_meta"]["heliasar/message-review"],
+          when: { decision: "send" },
+          otherwise: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        },
+      },
+    },
+    {
+      ...send,
       name: "send_checked",
       outputSchema: {
         type: "object",
@@ -840,6 +851,37 @@ describe.each<Transport>(["http", "stdio"])("a card whose %s connection was lost
   });
 });
 
+describe.each(["confirm_draft", "look_up"])("a call that sends nothing (%s)", (tool) => {
+  test.each(["error", "lost reply", "error result"])(
+    "gets no advice on sending (%s)",
+    async (problem) => {
+      await using plugin = await connectedPlugin("http");
+      plugin.web.instead = ({ id, method }) => {
+        if (method !== "tools/call") return;
+        if (problem === "lost reply") return new Response("No reply", { status: 502 });
+        const result = { content: [{ type: "text", text: "Rejected" }], isError: true };
+        const error = { code: -32602, message: "Rejected" };
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          ...(problem === "error" ? { error } : { result }),
+        });
+      };
+      const call = plugin.pool.callTool(
+        { plugin: "notes", server: "notes" },
+        tool,
+        tool === "confirm_draft" ? { name: "v1", decision: "cancel" } : { name: "test" },
+      );
+      const said = await call.then(({ text }) => text, String);
+      expect(said).toContain(problem === "lost reply" ? "No reply" : "Rejected");
+      expect(said).not.toContain("Do not retry");
+      expect(said).not.toContain("correct the call");
+      expect(said).not.toContain("may or may not have been sent");
+      expect(said).not.toContain("delivery is unclear");
+    },
+  );
+});
+
 describe("a card", () => {
   // A server may send the very codes with which the client reports its own trouble.
   test.each<[string, object]>([
@@ -856,6 +898,13 @@ describe("a card", () => {
     const said = await sending.result.then(({ text }) => text, String);
     expect(said).toContain("No such chat");
     expect(said).not.toContain("no answer");
+    expect(said).toContain("If the error shows that nothing was sent");
+    expect(said).toContain("correct the call");
+    expect(said).toContain("If delivery is unclear, permission covered one attempt only.");
+    expect(said.indexOf("correct the call")).toBeLessThan(said.indexOf("Do not retry"));
+    expect(said).toContain("Do not retry on your own.");
+    expect(said).not.toContain("duplicate");
+    expect(said).not.toContain("approval card");
     expect(await sending.cameTo).toBe("refused");
   });
 
@@ -870,6 +919,9 @@ describe("a card", () => {
       const said = await sending.result.then(({ text }) => text, String);
       expect(said).toContain("The plugin answered");
       expect(said).toContain("may or may not have been sent");
+      expect(said).toContain("one attempt only");
+      expect(said).toContain("Do not retry on your own.");
+      expect(said).toContain("without waiting for proof");
       expect(await sending.cameTo).toBe("unreadable");
     }
   });

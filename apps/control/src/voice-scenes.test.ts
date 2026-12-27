@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { mock, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import {
   VoiceScenes,
@@ -639,4 +639,13 @@ test("a desktop share has the same one attempt for its worker", async () => {
   expect(await present(desktop.forThisRun!())).toBeTrue();
   expect(await present(desktop.forThisRun!())).toBeFalse();
   expect(await present(desktop)).toBeFalse();
+});
+
+test("a worker of a call tells how its turn ended, as elsewhere", () => {
+  const turnEnded = mock();
+  const worker = Object.assign(() => true, { turnEnded });
+  const approve = Object.assign(() => true, { forThisRun: () => worker });
+  const turn = { worker: "buyer", isClear: false };
+  authorizeSceneTools(approve).forThisRun!().turnEnded!(turn);
+  expect(turnEnded).toHaveBeenCalledWith(turn);
 });

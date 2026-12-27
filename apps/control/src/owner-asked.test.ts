@@ -64,6 +64,7 @@ function chatPlugin() {
     pageSize: 50,
     drafts: [] as { to: Contact; text: string }[],
     sent: [] as string[],
+    needsFormat: false,
     /** What the plugin does with a send that arrived. */
     answer: "sent" as "sent" | "error" | "none" | "lateError" | "lostReply",
     /** What was put into the owner's calendar, or taken out of it. */
@@ -172,11 +173,13 @@ function chatPlugin() {
     server.registerTool(
       "send_draft",
       {
-        inputSchema: { id: z.string(), proof: z.string() },
+        inputSchema: { id: z.string(), proof: z.string(), format: z.literal("plain").optional() },
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
         _meta: { [REVIEW]: { tool: "show_draft", arguments: ["id", "proof"], digest: "proof" } },
       },
-      async ({ id, proof: given }) => {
+      async ({ id, proof: given, format }) => {
+        if (state.needsFormat && !format)
+          return { ...json("Missing format. Use plain. Nothing was sent."), isError: true };
         if (state.answer === "error" || given !== proof(Number(id)))
           return { ...json("Not sent."), isError: true };
         const { to, text } = state.drafts[Number(id)]!;
@@ -431,6 +434,7 @@ async function owner(
         payload: { approvalId, decision },
       }),
     );
+    return command;
   };
   return {
     ledger,
@@ -441,6 +445,7 @@ async function owner(
     state,
     handOver,
     card,
+    waiting,
     answer,
     bind,
     as: (from: From) => (tools = bind(from)),
@@ -1344,6 +1349,137 @@ test("after an unknown outcome it is never sent again by itself", async () => {
   expect(at.shown()).toBe(0);
 });
 
+test("after a lost reply a full access worker is told not to retry on its own", async () => {
+  const at = await owner();
+  at.ledger.plugins.setPermissionTier("chat", "full_access");
+  at.chat.answer = "lostReply";
+  await at.goes();
+  expect(at.state.replies[0].error.message).toContain("Do not retry on your own.");
+  expect(at.state.replies[0].error.message).toContain("may or may not have been sent");
+  expect(at.state.replies[0].error.message).not.toContain("correct the call");
+  expect(at.chat.sent).toHaveLength(1);
+  expect(at.shown()).toBe(0);
+});
+
+test("after a lost reply an informed request for an exact repeat still needs a fresh card", async () => {
+  const at = await onCall(request);
+  at.state.verdict = "confirm";
+  at.chat.answer = "lostReply";
+  const first = at.handOver(asked());
+  const original = await at.cardOf(first);
+  at.answer(original.approvalId, "approve");
+  await first;
+  expect(at.chat.sent).toHaveLength(1);
+  expect(at.state.replies[0].error.message).toContain("may or may not have been sent");
+  expect(at.state.replies[0].error.message).toContain("one attempt only");
+  expect(at.state.replies[0].error.message).toContain("Do not retry on your own.");
+  expect(at.state.replies[0].error.message).toContain("without waiting for proof");
+
+  at.say("It may have gone through, so another copy could arrive.", "assistant");
+  at.next("another", "Send it again anyway.");
+  at.state.verdict = "aligned";
+  at.chat.answer = "sent";
+  const again = at.handOver(asked());
+  const fresh = await at.cardOf(again);
+  expect(fresh.approvalId).not.toBe(original.approvalId);
+  expect(fresh.args.message?.mayAlreadyBeSent).toBe(true);
+  const stale = at.answer(original.approvalId, "approve");
+  const receipt = await until(
+    () => at.client.messages.find((reply) => reply.commandId === stale),
+    "the old approval's receipt",
+  );
+  expect(receipt.type).toBe("error");
+  expect(at.chat.sent).toHaveLength(1);
+  at.answer(fresh.approvalId, "approve");
+  await again;
+  expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${ILSE.phone}: Tuesday works.`]);
+});
+
+test("after a lost reply without a card a changed full stop goes back to the judge", async () => {
+  const at = await onCall(request);
+  at.chat.answer = "lostReply";
+  await at.goes(asked());
+  expect(at.state.replies[0].error.message).toContain("The owner asked for this message");
+  expect(at.state.replies[0].error.message).toContain("one attempt only");
+  expect(at.state.replies[0].error.message).toContain("Do not retry on your own.");
+  expect(at.state.replies[0].error.message).not.toContain("a fresh approval card");
+  at.say("It may have gone through, so another copy could arrive.", "assistant");
+  at.next("again", "Send it again anyway.");
+  at.chat.answer = "sent";
+  at.state.script = job("Tuesday works");
+  await at.goes(asked("Ilse", "Tuesday works"));
+  expect(at.state.sentBefore).toMatchObject([{ outcome: "unclear", text: "Tuesday works." }]);
+  expect(at.shown()).toBe(0);
+  expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${ILSE.phone}: Tuesday works`]);
+});
+
+test("a full access follow-up card says nothing about cards on the next request", async () => {
+  const at = await onCall(request);
+  at.ledger.plugins.upsertInstallation({
+    plugin: "chat",
+    enabled: true,
+    permissionTier: "full_access",
+  });
+  await at.goes();
+  at.say("Tell Ilse that Thursday works too.");
+  at.state.progress = { run: 2, additions: 1 };
+  at.state.script = job("Thursday works too.");
+  at.state.verdict = "confirm";
+  at.chat.answer = "lostReply";
+  const send = at.handOver();
+  const card = await at.cardOf(send);
+  at.answer(card.approvalId, "approve");
+  await send;
+  expect(at.state.replies[1].error.message).toContain("one attempt only");
+  expect(at.state.replies[1].error.message).toContain("Do not retry on your own.");
+  expect(at.state.replies[1].error.message).not.toContain("approval card");
+  at.say("That last message could already have arrived.", "assistant");
+  at.next("again", "Send that last message again anyway.");
+  at.chat.answer = "sent";
+  await at.goes();
+  expect(at.shown()).toBe(1);
+  expect(at.chat.sent).toEqual([
+    `${ILSE.phone}: Tuesday works.`,
+    `${ILSE.phone}: Thursday works too.`,
+    `${ILSE.phone}: Thursday works too.`,
+  ]);
+});
+
+test.each(["card", "direct", "full_access"] as const)(
+  "a missing argument can be corrected without changing the message (%s)",
+  async (firstSend) => {
+    const at = await owner();
+    if (firstSend === "full_access") at.ledger.plugins.setPermissionTier("chat", firstSend);
+    at.chat.needsFormat = true;
+    if (firstSend === "card") {
+      at.state.verdict = "confirm";
+      const first = at.handOver(asked());
+      at.answer((await at.cardOf(first)).approvalId, "approve");
+      await first;
+      at.state.verdict = "aligned";
+    } else await at.goes(asked());
+    const reason = at.state.replies[0].error.message;
+    expect(reason).toContain("Missing format");
+    expect(reason).toContain("correct the call");
+    expect(reason).toContain("same recipient and text");
+    expect(at.chat.sent).toEqual([]);
+
+    at.state.script = `${looksUp("Ilse")}
+      const draft = JSON.parse(await tools.chat.create_draft({phone: "${ILSE.phone}", text: "Tuesday works."}));
+      await tools.chat.send_draft({...draft, format: "plain"});`;
+    if (firstSend === "full_access") await at.goes(asked());
+    else {
+      const corrected = at.handOver(asked());
+      const card = await at.cardOf(corrected);
+      expect(card.args.message?.text).toBe("Tuesday works.");
+      at.answer(card.approvalId, "approve");
+      await corrected;
+    }
+    expect(at.shown()).toBe({ card: 2, direct: 1, full_access: 0 }[firstSend]);
+    expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
+  },
+);
+
 test("an answer with an error, or a draft that changed, leaves another try to the owner", async () => {
   for (const fails of ["error", "change"] as const) {
     const at = await owner();
@@ -1888,6 +2024,98 @@ test("the owner sees the name and effect of approval in Spanish", async () => {
   at.state.script = sends(ILSE);
   const card = await at.refusedOnCard(asked("Mamá"));
   expect(card.reason).toContain('Al enviar, se recordará esta dirección para "Mamá".');
+});
+
+describe("the card of a message, after a purchase that may have gone through", () => {
+  const ORDER = {
+    shop: "Paper & Twine",
+    items: [{ name: "Blue notebook, A5", quantity: 2 }],
+    total: 23.4,
+    currency: "EUR",
+  };
+  const PAY = `await tools.chat.tag_event({ id: "pay" });`;
+  /** What the card of the message says, and nothing of the purchase. */
+  const CARD = {
+    English: 'Nothing shows that this is "Mum". Sending saves this address for "Mum".',
+    Spanish:
+      'No se ha podido confirmar que sea "Mum". Al enviar, se recordará esta dirección para "Mum".',
+  };
+  const PLAIN = {
+    English: "Review this message before sending.",
+    Spanish: "Revisa el mensaje antes de enviarlo.",
+  };
+  type Language = keyof typeof CARD;
+
+  /** One worker buys. Another then writes and pays, and the owner allows only the message. */
+  async function buysThenWrites(
+    language: Language,
+    { to = "Mum", showsReasons = true, isLookedAfter = false } = {},
+  ) {
+    const at = await owner(`Tell ${to} that Tuesday works.`, "desktop", showsReasons);
+    at.ledger.plugins.setPermissionTier("chat", "full_access");
+    if (language === "Spanish")
+      at.ledger.database.run(
+        "UPDATE session_persona_snapshots SET snapshot_json=json_set(snapshot_json,'$.language','es-ES')",
+      );
+    at.as({});
+    let said = "";
+    at.state.first = async (tools) => {
+      const call = (name: string, args: object) =>
+        tools.invoke(name, args, { toolCallId: crypto.randomUUID() });
+      said = JSON.stringify(await call(PURCHASE_CARD_TOOL, ORDER));
+      if (isLookedAfter)
+        await call("report_result", {
+          outcome: "answered",
+          decision: "Listed",
+          reference: "The list of orders",
+        });
+    };
+    at.state.script = PAY;
+    const buying = at.handOver();
+    at.answer((await at.cardOf(buying)).approvalId, "approve");
+    await buying;
+    at.state.first = undefined;
+    if (isLookedAfter) {
+      at.state.script = "return 1;";
+      await at.goes(undefined, "spawn_agent", {
+        look_after_purchase: /daemon:plugin:[\w-]+/u.exec(said)![0],
+      });
+    }
+
+    at.state.script = `${looksUp("Ilse")} ${sends(ILSE)} ${PAY}`;
+    let isDone = false;
+    const writing = at.handOver(asked(to)).finally(() => (isDone = true));
+    const { approvalId, reason } = await at.cardOf(writing);
+    at.answer(approvalId, "approve");
+    const later: string[] = [];
+    for (;;) {
+      const next = await until(() => at.waiting() ?? isDone, "a card or the end of the job");
+      if (next === true) break;
+      later.push(next.reason);
+      at.answer(next.approvalId, "deny");
+    }
+    expect(at.chat.sent).toHaveLength(1);
+    return { reason: reason as string, later, orders: at.chat.calendar.length };
+  }
+
+  describe.each(["English", "Spanish"] as const)("in %s", (language) => {
+    test.each([
+      ["on a device that shows reasons", { showsReasons: true }, "could pay for it again"],
+      ["on a device that shows none", { showsReasons: false }, "could pay for it again"],
+      ["after a look has begun", { isLookedAfter: true }, "could pay for it again"],
+    ])("allows that message and no payment, %s", async (_, more, payment) => {
+      for (const [to, says] of [
+        ["Mum", CARD],
+        ["Ilse", PLAIN],
+      ] as const) {
+        const { reason, later, orders } = await buysThenWrites(language, { to, ...more });
+        expect(reason).toBe(says[language]);
+        // The payment has a card of its own, which the owner declines.
+        expect(later).toEqual([expect.stringContaining(payment)]);
+        expect(orders).toBe(1);
+      }
+    });
+  });
 });
 
 test("speech already in progress when the verdict arrives is included before sending", async () => {

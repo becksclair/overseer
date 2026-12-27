@@ -417,6 +417,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     run: "Lo ha detenido un error técnico",
     turns:
       "Ha necesitado más pasos de los que admite una petición y se ha detenido antes de terminar",
+    tooLong:
+      "Había más que leer de lo que el modelo admite de una vez, así que esto no se ha terminado",
     noReply: "Ha terminado sin dar una respuesta",
     interrupted: "Se ha interrumpido antes de que hubiera una respuesta",
     claudeNoKey: "No se ha podido usar Claude porque no hay una clave de Anthropic que funcione",

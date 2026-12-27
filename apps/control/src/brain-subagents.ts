@@ -1750,6 +1750,7 @@ export class BrainSubagentCoordinator {
     const takesAsked = params.authorizePluginCall?.takesAsked === true;
     const sending =
       " A saved draft, even one marked pending, shows the owner nothing in Overseer. Only the send call can open the message card. For a message the owner wants sent, ask the worker to send it. On a connector with approval, that call puts your own wording on a card and waits for a tap before sending. If the owner only wants a draft, saving it is enough." +
+      " Each request covers one send. If the outcome is unknown, tell the owner it may have arrived. If they ask again knowing that, have the worker send it without waiting for proof. Pass along what they were told and what they asked for, including any conditions." +
       (takesAsked
         ? " For each message to send, put the recipient and the owner's exact text for that person in owner_asked.messages beside message as soon as both are clear. Keep their wording even when you could polish it, and keep out what they only said to you. If you also have a message to compose, leave only that one out. If several people fit, ask which one. A recent message from one of them does not settle it. Once the owner clarifies, include both parts in owner_asked on that job. Leave it out if you shape the text or they want to see it first. The same field takes what they asked a plugin to do for themselves alone, such as an entry in their calendar."
         : "") +
@@ -2035,7 +2036,10 @@ export class BrainSubagentCoordinator {
               sessionContext,
               params.taskId,
             );
-            return joined ?? spawn();
+            if (!joined) return spawn();
+            // Whoever was not told of the purchase does not look after it.
+            if (joined.kind !== "denied") allowed.joins();
+            return joined;
           });
         }
 
@@ -3032,7 +3036,11 @@ export class BrainSubagentCoordinator {
             if (live.look?.also.isOver) return LOOK_FILED.reason;
             const { [HAND_OVER_FIELD]: approvalId, ...result } = report;
             const hands = approvalId
-              ? live.currentAuthorize?.handOver?.({ approvalId, from: live.agentId })
+              ? live.currentAuthorize?.handOver?.({
+                  approvalId,
+                  from: live.agentId,
+                  isClear: result.outcome === "answered",
+                })
               : undefined;
             if (typeof hands === "string") return hands;
             // The instruction may repeat what its task had read.
@@ -3055,11 +3063,18 @@ export class BrainSubagentCoordinator {
       let iterator: AsyncIterator<import("@overseer/operator-contract").OperatorEvent> | undefined;
       let settled = false;
       let isRunSettled = false;
+      const settleRun = () => {
+        if (runId !== undefined) this.#settleRun(live, runId);
+        authorize?.turnEnded?.({
+          worker: live.agentId,
+          isClear: runId !== undefined && this.results.isAnswered(runId),
+        });
+      };
       // One step, so that nobody finds the worker at its end without how its job ended.
       const end = (...how: EndOfTurn) => {
         this.#options.store.database.transaction(() => {
           this.#options.store.updateStatus(live.agentId, ...how);
-          if (runId !== undefined) this.#settleRun(live, runId);
+          settleRun();
         })();
         isRunSettled = true;
       };
@@ -3177,7 +3192,7 @@ export class BrainSubagentCoordinator {
         live.pluginRuntime?.resetTurn();
         await iterator?.return?.(undefined).catch(() => undefined);
         // A second time would take the end of this turn for a result that was filed before it.
-        if (runId !== undefined && !isRunSettled) this.#settleRun(live, runId);
+        if (!isRunSettled) settleRun();
         if (live.activeRun === run) live.activeRun = undefined;
         if (live.activeAbort === abort) live.activeAbort = undefined;
         // It cannot be resumed, so it gives up its place. Its row and its finding stay as they are.

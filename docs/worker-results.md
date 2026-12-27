@@ -93,6 +93,8 @@ Code holds the limits, whatever access the plugin has:
   and `browser_navigate` of the owner's browser plugin, `navigate_page` and `new_page` of Chrome
   DevTools MCP and `browser_navigate` of Playwright MCP, with arguments that change nothing about that.
   A script to run in the page or a reload does not. Any other tool that takes a `url` may be a button.
+  Scrolling with `browser_scroll` of the owner's browser plugin counts as reading, so an address stays
+  open to a look after it.
 - Nobody can tell which call paid. So the address must have been opened after the last call since the
   approval that did more than open one, and nothing until then may have named its path, in whatever
   argument of whatever call. The path counts as it is written and as a browser asks for it, so
@@ -108,7 +110,8 @@ Code holds the limits, whatever access the plugin has:
 - Once a look begins, every approval of a purchase in that request is closed: of any order, for any job
   and whether its click was made or not. None can be handed over any more. From then on every other
   call of that request needs a new card, whichever worker makes it and although the owner asked for
-  it. Reading goes on, and so does a tool that says of itself that it destroys nothing and reaches
+  it. Whether one yes then covers the rest of a job is the same as
+  [before a look](#one-approval-one-purchase). Reading goes on, and so does a tool that says of itself that it destroys nothing and reaches
   nobody else. Overseer's own tools have their own rules. They are closed before the look is prepared,
   so that no click comes in between, and hold as before if it could not start.
 - After that at most one approval holds: the one from the owner's latest answer to a question about a
@@ -126,7 +129,7 @@ Code holds the limits, whatever access the plugin has:
   when it waits. It then gives up that wait and reports on both, to the request that started it. If it
   ends before it waits again, a second start begins a new look and an instruction is refused. Until one
   or the other is clear, that call waits. An approval that the owner gave since the look began stays as
-  it was.
+  it was, unless the look that runs has taken on that very purchase. Its click then counts as made.
 - If a worker holds the approval and nothing but reading followed it, its click was not made. Then no
   look starts, and she is told so. For an approval that she holds herself nobody can tell, because the
   record does not show what she does on the screen.
@@ -153,15 +156,56 @@ What this does not cover:
   the look can open it again. Any worker of the request can do that before the look begins, and with full
   access for the plugin it needs no new card. Without full access each opening of an address brings up
   the plugin's card, and a look puts up none, so it can never open one.
-- As long as no look has begun, code does not stop a second click. Whoever holds the approval can make
-  it, and with full access for the plugin so can any other worker of that request. That places a second
-  order without another card, as it was before there were looks. Clicks on the screen with Computer Use
-  are not checked one by one. All of this is left to the model: it is told of the one click, and a worker
-  that asks before it clicks hears that the approval is another job's.
+- As long as no look has begun, code stops a second click only by the rule in
+  [One approval, one purchase](#one-approval-one-purchase), which says what it leaves to the model.
 - A second purchase in a request with an unclear first one can cost more cards: for a click that was
   approved before the look, and for whatever its job does after the click that could pay.
 - A look that turns out to be of no use only reads. It still closes the approvals.
 - A later request of the owner starts anew. It has the usual cards of its plugins.
+
+## One approval, one purchase
+
+An approved purchase is one click, and only the model knows which one. Code knows who had the approval,
+with which plugin that job then did something that could pay, and whether the result it filed settles
+its job (`answered`). It never reads that from what the worker writes. If such a job ends its turn
+without that result, its approval is used up. For the rest of the request each call that could pay with
+the same plugin then needs a card, whichever job makes it, before any look and with full access too.
+
+- One card is enough. It names the purchase, says that its outcome is not known and that this step could
+  pay for it again. A yes lets that job go on with that plugin for the rest of the request. Another job,
+  another plugin that the click can have been made with, or another purchase with an open outcome has a
+  card of its own.
+- The card promises that only if the next step then has no card for the same reason, and one function
+  decides both. If each step has a card anyway, a yes covers that step alone and the card promises no
+  more: in a plugin that does not have full access, once the request has ended, in a check after the last
+  reply, or during a look if nobody can tell what became of an approval that no worker used.
+- A later look makes the outcome of its purchase open, whatever a job had said of it. Every plugin counts
+  from then on. A purchase that is settled and that nobody looks after is no reason to ask again.
+- A yes allows the rest only if the card said so. A yes to the card of a message sends that one message
+  and never allows a payment, so that card says nothing of the purchase.
+- The plugins are those that the job used before that turn ended. What it does with others later was not
+  the click.
+- Whoever asks about the same order again, or wants to hand the approval over, hears the same thing that
+  the cards go by: it still stands, or it is used up and the order may have gone through.
+- A job that did something that can have been the click can hand it over only with a result that settles
+  its job. Otherwise nothing is filed, and it is told why. A call that never reached the plugin was no
+  click, also if that is known only after the turn.
+- These never need that card: reading, tools that say that they destroy nothing and reach nobody else,
+  opening an address and scrolling with the tools that are known to do only that. None of them is taken
+  for the click either.
+- A job that gets an approval for another purchase can make that click.
+- It lives in memory with the approval, so nothing of it is known after a restart.
+
+What it does not catch, and leaves to the model:
+
+- A second click of the same job before its turn ends, or of another job meanwhile.
+- A result that is filed as settled although it is not. Once a turn with a possible click has ended with
+  one, later turns of that job do not open the question again.
+- An approval that she kept to herself while a worker clicked, and a click of her own, on the screen with
+  Computer Use or from a script. She has no plugin tools, so only a worker clicks with a plugin.
+- A second click with another plugin, or in a later request.
+- Another purchase by a job that the owner let go on with that plugin.
+- A payment by opening an address, or with a tool that wrongly says that it is harmless.
 
 ## Who holds what
 

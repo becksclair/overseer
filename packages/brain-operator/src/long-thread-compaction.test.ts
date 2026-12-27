@@ -132,9 +132,20 @@ describe("what the model that summarizes is given", () => {
     await turn(`${filler(390_000)} The ferry leaves at 06:40.`);
     await turn(LONG);
 
-    expect(asked().map((text) => text.length > 300_000)).toEqual([true, true, false, false]);
+    expect(asked().map((text) => text.length > 300_000)).toEqual([true, false, false]);
     expect(asked().at(-1)).toContain("The ferry leaves at 06:40.");
     expect(summaries()).toEqual(["A summary."]);
+  });
+
+  test("nothing more when ChatGPT runs out of room in the summary itself", async () => {
+    const { fixture, turn, asked, summaries } = await thread();
+    await turn(filler(390_000));
+    fixture.refuseNext({ hasBegun: true, error: { code: "context_length_exceeded" } });
+    await turn(LONG);
+
+    expect(asked()).toHaveLength(1);
+    // The messages themselves, shortened, stand in for it.
+    expect(summaries()).toHaveLength(1);
   });
 
   test("the beginning and the end of a long result, with the pointer that opens all of it", async () => {

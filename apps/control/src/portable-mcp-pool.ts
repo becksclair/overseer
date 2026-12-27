@@ -465,8 +465,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * whatever their settings. `low_risk`: an earlier run acted with this tool, so full access does
    * not cover what would need approval without it. `ask`: an earlier run made exactly this call, and
    * the owner has said something since, so only they know whether they want it again. `harmless` also
-   * holds where a call could pay once more for a purchase that the owner approved. `by` is the helper
-   * that makes the call, if one does.
+   * holds where a call could pay once more for a purchase that the owner approved, until they let
+   * that helper go on with that plugin. `by` is the helper that makes the call, if one does.
    */
   followUpLimit?:
     | ((call: {
@@ -492,11 +492,22 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * Gives the one click of an approved purchase to another job of the same request, once. Only the
    * job that the owner answered can, because nobody else knows that the click was not made. Without
    * `from` or `to` that is the operator. Returns why it cannot be done, or what does it, so that
-   * whatever has to succeed first can be tried in between.
+   * whatever has to succeed first can be tried in between. `isClear` says whether the result that a
+   * helper hands it over with settles its job.
    */
   handOver?:
-    | ((purchase: { approvalId: string; from?: string; to?: string }) => string | (() => void))
+    | ((purchase: {
+        approvalId: string;
+        from?: string;
+        to?: string;
+        isClear?: boolean;
+      }) => string | (() => void))
     | undefined;
+  /**
+   * Tells that the turn of a helper is over, and whether it filed a result that settles its job.
+   * Without one, a click that it can have made with an approval may or may not have bought something.
+   */
+  turnEnded?: ((turn: { worker: string; isClear: boolean }) => void) | undefined;
   /** What a later look at an approved purchase may do with these plugins, or why there is none. */
   lookAfter?:
     | ((approvalId: string, plugins: readonly string[]) => string | PurchaseLook)
@@ -514,6 +525,11 @@ export type PurchaseLook = PortableMcpCallAuthorization & {
    * to undo that if the look could not start.
    */
   begin: () => () => void;
+  /**
+   * The look that already runs was told to check this purchase as well. The click of that one then
+   * counts as made too, also if it was approved since that look began.
+   */
+  joins: () => void;
 };
 
 export type PortableMcpCallOutcome = {
@@ -1560,9 +1576,20 @@ export class PortableMcpPool {
     if (!asksToSend) takeDraft();
     cameTo = "unknown";
     const owner = isAsked ? "The owner asked for this message" : "The owner approved this message";
-    const maySend = card.reviewed
-      ? ` ${owner} and it may or may not have been sent, which they do not know yet. Find out which before trying again: sent twice, it arrives twice. A draft that still looks unsent does not settle it.`
+    const noRetry = "Do not retry on your own.";
+    const oneAttempt = `That was permission for one attempt only. ${noRetry}`;
+    const anotherSend =
+      "If the owner knows it may have arrived and asks again, send it without waiting for proof.";
+    const sendsMessage = tool.sendsMessage && !otherHints;
+    const onFailure = sendsMessage
+      ? ` It may or may not have been sent. The owner needs to know that before asking again. ${oneAttempt} ${anotherSend}`
       : "";
+    const onError = sendsMessage
+      ? `${card.reviewed ? `${owner}. ` : ""}If the error shows that nothing was sent, you can correct the call and send with the same recipient and text. If delivery is unclear, permission covered one attempt only. ${noRetry} The owner needs to know it may have arrived before asking again. ${anotherSend}`
+      : "";
+    const maySend = card.reviewed
+      ? ` ${owner} and it may or may not have been sent, which they do not know yet. A draft that still looks unsent does not settle it. ${oneAttempt} ${anotherSend}`
+      : onFailure;
     const unreadable = (reason: string) =>
       `The plugin answered the call "${toolName}", but Overseer cannot use the answer. ${reason}${maySend}`;
     try {
@@ -1614,7 +1641,10 @@ export class PortableMcpPool {
       const file = options.includeFile ? extractToolFile(result.content) : undefined;
       return {
         trust: "untrusted",
-        ...withoutHandedBytes({ data, text }, files),
+        ...withoutHandedBytes(
+          { data, text: result.isError && onError ? `${text}\n${onError}` : text },
+          files,
+        ),
         ...(file && { file }),
         isError: result.isError === true,
         durationMs,
@@ -1655,7 +1685,7 @@ export class PortableMcpPool {
       if (answer === "error") {
         cameTo = "refused";
         throw new PortableMcpError(
-          `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${card.reviewed ? ` ${owner} and does not know that yet. Unless the error settles it, find out whether it was sent before trying again: sent twice, it arrives twice.` : ""}`,
+          `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${onError && ` ${onError}`}`,
         );
       }
       if (card.reviewed) {
@@ -1663,7 +1693,10 @@ export class PortableMcpPool {
           `Plugin MCP call "${toolName}" got no answer: ${reason}.${maySend}`,
         );
       }
-      throw new PortableMcpError(`Plugin MCP call "${toolName}" failed: ${reason}`);
+      const stop = onFailure && !reason.endsWith(".") ? "." : "";
+      throw new PortableMcpError(
+        `Plugin MCP call "${toolName}" failed: ${reason}${stop}${onFailure}`,
+      );
     }
   }
 

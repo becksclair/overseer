@@ -334,13 +334,14 @@ function handsOf(binding: OperatorToolBinding, url: string, signal: AbortSignal)
     isStopped: new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true })),
     names: binding.tools.map(({ name }) => name),
     /** What it found, or else what it saw while the outcome is still open. */
-    reports: (decision: string, isFound = false) =>
-      invoke(
-        REPORT_RESULT_TOOL_NAME,
-        isFound
-          ? { outcome: "answered", decision, reference: `${url}/orders` }
-          : { outcome: "unknown", decision, uncertain: "The outcome." },
-      ),
+    reports: (decision: string, isFound = false, more: object = {}) =>
+      invoke(REPORT_RESULT_TOOL_NAME, {
+        decision,
+        ...(isFound
+          ? { outcome: "answered", reference: `${url}/orders` }
+          : { outcome: "unknown", uncertain: "The outcome." }),
+        ...more,
+      }),
     asks: (total = 23.4, changed?: string) =>
       invoke(PURCHASE_CARD_TOOL, {
         shop: "Paper & Twine",
@@ -466,6 +467,221 @@ function whenPassing() {
   });
   return { begun, [Symbol.dispose]: () => spy.mockRestore() };
 }
+
+describe("a second click while the request still runs, before any look", () => {
+  /** What the buyer says in words is the same each time, and decides nothing. */
+  const WORDS = "The order went through. All is clear.";
+  const buysAnd = (ends: Does): Does => {
+    return async (tools) => {
+      await tools.opens("/checkout");
+      await tools.asks();
+      await tools.click();
+      return ends(tools);
+    };
+  };
+
+  test.each<[string, Does]>([
+    ["with a result that is still open", async ({ reports }) => (await reports(WORDS)) && WORDS],
+    ["without a result", async () => WORDS],
+    [
+      "by breaking off",
+      async () => {
+        throw new Error("The worker's model broke off");
+      },
+    ],
+  ])("needs a card once the buyer has ended %s", async (_, ends) => {
+    let second = "";
+    const at = await shopping(async (tools) => (second = await tools.click()), buysAnd(ends));
+    const said = at.desk.say(
+      "buy",
+      "Order notebooks",
+      [],
+      [spawn("Buy"), spawn("Look"), "answers"],
+    );
+    const first = await at.desk.card();
+    at.desk.approve(first);
+    const next = await at.desk.card(first);
+    expect(next.reason).toContain("2 × Blue notebook, A5 for EUR 23.40 at Paper & Twine");
+    expect(next.reason).toContain("its outcome is not known");
+    at.desk.approve(next, "deny");
+    await said;
+    expect(second).toContain("did not run");
+    expect(at.shop.orders).toBe(1);
+  });
+
+  test("needs a card once the buyer was stopped after its click", async () => {
+    let second = "";
+    const at = await shopping(
+      async (tools) => (second = await tools.click()),
+      buysAnd(async ({ isStopped }) => {
+        const { coordinator, ledger } = at.work;
+        const { agentId } = ledger.subagents.listForSession("mac")[0]!;
+        void coordinator.stop(coordinator.jobOf(agentId)!.id, () => true);
+        await isStopped;
+        return WORDS;
+      }),
+    );
+    const said = at.desk.say(
+      "buy",
+      "Order notebooks",
+      [],
+      [spawn("Buy"), spawn("Look"), "answers"],
+    );
+    const first = await at.desk.card();
+    at.desk.approve(first);
+    at.desk.approve(await at.desk.card(first), "deny");
+    await said;
+    expect(second).toContain("did not run");
+    expect(at.shop.orders).toBe(1);
+  });
+
+  test("needs a card although the buyer wanted to hand the click over with an open result", async () => {
+    let second = "";
+    const told: string[] = [];
+    const at = await shopping(
+      async (tools) => (second = await tools.click()),
+      async ({ asks, click, reports }) => {
+        const purchase_approval = approvalIn(await asks());
+        await click();
+        told.push(await reports(WORDS, false, { purchase_approval }), await reports(WORDS));
+        return WORDS;
+      },
+    );
+    const said = at.desk.say(
+      "buy",
+      "Order notebooks",
+      [],
+      [spawn("Buy"), spawn("Look"), "answers"],
+    );
+    const first = await at.desk.card();
+    at.desk.approve(first);
+    at.desk.approve(await at.desk.card(first), "deny");
+    await said;
+    expect(told[0]).toContain("Nothing was filed");
+    expect(told[1]).toContain('"filed":true');
+    expect(second).toContain("did not run");
+    expect(at.shop.orders).toBe(1);
+  });
+
+  test("has a card for each step, and says so, in a job that outlasts the request", async () => {
+    const mayStart = Promise.withResolvers<void>();
+    const did: string[] = [];
+    const at = await shopping(
+      async ({ click }) => {
+        await mayStart.promise;
+        did.push(await click(), await click());
+        return "Still open";
+      },
+      buysAnd(async () => "Still open"),
+    );
+    const first = at.desk.card();
+    await at.order([spawn("Buy"), spawn("Look", { wait: false }), "answers"]);
+    mayStart.resolve();
+    const second = await at.desk.card(await first);
+    expect(second.reason).toContain("This step could pay for it again.");
+    expect(second.reason).not.toContain("without asking at each step");
+    at.desk.approve(second);
+    at.desk.approve(await at.desk.card(second), "deny");
+    await until(() => did.length === 2);
+    expect(did[1]).toContain("did not run");
+    expect(at.shop.orders).toBe(2);
+  });
+
+  test("asks once for all steps of a job that the owner lets go on", async () => {
+    const at = await shopping(
+      async ({ click }) => (await click()) + (await click()) + (await click()),
+      buysAnd(async () => "Still open"),
+    );
+    const said = at.desk.say(
+      "buy",
+      "Order notebooks",
+      [],
+      [spawn("Buy"), spawn("Look"), "answers"],
+    );
+    const first = await at.desk.card();
+    at.desk.approve(first);
+    at.desk.approve(await at.desk.card(first));
+    await said;
+    expect(at.shop.orders).toBe(4);
+  });
+
+  test("needs none after a result that settles it, as for another form", async () => {
+    const at = await shopping(
+      ({ click }) => click(),
+      buysAnd(({ reports }) => reports("Listed as PT-1001", true)),
+    );
+    await at.order([spawn("Buy"), spawn("Look"), "answers"]);
+    expect(at.shop.orders).toBe(2);
+  });
+
+  test("leaves the list of orders open to everybody, and to a look after that", async () => {
+    const seen: string[] = [];
+    let runs = 0;
+    const at = await shopping(
+      async ({ opens, uses }) => {
+        seen.push(await opens("/orders"));
+        if (!runs++) await uses("browser_scroll", { tab_id: "tab-1", delta_y: 400 });
+        return "Still open";
+      },
+      async ({ asks, click }) => {
+        const approved = await asks();
+        await click();
+        return approved;
+      },
+    );
+    // The only card is the one before the purchase.
+    await at.order([spawn("Buy"), spawn("Look at the list"), later, "answers"]);
+    await until(() => seen.length === 2);
+    for (const page of seen) expect(page).toContain("No orders");
+    expect(at.shop.orders).toBe(1);
+  });
+
+  /** So the end of her own turn has nothing to tell of a click: only a worker's can. */
+  test.each([
+    ["work", false],
+    ["chat", true],
+  ])("she cannot make the click herself in the %s lane, with full access too", async (_, isOn) => {
+    const shop = openShop();
+    const work = await startTypedWork({}, { isOn });
+    work.ledger.plugins.setPermissionTier("messenger", "full_access");
+    work.helpWith((binding, _given, signal) => handsOf(binding, shop.url, signal).click());
+    const desk = await work.owner("mac", undefined, CARDS);
+    const order = { target: `${shop.url}/order` };
+    const names = ["submit", "messenger__submit", "messenger.submit"];
+    let before = -1;
+    const said = desk.say(
+      "buy",
+      "Order notebooks",
+      [],
+      [
+        [
+          PURCHASE_CARD_TOOL,
+          {
+            shop: "Paper & Twine",
+            items: [{ name: "Blue notebook, A5", quantity: 2 }],
+            total: 23.4,
+            currency: "EUR",
+          },
+        ],
+        ...names.map((name): Call => [name, order]),
+        ["codemode", { code: `return await tools.messenger.submit(${JSON.stringify(order)});` }],
+        () => {
+          before = shop.orders;
+          return spawn("Click");
+        },
+        "answers",
+      ],
+    );
+    desk.approve(await desk.card());
+    const asked = await said;
+    for (const { tools } of asked)
+      for (const name of [...names, "codemode"]) expect(tools).not.toContain(name);
+    expect(asked.at(-1)!.text.split("There is no such tool here")).toHaveLength(names.length + 2);
+    expect(before).toBe(0);
+    // The same click by a worker reaches the shop.
+    expect(shop.orders).toBe(1);
+  });
+});
 
 describe("a later look", () => {
   test("goes on after her answer, reads the list again, and its result reaches the owner", async () => {
@@ -706,7 +922,7 @@ describe("a later look", () => {
     const first = await at.desk.card();
     at.desk.approve(first);
     const next = await at.desk.card(first);
-    expect(next.reason).toContain("You approved a purchase in the same request");
+    expect(next.reason).toContain("2 × Blue notebook, A5 for EUR 23.40 at Paper & Twine");
     expect(at.shop.orders).toBe(1);
     // What stays within the plugin by its own word needs no card.
     expect(at.work.notes).toContain("remember A note");
@@ -1323,6 +1539,62 @@ describe("a later look", () => {
     await said;
     expect(told).toContain(joins ? "it was told to check this too" : "is not installed");
     expect(at.shop.orders).toBe(2);
+  });
+
+  test.each([
+    ["is told to check a settled purchase too", false, 3],
+    ["was not told of a settled purchase, as that was withdrawn", true, 4],
+  ])("that %s: whether a job that goes on is asked about it", async (_, isWithdrawn, orders) => {
+    let runs = 0;
+    let settled = "";
+    const at = await shopping(waiting().looks, async ({ asks, click, reports }) => {
+      const run = ++runs;
+      if (run > 2) return click();
+      const approved = await asks(run * 10);
+      await click();
+      if (run === 1) {
+        settled = approvalIn(approved);
+        await reports("Listed as PT-1001", true);
+      }
+      return approved;
+    });
+    const looksAtIt = () => {
+      if (isWithdrawn) {
+        const spy = spyOn(AlsoToCheck.prototype, "pass").mockImplementation(async () => {
+          spy.mockRestore();
+          return "withdrawn";
+        });
+      }
+      return spawn("Look again", { look_after_purchase: settled });
+    };
+    let told = "";
+    const goesOn = (request: string): Call => {
+      told = request;
+      const helpers = at.work.ledger.subagents.listForSession("mac");
+      const { agentId } = helpers.find(({ taskName }) => taskName === "Go on")!;
+      return ["send_input", { target: agentId, message: "Once more" }];
+    };
+    const said = at.desk.say(
+      "buy",
+      "Order notebooks, and then pens",
+      [],
+      [spawn("Buy"), spawn("Buy pens"), later, spawn("Go on"), looksAtIt, goesOn, "answers"],
+    );
+    const notebooks = await at.desk.card();
+    at.desk.approve(notebooks);
+    const pens = await at.desk.card(notebooks);
+    at.desk.approve(pens);
+    const card = await at.desk.card(pens);
+    expect(card.reason).toContain("EUR 20.00 at Paper & Twine");
+    at.desk.approve(card);
+    if (!isWithdrawn) {
+      const last = await at.desk.card(card);
+      expect(last.reason).toContain("EUR 10.00 at Paper & Twine");
+      at.desk.approve(last, "deny");
+    }
+    await said;
+    expect(told).toContain(isWithdrawn ? "was withdrawn" : "it was told to check this too");
+    expect(at.shop.orders).toBe(orders);
   });
 
   test("leaves another purchase of the same request the click of its own approval", async () => {

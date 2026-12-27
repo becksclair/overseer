@@ -7,7 +7,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BRAIN_FAILURES, BrainOperatorManager } from "@overseer/brain-operator";
-import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
+import {
+  fixtureCredentials,
+  type Refusal,
+  startCodexSseFixture,
+} from "@overseer/brain-operator/testing";
+import type { OperatorModelSelection } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { z } from "zod";
@@ -26,7 +31,7 @@ import type { BrainSubagentRecord } from "./brain-subagent-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { BtwCoordinator } from "./btw-mode.ts";
 import { Ledger } from "./ledger.ts";
-import { DEFAULT_BRAIN_MODEL } from "./operator-drivers.ts";
+import { chatModelFromEnvironment, DEFAULT_BRAIN_MODEL } from "./operator-drivers.ts";
 import { OwnerClock } from "./owner-clock.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
@@ -49,8 +54,9 @@ const after = (clock: Clock, read: () => unknown) =>
   until(async () => read() || (await clock.pass(25), undefined));
 
 /** A running daemon whose Brain can water the plants, which `onWatered` hears of. */
-async function setup(persona_id = "sky") {
-  const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+async function setup(persona_id = "sky", chat?: OperatorModelSelection) {
+  const parts = await daemonParts(() => ({ kind: "admin" }), undefined, [], chat);
+  const { fixture, openLedger, start } = parts;
   const ledger = openLedger("brain");
   const ownerClock = new OwnerClock();
   ownerClock.seenIn("America/New_York");
@@ -78,7 +84,7 @@ async function setup(persona_id = "sky") {
     socket,
     watered: () => watered,
     afterWatering: (hook: () => void) => void (onWatered = hook),
-    ask: (text: string) => socket.send(task("s", socket.epoch, "c1", text)),
+    ask: (text: string, id = "c1") => socket.send(task("s", socket.epoch, id, text)),
     ended: () => outcomes(ledger, "s"),
     async [Symbol.asyncDispose]() {
       socket.close();
@@ -138,6 +144,58 @@ test("a refusal that lasts ends the work plainly, and nothing in it is done twic
   expect(daemon.watered()).toBe(1);
   // The first request, and the one with the tool's result five times.
   expect(daemon.fixture.requests).toHaveLength(6);
+});
+
+test("a chat that stays too long is told so, without a second attempt", async () => {
+  await using daemon = await setup();
+  // There is nothing to condense before the first request, so it is sent once.
+  daemon.fixture.refuseNext({ error: { code: "context_length_exceeded" } });
+  daemon.ask("hello");
+  await until(() => daemon.ended().length);
+  expect(daemon.ended()).toMatchObject([
+    {
+      type: "TaskFailed",
+      payload: {
+        message: "There was more to read than the model can take at once, so this was not finished",
+      },
+    },
+  ]);
+  expect(daemon.fixture.requests).toHaveLength(1);
+});
+
+const isSummary = (text: string) => text.includes("Conversation turns to summarize:");
+const TOO_LONG = { error: { code: "context_length_exceeded" } };
+
+test.each<[string, string[], Refusal]>([
+  ["a chat with nothing to condense", ["after"], TOO_LONG],
+  ["a condensed chat", ["before", "after", "summary", "after"], TOO_LONG],
+  ["an answer that began", ["after"], { ...TOO_LONG, hasBegun: true }],
+])("%s, too long for ChatGPT in Claude's place, ends the work once", async (_, sent, refusal) => {
+  await using daemon = await setup("sky", chatModelFromEnvironment({}));
+  const { fixture } = daemon;
+  if (sent[0] === "before") {
+    daemon.ask("before", "c0");
+    await until(() => daemon.ended().length);
+  }
+  fixture.answer((text) => {
+    if (!isSummary(text)) return undefined;
+    fixture.refuseNext(refusal);
+    return "They talked.";
+  });
+  fixture.refuseNext(refusal);
+  daemon.ask("after");
+  await until(() => daemon.ended().some(({ taskId }) => taskId === "task-c1"));
+  expect(daemon.ended().at(-1)).toMatchObject({
+    type: "TaskFailed",
+    payload: {
+      message:
+        "Claude could not be used, because there is no working Anthropic key. There was more to read than the model can take at once, so this was not finished",
+    },
+  });
+  const asked = fixture.requests.map(({ lastUserText: text }) =>
+    isSummary(text) ? "summary" : text,
+  );
+  expect(asked).toEqual(sent);
 });
 
 test("a plan that is used up in the middle of an answer is told, without a second attempt", async () => {
