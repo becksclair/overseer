@@ -1372,6 +1372,20 @@ type BackgroundPart = {
   onSent?: () => void;
 };
 
+/**
+ * Wishes for the future from before a call that were never saved. The connections that take each
+ * other's place on the call share this, so what one of them finds out later holds for the next.
+ */
+type UnsavedWishes = {
+  isSought?: true;
+  wishes?: readonly string[] | undefined;
+  /**
+   * The first turn of the call that holds a wish. After it the older ones are out of date, and with
+   * them the judge took thanks for a change to what is kept.
+   */
+  replacedIn?: DialogueTurn | undefined;
+};
+
 type ActiveCall = {
   reply?: CausalReply;
   exchange: Exchange;
@@ -1403,13 +1417,7 @@ type ActiveCall = {
   callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
   initialTasks?: ContextSnapshot["tasks"];
   ownerBriefingCovers?: readonly OwnerBriefingArea[];
-  /**
-   * Wishes for the future from before the call that were never saved. Told to the judge up to the
-   * first turn of the call that holds a wish, which `wishTurn` is: after that they are out of date,
-   * and with them it took thanks for a change to what is kept.
-   */
-  unsavedWishes?: readonly string[];
-  wishTurn?: DialogueTurn;
+  unsaved: UnsavedWishes;
   priorDialogueAgeMs?: number;
   supportsAnalysisSwap?: boolean;
   analysisSwapGeneration?: number;
@@ -2430,6 +2438,7 @@ export class OpenAiLiveGateway {
       left.looks.clear();
       left.replies = [];
       left.held.clear();
+      left.unsaved.wishes = undefined;
       this.reportLeftLooks(voiceSessionId, left);
     }
     const call = this.calls.get(voiceSessionId);
@@ -2445,7 +2454,7 @@ export class OpenAiLiveGateway {
     call.lastUserTurn = undefined;
     this.forgetBareFacts(call);
     call.initialTasks = undefined;
-    call.unsavedWishes = undefined;
+    call.unsaved.wishes = undefined;
     call.asked = undefined;
     call.replies = [];
     call.unanswered = [];
@@ -2616,6 +2625,7 @@ export class OpenAiLiveGateway {
       | "looks"
       | "replies"
       | "held"
+      | "unsaved"
     >
   >();
   /** Last words of calls the provider ended. An app closes its media before it reports the hang-up. */
@@ -3107,8 +3117,7 @@ export class OpenAiLiveGateway {
         ...(input.ownerBriefingCovers?.length
           ? { ownerBriefingCovers: [...input.ownerBriefingCovers] }
           : {}),
-        unsavedWishes: swapFrom?.unsavedWishes,
-        wishTurn: swapFrom?.wishTurn,
+        unsaved: swapFrom?.unsaved ?? {},
         priorDialogueAgeMs: swapFrom ? swapFrom.priorDialogueAgeMs : input.priorDialogueAgeMs,
         supportsAnalysisSwap: Boolean(
           input.supportsAnalysisSwap || swapMode || swapFrom?.supportsAnalysisSwap,
@@ -3346,9 +3355,9 @@ export class OpenAiLiveGateway {
         call.sources.add("kept-out");
         this.diagnose(call, "call.forked", { providerSessionId });
       }
-      if (!call.unsavedWishes && this.resets.get(input.voiceSessionId) === resets)
-        void this.findUnsavedWishes(call, input.untouchedRequests ?? []);
       if (input.isMediaReconnect) this.carryOver(call, input.stillUnheard);
+      if (this.resets.get(input.voiceSessionId) === resets)
+        void this.findUnsavedWishes(call, input.untouchedRequests ?? []);
       this.leftOver.delete(input.voiceSessionId);
       if (!input.isMediaReconnect) this.armSelftestCheckpoint(call, forkedFrom ? "fork" : "fresh");
       this.diagnose(call, "call.ready", { providerSessionId });
@@ -6612,7 +6621,9 @@ export class OpenAiLiveGateway {
       ...request,
       signal: this.untilReset(call.voiceSessionId),
       ...(kept && { kept }),
-      ...((!call.wishTurn || call.wishTurn === turn) && { unsaved: call.unsavedWishes }),
+      ...((!call.unsaved.replacedIn || call.unsaved.replacedIn === turn) && {
+        unsaved: call.unsaved.wishes,
+      }),
       ...(hidden && {
         hiddenReply: {
           ...hidden,
@@ -6682,7 +6693,8 @@ export class OpenAiLiveGateway {
     Object.assign(turn, heard);
     const intent = this.settleStop(call, turn, input, judged);
     turn.isLasting = isLasting || undefined;
-    if (isLasting) call.wishTurn ??= turn;
+    if (isLasting) call.unsaved.replacedIn ??= turn;
+    else if (call.unsaved.replacedIn === turn) call.unsaved.replacedIn = undefined;
     turn.asksNothing =
       answer?.asked?.choice === "no"
         ? answer.asked.confidence >= ASKS_NOTHING_MIN_CONFIDENCE
@@ -6792,7 +6804,10 @@ export class OpenAiLiveGateway {
    * known, the turns are judged without.
    */
   private async findUnsavedWishes(call: ActiveCall, requests: readonly string[]) {
-    if (!requests.length || !this.opts.kept || !this.isOwnersCall(call)) return;
+    const { unsaved } = call;
+    if (!requests.length || unsaved.isSought) return;
+    if (!this.opts.kept || !this.isOwnersCall(call)) return;
+    unsaved.isSought = true;
     const reset = this.untilReset(call.voiceSessionId);
     const isWish = await Promise.all(
       requests.map((request) =>
@@ -6805,7 +6820,7 @@ export class OpenAiLiveGateway {
         }),
       ),
     );
-    if (!reset.aborted) call.unsavedWishes = requests.filter((_, index) => isWish[index]);
+    if (!reset.aborted) unsaved.wishes = requests.filter((_, index) => isWish[index]);
   }
 
   /** What a correction of the owner's can be about. Nobody else may hear of it. */
@@ -10028,6 +10043,7 @@ export class OpenAiLiveGateway {
     for (const answer of answers)
       if (answer.id !== undefined) call.unheard.follow(answer, -Infinity);
     call.looks = left.looks;
+    call.unsaved = left.unsaved;
     this.passHeld(left, call);
     this.flushWatch(call);
     this.scheduleIdleNudge(call);
@@ -12735,6 +12751,7 @@ export class OpenAiLiveGateway {
       looks: this.looksLeft(call),
       replies: [],
       held: call.held,
+      unsaved: call.unsaved,
     });
     this.clearPrivateExit(call);
     this.closedObserver?.(voiceSessionId, call.providerSessionId, code);
