@@ -13,6 +13,9 @@ import {
 import {
   createPromiseJudge,
   createWishJudge,
+  settleStop,
+  type Job,
+  type JobsVerdict,
   type TurnAnswer,
   type TurnIntent,
   type TurnIntentRequest,
@@ -1930,4 +1933,223 @@ test("the judge of a rule is told what changed outside the conversation, and onl
   );
   expect(saved).toContain("settings: the user set the rule by hand to what it says now");
   expect(saved).toContain("It counts over everything that they said before that line");
+});
+
+const CAT: Job = { id: "cat", request: "Feed the cat", isCalls: true };
+const FERNS: Job = { id: "ferns", request: "Look up how to water the ferns" };
+type CallMoment = Partial<Omit<TurnIntentRequest, "stoppable">> & {
+  stoppable?: { jobs: Job[]; isOwnOnly?: true };
+};
+const JOBS: Record<string, CallMoment> = {
+  "nothing running": {},
+  "one job of the call": {
+    activeTask: CAT.request,
+    stoppable: { jobs: [CAT], isOwnOnly: true },
+  },
+  "two jobs": { activeTask: CAT.request, stoppable: { jobs: [CAT, FERNS] } },
+  "a job of another call": { stoppable: { jobs: [FERNS] } },
+};
+const OFFERED = { state: "offered", instruction: "Order the beans", offerId: "offer" } as const;
+/** Between them, these offer the judge every choice there is. */
+const KINDS_OF_CALL: Record<string, CallMoment> = {
+  plain: { allowHangup: true, analysis: "available", askIfAsked: true },
+  briefed: { ownerBriefingCovers: ["episodes", "calendar", "reminders"], askIfAsked: true },
+  "an offer to try later": { waitingTask: OFFERED },
+  "a held request": {
+    waitingTask: { state: "queued", instruction: "Order the beans", taskId: "beans" },
+  },
+  "a screen to look at": { allowVisual: true, askIfAsked: true },
+  "a camera and an offered screen": { allowVisual: true, cameraOn: true, screenOffered: true },
+  "the Mac": { desktopMode: "on", allowVisual: true, allowHangup: true, desktopPhrases: true },
+  "the Mac, only looking": { desktopMode: "read", allowVisual: true },
+  "the Mac, only looking, beside work": {
+    desktopMode: "read",
+    allowVisual: true,
+    activeTask: "Order the beans",
+  },
+  "the Mac at work": {
+    desktopMode: "on",
+    allowVisual: true,
+    desktopActive: true,
+    desktopHeld: true,
+    desktopReference: true,
+  },
+  "the Mac just done": {
+    desktopMode: "on",
+    allowVisual: true,
+    desktopReference: true,
+    desktopFileVerified: true,
+  },
+};
+type Fails = "intent" | "changes_kept" | "stops";
+/** What a turn comes to, and all that the host is told of it, if these requests fail. */
+const cameTo = async (
+  choice: string,
+  { stoppable, ...request }: CallMoment,
+  failing: readonly Fails[],
+  beside: Record<string, string> = {},
+) => {
+  const answers: Record<string, string> = {
+    intent: choice,
+    stops: "job",
+    needs_screen: choice === "visual" || choice.startsWith("desktop") ? "yes" : "no",
+    ...beside,
+  };
+  const told: unknown[][] = [];
+  const choicesGiven = new Set<string>();
+  let about: JobsVerdict | undefined;
+  const intent = await createDecisionsClassifier({
+    apiKey: "dummy-key",
+    fetch: (async (_: string, { body }: RequestInit) => {
+      const { questions } = JSON.parse(String(body)) as {
+        questions: { name: string; choices: { value: string }[] }[];
+      };
+      if (questions.some(({ name }) => failing.some((failed) => failed === name)))
+        return Response.json({}, { status: 503 });
+      return Response.json({
+        answers: questions.map(({ name, choices }) => {
+          if (name === "intent") for (const { value } of choices) choicesGiven.add(value);
+          return {
+            choice:
+              answers[name] ?? choices.find(({ value }) => value === "no")?.value ?? "nothing",
+            confidence: 0.9,
+            probabilities: name === "stops" ? [{ value: "job", probability: 0.9 }] : [],
+          };
+        }),
+      });
+    }) as unknown as typeof fetch,
+  })({
+    dialogue: [{ role: "user", text: "Actually, drop that about the Heron." }],
+    kept: ["When ordering coffee, order the Heron."],
+    ...request,
+    ...(stoppable && {
+      stoppable: {
+        ...stoppable,
+        onVerdict: (verdict) => void told.push(["jobs", (about = verdict)]),
+      },
+    }),
+    onAnswer: () => void told.push(["answer"]),
+    onLasting: () => void told.push(["lasting"]),
+    onKnownPlans: () => !!told.push(["plans"]),
+    onOfferedScreen: (which) => void told.push(["screen", which]),
+    onLookupMode: (mode) => void told.push(["lookup", mode]),
+    onDesktopPhrase: (phrase) => void told.push(["phrase", phrase]),
+    onSendsMessage: () => void told.push(["sends"]),
+    onAsksNoState: () => void told.push(["no state"]),
+  });
+  const isWorking = request.activeTask !== undefined;
+  const work: TurnIntent = isWorking ? "steer" : "delegate";
+  const settled = stoppable
+    ? settleStop(intent, about, {
+        isWorking,
+        isOffered: request.waitingTask?.state === "offered",
+        isForMac: false,
+        isOwnOnly: stoppable.isOwnOnly === true,
+      })
+    : { intent };
+  const stops = "stops" in settled ? settled.stops : undefined;
+  return { intent, told, settled, stops, choicesGiven, work };
+};
+
+describe("if only what is saved cannot be judged", () => {
+  /** What goes on, and as what. "work" is new work, or more for the work that is running. */
+  const GOES_ON: Record<string, TurnIntent | "work"> = {
+    delegate: "work",
+    steer: "steer",
+    other_work: "work",
+    episode_detail: "work",
+    standing_instructions: "work",
+    visual: "visual",
+    desktop: "desktop",
+    desktop_followup: "desktop_followup",
+    desktop_correction: "desktop_correction",
+    resume: "resume",
+    queue: "queue",
+  };
+  const cases = Object.entries(KINDS_OF_CALL).flatMap(([kind, request]) =>
+    Object.entries(JOBS)
+      // An offer or a held request is there only while the call has no work of its own.
+      .filter(([, jobs]) => !(request.waitingTask && "activeTask" in jobs))
+      .map(([running, jobs]) => [kind, running, { ...request, ...jobs }] as const),
+  );
+  const seen = new Set<string>();
+
+  test.each(cases)("each choice, %s, %s", async (_, __, request) => {
+    const { choicesGiven } = await cameTo("none", request, []);
+    for (const choice of choicesGiven) {
+      seen.add(choice);
+      const now = await cameTo(choice, request, ["changes_kept"]);
+      const before = await cameTo(choice, request, ["intent"]);
+      const goesOnAs = GOES_ON[choice];
+      // Nothing stops without her being asked, whatever it was taken for.
+      expect<string[]>([choice, now.settled.intent]).not.toEqual([choice, "cancel"]);
+      expect([undefined, "nothing", "unclear"] as unknown[]).toContain(now.stops);
+
+      if (goesOnAs)
+        expect<string[]>([choice, now.intent]).toEqual([
+          choice,
+          goesOnAs === "work" ? now.work : goesOnAs,
+        ]);
+      else {
+        expect<string[]>([choice, now.intent]).toEqual([choice, "unsure"]);
+        if (choice === "cancel" && request.stoppable) {
+          // More than before: she asks what is to stop.
+          expect(now.settled).toEqual({ intent: now.work, stops: "unclear" });
+          const unjudged = await cameTo(choice, request, ["changes_kept", "stops"]);
+          expect(unjudged.settled).toEqual({ intent: now.work, stops: "unclear" });
+        } else
+          expect([choice, now.told, now.settled]).toEqual([choice, before.told, before.settled]);
+      }
+    }
+  });
+
+  test("covers every choice", () => {
+    // `unsure` and the like are choices too, and stay open.
+    for (const choice of [...Object.keys(GOES_ON), "cancel", "hangup", "analysis", "status"])
+      expect([...seen]).toContain(choice);
+    for (const choice of ["ambient", "acknowledge", "desktop_comment", "desktop_incomplete"])
+      expect([...seen]).toContain(choice);
+  });
+
+  test.each([
+    ["work that today's plans would settle", "briefed", "delegate", { settled_by: "todays_plans" }],
+    ["talk that today's plans would settle", "briefed", "none", { settled_by: "todays_plans" }],
+    ["a look that needs none", "a screen to look at", "visual", { needs_screen: "no" }],
+    ["talk that may need a look", "a screen to look at", "none", { needs_screen: "yes" }],
+    ["something on the Mac that needs no look", "the Mac", "desktop", { needs_screen: "no" }],
+    [
+      "a reminder called off that may be about one of two things on show",
+      "a camera and an offered screen",
+      "none",
+      { shown: "unclear", called_off: "reminder" },
+    ],
+    [
+      "a reminder called off that may need a look",
+      "a screen to look at",
+      "none",
+      { needs_screen: "yes", called_off: "reminder" },
+    ],
+    [
+      "a look at one of two things on show",
+      "a camera and an offered screen",
+      "visual",
+      { shown: "unclear" },
+    ],
+  ])("%s is left open", async (_, kind, choice, beside) => {
+    const request = KINDS_OF_CALL[kind]!;
+    const now = await cameTo(choice, request, ["changes_kept"], beside);
+    expect(now).toMatchObject({ intent: "unsure", told: [] });
+  });
+
+  test("a yes to what she offered goes on", async () => {
+    const request = {
+      ...KINDS_OF_CALL.plain,
+      dialogue: [
+        { role: "assistant" as const, text: "Shall I order a bag?" },
+        { role: "user" as const, text: "One bag, please." },
+      ],
+    };
+    const now = await cameTo("none", request, ["changes_kept"], { reply: "goes_ahead" });
+    expect(now.intent).toBe("delegate");
+  });
 });

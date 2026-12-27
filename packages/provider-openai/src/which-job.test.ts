@@ -622,6 +622,23 @@ describe("a rule or a reminder that is changed", () => {
     },
   );
 
+  test.each([
+    ["the job can be judged", false],
+    ["neither can the job", true],
+  ])(
+    "does not stop the only job unasked if nobody can tell that it is one, and %s",
+    async (_, isDown) => {
+      const c = await call([{ ...FERNS, takesWordsOf: "provider" }], options);
+      c.failsOnAsked("changes_kept");
+      c.failsOnJobs(isDown);
+      const words = "Actually, drop the rule about Nora.";
+      await c.hears(words, { intent: ["cancel"], stops: ["job_1"] }, "item");
+      expect(c.stopped()).toEqual([]);
+      expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: words }]);
+      expect(c.given().join()).toContain(stopUnclear);
+    },
+  );
+
   test("what it starts is no answer to her question which one is to stop", async () => {
     const open = [CAT, HELPER];
     const words = "Stop it, and from now on ask for Tom.";

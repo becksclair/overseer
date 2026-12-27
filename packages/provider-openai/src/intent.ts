@@ -871,8 +871,32 @@ const LOOKED_INTO = new Set([
 /** While nobody knows whether the words change something that is saved, she asks before a job stops. */
 const askFirst = () => ({ which: "unclear" as const, isCorrection: true });
 
-/** What leads to no work by itself. */
-const TALK = new Set(["none", "offer", "hangup", "ambient", "acknowledge", "visual"]);
+const UNCLEAR_STOP: JobsVerdict = {
+  chance: 1,
+  which: "unclear",
+  asksMore: false,
+  isCorrection: true,
+  isAboutTalk: false,
+};
+
+/**
+ * What goes on though nobody knows whether the turn changes something that is saved, as does a look at
+ * the screen and a yes to what she offered. All else is left open: nobody can tell that it is only talk.
+ */
+const CLEAR_REQUESTS = new Set([
+  "delegate",
+  "steer",
+  "other_work",
+  "episode_detail",
+  "standing_instructions",
+  "desktop",
+  "desktop_followup",
+  "desktop_correction",
+  "resume",
+  "queue",
+]);
+const isGoAhead = (reply: TurnAnswer | undefined) =>
+  reply?.choice === "goes_ahead" && reply.confidence >= GOES_AHEAD_MIN_CONFIDENCE;
 
 /**
  * The words wait for the judge, and there is no second try. Of 4,901 recorded turns, 20 had no answer
@@ -1721,6 +1745,15 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         : heard),
     ];
     const judgedKept = kept && judgeKept(turnOptions, told, saved, signal);
+    /** Settles nothing, so that she can still hand the words over, and asks before a job stops. */
+    const leaveOpen = async (soundsLikeStop = false): Promise<TurnIntent> => {
+      // After a Reset nothing is left to tell anybody.
+      if (signal?.aborted) return "unsure";
+      const aboutJobs = await (judgedJobs ?? (soundsLikeStop ? judgeJobs() : undefined));
+      if (soundsLikeStop && !aboutJobs?.[0]) giveVerdict(UNCLEAR_STOP);
+      else if (aboutJobs) tellVerdict(aboutJobs, askFirst);
+      return "unsure";
+    };
     try {
       const [answer, ...additional] = await decideWithConfidence(
         turnOptions,
@@ -1803,6 +1836,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       const shown = askShown ? additional.pop() : undefined;
       const operatesScreen = askScreen && desktopMode ? additional.pop() : undefined;
       const needsScreen = askScreen ? additional.pop() : undefined;
+      const sends = onSendsMessage && additional.pop();
+      const settledBy = hasBriefedCalendar ? additional.pop() : undefined;
       const callsOffReminder =
         calledOff?.choice === "reminder" && calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE;
       const needsNoScreen =
@@ -1835,6 +1870,35 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         !(isForSomebodyElse && answer!.confidence >= lastingWish!.confidence);
       const changesKeptThings =
         isWish || correctsKept || callsOffReminder || answer?.choice === "standing_instructions";
+      // The operator cannot see a calendar that a phone shares with the call.
+      const asksOnlyPlans =
+        settledBy?.choice === "todays_plans" &&
+        (answer?.choice === "none" ||
+          answer?.choice === "delegate" ||
+          answer?.choice === "other_work");
+      const isBriefedGuess =
+        (answer?.choice === "delegate" || answer?.choice === "episode_detail") &&
+        hasBriefedActionableOverview &&
+        !desktopMode &&
+        answer.confidence < BRIEFED_DELEGATE_MIN_CONFIDENCE;
+      /** Whether the turn is clear enough to go on though nobody knows what it does to what is saved. */
+      const goesOnUnknown = async () => {
+        if (!answer) return false;
+        const { choice } = answer;
+        const isRequest = CLEAR_REQUESTS.has(choice);
+        // A look would settle these, or the open question at which screen.
+        if (shown?.choice === "unclear" && !isRequest) return false;
+        const mayBeLook = needsScreen?.choice === "yes" || shown?.choice === "phone_screen";
+        if (mayBeLook && !isRequest && choice !== "visual") return false;
+        if (changesKeptThings && !isForSomebodyElse) return true;
+        if (asksOnlyPlans || isBriefedGuess) return false;
+        if (choice === "none" || choice === "offer") return isGoAhead(await judgedReply);
+        if (choice === "visual")
+          return operatesScreen?.choice === "yes" || needsScreen?.choice !== "no";
+        return isRequest && !(choice.startsWith("desktop") && isOffScreen);
+      };
+      if (kept && !aboutKept && !(await goesOnUnknown()))
+        return await leaveOpen(answer?.choice === "cancel");
       let aboutJobs = await judgedJobs;
       // A mere correction sounds like a stop to somebody who does not know what is saved, also where
       // nobody knows whether the words are about the screen.
@@ -1853,14 +1917,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         if (isTold) aboutJobs = again;
         // As with any stop that cannot be judged, she asks. There can be one beside a correction
         // whatever that is taken for.
-        if (!aboutJobs?.[0])
-          giveVerdict({
-            chance: 1,
-            which: "unclear",
-            asksMore: false,
-            isCorrection: true,
-            isAboutTalk: false,
-          });
+        if (!aboutJobs?.[0]) giveVerdict(UNCLEAR_STOP);
         else if (aboutJobs)
           tellVerdict(aboutJobs, (verdict) => ({
             isCorrection: true,
@@ -1882,10 +1939,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           answersTo.choice as AnswersTo,
           answersTo.confidence >= ANSWERS_TO_MIN_CONFIDENCE,
         );
-      const sends = onSendsMessage && additional.pop();
       if (sends?.choice === "yes" && sends.confidence >= SENDS_MESSAGE_MIN_CONFIDENCE)
         onSendsMessage?.();
-      const settledBy = hasBriefedCalendar ? additional.pop() : undefined;
       const instant = desktopMode === "on" && desktopPhrases ? additional.shift() : undefined;
       const lookup = additional[0];
       if (
@@ -1899,8 +1954,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       // Only what was taken for no work waits for the second look.
       const reply =
         answer?.choice === "none" || answer?.choice === "offer" ? await judgedReply : undefined;
-      const goesAhead =
-        reply?.choice === "goes_ahead" && reply.confidence >= GOES_AHEAD_MIN_CONFIDENCE;
       onAnswer?.(
         answer && {
           ...answer,
@@ -1953,8 +2006,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       if (isWish || (correctsKept && !isForSomebodyElse)) onLasting?.();
       if (isWish || (changesKeptThings && !isForSomebodyElse))
         return activeTask ? "steer" : "delegate";
-      // Nobody knows whether there is a wish in what sounds like talk, so she can still hand it over.
-      if (kept && !aboutKept && !goesAhead && TALK.has(answer.choice)) return "unsure";
       if (answer.choice === "visual") return "none";
       // Only a choice offered for this turn can reach here. The selected intent
       // routes the words. It cannot grant access, unlock a held task by itself,
@@ -1976,15 +2027,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             ? "other_work"
             : "delegate"
           : answer.choice;
-      // The operator cannot see a calendar that a phone shares with the call.
-      if (
-        settledBy?.choice === "todays_plans" &&
-        (answer.choice === "none" ||
-          answer.choice === "delegate" ||
-          answer.choice === "other_work") &&
-        (onKnownPlans?.() ?? true)
-      )
-        return "none";
+      if (asksOnlyPlans && (onKnownPlans?.() ?? true)) return "none";
       if (choice === "other_work") {
         // Never downgrade `other_work` to `"unsure"` under `desktopMode`, because
         // `routeScreenIntent` intercepts `"unsure"` as a Mac desktop ambiguity.
@@ -1992,7 +2035,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       }
       if (choice === "delegate" && hasBriefedActionableOverview && !desktopMode) {
         onThreshold?.("BRIEFED_DELEGATE_MIN_CONFIDENCE", BRIEFED_DELEGATE_MIN_CONFIDENCE);
-        if (answer.confidence < BRIEFED_DELEGATE_MIN_CONFIDENCE) return "unsure";
+        if (isBriefedGuess) return "unsure";
       }
       if (desktopMode === "read" && !ordinaryContext && answer.choice === "unsure")
         return "desktop_unclear";
@@ -2005,18 +2048,15 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         onDesktopPhrase?.(DESKTOP_PHRASES[instant.choice].phrase);
       if (reply?.choice === "goes_ahead") {
         onThreshold?.("GOES_AHEAD_MIN_CONFIDENCE", GOES_AHEAD_MIN_CONFIDENCE);
-        if (goesAhead) return activeTask ? "steer" : "delegate";
+        if (isGoAhead(reply)) return activeTask ? "steer" : "delegate";
       }
       // What sounds like a stop may only be for her to be quiet, or be said to somebody else. A
       // verdict that was given came from somebody who knows what is saved, even if it is open.
       if (choice === "cancel" && stoppable && !hasVerdict) tellVerdict(await judgeJobs());
       return choice as TurnIntent;
     } catch (error) {
-      // After a Reset nothing is left to tell anybody.
-      if (signal?.aborted) return "unsure";
-      options.onError?.(error);
-      if (judgedJobs) tellVerdict(await judgedJobs, askFirst);
-      return "unsure";
+      if (!signal?.aborted) options.onError?.(error);
+      return await leaveOpen();
     }
   };
 }
