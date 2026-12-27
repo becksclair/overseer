@@ -315,8 +315,11 @@ async function goesOnAfterStopped(isKilled: boolean, change?: string) {
     // The old daemon gets no further with it.
     const goOn = all.keepBusy();
     release();
-    await all.kill(saved);
-    all.follow([spawn("Post"), script(["messenger.post", "Open"])]);
+    // Her thread and the worker each have their own step, so that neither can take the other's.
+    await all.kill(saved, () => {
+      all.follow([spawn("Post")]);
+      all.followInWorkers([script(["messenger.post", "Open"])]);
+    });
     goOn();
   } else release();
   await until(() => !["queued", "dispatching", "active"].includes(all.jobs()[1]!.state));
