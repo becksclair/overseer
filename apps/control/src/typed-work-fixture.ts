@@ -20,6 +20,8 @@ import type { Ledger } from "./ledger.ts";
 import { installMessenger } from "./messenger-plugin-fixture.ts";
 import { addToOtherWorkTool } from "./other-work.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { clockIn } from "./owner-clock.ts";
+import { describeSaves } from "./standing-instructions.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
 import { codingTask } from "./purchase.ts";
@@ -173,6 +175,7 @@ export async function startTypedWork(
       transcripts: ledger.brainTranscripts.transcripts,
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: model.baseUrl,
+      describeSaves: (requests) => describeSaves(ledger.database, requests, clockIn("UTC")),
     });
     coordinator = new BrainSubagentCoordinator({
       brain: hasRealWorkers ? manager : brain,

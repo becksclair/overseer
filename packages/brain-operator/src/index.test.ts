@@ -14694,6 +14694,134 @@ const summarized = async () => {
 const summaryIn = ({ dialogue }: Fixture["requests"][number]) =>
   dialogue.filter((line) => line.includes("[Compacted conversation summary]"));
 
+/** The notes and the owner's prompts, as the provider got them last. */
+const notesAndPrompts = ({ requests }: Fixture) =>
+  requests.at(-1)!.dialogue.flatMap((line) => {
+    const [, note] = /^developer: .*not from the owner\. (.*)\]$/.exec(line) ?? [];
+    return note ?? (line.startsWith("user: ") ? line.slice("user: ".length) : []);
+  });
+const describeSaves = (ids: readonly string[]) =>
+  new Map(ids.filter((id) => id.startsWith("order")).map((id) => [id, `Saved by ${id}.`]));
+
+describe("what became of the rules that a prompt saved", () => {
+  const rules = { standingInstructions: () => "Use metric" };
+  const ask = async (
+    operator: OperatorContract,
+    id: string,
+    text = id,
+    context: object = rules,
+  ) => {
+    const events = await subscribe(operator);
+    await operator.dispatch(eligiblePrompt(id, { text }), context);
+    await untilTerminal(events);
+  };
+
+  /** Goes on in the thread until a further summary covers what it has. */
+  const fill = async (
+    { threads }: Awaited<ReturnType<typeof opened>>["transcripts"],
+    on: OperatorContract,
+    id: string,
+  ) => {
+    const count = () =>
+      threads.get(on.target.threadId)!.filter(({ kind }) => kind === "compaction").length;
+    const already = count();
+    for (let index = 0; count() === already && index < 10; index += 1)
+      await ask(on, `${id}-${index}`, "Filler words ".repeat(60));
+    expect(count()).toBeGreaterThan(already);
+  };
+
+  test("stands beside a summary of it, once, however often there is one and after a restart", async () => {
+    const { fixture, transcripts, operator, reopen } = await opened({
+      compaction: smallContext,
+      describeSaves,
+    });
+    fixture.answer((text) =>
+      text.includes("Conversation turns to summarize:") ? "They talked." : undefined,
+    );
+    const lines = () => notesAndPrompts(fixture).filter((text) => /Saved by|summary\]/.test(text));
+    const summary = expect.stringContaining("They talked.");
+
+    await ask(operator, "order-1");
+    expect(lines()).toEqual([]);
+    await fill(transcripts, operator, "first");
+    await ask(operator, "next");
+    expect(lines()).toEqual([summary, "Saved by order-1."]);
+    await ask(operator, "order-2");
+    const restarted = await reopen();
+    await ask(restarted, "after");
+    expect(lines().slice(0, 2)).toEqual([summary, "Saved by order-1."]);
+    await fill(transcripts, restarted, "second");
+    await ask(restarted, "later");
+    expect(lines()).toEqual([summary, "Saved by order-1. Saved by order-2."]);
+    await ask(await reopen(), "last");
+    expect(lines()).toEqual([summary, "Saved by order-1. Saved by order-2."]);
+    expect(JSON.stringify(transcripts.threads.get(operator.target.threadId))).not.toContain(
+      "Saved by",
+    );
+  });
+
+  test("comes along with a summary, through several threads and a restart", async () => {
+    let isRemoved = false;
+    const options = {
+      compaction: smallContext,
+      describeSaves: (ids: readonly string[]) => (isRemoved ? describeSaves(ids) : new Map()),
+    };
+    const before = await opened(options);
+    before.fixture.answer((text) =>
+      text.includes("Conversation turns to summarize:") ? "They talked." : undefined,
+    );
+    const lines = () => notesAndPrompts(before.fixture).filter((text) => text.includes("Saved by"));
+
+    await ask(before.operator, "order-1");
+    await fill(before.transcripts, before.operator, "first");
+    const second = await goOn(before, before.operator, options);
+    await ask(second.operator, "order-2");
+    await second.manager.close();
+    const again = await setup({
+      fixture: before.fixture,
+      transcripts: before.transcripts.store,
+      ...options,
+    });
+    const restarted = await again.manager.bind(second.operator.target);
+    await fill(before.transcripts, restarted, "second");
+    const third = await goOn(before, restarted, options);
+    const { operator } = await goOn(before, third.operator, options);
+    await ask(operator, "before");
+    expect(lines()).toEqual([]);
+    isRemoved = true;
+    await ask(operator, "after");
+    expect(lines()).toEqual(["Saved by order-1. Saved by order-2."]);
+  });
+
+  test("stands once where no answer came before the next prompt, and again after that one's", async () => {
+    const { fixture, operator } = await opened({ describeSaves });
+    fixture.pause();
+    const started = fixture.nextRequest();
+    const events = await subscribe(operator);
+    await operator.dispatch(eligiblePrompt("order-1", { text: "order-1" }), rules);
+    await started;
+    await operator.dispatch({ kind: "abort", commandId: "stop" });
+    await untilTerminal(events);
+    fixture.resume();
+    const line = "Saved by order-1.";
+    await ask(operator, "next");
+    expect(notesAndPrompts(fixture)).toEqual(["order-1", line, "next"]);
+    await ask(operator, "later");
+    expect(notesAndPrompts(fixture)).toEqual(["order-1", line, "next", line, "later"]);
+  });
+
+  test("comes along to the next thread, and only for a run that has the owner's rules", async () => {
+    const before = await opened();
+    await ask(before.operator, "order-1");
+    const { operator } = await goOn(before, before.operator, { describeSaves });
+    await ask(operator, "without", "without", {});
+    expect(notesAndPrompts(before.fixture)).toEqual(["order-1", "without"]);
+    await ask(operator, "with");
+    const line = "Saved by order-1.";
+    expect(notesAndPrompts(before.fixture)).toEqual(["order-1", line, line, "without", "with"]);
+  });
+});
+
 describe("a thread that goes on from another one", () => {
   test("knows what was said and does not do again what was done", async () => {
     const before = await opened();
