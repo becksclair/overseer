@@ -14,12 +14,7 @@ import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
 import { isWithheldFromMemory } from "./private-memory.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import {
-  MEMORY_FOUND,
-  MEMORY_RULES_REMOVED,
-  MEMORY_UNANSWERED,
-  MEMORY_UNTRACED,
-} from "./source-facts.ts";
+import { MEMORY_FOUND, MEMORY_LEFT_OUT, MEMORY_UNANSWERED } from "./source-facts.ts";
 import { STARTUP_HINDSIGHT_DOSSIER_QUERY } from "./live-context-briefing.ts";
 import {
   CARDS,
@@ -517,7 +512,7 @@ test.each([
   async (_, found) => {
     const at = await writesToNora(found, `Tell Nora, ${NORA}: One works`, "One works", "aligned");
     await at.said;
-    expect(told(at)).toContain(MEMORY_UNTRACED.request);
+    expect(told(at)).toContain(MEMORY_LEFT_OUT);
     expect(told(at)).not.toContain(SUMMARY.text);
     expect(told(at).includes(USUAL.text)).toBe(found.length > 1);
     // So the request holds nothing but the owner's own.
@@ -538,7 +533,7 @@ test.each([
     await work.mac.say("order", ORDER, [], [{ says: "Done." }]);
     const text = told(work);
     expect(text).not.toContain(REMOVED.text);
-    expect(text.includes(MEMORY_RULES_REMOVED)).toBe(found.includes(REMOVED));
+    expect(text.includes(MEMORY_LEFT_OUT)).toBe(found.includes(REMOVED));
     expect(text.includes(CHANGED.text)).toBe(found.includes(CHANGED));
   },
 );

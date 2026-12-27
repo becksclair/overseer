@@ -367,9 +367,8 @@ import {
   TYPED_ELSEWHERE,
   TYPED_TOO,
   MEMORY_FOUND,
-  MEMORY_RULES_REMOVED,
+  MEMORY_LEFT_OUT,
   MEMORY_UNANSWERED,
-  MEMORY_UNTRACED,
   NO_TOOLS,
   sourceFacts,
   toolFacts,
@@ -7385,15 +7384,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   ): LateBackground | undefined => {
     if (!isAllowed()) return;
     if (!memories) return { text: MEMORY_UNANSWERED[about], sources: [], untrusted: [] };
-    const traced = memories.filter(({ isOwn, sources = [] }) => isOwn || holdsOutsideText(sources));
-    // Told beside a new order, an old one was followed again although its mark said the rule is gone.
-    const holding = traced.filter(({ rulesRemoved }) => !rulesRemoved);
-    const leftOut = [
-      traced.length < memories.length && MEMORY_UNTRACED[about],
-      holding.length < traced.length && MEMORY_RULES_REMOVED,
-    ]
-      .filter(Boolean)
-      .join("\n");
+    const holding = memories.filter(
+      ({ isOwn, sources = [], rulesRemoved }) =>
+        // Told beside a new order, an old one was followed again although its mark said the rule is gone.
+        !rulesRemoved && (isOwn || holdsOutsideText(sources)),
+    );
+    const leftOut = holding.length < memories.length && MEMORY_LEFT_OUT;
     const told = formatHindsightMemories(holding, {
       maxItems: RECALLED_ITEMS,
       exclude: (task.toldMemories ??= new Map()),
