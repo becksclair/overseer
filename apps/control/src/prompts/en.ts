@@ -129,9 +129,13 @@ export interface ControlPrompts {
   readonly failureWithoutReason: string;
   /** Why a run of the Brain failed, for its owner to read and to hear. */
   readonly brainFailures: Readonly<Record<keyof typeof BRAIN_FAILURES, string>>;
-  /** The reasons that pass, without "shortly", for when it is known how long Claude asked for. */
-  readonly passingFailures: Readonly<Record<"claudeRateLimit" | "claudeBusy", string>>;
+  /** The reasons that pass, without "shortly", for when it is known how long they last. */
+  readonly passingFailures: Readonly<
+    Record<"claudeRateLimit" | "claudeBusy" | "chatGptUsedUp" | "chatGptBusy", string>
+  >;
   readonly tryAgainIn: (seconds: number) => string;
+  /** The same as a date and time, for a wait of hours or days. */
+  readonly usableFrom: (time: string) => string;
   /** A request stopped by itself, because it had read something that its session then took back. */
   readonly sourceWithdrawn: string;
   /** The same, when what the owner added to that request still goes on. */
@@ -696,6 +700,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     provider: "The AI service that was doing it reported an error",
     run: "A technical error stopped it",
     turns: "It took more steps than one request may take, so it was stopped before it was finished",
+    tooLong: "There was more to read than the model can take at once, so this was not finished",
     noReply: "It finished without an answer",
     interrupted: "It was interrupted before there was an answer",
     claudeNoKey: "Claude could not be used, because there is no working Anthropic key",
@@ -708,13 +713,21 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     claudeRejected:
       "Anthropic refused the request. A spend limit or a lack of credit can be the reason",
     claudeDeclined: "Claude declined to answer",
+    chatGptUsedUp: "The ChatGPT plan is used up, so this was not finished",
+    chatGptNotIncluded:
+      "The ChatGPT plan does not include this kind of use, so this was not finished",
+    chatGptBusy:
+      "ChatGPT turned the request down for now, so this was not finished. You can ask again shortly",
   },
   passingFailures: {
     claudeRateLimit: "Claude's rate limit was reached",
     claudeBusy: "Claude is overloaded",
+    chatGptUsedUp: "The ChatGPT plan is used up, so this was not finished",
+    chatGptBusy: "ChatGPT turned the request down for now, so this was not finished",
   },
   tryAgainIn: (seconds) =>
     `Worth asking again in ${seconds < 120 ? `${seconds} s` : `about ${Math.ceil(seconds / 60)} minutes`}`,
+  usableFrom: (time) => `It can be used again from ${time}`,
   visualUnavailable: "Visual inspection is unavailable right now.",
   visualNoScreenText: "I couldn't read any text from that screen.",
   visualDesktopRequired:

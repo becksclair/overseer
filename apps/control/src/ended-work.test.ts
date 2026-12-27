@@ -151,6 +151,24 @@ test("a reason that passes is told without the wait, which is stale by the time 
   expect(since(episode, "es-ES")[0]!.end).toBe(`fallida: ${passingFailures.claudeBusy}`);
 });
 
+test("two reasons for one failure are both told, without the time that follows them", () => {
+  accept("tides", "Read the tides");
+  const { episode } = recap([], ["tides"]);
+  minutes(5);
+  const { brainFailures, passingFailures, usableFrom } = controlPrompts();
+  const both = `${brainFailures.claudeNoKey}. ${passingFailures.chatGptUsedUp}`;
+  append(ledger, MAC, {
+    type: "TaskFailed",
+    payload: {
+      code: "operator_failed",
+      message: `${both}. ${usableFrom("Sunday, January 3, 9 in the morning")}`,
+      retryable: false,
+    },
+    taskId: "tides",
+  });
+  expect(since(episode)[0]!.end).toBe(`failed: ${both}`);
+});
+
 test("a task that is kept out later gives no title, only how it ended", () => {
   accept("kayak", "Book the kayak");
   const { episode } = recap([], ["title:kayak"]);

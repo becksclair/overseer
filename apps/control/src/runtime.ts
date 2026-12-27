@@ -322,7 +322,8 @@ import {
 import type { ContinueRecords } from "./continued-thread.ts";
 import { goesOnStill, LANES, otherLane, threadKey, type ThreadOf } from "./operator-lanes.ts";
 import { brainThreadId, parseThreadId } from "./brain-transcript-store.ts";
-import { BRAIN_FAILURES, isForegroundSelection, LATER_WORDS_MARK } from "@overseer/brain-operator";
+import { isForegroundSelection, LATER_WORDS_MARK } from "@overseer/brain-operator";
+import { isBrainFailure, spokenFailureReason } from "./brain-failure.ts";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
@@ -1801,31 +1802,6 @@ function promptAction(
   };
 }
 
-const isBrainFailure = (message: string) =>
-  Object.values(BRAIN_FAILURES).some((failure) => failure === message);
-
-/**
- * Why the work failed, in words that can be said aloud: the provider's own reason when the
- * operator reported one ("Claude API is overloaded"), otherwise a plain description.
- */
-function spokenFailureReason(
-  message: string,
-  locale?: VoiceLocale,
-  tryAgainInSeconds?: number,
-): string {
-  const prompts = controlPrompts(locale);
-  for (const [cause, text] of Object.entries(BRAIN_FAILURES)) {
-    if (message !== text) continue;
-    const passing = (prompts.passingFailures as Partial<Record<string, string>>)[cause];
-    return passing && tryAgainInSeconds !== undefined
-      ? `${passing}. ${prompts.tryAgainIn(tryAgainInSeconds)}`
-      : prompts.brainFailures[cause as keyof typeof BRAIN_FAILURES];
-  }
-  if (message === "The operator finished without a reply") return prompts.brainFailures.noReply;
-  if (/^T3 run \w+$/u.test(message) || !message.trim()) return prompts.failureWithoutReason;
-  return message.trim().slice(0, 300);
-}
-
 /** T3 Code is down, or will not accept Overseer's credential right now. Nothing was sent. */
 function operatorUnreachable(error: unknown): boolean {
   return operatorUnavailableReason(error) !== undefined;
@@ -2487,6 +2463,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const btwConfig = options.btwMode;
   const btwCoordinator = btwConfig
     ? new BtwCoordinator(btwConfig.brain, {
+        timeZone: () => options.ownerClock?.timeZone,
         model: btwConfig.model,
         ...(btwConfig.timeoutMs !== undefined ? { timeoutMs: btwConfig.timeoutMs } : {}),
       })
@@ -7629,7 +7606,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               // A provider that names its reason, such as a missing key, has it told.
               message:
                 result.kind === "rejected" && isBrainFailure(result.reason)
-                  ? spokenFailureReason(result.reason, sessionLocale(claimed.sessionId))
+                  ? spokenFailureReason(
+                      { message: result.reason },
+                      { locale: sessionLocale(claimed.sessionId) },
+                    )
                   : "The operator is unavailable, so the task was not sent",
               retryable: true,
             }
@@ -12934,8 +12914,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           return;
         }
         const locale = sessionLocale(task.sessionId);
-        const reason = spokenFailureReason(event.message, locale, event.tryAgainInSeconds);
-        const isFinal = task.retried || !canPromptAgain(task);
+        const reason = spokenFailureReason(event, {
+          locale,
+          timeZone: options.ownerClock?.timeZone,
+        });
+        const isFinal = task.retried || event.isFinal || !canPromptAgain(task);
         // What had come in by then is told with it, once every reply has been judged.
         if (isFinal && task.pendingReplyChecks) {
           task.finishing = true;
@@ -12946,7 +12929,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             .catch((error) => options.onError?.(error));
           return;
         }
-        // One quiet second attempt; a second failure is final.
+        // One quiet second attempt, unless it would only end in the same way. A second failure is final.
         if (isFinal) failTask(task, base, reason);
         else {
           task.retried = true;
@@ -16674,6 +16657,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           logicalCallId: callIdForUsage(connection),
           model: cfg.model,
           locale: sessionLocale(sessionId),
+          timeZone: options.ownerClock?.timeZone,
           turnLedger,
           contextLedger,
           onPinsChanged: () => {

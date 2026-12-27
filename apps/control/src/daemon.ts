@@ -941,6 +941,7 @@ async function startDaemon(
     brainChoices: () => operators.brainChoices(),
     unavailable,
     ...(brain.speed && { brainSpeed: brain.speed }),
+    timeZone: () => ownerClock.timeZone,
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
     ownerCardNews: (voiceSessionId, generation) => voice?.ownerCardNews(voiceSessionId, generation),
     readUpload: async (voiceSessionId, id) => voice?.readUpload(voiceSessionId, id),

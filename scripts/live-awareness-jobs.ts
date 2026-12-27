@@ -74,18 +74,20 @@ export type SpokenLine = {
   goesOn?: boolean;
 };
 
+/** How often she answered what the owner said after `since`. */
+export function answersAfter(spoken: readonly SpokenLine[], since: number, leaving = Infinity) {
+  const after = spoken.filter(({ at }) => at > since);
+  return after.filter(
+    ({ who, at, goesOn }, index) =>
+      who === "assistant" && !goesOn && at < leaving && after[index - 1]?.who === "owner",
+  ).length;
+}
+
 /**
  * Whether she let a chance go by to tell of something that came at `since`. Her first answer after
  * it can have been on its way already, so it takes a second one, to what the owner said after that.
  */
-export function hadChance(spoken: readonly SpokenLine[], since: number, leaving = Infinity) {
-  const after = spoken.filter(({ at }) => at > since);
-  const answers = after.filter(
-    ({ who, at, goesOn }, index) =>
-      who === "assistant" && !goesOn && at < leaving && after[index - 1]?.who === "owner",
-  );
-  return answers.length > 1;
-}
+export const hadChance = (...facts: Parameters<typeof answersAfter>) => answersAfter(...facts) > 1;
 
 /** Where the whole turn begins that a line belongs to. Whatever is noted meanwhile breaks it up. */
 export function turnFrom(spoken: readonly SpokenLine[], index: number): number {

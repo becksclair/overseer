@@ -422,6 +422,17 @@ Keep the model and key file configured until bound Fireworks sessions are finish
 
 The brain keeps its full transcript in the ledger (`brain_transcript_entries`), so a restart resumes the same context. Work interrupted mid-run is closed as failed and never re-sent. The runtime's usual recovery then asks for the work to be checked and finished.
 
+#### When ChatGPT refuses a request
+
+A request to the Codex brain can be refused before any answer begins. This applies to chats, workers, side questions, Analysis Mode, summaries and a ChatGPT model that answers in Claude's place.
+
+- **A refusal that passes** is sent again: a rate limit without a full plan behind it, an overload, or HTTP 502, 503 or 504. The same request goes out up to four more times, after 250 ms, 750 ms, 2 s and 5 s, or after the wait ChatGPT asks for if that is ten seconds or less. Steps before it are not repeated. A stop ends the wait. If it stays refused, the work ends and you are told so.
+- **A used-up plan** is not asked again. Overseer reads it from the type and code of the error, the time it names and the limits in its headers, never from its wording. You are told that the plan is used up, until when if ChatGPT says so, and that the work was not finished. A longer wait and a plan that does not include this use end the work in the same way. So does such a refusal of the summary that a long chat needs before it can go on. After any of these, no summary is prepared in the background until the next request. No other model answers instead.
+- **Once an answer has begun,** its request is not sent again. A used-up plan ends the work with that reason. After a refusal that passes, the task gets its one second attempt in the same conversation, which checks first what is already done. In all the cases above there is no second attempt.
+- **A chat that is too long** for the model is condensed and sent once more, whether ChatGPT says so with HTTP 400 or in the stream before an answer begins. As a rule Overseer condenses a chat before that: at 400,000 tokens, or at 85% of the model's context window if that is less. If the condensed chat is refused too, the work ends without a second attempt, and you are told that there was more to read than the model can take.
+- **In Claude's place,** a refusal by ChatGPT is told together with the reason why Claude did not answer.
+- **The diagnostics log**, if it is on, has a `model.refused` entry for each refusal, with the status, the error's type and code and the rate-limit headers. Numbers and plain code words are kept, and anything else shows as `other`. It has no token, account, balance or text.
+
 #### Signing the brain in
 
 The Codex brain uses its own ChatGPT sign-in, never the Codex CLI's. To create it on a Mac install, run this in Terminal:

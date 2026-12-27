@@ -331,6 +331,7 @@ test("the click that an approval was for is still known after a restart, and tha
     isOwnTool: true,
     purchase: {
       shop: "Paper & Twine",
+      items: "2 × Blue notebook, A5",
       price: "EUR 23.40",
       isChanged: false,
     },

@@ -552,6 +552,13 @@ export class WorkerResultStore {
     );
   }
 
+  /** Whether the result that a turn filed settles its job. */
+  isAnswered(seq: number): boolean {
+    return !!this.#db()
+      .query("SELECT 1 FROM brain_worker_runs WHERE seq = ? AND state = 'answered'")
+      .get(seq);
+  }
+
   /** Ends a turn. A result it already filed stands, whatever happened afterwards. */
   settle(seq: number, state: "unfiled" | "failed" | "cancelled", error?: string): boolean {
     const { changes } = this.#db().run(
