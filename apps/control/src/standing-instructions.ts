@@ -8,6 +8,7 @@ import {
 } from "@overseer/protocol";
 import { z } from "zod";
 import { inOneTransaction } from "./leg-reads.ts";
+import type { Clock } from "./owner-clock.ts";
 
 /** A change that the owner made to a rule in Settings. Not what the rule said. */
 export type ChangeByHand = {
@@ -68,13 +69,19 @@ export type SaveOutdated = {
   words: Word[];
 };
 
+/** The same for any rule. */
+type Save = Omit<SaveOutdated, "became"> & { became: SaveOutdated["became"] | "unchanged" };
+
 /**
  * Those of which all words are shown. Nobody knows which of several parts asked for the rule, so with
  * one missing the rest could tell of something that is kept out. A rule that was saved and then
  * changed from the same words was saved once.
  */
-export function savesOutdated(db: Database, isShown: (word: Word) => boolean): SaveOutdated[] {
-  type Row = Omit<SaveOutdated, "words"> & { sessionId: string; sequence: number | null };
+export const savesOutdated = (db: Database, isShown: (word: Word) => boolean): SaveOutdated[] =>
+  savesFrom(db, isShown).filter((save): save is SaveOutdated => save.became !== "unchanged");
+
+function savesFrom(db: Database, isShown: (word: Word) => boolean): Save[] {
+  type Row = Omit<Save, "words"> & { sessionId: string; sequence: number | null };
   const rows = db
     .query<Row, []>(`
       SELECT words.rule_id AS ruleId, words.at AS savedAt,
@@ -98,7 +105,7 @@ export function savesOutdated(db: Database, isShown: (word: Word) => boolean): S
     const request = `${row.ruleId} ${row.savedAt}`;
     requests.set(request, [...(requests.get(request) ?? []), row]);
   }
-  const saves: SaveOutdated[] = [];
+  const saves: Save[] = [];
   for (const parts of requests.values()) {
     const { ruleId, savedAt, became, at } = parts[0]!;
     const words = parts.flatMap(({ sessionId, sequence }) =>
@@ -117,7 +124,77 @@ export function savesOutdated(db: Database, isShown: (word: Word) => boolean): S
     }
   }
   // The last change of a rule left it as it is now.
-  return saves.filter(({ became, savedAt, at }) => became === "removed" || savedAt !== at);
+  for (const save of saves)
+    if (save.became === "changed" && save.savedAt === save.at) save.became = "unchanged";
+  return saves;
+}
+
+/**
+ * What became of the rules that were saved from the words of these requests, by request, wherever one
+ * of them was removed or changed since. For the thread that has those words in its own history, where
+ * nobody reads them from the ledger. It has no text of a removed rule. A request has no line if it is
+ * not certain what became of each of its rules, or if words that are not here had a part in one.
+ */
+export function describeSaves(
+  db: Database,
+  requests: readonly string[],
+  clock: Pick<Clock, "span">,
+): ReadonlyMap<string, string> {
+  const words = db
+    .query<Word & { ruleId: string; request: string }, [string]>(`
+      SELECT words.rule_id AS ruleId, event.session_id AS sessionId, event.sequence,
+        event.command_id AS request
+      FROM standing_instruction_words words JOIN session_events event USING (event_id)
+      WHERE event.command_id IN (SELECT value FROM json_each(?))
+    `)
+    .all(JSON.stringify(requests));
+  if (!words.length) return new Map();
+  const requestOf = (word: Word) =>
+    words.find((one) => one.sessionId === word.sessionId && one.sequence === word.sequence)
+      ?.request;
+  const all = savesFrom(db, (word) => requestOf(word) !== undefined).map((save) =>
+    Object.assign(save, { from: save.words.map((word) => requests.indexOf(requestOf(word)!)) }),
+  );
+  const texts = new Map(
+    db
+      .query<{ id: string; text: string }, []>("SELECT id, text FROM standing_instructions")
+      .all()
+      .map(({ id, text }) => [id, text]),
+  );
+  const lines = new Map<string, string>();
+  for (const [place, request] of requests.entries()) {
+    const known = new Set(
+      all.filter(({ from }) => from.includes(place)).map(({ ruleId }) => ruleId),
+    );
+    if (words.some((word) => word.request === request && !known.has(word.ruleId))) continue;
+    // Of several requests that a rule came from, the last one says it.
+    const saves = all.filter(({ from }) => Math.max(...from) === place);
+    const since = (became: "removed" | "changed", one: string, many: string) => {
+      const those = saves.filter((save) => save.became === became);
+      const { length } = those;
+      if (!length) return "";
+      const who = length < saves.length ? `${length} of them` : length === 1 ? "It" : "All of them";
+      const at = clock.span(those.map((save) => save.at));
+      return ` ${who} ${length === 1 ? one : many} later: ${at}.`;
+    };
+    const removed = since(
+      "removed",
+      "no longer holds, as it was removed",
+      "no longer hold, as they were removed",
+    );
+    const changed = since("changed", "was changed", "were changed");
+    if (!removed && !changed) continue;
+    const held = saves
+      .flatMap(({ ruleId }) => (texts.has(ruleId) ? `“${texts.get(ruleId)}”` : []))
+      .join("; ");
+    const saved =
+      saves.length === 1 ? "1 standing rule was" : `${saves.length} standing rules were`;
+    lines.set(
+      request,
+      `${saved} saved from what was said here.${removed}${changed} ${held ? `Still in force from it${changed && ", as it stands now"}: ${held}` : "None is still in force from it."}`,
+    );
+  }
+  return lines;
 }
 
 export class StandingInstructionStore {

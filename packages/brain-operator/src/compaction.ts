@@ -37,6 +37,11 @@ export type CompactionRecordPayload = {
   model?: string;
   /** Where the host finds what it told in the messages that the summary covers. */
   told?: string;
+  /**
+   * In a thread that goes on from another one: the commands of the prompts that the summary covers,
+   * as their messages did not come along.
+   */
+  prompts?: readonly string[];
 };
 
 export const DEFAULT_COMPACTION_CONFIG: Readonly<CompactionThresholds> = {

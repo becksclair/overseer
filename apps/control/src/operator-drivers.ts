@@ -429,6 +429,8 @@ export function brainFromEnvironment(
   /** The options saved in Settings, read again for each use. */
   savedOptions?: () => OperatorSettings["options"],
   ownerClock?: OwnerClock,
+  /** What became of the rules that were saved from these requests. */
+  describeSaves?: BrainOperatorOptions["describeSaves"],
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const anthropicKeyFile = anthropicBrainKeyFromEnvironment(environment);
@@ -445,6 +447,7 @@ export function brainFromEnvironment(
     }),
     systemPrompt: BRAIN_SYSTEM_PROMPT,
     ...(ownerClock && { localClock: () => ownerClock.describe() }),
+    ...(describeSaves && { describeSaves }),
     ...(foregroundPointerIndex && { foregroundPointerIndex }),
     describeTold: (told) => describeSaid(told, ownerClock?.timeZone),
     ...(sessionPersona && {
