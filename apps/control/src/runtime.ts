@@ -712,6 +712,8 @@ const eventsOf = (replies: readonly Reply[]) =>
   replies.flatMap((reply) => replyEvents.get(reply) ?? []);
 /** When the operator wrote it. */
 const repliedAt = new WeakMap<Reply, number>();
+/** The last prompt that a reply can answer, where the operator said so. */
+const answersUntil = new WeakMap<Reply, string>();
 /** When the oldest of these was written: what has changed since, a text with all of them may lack. */
 const oldestOf = (replies: readonly Reply[], atLatest: number) =>
   Math.min(atLatest, ...replies.flatMap((reply) => repliedAt.get(reply) ?? []));
@@ -789,9 +791,11 @@ function narrationAsResult(task: ActiveTask) {
 /** How long one background check may take before it is aborted. */
 const QUIET_PREP_TIMEOUT_MS = 120_000;
 
+const inOneLine = (text: string) => text.replace(/\s+/gu, " ").trim();
+
 /** Stable fingerprint for deduplicating identical or stale context-prep inputs. */
 const quietContextKey = (conversation: string): string =>
-  createHash("sha256").update(conversation.replace(/\s+/gu, " ").trim()).digest("hex");
+  createHash("sha256").update(inOneLine(conversation)).digest("hex");
 
 type CallIdentity = Pick<FunctionCall, "voiceSessionId" | "providerSessionId">;
 
@@ -12336,13 +12340,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               ),
             }
           : output;
+      const newest = output.status === "partial" ? replies.at(-1) : undefined;
+      const open = newest ? addedSince(task, newest) : [];
+      const added = open.map(({ instruction }) => inOneLine(instruction));
       const kept = await options.openAiRealtime.sendFunctionOutput({
         ...recipient,
         providerCallId: delegation.providerCallId,
-        ...withNotesToHer(task.sessionId, spoken, repliesOf(task)),
+        ...withNotesToHer(
+          task.sessionId,
+          { ...spoken, ...(added.length > 0 && { added }) },
+          repliesOf(task),
+        ),
         createResponse: false,
         sources: recordedSources(ledger.database, task.sessionId, task.taskId),
-        request: requestOf(task.commandId),
+        request: requestOf(task.commandId, open),
         isPending,
         ...(output.status === "partial" && {
           beforeTold: () => noteWhatIsKept(recipient, task.taskId),
@@ -12674,7 +12685,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
         if (isCurrent) (task.narration ??= []).push(text);
         // Its note still goes to the voice, with whatever it is told next.
-        if (forVoice && isCurrent) (task.replies ??= []).push({ text: "", forVoice });
+        if (forVoice && isCurrent) {
+          const rest: Reply = { text: "", forVoice };
+          const until = answersUntil.get(reply);
+          if (until !== undefined) answersUntil.set(rest, until);
+          (task.replies ??= []).push(rest);
+        }
       })
       .finally(() => {
         task.pendingReplyChecks! -= 1;
@@ -12855,6 +12871,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (!isDone || reply.forVoice) {
           replyEvents.set(reply, base.eventId);
           repliedAt.set(reply, Date.now());
+          if (event.lastPromptId !== undefined) answersUntil.set(reply, event.lastPromptId);
           takeReply(task, reply);
           append(task, {
             ...base,
@@ -13003,19 +13020,39 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return ledger.delegationSteers(delegation.delegationId);
   };
 
+  /** What the owner added that a reply came too early to answer. */
+  const addedSince = (task: ActiveTask, reply: Reply) => {
+    const until = answersUntil.get(reply);
+    // Nobody knows which of them were lost, and those are not with the work.
+    if (until === undefined || task.hasLostAddition) return [];
+    const additions = additionsTo(task);
+    const last = additions.findIndex(({ steerId }) => steerId === until);
+    const isTheirs = last >= 0 || until === task.commandId;
+    // The daemon prompted that itself, and it is in no list but the one of what was accepted. After a
+    // restart that one begins anew, so then an addition can be missing here, but none is made up.
+    const { acceptedFollowups: sent = [] } = task;
+    const at = sent.indexOf(until);
+    return additions.filter(
+      ({ state, steerId }, index) =>
+        state === "completed" && (isTheirs ? index > last : at >= 0 && sent.indexOf(steerId) > at),
+    );
+  };
+
   /**
    * What the owner had asked for by now, one request a line. An answer can be to any of them, and
-   * nothing says to which.
+   * nothing says to which. It is not to what is still `open`.
    */
-  const requestOf = (commandId: string): string | undefined => {
+  const requestOf = (
+    commandId: string,
+    open: ReturnType<typeof addedSince> = [],
+  ): string | undefined => {
     const task = ledger.taskDispatchForCommand(commandId);
     if (!task) return;
     const added = additionsTo(task).filter(
-      ({ state }) => state !== "pending" && state !== "failed",
+      ({ state, steerId }) =>
+        state !== "pending" && state !== "failed" && !open.some((each) => each.steerId === steerId),
     );
-    return [task, ...added]
-      .map(({ instruction }) => instruction.replace(/\s+/gu, " ").trim())
-      .join("\n");
+    return [task, ...added].map(({ instruction }) => inOneLine(instruction)).join("\n");
   };
 
   /** What the session record has of the task since it was accepted. */

@@ -228,6 +228,8 @@ export type OperatorEvent =
       displayed?: true;
       /** What it may draw on, from an operator that knows. */
       sources?: Sources;
+      /** The last prompt that it can answer, from an operator that knows. */
+      lastPromptId?: string;
       /** A generic spoken summary depends on at least one of these displays reaching the chat. */
       displayEventIds?: string[];
     };

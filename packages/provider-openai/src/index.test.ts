@@ -3034,6 +3034,37 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary")).toHaveLength(4);
   });
 
+  test.each([
+    [
+      "en",
+      "An answer is in: Four files.\nWhat she has said since is still with the work: “Also count the tests”; “And name the branch”.",
+    ],
+    [
+      "es-ES",
+      "Ya hay una respuesta: Four files.\nDespués ha dicho esto, que ya se ha pasado al trabajo en curso: «Also count the tests»; «And name the branch».",
+    ],
+  ] as const)(
+    "a part says in %s what was added since, in the caller's words",
+    async (language, content) => {
+      const live = harness({ language });
+      await live.start();
+      live.say("Count the files.");
+      live.delegate("item_1");
+      await Bun.sleep(30);
+      await live.gateway.sendFunctionOutput({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        providerCallId: "item_1",
+        output: {
+          status: "partial",
+          summary: "Four files.",
+          added: ["Also count the tests", "And name the branch"],
+        },
+      });
+      expect(live.appends("commentary")).toMatchObject([{ delegation_id: null, content }]);
+    },
+  );
+
   test("gives one standing line when the register changes, and none while it holds", async () => {
     const live = harness({
       registers: [

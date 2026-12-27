@@ -395,6 +395,28 @@ describe("a rule that the owner removed in Settings", () => {
     expect(besideRules()).toBe(removedAt("15:03"));
   });
 
+  test("is told beside the rules while the ledger has not moved to the one conversation", () => {
+    exchange(MAC, "Always sign with the boathouse.", "Saved.");
+    minutes(1);
+    removeOne();
+    ledger.database.exec("PRAGMA foreign_keys = OFF; DROP TABLE conversation_legs");
+    expect(besideRules()).toBe(removedAt("15:01"));
+  });
+
+  test("is not told among what was said elsewhere to a session that is no part of it", () => {
+    exchange(MAC, "Always sign with the boathouse.", "Saved.");
+    startSession(ledger, "errand");
+    ledger.database.run(
+      "UPDATE conversation_legs SET kind = 'objective' WHERE session_id = 'errand'",
+    );
+    startSession(ledger, "stranger", { phoneCall: true });
+    ledger.conversation.leave("stranger");
+    minutes(1);
+    removeOne();
+    for (const id of ["errand", "stranger"]) expect(threadOf(id).ask()).toBeUndefined();
+    expect(threadOf(PHONE).lines()).toContain(`15:01 ${REMOVED}`);
+  });
+
   test("is no news to a thread that begins after it and is told of nothing older", () => {
     removeOne();
     minutes(1);
