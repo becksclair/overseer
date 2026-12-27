@@ -12493,7 +12493,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           : output;
       const newest = output.status === "partial" ? replies.at(-1) : undefined;
       const open = newest ? addedSince(task, newest) : [];
-      const added = open.map(({ instruction }) => inOneLine(instruction));
+      // One that was typed on a device that is withheld or was Reset since is blank.
+      const added = open.map(({ instruction }) => inOneLine(instruction)).filter(Boolean);
       const kept = await options.openAiRealtime.sendFunctionOutput({
         ...recipient,
         providerCallId: delegation.providerCallId,

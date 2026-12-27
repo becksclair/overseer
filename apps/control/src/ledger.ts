@@ -7356,18 +7356,18 @@ export class Ledger {
    */
   giveHeldAdditions(commandId: string): DurableDelegationSteer[] {
     return this.database
-      .query<DelegationSteerRow, [string, string]>(`
+      .query<DelegationSteerRow & { rowid: number }, [string, string]>(`
         UPDATE delegation_steers SET state = 'dispatching', updated_at = ?
         WHERE state = 'pending' AND EXISTS (
           SELECT 1 FROM task_dispatches t
           WHERE t.command_id = ? AND t.state = 'dispatching'
             AND t.session_id = delegation_steers.session_id
             AND t.task_id = delegation_steers.task_id
-        ) RETURNING *
+        ) RETURNING *, rowid
       `)
       .all(new Date().toISOString(), commandId)
-      .map((row) => this.mapDelegationSteer(row))
-      .toSorted((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+      .toSorted((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.rowid - b.rowid)
+      .map((row) => this.mapDelegationSteer(row));
   }
 
   /** What a request was given with its first prompt went where that prompt did. */

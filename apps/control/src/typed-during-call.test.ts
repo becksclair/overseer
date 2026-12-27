@@ -14,9 +14,9 @@ import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { excludeTask, reset } from "./main-conversation-fixture.ts";
 import { TYPED_BEFORE, TYPED_ELSEWHERE, TYPED_TOO } from "./source-facts.ts";
-import { type Ledger, typedAdditionId } from "./ledger.ts";
+import { type DurableDelegationSteer, type Ledger, typedAdditionId } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
-import { type Card, type Step, write } from "./typed-work-fixture.ts";
+import { type Call, type Card, type Step, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -459,6 +459,28 @@ describe.each(["the same device", "another device"])(
       expect(all.steers()).toEqual([{ state: "completed", instruction: correction }]);
     });
 
+    test("comes in the order in which they were typed, also within one millisecond", async () => {
+      const all = await corrected();
+      const { ledger } = all;
+      const [{ steerId: _, state: _state, ...first }] = ledger.delegationSteers(
+        ledger.delegationForTask(MAC, all.wish)!.delegationId,
+      ) as [DurableDelegationSteer];
+      const later = ["Water it on Mondays", "And turn it on Fridays"];
+      for (const [index, instruction] of later.entries())
+        ledger.commitDelegationSteer({
+          ...first,
+          steerId: `a-${9 - index}`,
+          providerCallId: typedAdditionId(`later-${index}`, all.wish),
+          instruction,
+        });
+      ledger.database.run("UPDATE delegation_steers SET created_at = '2030-01-01T08:00:00.000Z'");
+      await all.goOn();
+      const [prompt] = all.wishes();
+      const places = [correction, ...later].map((words) => prompt!.indexOf(words));
+      expect(places).not.toContain(-1);
+      expect(places).toEqual(places.toSorted((a, b) => a - b));
+    });
+
     test("is given to it once after a restart", async () => {
       const all = await corrected();
       all.work.follow([{ says: "The ferns are noted." }, { says: "Kept." }]);
@@ -643,6 +665,52 @@ describe("what is shown of another device", () => {
     expect(all.requestsOf("call").at(-1)).toContain(TYPED_ELSEWHERE);
     expect(all.requestsOf("call").at(-1)).not.toContain("orchid");
     expect(judged.at(-1)).toEqual(["Note ferns"]);
+  });
+
+  test.each([
+    ["with its words", false],
+    ["without them once that device is withheld", true],
+  ])("is told beside an answer that was on its way, %s", async (_, isWithheld) => {
+    const early = "The ferns are noted.";
+    const judged = Promise.withResolvers<void>();
+    const all = await onCall({
+      partialReplyDelayMs: 1,
+      // The answer is told once it is clear that it is one.
+      judgeNarration: async (text) => {
+        if (text === early) await judged.promise;
+        return false;
+      },
+    });
+    const release = all.work.holdWorkers();
+    all.work.follow([
+      { says: early, call: working("cactus") as Call },
+      { says: "Both are noted." },
+    ]);
+    await all.ask("Note ferns");
+    await until(() => all.helpers().length > 0);
+
+    let goOn: (() => void) | undefined;
+    const add: Step = (request) => {
+      goOn = all.work.holdRequests();
+      return [addToOtherWorkTool.name, { work_id: listed(request).at(-1)!.work_id }];
+    };
+    all.work.followInChat([add, { says: "Passed on." }]);
+    const { socket } = await all.work.owner(KITCHEN);
+    socket.send({ ...task(KITCHEN, socket.epoch, "change", correction), source: "desktop" });
+    const { database } = all.ledger;
+    const state = () =>
+      database.query<{ state: string }, []>("SELECT state FROM delegation_steers").get()?.state;
+    await until(() => state() === "dispatching");
+    if (isWithheld) all.ledger.conversation.withhold(KITCHEN);
+    goOn!();
+    await until(() => state() === "completed");
+    judged.resolve();
+    await until(() => all.heard().includes("partial"));
+    const { output } = all.realtime.outputs.at(-1)!;
+    expect(output).toMatchObject({ status: "partial", summary: early });
+    expect((output as { added?: string[] }).added).toEqual(isWithheld ? undefined : [correction]);
+    release();
+    await until(() => all.heard().includes("completed"));
   });
 
   test("is not sent to work at all if it is taken back before that", async () => {
