@@ -137,7 +137,10 @@ export function startOfDay(date: string, timeZone?: string): number {
   return utc - offsetAt(utc - offsetAt(utc));
 }
 
-/** Keep all-day dates in the device calendar's date domain, including across DST. */
+/**
+ * Keep all-day dates in the device calendar's date domain, including across DST. The days it holds
+ * are those around `sentAtMs`, as the text on its reach says, also once a new day has begun.
+ */
 export function deviceCalendarItems(
   snapshot: DeviceCalendar,
   locale: VoiceLocale,
@@ -167,7 +170,7 @@ export function deviceCalendarItems(
     hourCycle: "h23",
   });
   const today = date.format(now);
-  const center = dayNumber(today);
+  const center = dayNumber(date.format(sentAtMs));
   const format = (s: string) => date.format(Date.parse(s)) + " " + clock.format(Date.parse(s));
   const rows = snapshot.events
     .flatMap((event) => {
