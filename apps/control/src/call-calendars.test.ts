@@ -29,6 +29,11 @@ test("a calendar that is no longer shared leaves only the other one to answer fr
   const other = told(["calendar"], { hasStopped: true })!;
   expect(other).toStartWith("This device has stopped sharing its calendar");
   expect(other).toContain("already has the one Google calendar that the owner selected");
+  // The first thread of the chat leaves out only the paragraph that names the tag.
+  expect(other.split("\n\n").map((paragraph) => paragraph.includes("for-voice"))).toEqual([
+    false,
+    true,
+  ]);
   const none = told([], { hasStopped: true })!;
   expect(none).toContain("say right away that the plans cannot be checked now");
   expect(none).not.toContain("for-voice");

@@ -13,10 +13,12 @@ import {
 import { developmentCollective, task } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { brainRunReceipt } from "@overseer/brain-operator";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { ApprovedCardStore } from "./approved-cards.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
-import type { Ledger } from "./ledger.ts";
+import { shareHistory } from "./continued-thread.ts";
+import { Ledger } from "./ledger.ts";
 import { withdrawPointer } from "./leg-reads.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { isWithheldFromMemory } from "./private-memory.ts";
@@ -30,6 +32,7 @@ import {
   SESSION_PLAN_READ_TOOL_NAME,
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
+import { voiceNoteTag } from "./voice-note.ts";
 import { REPORT_RESULT_TOOL_NAME } from "./worker-results.ts";
 import { everyCommit, inBothLanes } from "./test-support.ts";
 
@@ -622,4 +625,57 @@ test("a change that fails leaves the thread as it was", async () => {
   expect((await at.change()).status).toBe(400);
   expect([threads(at.ledger), placeOfWork(at.ledger)]).toEqual(before);
   expect((await at.ask("Who is Ottilie?")).dialogue[0]).toBe("user: Ottilie is my aunt");
+});
+
+const said = (role: string, text: string) => ({
+  kind: "message",
+  payload: JSON.stringify({ message: { role, content: [{ type: "text", text }], timestamp: 0 } }),
+});
+
+test("the first thread of the chat has what the work read at the same place", () => {
+  const ledger = new Ledger(":memory:");
+  onCleanup(() => ledger.close());
+  startSession(ledger, CHAT);
+  startSession(ledger, "phone");
+  const tag = voiceNoteTag(CHAT);
+  const old = [
+    said("system", "Prompt"),
+    said("user", "Is Sunday free?"),
+    said("assistant", `Teo wrote.\n<${tag}>Whether Sunday is free</${tag}>`),
+    said("user", "What did I say on the phone?"),
+    said("assistant", `<${tag}></${tag}>`),
+    said("assistant", "The herons are back."),
+  ];
+  // A read of another session after so many records, which the copy keeps one for one.
+  for (const after of [2, 3, 4, 6])
+    ledger.database.run("INSERT INTO leg_reads VALUES (?, ?, ?, 'phone', ?, 0)", [
+      CHAT,
+      `${CHAT}/1`,
+      after,
+      `read-${after}`,
+    ]);
+  shareHistory(ledger.database, { sessionId: CHAT, from: 1, to: 2 }, () => ({
+    records: old,
+    placeOf: (count) => count,
+  }));
+  const copied = ledger.brainTranscripts.transcripts
+    .load(`${CHAT}/2`)
+    .map(({ payload }) => JSON.parse(payload).message?.content[0].text as string);
+  const lastBefore = (after: number) => {
+    const { place } = ledger.database
+      .query<{ place: number }, [string, string]>(
+        "SELECT after_sequence AS place FROM leg_reads WHERE thread_id = ? AND pointer_id = ?",
+      )
+      .get(`${CHAT}/2`, `read-${after}`)!;
+    return copied[place - 1];
+  };
+  expect(copied).toHaveLength(old.length + 1);
+  expect(lastBefore(2)).toBe("Is Sunday free?");
+  expect(lastBefore(3)).toContain("left to the voice assistant");
+  expect(lastBefore(4)).toBe("What did I say on the phone?");
+  expect(lastBefore(6)).toBe("The herons are back.");
+  // One that held nothing but an empty note is no message, and the thread can still be read.
+  expect(copied.filter((text) => text === undefined)).toHaveLength(1);
+  const { transcripts } = ledger.brainTranscripts;
+  expect(brainRunReceipt(transcripts.load(`${CHAT}/2`))).toEqual({ admitted: [], open: false });
 });

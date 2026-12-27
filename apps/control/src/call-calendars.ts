@@ -22,7 +22,8 @@ export function heldCalendars(slots: Slots | undefined) {
 
 /**
  * What the operator is told of them. `tag` marks off what only the voice should read. A typed request
- * has none: its answer goes to the chat, where a note for the voice would pass for an answer.
+ * has none: its answer goes to the chat, where a note for the voice would pass for an answer. What
+ * names the tag is one paragraph, which the first thread of the chat leaves out of its history.
  */
 export function callCalendarContext(slots: Slots | undefined, tag?: string): string | undefined {
   const held = tag ? heldCalendars(slots) : [];
@@ -35,7 +36,7 @@ export function callCalendarContext(slots: Slots | undefined, tag?: string): str
       `The voice assistant already has ${held.map((source) => REACH[source]).join(", and ")}. It was told when that was. It can read that, not change it. Its events are not included here. What only the voice assistant should read goes inside <${tag}> and </${tag}>, which keeps it out of the owner's chat. If a question is about those days and your tools do not show them, leave that question to the voice assistant there: it has all that this call will show of them and should answer now, as of that time. It has nothing to look them up with, so a request to check them leads nowhere. What it needs from you is the question, with the day and time that it is about. Word it as what the owner asked, such as whether 10:15 on Sunday works for the roofer: if the call ends before it is answered, the owner reads it in the chat. Answer anything else outside the tags. The owner knows the two of you as one assistant, so outside the tags nobody else is going to check or answer. Do not write that you cannot see a calendar for those days. If neither of you has the day in question, say openly that it cannot be looked up on this call.`,
     ]
       .filter(Boolean)
-      .join(" ");
+      .join("\n\n");
   if (stopped)
     return `${stopped} If a question rests on those plans, use another calendar if your tools have one. If they have none, say right away that the plans cannot be checked now. Anywhere else you could look is an offer, not something to keep Bex waiting for.`;
 }
