@@ -358,7 +358,8 @@ function doneInWords(done: Exclude<DoneThing, { did: "refused" }>, name: string)
       return `the reminder ${name} was ${did}, and now ${when.join(" and ")} (${timezone})`;
     }
     case "rule":
-      return `the standing rule ${name} was ${done.did}`;
+      if (done.did === "deleted") return `the standing rule ${name} was deleted`;
+      return `${done.did === "changed" ? "changed among" : "added to"} their standing rules, which now have ${name}`;
     case "thread":
       return `the coding thread ${name} is ${done.did === "watched" ? "now" : "no longer"} watched for them`;
   }
@@ -682,7 +683,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "The result that comes now was written before its author knew the latest about the approval card. Where they differ, what you were told about the card is what holds.",
   keptForWishBrief: ({ rules, reminders, replaced }) => {
     const count = rules + reminders;
-    return `Up to now, the work that the next result is about has saved, changed or removed ${howMany(rules, "standing rule")} and ${howMany(reminders, "reminder")}. That is certain, whatever the result says.${count ? " If more was wished for than that, nothing is saved for the rest." : ""}${
+    return `Up to now, the work that the next result is about has saved, changed or removed ${rules ? `${rules === 1 ? "one" : rules} of their standing rules` : "no standing rule"} and ${howMany(reminders, "reminder")}. That is certain, whatever the result says.${count ? " If more was wished for than that, nothing is saved for the rest." : ""}${
       replaced === 0
         ? ""
         : ` Since then, ${replaced === count ? (count === 1 ? "it has" : "all of them have") : `${replaced} of them ${replaced === 1 ? "has" : "have"}`} been changed or removed again, and what holds is how it is now.`

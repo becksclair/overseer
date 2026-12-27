@@ -29,7 +29,8 @@ function doneInWords(done: Exclude<DoneThing, { did: "refused" }>, name: string)
       return `el recordatorio ${name} se ha ${did === "saved" ? "guardado" : "cambiado"}, y ahora ${when.join(" y ")} (${timezone})`;
     }
     case "rule":
-      return `la instrucción permanente ${name} se ha ${{ saved: "guardado", changed: "cambiado", deleted: "borrado" }[done.did]}`;
+      if (done.did === "deleted") return `la instrucción permanente ${name} se ha borrado`;
+      return `${done.did === "changed" ? "cambiado entre" : "añadido a"} sus instrucciones permanentes, que ahora dicen ${name}`;
     case "thread":
       return `el hilo de código ${name} ${done.did === "watched" ? "queda en seguimiento" : "ya no está en seguimiento"}`;
   }
@@ -368,7 +369,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "El resultado que llega ahora se escribió antes de saber lo último de la tarjeta de aprobación. Donde no coincidan, vale lo que se te ha dicho de la tarjeta.",
   keptForWishBrief: ({ rules, reminders, replaced }) => {
     const count = rules + reminders;
-    return `Hasta ahora, el trabajo del que trata el siguiente resultado ha guardado, cambiado o quitado esto: instrucciones permanentes, ${rules || "ninguna"}; recordatorios, ${reminders || "ninguno"}. Eso es seguro, diga lo que diga el resultado.${count ? " Si se pidió algo más, no hay nada guardado para el resto." : ""}${
+    return `Hasta ahora, el trabajo del que trata el siguiente resultado ha guardado, cambiado o quitado esto: de sus instrucciones permanentes, ${rules || "ninguna"}; recordatorios, ${reminders || "ninguno"}. Eso es seguro, diga lo que diga el resultado.${count ? " Si se pidió algo más, no hay nada guardado para el resto." : ""}${
       replaced === 0
         ? ""
         : ` Desde entonces ${replaced === count ? (count === 1 ? "ese cambio se ha" : "todos esos cambios se han") : replaced === 1 ? "uno de esos cambios se ha" : `${replaced} de esos cambios se han`} vuelto a cambiar o quitar, y vale lo que hay ahora.`

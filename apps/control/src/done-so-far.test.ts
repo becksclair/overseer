@@ -734,7 +734,7 @@ describe("a job that goes on after one part of it is done", () => {
     await desk.card();
     expect(work.ledger.standingInstructions.list()).toHaveLength(2);
     expect(recordedSources(work.ledger.database, "mac", "task-typed")).toBe("kept-out");
-    expect(done().map(({ brief }) => /"(Always|Use)[^"]*" was saved/u.test(brief))).toEqual([
+    expect(done().map(({ brief }) => /added .* now have "(Always|Use)/u.test(brief))).toEqual([
       true,
       true,
     ]);
@@ -773,16 +773,18 @@ describe("a job that goes on after one part of it is done", () => {
     // What was refused can be what others wrote, and this is told as Overseer's own word.
     expect(known[0]).not.toContain("Heron");
     expect(done()).toHaveLength(2);
-    expect(done()[1]!.brief).toContain('the standing rule "Order the Marlin" was saved');
+    expect(done()[1]!.brief).toContain(
+      'added to their standing rules, which now have "Order the Marlin".',
+    );
     for (const note of done()) expect(note.isCurrent!()).toBe(true);
     // Only what was saved is still to be heard once it has ended.
     expect(voice.followed.map(({ result }) => result.about)).toEqual([
-      'Done: the standing rule "Order the Marlin" was saved.',
+      'Done: added to their standing rules, which now have "Order the Marlin".',
     ]);
   });
 
   describe("a rule that was saved, and then not changed", () => {
-    const SAVED = 'the standing rule "Order the Marlin" was saved';
+    const SAVED = 'added to their standing rules, which now have "Order the Marlin"';
     const STAYS = 'the standing rule "Order the Marlin", which stays as it is';
 
     test("is still to be heard once the job has ended", async () => {
@@ -799,7 +801,11 @@ describe("a job that goes on after one part of it is done", () => {
     const KESTREL = "Order the Kestrel";
     test.each([
       ["both, the refusal last", undefined, [SAVED, STAYS]],
-      ["a later change alone", KESTREL, [`the standing rule "${KESTREL}" was changed`]],
+      [
+        "a later change alone",
+        KESTREL,
+        [`changed among their standing rules, which now have "${KESTREL}"`],
+      ],
     ])("tells a call that starts meanwhile of %s", async (_, text, told) => {
       const at = await refusedChange(new Lines());
       const { work, desk, asks, waits, done, hangUp, starts, steps } = at;
@@ -843,7 +849,9 @@ describe("a job that goes on after one part of it is done", () => {
     const known = done().map(({ brief }) => brief);
     expect(known).toEqual([
       expect.stringContaining('"Order the Marlin", which stays as it is'),
-      expect.stringContaining('"Order the Kestrel" was changed'),
+      expect.stringContaining(
+        'changed among their standing rules, which now have "Order the Kestrel"',
+      ),
       expect.stringContaining('"Order the Kestrel", which stays as it is'),
     ]);
     await hangUp();
@@ -1338,6 +1346,31 @@ describe("what a tool has done", () => {
       expect(stillHolds(there, over)).toBe(false);
       expect(stillHolds(gone, over)).toBe(true);
     }
+  });
+
+  test.each([
+    [
+      "en",
+      [
+        'Done: added to their standing rules, which now have "Go".',
+        'Done: changed among their standing rules, which now have "Go".',
+        'Done: the standing rule "Go" was deleted.',
+      ],
+    ],
+    [
+      "es-ES",
+      [
+        'Hecho: añadido a sus instrucciones permanentes, que ahora dicen "Go".',
+        'Hecho: cambiado entre sus instrucciones permanentes, que ahora dicen "Go".',
+        'Hecho: la instrucción permanente "Go" se ha borrado.',
+      ],
+    ],
+  ] as const)("says in %s what became of a rule", (locale, told) => {
+    const { doneFact } = controlPrompts(locale);
+    const became = (["saved", "changed", "deleted"] as const).map((did) =>
+      doneFact({ kind: "rule", did, id: "r", text: "Go" }),
+    );
+    expect(became).toEqual([...told]);
   });
 
   test.each([
