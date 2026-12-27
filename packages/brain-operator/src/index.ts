@@ -1383,11 +1383,14 @@ const promptIds = new WeakMap<AgentMessage, readonly string[]>();
 const promptIdsOf = (messages: readonly AgentMessage[]) =>
   messages.flatMap((message) => promptIds.get(message) ?? []);
 
+const notesOf = (lines: readonly string[], { timestamp }: AgentMessage) =>
+  lines.length ? [daemonNote(lines.join(" "), timestamp)] : [];
+
 /**
  * The history with what became of the rules that were saved from it. The words stand there as they
  * were said, with the answer that confirmed them, so an order reads as if it still held. The line
- * stands after both, and after a summary of them. The newest prompt has none, as whoever answers it
- * saw what became of it.
+ * stands after both, and after a summary of them. An answer that came only after a further prompt has
+ * the lines of both. The newest prompt has none, as whoever answers it saw what became of it.
  */
 function withSaves(
   messages: AgentMessage[],
@@ -1396,15 +1399,20 @@ function withSaves(
   const earlier = promptIdsOf(messages).slice(0, -1);
   const lines = earlier.length ? describe(earlier) : new Map<string, string>();
   if (!lines.size) return messages;
-  let afterReply: string | undefined;
+  let unanswered: string[] = [];
+  let answered: string[] = [];
   return messages.flatMap((message) => {
+    if (isAnswer(message)) {
+      answered.push(...unanswered);
+      unanswered = [];
+    }
     const ids = promptIds.get(message);
     if (!ids) return message;
-    const note = (text: string | undefined) => (text ? [daemonNote(text, message.timestamp)] : []);
-    const before = note(afterReply);
-    const line = ids.flatMap((id) => lines.get(id) ?? []).join(" ");
-    afterReply = isCompactionSummaryMessage(message) ? undefined : line;
-    return [...before, message, ...note(line)];
+    const before = notesOf(answered, message);
+    answered = [];
+    const own = ids.flatMap((id) => lines.get(id) ?? []);
+    if (!isCompactionSummaryMessage(message)) unanswered.push(...own);
+    return [...before, message, ...notesOf(own, message)];
   });
 }
 
@@ -5645,7 +5653,11 @@ export function continuedRecords(
     });
   if (compaction) {
     for (const trace of coveredTrace(covered, 0)) writeTrace(traces.get(trace)!);
-    write("compaction", { ...compaction, firstKeptSequence: next.length + 1 });
+    write("compaction", {
+      ...compaction,
+      firstKeptSequence: next.length + 1,
+      prompts: restored.summarizedPrompts,
+    });
   }
   for (const message of allMessages.slice(first)) {
     const trace = traces.get(message);
@@ -5765,6 +5777,8 @@ function restore(
   const aborts: string[] = [];
   let providerSessionId: string | undefined;
   let latestCompaction: CompactionRecordPayload | undefined;
+  /** The commands of all prompts that it covers, also in the threads before this one. */
+  let summarizedPrompts: readonly string[] = [];
   const drawnOn = new ContextSources();
   let nonce: string | undefined;
   const inFull = new ResultsInFull();
@@ -5909,6 +5923,7 @@ function restore(
           payload.firstKeptSequence >= 1
         ) {
           latestCompaction = payload as unknown as CompactionRecordPayload;
+          if (latestCompaction.prompts) summarizedPrompts = latestCompaction.prompts;
         }
         return;
       case "admission": {
@@ -6044,7 +6059,8 @@ function restore(
     const summaryTs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
     lastCompactedMs = summaryTs;
     const summaryMessage = syntheticCompactionMessage(latestCompaction.summary, nonce, summaryTs);
-    promptIds.set(summaryMessage, promptIdsOf(covered));
+    summarizedPrompts = [...summarizedPrompts, ...promptIdsOf(covered)];
+    promptIds.set(summaryMessage, summarizedPrompts);
     messages = [
       ...(prefixSystem ? [prefixSystem] : []),
       summaryMessage,
@@ -6064,6 +6080,7 @@ function restore(
     allMessages,
     origins,
     compaction: latestCompaction,
+    summarizedPrompts,
     stubs,
     inFull,
     /** How many messages there are without the trace of a turn that has not ended yet. */
