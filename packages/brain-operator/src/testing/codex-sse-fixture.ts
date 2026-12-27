@@ -13,6 +13,15 @@ import { freshTestDirectory } from "./test-directory.ts";
 
 type Item = Record<string, unknown>;
 
+/** How a request is refused. With the status 200 it is accepted first and refused in its stream. */
+export type Refusal = {
+  status?: number;
+  error?: Item;
+  headers?: Record<string, string>;
+  /** Refused there only after a part of the answer. */
+  hasBegun?: true;
+};
+
 export type FixtureRequest = {
   lastUserText: string;
   /** The device context follows the user's own text in a separate block. */
@@ -56,6 +65,7 @@ export function startCodexSseFixture() {
   let failure:
     | { status: number; body: string; when?: (lastUserText: string) => boolean }
     | undefined;
+  const refusals: Refusal[] = [];
   let held: string | undefined;
   let signed = false;
   let reported: Item | undefined;
@@ -149,6 +159,8 @@ export function startCodexSseFixture() {
       // Recorded first, so a request the provider refuses still shows what it asked for.
       if (failure && (failure.when?.(lastUserText) ?? true))
         return new Response(failure.body, { status: failure.status });
+      const refusal = refusals.shift();
+      if (refusal) return refuse(refusal);
       started.shift()?.();
       const id = `${++responses}`;
       // Pi ends the input with its reasoning settings; the turn is the item before them.
@@ -255,6 +267,10 @@ export function startCodexSseFixture() {
     fail(status: number, body: string, when?: (lastUserText: string) => boolean) {
       failure = { status, body, ...(when && { when }) };
     },
+    /** Refuses as many of the next requests, each in its own way, and answers those after them. */
+    refuseNext(...next: Refusal[]) {
+      refusals.push(...next);
+    },
     /**
      * Streams the first event of the answer to `text`, then holds the rest until the client
      * disconnects, so an abort always lands before the final event.
@@ -279,6 +295,20 @@ export function startCodexSseFixture() {
     nextRequest: () => new Promise<void>((resolve) => started.push(resolve)),
     stop: () => server.stop(true),
   };
+}
+
+function refuse({ status = 200, error = {}, headers = {}, hasBegun }: Refusal): Response {
+  if (status !== 200) return Response.json({ error }, { status, headers });
+  const events = [
+    { type: "response.created", response: { id: "resp_refused" } },
+    { type: "response.in_progress", response: { id: "resp_refused" } },
+    // An answer up to the end of its text, and not the end of its message or of itself.
+    ...(hasBegun ? script("refused", "It is").slice(1, -2) : []),
+    { type: "response.failed", response: { id: "resp_refused", status: "failed", error } },
+  ];
+  return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+    headers: { ...headers, "content-type": "text/event-stream" },
+  });
 }
 
 function userBlocks(input: Item[]): string[] {

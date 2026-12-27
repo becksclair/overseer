@@ -431,13 +431,21 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     claudeRejected:
       "Anthropic ha rechazado la petición. Puede deberse a un límite de gasto o a falta de saldo",
     claudeDeclined: "Claude no ha querido responder",
+    chatGptUsedUp: "El plan de ChatGPT está agotado, así que esto no se ha terminado",
+    chatGptNotIncluded:
+      "El plan de ChatGPT no incluye este tipo de uso, así que esto no se ha terminado",
+    chatGptBusy:
+      "ChatGPT ha rechazado la petición por ahora, así que esto no se ha terminado. Puedes volver a pedirlo en un momento",
   },
   passingFailures: {
     claudeRateLimit: "Se ha alcanzado el límite de peticiones de Claude",
     claudeBusy: "Claude está sobrecargado",
+    chatGptUsedUp: "El plan de ChatGPT está agotado, así que esto no se ha terminado",
+    chatGptBusy: "ChatGPT ha rechazado la petición por ahora, así que esto no se ha terminado",
   },
   tryAgainIn: (seconds) =>
     `Conviene volver a pedirlo dentro de ${seconds < 120 ? `${seconds} s` : `unos ${Math.ceil(seconds / 60)} minutos`}`,
+  usableFrom: (time) => `Se podrá volver a usar a partir de esta fecha: ${time}`,
   visualUnavailable: "La inspección visual no está disponible ahora mismo.",
   visualNoScreenText: "No he podido leer ningún texto en esa pantalla.",
   visualDesktopRequired:

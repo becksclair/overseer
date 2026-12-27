@@ -206,10 +206,12 @@ export const refusesTheAccount = (reason: string) => ACCOUNT_REFUSALS.has(reason
 export const passesInTime = (reason: string) =>
   reason === CLAUDE_FAILURES.claudeRateLimit || reason === CLAUDE_FAILURES.claudeBusy;
 
-/** How many seconds an answer asks to wait, if it says. */
+/** How many seconds an answer asks to wait, if it says. It can name them, or the time of the end. */
 export function retryAfterSeconds(response: Response): number | undefined {
-  const seconds = Number.parseFloat(response.headers.get("retry-after") ?? "");
-  return seconds >= 0 ? seconds : undefined;
+  const asked = response.headers.get("retry-after") ?? "";
+  if (/^\s*[\d.]+\s*$/u.test(asked)) return Number.parseFloat(asked);
+  const end = /^[A-Z][a-z]{2}/u.test(asked) ? Date.parse(asked) : NaN;
+  return Number.isNaN(end) ? undefined : Math.max(0, Math.ceil((end - Date.now()) / 1000));
 }
 
 /** What the owner reads while their request waits for Anthropic. */
