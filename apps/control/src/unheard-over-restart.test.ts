@@ -4,6 +4,7 @@
  */
 import { expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import { ApprovedCardStore } from "./approved-cards.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { HeardState, StillUnheard } from "@overseer/provider-openai";
@@ -220,6 +221,41 @@ test("since when it was known what came of an approval is asked by when it ended
     await cleanUp();
   }
 });
+
+test.each([
+  ["had been refused by then", "refused", -5],
+  // Nobody is left to hear what became of it, so it is unknown from the restart on.
+  ["was still under way", "approved", 0],
+] as const)(
+  "a card that %s says so after the restart as well",
+  async (_name, state, sinceTheEnd) => {
+    try {
+      const one = await calling();
+      await answered(one);
+      const endedAt = completedAt(one);
+      const { taskId } = one.database
+        .query<{ taskId: string }, []>("SELECT task_id AS taskId FROM delegations")
+        .get()!;
+      new ApprovedCardStore(one.database).add({
+        approvalId: "card",
+        sessionId: "voice-1",
+        threadGeneration: 1,
+        taskId,
+        plugin: "whatsapp",
+        tool: "send",
+        sendsMessage: true,
+        at: endedAt - 10,
+        state,
+        since: endedAt + sinceTheEnd,
+        matches: [],
+      });
+      const [answer] = (await restarted(one)).still().answers;
+      expect(answer!.outcomeKnownAt).toBe(endedAt + sinceTheEnd);
+    } finally {
+      await cleanUp();
+    }
+  },
+);
 
 test("what was known of it goes on with it, over a second restart too", async () => {
   try {
@@ -442,6 +478,7 @@ test("nor is it told again if it ends after the restart", async () => {
 test.each(["down", "back"])(
   "the rest is news to a call on which they have spoken since, also if the line was %s",
   async (line) => {
+    using known = spyOn(PluginApprovals.prototype, "outcomeKnownAt").mockReturnValue(1_234);
     try {
       const one = await calling();
       await toldPart(one);
@@ -468,6 +505,8 @@ test.each(["down", "back"])(
       const news = one.gateway.watched.filter(({ key }) => key.startsWith("earlier-work:"));
       expect(news).toHaveLength(1);
       expect(news[0]!.brief).toContain(JSON.stringify(BRANCH));
+      expect(news[0]!.outcomeKnownAt).toBe(1_234);
+      expect(known).toHaveBeenCalled();
       expect(candidate(one)).toEqual({ state: "presented" });
     } finally {
       await cleanUp();

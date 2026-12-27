@@ -4,7 +4,7 @@
  */
 import { describe, expect, onTestFinished, setSystemTime, test } from "bun:test";
 import { type PluginMcpApproval, PURCHASE_CARD_TOOL } from "@overseer/protocol";
-import { HeldByWork } from "@overseer/provider-openai";
+import { HeldByWork, type JobJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
@@ -470,6 +470,71 @@ test.each(["the answer", "what a worker brings after it"])(
     expect(outcomeKnownAt).toBeLessThanOrEqual(Date.now());
   },
 );
+
+test.each(["refused", "unknown"])(
+  "the notice of a %s message on the call that asked for it says since when that is known",
+  async (what) => {
+    const c = await at();
+    if (what === "unknown") c.work.loseAnswers();
+    await c.begin();
+    await c.say("nora", "Tell Nora when it closes", [
+      write(what === "refused" ? "Refused at ten" : "It closes at ten"),
+      { says: "It waits." },
+    ]);
+    const desk = await c.owner();
+    const card = await desk.card();
+    await until(() => c.ends() === 1);
+    const tappedAt = Date.now();
+    desk.approve(card);
+    await until(() => c.notes.some(({ toSay }) => toSay));
+    const { outcomeKnownAt } = c.notes.find(({ toSay }) => toSay)!;
+    expect(outcomeKnownAt).toBeGreaterThanOrEqual(tappedAt);
+    expect(outcomeKnownAt).toBeLessThanOrEqual(Date.now());
+  },
+);
+
+test("only what she said since the outcome was known can have told it before the call ended", async () => {
+  const judged: Parameters<JobJudge>[0][] = [];
+  const c = await at({
+    judgeJob: async (input) => {
+      judged.push(input);
+      return { told: false, stands: "done" };
+    },
+  });
+  await c.begin();
+  await c.say("nora", "Tell Nora when it closes", [write("Refused at ten"), { says: "It waits." }]);
+  const desk = await c.owner();
+  const card = await desk.card();
+  await until(() => c.ends() === 1);
+  /** `heardFrom` is when they began to hear it, which is long before it is on record. */
+  const speaks = (role: "user" | "assistant", text: string, heardFrom?: number) =>
+    c.runtime.recordVoiceTurn({
+      voiceSessionId: MAC,
+      providerSessionId: `rtc_${MAC}`,
+      role,
+      text,
+      startMs: (startMs += 1_000),
+      sources: [],
+      ...(heardFrom !== undefined && { heardFrom }),
+    });
+  let startMs = 0;
+  const before = Date.now();
+  speaks("user", "I've sent Nora's message now.", before);
+  desk.approve(card);
+  await until(() => c.notes.some(({ toSay }) => toSay));
+  await until(() => c.helpers()[0]!.status === "completed");
+  speaks("assistant", "Perfect, then Nora knows.", before);
+  speaks("assistant", "The messenger refused it.");
+  speaks("assistant", "Hm, it did not go out.", Date.now());
+  speaks("user", "Oh dear.", Date.now());
+  const { epoch } = desk.socket;
+  await openAiCall(c.runtime, "DELETE", { sessionId: MAC, connectionEpoch: epoch });
+  desk.socket.close();
+  await until(() => judged.length > 0);
+  expect(judged).toMatchObject([
+    { said: ["Hm, it did not go out."], asked: ["Oh dear."], isOutcome: true },
+  ]);
+});
 
 /** The owner is on a call on the phone. What she has to say goes out at once, and nobody hears it. */
 async function elsewhere() {

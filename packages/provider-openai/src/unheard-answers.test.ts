@@ -3395,6 +3395,8 @@ describe("only a turn that says it settles an answer", () => {
       await turnEnds();
       await turnEnds();
       expect(turns.map(({ spokenOver }) => spokenOver)).toEqual([true, undefined]);
+      // What was spoken over cannot count as heard, so it does not say when it began.
+      expect(turns.map(({ heardFrom }) => heardFrom)).toEqual([undefined, expect.any(Number)]);
       if (what === "a new connection") {
         // Newest first.
         const kept = snapshot("Wait, the door.", SAID);
@@ -4578,6 +4580,34 @@ describe("what came of something that they approved", () => {
     await c.trade(BYE, "Bye!");
     expect(c.cues()).toEqual([]);
   });
+
+  test.each(OUTCOMES.slice(1))(
+    "is not known from their word for the tap when she is told at once: %s",
+    async (_, about, hers) => {
+      const c = await tapped(hers);
+      const noted = () =>
+        c.gateway.noteWatch({
+          ...CALL,
+          key: "card",
+          brief: about,
+          sources: [],
+          bare: true,
+          toSay: () => `Tell them now. ${about}`,
+          outcomeKnownAt: Date.now(),
+        });
+      expect(noted()).toBe(true);
+      for (const kind of ["thinking", "commentary"]) {
+        await Bun.sleep(150);
+        for (const client_event_id of c.ids(kind))
+          c.push(`session.${kind}.appended`, { client_event_id, start_ms: 9_500 });
+      }
+      await c.trade("How is the drawing?", "It has nerve.");
+      expect(c.gateway.reachOf("session", "card")).toMatchObject({ said: "unsure" });
+      await c.trade("Did it work?", hers);
+      await c.trade("Fine.");
+      expect(c.gateway.reachOf("session", "card")).toMatchObject({ said: "heard" });
+    },
+  );
 
   test("is not known from what she said before it was", async () => {
     const [, about] = OUTCOMES[1];

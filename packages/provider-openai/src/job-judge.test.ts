@@ -53,6 +53,22 @@ test.each([
   expect(names).toEqual([["stands", "told"], ["answered"]]);
 });
 
+/** What came of an approval counts as told only by what would do on the call as well. */
+test.each([
+  [{ done: 0.9 }, { told: 0.78, not_told: 0.22 }, { open: 1 }, false],
+  [{ done: 0.9 }, { told: 0.82, not_told: 0.18 }, { open: 1 }, true],
+  [{ needs_decision: 0.9 }, { told: 0.78, not_told: 0.22 }, { answered: 0.95 }, false],
+  [{ needs_decision: 0.9 }, { told: 0.82, not_told: 0.18 }, { answered: 0.95 }, true],
+  [{ needs_decision: 0.9 }, { told: 0.82, not_told: 0.18 }, { open: 1 }, false],
+] as const)(
+  "an outcome that is %j and was %j, with the user's later words %j",
+  async (stands, heard, answer, told) => {
+    const { judge } = answering(stands, heard, answer);
+    const verdict = await judge({ ...job, asked: ["I've sent it."], isOutcome: true });
+    expect(verdict.told).toBe(told);
+  },
+);
+
 test("asks what she was told only if something was said, and alerts when the judge fails", async () => {
   const silent = answering({ done: 1 });
   expect(await silent.judge({ ...job, said: [] })).toEqual({ told: false, stands: "done" });

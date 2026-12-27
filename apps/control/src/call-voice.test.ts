@@ -38,7 +38,12 @@ const output = { ...call, providerCallId: "asked", output: "Done", createRespons
 describe("what a call is told is recorded", () => {
   test("before it goes out", async () => {
     voice().noteWatch!({ ...note, restsOn: () => basis });
-    await voice().sendFunctionOutput({ ...output, sources: [], restsOn: basis });
+    await voice().sendFunctionOutput({
+      ...output,
+      sources: [],
+      outcomeKnownAt: undefined,
+      restsOn: basis,
+    });
     expect(events).toEqual([
       "record leg task",
       "noteWatch",
@@ -48,7 +53,12 @@ describe("what a call is told is recorded", () => {
   });
 
   test("again when a note is said later, since the work can have read more", () => {
-    voice().noteWatch!({ ...note, toSay: () => "It was sent.", restsOn: basis });
+    voice().noteWatch!({
+      ...note,
+      toSay: () => "It was sent.",
+      outcomeKnownAt: undefined,
+      restsOn: basis,
+    });
     events = [];
     expect(later.toSay!()).toBe("It was sent.");
     expect(events).toEqual(["record leg task"]);
@@ -71,9 +81,14 @@ describe("what a call is told is recorded", () => {
 test("a call is told nothing that could not be recorded", async () => {
   isRecorded = false;
   expect(voice().noteWatch!({ ...note, restsOn: basis })).toBe(false);
-  expect(voice().sendFunctionOutput({ ...output, sources: [], restsOn: basis })).rejects.toThrow(
-    "could not be recorded",
-  );
+  expect(
+    voice().sendFunctionOutput({
+      ...output,
+      sources: [],
+      outcomeKnownAt: undefined,
+      restsOn: basis,
+    }),
+  ).rejects.toThrow("could not be recorded");
   expect(events).not.toContain("noteWatch");
   expect(events).not.toContain("sendFunctionOutput");
 });

@@ -3571,6 +3571,11 @@ export type JobJudge = (
     asked: readonly string[];
     /** The job placed a phone call to someone, which reports its own outcome. */
     callPlaced: boolean;
+    /**
+     * The result says what came of something that the user approved. If they are wrong about that,
+     * nobody corrects it, so it takes as much to count as told as during the call.
+     */
+    isOutcome?: boolean;
   },
   owner?: UsageOwner,
 ) => Promise<{
@@ -3637,7 +3642,7 @@ const bullets = (turns: readonly string[]) => turns.map((text) => `- ${text}`).j
  * because a second mention costs less than a result nobody hears about.
  */
 export function createJobJudge(options: DecisionsOptions): JobJudge {
-  return async ({ request, result, said, asked, callPlaced }, owner) => {
+  return async ({ request, result, said, asked, callPlaced, isOutcome = false }, owner) => {
     const ask = (heard: readonly string[], questions: Question[]) =>
       decideWithConfidence(
         { ...options, owner },
@@ -3704,11 +3709,12 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
         threshold = JOB_JUDGE_THRESHOLD,
       ) => (answer?.probabilities[choice] ?? 0) >= threshold;
       const undecided = likely(stands, "needs_decision");
+      const hasHeard = likely(told, "told", isOutcome ? CLOSED_THRESHOLD : JOB_JUDGE_THRESHOLD);
+      const hasAnswered = likely(answered, "answered", JOB_ANSWERED_THRESHOLD);
       return {
-        // A question they heard and left unanswered still holds up the job.
-        told:
-          (likely(told, "told") && !undecided) ||
-          likely(answered, "answered", JOB_ANSWERED_THRESHOLD),
+        // A question they heard and left unanswered still holds up the job. To an outcome that they
+        // have not heard, nothing they said is an answer.
+        told: (hasHeard && !undecided) || (hasAnswered && (hasHeard || !isOutcome)),
         stands: undecided ? "needs_decision" : likely(stands, "calling") ? "calling" : "done",
       };
     } catch (error) {

@@ -416,6 +416,8 @@ export type LiveTurn = {
   afterHiddenQuestion?: true;
   /** What was said first after that, if it is not this turn. */
   hiddenBefore?: TurnPlace;
+  /** When it began, in wall-clock time. Left out if that is not known or it was spoken over. */
+  heardFrom?: number;
   /** The outside sources it may draw on. */
   sources: Sources;
 };
@@ -1102,6 +1104,8 @@ type WatchFact = {
   isMinor?: true;
   /** Still to be said once they are not speaking, as it holds by then. */
   toSay?: () => string | undefined;
+  /** Of what came of something that they approved, since when that was known. */
+  outcomeKnownAt?: number | undefined;
   /** About the connection it was told to. One that takes its place does not get it from here. */
   thisConnectionOnly?: boolean;
   /** About what comes right after it, so it is over once that was given. It is not restated. */
@@ -5725,15 +5729,22 @@ export class OpenAiLiveGateway {
    * Whether they can know the answer from this turn. "I've sent it" is their word for the tap, and
    * says nothing of what came of it. Nor does what she said before that was known.
    */
-  private canTell(
-    { inputClockOrigin }: ActiveCall,
-    { role, startMs }: Pick<DialogueTurn, "role" | "startMs">,
-    answer: UnheardAnswer,
-  ): boolean {
+  private canTell(call: ActiveCall, turn: DialogueTurn, answer: UnheardAnswer): boolean {
     if (!isOutcome(answer)) return true;
+    const saidAt = this.beganAt(call, turn);
     // One from an earlier connection has no time, so nobody can tell what was known by then.
-    if (role === "user" || startMs === undefined || inputClockOrigin === undefined) return false;
-    return inputClockOrigin + startMs >= answer.outcomeKnownAt!;
+    if (turn.role === "user" || saidAt === undefined) return false;
+    return saidAt >= answer.outcomeKnownAt!;
+  }
+
+  /** In wall-clock time. */
+  private beganAt({ inputClockOrigin }: ActiveCall, { startMs }: DialogueTurn) {
+    if (startMs !== undefined && inputClockOrigin !== undefined) return inputClockOrigin + startMs;
+  }
+
+  private heardFrom(call: ActiveCall, turn: DialogueTurn): Pick<LiveTurn, "heardFrom"> {
+    const heardFrom = this.isTalkedOver(call, turn) ? undefined : this.beganAt(call, turn);
+    return heardFrom === undefined ? {} : { heardFrom };
   }
 
   /** Some of their words were over hers, so they may not have heard them. */
@@ -6024,6 +6035,7 @@ export class OpenAiLiveGateway {
         ...(finished.visual ? { visual: true } : {}),
         ...(isAnalysisTurn ? { analysis: true } : {}),
         ...recordedAfterHidden(finished, call.providerSessionId),
+        ...this.heardFrom(call, finished),
         sources: finished.sources ?? "unknown",
       });
     }
@@ -7691,6 +7703,7 @@ export class OpenAiLiveGateway {
       ...(turn.isNotShown && { isNotShown: true }),
       ...(this.isTalkedOver(call, turn) && { spokenOver: true }),
       ...recordedAfterHidden(turn, call.providerSessionId),
+      ...this.heardFrom(call, turn),
       sources: turn.sources ?? "unknown",
     });
   }
@@ -10188,8 +10201,11 @@ export class OpenAiLiveGateway {
       const isSent = content && this.append(call, "commentary", undefined, content, fact.sources);
       if (isSent) {
         fact.said = "unsure";
-        const onTold = () => (fact.said = "heard");
-        this.followNews(call, fact.brief, () => toSay() !== undefined, fact.sources, onTold);
+        this.followNews(call, fact.brief, () => toSay() !== undefined, {
+          sources: fact.sources,
+          outcomeKnownAt: fact.outcomeKnownAt,
+          onTold: () => (fact.said = "heard"),
+        });
       }
       if (!content || isSent) {
         delete fact.toSay;
@@ -10221,6 +10237,8 @@ export class OpenAiLiveGateway {
     bare?: boolean;
     isMinor?: boolean;
     toSay?: () => string | undefined;
+    /** For `toSay` about what came of something that they approved: since when that was known. */
+    outcomeKnownAt?: number | undefined;
     thisConnectionOnly?: boolean;
     isPassing?: boolean;
     isCurrent?: () => boolean;
@@ -10245,7 +10263,7 @@ export class OpenAiLiveGateway {
       ...(input.standing && { standing: input.standing }),
       ...(input.bare && { bare: true }),
       ...(input.isMinor && { isMinor: true }),
-      ...(input.toSay && { toSay: input.toSay }),
+      ...(input.toSay && { toSay: input.toSay, outcomeKnownAt: input.outcomeKnownAt }),
       ...(input.thisConnectionOnly && { thisConnectionOnly: true }),
       ...(input.isPassing && { isPassing: true }),
       ...(input.isCurrent && { isCurrent: input.isCurrent }),
@@ -11857,19 +11875,18 @@ export class OpenAiLiveGateway {
     call: ActiveCall,
     about: string,
     isPending?: () => boolean,
-    sources: Sources = [],
-    onTold?: () => void,
+    more: Pick<UnheardAnswer, "outcomeKnownAt" | "onTold"> & { sources?: Sources } = {},
   ): void {
     const id = call.lastAppend!;
     const isPassing = !this.opts.judgeHeard || !this.isOwnersCall(call);
     call.unheard.sent(id, {
+      sources: [],
+      ...more,
       about,
-      sources,
       isPending,
       isQuestion: isPending !== undefined,
       unread: new Set([id]),
       isPassing,
-      onTold,
     });
   }
 

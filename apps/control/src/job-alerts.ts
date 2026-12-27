@@ -113,6 +113,8 @@ type JobAlertsOptions = {
   /** Whether an open app shows this conversation, so that it can still report it as seen. */
   mayBeSeen: (sessionId: string) => boolean;
   workers: (sessionId: string, taskId: string) => JobWorkers;
+  /** Since when it was known what came of what the owner approved for this task, if anything. */
+  outcomeKnownAt: (sessionId: string, taskId: string) => number | undefined;
   /** Shows the owner what was left for the voice, which may not have come to it. */
   leftForCall: (sessionId: string, note: string) => string;
   /** What her answer cannot have told, for her to write to the owner. Without it they get it raw. */
@@ -147,6 +149,11 @@ export class JobAlerts {
   readonly #database: Database;
   readonly #seenWaiters = new Set<() => void>();
   readonly #checks = new Map<string, { again: boolean }>();
+  /**
+   * When each turn of a call began, by its event, while a job of its session is open. The ledger
+   * has only when it was recorded. After a restart nobody knows that any more.
+   */
+  readonly #heardFrom = new Map<string, Map<string, number>>();
   /** When an app was last closed or lost its connection. */
   #leftAt = Number.NEGATIVE_INFINITY;
   #start: ReturnType<typeof setTimeout> | undefined;
@@ -265,6 +272,18 @@ export class JobAlerts {
     for (const wake of this.#seenWaiters) wake();
   }
 
+  /** Somebody spoke on a call. Without `heardFrom` it can have told nobody what came of a card. */
+  spoke(sessionId: string, eventId: string, heardFrom: number | undefined): void {
+    const isAnyOpen = this.#database
+      .query("SELECT 1 FROM job_alerts WHERE session_id = ? LIMIT 1")
+      .get(sessionId);
+    if (!isAnyOpen) return void this.#heardFrom.delete(sessionId);
+    const turns = this.#heardFrom.get(sessionId) ?? new Map<string, number>();
+    this.#heardFrom.set(sessionId, turns);
+    if (heardFrom === undefined) turns.delete(eventId);
+    else turns.set(eventId, heardFrom);
+  }
+
   close(): void {
     this.#closed = true;
     clearTimeout(this.#start);
@@ -357,8 +376,12 @@ export class JobAlerts {
 
     if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();
     const cleared = readCleared(this.#database, sessionId);
-    const said = this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared);
-    const asked = this.#saidSince(sessionId, since, "UserTurnFinal", cleared);
+    const knownAt = this.options.outcomeKnownAt(sessionId, key);
+    const isOutcome = knownAt !== undefined;
+    const readSaid = () =>
+      this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared, knownAt);
+    const said = readSaid();
+    const asked = this.#saidSince(sessionId, since, "UserTurnFinal", cleared, knownAt);
     // Whether something was said about the outcome, or whether it asks the owner something, only a
     // model can tell. Without words on a call, a failure leaves nothing to decide.
     const isOpen = said.length > 0 || asked.length > 0 || later.length > 0 || !hasFailed;
@@ -378,15 +401,19 @@ export class JobAlerts {
               callPlaced: ledger.phoneErrands
                 .listErrands({ sessionId })
                 .some(({ createdAt }) => createdAt >= since),
+              ...(isOutcome && { isOutcome }),
             },
             commandId,
           );
+    // On the call it was found that they have perhaps heard it, and that is not enough for this.
+    const isLeftOpen = isOutcome && later.some((result) => result.said === "partly");
     // A new call can tell them, so the job is checked again when that one ends.
     if (this.#closed || callActive(sessionId)) return;
     // That it did not work out is no news to them then, but why is.
     const isReasonOwed = hasFailed && ledger.wasToldWithoutReason(terminal);
     // An errand reports its own outcome.
-    if ((verdict?.told && !isReasonOwed) || verdict?.stands === "calling") return settle();
+    if ((verdict?.told && !isReasonOwed && !isLeftOpen) || verdict?.stands === "calling")
+      return settle();
     // They may have read it meanwhile.
     if (!later.length && this.#seenThrough(key) >= terminalSequence) return settle();
     const status =
@@ -441,7 +468,7 @@ export class JobAlerts {
           !callActive(sessionId) &&
           stateOf(now.finished) === offered &&
           // What was said on a call since then may have told it, which the next check finds out.
-          this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared).length === said.length &&
+          readSaid().length === said.length &&
           this.#isOpen(row)
         );
       },
@@ -455,6 +482,7 @@ export class JobAlerts {
             later.at(-1)!.at,
             terminalSequence,
             commandId,
+            isOutcome,
           ),
         }),
       forThread: () => {
@@ -562,6 +590,7 @@ export class JobAlerts {
     finishedAt: string,
     after: number,
     commandId: string,
+    isOutcome = false,
   ) {
     const { ledger, judge } = this.options;
     const { session_id: sessionId } = row;
@@ -578,7 +607,14 @@ export class JobAlerts {
       return Promise.all(
         results.map(async (result) => {
           const verdict = await judge(
-            { request, result, said, asked: [], callPlaced: false },
+            {
+              request,
+              result,
+              said,
+              asked: [],
+              callPlaced: false,
+              ...(isOutcome && { isOutcome }),
+            },
             commandId,
           );
           return verdict.told;
@@ -662,13 +698,18 @@ export class JobAlerts {
     return dispatch?.instruction.trim() || "Your request";
   }
 
-  /** What either of them said on calls of this conversation since then, for a judge to read. */
+  /**
+   * What either of them said on calls of this conversation since then, for a judge to read. With
+   * `knownAt`, only what began once that was known.
+   */
   #saidSince(
     sessionId: string,
     at: string,
     turn: "AssistantTurnFinal" | "UserTurnFinal",
     cleared: Cleared,
+    knownAt?: number,
   ): string[] {
+    const heardFrom = this.#heardFrom.get(sessionId);
     return this.#database
       .query<{ eventId: string; sequence: number; text: string }, [string, string, string]>(
         `SELECT event_id AS eventId, sequence, envelope_json->>'$.payload.text' AS text
@@ -681,6 +722,8 @@ export class JobAlerts {
       .all(sessionId, turn, at)
       .flatMap((said) => {
         if (cleared.hides(said)) return [];
+        if (knownAt !== undefined && (heardFrom?.get(said.eventId) ?? -Infinity) < knownAt)
+          return [];
         return isHiddenReply(this.#database, sessionId, said.eventId) ? REPLY_NOT_SHOWN : said.text;
       });
   }
