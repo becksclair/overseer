@@ -210,6 +210,72 @@ test("where the voice said something private is told, once and in its place", as
   ]);
 });
 
+/** What the owner does to their rules in Settings. Gives the last rule there is after it. */
+const byHand = (change: Parameters<typeof ledger.standingInstructions.change>[0]) =>
+  ledger.standingInstructions.change(change, "owner").instructions.at(-1)!;
+
+const removeOne = () => {
+  const { id, revision } = byHand({ action: "add", text: "Sign with the boathouse" });
+  byHand({ action: "delete", id, revision });
+};
+
+describe("a rule that the owner removed in Settings", () => {
+  const REMOVED =
+    "The owner removed a standing rule here. Those that still hold are in the current list.";
+  test("stands between what was said before and after it, once", () => {
+    const mac = threadOf(MAC);
+    exchange(PHONE, "Always sign with the boathouse.", "Saved.");
+    minutes(1);
+    removeOne();
+    minutes(1);
+    exchange(PHONE, "Write to the roaster.", "Sent.");
+    const lines = mac.lines();
+    expect(lines.findIndex((line) => line.includes("Always sign"))).toBeLessThan(
+      lines.indexOf(`15:01 ${REMOVED}`),
+    );
+    expect(lines.indexOf(`15:01 ${REMOVED}`)).toBeLessThan(
+      lines.findIndex((line) => line.includes("Write to the roaster")),
+    );
+    expect(lines).toContain("[Settings, Fri, 20 Nov 2026]");
+    expect(lines.join()).not.toContain("Sign with the boathouse");
+    expect(mac.lines()).toEqual([]);
+  });
+
+  test("is told to a thread that has the words itself, also while a call is up", () => {
+    exchange(MAC, "Always sign with the boathouse.", "Saved.");
+    record(MAC, "message", {});
+    record(MAC, "message", {});
+    const mac = threadOf(MAC, { onlyOtherLane: true });
+    mac.ask();
+    minutes(1);
+    removeOne();
+    expect(mac.lines()).toEqual(["[Settings, Fri, 20 Nov 2026]", `15:01 ${REMOVED}`]);
+    expect(mac.lines()).toEqual([]);
+    expect(reads()).toEqual([]);
+  });
+
+  test("is no news to a thread that begins after it and is told of nothing older", () => {
+    removeOne();
+    minutes(1);
+    exchange(PHONE, "Hello.", "Hi.");
+    const mac = threadOf(MAC);
+    expect(mac.lines().join()).not.toContain(REMOVED);
+    record(MAC, "message", {});
+    record(MAC, "message", {});
+    expect(mac.lines()).toEqual([]);
+  });
+
+  test("is not told of one that was added, changed, or removed by her", () => {
+    const mac = threadOf(MAC);
+    exchange(PHONE, "Always sign with the boathouse.", "Saved.");
+    minutes(1);
+    const added = byHand({ action: "add", text: "Sign with the pier" });
+    const { id, revision } = byHand({ ...added, action: "update", text: "Sign with the buoy" });
+    ledger.standingInstructions.change({ action: "delete", id, revision }, "assistant");
+    expect(mac.lines().join()).not.toContain(REMOVED);
+  });
+});
+
 test("a mark whose text is gone has that text told again, and nothing else", () => {
   const mac = threadOf(MAC);
   for (const topic of ["kayak", "lantern", "harpsichord"]) {

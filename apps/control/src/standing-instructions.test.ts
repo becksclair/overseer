@@ -63,3 +63,34 @@ test("standing instructions survive a daemon restart and reject stale edits acro
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("what the owner changed in Settings is known after a restart, and never what a rule said", () => {
+  const dir = mkdtempSync(join(tmpdir(), "standing-"));
+  const file = join(dir, "ledger.sqlite");
+  let ledger = new Ledger(file);
+  const reopen = () => {
+    ledger.close();
+    ledger = new Ledger(file);
+  };
+  try {
+    ledger.database.exec("DROP TABLE standing_instruction_changes; PRAGMA user_version = 91");
+    reopen();
+    const rules = ledger.standingInstructions;
+    const { id, revision } = rules.change({ action: "add", text: "Use metric." }, "owner")
+      .instructions[0]!;
+    rules.change({ action: "delete", id, revision }, "owner");
+    rules.change({ action: "add", text: "Use Celsius." }, "assistant");
+    const changes = rules.byHand;
+    expect(changes).toMatchObject([
+      { action: "add", id },
+      { action: "delete", id },
+    ]);
+    reopen();
+    expect(ledger.standingInstructions.byHand).toEqual(changes);
+    const stored = ledger.database.query("SELECT * FROM standing_instruction_changes").all();
+    expect(JSON.stringify(stored)).not.toContain("metric");
+  } finally {
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

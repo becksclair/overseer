@@ -41,7 +41,7 @@ import {
   type ThreadOf,
   threadKey,
 } from "./operator-lanes.ts";
-import type { StandingInstructionStore } from "./standing-instructions.ts";
+import { type ChangeByHand, changesByHand } from "./standing-instructions.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { saidPiece } from "./said-reads.ts";
 import {
@@ -125,7 +125,10 @@ function readMarks(marks: readonly unknown[]) {
 }
 
 /** The parts of a leg that no span covers. */
-function gapsBetween(spans: readonly Span[], { archived, last }: Leg): Span[] {
+function gapsBetween(
+  spans: readonly Span[],
+  { archived, last }: Pick<Leg, "archived" | "last">,
+): Span[] {
   const gaps: Span[] = [];
   let through = archived;
   for (const [from, to] of spans.toSorted((a, b) => a[0] - b[0])) {
@@ -909,6 +912,52 @@ function legsFor(
     : [...readLegs(database, conversationId), ...other];
 }
 
+/** What names the changes made in Settings in the marks, where no session has this ID. */
+const SETTINGS = "settings";
+
+/**
+ * The rules that the owner has removed in Settings since the thread was last told. Without this, an
+ * order of theirs that a rule was made from would stand there as if it still held. A thread that
+ * begins needs only those from after the first words that it is told.
+ */
+function rulesRemoved(
+  database: Database,
+  { sessionId, threadId }: Pick<SaidReader, "sessionId" | "threadId">,
+  known: readonly Span[],
+  first = "\u{10FFFF}",
+): { spans: Span[]; entries: Entry[] } {
+  const changes = changesByHand(database);
+  const spans = gapsBetween(known, { archived: 0, last: changes.at(-1)?.sequence ?? 0 });
+  const isNews = ({ sequence }: ChangeByHand) =>
+    spans.some(([from, to]) => sequence > from && sequence <= to);
+  // Its first record is the prompt that it begins with.
+  const hasHistory =
+    database
+      .query(`
+        SELECT 1 FROM brain_transcript_entries
+        WHERE voice_session_id = ?1 AND voice_session_id || '/' || thread_generation = ?2
+          AND sequence > 1 LIMIT 1
+      `)
+      .get(sessionId, threadId) !== null;
+  const removed = changes.filter(
+    (change) => change.action === "delete" && isNews(change) && (hasHistory || change.at >= first),
+  );
+  return {
+    spans,
+    entries: removed.map(({ sequence, at }) => ({
+      sessionId,
+      sequence,
+      at,
+      place: "Settings",
+      text: "The owner removed a standing rule here. Those that still hold are in the current list.",
+      note: "",
+      isGiven: false,
+      isSpoken: false,
+      sources: [],
+    })),
+  };
+}
+
 /**
  * What was said outside this thread since it was last told, for the prompt that is about to be
  * admitted: the messages of the other legs, and what was spoken in its own. Everything is read in
@@ -1050,9 +1099,23 @@ export function readSaidElsewhere(
 
   const { omitted } = newest;
   const limit = Math.min(MESSAGE_BYTES, Math.floor(SAID_BYTES / (late.length || 1)));
-  const entries = [...newest.entries, ...late.map((entry) => shorten(entry, limit, more))].toSorted(
+  const words = [...newest.entries, ...late.map((entry) => shorten(entry, limit, more))].toSorted(
     byTime,
   );
+  const removed =
+    conversationId === undefined
+      ? { spans: [], entries: [] }
+      : rulesRemoved(
+          database,
+          { sessionId: readerId, threadId },
+          heard.get(SETTINGS)?.spans ?? [],
+          omitted?.from ?? words[0]?.at,
+        );
+  if (removed.spans.length > 0) {
+    said[SETTINGS] = { spans: removed.spans };
+    isIdle = false;
+  }
+  const entries = [...words, ...removed.entries].toSorted(byTime);
   if (entries.length === 0) {
     if (isIdle) return;
     return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [], stated: [] };
@@ -1090,7 +1153,7 @@ export function readSaidElsewhere(
   recordGiven(
     database,
     { sessionId: readerId, threadId, lane: lane ?? "work" },
-    entries,
+    words,
     given.map(({ pointer }) => pointer),
   );
   const drawn = joinSources([
@@ -1519,7 +1582,7 @@ export type RequestWords = { isTyped: boolean; turns: readonly string[] };
 export function readConversation(
   database: Database,
   readerId: string,
-  byHand: StandingInstructionStore["byHand"] = [],
+  byHand: readonly ChangeByHand[] = [],
 ): {
   lines: RuleChangeLine[];
   shows: (taskId: string, said?: RequestWords) => boolean;
