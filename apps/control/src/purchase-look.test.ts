@@ -467,6 +467,123 @@ function whenPassing() {
   return { begun, [Symbol.dispose]: () => spy.mockRestore() };
 }
 
+describe("a second click while the request still runs, before any look", () => {
+  /** What the buyer says in words is the same each time, and decides nothing. */
+  const WORDS = "The order went through. All is clear.";
+  const buysAnd = (ends: Does): Does => {
+    return async (tools) => {
+      await tools.opens("/checkout");
+      await tools.asks();
+      await tools.click();
+      return ends(tools);
+    };
+  };
+
+  test.each<[string, Does]>([
+    ["with a result that is still open", async ({ reports }) => (await reports(WORDS)) && WORDS],
+    ["without a result", async () => WORDS],
+    [
+      "by breaking off",
+      async () => {
+        throw new Error("The worker's model broke off");
+      },
+    ],
+  ])("needs a card once the buyer has ended %s", async (_, ends) => {
+    let second = "";
+    const at = await shopping(async (tools) => (second = await tools.click()), buysAnd(ends));
+    const said = at.desk.say(
+      "buy",
+      "Order notebooks",
+      [],
+      [spawn("Buy"), spawn("Look"), "answers"],
+    );
+    const first = await at.desk.card();
+    at.desk.approve(first);
+    const next = await at.desk.card(first);
+    expect(next.reason).toContain("2 × Blue notebook, A5 for EUR 23.40 at Paper & Twine");
+    expect(next.reason).toContain("its outcome is not known");
+    at.desk.approve(next, "deny");
+    await said;
+    expect(second).toContain("did not run");
+    expect(at.shop.orders).toBe(1);
+  });
+
+  test("needs a card once the buyer was stopped after its click", async () => {
+    let second = "";
+    const at = await shopping(
+      async (tools) => (second = await tools.click()),
+      buysAnd(async ({ isStopped }) => {
+        const { coordinator, ledger } = at.work;
+        const { agentId } = ledger.subagents.listForSession("mac")[0]!;
+        void coordinator.stop(coordinator.jobOf(agentId)!.id, () => true);
+        await isStopped;
+        return WORDS;
+      }),
+    );
+    const said = at.desk.say(
+      "buy",
+      "Order notebooks",
+      [],
+      [spawn("Buy"), spawn("Look"), "answers"],
+    );
+    const first = await at.desk.card();
+    at.desk.approve(first);
+    at.desk.approve(await at.desk.card(first), "deny");
+    await said;
+    expect(second).toContain("did not run");
+    expect(at.shop.orders).toBe(1);
+  });
+
+  test("asks once for all steps of a job that the owner lets go on", async () => {
+    const at = await shopping(
+      async ({ click }) => (await click()) + (await click()) + (await click()),
+      buysAnd(async () => "Still open"),
+    );
+    const said = at.desk.say(
+      "buy",
+      "Order notebooks",
+      [],
+      [spawn("Buy"), spawn("Look"), "answers"],
+    );
+    const first = await at.desk.card();
+    at.desk.approve(first);
+    at.desk.approve(await at.desk.card(first));
+    await said;
+    expect(at.shop.orders).toBe(4);
+  });
+
+  test("needs none after a result that settles it, as for another form", async () => {
+    const at = await shopping(
+      ({ click }) => click(),
+      buysAnd(({ reports }) => reports("Listed as PT-1001", true)),
+    );
+    await at.order([spawn("Buy"), spawn("Look"), "answers"]);
+    expect(at.shop.orders).toBe(2);
+  });
+
+  test("leaves the list of orders open to everybody, and to a look after that", async () => {
+    const seen: string[] = [];
+    let runs = 0;
+    const at = await shopping(
+      async ({ opens, uses }) => {
+        seen.push(await opens("/orders"));
+        if (!runs++) await uses("browser_scroll", { tab_id: "tab-1", delta_y: 400 });
+        return "Still open";
+      },
+      async ({ asks, click }) => {
+        const approved = await asks();
+        await click();
+        return approved;
+      },
+    );
+    // The only card is the one before the purchase.
+    await at.order([spawn("Buy"), spawn("Look at the list"), later, "answers"]);
+    await until(() => seen.length === 2);
+    for (const page of seen) expect(page).toContain("No orders");
+    expect(at.shop.orders).toBe(1);
+  });
+});
+
 describe("a later look", () => {
   test("goes on after her answer, reads the list again, and its result reaches the owner", async () => {
     const isAnswered = Promise.withResolvers<void>();
@@ -705,7 +822,7 @@ describe("a later look", () => {
     const first = await at.desk.card();
     at.desk.approve(first);
     const next = await at.desk.card(first);
-    expect(next.reason).toContain("You approved a purchase in the same request");
+    expect(next.reason).toContain("2 × Blue notebook, A5 for EUR 23.40 at Paper & Twine");
     expect(at.shop.orders).toBe(1);
     // What stays within the plugin by its own word needs no card.
     expect(at.work.notes).toContain("remember A note");

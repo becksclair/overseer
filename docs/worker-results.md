@@ -93,6 +93,8 @@ Code holds the limits, whatever access the plugin has:
   and `browser_navigate` of the owner's browser plugin, `navigate_page` and `new_page` of Chrome
   DevTools MCP and `browser_navigate` of Playwright MCP, with arguments that change nothing about that.
   A script to run in the page or a reload does not. Any other tool that takes a `url` may be a button.
+  Scrolling with `browser_scroll` of the owner's browser plugin counts as reading, so an address stays
+  open to a look after it.
 - Nobody can tell which call paid. So the address must have been opened after the last call since the
   approval that did more than open one, and nothing until then may have named its path, in whatever
   argument of whatever call. The path counts as it is written and as a browser asks for it, so
@@ -153,15 +155,41 @@ What this does not cover:
   the look can open it again. Any worker of the request can do that before the look begins, and with full
   access for the plugin it needs no new card. Without full access each opening of an address brings up
   the plugin's card, and a look puts up none, so it can never open one.
-- As long as no look has begun, code does not stop a second click. Whoever holds the approval can make
-  it, and with full access for the plugin so can any other worker of that request. That places a second
-  order without another card, as it was before there were looks. Clicks on the screen with Computer Use
-  are not checked one by one. All of this is left to the model: it is told of the one click, and a worker
-  that asks before it clicks hears that the approval is another job's.
+- As long as no look has begun, code stops a second click only by the rule in
+  [One approval, one purchase](#one-approval-one-purchase), which says what it leaves to the model.
 - A second purchase in a request with an unclear first one can cost more cards: for a click that was
   approved before the look, and for whatever its job does after the click that could pay.
 - A look that turns out to be of no use only reads. It still closes the approvals.
 - A later request of the owner starts anew. It has the usual cards of its plugins.
+
+## One approval, one purchase
+
+An approved purchase is one click, and only the model knows which one. Code knows who had the approval,
+with which plugin that job then did something that could pay, and whether the result it filed settles
+its job (`answered`). It never reads that from what the worker writes. If such a job ends its turn
+without that result, its approval is used up. For the rest of the request each call that could pay with
+the same plugin then needs a card, whichever job makes it, before any look and with full access too.
+
+- One card is enough. It names the purchase, says that its outcome is not known and that this step could
+  pay for it again. A yes lets that job go on with that plugin for the rest of the request. Another job,
+  another plugin that the click can have been made with, or another purchase with an open outcome has a
+  card of its own. If each step has a card for another reason, such as the plugin's access or a check
+  after the last reply, a yes covers that step alone and the card promises no more.
+- These never need that card: reading, tools that say that they destroy nothing and reach nobody else,
+  opening an address and scrolling with the tools that are known to do only that. None of them is taken
+  for the click either.
+- A job that gets an approval for another purchase can make that click.
+- It lives in memory with the approval, so nothing of it is known after a restart.
+
+What it does not catch, and leaves to the model:
+
+- A second click of the same job before its turn ends, or of another job meanwhile.
+- A result that is filed as settled although it is not. Once a turn with a possible click has ended with
+  one, later turns of that job do not open the question again.
+- An approval that she kept to herself while a worker clicked, and clicks on the screen with Computer Use.
+- A second click with another plugin, or in a later request.
+- Another purchase by a job that the owner let go on with that plugin.
+- A payment by opening an address, or with a tool that wrongly says that it is harmless.
 
 ## Who holds what
 

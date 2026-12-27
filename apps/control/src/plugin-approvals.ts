@@ -47,7 +47,14 @@ import type {
 } from "./portable-mcp-pool.ts";
 import { isHarmless } from "./portable-mcp-pool.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
-import { lookLimits, mayHavePaid, openingOf, reopenable, type Opening } from "./purchase-look.ts";
+import {
+  lookLimits,
+  mayHavePaid,
+  onlyScrolls,
+  openingOf,
+  reopenable,
+  type Opening,
+} from "./purchase-look.ts";
 import { mayBeSameOrder, type PurchaseOrder } from "./purchase-order.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 
@@ -264,10 +271,24 @@ const NO_SUCH_PURCHASE = "This request has no approval of a purchase with that I
 const NOT_USED =
   "Nothing but reading has followed that approval, so its click was not made and nothing was bought. There is nothing to look after.";
 
-const mayPayTwice = (who: string) =>
+const nobodyCanTell = (who: string) =>
   `${who} approved a purchase in the same request, and nobody can tell whether this would pay again.`;
-const MAY_PAY_AGAIN = mayPayTwice("You");
-const AFTER_PURCHASE = `${mayPayTwice("The owner")} It needs the owner's answer on a new card, and none could be shown for it now. Report what you have, and that this was not done.`;
+const MAY_PAY_AGAIN = nobodyCanTell("You");
+/** For the card of a call that could pay once more for something that may be bought already. */
+function mayBeBought(orders: readonly PurchaseOrder[], goesOnWith: string | undefined) {
+  const named = orders.map(
+    (order) =>
+      `${shownLine(order.items, "something")} for ${shownLine(purchaseName(order), "a price")}`,
+  );
+  const known =
+    named.length === 1
+      ? `An earlier purchase in this request may have gone through, and its outcome is not known: ${named[0]}. This step could pay for it again.`
+      : `Earlier purchases in this request may have gone through, and their outcome is not known: ${named.join("; ")}. This step could pay for one of them again.`;
+  return goesOnWith === undefined
+    ? known
+    : `${known} If you approve, the same job goes on with "${goesOnWith}" for the rest of this request without asking at each step.`;
+}
+const AFTER_PURCHASE = `${nobodyCanTell("The owner")} It needs the owner's answer on a new card, and none could be shown for it now. Report what you have, and that this was not done.`;
 /** With a no, for a job that can have had an approval from before. */
 const NO_APPROVAL_HOLDS =
   " No approval of a purchase from earlier in this request holds any more, for any order or any job, so the next one needs a new card.";
@@ -448,6 +469,8 @@ type Acted = {
   plugin: string;
   server: string;
   tool: string;
+  /** The helper that made it, or else it was the operator. */
+  by: string | undefined;
   matches: readonly string[];
   /** Only for the last click of a purchase. */
   purchase?: {
@@ -474,7 +497,16 @@ type Acted = {
     compared: number;
     /** A look has begun since, at this or another purchase of the request, so it no longer holds. */
     isLookedAfter?: true;
+    /** What who has it did while it held, each of which can have been its click. */
+    mayBeClick: Acted[];
+    /** Known once the turn that can have made the click is over: whether its result settles it. */
+    outcome?: "clear" | "unclear";
   };
+  /**
+   * The purchases of unclear outcome that its card named. The owner's yes to that lets the same job
+   * go on with the same plugin.
+   */
+  accepts?: readonly Click[];
   /** The purchase that it can have been the click of. Known only once a look has begun. */
   spends?: object;
   isRead: boolean;
@@ -485,6 +517,7 @@ type Acted = {
   /** The action that she had stated for it, if she had, or each that it can have been. */
   asked?: string[];
 };
+type Click = NonNullable<Acted["purchase"]>;
 
 /**
  * The saved draft, or whatever else the plugin's review reads, stays itself when it is changed and
@@ -1060,7 +1093,7 @@ export class PluginApprovals {
     const hasLook = () => acted.some(({ purchase }) => purchase?.isLookedAfter === true);
     /**
      * Whether the approval of a purchase still holds. What the question about a purchase says and
-     * which calls need a card both go by this.
+     * which calls need a card both go by this. It says nothing of whether the click was made.
      */
     const holds = ({ state, purchase }: Acted) =>
       state === "approved" &&
@@ -1071,14 +1104,39 @@ export class PluginApprovals {
     const closeAll = () => {
       for (const { purchase } of callsSoFar()) if (purchase) purchase.isClosed = true;
     };
+    /** The purchases that a job may go on after, because the owner said so knowing of them. */
+    const acceptedBy = ({ plugin, by }: { plugin: string; by?: string | undefined }) =>
+      callsSoFar().flatMap((what) =>
+        what.plugin === plugin && what.by === by ? (what.accepts ?? []) : [],
+      );
     /**
-     * Whether nobody can tell if a click of `by` would pay for something once more. That is so once a
-     * look has begun or the request is over, though not for the job whose approval still holds.
+     * Whether nobody can tell if a call would pay for something once more, and then the purchases
+     * whose outcome is open. That is so once a look has begun or the request is over. It is also so in
+     * the plugin that a click can have been made with, once the job that had the approval has ended
+     * its turn without a result that settles it. It is not so for a job whose approval is yet to be
+     * used, nor for one that the owner let go on.
      */
-    const isAfterPurchase = (by: string | undefined) =>
-      (hasLook() || !current()) &&
-      hasBought() &&
-      !acted.some((what) => what.purchase?.worker === by && holds(what));
+    const mayPayTwice = (
+      call: ToolOfServer & { arguments: Record<string, unknown>; by?: string | undefined },
+    ): Click[] | undefined => {
+      const { plugin, tool, arguments: args, by } = call;
+      if (!hasBought() || isHarmless(tool.annotations) || onlyScrolls(tool.name, args)) return;
+      if (
+        acted.some((what) => what.purchase?.worker === by && !what.purchase?.outcome && holds(what))
+      )
+        return;
+      const accepted = new Set(acceptedBy(call));
+      const purchases = callsSoFar().flatMap(({ state, purchase }) =>
+        purchase && state === "approved" && !accepted.has(purchase) ? purchase : [],
+      );
+      const unclear = purchases.filter(
+        ({ outcome, mayBeClick }) =>
+          outcome === "unclear" &&
+          mayBeClick.some((one) => one.plugin === plugin && one.state !== "not_run"),
+      );
+      const isOver = !current() || purchases.some(({ isLookedAfter }) => isLookedAfter);
+      return isOver || (unclear.length && !openingOf(tool.name, args)) ? unclear : undefined;
+    };
     const authorize: PortableMcpCallAuthorization = async ({
       plugin,
       server,
@@ -1099,6 +1157,7 @@ export class PluginApprovals {
       answered,
       goesAsAsked,
       requestChanged,
+      isCardForFollowUp,
       onCard,
       onQueued,
       outcome: callOutcome,
@@ -1118,7 +1177,21 @@ export class PluginApprovals {
       const valid = () =>
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
       const mayPayAgain = () =>
-        !purchase && !isOwnTool && !isHarmless(tool.annotations) && isAfterPurchase(by);
+        purchase || isOwnTool
+          ? undefined
+          : mayPayTwice({ plugin, server, tool, arguments: toolArgs, by });
+      let accepts: Acted["accepts"];
+      /** What the card says about that, if there is anything to say. */
+      const paysTwice = () => {
+        const unclear = mayPayAgain();
+        if (!unclear?.length) return unclear && MAY_PAY_AGAIN;
+        // Any other reason for a card holds for each call, and so do cards after the last reply.
+        accepts = isCardForFollowUp && !acted.isOwnerSilent ? unclear : undefined;
+        return mayBeBought(
+          unclear.map(({ order }) => order),
+          accepts && shownLine(plugin, "plugin"),
+        );
+      };
       const to = message ? recipients(message) : purchase && purchaseName(purchase);
       const matches = matchesOf(subject, message, toolArgs);
       const asksFor = {
@@ -1208,20 +1281,22 @@ export class PluginApprovals {
       const record = (state: "approved" | "declined", card: PluginMcpApproval | undefined) => {
         const isRead = tool.annotations?.readOnlyHint === true;
         if (isRead && state === "declined") return;
+        const isScroll = onlyScrolls(tool.name, toolArgs);
         // Which order an answer was about, code cannot tell for sure, so a no ends every earlier
         // approval. Once a look has begun, any answer does.
         if (purchase && (state === "declined" || purchase.isChanged || hasLook())) closeAll();
         const opens = purchase || message || isRead ? undefined : openingOf(tool.name, toolArgs);
-        const canPay = !purchase && !isOwnTool && !isHarmless(tool.annotations);
+        const canPay = !purchase && !isOwnTool && !isScroll && !isHarmless(tool.annotations);
+        const held = canPay
+          ? callsSoFar().filter((what) => what.purchase?.worker === by && holds(what))
+          : [];
         // Before a look, code cannot tell the click from the calls that lead to it.
-        const spent =
-          canPay && hasLook()
-            ? callsSoFar().find((what) => what.purchase?.worker === by && holds(what))
-            : undefined;
+        const spent = hasLook() ? held[0] : undefined;
         const call: Acted = {
           plugin,
           server,
           tool: tool.name,
+          by,
           matches: own,
           ...(purchase && {
             purchase: {
@@ -1231,16 +1306,20 @@ export class PluginApprovals {
               worker: purchase.worker,
               knownTo: new Set([purchase.worker]),
               compared: 0,
+              mayBeClick: [],
             },
           }),
+          ...(state === "approved" && accepts && { accepts }),
           ...(action && !isRead && { asked: action.of.map(actionKey) }),
           ...(spent && { spends: spent.purchase }),
-          isRead,
+          isRead: isRead || isScroll,
           ...(opens && { opens }),
           args: toolArgs,
           state,
         };
         acted.add(call);
+        if (state === "approved" && !opens)
+          for (const { purchase: click } of held) click!.mayBeClick.push(call);
         if (state === "approved") void callOutcome?.then((cameTo) => (call.state = cameTo));
       };
       let doubt: string | undefined;
@@ -1457,7 +1536,7 @@ export class PluginApprovals {
             doubt = "Another message went to them meanwhile.";
           else settlesRecipient = !!stated?.unproven;
         }
-        if (!doubt && mayPayAgain()) doubt = MAY_PAY_AGAIN;
+        doubt ??= paysTwice();
         // The owner's words do not outlast the request that they started.
         if (!doubt && !current() && !options.goesOn?.()) doubt = "That request is over.";
         if (!doubt && this.#waiting(session, asksFor, message)) return settle("busy");
@@ -1582,11 +1661,13 @@ export class PluginApprovals {
       if (acted.isOwnerSilent)
         candidate.reason +=
           " This comes from a check after the last reply. You have not said anything since.";
-      if (!doubt && mayPayAgain()) candidate.reason += ` ${MAY_PAY_AGAIN}`;
+      const twice = paysTwice();
       if (doubt)
         candidate.reason = message
           ? doubt
           : `${candidate.reason} You asked for this, but it needs your look: ${doubt}`;
+      if (twice && twice !== doubt && !(doubt && twice === MAY_PAY_AGAIN))
+        candidate.reason += ` ${twice}`;
       if (settlesRecipient && stated?.asked) {
         const name = quotedLabel(stated.asked.to);
         if (options.spanish) {
@@ -1814,16 +1895,28 @@ export class PluginApprovals {
         if (held.hasOwnerAdded)
           return "The owner has said something since that approval, so it cannot be handed over. Ask them again.";
         const click = held.what.purchase!;
-        if (!holds(held.what))
-          return "That approval no longer holds for any job, so there is nothing to hand over. That click needs a new card.";
+        const ended =
+          "That approval no longer holds for any job, so there is nothing to hand over. That click needs a new card.";
+        if (!holds(held.what)) return ended;
         if (click.handed)
           return "That approval was handed over before, which can be done only once. Its click is for the job that got it then, and for no other.";
+        if (click.outcome === "unclear") return ended;
         if (click.worker !== from)
           return "That approval is another job's. Only that job can hand it over.";
         return () => {
           click.worker = to;
           click.handed = "waits";
+          // Who had it said that they had not made the click.
+          click.mayBeClick = [];
+          delete click.outcome;
         };
+      },
+      turnEnded({ worker, isClear }: { worker: string; isClear: boolean }) {
+        for (const { purchase } of callsSoFar()) {
+          if (purchase?.worker !== worker || purchase.outcome) continue;
+          if (purchase.mayBeClick.some(({ state }) => state !== "not_run"))
+            purchase.outcome = isClear ? "clear" : "unclear";
+        }
       },
       lookAfter: (approvalId: string, plugins: readonly string[]) => {
         const purchase = approvedPurchase(approvalId)?.what;
@@ -1873,7 +1966,9 @@ export class PluginApprovals {
         const args = fingerprint({ args: call.arguments });
         const same = calls.findLast(({ what }) => what.matches.includes(args));
         if (same?.repeat === "unclear") return "ask" as const;
-        if (acted.isOwnerSilent || isAfterPurchase(call.by)) return "harmless" as const;
+        if (acted.isOwnerSilent || mayPayTwice(call)) return "harmless" as const;
+        // They let this job go on, although they knew that it could pay again.
+        if (acceptedBy(call).length) return;
         if (calls.some(({ what }) => what.state !== "declined")) return "low_risk" as const;
       },
     });

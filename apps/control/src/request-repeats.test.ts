@@ -13,6 +13,7 @@ import { Ledger } from "./ledger.ts";
 import { installMessenger } from "./messenger-plugin-fixture.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { askToBuy } from "./purchase.ts";
+import type { RequestProgress } from "./request-progress.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -44,7 +45,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     threadGeneration: 1,
     contextEpoch: 1,
   };
-  const progress = { run: 0, additions: 0 };
+  const progress: RequestProgress = { run: 0, additions: 0 };
   let cards = 0;
   let answer: "approve" | "deny" | undefined = "approve";
   let reason = "";
@@ -113,6 +114,22 @@ async function request(permissionTier: (typeof TIERS)[number]) {
       const look = authorize.lookAfter!(approvalId, ["browser"]);
       return typeof look === "string" ? look : look.begin();
     },
+    installBrowser: messenger.installBrowser,
+    turnEnds: (worker: string, isClear: boolean) => authorize.turnEnded!({ worker, isClear }),
+    /** A call that was allowed and then never reached the plugin. */
+    comesToNothing: (by: string) =>
+      authorize({
+        plugin: "messenger",
+        server: "messenger",
+        tool: { name: "next", inputSchema: {} },
+        arguments: {},
+        permissionTier: "full_access",
+        decision: "allow",
+        by,
+        outcome: Promise.resolve("not_run"),
+      }),
+    /** Overseer has sent the request back by itself after a reply. */
+    goesOnAlone: () => void Object.assign(progress, { run: progress.run + 1, isOwnerSilent: true }),
     /** What the start of a look asks first, and all that one asks that joins another. */
     mayLook: (approvalId: string) =>
       typeof authorize.lookAfter!(approvalId, ["browser"]) === "function",
@@ -131,8 +148,8 @@ async function request(permissionTier: (typeof TIERS)[number]) {
       return bind(scope);
     },
     /** Runs a tool, and returns what the model is told if it did not run. */
-    async use(tool: string, args: object = {}, by?: string) {
-      const id = { plugin: "messenger", server: "messenger" };
+    async use(tool: string, args: object = {}, by?: string, plugin = "messenger") {
+      const id = { plugin, server: plugin };
       const { followUpLimit } = authorize;
       try {
         await messenger.workers.pool.callTool(id, tool, args, {
@@ -540,6 +557,205 @@ describe("once a look has begun, no approval from before lets anybody click", ()
     await asks(at, 23.4);
     expect(await clicks(at)).toBe(true);
     expect(await clicks(at)).toBe(false);
+  });
+});
+
+describe("once the job with the approval has ended its turn after a possible click", () => {
+  type At = Awaited<ReturnType<typeof request>>;
+  const NAMED = "2 × Blue notebook for EUR 23.40 at Paper & Twine";
+  const ONE_CARD = "for the rest of this request without asking at each step";
+  /** Whether a step of `by` goes out, and how many cards that took. */
+  async function step(at: At, by?: string, plugin?: string, tool = "next", args = {}) {
+    const [cards, calls] = [at.cards(), at.calls.length];
+    await at.use(tool, args, by, plugin);
+    return [at.calls.length > calls ? "went" : "stayed", at.cards() - cards];
+  }
+  async function buys(at: At, worker: string, isClear?: boolean, more: { shop?: string } = {}) {
+    const answer = await at.asksToBuy(23.4, { worker, ...more });
+    expect(answer.kind).toBe("approved");
+    expect(await step(at, worker)).toEqual(["went", 0]);
+    if (isClear !== undefined) at.turnEnds(worker, isClear);
+    return idOf(answer);
+  }
+
+  test("no other job can click again without a card if the outcome is open", async () => {
+    for (const by of ["buyer", "other", undefined]) {
+      const at = await request("full_access");
+      const approvalId = await buys(at, "buyer", false);
+      at.declines();
+      expect(await step(at, by)).toEqual(["stayed", 1]);
+      expect(at.reason()).toContain(NAMED);
+      expect(at.reason()).toContain("its outcome is not known");
+      expect(at.reason()).toContain("This step could pay for it again.");
+      expect(at.handOver({ approvalId, from: "buyer", to: "other" })).toContain("no longer holds");
+      // A no lets nothing through after it.
+      expect(await step(at, by)).toEqual(["stayed", 1]);
+    }
+  });
+
+  test("nothing changes if its result settles the job", async () => {
+    const at = await request("full_access");
+    await buys(at, "buyer", true);
+    for (const by of ["buyer", "other", undefined]) expect(await step(at, by)).toEqual(["went", 0]);
+    // What it does later says nothing more about the purchase.
+    at.turnEnds("buyer", false);
+    expect(await step(at, "other")).toEqual(["went", 0]);
+  });
+
+  test("nothing changes while that turn still runs, or once another job has ended its own", async () => {
+    const at = await request("full_access");
+    await buys(at, "buyer");
+    at.turnEnds("other", false);
+    for (const by of ["buyer", "other", undefined]) expect(await step(at, by)).toEqual(["went", 0]);
+  });
+
+  test("one yes covers the rest of that job with that plugin, and nothing else", async () => {
+    const at = await request("full_access");
+    await at.installBrowser();
+    await at.asksToBuy(23.4, { worker: "buyer" });
+    for (const plugin of ["messenger", "browser"]) await step(at, "buyer", plugin);
+    at.turnEnds("buyer", false);
+    expect(await step(at, "other")).toEqual(["went", 1]);
+    expect(at.reason()).toContain(`the same job goes on with "messenger" ${ONE_CARD}`);
+    for (const tool of ["next", "click", "post"])
+      expect(await step(at, "other", undefined, tool, NOTE)).toEqual(["went", 0]);
+    at.sentBack();
+    expect(await step(at, "other", undefined, "click", { text: "Continue" })).toEqual(["went", 0]);
+    at.declines();
+    expect(await step(at, "other", "browser", "click", { text: "Pay" })).toEqual(["stayed", 1]);
+    expect(await step(at, "third", undefined, "click", { text: "Pay" })).toEqual(["stayed", 1]);
+  });
+
+  test("the same order is still not asked about twice", async () => {
+    const at = await request("full_access");
+    await buys(at, "buyer", false);
+    for (const worker of ["buyer", "other"])
+      expect(await at.asksToBuy(23.4, { worker })).toMatchObject({
+        kind: "denied",
+        reason: expect.stringMatching(/the order may have gone through/iu),
+      });
+    expect(at.cards()).toBe(1);
+  });
+
+  test("a yes covers no purchase that its card did not name", async () => {
+    const at = await request("full_access");
+    await buys(at, "buyer", false);
+    expect(await step(at, "other")).toEqual(["went", 1]);
+    await buys(at, "second buyer", false, { shop: "Pens & Co" });
+    at.declines();
+    expect(await step(at, "other")).toEqual(["stayed", 1]);
+    expect(at.reason()).toContain("EUR 23.40 at Pens & Co");
+    expect(at.reason()).not.toContain("Paper & Twine");
+    expect(await step(at, "third")).toEqual(["stayed", 1]);
+    expect(at.reason()).toContain(`${NAMED}; 2 × Blue notebook for EUR 23.40 at Pens & Co`);
+  });
+
+  test("another plugin goes on, as the click was not made with it", async () => {
+    const at = await request("full_access");
+    await at.installBrowser();
+    await buys(at, "buyer", false);
+    expect(await step(at, "other", "browser")).toEqual(["went", 0]);
+  });
+
+  test.each([
+    ["look", NOTE],
+    ["remember", NOTE],
+    ["browser_scroll", { tab_id: "1", delta_y: 400 }],
+    ["browser_navigate", { tab_id: "1", url: "http://127.0.0.1:1/orders" }],
+  ])("%s has no card, and is not taken for the click", async (tool, args) => {
+    for (const isClear of [true, false]) {
+      const at = await request("full_access");
+      await at.asksToBuy(23.4, { worker: "buyer" });
+      await at.use(tool, args, "buyer");
+      await at.comesToNothing("buyer");
+      at.turnEnds("buyer", isClear);
+      expect(await step(at, "other")).toEqual(["went", 0]);
+      // The click is still to be made, and its approval stands.
+      expect(await step(at, "buyer")).toEqual(["went", 0]);
+      at.turnEnds("buyer", false);
+      at.declines();
+      expect((await step(at, "other", undefined, tool, args))[1]).toBe(0);
+      expect(await step(at, "other")).toEqual(["stayed", 1]);
+    }
+  });
+
+  test("a call that does more than scroll or open an address has a card", async () => {
+    const at = await request("full_access");
+    await buys(at, "buyer", false);
+    at.declines();
+    const scroll = { tab_id: "1", delta_y: 400, script: "pay()" };
+    expect(await step(at, "other", undefined, "browser_scroll", scroll)).toEqual(["stayed", 1]);
+    const opens = { tab_id: "1", url: "http://127.0.0.1:1/orders", timeout: 5 };
+    expect(await step(at, "other", undefined, "browser_navigate", opens)).toEqual(["stayed", 1]);
+  });
+
+  test("a purchase that was handed over counts for the job that got it", async () => {
+    for (const isClear of [true, false]) {
+      const at = await request("full_access");
+      const approvalId = idOf(await at.asksToBuy(23.4, { worker: "first" }));
+      // By handing it over it says that this was not the click, whatever it had filed before.
+      await step(at, "first");
+      if (!isClear) at.turnEnds("first", true);
+      (at.handOver({ approvalId, from: "first", to: "buyer" }) as () => void)();
+      at.turnEnds("first", false);
+      expect(await step(at, "other")).toEqual(["went", 0]);
+      // It has done nothing yet.
+      at.turnEnds("buyer", false);
+      expect(await step(at, "other")).toEqual(["went", 0]);
+      expect((await at.asksToBuy(23.4, { worker: "buyer" })).kind).toBe("approved");
+      expect(at.cards()).toBe(1);
+      await step(at, "buyer");
+      at.turnEnds("buyer", isClear);
+      at.declines();
+      expect(await step(at, "other")).toEqual(isClear ? ["went", 0] : ["stayed", 1]);
+    }
+  });
+
+  test("the approval of another purchase lets its own job click", async () => {
+    const at = await request("full_access");
+    await buys(at, "buyer", false);
+    await buys(at, "second buyer", undefined, { shop: "Pens & Co" });
+    at.declines();
+    expect(await step(at, "third")).toEqual(["stayed", 1]);
+  });
+
+  test("a no to a later question does not take the open one off the record", async () => {
+    const at = await request("full_access");
+    await buys(at, "buyer");
+    at.declines();
+    expect((await at.asksToBuy(12, { worker: "buyer", shop: "Pens & Co" })).kind).toBe("denied");
+    at.turnEnds("buyer", false);
+    expect(await step(at, "other")).toEqual(["stayed", 1]);
+    expect(at.reason()).toContain(NAMED);
+  });
+
+  test("a yes also holds after a look has begun, and ends with the request", async () => {
+    const at = await request("full_access");
+    await at.installBrowser();
+    expect(at.lookAfter(await buys(at, "buyer", false))).toBeFunction();
+    expect(await step(at, "other")).toEqual(["went", 1]);
+    expect(at.reason()).toContain(NAMED);
+    expect(await step(at, "other")).toEqual(["went", 0]);
+    // With another plugin each step is asked about, as after any purchase that is looked after.
+    for (const _ of ["one", "two"]) expect(await step(at, "other", "browser")).toEqual(["went", 1]);
+    expect(at.reason()).not.toContain(ONE_CARD);
+    at.ends();
+    expect(await step(at, "other")).toEqual(["stayed", 0]);
+  });
+
+  test("no yes covers more than its step if a card comes up at each step anyway", async () => {
+    for (const isAlone of [true, false]) {
+      const at = await request(isAlone ? "full_access" : "allow_low_risk");
+      await at.asksToBuy(23.4, { worker: "buyer" });
+      await at.use("next", {}, "buyer");
+      at.turnEnds("buyer", false);
+      if (isAlone) at.goesOnAlone();
+      for (const text of ["one", "two"]) {
+        expect(await step(at, "other", undefined, "click", { text })).toEqual(["went", 1]);
+        expect(at.reason()).toContain(NAMED);
+        expect(at.reason()).not.toContain(ONE_CARD);
+      }
+    }
   });
 });
 

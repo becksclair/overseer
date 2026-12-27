@@ -465,8 +465,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * whatever their settings. `low_risk`: an earlier run acted with this tool, so full access does
    * not cover what would need approval without it. `ask`: an earlier run made exactly this call, and
    * the owner has said something since, so only they know whether they want it again. `harmless` also
-   * holds where a call could pay once more for a purchase that the owner approved. `by` is the helper
-   * that makes the call, if one does.
+   * holds where a call could pay once more for a purchase that the owner approved, until they let
+   * that helper go on with that plugin. `by` is the helper that makes the call, if one does.
    */
   followUpLimit?:
     | ((call: {
@@ -497,6 +497,11 @@ export type PortableMcpCallAuthorization = ((invocation: {
   handOver?:
     | ((purchase: { approvalId: string; from?: string; to?: string }) => string | (() => void))
     | undefined;
+  /**
+   * Tells that the turn of a helper is over, and whether it filed a result that settles its job.
+   * Without one, a click that it can have made with an approval may or may not have bought something.
+   */
+  turnEnded?: ((turn: { worker: string; isClear: boolean }) => void) | undefined;
   /** What a later look at an approved purchase may do with these plugins, or why there is none. */
   lookAfter?:
     | ((approvalId: string, plugins: readonly string[]) => string | PurchaseLook)

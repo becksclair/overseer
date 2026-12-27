@@ -3,6 +3,7 @@ import { mayBeSameOrder, type PurchaseOrder } from "./purchase-order.ts";
 
 const ORDER: PurchaseOrder = {
   shop: "Paper & Twine (paper-and-twine.example)",
+  items: "2 × Blue notebook, A5",
   price: "EUR 27.80",
 };
 
