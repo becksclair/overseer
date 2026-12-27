@@ -12685,7 +12685,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
         if (isCurrent) (task.narration ??= []).push(text);
         // Its note still goes to the voice, with whatever it is told next.
-        if (forVoice && isCurrent) (task.replies ??= []).push({ text: "", forVoice });
+        if (forVoice && isCurrent) {
+          const rest: Reply = { text: "", forVoice };
+          const until = answersUntil.get(reply);
+          if (until !== undefined) answersUntil.set(rest, until);
+          (task.replies ??= []).push(rest);
+        }
       })
       .finally(() => {
         task.pendingReplyChecks! -= 1;
@@ -13016,12 +13021,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /** What the owner added that a reply came too early to answer. */
-  const addedSince = (task: TaskDispatch, reply: Reply) => {
+  const addedSince = (task: ActiveTask, reply: Reply) => {
     const until = answersUntil.get(reply);
+    // Nobody knows which of them were lost, and those are not with the work.
+    if (until === undefined || task.hasLostAddition) return [];
     const additions = additionsTo(task);
     const last = additions.findIndex(({ steerId }) => steerId === until);
-    if (last < 0 && until !== task.commandId) return [];
-    return additions.slice(last + 1).filter(({ state }) => state === "completed");
+    const isTheirs = last >= 0 || until === task.commandId;
+    // The daemon prompted that itself, and it is in no list but the one of what was accepted. After a
+    // restart that one begins anew, so then an addition can be missing here, but none is made up.
+    const { acceptedFollowups: sent = [] } = task;
+    const at = sent.indexOf(until);
+    return additions.filter(
+      ({ state, steerId }, index) =>
+        state === "completed" && (isTheirs ? index > last : at >= 0 && sent.indexOf(steerId) > at),
+    );
   };
 
   /**

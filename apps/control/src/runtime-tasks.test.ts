@@ -263,6 +263,38 @@ const lateAnswers = async (
   };
 };
 
+/** A task that tells each part at once. */
+const partTask = async (options: Parameters<typeof voiceTask>[1] = {}) => {
+  const operator = new FakeOperator();
+  const voice = await voiceTask(operator, { partialReplyDelayMs: 0, ...options });
+  return {
+    ...voice,
+    operator,
+    /** Returns the ID that the operator got. */
+    async add(instruction: string) {
+      await voice.runtime.handleOpenAiFunctionCall({
+        ...voice.voiceCall,
+        providerCallId: instruction,
+        name: "steer_operator",
+        instruction,
+      });
+      return operator.actions.at(-1)!.commandId;
+    },
+    /** What the voice got with the part that has these words. */
+    async told(words: string) {
+      const find = () =>
+        voice.openAiRealtime.outputs.find(({ output }) => {
+          const { status, summary } = output as { status: string; summary?: string };
+          return status === "partial" && summary?.includes(words);
+        });
+      await until(() => find() !== undefined);
+      const { output, request } = find()!;
+      const { added } = output as { added?: string[] };
+      return { added, answers: request?.split("\n").slice(1) };
+    },
+  };
+};
+
 /** A task that was sent, without an answer that says whether the operator took it up. */
 const uncertainTask = async (operator: HeldSendOperator) => {
   const runtime = await createT3OperatorRuntime({
@@ -4011,51 +4043,101 @@ describe("sending work back to the operator", () => {
     }
   });
 
-  test.each([
-    ["the request alone", 0, 0],
-    ["the first addition", 1, 1],
-    ["everything", 2, 2],
-    ["something nobody knows", undefined, 2],
-  ] as const)("a part that answers %s names what was added since", async (_, read, answered) => {
-    const operator = new FakeOperator();
-    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
-      partialReplyDelayMs: 0,
-    });
-    try {
-      const add = (instruction: string) =>
-        runtime.handleOpenAiFunctionCall({
-          ...voiceCall,
-          providerCallId: instruction,
-          name: "steer_operator",
-          instruction,
-        });
-      const isPart = ({ output }: (typeof openAiRealtime.outputs)[number]) =>
-        (output as { status: string }).status === "partial";
-      await add("Also count\nthe tests");
-      // One that the work never took is not something it has yet to answer.
-      const dispatch = operator.dispatch.bind(operator);
-      operator.dispatch = async ({ commandId }) => ({ kind: "rejected", commandId, reason: "no" });
-      await add("Also paint it blue");
-      operator.dispatch = dispatch;
-      await add("And name the branch");
-      const prompts = operator.actions.map(({ commandId }) => commandId);
-      expect(prompts).toHaveLength(3);
+  describe("a part that is told while something added since is still with the work", () => {
+    test.each([
+      ["the request alone", 0, 0],
+      ["the first addition", 1, 1],
+      ["everything", 2, 2],
+      ["something nobody knows", undefined, 2],
+    ] as const)("names it, if the part answers %s", async (_, read, answered) => {
+      const { operator, add, told, close } = await partTask();
+      try {
+        await add("Also count\nthe tests");
+        // One that the work never took is not something it has yet to answer.
+        const dispatch = operator.dispatch.bind(operator);
+        operator.dispatch = async ({ commandId }) => ({ kind: "rejected", commandId, reason: "" });
+        await add("Also paint it blue");
+        operator.dispatch = dispatch;
+        await add("And name the branch");
+        const prompts = operator.actions.map(({ commandId }) => commandId);
+        expect(prompts).toHaveLength(3);
 
-      operatorReply(operator, "part", "Four files.", read === undefined ? "gone" : prompts[read]);
-      await until(() => openAiRealtime.outputs.some(isPart));
-      const { output, request } = openAiRealtime.outputs.find(isPart)!;
-      const additions = ["Also count the tests", "And name the branch"];
-      const added = additions.slice(answered);
-      expect(output).toEqual({
-        status: "partial",
-        summary: "Four files.",
-        ...(added.length > 0 && { added }),
+        operatorReply(operator, "part", "Four files.", read === undefined ? "gone" : prompts[read]);
+        const additions = ["Also count the tests", "And name the branch"];
+        // It is an answer to the others only.
+        expect(await told("Four files.")).toEqual({
+          added: answered < additions.length ? additions.slice(answered) : undefined,
+          answers: additions.slice(0, answered),
+        });
+      } finally {
+        await close();
+      }
+    });
+
+    test("names what was added after the daemon asked for the rest", async () => {
+      const { operator, add, told, close } = await partTask({ judgeReply: async () => "partial" });
+      try {
+        await add("And the kiosk?");
+        operatorReply(operator, "first", "Four files.");
+        operatorFinish(operator, "run-1:completed");
+        await until(() => operator.actions.length === 3);
+        const rest = operator.actions[2]!.commandId;
+        await add("And the boat?");
+        operatorReply(operator, "second", "The kiosk is open.", rest);
+        expect(await told("The kiosk is open.")).toEqual({
+          added: ["And the boat?"],
+          answers: ["And the kiosk?"],
+        });
+      } finally {
+        await close();
+      }
+    });
+
+    test("names it also if the newest of the part is a note for the voice alone", async () => {
+      const { operator, add, told, close } = await partTask({
+        judgeNarration: async (text) => text === "Let me look.",
       });
-      // It is an answer to the others only.
-      expect(request?.split("\n").slice(1)).toEqual(additions.slice(0, answered));
-    } finally {
-      await close();
-    }
+      try {
+        const first = operator.actions[0]!.commandId;
+        await add("And the boat?");
+        const tag = voiceNoteTag("voice-1");
+        operatorReply(operator, "part", "Four files.", first);
+        operatorReply(
+          operator,
+          "look",
+          `Let me look.\n\n<${tag}>The kiosk closes at six.</${tag}>`,
+          first,
+        );
+        expect(await told("The kiosk closes at six.")).toEqual({
+          added: ["And the boat?"],
+          answers: [],
+        });
+      } finally {
+        await close();
+      }
+    });
+
+    test("names nothing once something that was added is lost", async () => {
+      const { operator, add, told, close } = await partTask();
+      try {
+        const lastPromptId = await add("And the kiosk?");
+        await add("And the boat?");
+        const { threadId } = operator.target;
+        const [first] = operator.actions;
+        operator.emit({
+          kind: "failed",
+          eventId: "lost",
+          threadId,
+          message: "It never started",
+          unstarted: true,
+          lastPromptId,
+        });
+        operatorReply(operator, "part", "Four files.", first!.commandId);
+        expect((await told("Four files.")).added).toBeUndefined();
+      } finally {
+        await close();
+      }
+    });
   });
 
   test("Brain speaks each part once while the original tables and code stay in chat", async () => {

@@ -3041,7 +3041,7 @@ describe("OpenAiLiveGateway", () => {
     ],
     [
       "es-ES",
-      "Ya hay una respuesta: Four files.\nLo que ha dicho después sigue en manos del trabajo: «Also count the tests»; «And name the branch».",
+      "Ya hay una respuesta: Four files.\nDespués ha dicho esto, que ya se ha pasado al trabajo en curso: «Also count the tests»; «And name the branch».",
     ],
   ] as const)(
     "a part says in %s what was added since, in the caller's words",
