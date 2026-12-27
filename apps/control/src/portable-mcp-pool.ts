@@ -1576,9 +1576,20 @@ export class PortableMcpPool {
     if (!asksToSend) takeDraft();
     cameTo = "unknown";
     const owner = isAsked ? "The owner asked for this message" : "The owner approved this message";
-    const maySend = card.reviewed
-      ? ` ${owner} and it may or may not have been sent, which they do not know yet. Find out which before trying again: sent twice, it arrives twice. A draft that still looks unsent does not settle it.`
+    const noRetry = "Do not retry on your own.";
+    const oneAttempt = `That was permission for one attempt only. ${noRetry}`;
+    const anotherSend =
+      "If the owner knows it may have arrived and asks again, send it without waiting for proof.";
+    const sendsMessage = tool.sendsMessage && !otherHints;
+    const onFailure = sendsMessage
+      ? ` It may or may not have been sent. The owner needs to know that before asking again. ${oneAttempt} ${anotherSend}`
       : "";
+    const onError = sendsMessage
+      ? `${card.reviewed ? `${owner}. ` : ""}If the error shows that nothing was sent, you can correct the call and send with the same recipient and text. If delivery is unclear, permission covered one attempt only. ${noRetry} The owner needs to know it may have arrived before asking again. ${anotherSend}`
+      : "";
+    const maySend = card.reviewed
+      ? ` ${owner} and it may or may not have been sent, which they do not know yet. A draft that still looks unsent does not settle it. ${oneAttempt} ${anotherSend}`
+      : onFailure;
     const unreadable = (reason: string) =>
       `The plugin answered the call "${toolName}", but Overseer cannot use the answer. ${reason}${maySend}`;
     try {
@@ -1630,7 +1641,10 @@ export class PortableMcpPool {
       const file = options.includeFile ? extractToolFile(result.content) : undefined;
       return {
         trust: "untrusted",
-        ...withoutHandedBytes({ data, text }, files),
+        ...withoutHandedBytes(
+          { data, text: result.isError && onError ? `${text}\n${onError}` : text },
+          files,
+        ),
         ...(file && { file }),
         isError: result.isError === true,
         durationMs,
@@ -1671,7 +1685,7 @@ export class PortableMcpPool {
       if (answer === "error") {
         cameTo = "refused";
         throw new PortableMcpError(
-          `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${card.reviewed ? ` ${owner} and does not know that yet. Unless the error settles it, find out whether it was sent before trying again: sent twice, it arrives twice.` : ""}`,
+          `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${onError && ` ${onError}`}`,
         );
       }
       if (card.reviewed) {
@@ -1679,7 +1693,10 @@ export class PortableMcpPool {
           `Plugin MCP call "${toolName}" got no answer: ${reason}.${maySend}`,
         );
       }
-      throw new PortableMcpError(`Plugin MCP call "${toolName}" failed: ${reason}`);
+      const stop = onFailure && !reason.endsWith(".") ? "." : "";
+      throw new PortableMcpError(
+        `Plugin MCP call "${toolName}" failed: ${reason}${stop}${onFailure}`,
+      );
     }
   }
 

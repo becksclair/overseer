@@ -230,17 +230,37 @@ export function resultGiven(
 
 const withoutSpaces = (text: string) => text.replaceAll(/\s+/gu, "");
 
-/**
- * Whether what went out holds a text word for word. A long one goes out in several parts, where the
- * words that say so stand before each.
- */
-function holds([part, ...later]: readonly string[], text: string): boolean {
-  if (part === undefined) return false;
-  if (part.includes(text) || holds(later, text)) return true;
-  let length = Math.min(part.length, text.length - 1);
-  while (length > 0 && !part.endsWith(text.slice(0, length))) length--;
-  return length > 0 && holds(later, text.slice(length));
+/** What went out to her voice. */
+type Sent = Pick<Appended, "at" | "kind" | "content" | "delegationId">;
+
+/** What can have gone out in one go for a request: silent parts, then one that ends them. */
+function deliveriesFor(id: string, sent: readonly Sent[]): string[][] {
+  const deliveries: string[][] = [[]];
+  for (const { kind, content, delegationId } of sent) {
+    // One for her to say does not always name its request.
+    if (kind === "thinking" || (kind === "commentary" && (delegationId ?? id) === id))
+      deliveries.at(-1)!.push(withoutSpaces(content));
+    if (kind !== "thinking") deliveries.push([]);
+  }
+  return deliveries;
 }
+
+/** Whether a text goes on with these parts, right after each other, up to its end. */
+const goesOnWith = ([part, ...later]: readonly string[], text: string): boolean =>
+  part !== undefined &&
+  (part.includes(text) || (text.startsWith(part) && goesOnWith(later, text.slice(part.length))));
+
+/**
+ * Whether what went out in one go holds a text word for word. A long one goes out in several parts,
+ * and words that say so stand before the first and the last.
+ */
+const holds = (parts: readonly string[], text: string) =>
+  parts.some((part, index) => {
+    if (part.includes(text)) return true;
+    let length = Math.min(part.length, text.length - 1);
+    while (length > 0 && !part.endsWith(text.slice(0, length))) length--;
+    return length > 0 && goesOnWith(parts.slice(index + 1), text.slice(length));
+  });
 
 /**
  * When the voice was given what a message in the chat tells, which stands there from `at`. The work
@@ -252,7 +272,7 @@ export function messageGiven(
   ledger: readonly LedgerEvent[],
   sessionId: string,
   at: number,
-  appended: readonly { at: number; content: string }[],
+  appended: readonly Sent[],
 ) {
   const message = ledger.find((event) => event.at === at && event.taskId);
   const taskId = message?.taskId;
@@ -260,8 +280,9 @@ export function messageGiven(
   if (id === undefined) return;
   const text = withoutSpaces(String(message?.payload?.text ?? ""));
   const sentUntil = (given: number) =>
-    appended.flatMap((part) =>
-      part.at >= at && part.at <= given ? withoutSpaces(part.content) : [],
+    deliveriesFor(
+      id,
+      appended.filter((part) => part.at >= at && part.at <= given),
     );
   const early = log.find(
     (entry) =>
@@ -269,7 +290,7 @@ export function messageGiven(
       entry.status === "partial" &&
       entry.delegationId === id &&
       text !== "" &&
-      holds(sentUntil(timeOf(entry)), text),
+      sentUntil(timeOf(entry)).some((parts) => holds(parts, text)),
   );
   if (early) return timeOf(early);
 
@@ -457,28 +478,34 @@ export function mayBringCard(
     );
   });
   if (isUndecided) return true;
-  const asks = trace.filter(
-    ({ type, at }) => type === "session.input_transcript.delta" && at >= told,
-  );
+  const words = trace.filter(({ type }) => type === "session.input_transcript.delta");
+  // They can take two turns in a row, and the first is decided on while they still speak.
+  const turnOf = (word: (typeof words)[number]) =>
+    log.findLast(
+      ({ type, session, role, startMs = Infinity }) =>
+        type === "turn.start" &&
+        session === sessionId &&
+        role === "user" &&
+        startMs <= (word.startMs ?? -Infinity) + SLACK_MS,
+    );
+  const routed = (startMs: number | undefined) =>
+    log.filter(
+      (entry) =>
+        entry.type === "turn.routed" && entry.session === sessionId && entry.startMs === startMs,
+    );
+  /** What they were already saying as they were given the motive is not it, unless it began work. */
+  const saidRegardless = (word: (typeof words)[number]) => {
+    const turn = turnOf(word)?.startMs;
+    if (turn === undefined || routed(turn).some(({ acted }) => acted)) return false;
+    const first = words.find(({ startMs = -Infinity }) => startMs + SLACK_MS >= turn);
+    return first !== undefined && first.at < told;
+  };
+  const asks = words.filter((word) => word.at >= told && !saidRegardless(word));
   const last = asks.findLast(({ at }) => at <= since) ?? asks[0];
   // They have not asked yet.
   if (!last) return true;
-  // They can take two turns in a row, and the first is decided on while they still speak.
-  const turn = log.findLast(
-    ({ type, session, role, startMs = Infinity }) =>
-      type === "turn.start" &&
-      session === sessionId &&
-      role === "user" &&
-      startMs <= (last.startMs ?? -Infinity) + SLACK_MS,
-  );
   // The word can be heard before the log has its turn. What was decided before it was another.
-  const isDecided = log.some(
-    ({ type, session, startMs, at }) =>
-      type === "turn.routed" &&
-      session === sessionId &&
-      startMs === turn?.startMs &&
-      Date.parse(at) >= last.at,
-  );
+  const isDecided = routed(turnOf(last)?.startMs).some(({ at }) => Date.parse(at) >= last.at);
   // It sleeps only once it has heard them out and holds no handoff any more.
   const slept = trace.some(({ type, at }) => type === "session.paused" && at > last.at);
   return !isDecided && !slept;
