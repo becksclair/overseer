@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
-import type { Sources } from "@overseer/protocol";
+import { RULES_REMOVED_BYTES, type Sources } from "@overseer/protocol";
 import { limitCall } from "./call-limits.ts";
 import { CallEpisodeStore } from "./call-episodes.ts";
 import { forgetCallTold, recordCallTold } from "./call-reads.ts";
@@ -450,7 +450,7 @@ const asked = (sessionId: string, text: string) =>
 /** She saves a rule a minute after the last of these words. */
 const saves = (sessionId: string, text: string, ...events: string[]) => {
   minutes(1);
-  const words = { sessionId, events };
+  const words = events.map((eventId) => ({ sessionId, eventId }));
   return ledger.standingInstructions
     .change({ action: "add", text }, "assistant", undefined, words)
     .instructions.at(-1)!;
@@ -531,14 +531,16 @@ describe("a rule that she saved from what was said, and the owner removed in Set
   });
 
   test("has a line at its own save among others that hold", () => {
-    const [, second] = ["boathouse", "pier", "buoy"].map((name) =>
-      saves(PHONE, name, asked(PHONE, `Remember the ${name} from now on.`)),
-    );
+    const [, second] = ["boathouse", "pier", "buoy"].map((name) => {
+      const rule = saves(PHONE, name, asked(PHONE, `Remember the ${name} from now on.`));
+      minutes(1);
+      return rule;
+    });
     removes(second!);
     const lines = threadOf(MAC).lines();
-    expect(savesIn(lines)).toEqual([saved("15:02", "15:04")]);
+    expect(savesIn(lines)).toEqual([saved("15:03", "15:07")]);
     const at = (name: string) => lines.findIndex((line) => line.includes(`Remember the ${name}`));
-    const line = lines.indexOf(saved("15:02", "15:04"));
+    const line = lines.indexOf(saved("15:03", "15:07"));
     expect(at("pier")).toBeLessThan(line);
     expect(line).toBeLessThan(at("buoy"));
   });
@@ -552,6 +554,125 @@ describe("a rule that she saved from what was said, and the owner removed in Set
     ledger.setEventIngestionPolicy(parts[1]!, "exclude");
     expect(threadOf(MAC).lines().join()).toContain("From now on, my letters.");
     expect(savesIn(threadOf(MAC).lines())).toEqual([]);
+  });
+
+  test("has one line if it was changed for the same request, also once the addition is kept out", () => {
+    const [order, more] = ["Always sign with the boathouse.", "In capitals, and the weather?"].map(
+      (text) => say(PHONE, "first", "user", text),
+    );
+    const { id, revision } = saves(PHONE, "The boathouse.", order!);
+    minutes(1);
+    const words = [order!, more!].map((eventId) => ({ sessionId: PHONE, eventId }));
+    const change = { action: "update", id, revision, text: "THE BOATHOUSE." } as const;
+    ledger.standingInstructions.change(change, "assistant", undefined, words);
+    removes({ id, revision: 2 });
+    expect(savesIn(threadOf(MAC).lines())).toEqual([saved("15:02", "15:03")]);
+    ledger.setEventIngestionPolicy(more!, "exclude");
+    expect(savesIn(threadOf(MAC).lines())).toEqual([saved("15:01", "15:03")]);
+  });
+
+  test("has its line after the order, also if both are of one millisecond", () => {
+    const order = asked(PHONE, "Always sign with the boathouse.");
+    const words = [{ sessionId: PHONE, eventId: order }];
+    const rule = ledger.standingInstructions
+      .change({ action: "add", text: "The boathouse." }, "assistant", undefined, words)
+      .instructions.at(-1)!;
+    removes(rule);
+    const lines = threadOf(MAC).lines();
+    const at = lines.indexOf(saved("15:00", "15:01"));
+    expect(at).toBeGreaterThan(lines.findIndex((line) => line.includes("Always sign")));
+  });
+
+  test("shares a line with others that nothing was said between, which counts them", () => {
+    const order = asked(PHONE, "Three things from now on.");
+    const rules = ["boathouse", "pier", "buoy"].map((name) => saves(PHONE, name, order));
+    for (const rule of rules) removes(rule);
+    const lines = threadOf(MAC).lines();
+    expect(lines).toContain(
+      "15:03 3 standing rules were saved here from what was said. The owner removed them in Settings: Fri, 20 Nov 2026, 15:04 – Fri, 20 Nov 2026, 15:06.",
+    );
+    expect(lines.filter((line) => line.includes("saved here"))).toHaveLength(1);
+    expect(typedBefore("es-ES").join()).toContain(
+      "15:03 Aquí se guardaron 3 instrucciones permanentes a partir de lo que se dijo. Bex las quitó en los ajustes: Fri, 20 Nov 2026, 15:04 – Fri, 20 Nov 2026, 15:06.",
+    );
+  });
+
+  test.each([1, 40])("keeps to the size with 40 rules from %d requests", (requests) => {
+    const sizes = () => ({
+      typed: Buffer.byteLength(typedBefore().slice(typedBefore().indexOf("<<<typed")).join("\n")),
+      said: Buffer.byteLength(threadOf(MAC).read()!.text),
+    });
+    for (let more = 0; more < 60; more++) {
+      minutes(1);
+      exchange(PHONE, long(`Matter ${more}`, 900), long("Noted", 900));
+    }
+    const rules: { id: string; revision: number }[] = [];
+    for (let request = 0; request < requests; request++) {
+      minutes(1);
+      const order = asked(PHONE, `Remember the lantern ${request} from now on.`);
+      for (let each = 0; each < 40 / requests; each++)
+        rules.push(saves(PHONE, `lantern ${request}.${each}`, order));
+    }
+    const before = sizes();
+    for (const rule of rules) removes(rule);
+    const after = sizes();
+    expect(after.typed).toBeLessThanOrEqual(before.typed + 300);
+    expect(after.said).toBeLessThanOrEqual(before.said + 300);
+    const text = typedBefore().join("\n");
+    expect(text).toContain(
+      requests === 1 ? "40 standing rules were saved here" : "A standing rule was saved here",
+    );
+    expect(text).toContain("Bex removed 40 standing rules here.");
+    expect(text).toContain("Earlier messages are left out.");
+  });
+
+  test("leaves room in the dialogue that a call starts with for what is told beside the orders", () => {
+    const rules = Array.from({ length: 12 }, (_, order) => {
+      minutes(1);
+      return saves(
+        MAC,
+        `lantern ${order}`,
+        say(MAC, "first", "user", long(`Lantern ${order}`, 1_100)),
+      );
+    });
+    const { threadGeneration, contextEpoch } = ledger.operatorGeneration(MAC)!;
+    const { epoch } = ledger.database
+      .query<{ epoch: number }, [string]>(
+        "SELECT connection_epoch AS epoch FROM sessions WHERE session_id = ?",
+      )
+      .get(MAC)!;
+    const start = () => {
+      const { dialogue } = ledger.captureContextSnapshot({
+        snapshotId: crypto.randomUUID(),
+        voiceSessionId: MAC,
+        connectionEpoch: epoch,
+        expectedThreadGeneration: threadGeneration,
+        expectedContextEpoch: contextEpoch,
+      }).snapshot;
+      return {
+        words: dialogue.reduce((sum, { text }) => sum + Buffer.byteLength(text), 0),
+        marked: dialogue.filter(({ rulesRemoved }) => rulesRemoved).length,
+      };
+    };
+    expect(start()).toEqual({ words: 12_000, marked: 0 });
+    for (const rule of rules) removes(rule);
+    const { words, marked } = start();
+    expect(marked).toBeGreaterThan(6);
+    expect(words + marked * RULES_REMOVED_BYTES).toBeLessThanOrEqual(12_000);
+  });
+
+  test("has no line once a device that a part of the request was typed on is deleted", () => {
+    const parts = [
+      { sessionId: PHONE, eventId: asked(PHONE, "Always sign with the boathouse.") },
+      { sessionId: MAC, eventId: asked(MAC, "In capitals.") },
+    ];
+    minutes(1);
+    const rule = ledger.standingInstructions
+      .change({ action: "add", text: "THE BOATHOUSE." }, "assistant", undefined, parts)
+      .instructions.at(-1)!;
+    removes(rule);
+    ledger.database.run("DELETE FROM standing_instruction_words WHERE session_id = ?", [MAC]);
+    expect(ledger.database.query("SELECT * FROM standing_instruction_words").all()).toEqual([]);
   });
 
   test("has no line where its words are kept out, on a withheld device or by a Reset", () => {

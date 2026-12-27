@@ -46,7 +46,7 @@ import {
   type Sources,
   type VoiceLocale,
   type VoiceSettings,
-  type RuleRemoved,
+  type RulesRemoved,
 } from "@overseer/protocol";
 import {
   createDecisionsClassifier,
@@ -951,7 +951,7 @@ type DialogueTurn = {
   /** They spoke over it on an earlier connection, whose times mean nothing on this one. */
   spokenOver?: true | undefined;
   /** The rules saved from this that they have removed in Settings since. */
-  rulesRemoved?: RuleRemoved[] | undefined;
+  rulesRemoved?: RulesRemoved | undefined;
   /** It stands for a reply that is kept back, and has none of its words. */
   isNotShown?: true;
   /** All she said, when this is the part after the caller began to speak again. */

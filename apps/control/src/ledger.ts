@@ -34,6 +34,7 @@ import {
   COORDINATOR_REPORT_POLICY_VERSION,
   COORDINATOR_REPORT_LIMITS,
   CONTEXT_SNAPSHOT_LIMITS,
+  RULES_REMOVED_BYTES,
   CONTEXT_SNAPSHOT_SCHEMA_VERSION,
   LATE_OUTCOME_LIMITS,
   LATE_OUTCOME_POLICY_VERSION,
@@ -8987,6 +8988,15 @@ export class Ledger {
     });
   }
 
+  /** Rules saved from these turns of a session that the owner has removed in Settings since. */
+  private savesUndoneIn(id: string, turns: readonly { sequence: number }[]) {
+    const shown = new Set(turns.map(({ sequence }) => sequence));
+    return savesUndone(
+      this.database,
+      ({ sessionId, sequence }) => sessionId === id && shown.has(sequence),
+    );
+  }
+
   /**
    * Says after which words of the owner some are missing, before which turn the voice said
    * something private, what was typed, what they spoke over, and from which of their words a rule was
@@ -9026,21 +9036,19 @@ export class Ledger {
       snapshot.dialogue,
     );
     const clock = clockIn(timeZone);
-    const isShown = (words: { sessionId: string; sequence: number }) =>
-      words.sessionId === snapshot.voiceSessionId && events.has(words.sequence);
-    const undone = savesUndone(this.database, isShown);
+    const undone = this.savesUndoneIn(snapshot.voiceSessionId, turns);
     return {
       ...snapshot,
       dialogue: snapshot.dialogue.map((turn) => {
         const { eventId, isTyped, isSpokenOver } = events.get(turn.sequence)!;
-        const removed = undone.flatMap(({ removedAt, words }) =>
-          words.some(({ sequence }) => sequence === turn.sequence)
-            ? Object.assign(
-                { at: clock.dayAndTime(removedAt) },
-                words.length > 1 && { isInParts: true as const },
-              )
-            : [],
+        const saves = undone.filter(({ words }) =>
+          words.some(({ sequence }) => sequence === turn.sequence),
         );
+        const removed = saves.length > 0 && {
+          count: saves.length,
+          at: clock.span(saves.map(({ removedAt }) => removedAt)),
+        };
+        const isInParts = saves.some(({ words }) => words.length > 1);
         return Object.assign(
           {},
           turn,
@@ -9048,7 +9056,7 @@ export class Ledger {
           isAfterHidden.has(turn) && { hiddenReplyBefore: true },
           isTyped && { typed: true },
           isSpokenOver && { spokenOver: true },
-          removed.length > 0 && { rulesRemoved: removed },
+          removed && { rulesRemoved: Object.assign(removed, isInParts && { isInParts }) },
         );
       }),
     };
@@ -9178,11 +9186,20 @@ export class Ledger {
     taskCount: number,
     cleared?: Cleared,
   ): ContextSnapshot {
+    const { maxItems, ...limits } = CONTEXT_SNAPSHOT_LIMITS.dialogue;
+    const newest = dialogueEvents.slice(0, maxItems);
+    // The notes about rules that were removed take their room from the words.
+    const noted = new Set(
+      this.savesUndoneIn(request.voiceSessionId, newest).flatMap(({ words }) =>
+        words.map(({ sequence }) => sequence),
+      ),
+    );
+    const maxUtf8Bytes = limits.maxUtf8Bytes - noted.size * RULES_REMOVED_BYTES;
     const dialogue: ContextSnapshot["dialogue"] = [];
     let dialogueBytes = 0;
     const shortened = new Set<ContextSnapshot["dialogue"][number]>();
-    for (const event of dialogueEvents.slice(0, CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems)) {
-      const remaining = CONTEXT_SNAPSHOT_LIMITS.dialogue.maxUtf8Bytes - dialogueBytes;
+    for (const event of newest) {
+      const remaining = maxUtf8Bytes - dialogueBytes;
       if (remaining <= 0) break;
       const text = cutUtf8(event.payload.text, remaining);
       if (!text && event.payload.text) break;
@@ -9208,7 +9225,6 @@ export class Ledger {
         { cleared, withTyped: true },
       );
     if (question) {
-      const { maxItems, maxUtf8Bytes } = CONTEXT_SNAPSHOT_LIMITS.dialogue;
       const oldestUser = dialogue.findLastIndex(({ role }) => role === "user");
       if (oldestUser >= 0) dialogue.length = oldestUser + 1;
       else {

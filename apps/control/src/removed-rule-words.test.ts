@@ -30,8 +30,8 @@ async function startsWith(
   await openCall(runtime, MAC, epoch, { desktopAttemptId: crypto.randomUUID() });
   return created
     .at(-1)!
-    .contextSnapshot!.dialogue.flatMap(({ role, text, rulesRemoved = [] }) =>
-      role === "user" ? [[text, rulesRemoved.length] as const] : [],
+    .contextSnapshot!.dialogue.flatMap(({ role, text, rulesRemoved }) =>
+      role === "user" ? [[text, rulesRemoved?.count ?? 0] as const] : [],
     )
     .toReversed();
 }
@@ -151,3 +151,33 @@ test.each([
     expect(await start()).toEqual([0, 0]);
   },
 );
+
+test("a rule that was saved and then changed for the same request counts once", async () => {
+  const openAiRealtime = new FakePhoneLines();
+  const work = await startTypedWork({ openAiRealtime, judgeRuleChange: async () => true });
+  const store = work.ledger.standingInstructions;
+  enrollPhone(work.ledger, "handset");
+  const mac = await work.owner(MAC);
+  const phone = await work.owner(PHONE, "handset");
+  const [list, add, says] = saves();
+  await mac.say(
+    "order",
+    ORDER,
+    [],
+    [
+      list!,
+      add!,
+      () => {
+        const { id, revision } = store.list()[0]!;
+        return ["update_standing_instruction", { id, revision, text: "Sign with the pier." }];
+      },
+      says!,
+    ],
+  );
+  const { id, revision } = store.list()[0]!;
+  expect(revision).toBe(2);
+  store.change({ action: "delete", id, revision }, "owner");
+  expect(await startsWith(work, openAiRealtime, mac.socket.epoch)).toEqual([[ORDER, 1]]);
+  const { text } = (await phone.say("news", "What did I say?", [], [{ says: "A lot." }])).at(-1)!;
+  expect(text.split("standing rule was saved here")).toHaveLength(2);
+});

@@ -1,7 +1,11 @@
 import { describe, expect, jest, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
-import type { ContextSnapshot, OpenAiSpeechEagerness } from "@overseer/protocol";
+import {
+  type ContextSnapshot,
+  type OpenAiSpeechEagerness,
+  RULES_REMOVED_BYTES,
+} from "@overseer/protocol";
 import {
   AcknowledgementFailed,
   HeldByApproval,
@@ -4335,13 +4339,13 @@ describe("OpenAiLiveGateway", () => {
       "en",
       "Something was said after this that is not shown here.",
       "A standing rule was saved from this, or from what was said before it. That rule no longer holds, as it was removed in Settings: Sun, 27 Dec 2026, 11:47.",
-      "2 standing rules were saved from this, or from what was said right before or after it. Those rules no longer hold, as they were removed in Settings: 11:47; 11:48.",
+      "2 standing rules were saved from this, or from what was said right before or after it. Those rules no longer hold, as they were removed in Settings: 11:47 – 11:48.",
     ],
     [
       "es-ES",
       "Después de esto se dijo algo que no se muestra aquí.",
       "De esto, o de algo dicho antes, se guardó una instrucción permanente. Esa instrucción ya no está vigente, porque se quitó en los ajustes: Sun, 27 Dec 2026, 11:47.",
-      "De esto, o de algo dicho justo antes o después, se guardaron 2 instrucciones permanentes. Esas instrucciones ya no están vigentes, porque se quitaron en los ajustes: 11:47; 11:48.",
+      "De esto, o de algo dicho justo antes o después, se guardaron 2 instrucciones permanentes. Esas instrucciones ya no están vigentes, porque se quitaron en los ajustes: 11:47 – 11:48.",
     ],
   ] as const)(
     "restored history says in %s with an order that its rule was removed",
@@ -4350,10 +4354,14 @@ describe("OpenAiLiveGateway", () => {
         JSON.parse(formatLiveDialogueHistory(dialogue, locale)!.split("\n").at(-1)!);
       const order = { role: "user" as const, text: "Always sign with the boathouse." };
       const saved = { role: "assistant" as const, text: "Saved." };
-      const removed = { ...order, rulesRemoved: [{ at: "Sun, 27 Dec 2026, 11:47" }] };
+      const removed = { ...order, rulesRemoved: { count: 1, at: "Sun, 27 Dec 2026, 11:47" } };
       expect(parse([removed, saved])).toEqual([{ ...order, note: one }, saved]);
-      const both = [{ at: "11:47" }, { at: "11:48", isInParts: true as const }];
+      const both = { count: 2, at: "11:47 – 11:48", isInParts: true as const };
       expect(parse([{ ...order, rulesRemoved: both }])).toEqual([{ ...order, note: two }]);
+      const at = "Wed, 30 Sept 2026, 11:47 – Wed, 30 Sept 2026, 11:48";
+      const [longest] = parse([{ ...order, rulesRemoved: { count: 999, at, isInParts: true } }]);
+      const { note } = longest;
+      expect(Buffer.byteLength(JSON.stringify({ note }))).toBeLessThanOrEqual(RULES_REMOVED_BYTES);
       // Words that are missing after it are told once, and take nothing away.
       const seen = { role: "user" as const, text: "Look at this.", visual: true };
       expect(parse([{ ...removed, laterWordsNotShown: true }, seen, seen])).toEqual([
@@ -4416,7 +4424,12 @@ describe("OpenAiLiveGateway", () => {
       await live.start({
         ...earlierSnapshot,
         dialogue: [
-          { sequence: 3, role: "user", text, rulesRemoved: [{ at: "Sun, 27 Dec 2026, 11:47" }] },
+          {
+            sequence: 3,
+            role: "user",
+            text,
+            rulesRemoved: { count: 1, at: "Sun, 27 Dec 2026, 11:47" },
+          },
         ],
         metrics: {
           ...earlierSnapshot.metrics,

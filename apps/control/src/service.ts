@@ -8,7 +8,7 @@ import {
   workerProfileSettingsSchema,
 } from "@overseer/protocol";
 import { outsideSources } from "@overseer/brain-operator";
-import { bindStandingTools, standingTools } from "./standing-instructions.ts";
+import { bindStandingTools, type RuleWord, standingTools } from "./standing-instructions.ts";
 import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
   PUBLIC_WEB_TOOL_NAMES,
@@ -7867,13 +7867,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       };
       const runStandingTool = bindStandingTools(ledger.standingInstructions, standingChanged);
-      /** The owner's words that the request has by now. More can be added while a call waits. */
-      const requestWords = () => {
-        const { isTyped, turns } = bindOptions?.said?.() ?? { isTyped: true, turns: [] };
-        return {
-          sessionId,
-          events: [isTyped ? `accepted:${dispatchId}` : "", ...turns].filter(Boolean),
-        };
+      /**
+       * The owner's words that the request has by now. More can be added while a call waits. A turn
+       * without a record stays among them, so that nobody takes the rest for all of them.
+       */
+      const requestWords = (): RuleWord[] => {
+        const {
+          isTyped,
+          turns,
+          passedOn = [],
+        } = bindOptions?.said?.() ?? { isTyped: true, turns: [] };
+        return [
+          ...(isTyped ? [`accepted:${dispatchId}`] : []).concat(turns).map((eventId) => ({
+            sessionId,
+            eventId,
+          })),
+          ...passedOn,
+        ];
       };
       const standing = {
         tools: ownerToolsAllowed ? standingTools : [],
@@ -7881,7 +7891,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name: string,
           args: unknown,
           call: Parameters<OperatorToolBinding["invoke"]>[2],
-          words: ReturnType<typeof requestWords>,
+          words: readonly RuleWord[],
         ) {
           if (
             !ownerToolsAllowed ||

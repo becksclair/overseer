@@ -7329,7 +7329,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       }),
                       givenSources: () => claimed.givenSources ?? [],
                       promisedAt: () => claimed.promisedAt,
-                      said: () => ({ isTyped: !heardOnCall, turns: claimed.said ?? [] }),
+                      said: () => ({
+                        isTyped: !heardOnCall,
+                        turns: claimed.said ?? [],
+                        passedOn: additionsTo(claimed).flatMap((steer) => {
+                          const typed =
+                            isTypedAddition(steer) &&
+                            claimed.additions?.includes(steer.steerId) &&
+                            typedAt(steer);
+                          return typed
+                            ? { sessionId: typed.sessionId, eventId: `accepted:${typed.commandId}` }
+                            : [];
+                        }),
+                      }),
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
