@@ -485,7 +485,7 @@ export type OwnerBriefingSources = {
     options?: { signal?: AbortSignal },
   ) => Promise<readonly HindsightBackgroundItem[]>;
   /** Changes whenever this daemon saves a memory, so an earlier answer is not reused. */
-  recallRevision?: () => number;
+  recallRevision?: () => string;
   /** Changes when the memory service turns this daemon away, which withdraws what it had recalled. */
   recallGrant?: () => number;
   personalReference?: () => PersonalReferenceReadBinding | undefined;
@@ -865,6 +865,28 @@ function domainTagOf(domain: string | undefined, isEs: boolean): string {
   return domain && !domain.startsWith("private:") ? domain : isEs ? "recuerdo" : "memory";
 }
 
+/** That a memory is of an exchange which rules were saved from that are no longer as they were. */
+const rulesOutdated = {
+  removed: (count: number, isEs: boolean) =>
+    count > 0 &&
+    (isEs
+      ? count === 1
+        ? "una instrucción permanente que se guardó de esto se quitó después"
+        : `${count} instrucciones permanentes que se guardaron de esto se quitaron después`
+      : count === 1
+        ? "a standing rule that was saved from this was removed later"
+        : `${count} standing rules that were saved from this were removed later`),
+  changed: (count: number, isEs: boolean) =>
+    count > 0 &&
+    (isEs
+      ? count === 1
+        ? "una instrucción permanente que se guardó de esto se cambió después, y la lista actual la recoge tal como está ahora"
+        : `${count} instrucciones permanentes que se guardaron de esto se cambiaron después, y la lista actual las recoge tal como están ahora`
+      : count === 1
+        ? "a standing rule that was saved from this was changed later, and the current list has it as it stands now"
+        : `${count} standing rules that were saved from this were changed later, and the current list has them as they stand now`),
+};
+
 /** A longer memory is told in parts, one each time it is found again. */
 const MEMORY_PART_BYTES = 4_000;
 
@@ -1004,15 +1026,22 @@ export function formatHindsightMemories(
     // To the second, because a correction can follow at once.
     const date =
       !Number.isNaN(said) && new Date(said).toLocaleString("sv-SE", { timeZone: options.timeZone });
+    const rules = [
+      rulesOutdated.removed(item.rulesRemoved ?? 0, isEs),
+      rulesOutdated.changed(item.rulesChanged ?? 0, isEs),
+    ].filter(Boolean);
     // What a summary says can be older than its date.
     const newest = isEs ? "su fuente más reciente es de" : "its newest source is from";
     const told: AmbientItem = {
       // The same memory, wherever the owner is and whatever fits beside it.
       key: same,
-      version: item.derived || Number.isNaN(said) ? same : `${same} ${said}`,
+      version: [same, !item.derived && !Number.isNaN(said) && said, ...rules]
+        .filter(Boolean)
+        .join(" "),
       text: line(
         body,
         date && item.derived ? `${newest} ${date}` : date,
+        ...rules,
         retold?.part,
         isCut(item) && (isEs ? "recortado, sigue" : "cut short, there is more"),
         missing.some((later) => saidLater(later, item)) &&
@@ -1330,7 +1359,7 @@ export class LiveContextBriefingBuilder {
   >();
   #invalidation = new AbortController();
   #recallCache?: CacheEntry<readonly HindsightBackgroundItem[]> & {
-    revision?: number;
+    revision?: string;
     grant?: number;
   };
   #calendarCache?: CacheEntry<{ events: readonly LiveContextCalendarEvent[]; hasMore: boolean }>;

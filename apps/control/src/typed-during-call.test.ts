@@ -335,6 +335,34 @@ describe("a typed message about the work of the call", () => {
     expect(all.requestsOf("call").at(-1)).not.toContain("larch");
   });
 
+  test.each([
+    ["is told with what memory has on it", false],
+    ["is told without that if it is taken out of memory meanwhile", true],
+  ])("%s", async (_, isTakenOut) => {
+    const words = "Make it the cactus instead";
+    const found = "The cactus stands in the blue pot.";
+    const searched: string[] = [];
+    const all = await onCall({
+      hindsight: {
+        recallGrant: 0,
+        bind: () => ({ tools: [], invoke: async () => ({ kind: "denied", reason: "" }) }),
+        async recallBackground(query: string) {
+          searched.push(query);
+          // The chat asks first, for its own request.
+          if (query !== words || searched.filter((one) => one === words).length < 2) return [];
+          if (isTakenOut) excludeTask(all.work.ledger, MAC, "task-change");
+          return [{ text: found }];
+        },
+      } as never,
+    });
+    const release = await all.working("ferns");
+    await all.typeAndWait("change", words, [ADD, { says: "Passed on." }]);
+    release();
+    await until(() => all.heard().includes("completed"));
+    expect(searched.filter((one) => one === words)).toHaveLength(2);
+    expect(count(all.requestsOf("call").at(-1)!, found)).toBe(isTakenOut ? 0 : 1);
+  });
+
   test("is not lost if the daemon ends before the work has it", async () => {
     const all = await onCall();
     await all.working("ferns");

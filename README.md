@@ -1638,8 +1638,11 @@ Removing the directory removes the local copy. Revocation is a separate account 
 ### Using Hindsight memory
 
 Brain offers `memory_recall` on admitted foreground tasks. Results reach the model as
-untrusted data. Automatic capture is a separate opt-in. The daemon talks directly to
-Collective for personal memory. It does not need T3 Code for either operation.
+untrusted data. Each request that you make in your own conversation, and what you add to
+it, is also searched for in memory with its own words, and what fits best comes with it.
+A conversation that is kept out of memory is not searched for. Automatic capture is a
+separate opt-in. The daemon talks directly to Collective for personal memory. It does
+not need T3 Code for either operation.
 
 Private Kate and Marta calls share Kate’s Hindsight card about Bex. The installed daemon reads
 `GET /ext/overseer/v1/context/bex` with its production companion grant when a call starts.

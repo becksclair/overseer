@@ -60,6 +60,9 @@ export type OpenCall = { providerSessionId: string; isSettled: boolean };
  */
 const STRETCH_BYTES = 1_500;
 
+/** Names a record of a call by who said it and the event that its stretch begins after. */
+export const speechId = (role: Turn["role"], from: number) => `voice:${role}:${from}`;
+
 type Position = { user: number; assistant: number };
 /** What one speaker said in a stretch of a call. */
 export type Speech = MemorableTurn & {
@@ -80,6 +83,10 @@ export class HindsightSpeech {
   constructor(private readonly receipts: HindsightReceipts) {
     // A ledger whose move to the main conversation failed has no labels either.
     this.#isReady = tableExists(receipts.database, POSITIONS);
+  }
+
+  get database() {
+    return this.receipts.database;
   }
 
   /** The conversations with speech that is not saved yet. It is saved with the thread for work. */
@@ -119,7 +126,7 @@ export class HindsightSpeech {
     for (;;) {
       const role = user > assistant ? "assistant" : "user";
       const from = assistant;
-      const through = role === "assistant" ? user : this.#stretchEnd(sessionId, from, open);
+      const through = role === "assistant" ? user : this.stretchEnd(sessionId, from, open);
       if (through === undefined) return;
       if (role === "assistant") assistant = through;
       else user = through;
@@ -130,7 +137,7 @@ export class HindsightSpeech {
       const sources = joinSources(said.map((turn) => turn.sources));
       if (said.length > 0 && areNamed(sources))
         return {
-          id: `voice:${role}:${from}`,
+          id: speechId(role, from),
           role,
           text: said.map(({ text }) => text).join("\n"),
           sources,
@@ -161,7 +168,7 @@ export class HindsightSpeech {
   }
 
   /** The last event of the stretch that begins after `from`, or undefined while it can still grow. */
-  #stretchEnd(sessionId: string, from: number, open?: OpenCall) {
+  stretchEnd(sessionId: string, from: number, open?: OpenCall) {
     const bytes = { user: 0, assistant: 0 };
     let first: string | undefined;
     let end: number | undefined;

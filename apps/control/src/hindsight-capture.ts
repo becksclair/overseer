@@ -13,6 +13,7 @@ import {
   type HindsightScope,
   type RetainOutcome,
 } from "./hindsight-receipts.ts";
+import { outdatedRules } from "./hindsight-rules.ts";
 import { isMemorable, type MemorableTurn, type Turn } from "./private-memory.ts";
 
 export type HindsightCaptureRow = { sequence: number; capture: Turn | null };
@@ -25,7 +26,7 @@ export type ReadHindsightCapture = (
 const recallTool = {
   name: "memory_recall",
   description:
-    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false. `heard` marks what was said on a call and written down by speech recognition, so a name in it is spelled by its sound. What the owner said later, by `eventTime`, may correct it. `ownerSaidLater` means that something the owner said after one of these results is still to come, which may correct it. `derived` marks a summary that the memory service wrote. Its `eventTime` is when the newest of its sources was said. `sourceAuthor` names someone else who wrote a memory, or only part of its sources if it has `othersWrotePart`.",
+    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false. `heard` marks what was said on a call and written down by speech recognition, so a name in it is spelled by its sound. What the owner said later, by `eventTime`, may correct it. `ownerSaidLater` means that something the owner said after one of these results is still to come, which may correct it. `derived` marks a summary that the memory service wrote. Its `eventTime` is when the newest of its sources was said. `sourceAuthor` names someone else who wrote a memory, or only part of its sources if it has `othersWrotePart`. `rulesRemoved` marks what was said around the time that this many standing rules were saved from it that no longer hold, as they were removed later. With `rulesChanged` they were changed later, and the current list has them as they stand now.",
   risk: "read-only",
   inputSchema: memoryRecallInput,
 } as const;
@@ -60,6 +61,9 @@ export type HindsightBackgroundItem = {
   derived?: true;
   /** Said on a call and written down by speech recognition. */
   heard?: true;
+  /** As in `Claim`. */
+  rulesRemoved?: number;
+  rulesChanged?: number;
   /** What it drew on outside. What it says of them is their claim. */
   sources?: readonly SourceLabel[];
 };
@@ -97,6 +101,7 @@ export class HindsightIntegration {
     this.#speech = new HindsightSpeech(receipts);
     if (memory instanceof CollectiveMemory) {
       memory.receipts = receipts;
+      memory.outdatedRules = (saved) => outdatedRules(this.#speech, saved);
       this.ownerCard = memory.ownerCardCache(receipts.database);
     }
   }
@@ -351,6 +356,7 @@ export class HindsightIntegration {
       const text = entry.text.trim();
       if (!text) continue;
       const { domain, sourceRole, sourceAuthor, eventTime, derived, heard } = entry;
+      const { rulesRemoved, rulesChanged } = entry;
       const sources = claimSources(entry);
       items.push({
         text,
@@ -361,6 +367,8 @@ export class HindsightIntegration {
         ...(eventTime !== undefined && { eventTime }),
         ...(derived && { derived }),
         ...(heard && { heard }),
+        ...(rulesRemoved && { rulesRemoved }),
+        ...(rulesChanged && { rulesChanged }),
         ...(sources.length && { sources }),
       });
     }

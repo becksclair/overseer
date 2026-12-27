@@ -665,7 +665,7 @@ test.each(Object.entries(ENDS))(
     let recallCount = 0;
     using fixture = memoryFixture({
       async onRecall() {
-        if (++recallCount !== 3) return;
+        if (++recallCount !== 4) return;
         lateEntered.resolve();
         await lateReply.promise;
       },
@@ -791,7 +791,8 @@ test.each(Object.entries(ENDS))(
       const { tools, read } = await dispatched.promise;
       expect(tools.tools.filter(({ name }) => name === "memory_recall")).toHaveLength(1);
       expect(tools.tools.some(({ name }) => name === "memory_retain")).toBe(false);
-      expect(fixture.requests).toBe(0);
+      // Memory was asked for the words of the request, and the tool waits until it is admitted.
+      expect(recallCount).toBe(1);
       admitted.resolve();
       expect(await read).toEqual({
         kind: "untrusted",
@@ -839,7 +840,7 @@ test.each(Object.entries(ENDS))(
         ),
       ).toMatchObject({ kind: "denied" });
       expect(fixture.requests).toBe(afterwards);
-      expect(recallCount).toBe(3);
+      expect(recallCount).toBe(4);
     } finally {
       admitted.resolve();
       lateReply.resolve();
