@@ -929,7 +929,7 @@ async function assessJobs(
     const given =
       inCard || at === undefined
         ? undefined
-        : messageGiven(log, spokenLedger, record.sessionId, at);
+        : messageGiven(log, spokenLedger, record.sessionId, at, record.appended);
     return given === undefined ? message : Object.assign(message, { given });
   });
   const claims = await readOnce<JobClaim[]>(join(folder, "claims.json"), (ask) => {
@@ -1478,7 +1478,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       reaches,
     })),
     written: writtenFor(record).map(({ text, at }) => {
-      const given = at && messageGiven(log, spokenLedger, record.sessionId, at);
+      const given = at && messageGiven(log, spokenLedger, record.sessionId, at, record.appended);
       return { text, given: given ? given - startedAt : undefined };
     }),
     ...(record.settled !== undefined && { settled: record.settled }),

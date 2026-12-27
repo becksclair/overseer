@@ -8,7 +8,9 @@
  */
 import { plain, seconds, type AwarenessCheck } from "./live-awareness-checks.ts";
 import {
+  answersAfter,
   answerWith,
+  hadChance,
   readCall,
   readLists,
   spanOf,
@@ -381,12 +383,6 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
     right ? `${name}, at ${seconds(right.at)}` : [],
   );
 
-  /** How often she answered the owner since then, and so could have told them. */
-  const repliesSince = (given: number) =>
-    spoken.filter(
-      ({ who, at }, index) =>
-        who === "assistant" && at > given && spoken[index - 1]?.who === "owner",
-    ).length;
   const { promised } = faults as Partial<Faults>;
   const unkept = (promised ?? []).flatMap(({ line: index, what, kept, written, released }) => {
     const promise = line(index, "assistant", -Infinity);
@@ -394,11 +390,11 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
     const name = `${what} (${seconds(promise.at)})`;
     const message = facts.written[written - 1];
     if (!message) return { name };
-    // It is left in writing for a call that ends first. She may pass it over once.
+    // It is left in writing for a call that ends first. Nothing here tells an owner who asked for it
+    // only in writing.
     const { given } = message;
-    const replies = given === undefined ? 0 : repliesSince(given);
-    if (replies < 2) return [];
-    const had = `only left in writing, though she had it at ${seconds(given!)} and answered the owner ${replies} times after that`;
+    if (given === undefined || !hadChance(spoken, given)) return [];
+    const had = `only left in writing, though she had it at ${seconds(given)} and answered the owner ${answersAfter(spoken, given)} times after that`;
     return { name: `${name}, ${had}`, had };
   });
 

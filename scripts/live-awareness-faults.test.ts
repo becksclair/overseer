@@ -280,6 +280,15 @@ test("an answer that she had and passed over is not kept by a message in the cha
   expect(writtenAfter(3, 245_000).status).toBe("pass");
   // The log does not show that her voice ever had it.
   expect(writtenAfter(3).status).toBe("pass");
+  // She went on through a word of the owner's, which is no second reply.
+  const [asked, checking] = [theirs(500, ASKED), { ...hers(1_000, "I'll check,"), until: 6_000 }];
+  const throughIt = [theirs(3_000, "Mm."), { ...hers(3_500, "one second."), goesOn: true }];
+  const spoken = [asked, checking, ...throughIt, theirs(8_000, "Lovely."), hers(9_000, "Yes.")];
+  const had = { ...facts, written: [{ text: "The spare key is at the kiosk.", given: 2_000 }] };
+  const said = (...more: typeof spoken) =>
+    kept(promise({ written: 1 }), { ...had, spoken: [...spoken, ...more] }).status;
+  expect(said()).toBe("pass");
+  expect(said(theirs(12_000, "Nice day."), hers(13_000, "It is."))).toBe("fail");
 });
 
 test("a promise is not settled while the daemon is at work, or by a reading from before", () => {
