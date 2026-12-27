@@ -6125,15 +6125,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** The task that holds a lane while its card waits for the owner. */
   const heldByApproval = ({ slot }: Line) => {
     const holder = slot.task;
-    if (!holder || !service.waitingApproval(holder.sessionId, holder.taskId, holder.commandId))
-      return;
+    // One that is being stopped waits for no answer, though its card can still be up.
+    if (!holder || holder.cancelledBy !== undefined) return;
+    if (!service.waitingApproval(holder.sessionId, holder.taskId, holder.commandId)) return;
     return holder;
   };
 
   /** Whether this request has not started because other work in its lane waits with a card. */
   const isBehindCard = (task: Pick<TaskDispatch, "commandId" | "lane">) => {
     const holder = heldByApproval(lineOf[task.lane]);
-    return holder !== undefined && holder.commandId !== task.commandId;
+    if (!holder || holder.commandId === task.commandId) return false;
+    // Overseer's own check makes way for it, unless other work of that request is still open.
+    return (
+      !isOwnCheck(holder) || ledger.hasOutstandingCoordinatorWork(holder.sessionId, holder.taskId)
+    );
   };
 
   /**
