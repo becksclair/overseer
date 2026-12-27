@@ -7030,8 +7030,10 @@ export class OpenAiLiveGateway {
       this.opts.onError?.(error);
     }
     // She has the result of these and may still be about to tell it.
-    const untold = call.unheard.awaited().flatMap(({ request }) => request?.split("\n") ?? []);
-    return [...new Set([...open, ...untold])];
+    const untold = call.unheard
+      .awaited()
+      .flatMap(({ request = "", sources }) => (sources === "kept-out" ? [] : request.split("\n")));
+    return [...new Set([...open, ...untold])].filter((request) => request.trim());
   }
 
   /** What was asked for that runs, waits or has ended without its result having reached the call. */

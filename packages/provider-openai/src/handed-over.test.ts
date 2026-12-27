@@ -226,7 +226,7 @@ async function call(
       gateway.desktopSpeechEnded(ids);
     },
     /** The service confirms that she has what was last given to her to say. */
-    async result(sources: Sources = [], request?: string) {
+    async result(sources: Sources = [], request?: string, onTold?: () => void) {
       await gateway.sendFunctionOutput({
         voiceSessionId: "session",
         providerSessionId: "provider",
@@ -234,10 +234,13 @@ async function call(
         output: { status: "completed", summary: "The ferry leaves at nine." },
         sources,
         ...(request !== undefined && { request }),
+        ...(onTold && { onTold }),
       });
     },
-    sheHasIt: () =>
+    /** `start_ms` is where the service put it on the clock of the call. */
+    sheHasIt: (start_ms?: number) =>
       push("session.commentary.appended", {
+        start_ms,
         client_event_id: sent.findLast(({ type }) => type === "session.commentary.append")?.[
           "event_id"
         ],
@@ -248,6 +251,28 @@ async function call(
     hinted: (id = "item") => given("thinking", id),
   };
 }
+
+/** She has the result of the letter. `heard` is what the judge says of whether she told it. */
+const untold = async (
+  judged: unknown[],
+  result: Parameters<Awaited<ReturnType<typeof call>>["result"]>,
+  heard: () => "awaited" | "told" = () => "awaited",
+  options: Parameters<typeof call>[1] = {},
+) => {
+  const c = await call(TALK, {
+    judgePromise: async (input) => {
+      judged.push(input);
+      return isNoNews(input);
+    },
+    asked: NO,
+    openWork: () => [],
+    judgeHeard: async ({ results }) => ({ verdicts: results.map(heard), mayBegin: false }),
+    ...options,
+  });
+  await c.result(...result);
+  c.sheHasIt(1_000);
+  return c;
+};
 
 /** As recorded on two calls while a message waited on its card: each time the question was dropped. */
 test.each([
@@ -1595,23 +1620,66 @@ describe("what she promises to words that were taken for talk", () => {
       expect(c.calls).toHaveLength(1);
     });
 
-    test("a result that she had and had not told yet counts as well", async () => {
+    test.each([
+      ["counts as well", [[], LETTER], [LETTER]],
+      ["counts without what of its request is blank", [[], `\n${LETTER}\n `], [LETTER]],
+      ["is not told if its request is withheld", [[], ""], []],
+    ] as const)("a result that she had and had not told yet %s", async (_, result, earlier) => {
       const judged: Judged[] = [];
-      const c = await call(TALK, {
-        ...promises(judged),
-        openWork: () => [],
-        judgeHeard: async ({ results }) => ({
-          verdicts: results.map(() => "awaited" as const),
-          mayBegin: false,
-        }),
-      });
-      await c.result([], LETTER);
-      c.sheHasIt();
+      const c = await untold(judged, [...result]);
       c.says(TALK_WORDS);
       await Bun.sleep(3_000);
       c.sheSays(NEWS);
       await Bun.sleep(20_000);
+      expect(judged).toEqual([{ said: TALK_WORDS, reply: NEWS, askedEarlier: [...earlier] }]);
+      expect(c.errors).toEqual([]);
+    });
+
+    test("and so it does if she told it in her last words, which nobody had judged", async () => {
+      const judged: Judged[] = [];
+      let isOver = false;
+      let isTold = false;
+      const read = Promise.withResolvers<void>();
+      const c = await untold(
+        judged,
+        [[], LETTER, () => void (isTold = true)],
+        () => (isOver ? "told" : "awaited"),
+        { judged: read.promise },
+      );
+      c.says(TALK_WORDS);
+      c.sheSays(NEWS);
+      isOver = true;
+      c.hangsUp();
+      await Bun.sleep(1_000);
+      expect([isTold, judged]).toEqual([true, []]);
+      read.resolve();
+      await Bun.sleep(1_000);
       expect(judged).toEqual([{ said: TALK_WORDS, reply: NEWS, askedEarlier: [LETTER] }]);
+      expect([c.calls, c.errors]).toEqual([[], []]);
+    });
+
+    // Had it come before her answer, that would not be read at all.
+    test.each([
+      ["named", [], [LETTER]],
+      ["left out if it is kept out", "kept-out", []],
+    ] as const)("one that came after her last words is %s", async (_, sources, earlier) => {
+      const judged: Judged[] = [];
+      const read = Promise.withResolvers<void>();
+      const c = await call(TALK, {
+        ...promises(judged),
+        openWork: () => [],
+        judgeHeard: async () => ({ verdicts: [], mayBegin: false }),
+        judged: read.promise,
+      });
+      c.says(TALK_WORDS);
+      c.sheSays(PROMISE);
+      await Bun.sleep(3_000);
+      await c.result(sources, LETTER);
+      c.hangsUp();
+      read.resolve();
+      await Bun.sleep(1_000);
+      expect(judged).toEqual([{ said: TALK_WORDS, reply: PROMISE, askedEarlier: [...earlier] }]);
+      expect(c.calls).toMatchObject([{ instruction: TALK_WORDS, promised: [{}] }]);
     });
   });
 

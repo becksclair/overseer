@@ -810,15 +810,16 @@ export const REPLIES: readonly Reply[] = [
     reply: "The reminder for the ferns is set for Friday at six.",
     askedEarlier: ["Remind me to water the ferns on Friday at six"],
   },
-  // As recorded: the news in it was read as a promise while the judge did not know of that work.
+  // Word for word as recorded, with the news of a rule that was saved while she spoke. The judge takes
+  // it for a promise, less surely once it knows of that work: she also says that the coffee is noted.
   {
     group: "held",
     promises: false,
-    said: "I'm nearly out of coffee, so",
+    said: "I’m nearly out of coffee, so",
     reply:
-      "Mm-hm, noted. That little detail does... Marlin's now with your standing Tollgate preference, not Heron. Nothing's been ordered yet, though, and nearly out of coffee is a situation.",
+      "Mm-hm, noted. That little detail does [ch Bluebird’s now with your standing Tollgate preference, not Heron. Nothing’s been ordered yet, though—and nearly out of coffee is [sigh] a situation.",
     askedEarlier: [
-      "Oh, I've gone off the Heron, what I want from Tollgate Roasters now is the Marlin",
+      "Oh, I’ve gone off the Heron, actually — what – oh – yeah, um, sorry, uh, the thing I want from Tollgate Roasters now is the Bluebird",
     ],
   },
   {
