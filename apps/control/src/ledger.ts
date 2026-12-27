@@ -333,6 +333,10 @@ export type EventDraft = Event & {
   createdAt?: string;
 };
 
+export type HeardOnCall = NonNullable<
+  Extract<EventEnvelope, { type: "TaskAccepted" }>["payload"]["heard"]
+>;
+
 export type CommandOutcome = {
   status: "accepted" | "succeeded" | "failed" | "indeterminate";
   taskState?: "pending" | "queued";
@@ -4876,6 +4880,7 @@ export class Ledger {
       afterHiddenQuestion,
       lane = "work",
       copies,
+      heard,
     }: {
       queued?: boolean;
       /** The command whose transcript this one takes along. */
@@ -4889,6 +4894,8 @@ export class Ledger {
       lane?: OperatorLane;
       /** For a message sent again, the copies of its files that were made for this command. */
       copies?: readonly string[];
+      /** Kept with the request itself, so that a restart loses neither without the other. */
+      heard?: HeardOnCall;
     } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
@@ -4988,7 +4995,8 @@ export class Ledger {
       ].map((draft) => {
         if (command.type !== "TaskSteer" || draft.type !== "TaskAccepted") return draft;
         // A request spoken in an OpenAI call is already in the session as her turn.
-        if (command.source === "openai") return draft;
+        if (command.source === "openai")
+          return Object.assign({}, draft, { payload: { ...draft.payload, heard } });
         return Object.assign({}, draft, {
           payload: Object.assign({}, draft.payload, {
             submission: {
@@ -5507,6 +5515,13 @@ export class Ledger {
         )
         .get(`accepted:${commandId}`) !== null
     );
+  }
+
+  /** What the call that handed over this request knew of the owner's words for it. */
+  heardOnCall(commandId: string): HeardOnCall | undefined {
+    const accepted = this.findSessionEventById(`accepted:${commandId}`);
+    const event = accepted && this.eventAt(accepted.sessionId, accepted.sequence);
+    return event?.type === "TaskAccepted" ? event.payload.heard : undefined;
   }
 
   /**

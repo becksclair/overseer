@@ -2157,6 +2157,17 @@ const eventPayloadSchemas = {
     queued: z.literal(true).optional(),
     /** The failed request that this one sends again. */
     repeats: z.string().min(1).optional(),
+    /** For one from a call: where the owner's words for it are, and what was heard in them. */
+    heard: z
+      .object({
+        /** The events of their turns. An empty one stands for a turn that is not known. */
+        turns: z.array(z.string()),
+        /** When they said the oldest words in it that the voice had promised to see to. */
+        promisedAt: z.number().optional(),
+        /** A wish for the future, or a correction of what is kept for them. */
+        isLasting: z.literal(true).optional(),
+      })
+      .optional(),
     submission: z
       .object({
         text: z.string(),
