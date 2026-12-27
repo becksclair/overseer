@@ -793,3 +793,107 @@ test("live steering pins the video's native session, even if the worker supplies
   for (const name of ["camera_stop", "camera_privacy", "camera_status"])
     expect(bindCameraCommand(name, {}, {})).toEqual({});
 });
+
+test("a job that only reads calls what reads and is refused the rest, also with full access", async () => {
+  using mock = startMockMcpServer();
+  const root = mkdtempSync(join(tmpdir(), "overseer-plugin-reads-"));
+  const pluginsRoot = join(root, "plugins");
+  const stateDir = join(root, "plugin-state");
+  const ledger = new Ledger(join(root, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  ledger.startSessionConnection("session-reads", "openai", "desktop");
+
+  const pluginDir = join(pluginsRoot, "tidal-connector");
+  mkdirSync(pluginDir, { recursive: true });
+  writeFileSync(
+    join(pluginDir, "plugin.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name: "tidal-connector",
+      description: "Tidal curation",
+    }),
+  );
+  writeFileSync(
+    join(pluginDir, "mcp.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+      mcpServers: { tidal: { type: "streamable-http", url: mock.url } },
+    }),
+  );
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory: stateDir,
+    roots: [pluginsRoot],
+  });
+
+  try {
+    const id = { plugin: "tidal-connector", server: "tidal" };
+    const resolved = await resolvePortableMcpTarget(id, stateDir, [pluginsRoot]);
+    grants.enable(id, resolved.revision);
+    ledger.plugins.upsertInstallation({
+      plugin: "tidal-connector",
+      enabled: true,
+      permissionTier: "full_access",
+    });
+    ledger.subagents.create({
+      agentId: "ag_reads",
+      voiceSessionId: "session-reads",
+      threadGeneration: 1,
+      agentType: "plugin",
+      taskName: "Look in Tidal",
+      plugins: ["tidal-connector"],
+      model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
+    });
+    const approvalsSeen: string[] = [];
+    const runtime = await createPluginSubagentRuntime({
+      agentId: "ag_reads",
+      voiceSessionId: "session-reads",
+      plugins: (await discoverPortablePluginPackages([pluginsRoot])).plugins,
+      pool,
+      store: ledger.subagents,
+      readsOnly: true,
+      authorize: async ({ tool }) => {
+        approvalsSeen.push(tool.name);
+        return true;
+      },
+    });
+
+    try {
+      expect(runtime.systemPrompt).toContain("This job only reads.");
+      expect(runtime.binding.tools.map((tool) => tool.name)).toEqual([
+        "codemode",
+        "load_plugin_skill",
+        "read_plugin_reference",
+      ]);
+      const run = (await runtime.binding.invoke(
+        "codemode",
+        {
+          code: `
+            const playing = await tools.tidal.now_playing({ room: "bedroom" });
+            let refused = "";
+            try {
+              await tools.tidal.delete_playlist({ id: "pl-1" });
+            } catch (e) {
+              refused = String(e.message);
+            }
+            return { title: playing.title, refused };
+          `,
+        },
+        { toolCallId: "tc-reads" },
+      )) as { data: { value: unknown } };
+      expect(run.data.value).toEqual({
+        title: "Dune",
+        refused: expect.stringContaining("only reads"),
+      });
+      // Nobody is asked to approve what the job may not do.
+      expect(approvalsSeen).toEqual(["now_playing"]);
+    } finally {
+      await runtime.close();
+    }
+  } finally {
+    await pool.close();
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
