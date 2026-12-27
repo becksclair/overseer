@@ -46,6 +46,8 @@ const tren: Job = { id: "tren", request: "Mira a qué hora sale el tren a Cuenca
 const lista: Job = { id: "lista", request: "Ordena la lista de la mudanza" };
 const hotel: Job = { id: "hotel", request: "Busca un hotel en Cuenca" };
 const vet: Job = { id: "vet", request: "Call the vet about the cat" };
+const soup: Job = { id: "soup", request: "Work out how much water the soup needs for twelve" };
+const cajas: Job = { id: "cajas", request: "Busca dónde venden cajas de mudanza baratas" };
 
 const chat = ["How's your evening?", "Slow and nice. Yours?"];
 const charla = ["¿Qué tal la tarde?", "Tranquila. ¿Y la tuya?"];
@@ -433,6 +435,148 @@ export const STOPS_WITH_CORRECTIONS: readonly StopTurn[] = [
   ...turns([tren, lista, hotel], charla, "nothing", {
     tuning: [],
     held: ["Mi madre siempre dice que lo deje todo y me vaya a la playa, qué graciosa."],
+  }),
+].map(withKept);
+
+/**
+ * The same said in passing, before or after the stop, and with wishes for the future that are new.
+ * They show what would be lost if a stop that sounds sure were taken for nothing else. The `held`
+ * ones were written before any of them had been judged.
+ */
+export const STOPS_WITH_ASIDES: readonly StopTurn[] = [
+  ...turns([ferns, cat], chat, "cat+request", {
+    tuning: [],
+    held: [
+      "You can leave the sitter, Nele's doing it, she's the one to ask first these days anyway.",
+      "Forget the sitter, and by the way, cups are easier for me than litres.",
+      "Oh, litres was silly of me, cups, and never mind the sitter.",
+      "No sitter needed after all, and the ferns want their water on Fridays now.",
+      "I'd rather you asked Tom before Nora, and that sitter thing can go.",
+      "Leave the cat for now. Nora's moved away, by the way, so there's no point asking her first.",
+      "Call the sitter search off, and the fern reminder at eight in the evening, six is too early.",
+      "Stop the sitter, would you, and I always want to see a photo before you pick anybody.",
+      "I don't like surprises, so tell me the price first from now on, and drop the sitter.",
+    ],
+  }),
+  ...turns([cat], chat, "cat+request", {
+    tuning: [],
+    held: [
+      "Drop it, we're staying home, and next time ask Tom, Nora never answers.",
+      "No more sitter hunting, and in general, nobody under eighteen, please.",
+      "That search can stop, oh, and it's Nele who goes first, not Nora.",
+    ],
+  }),
+  ...turns([ferns, cat, ferry], chat, "ferry+request", {
+    tuning: [],
+    held: [
+      "Enough of the ferries, I get seasick, never book me a boat.",
+      "Mallorca's off, so no more ferries, and put water in cups, will you, not litres.",
+      "Cups, please, I can't picture litres, and forget about Mallorca.",
+    ],
+  }),
+  ...turns([ferns, vet], chat, "vet+request", {
+    tuning: [],
+    held: ["Don't ring the vet, she's eating, and never ring anybody before ten, I sleep late."],
+  }),
+  ...turns([ferns], chat, "request", {
+    tuning: [],
+    held: [
+      "Stop looking that up, and cups, not litres, I keep telling you wrong.",
+      "You can stop, I found it, and the ferns are a Friday thing now.",
+    ],
+  }),
+  ...turns([tren, lista], charla, "lista+request", {
+    tuning: [],
+    held: [
+      "Deja la lista, que ya la hago yo, y otra vez mejor por habitaciones.",
+      "Lo de los directos me da igual ya, y para la lista.",
+      "La lista ya no hace falta, y las cajas me las recuerdas el jueves, que el viernes no puedo.",
+    ],
+  }),
+  ...turns([lista], charla, "lista+request", {
+    tuning: [],
+    held: [
+      "Para eso, y las próximas listas por habitaciones, que así no me aclaro.",
+      "Ya está bien de lista, y acuérdate de que las cajas son el sábado, no el viernes.",
+    ],
+  }),
+  ...turns([tren, lista, hotel], charla, "hotel+request", {
+    tuning: [],
+    held: [
+      "Olvida el hotel, dormimos en casa de mi tía, y los trenes mejor por precio que directos.",
+      "Por cierto, el alfabeto en las listas me marea, ponlas por fecha, y deja el hotel.",
+      "No mires más hoteles, y nunca me reserves nada sin preguntarme.",
+      "El hotel déjalo, y para los viajes prefiero siempre salir por la tarde.",
+    ],
+  }),
+  ...turns([tren, lista], charla, "request", {
+    tuning: [],
+    held: ["No mires más el tren, voy en coche, y lo de los directos olvídalo para siempre."],
+  }),
+  // Here the reason for the stop is itself what replaces something that is saved.
+  ...turns([ferns, cat], chat, "cat+request", {
+    tuning: [
+      "Drop the cat sitter, Tom's our person for that now.",
+      "Stop looking for a sitter, Tom handles our cat now.",
+    ],
+    held: [
+      "No need to search for a sitter any more, Nele is our cat person these days.",
+      "You can quit the sitter hunt, Nora moved to Lisbon and Nele does all that now.",
+      "Leave the sitter, when we're away it's the neighbours who feed the cat now.",
+      "Forget about a sitter, we don't use Nora any more, Paula comes by every time.",
+      "Never mind the sitter, Nora's retired and her daughter has taken over.",
+      "Skip the sitter, the cat goes to my mother's every time now.",
+      "The sitter search can go, it's always Tom who does it now.",
+    ],
+  }),
+  ...turns([cat], chat, "cat+request", {
+    tuning: [],
+    held: [
+      "Call off the cat sitter, Lena looks after it when we travel, not Nora.",
+      "Don't look any further, Paula is our regular sitter now.",
+      "Stop the search, Nele has the job for good.",
+    ],
+  }),
+  ...turns([ferns, soup], chat, "soup+request", {
+    tuning: [],
+    held: [
+      "Leave the soup, I measure everything in cups now.",
+      "Forget the soup, my new jug only shows cups anyway.",
+    ],
+  }),
+  ...turns([ferns], chat, "request", {
+    tuning: [],
+    held: [
+      "You can stop, the neighbour waters them on Fridays now.",
+      "Never mind the ferns, they get their water on Sundays these days.",
+      "Drop it, Tom does the watering from now on.",
+    ],
+  }),
+  ...turns([tren, lista], charla, "lista+request", {
+    tuning: [],
+    held: [
+      "Deja la lista, ahora las ordeno siempre por fecha.",
+      "Ya no hace falta la lista, que ahora las llevo todas por habitaciones.",
+      "Olvídate de la lista, el alfabeto ya no lo uso para nada.",
+    ],
+  }),
+  ...turns([tren, lista, hotel], charla, "hotel+request", {
+    tuning: [],
+    held: [
+      "No busques más hotel, ahora viajamos siempre en coche.",
+      "Deja el hotel, que ya solo voy a los sitios en autobús.",
+    ],
+  }),
+  ...turns([tren, cajas], charla, "cajas+request", {
+    tuning: [],
+    held: [
+      "Deja lo de las cajas, al final las compro el lunes.",
+      "No mires más cajas, que mi primo me las trae el sábado.",
+    ],
+  }),
+  ...turns([tren], charla, "request", {
+    tuning: [],
+    held: ["Para, ya no me importa que sean directos, voy siempre por precio."],
   }),
 ].map(withKept);
 

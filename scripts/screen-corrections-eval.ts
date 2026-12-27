@@ -4,7 +4,7 @@
  * the screen the Mac. A run costs about two cents. The classifier gives the same answers each time,
  * so one run is enough.
  *
- * Usage: OVERSEER_VOICE_PURPOSE="…" bun scripts/screen-corrections-eval.ts [--group tuning|held]
+ * Usage: OVERSEER_VOICE_PURPOSE="…" bun scripts/screen-corrections-eval.ts [--group tuning|held|later]
  *   --others   ordinary requests, looks and talk instead, none of which corrects what is kept
  *   --call     in another kind of call, such as "Mac", where she may only look at the screen
  *   --verbose, --answers, --limit and --classifier as in `scripts/which-job-eval.ts`

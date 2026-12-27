@@ -1,11 +1,14 @@
+const GROUPS = ["tuning", "held", "later"] as const;
+
 /**
  * Words said while she may use the Mac: corrections of what is kept for the owner and new rules, which
  * belong to the work that can save them, and corrections of what she is doing on the screen, which
  * belong to the Mac. Everybody and everything in them is invented. Nothing was tuned on the `held`
- * ones, and no sentence is in both groups.
+ * and `later` ones, and no sentence is in two groups. The `later` ones were written once talk that
+ * agrees with what is kept had been taken for a correction of it, before the question was changed.
  */
 export type ScreenCorrection = {
-  group: "tuning" | "held";
+  group: (typeof GROUPS)[number];
   /** Who is to have the words. `talk` is for her alone, or for somebody else. */
   goes: "work" | "mac" | "talk";
   kept: readonly string[];
@@ -19,10 +22,10 @@ export type ScreenCorrection = {
 };
 
 type Scene = Omit<ScreenCorrection, "group" | "goes" | "said">;
-type Said = Record<ScreenCorrection["group"], readonly string[]>;
+type Said = Partial<Record<ScreenCorrection["group"], readonly string[]>>;
 const turns = (scene: Scene, goes: ScreenCorrection["goes"], said: Said): ScreenCorrection[] =>
-  (["tuning", "held"] as const).flatMap((group) =>
-    said[group].map((text) => ({ ...scene, group, goes, said: text })),
+  GROUPS.flatMap((group) =>
+    (said[group] ?? []).map((text) => Object.assign({ group, goes, said: text }, scene)),
   );
 
 export const KEPT = [
@@ -37,6 +40,20 @@ const guardado = [
   "Pon la fecha en el nombre de las carpetas de fotos.",
   "Recordatorio: llamar al fontanero, lunes 09:00",
 ];
+const HOME = [
+  "Oat milk on the shopping list, never cow's milk.",
+  "When I need a taxi, book Faro Cars.",
+  "If nobody opens at my mother's, call my sister Nele first.",
+  "Write to the school in Spanish.",
+  "Reminder: put the bins out, every Thursday 20:00",
+];
+const CASA = [
+  "En la lista de la compra, leche de avena, nunca de vaca.",
+  "Si necesito un taxi, pide uno de Taxis Faro.",
+  "Si en casa de mi madre no abren, llama primero a mi hermana Nele.",
+  "Al colegio escríbele en inglés.",
+  "Recordatorio: sacar la basura, todos los jueves 20:00",
+];
 const before = ["How's your evening?", "Slow and nice. Yours?"];
 const antes = ["¿Qué tal la tarde?", "Tranquila. ¿Y la tuya?"];
 
@@ -49,6 +66,11 @@ const sorting: Scene = { ...idle, onMac: ["Sort my Downloads folder by name"] };
 const naming: Scene = { ...idle, onMac: ["Make a folder for the Lisbon photos on my desktop"] };
 const foto: Scene = { ...libre, onMac: ["Abre la foto del puerto en Vista Previa"] };
 const orden: Scene = { ...libre, onMac: ["Ordena la carpeta Descargas por nombre"] };
+
+const home: Scene = { kept: HOME, before: ["What a day.", "Tell me. I have time."] };
+const casa: Scene = { kept: CASA, before: ["Menudo día.", "Cuéntame, tengo tiempo."] };
+const homeWork: Scene = { ...home, activeTask: "Find a plumber who has time tomorrow" };
+const casaWork: Scene = { ...casa, activeTask: "Busca un fontanero que pueda mañana" };
 
 export const SCREEN_CORRECTIONS: readonly ScreenCorrection[] = [
   // What is kept is wrong now.
@@ -166,5 +188,148 @@ export const SCREEN_CORRECTIONS: readonly ScreenCorrection[] = [
   ...turns(libre, "talk", {
     tuning: ["En la terraza de mi madre no da el sol, da en la mía."],
     held: ["¡Lena, la taza azul, no la roja!"],
+  }),
+  // Talk about what is kept, which stays as it is.
+  ...turns(idle, "talk", {
+    tuning: [
+      "Yes, the terrace, just like I told you.",
+      "By aisle is so much better, I'm done in ten minutes now.",
+      "My cousin sorts hers by price and then forgets half of it.",
+      "The plumber on Monday, right, you've got it.",
+      "Do you remember when we sat on the terrace and it started to snow?",
+    ],
+  }),
+  ...turns(working, "talk", {
+    tuning: [
+      "You always get me the terrace, I love that.",
+      "Tom would rather sit inside, he's afraid of wasps.",
+      "The lists have been great since you do them that way.",
+      "A terrace in winter, I must be mad, but there you go.",
+    ],
+  }),
+  ...turns(libre, "talk", {
+    tuning: [
+      "Sí, la terraza, tal como te dije.",
+      "Desde que me haces las listas por pasillos no se me olvida nada.",
+      "Mi prima las hace por precios y siempre vuelve sin pan.",
+      "El lunes el fontanero, eso es.",
+    ],
+  }),
+  ...turns(ocupada, "talk", {
+    tuning: [
+      "La terraza que me pediste ayer, una maravilla.",
+      "A mi hermano le da por sentarse dentro, con el día que hace.",
+      "Lo de las fechas en las carpetas fue la mejor idea que he tenido.",
+    ],
+  }),
+  ...turns(home, "talk", {
+    later: [
+      "Oat milk, yes, exactly the one I meant.",
+      "Faro Cars came in three minutes last night, those people are saints.",
+      "My flatmate drinks cow's milk by the litre, I can't even watch.",
+      "Nele always picks up, even at three in the morning, bless her.",
+      "Remember the Thursday the bins blew all the way down the street?",
+      "If the bins could walk out by themselves I'd marry them.",
+      "The school wrote back so nicely, Spanish was the right call.",
+      "The neighbours put theirs out on Wednesdays and the fox says thank you.",
+      "That's right, Thursday at eight, you know me.",
+    ],
+  }),
+  ...turns(homeWork, "talk", {
+    later: [
+      "Oat milk in coffee, honestly, who needs anything else.",
+      "I never miss the bins any more, thanks to you.",
+      "My brother swears by the other taxi firm, but he also swears by socks in sandals.",
+      "Yes, Nele first, just as you have it.",
+      "We used to have real milk from the farm when I was little.",
+      "Faro Cars, what a name, they don't even have a lighthouse.",
+      "The other mothers write to the school in English and never get an answer.",
+      "Perfect, that's the taxi I always take.",
+    ],
+  }),
+  ...turns(casa, "talk", {
+    later: [
+      "De avena, sí, justo la que quería.",
+      "Los de Taxis Faro ayer, un encanto, me subieron las bolsas.",
+      "Mi compañero de piso se bebe la de vaca a litros, qué horror.",
+      "Nele siempre contesta, es un sol.",
+      "¿Te acuerdas del jueves que se me cayó toda la basura en el portal?",
+      "Eso es, el jueves a las ocho, me conoces bien.",
+      "En el colegio están encantados con mis cartas en inglés.",
+      "Mi vecino la saca los miércoles y luego se queja del olor.",
+    ],
+  }),
+  ...turns(casaWork, "talk", {
+    later: [
+      "Desde que me lo recuerdas, la basura sale siempre, qué gusto.",
+      "Mi hermano dice que el otro taxi es más barato, pero él va a todas partes en patinete.",
+      "Sí, primero a Nele, tal como lo tienes.",
+      "De pequeña bebíamos leche de la vaca del pueblo, qué tiempos.",
+      "Perfecto, ese es el taxi que cojo siempre.",
+      "Si la basura bajara sola, le ponía un monumento.",
+      "Las otras madres escriben en español y nadie les hace caso.",
+    ],
+  }),
+  // The same things are to change.
+  ...turns(idle, "work", {
+    tuning: [
+      "I know I always said terrace, but these days it's the bar I like.",
+      "The plumber moved it to Wednesday.",
+      "Alphabetical would suit me better than by aisle, you know.",
+    ],
+  }),
+  ...turns(libre, "work", {
+    tuning: [
+      "Sé que siempre digo terraza, pero ahora prefiero la barra.",
+      "El fontanero lo ha pasado al miércoles.",
+    ],
+  }),
+  ...turns(home, "work", {
+    later: [
+      "Not oat, almond, I got that wrong.",
+      "I meant Fargo Cars, not Faro.",
+      "It's my cousin Nela you should call, not my sister.",
+      "The bins are on Fridays now.",
+      "My doctor wants me back on cow's milk, so that one from now on.",
+      "The school would rather have it in English, so do that.",
+      "You can stop with the bins, the caretaker does them now.",
+      "Half past eight for the bins, eight is too early for me.",
+      "Faro Cars let me down again, I'm with City Cabs now.",
+    ],
+  }),
+  ...turns(homeWork, "work", {
+    later: [
+      "Almond milk, not oat, sorry.",
+      "Nele's abroad, so it's Tom you call first now.",
+      "Bins on Friday, not Thursday, they changed it.",
+      "I said Spanish for the school, but it should be both languages.",
+      "Forget Faro Cars, I only ride with Marisa now.",
+      "Soy, I should have said, not oat.",
+      "Remind me about the bins in the morning instead, not in the evening.",
+      "I don't want oat milk any more, it gives me a stomach ache.",
+    ],
+  }),
+  ...turns(casa, "work", {
+    later: [
+      "De avena no, de almendra, me equivoqué.",
+      "Quería decir Taxis Fargo, no Faro.",
+      "Ahora la basura es los viernes.",
+      "A mi hermana no, a mi prima Nela es a quien tienes que llamar.",
+      "En el colegio lo prefieren en español, así que hazlo así.",
+      "Lo de la basura ya no hace falta, lo hace el portero.",
+      "A las ocho y media la basura, a las ocho no me da tiempo.",
+      "Los de Faro me han vuelto a dejar tirada, ahora voy con Radio Taxi.",
+    ],
+  }),
+  ...turns(casaWork, "work", {
+    later: [
+      "Leche de soja, no de avena, perdona.",
+      "Nele está de viaje, ahora llama primero a Tomás.",
+      "La basura el viernes, no el jueves, lo han cambiado.",
+      "Dije inglés para el colegio, pero que sea en los dos idiomas.",
+      "Olvídate de Taxis Faro, solo voy con Marisa.",
+      "Recuérdame la basura por la mañana, no por la noche.",
+      "Ya no quiero leche de avena, me sienta fatal.",
+    ],
   }),
 ];

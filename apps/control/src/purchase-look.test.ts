@@ -485,6 +485,7 @@ describe("a later look", () => {
     await until(() => at.items().length === 1, "the answer to reach the inbox");
     expect(at.writing()).toEqual([]);
 
+    await until(() => seen.length === 1, "the first look to read the list");
     at.shop.isListed = true;
     at.work.follow([
       (request) => [

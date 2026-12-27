@@ -430,6 +430,7 @@ import {
   type DurableDelegationSteer,
   type DurableOperatorAction,
   type EventDraft,
+  type HeardOnCall,
   type OperatorBinding,
   type OperatorGeneration,
   type TaskDispatch,
@@ -1730,8 +1731,8 @@ function noteGiven(task: ActiveTask, ...sources: Sources[]) {
 /** What a request starts with. `background` reaches only the operator, never the task. */
 type DispatchStart = {
   background?: LabelledText;
-  /** By the call that asked for it. */
-  handedOver?: FunctionCall;
+  /** What the voice had told the owner that gets done, for a call that asked for it. */
+  promised?: FunctionCall["promised"];
   /** It was to have the tools of a call that no longer has any right to them. */
   lacksCallTools?: boolean;
   foregroundTools?: {
@@ -1747,11 +1748,21 @@ type DispatchStart = {
   };
 };
 
-/** Notes what the work got from a call: the owner's words, and since when they were promised it. */
-function noteHandedOver(task: ActiveTask, { promised, said = [] }: Partial<FunctionCall>) {
-  for (const { at } of promised ?? []) task.promisedAt = Math.min(task.promisedAt ?? at, at);
+/** What a call hands over with a request: the owner's words, and since when they were promised it. */
+function heardOn({ promised, said = [], isLasting }: FunctionCall): HeardOnCall {
   const turns = said.map((turn) => voiceTurnId(turn.providerSessionId, turn.role, turn.startMs));
-  (task.said ??= []).push(...(turns.length ? turns : [""]));
+  return {
+    turns: turns.length ? turns : [""],
+    ...(promised?.length && { promisedAt: Math.min(...promised.map(({ at }) => at)) }),
+    ...(isLasting && { isLasting }),
+  };
+}
+
+/** Notes that the work got this from a call. */
+function noteHeard(task: ActiveTask, { turns, promisedAt = Infinity }: HeardOnCall) {
+  const since = Math.min(task.promisedAt ?? Infinity, promisedAt);
+  if (since < Infinity) task.promisedAt = since;
+  (task.said ??= []).push(...turns);
 }
 
 /** The same for what is added to a prompt. Only a part that counts as outside text matters. */
@@ -6984,7 +6995,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const dispatchPending = async (
     pending: TaskDispatch,
-    { background, handedOver, foregroundTools, lacksCallTools }: DispatchStart = {},
+    { background, promised, foregroundTools, lacksCallTools }: DispatchStart = {},
   ) => {
     const claim = () => ledger.claimTaskDispatch(pending.commandId);
     const claimed: ActiveTask | null =
@@ -6995,8 +7006,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // A Cancel that could not be saved as its end still means that it is never sent.
     claimed.cancelledBy = ledger.cancelRequestOf(claimed.sessionId, claimed.taskId);
     const slot = slotOf(claimed);
-    if (handedOver) noteHandedOver(claimed, handedOver);
-    const promised = handedOver?.promised;
+    const heardOnCall = ledger.heardOnCall(claimed.commandId);
+    if (heardOnCall) noteHeard(claimed, heardOnCall);
+    if (heardOnCall?.isLasting) noteLasting(claimed.taskId);
     slot.claim(claimed);
     options.workGraph?.markDirty(claimed.sessionId);
     const callWeather =
@@ -7274,7 +7286,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       }),
                       givenSources: () => claimed.givenSources ?? [],
                       promisedAt: () => claimed.promisedAt,
-                      said: () => ({ isTyped: !handedOver, turns: claimed.said ?? [] }),
+                      said: () => ({ isTyped: !heardOnCall, turns: claimed.said ?? [] }),
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
@@ -15695,7 +15707,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const [first] = answers;
         if (first && !answers.some(([answer]) => answer === said))
           first[0] = `${first[0]}\n${said}`;
-        noteHandedOver(task, call);
+        noteHeard(task, heardOn(call));
         // Her answer to the worker's question is told to it like an addition.
         recordTold(task, ledger.operatorGeneration(call.voiceSessionId)?.driver, [
           askedSources(ledger.database, call.voiceSessionId, call.providerSessionId),
@@ -15768,7 +15780,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         afterHiddenQuestion: call.afterHiddenQuestion,
       });
       if (committed.duplicate) return;
-      noteHandedOver(task, call);
+      noteHeard(task, heardOn(call));
       if (call.isLasting) noteLasting(task.taskId);
       await dispatchSteer(committed.steer, true, call.isLasting);
       return;
@@ -16022,7 +16034,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         providerCallId: call.providerCallId,
       },
       undefined,
-      { queued: isPassedOn || isHeld, afterHiddenQuestion: call.afterHiddenQuestion },
+      {
+        queued: isPassedOn || isHeld,
+        afterHiddenQuestion: call.afterHiddenQuestion,
+        heard: heardOn(call),
+      },
     );
     if (externalPhoneSession)
       succeeds(() =>
@@ -16031,7 +16047,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           isOutbound: !isCaller,
         }),
       );
-    if (call.isLasting) noteLasting(delegatedTaskId);
     // The caller can have hung up by now, and the session then no longer says that it was theirs.
     if (!externalPhoneSession && isPrivateConversation(voiceSessionId))
       jobAlerts.track(voiceSessionId, delegatedTaskId);
@@ -16057,7 +16072,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           scenes ? { text: scenes, sources: [] } : undefined,
         ].filter((part) => part !== undefined);
     const start = (): DispatchStart => ({
-      handedOver: call,
+      promised: call.promised,
       lacksCallTools:
         isHeld &&
         !!toolContext &&

@@ -68,7 +68,7 @@ test("leaves prices, sizes, dates, times, links and ordinary numbers alone", () 
 test("reads a long unbroken string quickly", async () => {
   const text = "a".repeat(100_000);
   expect(withSpokenCodes(text)).toBe(text);
-  expect(await growth((length) => withSpokenCodes("a".repeat(length)), 25_000)).toBeLessThan(8);
+  expect(await growth(25_000, (length) => "a".repeat(length), withSpokenCodes)).toBeLessThan(8);
 });
 
 test("spells a code of letters only where it is marked as one", () => {

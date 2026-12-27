@@ -2229,17 +2229,14 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
 
     // 4. It stays quick with more pointers. A hit re-warms its pointer, so each run looks from 40
     // days further on, where the pointer has faded again.
-    const stores = new Map(
-      [150, 600].map((count) => {
-        const filled = new ContextPointerStore(new Database(":memory:"));
-        const faded = addFaded(filled);
-        addFillers(filled, count);
-        return [count, { filled, faded }];
-      }),
-    );
+    const filledStore = (count: number) => {
+      const filled = new ContextPointerStore(new Database(":memory:"));
+      const faded = addFaded(filled);
+      addFillers(filled, count);
+      return { filled, faded };
+    };
     let daysAhead = 0;
-    const peek = (count: number) => {
-      const { filled, faded } = stores.get(count)!;
+    const peek = ({ filled, faded }: ReturnType<typeof filledStore>) => {
       daysAhead += 40;
       const again = fastPeekPointers({
         store: filled,
@@ -2250,7 +2247,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(again.hits[0]?.pointer.pointerId).toBe(faded.pointerId);
       expect(again.hits[0]?.previousTier).toBe("faded");
     };
-    expect(await growth(peek, 150)).toBeLessThan(8);
+    expect(await growth(150, filledStore, peek)).toBeLessThan(8);
 
     db.close();
   });
