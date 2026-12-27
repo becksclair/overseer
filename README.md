@@ -1213,6 +1213,12 @@ takes work from the call sees neither calendar. It leaves such a question to her
 time that it is about. For a day that neither of them holds she says that she cannot look it up on
 the call. What you type in an app can read further ahead.
 
+What you type during a call is answered in the app. When it is about your day, the chat can look
+in the calendar that the phone shares with that call, as it is at that moment, also if you type on
+another device. Nothing is sent for it that the call does not hold already. It can no longer look
+once you turn sharing off. A request typed after the call cannot look there. Kate is told on the
+call that you typed something and what the chat wrote back, so she can tell you what it left open.
+
 Ask in Analysis mode what she knew at any earlier turn. `inspect_context_at_turn` keeps a record
 for each answer that later deliveries never change:
 
