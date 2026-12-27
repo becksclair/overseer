@@ -736,7 +736,10 @@ export type ControlServiceOptions = {
   googleContactsRead?: GoogleContactsReadBinding;
   gmailLabelRead?: GmailLabelReadBinding;
   /** The owner-configured coding worker lane, offered only to the desktop owner's typed tasks. */
-  codingWorkers?: Pick<ReturnType<typeof createCodingWorkerLane>, "bind" | "afterReset">;
+  codingWorkers?: Pick<
+    ReturnType<typeof createCodingWorkerLane>,
+    "bind" | "afterReset" | "afterStop"
+  >;
   /** General-purpose Brain subagents + live `list_plugins` connector runtime. */
   brainSubagents?: BrainSubagentCoordinator;
   /** Privileged local `node_repl` worker pool, bound only to direct owner desktop Brain turns. */
@@ -9237,6 +9240,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       })),
     ownerCardNews: (...asked: Parameters<PluginApprovals["news"]>) =>
       pluginApprovals.news(...asked),
+    /** The owner's stop of a request is on record. It takes the coding jobs that this one started. */
+    requestStopped: () => void options.codingWorkers?.afterStop(),
     /** What the owner had approved for a task whose work was cut off is told with its outcome. */
     cutOff: (work: Parameters<PluginApprovals["cutOff"]>[0]) => pluginApprovals.cutOff(work),
     ownerCardsElsewhere: (...reader: Parameters<PluginApprovals["elsewhere"]>) =>

@@ -24,10 +24,20 @@ process.env.OVERSEER_TEST_RUN = "1";
 
 /**
  * A test may take as long as the machine needs. This only ends one that hangs, so tests set no
- * limit of their own. `--timeout` in `package.json` says the same for runs of several files, where
- * Bun forgets this after the first.
+ * limit of their own. Bun goes back to five seconds for each further file that one process runs, so
+ * every test file says it again, on its first line to keep the line numbers.
  */
-setDefaultTimeout(300_000);
+const HANGS_MS = 300_000;
+setDefaultTimeout(HANGS_MS);
+Bun.plugin({
+  name: "no time limits",
+  setup(build) {
+    build.onLoad({ filter: /\.test\.tsx?$/u }, async ({ path }) => ({
+      contents: `import { setDefaultTimeout as noLimit } from "bun:test"; noLimit(${HANGS_MS}); ${await Bun.file(path).text()}`,
+      loader: path.endsWith("x") ? "tsx" : "ts",
+    }));
+  },
+});
 
 const patient = (ms: number) =>
   ms >= LIMIT_MS &&

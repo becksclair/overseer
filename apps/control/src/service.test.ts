@@ -3155,6 +3155,7 @@ describe("control service", () => {
         async afterReset(sessionId) {
           resetJobs.push(sessionId);
         },
+        async afterStop() {},
       },
       onError: (error) => {
         errors.push(error);

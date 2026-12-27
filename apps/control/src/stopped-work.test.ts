@@ -4,15 +4,18 @@
  */
 import { describe, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
-import { command } from "./brain-driver-fixture.ts";
+import { command, task } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
-import { openCall } from "./phone-runtime-fixture.ts";
+import type { Ledger } from "./ledger.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { openAiCall } from "./runtime-fixture.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { isTaskStopped } from "./stopped-tasks.ts";
-import { type Call, CARDS, startTypedWork, type Step } from "./typed-work-fixture.ts";
+import { type Call, CARDS, codingLane, startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -43,8 +46,14 @@ const EVERY_KIND: [string, string][] = [
 ];
 
 /** The owner on their Mac, with a phone at hand. What they hand over on a call goes to a worker. */
-async function owner() {
-  const work = await startTypedWork({ helperStopMs: 1 }, undefined, false, true);
+async function owner(options: (ledger: Ledger) => Partial<OperatorRuntimeOptions> = () => ({})) {
+  const realtime = new FakePhoneRealtime();
+  const work = await startTypedWork(
+    (ledger) => ({ helperStopMs: 1, openAiRealtime: realtime, ...options(ledger) }),
+    undefined,
+    false,
+    true,
+  );
   await work.installBrowser();
   const cards = { ...CARDS, chatApprovalCards: 1, conversationCards: 1 };
   const desk = await work.owner("mac", undefined, cards);
@@ -67,6 +76,8 @@ async function owner() {
   const helpers = () => work.ledger.subagents.listForSession("mac");
   return {
     ...work,
+    /** What the call was told besides the answers to its own requests. */
+    told: () => realtime.backgrounds.map(({ brief }) => brief ?? "").join("\n"),
     /** A new daemon has another one. */
     get ledger() {
       return work.ledger;
@@ -93,6 +104,14 @@ async function owner() {
   };
 }
 type Owner = Awaited<ReturnType<typeof owner>>;
+
+/** The model does not answer any more. */
+const thinking = (all: Owner): Step => {
+  return () => {
+    all.keepBusy();
+    return undefined;
+  };
+};
 
 /** Every way to stop a job that runs. */
 const WAYS: Record<string, (all: Owner, taskId: string) => unknown> = {
@@ -162,6 +181,86 @@ describe("a job from a call that the owner stops", () => {
     });
 });
 
+describe("an action without a card that a stop cut off", () => {
+  const STOPPED = "Stopped before it had an answer.";
+
+  test("is told as one that may have gone through", async () => {
+    const all = await owner();
+    const release = all.holdAnswers();
+    await all.delegate(
+      "Open the shop",
+      spawn("Shop"),
+      script(["browser.look", "Shop"], ["browser.click", "Basket"]),
+    );
+    await until(() => all.notes.includes("click Basket"));
+    await all.say("cancel_operator_task");
+    release();
+    await all.settled();
+    const known =
+      'Stopped after it had begun the "browser" action "click", so that may have gone through.';
+    await until(() => all.told().includes(known));
+    const [asked] = await all.desk.say("next", "Did anything happen?", [], []);
+    expect(asked!.text).toContain(JSON.stringify(known).slice(1, -1));
+  });
+
+  test("is left out when it had not begun", async () => {
+    const all = await owner();
+    // The worker has only read something.
+    await all.delegate(
+      "Open the shop",
+      spawn("Shop"),
+      script(["browser.look", "Shop"]),
+      thinking(all),
+    );
+    await until(() => all.notes.length > 0);
+    await all.say("cancel_operator_task");
+    await all.settled();
+    await until(() => all.told().includes(STOPPED));
+    expect(all.told()).not.toContain("may have gone through");
+  });
+
+  test("is told with the answer that the worker had filed before", async () => {
+    const all = await owner();
+    const release = all.holdAnswers();
+    const found = { outcome: "answered", decision: "I found the shop", reference: "its page" };
+    await all.delegate(
+      "Open the shop",
+      spawn("Shop"),
+      ["report_result", found],
+      script(["browser.click", "Basket"]),
+    );
+    await until(() => all.notes.includes("click Basket"));
+    await all.say("cancel_operator_task");
+    release();
+    await all.settled();
+    await until(() => all.told().includes("I found the shop"));
+    expect(all.told()).toContain('begun the "browser" action "click", so that may have gone');
+  });
+
+  test("belongs to that instruction, and not to the next one of the worker", async () => {
+    const all = await owner();
+    const release = all.holdAnswers();
+    await all.delegate("Open the shop", spawn("Shop"), script(["browser.click", "Basket"]));
+    await until(() => all.notes.length > 0);
+    await all.say("cancel_operator_task");
+    release();
+    await until(() => all.told().includes("may have gone through"));
+    const [worker] = all.ledger.subagents.listForSession("mac");
+    const look = { target: worker!.agentId, message: "Look at the shop" };
+    await all.delegate(
+      "Look at the shop",
+      ["send_input", look],
+      script(["browser.look", "Shop"]),
+      thinking(all),
+    );
+    await until(() => all.notes.length > 1);
+    await all.say("cancel_operator_task");
+    const latest = () => all.told().slice(all.told().lastIndexOf("Results from"));
+    await until(() => latest().includes(STOPPED));
+    expect(latest()).not.toContain("may have gone through");
+  });
+});
+
 test("a job that is asked for after a stop is another one, and it begins", async () => {
   const all = await owner();
   const release = all.holdAnswers();
@@ -178,6 +277,80 @@ test("a job that is asked for after a stop is another one, and it begins", async
   await all.delegate("Post that we are open", spawn("Post"), script(["messenger.post", "Open"]));
   await until(() => all.jobs().at(-1)?.state === "completed");
   expect(all.notes).toEqual(["send_message See you at eight", "post Open"]);
+});
+
+test("a job that is asked for while the stopped one still ends starts by itself after it", async () => {
+  const all = await owner();
+  const release = all.holdAnswers();
+  await all.delegate(
+    "Tell Nora",
+    spawn("Nora"),
+    script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
+  );
+  all.desk.approve(await all.desk.card());
+  await until(() => all.notes.length > 0);
+  await all.say("cancel_operator_task");
+  await all.delegate("Post that we are open", spawn("Post"), script(["messenger.post", "Open"]));
+  expect(all.jobs().map(({ state }) => state)).toEqual(["cancelled", "queued"]);
+  release();
+  await until(() => all.jobs()[1]!.state === "completed");
+  expect(all.notes).toEqual(["send_message See you at eight", "post Open"]);
+});
+
+/** A job that waits for a stopped one goes on once that has ended, or after a kill just before. */
+async function goesOnAfterStopped(isKilled: boolean, change?: string) {
+  const all = await owner();
+  const release = all.holdAnswers();
+  const sends = script(["messenger.send_message", "See you at eight"], ...EVERY_KIND);
+  await all.delegate("Tell Nora", spawn("Nora"), sends);
+  all.desk.approve(await all.desk.card());
+  await until(() => all.notes.length > 0);
+  await all.say("cancel_operator_task");
+  await all.delegate("Post that we are open", spawn("Post"), script(["messenger.post", "Open"]));
+  await all.hangUp();
+  const { database } = all.ledger;
+  if (change) database.run(change);
+  if (isKilled) {
+    const saved = database.serialize();
+    // The old daemon gets no further with it.
+    const goOn = all.keepBusy();
+    release();
+    await all.kill(saved);
+    all.follow([spawn("Post"), script(["messenger.post", "Open"])]);
+    goOn();
+  } else release();
+  await until(() => !["queued", "dispatching", "active"].includes(all.jobs()[1]!.state));
+  return all;
+}
+
+describe("a job that still waits for the stopped one", () => {
+  test("begins after a restart with what a job keeps that outlives its call", async () => {
+    const all = await goesOnAfterStopped(true);
+    expect(all.jobs()[1]!.state).toBe("completed");
+    expect(all.notes).toEqual(["send_message See you at eight", "post Open"]);
+  });
+
+  test.each([
+    ["with a restart", true],
+    ["without one", false],
+  ])("fails %s if somebody else had the conversation since, and says why", async (_, isKilled) => {
+    // As if a phone had taken it over after the request, and the desktop had come back since.
+    const all = await goesOnAfterStopped(
+      isKilled,
+      `UPDATE session_events
+      SET envelope_json = json_set(envelope_json, '$.payload.owner', 'android'),
+        event_type = 'SessionOwnerChanged'
+      WHERE sequence = (SELECT max(sequence) FROM session_events)`,
+    );
+    expect(all.jobs()[1]!.state).toBe("failed");
+    expect(all.notes).toEqual(["send_message See you at eight"]);
+    const failed = all.ledger.database
+      .query(
+        "SELECT envelope_json ->> '$.payload.message' AS why FROM session_events WHERE event_type = 'TaskFailed'",
+      )
+      .all();
+    expect(failed).toEqual([{ why: expect.stringContaining("It did not begin.") }]);
+  });
 });
 
 test("a worker that is stopped alone, after its request has ended, begins nothing more", async () => {
@@ -347,6 +520,110 @@ test("a stop that the operator refused does not hold back later calls for good",
     expect([state, isTaskStopped(database, "mac", id)]).toEqual([state, isStopped]);
   }
   release();
+});
+
+test("a stop that the operator refuses leaves the helpers of the job at work", async () => {
+  const all = await owner();
+  const release = all.holdAnswers();
+  const browse = script(["browser.click", "Basket"], ["browser.click", "Next page"]);
+  const next: Step = (request) => (request.includes("spawn_agent") ? spawn("Second shop") : browse);
+  const { id } = await all.delegate(
+    "Open both shops",
+    spawn("Shop", { wait: false }),
+    next,
+    next,
+    next,
+  );
+  await until(() => all.notes.length > 1);
+  const { database } = all.ledger;
+  database.run(`CREATE TRIGGER full BEFORE INSERT ON brain_transcript_entries
+    WHEN NEW.kind = 'abort' BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+  all.desk.cancel("button", id);
+  const refused = database.query("SELECT 1 FROM operator_actions WHERE state = 'failed'");
+  await until(() => refused.get() !== null);
+  release();
+  await until(() => all.jobs()[0]!.state === "completed");
+  await all.settled(2);
+  expect(all.notes.toSorted()).toEqual([
+    "click Basket",
+    "click Basket",
+    "click Next page",
+    "click Next page",
+  ]);
+});
+
+test("the coding job that a request started is stopped with it", async () => {
+  // Without waiting for the lane's next regular look at its jobs.
+  using _ = stoppedClock();
+  const jobs: string[] = [];
+  let hasEnded = false;
+  const all = await owner((ledger) => ({
+    codingWorkers: codingLane(ledger, jobs, async () => {
+      // It runs until it is stopped.
+      hasEnded ||= jobs.includes("stopped");
+      return { status: hasEnded ? "interrupted" : "running", running: !hasEnded, runId: "run-1" };
+    }),
+  }));
+  const release = all.holdAnswers();
+  all.follow([
+    ["delegate_coding", { task: "Fix the parser" }],
+    spawn("Note"),
+    script(["messenger.remember", "Parser"]),
+  ]);
+  const { socket } = all.desk;
+  socket.send(task("mac", socket.epoch, "code", "Have the parser fixed and note it"));
+  await until(() => all.notes.length > 0);
+  expect(jobs).toEqual(["Fix the parser"]);
+  all.desk.cancel("button", all.jobs()[0]!.id);
+  await until(() => jobs.length > 1);
+  release();
+  expect(jobs).toEqual(["Fix the parser", "stopped"]);
+});
+
+describe.each([true, false])("what a job would save itself, with a stop first: %s", (isStopped) => {
+  /** The answer in which she makes the last call is held until the owner has stopped it, or not. */
+  async function saves(...calls: Call[]) {
+    const all = await owner();
+    const last = calls.pop()!;
+    const asked = Promise.withResolvers<() => void>();
+    const saving: Step = () => {
+      asked.resolve(all.keepBusy());
+      return last;
+    };
+    const { id } = await all.delegate("Remember it", ...calls, saving);
+    const release = await asked.promise;
+    if (isStopped) {
+      all.desk.cancel("button", id);
+      await until(() => all.jobs()[0]!.state === "cancelled");
+    }
+    release();
+    await until(() => ["cancelled", "completed"].includes(all.jobs()[0]!.state));
+    return all.ledger;
+  }
+
+  test("a reminder", async () => {
+    const reminder = {
+      title: "Call the baker",
+      dueAt: new Date(Date.now() + 86_400_000).toISOString(),
+      timezone: "UTC",
+      settledBy: "tomorrow",
+      asksFor: "new",
+    };
+    const { reminders } = await saves(["save_reminder", reminder]);
+    expect(reminders.scheduled().map(({ title }) => title)).toEqual(
+      isStopped ? [] : ["Call the baker"],
+    );
+  });
+
+  test("something to keep in mind", async () => {
+    const { standingInstructions } = await saves(
+      ["list_standing_instructions"],
+      ["add_standing_instruction", { text: "Use the metric system" }],
+    );
+    expect(standingInstructions.list().map(({ text }) => text)).toEqual(
+      isStopped ? [] : ["Use the metric system"],
+    );
+  });
 });
 
 test("the stand-in for a worker, which other tests use, makes no call after a stop either", async () => {

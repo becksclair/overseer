@@ -186,6 +186,10 @@ export function installDesktop(data) {
       if (message.type === "SessionReset") qa.resetIn = connected;
       if (command.type === "TaskCancel" && (await qa.slowReceipt) === "lost")
         return { sent: false, uncertain: true, reason: "Nobody answered." };
+      if (command.type === "ApprovalRespond" && qa.refusesAnswers) {
+        await qa.slowAnswer;
+        return { sent: false, code: "invalid_message", reason: qa.refusesAnswers };
+      }
       if (command.type !== "TaskSteer") return { sent: true };
       const { taskId, payload } = command;
       const taken =

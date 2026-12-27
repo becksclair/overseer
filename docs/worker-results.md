@@ -24,7 +24,7 @@ The synthetic file behind it has 120 records and 18,351 bytes. The line has 448 
 | `empty`     | worker | It looked in the right place and nothing is there.                                                                                                                                 |
 | `unknown`   | worker | The evidence does not settle it. What is missing is required.                                                                                                                      |
 | `failed`    | code   | The worker broke off. This says nothing about the answer.                                                                                                                          |
-| `cancelled` | code   | It was stopped before it had an answer.                                                                                                                                            |
+| `cancelled` | code   | It was stopped before it had an answer. Actions without a card that it had begun by then are named.                                                                                |
 | `unfiled`   | code   | It finished without filing. A tool that waited gets its plain text. In the background Kate is told that it finished and reads the text through the handle, because it can be long. |
 
 A result filed before a turn breaks off stands. A report may have any length, and nothing is cut.
@@ -436,6 +436,9 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   only that the run is over. The watch leaves its event unread until then. If the job cannot be
   followed any more, the watch tells it. If the owner had the end from a watch before, nothing is
   posted, and what came of the job stays unread in the inbox without an alert.
+- **A coding job that was stopped with its request.** That is told like any other end, because the
+  owner stopped the request and may not have thought of the job. One that they had stopped by itself,
+  or that a Reset ends, is not told.
 - **Two minutes at most.** An outcome waits no longer than that for other work, for a call on another
   device or because she was interrupted, however often. The owner then gets it as it is, with an alert.
   Nothing begins that time anew except a restart. A card can hold the operator for days, so nothing

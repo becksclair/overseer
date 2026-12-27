@@ -37,6 +37,9 @@ const REPLY_MS = 10_000;
 /** As long as an approval waits for its answer. */
 const APPROVAL_MS = 60 * 60_000;
 
+/** A draft that was changed back has the text and the hash from before, but not the number. */
+const revisionOf = (card: ConversationCard) => (card.kind === "draft" ? card.card.revision : 0);
+
 /** What the owner decided and, if it was not here, where. */
 function decisionText({ outcome, device }: CardDecision, isHere: boolean): string {
   const at = isHere ? "" : ` ${placeOf(device)}`;
@@ -147,6 +150,8 @@ export function mountOwnerCards(
     onDecidedElsewhere?: (cardId: string) => void;
     /** The answer to a card of its own leg came too late. This says what was decided before. */
     onLateAnswer?: (commandId: string) => void;
+    /** An answer was refused, and no card says so any more. */
+    onUntold?: (error: unknown) => void;
     onChange?: () => void;
   },
 ) {
@@ -168,7 +173,7 @@ export function mountOwnerCards(
   let answered = new Set<string>();
   /** The card that the owner asked to see, which comes first. */
   let focused: string | undefined;
-  /** Counts how often a card was opened again, so that its buttons work again. */
+  /** Counts how often a card came, or changed as a draft, so that its buttons work again. */
   let openings = new Map<string, number>();
   const openingOf = (cardId: string) => openings.get(cardId) ?? 0;
   const awaited = new Map<
@@ -257,6 +262,23 @@ export function mountOwnerCards(
     await reply.promise;
     if (type !== "DraftEdit") answered.add(card.cardId);
   };
+  /** Whether the card that was answered is still there to say what went wrong, or is decided. */
+  function saysItself(cardId: string, opening: number): boolean {
+    if (open.some((card) => card.cardId === cardId)) return openingOf(cardId) === opening;
+    return closed.get(cardId)?.decision !== undefined;
+  }
+  const answerIn =
+    (cardId: string, opening: number): AnswerCard =>
+    async (...given) => {
+      const before = openings;
+      try {
+        await answer(...given);
+      } catch (error) {
+        // After a reset there is nobody to tell.
+        if (openings === before && !saysItself(cardId, opening)) options.onUntold?.(error);
+        throw error;
+      }
+    };
 
   function onEdit(draftId: string, isUnsaved: boolean) {
     if (isUnsaved) return void unsaved.add(draftId);
@@ -303,7 +325,7 @@ export function mountOwnerCards(
               card={card}
               decided={decided}
               opening={openingOf(card.cardId)}
-              answer={answer}
+              answer={answerIn(card.cardId, openingOf(card.cardId))}
               files={options.files}
               onEdit={onEdit}
             />
@@ -355,17 +377,19 @@ export function mountOwnerCards(
   function show(frames: readonly Snapshot[]) {
     const next = frames.flatMap((frame) => frame.open);
     const isOpen = new Set(next.map(({ cardId }) => cardId));
-    const wasOpen = new Set(open.map(({ cardId }) => cardId));
+    const wasOpen = new Map(open.map((card) => [card.cardId, revisionOf(card)]));
     for (const { decided } of frames) decided.forEach(decide);
     for (const card of open)
       if (!isOpen.has(card.cardId) && !closed.has(card.cardId) && unsaved.has(card.cardId))
         closed.set(card.cardId, { card });
-    // Its answer was not taken after all.
-    for (const cardId of isOpen)
-      if (closed.delete(cardId)) {
-        answered.delete(cardId);
+    for (const card of next) {
+      const { cardId } = card;
+      // Its answer was not taken after all.
+      const isBack = closed.delete(cardId);
+      if (isBack) answered.delete(cardId);
+      if (isBack || wasOpen.get(cardId) !== revisionOf(card))
         openings.set(cardId, openingOf(cardId) + 1);
-      }
+    }
     open = next;
     withheld = frames.flatMap((frame) => frame.withheld);
     withheldSince = new Map(
