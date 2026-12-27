@@ -28,6 +28,14 @@ export type WorkDone = {
   stillHolds: () => boolean;
 };
 
+/** How many things a request in which a lasting wish was heard has saved, changed or removed. */
+export type KeptForWish = {
+  rules: number;
+  reminders: number;
+  /** Those of them that were changed or removed again since. */
+  replaced: number;
+};
+
 type Records = {
   reminders: Pick<ReminderClock, "list">;
   rules: Pick<StandingInstructionStore, "list">;

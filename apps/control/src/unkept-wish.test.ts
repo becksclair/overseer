@@ -7,6 +7,7 @@ import type { FunctionCall } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
+import type { KeptForWish } from "./done-so-far.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
@@ -19,9 +20,21 @@ useBrainDaemon();
 const HERON = "When you order coffee, order the Heron.";
 const MARLIN = "When you order coffee, order the Marlin.";
 const { keptForWishBrief } = controlPrompts("en");
+const NOTHING_KEPT: KeptForWish = { rules: 0, reminders: 0, replaced: 0 };
+const ONE_RULE: KeptForWish = { ...NOTHING_KEPT, rules: 1 };
 const SAYS_SO: Step = { says: "Got it, the Marlin it is. I've swapped it in." };
 const READS: Call = ["public_web_fetch", { url: "https://coffee.example/" }];
 const LISTS: Call = ["list_standing_instructions"];
+const REMINDS: Call = [
+  "save_reminder",
+  {
+    title: "Water the tulips",
+    dueAt: "2099-01-03T17:00:00+01:00",
+    timezone: "Europe/Madrid",
+    settledBy: "at five in the afternoon",
+    asksFor: "new",
+  },
+];
 
 /** Keeps what she is given in its order, as the service would get it. */
 class Voice extends FakePhoneRealtime {
@@ -122,7 +135,7 @@ describe("a wish that should stay, heard on a call", () => {
     expect(await asks(WORDS, [SAYS_SO])).toContain(HEARD_LASTING);
     expect(rules()).toEqual([HERON]);
     expect(voice.given).toEqual([
-      keptForWishBrief(0),
+      keptForWishBrief(NOTHING_KEPT),
       expect.stringContaining("completed: Got it, the Marlin it is."),
     ]);
   });
@@ -131,9 +144,9 @@ describe("a wish that should stay, heard on a call", () => {
     const { asks, voice, rules, changes } = await onCall();
     await asks(WORDS, [LISTS, changes, SAYS_SO]);
     expect(rules()).toEqual([MARLIN]);
-    expect(voice.given).not.toContain(keptForWishBrief(0));
+    expect(voice.given).not.toContain(keptForWishBrief(NOTHING_KEPT));
     // There can have been more in the words than that.
-    expect(voice.given.at(-2)).toBe(keptForWishBrief(1));
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(ONE_RULE));
   });
 
   test("that the owner changed again before the reply is not told to her as never saved", async () => {
@@ -142,8 +155,8 @@ describe("a wish that should stay, heard on a call", () => {
     await asks(WORDS, [LISTS, changes, () => (ownerSets(finch), LISTS), SAYS_SO]);
     expect(rules()).toEqual([finch]);
     const brief = voice.given.at(-2);
-    expect(brief).toBe(keptForWishBrief(1, 1));
-    expect(brief).toContain("has saved, changed or removed just one standing rule or reminder");
+    expect(brief).toBe(keptForWishBrief({ ...ONE_RULE, replaced: 1 }));
+    expect(brief).toContain("has saved, changed or removed one standing rule and no reminder");
     expect(brief).toContain("Since then, it has been changed or removed again");
   });
 
@@ -151,17 +164,22 @@ describe("a wish that should stay, heard on a call", () => {
     ["en", "no standing rule and no reminder", ["it has", "1 of them has", "all of them have"]],
     [
       "es-ES",
-      "ninguna instrucción permanente ni ningún recordatorio",
+      "instrucciones permanentes, ninguna; recordatorios, ninguno",
       ["ese cambio se ha", "uno de esos cambios se ha", "todos esos cambios se han"],
     ],
   ] as const)(
     "is called unsaved only if nothing was ever saved for it, in %s",
     (locale, none, say) => {
       const { keptForWishBrief: brief } = controlPrompts(locale);
-      expect(brief(0)).toContain(none);
+      expect(brief(NOTHING_KEPT)).toContain(none);
       // The judge can have heard one in plain talk, so she is told of none.
-      for (const count of [0, 1, 2]) expect(brief(count)).not.toMatch(/heard|oído/);
-      const replaced = [brief(1, 1), brief(2, 1), brief(2, 2)];
+      for (const rules of [0, 1, 2])
+        expect(brief({ ...NOTHING_KEPT, rules })).not.toMatch(/heard|oído/);
+      const replaced = [
+        brief({ rules: 1, reminders: 0, replaced: 1 }),
+        brief({ rules: 1, reminders: 1, replaced: 1 }),
+        brief({ rules: 0, reminders: 2, replaced: 2 }),
+      ];
       for (const [index, words] of say.entries()) {
         expect(replaced[index]).toContain(words);
         expect(replaced[index]).not.toContain(none);
@@ -169,11 +187,26 @@ describe("a wish that should stay, heard on a call", () => {
     },
   );
 
+  test.each([
+    ["en", "no standing rule and one reminder"],
+    ["es-ES", "instrucciones permanentes, ninguna; recordatorios, 1."],
+  ] as const)("is not covered by a reminder for something else, in %s", (locale, only) => {
+    const { keptForWishBrief: brief } = controlPrompts(locale);
+    expect(brief({ ...NOTHING_KEPT, reminders: 1 })).toContain(only);
+  });
+
+  test("is told to her as not saved beside a reminder that was", async () => {
+    const { asks, voice, rules } = await onCall();
+    await asks(`${WORDS} And remind me of the tulips.`, [REMINDS, SAYS_SO]);
+    expect(rules()).toEqual([HERON]);
+    expect(voice.given.at(-2)).toBe(keptForWishBrief({ ...NOTHING_KEPT, reminders: 1 }));
+  });
+
   test("whose change was refused is told to her as not saved", async () => {
     const { asks, voice, rules, changes } = await onCall({ judgeRuleChange: async () => false });
     await asks(WORDS, [LISTS, changes, SAYS_SO]);
     expect(rules()).toEqual([HERON]);
-    expect(voice.given.at(-2)).toBe(keptForWishBrief(0));
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(NOTHING_KEPT));
   });
 
   test.each([
@@ -203,7 +236,7 @@ describe("a wish that should stay, heard on a call", () => {
       });
       // What had been saved by then is not told as unsaved.
       expect(voice.given.slice(-1)).toEqual(
-        isUntouched ? [] : [keptForWishBrief(before.length - 1)],
+        isUntouched ? [] : [keptForWishBrief({ ...NOTHING_KEPT, rules: before.length - 1 })],
       );
     },
   );
@@ -233,17 +266,17 @@ describe("a wish that should stay, heard on a call", () => {
         isLasting: true,
         reason: isUntouched ? sourceWithdrawnUntouched : sourceWithdrawn,
       });
-      expect(voice.given.filter((given) => given === keptForWishBrief(1))).toHaveLength(
+      expect(voice.given.filter((given) => given === keptForWishBrief(ONE_RULE))).toHaveLength(
         isUntouched ? 0 : 1,
       );
-      expect(voice.given).not.toContain(keptForWishBrief(0));
+      expect(voice.given).not.toContain(keptForWishBrief(NOTHING_KEPT));
     },
   );
 
   test("is not what other work is", async () => {
     const { asks, voice } = await onCall();
     expect(await asks("Order the Marlin today.", [SAYS_SO], false)).not.toContain(HEARD_LASTING);
-    expect(voice.given).not.toContain(keptForWishBrief(0));
+    expect(voice.given).not.toContain(keptForWishBrief(NOTHING_KEPT));
   });
 
   test("is known with an addition to work that is under way", async () => {
@@ -256,14 +289,14 @@ describe("a wish that should stay, heard on a call", () => {
     await Promise.all([asked, added]);
     expect(requests[0]!.text).not.toContain(HEARD_LASTING);
     expect(requests.at(-1)!.text).toContain(HEARD_LASTING);
-    expect(voice.given.at(-2)).toBe(keptForWishBrief(0));
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(NOTHING_KEPT));
   });
 
   test("is not covered by one thing that was saved, if there was another in the same words", async () => {
     const { asks, voice, changes } = await onCall();
     const words = `${WORDS} And my tables should be outside.`;
     await asks(words, [LISTS, changes, SAYS_SO]);
-    expect(voice.given.at(-2)).toBe(keptForWishBrief(1));
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(ONE_RULE));
     expect(voice.given.at(-2)).toContain("nothing is saved for the rest");
   });
 
@@ -290,7 +323,7 @@ describe("a wish that should stay, heard on a call", () => {
     await startsAnother();
     goOn();
     await asked;
-    expect(voice.given.at(-2)).toBe(keptForWishBrief(0));
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(NOTHING_KEPT));
   });
 
   test.each([
