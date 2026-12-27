@@ -99,3 +99,45 @@ export class OwnerClock {
     return prompts.localClock(clock) + prompts.clockChanges(clock);
   }
 }
+
+const formats = new Map<string, { day: Intl.DateTimeFormat; time: Intl.DateTimeFormat }>();
+/** How times are written for a model, beside what the owner said, by the same clock. */
+export function clockIn(timeZone: string | undefined, withSeconds = false) {
+  const key = `${timeZone ?? ""}${withSeconds ? " s" : ""}`;
+  let format = formats.get(key);
+  if (!format) {
+    const zone = timeZone ? { timeZone } : {};
+    format = {
+      day: new Intl.DateTimeFormat("en-GB", {
+        ...zone,
+        weekday: "short",
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+      }),
+      time: new Intl.DateTimeFormat("en-GB", {
+        ...zone,
+        hour: "2-digit",
+        minute: "2-digit",
+        ...(withSeconds && { second: "2-digit" }),
+      }),
+    };
+    formats.set(key, format);
+  }
+  const { day, time } = format;
+  const dayAndTime = (at: string) => `${day.format(new Date(at))}, ${time.format(new Date(at))}`;
+  return {
+    zone: day.resolvedOptions().timeZone,
+    day: (at: string) => day.format(new Date(at)),
+    time: (at: string) => time.format(new Date(at)),
+    dayAndTime,
+    /** With the zone, where nothing beside it names that. */
+    full: (at: string) => `${dayAndTime(at)} (${day.resolvedOptions().timeZone})`,
+    /** From the first of these times to the last. */
+    span(times: readonly string[]) {
+      const sorted = times.toSorted();
+      return [...new Set([sorted[0]!, sorted.at(-1)!].map(dayAndTime))].join(" – ");
+    },
+  };
+}
+export type Clock = ReturnType<typeof clockIn>;

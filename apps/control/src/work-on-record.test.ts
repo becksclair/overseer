@@ -5,6 +5,7 @@ import { ApprovedCardStore } from "./approved-cards.ts";
 import type { WorkerCard } from "./brain-subagent-store.ts";
 import { Ledger } from "./ledger.ts";
 import { startSession } from "./main-conversation-fixture.ts";
+import { clockIn } from "./owner-clock.ts";
 import { type OwnerCard, ownerCardBrief } from "./plugin-approvals.ts";
 import { helperSource, recordSources } from "./source-labels.ts";
 import { WorkerResultStore } from "./worker-results.ts";
@@ -26,7 +27,8 @@ afterEach(() => {
   setSystemTime();
 });
 const later = () => setSystemTime(Date.now() + 1_000);
-const read = (isElsewhere = false) => workOnRecord(ledger.database, MAC, TASK, { isElsewhere });
+const read = (isElsewhere = false) =>
+  workOnRecord(ledger.database, MAC, TASK, { isElsewhere, timeZone: "Europe/Madrid" });
 
 const AGENT = "ag_post";
 /** A worker takes a turn for a request. */
@@ -128,7 +130,7 @@ test("a card for a tool of Overseer's own is there for other devices, and its wo
   expect(read()).toEqual({ text: "", sources: [], stated: [] });
   const { text, stated } = read(true);
   expect(text).toBe(
-    'At 2026-11-20T14:00:00.000Z the owner approved the message to "Ada" through "phone". It ended without an error.',
+    'On Fri, 20 Nov 2026, 15:00:00 (Europe/Madrid) the owner approved the message to "Ada" through "phone". It ended without an error.',
   );
   expect(stated).toEqual(["own"]);
 
@@ -152,11 +154,12 @@ test("a message the owner asked for that a stop held back does not count as sent
     cutOff: "cancel",
     matches: [],
   };
-  expect(ownerCardBrief({ ...asked, state: "done" })).toContain(
+  const clock = clockIn("Europe/Madrid", true);
+  expect(ownerCardBrief({ ...asked, state: "done" }, clock)).toContain(
     'the message to "Ada" through "post" was sent off without a card',
   );
-  expect(ownerCardBrief({ ...asked, state: "not_run" })).toBe(
-    'At 2026-11-20T14:00:00.000Z the message to "Ada" through "post" needed no card, as the owner had asked for exactly it. It came to nothing before it reached the plugin. Another try needs their answer on a card. They have not been shown that.',
+  expect(ownerCardBrief({ ...asked, state: "not_run" }, clock)).toBe(
+    'On Fri, 20 Nov 2026, 15:00:00 (Europe/Madrid) the message to "Ada" through "post" needed no card, as the owner had asked for exactly it. It came to nothing before it reached the plugin. Another try needs their answer on a card. They have not been shown that.',
   );
 });
 

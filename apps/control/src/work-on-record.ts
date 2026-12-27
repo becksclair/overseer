@@ -4,6 +4,7 @@ import { ownCardsOf } from "./approved-cards.ts";
 import type { WorkerCard } from "./brain-subagent-store.ts";
 import { scrubPointerText } from "./context-pointers.ts";
 import { EVENT_TASK, tableExists } from "./main-conversation.ts";
+import { clockIn } from "./owner-clock.ts";
 import { type OwnerCard, ownerCardBrief } from "./plugin-approvals.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import { helperWorkSources, recordedSources } from "./source-labels.ts";
@@ -409,11 +410,13 @@ export function workOnRecord(
   sessionId: string,
   taskId: string,
   {
+    timeZone,
     isElsewhere = false,
     toldOf,
     waiting = [],
     allowOutside = true,
   }: {
+    timeZone?: string | undefined;
     isElsewhere?: boolean;
     toldOf?: ReadonlySet<string> | undefined;
     waiting?: readonly OwnerCard[] | undefined;
@@ -424,16 +427,17 @@ export function workOnRecord(
   const mayName: MayName = (sources) => areNamed(sources) && (allowOutside || sources.length === 0);
   const workers = doneByWorkers(database, sessionId, taskId, drawn, { toldOf, mayName });
   const isNamed = mayName(drawn);
+  const clock = clockIn(timeZone, true);
   const ownCards = isElsewhere ? ownCardsOf(database, sessionId, taskId) : [];
   const kept = [
     ...doneByOverseer(database, sessionId, taskId, isNamed),
-    ...ownCards.map((card) => ownerCardBrief(isNamed ? card : { ...card, to: undefined })),
+    ...ownCards.map((card) => ownerCardBrief(isNamed ? card : { ...card, to: undefined }, clock)),
   ];
   // One of the workers that are still at it chose the words that name the recipient.
   const behind = joinSources([drawn, ...workers.atWork]);
   const isWaitingNamed = mayName(behind);
   const waits = waiting.map((card) =>
-    ownerCardBrief(isWaitingNamed ? card : { ...card, to: undefined }),
+    ownerCardBrief(isWaitingNamed ? card : { ...card, to: undefined }, clock),
   );
   const own = isElsewhere
     ? ownCalls(database, sessionId, taskId).map(

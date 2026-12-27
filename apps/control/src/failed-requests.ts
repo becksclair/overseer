@@ -6,10 +6,10 @@ import { readCleared } from "./call-limits.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { ASKED_BY_CALLER, EVENT_TASK } from "./main-conversation.ts";
 import { IS_IN_LANE } from "./operator-lanes.ts";
+import { clockIn } from "./owner-clock.ts";
 import {
   beginning,
   CANCELLED_BY_OWNER,
-  clockIn,
   drawsOnOutside,
   END_REASON,
   endOf,
@@ -136,7 +136,9 @@ export function readFailedRequests(
     withTyped: true,
   });
   const clock = clockIn(timeZone, true);
-  const ends = failures.map((failure) => endOf(database, sessionId, failure, false, workersToldOf));
+  const ends = failures.map((failure) =>
+    endOf(database, sessionId, failure, false, timeZone, workersToldOf),
+  );
   const inThread = requestsInThread(database, sessionId, lane);
   const has = (failure: Failure) => wasSent(failure) && inThread.has(failure.taskId ?? "");
   const openable = openableOwn(database, sessionId, requests);

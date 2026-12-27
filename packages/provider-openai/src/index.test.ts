@@ -4,7 +4,7 @@ import { ownClock } from "@overseer/test-support/clock";
 import {
   type ContextSnapshot,
   type OpenAiSpeechEagerness,
-  RULES_REMOVED_BYTES,
+  RULES_NOTE_BYTES,
 } from "@overseer/protocol";
 import {
   AcknowledgementFailed,
@@ -4338,18 +4338,20 @@ describe("OpenAiLiveGateway", () => {
     [
       "en",
       "Something was said after this that is not shown here.",
-      "A standing rule was saved from this, or from what was said before it. That rule no longer holds, as it was removed in Settings: Sun, 27 Dec 2026, 11:47.",
-      "2 standing rules were saved from this, or from what was said right before or after it. Those rules no longer hold, as they were removed in Settings: 11:47 – 11:48.",
+      "A standing rule was saved from this, or from what was said before it. That rule no longer holds, as it was removed later: Sun, 27 Dec 2026, 11:47.",
+      "2 standing rules were saved from this, or from what was said right before or after it. Those rules no longer hold, as they were removed later: 11:47 – 11:48.",
+      "A standing rule was saved from this, or from what was said before it. That rule was changed later: Sun, 27 Dec 2026, 11:50. The current list has it as it stands now.",
     ],
     [
       "es-ES",
       "Después de esto se dijo algo que no se muestra aquí.",
-      "De esto, o de algo dicho antes, se guardó una instrucción permanente. Esa instrucción ya no está vigente, porque se quitó en los ajustes: Sun, 27 Dec 2026, 11:47.",
-      "De esto, o de algo dicho justo antes o después, se guardaron 2 instrucciones permanentes. Esas instrucciones ya no están vigentes, porque se quitaron en los ajustes: 11:47 – 11:48.",
+      "De esto, o de algo dicho antes, se guardó una instrucción permanente. Esa instrucción ya no está vigente, porque se quitó después: Sun, 27 Dec 2026, 11:47.",
+      "De esto, o de algo dicho justo antes o después, se guardaron 2 instrucciones permanentes. Esas instrucciones ya no están vigentes, porque se quitaron después: 11:47 – 11:48.",
+      "De esto, o de algo dicho antes, se guardó una instrucción permanente. Esa instrucción se cambió después: Sun, 27 Dec 2026, 11:50. La lista actual la recoge tal como está ahora.",
     ],
   ] as const)(
-    "restored history says in %s with an order that its rule was removed",
-    (locale, later, one, two) => {
+    "restored history says in %s with an order that its rule was removed or changed",
+    (locale, later, one, two, other) => {
       const parse = (dialogue: Parameters<typeof formatLiveDialogueHistory>[0]) =>
         JSON.parse(formatLiveDialogueHistory(dialogue, locale)!.split("\n").at(-1)!);
       const order = { role: "user" as const, text: "Always sign with the boathouse." };
@@ -4361,7 +4363,14 @@ describe("OpenAiLiveGateway", () => {
       const at = "Wed, 30 Sept 2026, 11:47 – Wed, 30 Sept 2026, 11:48";
       const [longest] = parse([{ ...order, rulesRemoved: { count: 999, at, isInParts: true } }]);
       const { note } = longest;
-      expect(Buffer.byteLength(JSON.stringify({ note }))).toBeLessThanOrEqual(RULES_REMOVED_BYTES);
+      expect(Buffer.byteLength(JSON.stringify({ note }))).toBeLessThanOrEqual(RULES_NOTE_BYTES);
+      const changed = { count: 1, at: "Sun, 27 Dec 2026, 11:50" };
+      const [turn] = parse([{ ...removed, rulesChanged: changed }]);
+      expect(turn.note).toBe(`${one} ${other}`);
+      const [most] = parse([{ ...order, rulesChanged: { count: 999, at, isInParts: true } }]);
+      expect(Buffer.byteLength(JSON.stringify({ note: most.note }))).toBeLessThanOrEqual(
+        RULES_NOTE_BYTES,
+      );
       // Words that are missing after it are told once, and take nothing away.
       const seen = { role: "user" as const, text: "Look at this.", visual: true };
       expect(parse([{ ...removed, laterWordsNotShown: true }, seen, seen])).toEqual([

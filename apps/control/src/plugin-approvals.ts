@@ -57,6 +57,7 @@ import {
 } from "./purchase-look.ts";
 import { HAND_OVER_FIELD, mayBeSameOrder, type PurchaseOrder } from "./purchase-order.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
+import { type Clock, clockIn } from "./owner-clock.ts";
 
 export const pluginApprovalPrefix = "daemon:plugin:";
 
@@ -332,6 +333,7 @@ export type CardOnCall = (
 function onCallBrief(
   reach: ReturnType<CardOnCall>,
   { state, isOwnTool }: Pick<OwnerCard, "state" | "isOwnTool">,
+  clock: Clock,
 ): string {
   if (!reach) return "";
   const she = " The voice assistant on the call";
@@ -353,7 +355,7 @@ function onCallBrief(
       // How a tool of Overseer's own ends is not told to the call.
       const isOpen = state === "waiting" || (state === "approved" && !isOwnTool);
       const next = isOpen ? " It is given at once what comes of the card." : "";
-      return `${she} was given this${reach.said ? "" : " silently"} at ${new Date(reach.at).toISOString()}. ${said}${reach.isDown ? line : next}`;
+      return `${she} was given this${reach.said ? "" : " silently"} on ${clock.full(new Date(reach.at).toISOString())}. ${said}${reach.isDown ? line : next}`;
     }
   }
 }
@@ -387,10 +389,10 @@ export const callAsks = (
   });
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
-export function ownerCardBrief(card: OwnerCard): string {
+export function ownerCardBrief(card: OwnerCard, clock: Clock): string {
   const { at, state, isAsked, cutOff } = card;
   const what = askedOn(card);
-  const time = new Date(at).toISOString();
+  const time = clock.full(new Date(at).toISOString());
   if (state === "waiting")
     return `Since ${time} a card with ${what} has waited for the owner on their devices. They have not answered it: Overseer knows at once when they do, so a tap they speak of was on another card.`;
   if (isAsked) {
@@ -402,7 +404,7 @@ export function ownerCardBrief(card: OwnerCard): string {
           : BECAME[state];
     // Held back by a stop, for example, so nothing was sent.
     const went = state === "not_run" ? "needed no card" : "was sent off without a card";
-    return `At ${time} ${what} ${went}, as the owner had asked for exactly it. ${became}${cameToNothing(state) ? " They have not been shown that." : ""}`;
+    return `On ${time} ${what} ${went}, as the owner had asked for exactly it. ${became}${cameToNothing(state) ? " They have not been shown that." : ""}`;
   }
   const unseen = cameToNothing(state)
     ? " The card closed and did not show them that. If they say that they tapped it, it may be this same tap and not another try."
@@ -414,7 +416,7 @@ export function ownerCardBrief(card: OwnerCard): string {
         : UNTRACKED
       : ((card.isOwnTool && OWN_BECAME[state]) ??
         (state === "done" && cutOff ? ANSWERED : BECAME[state]));
-  return `At ${time} the owner approved ${what}. ${became}${unseen}`;
+  return `On ${time} the owner approved ${what}. ${became}${unseen}`;
 }
 
 /** Work that ended before the operator had read all of it, from `since` on. */
@@ -680,6 +682,7 @@ export class PluginApprovals {
     private readonly ledger: Ledger,
     private readonly onChange?: (change: PluginApprovalChange) => void,
     private readonly onCall?: CardOnCall,
+    private readonly timeZone?: () => string | undefined,
   ) {
     this.#store = new ApprovedCardStore(ledger.database);
     for (const card of this.#store.restore(Date.now())) {
@@ -842,15 +845,16 @@ export class PluginApprovals {
     );
     if (!cards.length) return;
     const states = cards.map(({ state }) => state);
+    const clock = clockIn(this.timeZone?.(), true);
     return {
       text: cards
         .map((card) => {
-          const onCall = onCallBrief(this.onCall?.(card), card);
+          const onCall = onCallBrief(this.onCall?.(card), card, clock);
           // The text beside this does not know the call.
           if (card.state !== "waiting" && toldBeside?.has(card.approvalId))
             return onCall && `About ${askedOn(card)}, which is told beside this:${onCall}`;
           const attempt = updates.get(card);
-          const brief = ownerCardBrief(card);
+          const brief = ownerCardBrief(card, clock);
           if (!attempt) return brief + onCall;
           if (attempt === "earlier") return `This was an earlier attempt. ${brief}${onCall}`;
           const later = card.cutOff
@@ -947,6 +951,7 @@ export class PluginApprovals {
    * of, and what was approved in work that a new message or a Cancel ended.
    */
   elsewhere(sessionId: string, threadGeneration: number) {
+    const clock = clockIn(this.timeZone?.(), true);
     return this.#everywhere(sessionId).flatMap((card, _, all) => {
       const isEnded = card.cutOff === "check" || card.cutOff === "cancel";
       const isHere = card.sessionId === sessionId && card.threadGeneration === threadGeneration;
@@ -956,7 +961,7 @@ export class PluginApprovals {
         ? [
             {
               ...card,
-              text: ownerCardBrief(card),
+              text: ownerCardBrief(card, clock),
               isKnown: isKnown(card),
             },
           ]

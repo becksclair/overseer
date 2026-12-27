@@ -1179,7 +1179,7 @@ async function main(): Promise<void> {
       delayed.some((row) => row.key === first.key),
       "Out-of-order fixture DM missed behind watermark",
     );
-    const startup = await whatsappUnread(read, (e) => {
+    const startup = await whatsappUnread(read, undefined, (e) => {
       throw e;
     });
     invariant(

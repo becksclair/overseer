@@ -778,8 +778,8 @@ export const CONTEXT_SNAPSHOT_LIMITS = {
   tasks: { maxItems: 8, maxUtf8Bytes: 4_000 },
 } as const;
 
-/** The most that `rulesRemoved` of one turn takes once it is written out for the voice. */
-export const RULES_REMOVED_BYTES = 256;
+/** The most that `rulesRemoved` or `rulesChanged` of one turn takes once it is written out. */
+export const RULES_NOTE_BYTES = 256;
 
 export const TASK_STEER_TRANSCRIPT_TAIL_SCHEMA_VERSION = 1 as const;
 export const TASK_STEER_TRANSCRIPT_TAIL_LIMITS = {
@@ -807,6 +807,16 @@ const utf8Length = (value: string) => new TextEncoder().encode(value).byteLength
  */
 const laterWordsNotShown = z.literal(true).optional();
 
+/**
+ * How many rules, and when, by the owner's own clock. `isInParts`: the request had other words too,
+ * and any of them can be the order. Added to a turn when it is read.
+ */
+const rulesOutdatedSchema = z.strictObject({
+  count: z.number().int().positive(),
+  at: z.string(),
+  isInParts: z.literal(true).optional(),
+});
+
 const dialogueSnapshotItemSchema = z
   .object({
     sequence: z.number().int().positive(),
@@ -822,18 +832,10 @@ const dialogueSnapshotItemSchema = z
     typed: z.literal(true).optional(),
     /** The owner spoke over it, so they may not have heard it. Added when it is read as well. */
     spokenOver: z.literal(true).optional(),
-    /**
-     * How many of the rules that were saved from this the owner has removed in Settings, and when, by
-     * their own clock. `isInParts`: the request had other words too, and any of them can be the order.
-     * Added when it is read as well.
-     */
-    rulesRemoved: z
-      .strictObject({
-        count: z.number().int().positive(),
-        at: z.string(),
-        isInParts: z.literal(true).optional(),
-      })
-      .optional(),
+    /** Those of the rules saved from this that were removed later, in Settings or at their words. */
+    rulesRemoved: rulesOutdatedSchema.optional(),
+    /** Those that were changed later. */
+    rulesChanged: rulesOutdatedSchema.optional(),
   })
   .strict();
 
@@ -937,7 +939,7 @@ export const contextSnapshotSchema = z
 
 export type ContextSnapshotRequest = z.infer<typeof contextSnapshotRequestSchema>;
 export type ContextSnapshot = z.infer<typeof contextSnapshotSchema>;
-export type RulesRemoved = NonNullable<ContextSnapshot["dialogue"][number]["rulesRemoved"]>;
+export type RulesOutdated = z.infer<typeof rulesOutdatedSchema>;
 
 const taskSteerTranscriptTailItemSchema = z
   .object({

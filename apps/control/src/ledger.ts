@@ -1,4 +1,5 @@
-import { clockIn, wasSent } from "./said-elsewhere.ts";
+import { clockIn } from "./owner-clock.ts";
+import { wasSent } from "./said-elsewhere.ts";
 import { mayHaveActed } from "./work-on-record.ts";
 import {
   inSpokenOrder,
@@ -6,7 +7,7 @@ import {
   ownerTurnsBeforeHidden,
   turnsAfterHidden,
 } from "./spoken-order.ts";
-import { savesUndone, StandingInstructionStore } from "./standing-instructions.ts";
+import { savesOutdated, StandingInstructionStore } from "./standing-instructions.ts";
 import {
   operatorTargetSchema,
   type OperatorLane,
@@ -34,7 +35,7 @@ import {
   COORDINATOR_REPORT_POLICY_VERSION,
   COORDINATOR_REPORT_LIMITS,
   CONTEXT_SNAPSHOT_LIMITS,
-  RULES_REMOVED_BYTES,
+  RULES_NOTE_BYTES,
   CONTEXT_SNAPSHOT_SCHEMA_VERSION,
   LATE_OUTCOME_LIMITS,
   LATE_OUTCOME_POLICY_VERSION,
@@ -8988,10 +8989,10 @@ export class Ledger {
     });
   }
 
-  /** Rules saved from these turns of a session that the owner has removed in Settings since. */
-  private savesUndoneIn(id: string, turns: readonly { sequence: number }[]) {
+  /** Rules saved from these turns of a session that were removed or changed since. */
+  private savesOutdatedIn(id: string, turns: readonly { sequence: number }[]) {
     const shown = new Set(turns.map(({ sequence }) => sequence));
-    return savesUndone(
+    return savesOutdated(
       this.database,
       ({ sessionId, sequence }) => sessionId === id && shown.has(sequence),
     );
@@ -9036,19 +9037,27 @@ export class Ledger {
       snapshot.dialogue,
     );
     const clock = clockIn(timeZone);
-    const undone = this.savesUndoneIn(snapshot.voiceSessionId, turns);
+    const outdated = this.savesOutdatedIn(snapshot.voiceSessionId, turns);
     return {
       ...snapshot,
       dialogue: snapshot.dialogue.map((turn) => {
         const { eventId, isTyped, isSpokenOver } = events.get(turn.sequence)!;
-        const saves = undone.filter(({ words }) =>
-          words.some(({ sequence }) => sequence === turn.sequence),
-        );
-        const removed = saves.length > 0 && {
-          count: saves.length,
-          at: clock.span(saves.map(({ removedAt }) => removedAt)),
+        const rules = (became: "removed" | "changed") => {
+          const saves = outdated.filter(
+            (save) =>
+              save.became === became &&
+              save.words.some(({ sequence }) => sequence === turn.sequence),
+          );
+          return (
+            saves.length > 0 &&
+            Object.assign(
+              { count: saves.length, at: clock.span(saves.map(({ at }) => at)) },
+              saves.some(({ words }) => words.length > 1) && { isInParts: true as const },
+            )
+          );
         };
-        const isInParts = saves.some(({ words }) => words.length > 1);
+        const removed = rules("removed");
+        const changed = rules("changed");
         return Object.assign(
           {},
           turn,
@@ -9056,7 +9065,8 @@ export class Ledger {
           isAfterHidden.has(turn) && { hiddenReplyBefore: true },
           isTyped && { typed: true },
           isSpokenOver && { spokenOver: true },
-          removed && { rulesRemoved: Object.assign(removed, isInParts && { isInParts }) },
+          removed && { rulesRemoved: removed },
+          changed && { rulesChanged: changed },
         );
       }),
     };
@@ -9188,13 +9198,13 @@ export class Ledger {
   ): ContextSnapshot {
     const { maxItems, ...limits } = CONTEXT_SNAPSHOT_LIMITS.dialogue;
     const newest = dialogueEvents.slice(0, maxItems);
-    // The notes about rules that were removed take their room from the words.
+    // The notes about rules that no longer hold as they were saved take their room from the words.
     const noted = new Set(
-      this.savesUndoneIn(request.voiceSessionId, newest).flatMap(({ words }) =>
-        words.map(({ sequence }) => sequence),
+      this.savesOutdatedIn(request.voiceSessionId, newest).flatMap(({ became, words }) =>
+        words.map(({ sequence }) => `${sequence} ${became}`),
       ),
     );
-    const maxUtf8Bytes = limits.maxUtf8Bytes - noted.size * RULES_REMOVED_BYTES;
+    const maxUtf8Bytes = limits.maxUtf8Bytes - noted.size * RULES_NOTE_BYTES;
     const dialogue: ContextSnapshot["dialogue"] = [];
     let dialogueBytes = 0;
     const shortened = new Set<ContextSnapshot["dialogue"][number]>();

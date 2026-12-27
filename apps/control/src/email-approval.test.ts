@@ -285,6 +285,7 @@ async function mailbox(
     ledger,
     (change) => changes.push(change),
     (card) => state.onCall?.(card),
+    () => "Europe/Madrid",
   );
   const authorizePluginCall = approvals.bind(
     scope,
@@ -1377,14 +1378,14 @@ const givenAt = Date.parse("2026-12-26T10:00:00Z");
 test.each([
   [undefined, "", ""],
   [{ state: "behind" }, "has not been given this. It only knows how the card stood before", "yet"],
-  [{ state: "waiting" }, "has not been given this yet. It is given it", "given this at"],
-  [{ state: "sent" }, "Nothing shows yet that it arrived", "given this at"],
+  [{ state: "waiting" }, "has not been given this yet. It is given it", "given this on"],
+  [{ state: "sent" }, "Nothing shows yet that it arrived", "given this on"],
   [{ state: "waiting", isDown: true }, "yet. The line of the call is down", "It is given"],
   [{ state: "sent", isDown: true }, "arrived. The line of the call is down", "It is given"],
   [{ state: "given", at: givenAt, isDown: true }, "The line of the call is down", "at once"],
   [
     { state: "given", at: givenAt },
-    "was given this silently at 2026-12-26T10:00:00.000Z. It was not asked to tell the owner. It is given at once what comes of the card.",
+    "was given this silently on Sat, 26 Dec 2026, 11:00:00 (Europe/Madrid). It was not asked to tell the owner. It is given at once what comes of the card.",
     "heard",
   ],
   [{ state: "given", at: givenAt, said: "not_yet" }, "has not done so yet", "has heard it"],

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
-import { RULES_REMOVED_BYTES, type Sources } from "@overseer/protocol";
+import { RULES_NOTE_BYTES, type Sources } from "@overseer/protocol";
 import { limitCall } from "./call-limits.ts";
 import { CallEpisodeStore } from "./call-episodes.ts";
 import { forgetCallTold, recordCallTold } from "./call-reads.ts";
@@ -21,6 +21,7 @@ import {
   startSession,
   tick,
 } from "./main-conversation-fixture.ts";
+import { clockIn } from "./owner-clock.ts";
 import {
   describeRemovals,
   describeSaid,
@@ -225,7 +226,7 @@ const removeOne = () => {
 const besideRules = (sessionId = MAC) =>
   describeRemovals(ledger.database, sessionId, "Europe/Madrid");
 const removedAt = (time: string) =>
-  `The owner removed 1 standing rule in Settings: Fri, 20 Nov 2026, ${time} (Europe/Madrid). The words that it was made from can still stand in what was said before.`;
+  `The owner removed 1 standing rule: Fri, 20 Nov 2026, ${time} (Europe/Madrid). The words that it was made from can still stand in what was said before.`;
 
 describe("a rule that the owner removed in Settings", () => {
   const REMOVED =
@@ -373,7 +374,7 @@ describe("a rule that the owner removed in Settings", () => {
     minutes(24 * 60);
     removeOne();
     expect(besideRules()).toBe(
-      "The owner removed 2 standing rules in Settings: Fri, 20 Nov 2026, 15:01; Sat, 21 Nov 2026, 15:01 (Europe/Madrid). The words that they were made from can still stand in what was said before.",
+      "The owner removed 2 standing rules: Fri, 20 Nov 2026, 15:01; Sat, 21 Nov 2026, 15:01 (Europe/Madrid). The words that they were made from can still stand in what was said before.",
     );
   });
 
@@ -447,6 +448,9 @@ const eventOf = (sessionId: string, taskId: string) =>
     .get(sessionId, taskId)!.id;
 const asked = (sessionId: string, text: string) =>
   eventOf(sessionId, exchange(sessionId, text, "Saved."));
+/** The lines at a save, whatever became of the rule. */
+const aboutSaves = (lines: readonly string[]) =>
+  lines.filter((line) => line.includes("saved here"));
 /** She saves a rule a minute after the last of these words. */
 const saves = (sessionId: string, text: string, ...events: string[]) => {
   minutes(1);
@@ -467,9 +471,9 @@ const typedBefore = (locale: "en" | "es-ES" = "en") =>
     timeZone: "Europe/Madrid",
   })!.text.split("\n");
 
-describe("a rule that she saved from what was said, and the owner removed in Settings", () => {
+describe("a rule that she saved from what was said, and that no longer holds", () => {
   const SAVED =
-    "A standing rule was saved here from what was said. The owner removed it in Settings:";
+    "A standing rule was saved here from what was said. That rule no longer holds, as it was removed later:";
   const saved = (time: string, removed: string) => `${time} ${SAVED} Fri, 20 Nov 2026, ${removed}.`;
   const savesIn = (lines: readonly string[]) => lines.filter((line) => line.includes(SAVED));
 
@@ -491,11 +495,11 @@ describe("a rule that she saved from what was said, and the owner removed in Set
   test.each([
     [
       "en",
-      "A standing rule was saved here from what was said. Bex removed it in Settings: Fri, 20 Nov 2026, 15:02.",
+      "A standing rule was saved here from what was said. That rule no longer holds, as it was removed later: Fri, 20 Nov 2026, 15:02.",
     ],
     [
       "es-ES",
-      "Aquí se guardó una instrucción permanente a partir de lo que se dijo. Bex la quitó en los ajustes: Fri, 20 Nov 2026, 15:02.",
+      "Aquí se guardó una instrucción permanente a partir de lo que se dijo. Esa instrucción ya no está vigente, porque se quitó después: Fri, 20 Nov 2026, 15:02.",
     ],
   ] as const)("is told to a call in %s", (locale, line) => {
     const rule = saves(PHONE, "The boathouse.", asked(PHONE, "Always sign with the boathouse."));
@@ -504,16 +508,92 @@ describe("a rule that she saved from what was said, and the owner removed in Set
     expect(typedBefore(locale)).toContain(`15:01 ${line}`);
   });
 
-  test("has no line if it was only changed there, or removed at the owner's words", () => {
-    const change = (...args: Parameters<typeof ledger.standingInstructions.change>) =>
+  test.each(["in Settings", "at the owner's words"])(
+    "has a line at the words that it was first saved from once it was changed %s",
+    (where) => {
+      const { change } = ledger.standingInstructions;
+      const by = (...args: Parameters<typeof change>) =>
+        ledger.standingInstructions.change(...args).instructions[0]!;
+      const order = asked(PHONE, "Always sign with the boathouse.");
+      const rule = saves(PHONE, "The boathouse.", order);
+      expect(aboutSaves(threadOf(MAC).lines())).toEqual([]);
+      const update = { ...rule, action: "update", text: "The pier." } as const;
+      minutes(1);
+      if (where === "in Settings") by(update, "owner");
+      else
+        by(update, "assistant", undefined, [
+          { sessionId: PHONE, eventId: asked(PHONE, "I'd rather have the pier now.") },
+        ]);
+      const lines = threadOf(MAC).lines();
+      const line =
+        "15:01 A standing rule was saved here from what was said. It was changed later: Fri, 20 Nov 2026, 15:02. The current list has it as it stands now.";
+      // The words that it was changed at hold, and have none.
+      expect(aboutSaves(lines)).toEqual([line]);
+      expect(typedBefore("en")).toContain(line);
+      expect(typedBefore("es-ES")).toContain(
+        "15:01 Aquí se guardó una instrucción permanente a partir de lo que se dijo. Se cambió después: Fri, 20 Nov 2026, 15:02. La lista actual la recoge tal como está ahora.",
+      );
+      expect(ledger.standingInstructions.prompt(clockIn("Europe/Madrid"))).toContain(
+        '{"text":"The pier.","saved":"Fri, 20 Nov 2026, 15:02 (Europe/Madrid)"}',
+      );
+      ledger.setEventIngestionPolicy(order, "exclude");
+      expect(aboutSaves(threadOf(MAC).lines())).toEqual([]);
+      ledger.setEventIngestionPolicy(order, "eligible");
+    },
+  );
+
+  test("has a line at each save once she removed it at the owner's words", () => {
+    const { change } = ledger.standingInstructions;
+    const by = (...args: Parameters<typeof change>) =>
       ledger.standingInstructions.change(...args).instructions[0]!;
+    const wordsIn = (sessionId: string, text: string) => [
+      { sessionId, eventId: asked(sessionId, text) },
+    ];
     const rule = saves(PHONE, "The boathouse.", asked(PHONE, "Always sign with the boathouse."));
     minutes(1);
-    const { id, revision } = change({ ...rule, action: "update", text: "The pier." }, "owner");
+    const { id, revision } = by(
+      { ...rule, action: "update", text: "The pier." },
+      "assistant",
+      undefined,
+      wordsIn(PHONE, "I'd rather have the pier now."),
+    );
+    minutes(1);
+    by({ action: "delete", id, revision }, "assistant", undefined, wordsIn(MAC, "Drop that rule."));
+    const both = [saved("15:01", "15:03"), saved("15:02", "15:03")];
+    expect(savesIn(threadOf(MAC).lines())).toEqual(both);
+    // The words that it was removed at are not among what is shown here.
+    expect(typedBefore().join()).not.toContain("Drop that rule.");
+    expect(savesIn(typedBefore())).toEqual(both);
+    expect(describeRemovals(ledger.database, MAC, "Europe/Madrid")).toContain(
+      "The owner removed 1 standing rule: Fri, 20 Nov 2026, 15:03 (Europe/Madrid).",
+    );
+    // Without the session where they asked for that, nobody knows when it was.
+    ledger.database.run("DELETE FROM standing_instruction_words WHERE session_id = ?", [MAC]);
     expect(savesIn(threadOf(MAC).lines())).toEqual([]);
-    change({ action: "delete", id, revision }, "assistant");
-    expect(savesIn(threadOf(MAC).lines())).toEqual([]);
-    expect(ledger.database.query("SELECT * FROM standing_instruction_words").all()).toEqual([]);
+  });
+
+  test("tells of one that was removed and one that was changed on a line each", () => {
+    const order = asked(PHONE, "Sign with the boathouse, and write to Ondra at noon.");
+    const [sign, noon] = ["The boathouse.", "At noon."].map((text) => saves(PHONE, text, order));
+    minutes(1);
+    ledger.standingInstructions.change({ ...noon!, action: "update", text: "At one." }, "owner");
+    removes(sign!);
+    expect(aboutSaves(threadOf(MAC).lines())).toEqual([
+      saved("15:01", "15:04"),
+      "15:02 A standing rule was saved here from what was said. It was changed later: Fri, 20 Nov 2026, 15:03. The current list has it as it stands now.",
+    ]);
+  });
+
+  test("has no line for a remark that no rule was saved from", () => {
+    asked(PHONE, "The boathouse is lovely in the rain.");
+    const rule = saves(PHONE, "The pier.", asked(PHONE, "Always sign with the pier."));
+    minutes(1);
+    ledger.standingInstructions.change({ ...rule, action: "update", text: "Buoy." }, "owner");
+    const lines = threadOf(MAC).lines();
+    expect(aboutSaves(lines)).toHaveLength(1);
+    expect(lines.findIndex((line) => line.includes("Always sign"))).toBeLessThan(
+      lines.indexOf(aboutSaves(lines)[0]!),
+    );
   });
 
   test("has no line if it was only ever in Settings", () => {
@@ -589,11 +669,11 @@ describe("a rule that she saved from what was said, and the owner removed in Set
     for (const rule of rules) removes(rule);
     const lines = threadOf(MAC).lines();
     expect(lines).toContain(
-      "15:03 3 standing rules were saved here from what was said. The owner removed them in Settings: Fri, 20 Nov 2026, 15:04 – Fri, 20 Nov 2026, 15:06.",
+      "15:03 3 standing rules were saved here from what was said. Those rules no longer hold, as they were removed later: Fri, 20 Nov 2026, 15:04 – Fri, 20 Nov 2026, 15:06.",
     );
     expect(lines.filter((line) => line.includes("saved here"))).toHaveLength(1);
     expect(typedBefore("es-ES").join()).toContain(
-      "15:03 Aquí se guardaron 3 instrucciones permanentes a partir de lo que se dijo. Bex las quitó en los ajustes: Fri, 20 Nov 2026, 15:04 – Fri, 20 Nov 2026, 15:06.",
+      "15:03 Aquí se guardaron 3 instrucciones permanentes a partir de lo que se dijo. Esas instrucciones ya no están vigentes, porque se quitaron después: Fri, 20 Nov 2026, 15:04 – Fri, 20 Nov 2026, 15:06.",
     );
   });
 
@@ -616,8 +696,9 @@ describe("a rule that she saved from what was said, and the owner removed in Set
     const before = sizes();
     for (const rule of rules) removes(rule);
     const after = sizes();
-    expect(after.typed).toBeLessThanOrEqual(before.typed + 300);
-    expect(after.said).toBeLessThanOrEqual(before.said + 300);
+    // Which of the messages fit can differ by one, and each has about 900 bytes.
+    expect(after.typed).toBeLessThanOrEqual(before.typed + 1_000);
+    expect(after.said).toBeLessThanOrEqual(before.said + 1_000);
     const text = typedBefore().join("\n");
     expect(text).toContain(
       requests === 1 ? "40 standing rules were saved here" : "A standing rule was saved here",
@@ -658,7 +739,7 @@ describe("a rule that she saved from what was said, and the owner removed in Set
     for (const rule of rules) removes(rule);
     const { words, marked } = start();
     expect(marked).toBeGreaterThan(6);
-    expect(words + marked * RULES_REMOVED_BYTES).toBeLessThanOrEqual(12_000);
+    expect(words + marked * RULES_NOTE_BYTES).toBeLessThanOrEqual(12_000);
   });
 
   test("has no line once a device that a part of the request was typed on is deleted", () => {

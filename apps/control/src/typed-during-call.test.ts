@@ -16,7 +16,7 @@ import { excludeTask, reset } from "./main-conversation-fixture.ts";
 import { TYPED_BEFORE, TYPED_ELSEWHERE, TYPED_TOO } from "./source-facts.ts";
 import { type DurableDelegationSteer, type Ledger, typedAdditionId } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
-import { savesUndone } from "./standing-instructions.ts";
+import { savesOutdated } from "./standing-instructions.ts";
 import { type Call, type Card, type Step, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -531,7 +531,7 @@ describe.each(["the same device", "another device"])(
       ]);
       const { id, revision } = standingInstructions.list()[0]!;
       standingInstructions.change({ action: "delete", id, revision }, "owner");
-      expect(savesUndone(database, () => true)).toEqual([]);
+      expect(savesOutdated(database, () => true)).toEqual([]);
     });
 
     test("comes in the order in which they were typed, also within one millisecond", async () => {
