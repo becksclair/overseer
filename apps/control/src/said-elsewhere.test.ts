@@ -543,17 +543,14 @@ describe("a rule that she saved from what was said, and the owner removed in Set
     expect(line).toBeLessThan(at("buoy"));
   });
 
-  test("has one line for a request in parts, as long as any of them is shown", () => {
+  test("has one line for a request in parts, and none once any of them is kept out", () => {
     const parts = ["From now on, my letters.", "Sign them with the boathouse."].map((text) =>
       say(PHONE, "first", "user", text),
     );
     removes(saves(PHONE, "The boathouse.", ...parts));
     expect(savesIn(threadOf(MAC).lines())).toEqual([saved("15:01", "15:02")]);
     ledger.setEventIngestionPolicy(parts[1]!, "exclude");
-    expect(savesIn(threadOf(MAC).lines())).toEqual([saved("15:01", "15:02")]);
-    ledger.setEventIngestionPolicy(parts[0]!, "exclude");
-    say(PHONE, "first", "user", "How is the weather?");
-    expect(threadOf(MAC).lines().join()).toContain("weather");
+    expect(threadOf(MAC).lines().join()).toContain("From now on, my letters.");
     expect(savesIn(threadOf(MAC).lines())).toEqual([]);
   });
 

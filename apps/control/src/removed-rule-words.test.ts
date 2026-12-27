@@ -21,6 +21,21 @@ const saves = (): Step[] => [
   { says: "That is in your standing rules now." },
 ];
 
+/** The words of the owner that a new call starts with, and how many removals each says. */
+async function startsWith(
+  { runtime }: Awaited<ReturnType<typeof startTypedWork>>,
+  { created }: FakePhoneLines,
+  epoch: number,
+) {
+  await openCall(runtime, MAC, epoch, { desktopAttemptId: crypto.randomUUID() });
+  return created
+    .at(-1)!
+    .contextSnapshot!.dialogue.flatMap(({ role, text, rulesRemoved = [] }) =>
+      role === "user" ? [[text, rulesRemoved.length] as const] : [],
+    )
+    .toReversed();
+}
+
 test.each(["typed", "spoken"] as const)(
   "an order that was %s says that its rule was removed",
   async (way) => {
@@ -66,16 +81,7 @@ test.each(["typed", "spoken"] as const)(
       says("Thanks.");
       await until(() => outcomes(ledger, MAC).length === 1);
     }
-    /** The words of the owner that a new call starts with, and the times beside them. */
-    const start = async () => {
-      await openCall(runtime, MAC, mac.socket.epoch, { desktopAttemptId: crypto.randomUUID() });
-      return openAiRealtime.created
-        .at(-1)!
-        .contextSnapshot!.dialogue.flatMap(({ role, text, rulesRemoved }) =>
-          role === "user" ? [[text, rulesRemoved?.length ?? 0]] : [],
-        )
-        .toReversed();
-    };
+    const start = () => startsWith(work, openAiRealtime, mac.socket.epoch);
     expect(await start()).toContainEqual([ORDER, 0]);
 
     const store = ledger.standingInstructions;
@@ -92,5 +98,56 @@ test.each(["typed", "spoken"] as const)(
     expect(
       JSON.stringify(ledger.database.query("SELECT * FROM standing_instruction_words").all()),
     ).not.toContain("boathouse");
+  },
+);
+
+test.each([
+  ["while the save waits for its judge", "judged", [0, 1, 0]],
+  ["before she asked for the save", "asked", [0, 1, 1]],
+] as const)(
+  "an order that something was added to %s is marked, and nothing is once it is kept out",
+  async (_, when, marks) => {
+    const openAiRealtime = new FakePhoneLines();
+    const judge = Promise.withResolvers<boolean>();
+    let isJudging = false;
+    const work = await startTypedWork({
+      openAiRealtime,
+      judgeRuleChange: () => {
+        isJudging = true;
+        return when === "judged" ? judge.promise : Promise.resolve(true);
+      },
+    });
+    const { ledger, runtime } = work;
+    const { socket } = await work.owner(MAC);
+    await openCall(runtime, MAC, socket.epoch);
+    const line = { voiceSessionId: MAC, providerSessionId: "line-1" };
+    const says = (startMs: number, instruction: string) => {
+      const turn = { providerSessionId: "line-1", role: "user" as const, startMs };
+      runtime.recordVoiceTurn({ ...line, ...turn, text: instruction, sources: [] });
+      return { ...line, providerCallId: `request-${startMs}`, instruction, said: [turn] };
+    };
+    says(1_000, "Good morning.");
+    let goOn: (() => void) | undefined;
+    const heldList: Step = () => {
+      goOn = work.keepBusy();
+      return ["list_standing_instructions"];
+    };
+    work.follow(when === "asked" ? [heldList, ...saves()] : saves());
+    await runtime.handleOpenAiFunctionCall({ ...says(2_000, ORDER), name: "delegate_to_operator" });
+    await until(() => (when === "asked" ? goOn !== undefined : isJudging));
+    const added = says(3_000, "And how is the weather?");
+    await runtime.handleOpenAiFunctionCall({ ...added, name: "steer_operator" });
+    goOn?.();
+    judge.resolve(true);
+    await until(() => outcomes(ledger, MAC).length === 1);
+
+    const store = ledger.standingInstructions;
+    const { id, revision } = store.list()[0]!;
+    store.change({ action: "delete", id, revision }, "owner");
+    const start = async () =>
+      (await startsWith(work, openAiRealtime, socket.epoch)).map(([, removed]) => removed);
+    expect(await start()).toEqual([...marks]);
+    ledger.setEventIngestionPolicy("voice:line-1:user:2000", "exclude");
+    expect(await start()).toEqual([0, 0]);
   },
 );

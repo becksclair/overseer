@@ -1,4 +1,4 @@
-import { clockIn, savesUndone, wasSent } from "./said-elsewhere.ts";
+import { clockIn, wasSent } from "./said-elsewhere.ts";
 import { mayHaveActed } from "./work-on-record.ts";
 import {
   inSpokenOrder,
@@ -6,7 +6,7 @@ import {
   ownerTurnsBeforeHidden,
   turnsAfterHidden,
 } from "./spoken-order.ts";
-import { StandingInstructionStore } from "./standing-instructions.ts";
+import { savesUndone, StandingInstructionStore } from "./standing-instructions.ts";
 import {
   operatorTargetSchema,
   type OperatorLane,
@@ -8937,19 +8937,21 @@ export class Ledger {
       snapshot.dialogue,
     );
     const clock = clockIn(timeZone);
-    const rulesRemoved = new Map<number, string[]>();
     const isShown = (words: { sessionId: string; sequence: number }) =>
       words.sessionId === snapshot.voiceSessionId && events.has(words.sequence);
-    for (const { sequence, removedAt } of savesUndone(this.database, isShown))
-      rulesRemoved.set(sequence, [
-        ...(rulesRemoved.get(sequence) ?? []),
-        clock.dayAndTime(removedAt),
-      ]);
+    const undone = savesUndone(this.database, isShown);
     return {
       ...snapshot,
       dialogue: snapshot.dialogue.map((turn) => {
         const { eventId, isTyped, isSpokenOver } = events.get(turn.sequence)!;
-        const removed = rulesRemoved.get(turn.sequence);
+        const removed = undone.flatMap(({ removedAt, words }) =>
+          words.some(({ sequence }) => sequence === turn.sequence)
+            ? Object.assign(
+                { at: clock.dayAndTime(removedAt) },
+                words.length > 1 && { isInParts: true as const },
+              )
+            : [],
+        );
         return Object.assign(
           {},
           turn,
@@ -8957,7 +8959,7 @@ export class Ledger {
           isAfterHidden.has(turn) && { hiddenReplyBefore: true },
           isTyped && { typed: true },
           isSpokenOver && { spokenOver: true },
-          removed && { rulesRemoved: removed },
+          removed.length > 0 && { rulesRemoved: removed },
         );
       }),
     };

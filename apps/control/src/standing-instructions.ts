@@ -28,28 +28,52 @@ export const changesByHand = (db: Database): ChangeByHand[] =>
 /** The owner's words that a change is made from, by their events. */
 export type RuleWords = { sessionId: string; events: readonly string[] };
 
-/** Words that a rule was saved from which the owner has since removed in Settings. */
-export type RemovedRuleWords = {
-  ruleId: string;
+/** When a rule was saved that the owner has since removed in Settings, and where its words are. */
+export type SaveUndone = {
   savedAt: string;
   removedAt: string;
-  sessionId: string;
-  sequence: number;
+  words: { sessionId: string; sequence: number }[];
 };
 
-/** All of them, those of one save together and the last of them first. */
-export const removedRuleWords = (db: Database): RemovedRuleWords[] =>
-  db
-    .query<RemovedRuleWords, []>(`
+/**
+ * Those of which all words are shown. Nobody knows which of several parts asked for the rule, so with
+ * one missing the rest could tell of something that is kept out.
+ */
+export function savesUndone(
+  db: Database,
+  isShown: (words: SaveUndone["words"][number]) => boolean,
+): SaveUndone[] {
+  const saves = new Map<string, SaveUndone & { isWhole: boolean }>();
+  const rows = db
+    .query<
+      {
+        ruleId: string;
+        savedAt: string;
+        removedAt: string;
+        sessionId: string;
+        sequence: number | null;
+      },
+      []
+    >(`
       SELECT words.rule_id AS ruleId, words.at AS savedAt, removal.at AS removedAt,
-        event.session_id AS sessionId, event.sequence
+        words.session_id AS sessionId, event.sequence
       FROM standing_instruction_changes removal
       JOIN standing_instruction_words words ON words.rule_id = removal.rule_id
-      JOIN session_events event ON event.event_id = words.event_id
+      LEFT JOIN session_events event ON event.event_id = words.event_id
       WHERE removal.action = 'delete'
-      ORDER BY words.at, words.rule_id, event.sequence DESC
+      ORDER BY words.at, words.rule_id
     `)
     .all();
+  for (const { ruleId, savedAt, removedAt, sessionId, sequence } of rows) {
+    const key = `${ruleId} ${savedAt}`;
+    const save = saves.get(key) ?? { savedAt, removedAt, words: [], isWhole: true };
+    saves.set(key, save);
+    if (sequence !== null && isShown({ sessionId, sequence }))
+      save.words.push({ sessionId, sequence });
+    else save.isWhole = false;
+  }
+  return [...saves.values()].filter(({ isWhole }) => isWhole);
+}
 
 export class StandingInstructionStore {
   constructor(private readonly db: Database) {}
@@ -201,13 +225,10 @@ export const standingTools = [
   },
 ] satisfies OperatorToolBinding["tools"];
 
-export function bindStandingTools(
-  store: StandingInstructionStore,
-  changed: () => void,
-  words?: () => RuleWords,
-) {
+export function bindStandingTools(store: StandingInstructionStore, changed: () => void) {
   let reviewed: StandingInstruction[] = [];
-  return (name: string, args: unknown) => {
+  /** `words` are those that the request had when it called the tool. */
+  return (name: string, args: unknown, words?: RuleWords) => {
     const tool = standingTools.find((t) => t.name === name);
     const input = tool?.inputSchema.safeParse(args);
     if (!input?.success)
@@ -220,7 +241,7 @@ export function bindStandingTools(
       action: name.split("_")[0],
       ...input.data,
     });
-    const result = store.change(change, "assistant", reviewed, words?.());
+    const result = store.change(change, "assistant", reviewed, words);
     if (result.alreadySaved || (change.action === "add" && result.conflict === "duplicate"))
       return { alreadySaved: true };
     if (result.conflict === "duplicate")

@@ -41,12 +41,7 @@ import {
   type ThreadOf,
   threadKey,
 } from "./operator-lanes.ts";
-import {
-  type ChangeByHand,
-  changesByHand,
-  type RemovedRuleWords,
-  removedRuleWords,
-} from "./standing-instructions.ts";
+import { type ChangeByHand, changesByHand, savesUndone } from "./standing-instructions.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { saidPiece } from "./said-reads.ts";
 import {
@@ -958,23 +953,6 @@ const RULES_REMOVED = {
 
 const rulesRemoved = (database: Database) =>
   changesByHand(database).filter(({ action }) => action === "delete");
-
-/**
- * Where rules had been saved that the owner has since removed in Settings: each save once, at the
- * last of its words among those that are shown. Without any of them it is not told, so nothing shows
- * that something was said which is kept out.
- */
-export function savesUndone(
-  database: Database,
-  isShown: (words: RemovedRuleWords) => boolean,
-): RemovedRuleWords[] {
-  const saves = new Map<string, RemovedRuleWords>();
-  for (const words of removedRuleWords(database)) {
-    const save = `${words.ruleId} ${words.savedAt}`;
-    if (!saves.has(save) && isShown(words)) saves.set(save, words);
-  }
-  return [...saves.values()];
-}
 
 /**
  * What was said, with every rule in its place that the owner removed in Settings after the first of

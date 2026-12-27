@@ -820,10 +820,13 @@ const dialogueSnapshotItemSchema = z
     /** The owner spoke over it, so they may not have heard it. Added when it is read as well. */
     spokenOver: z.literal(true).optional(),
     /**
-     * When the owner removed the rules in Settings that were saved from this or from what was said
-     * before it, by their own clock. Added when it is read as well.
+     * When the owner removed the rules in Settings that were saved from this, by their own clock.
+     * `isInParts`: the request had other words too, and any of them can be the order. Added when it is
+     * read as well.
      */
-    rulesRemoved: z.array(z.string()).optional(),
+    rulesRemoved: z
+      .array(z.strictObject({ at: z.string(), isInParts: z.literal(true).optional() }))
+      .optional(),
   })
   .strict();
 
@@ -927,6 +930,7 @@ export const contextSnapshotSchema = z
 
 export type ContextSnapshotRequest = z.infer<typeof contextSnapshotRequestSchema>;
 export type ContextSnapshot = z.infer<typeof contextSnapshotSchema>;
+export type RuleRemoved = NonNullable<ContextSnapshot["dialogue"][number]["rulesRemoved"]>[number];
 
 const taskSteerTranscriptTailItemSchema = z
   .object({
