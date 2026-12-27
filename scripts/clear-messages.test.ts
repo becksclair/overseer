@@ -54,7 +54,7 @@ async function shownToBeFor(name: string, chatId: string, chats = scene.day.chat
       outgoingMessageSchema.parse({ ...message, hiddenCharacters: false }),
       whatsappPlugin,
     );
-    return differs;
+    return differs?.exact;
   } finally {
     whatsapp.stop();
   }

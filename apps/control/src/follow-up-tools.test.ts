@@ -19,6 +19,7 @@ import {
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
+import { ownerSilent } from "./card-reasons.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
@@ -596,7 +597,7 @@ describe("while the owner has said nothing since the reply", () => {
       await at.ask(ASKS, [], [send("Amparo", menu)]);
       const card = await at.screen.sees();
       expect(card).toMatchObject({ kind: "action", card: { tool: "plugin_mcp_call" } });
-      expect(JSON.stringify(card)).toContain("You have not said anything since.");
+      expect(JSON.stringify(card)).toContain(ownerSilent.en);
       expect(at.received).toEqual([]);
       at.screen.elsewhere(at.screen.approval(card, "deny"));
       await at.over();
@@ -726,7 +727,7 @@ describe("while the owner has said nothing since the reply", () => {
     await at.ask(ASKS, [], [codingJob("Do both things")]);
     const card = await at.screen.sees();
     expect(card).toMatchObject({ kind: "action", card: { tool: "delegate_coding" } });
-    expect(JSON.stringify(card)).toContain("You have not said anything since.");
+    expect(JSON.stringify(card)).toContain(ownerSilent.en);
     at.screen.elsewhere(at.screen.approval(card, "deny"));
     const requests = await at.over();
     expect(requests.at(-1)!.text).toContain(
