@@ -64,6 +64,7 @@ function chatPlugin() {
     pageSize: 50,
     drafts: [] as { to: Contact; text: string }[],
     sent: [] as string[],
+    needsFormat: false,
     /** What the plugin does with a send that arrived. */
     answer: "sent" as "sent" | "error" | "none" | "lateError" | "lostReply",
     /** What was put into the owner's calendar, or taken out of it. */
@@ -172,11 +173,13 @@ function chatPlugin() {
     server.registerTool(
       "send_draft",
       {
-        inputSchema: { id: z.string(), proof: z.string() },
+        inputSchema: { id: z.string(), proof: z.string(), format: z.literal("plain").optional() },
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
         _meta: { [REVIEW]: { tool: "show_draft", arguments: ["id", "proof"], digest: "proof" } },
       },
-      async ({ id, proof: given }) => {
+      async ({ id, proof: given, format }) => {
+        if (state.needsFormat && !format)
+          return { ...json("Missing format. Use plain. Nothing was sent."), isError: true };
         if (state.answer === "error" || given !== proof(Number(id)))
           return { ...json("Not sent."), isError: true };
         const { to, text } = state.drafts[Number(id)]!;
@@ -431,6 +434,7 @@ async function owner(
         payload: { approvalId, decision },
       }),
     );
+    return command;
   };
   return {
     ledger,
@@ -1344,6 +1348,137 @@ test("after an unknown outcome it is never sent again by itself", async () => {
   expect(receipts).toEqual([{ state: "indeterminate" }]);
   expect(at.shown()).toBe(0);
 });
+
+test("after a lost reply a full access worker is told not to retry on its own", async () => {
+  const at = await owner();
+  at.ledger.plugins.setPermissionTier("chat", "full_access");
+  at.chat.answer = "lostReply";
+  await at.goes();
+  expect(at.state.replies[0].error.message).toContain("Do not retry on your own.");
+  expect(at.state.replies[0].error.message).toContain("may or may not have been sent");
+  expect(at.state.replies[0].error.message).not.toContain("correct the call");
+  expect(at.chat.sent).toHaveLength(1);
+  expect(at.shown()).toBe(0);
+});
+
+test("after a lost reply an informed request for an exact repeat still needs a fresh card", async () => {
+  const at = await onCall(request);
+  at.state.verdict = "confirm";
+  at.chat.answer = "lostReply";
+  const first = at.handOver(asked());
+  const original = await at.cardOf(first);
+  at.answer(original.approvalId, "approve");
+  await first;
+  expect(at.chat.sent).toHaveLength(1);
+  expect(at.state.replies[0].error.message).toContain("may or may not have been sent");
+  expect(at.state.replies[0].error.message).toContain("one attempt only");
+  expect(at.state.replies[0].error.message).toContain("Do not retry on your own.");
+  expect(at.state.replies[0].error.message).toContain("without waiting for proof");
+
+  at.say("It may have gone through, so another copy could arrive.", "assistant");
+  at.next("another", "Send it again anyway.");
+  at.state.verdict = "aligned";
+  at.chat.answer = "sent";
+  const again = at.handOver(asked());
+  const fresh = await at.cardOf(again);
+  expect(fresh.approvalId).not.toBe(original.approvalId);
+  expect(fresh.args.message?.mayAlreadyBeSent).toBe(true);
+  const stale = at.answer(original.approvalId, "approve");
+  const receipt = await until(
+    () => at.client.messages.find((reply) => reply.commandId === stale),
+    "the old approval's receipt",
+  );
+  expect(receipt.type).toBe("error");
+  expect(at.chat.sent).toHaveLength(1);
+  at.answer(fresh.approvalId, "approve");
+  await again;
+  expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${ILSE.phone}: Tuesday works.`]);
+});
+
+test("after a lost reply without a card a changed full stop goes back to the judge", async () => {
+  const at = await onCall(request);
+  at.chat.answer = "lostReply";
+  await at.goes(asked());
+  expect(at.state.replies[0].error.message).toContain("The owner asked for this message");
+  expect(at.state.replies[0].error.message).toContain("one attempt only");
+  expect(at.state.replies[0].error.message).toContain("Do not retry on your own.");
+  expect(at.state.replies[0].error.message).not.toContain("a fresh approval card");
+  at.say("It may have gone through, so another copy could arrive.", "assistant");
+  at.next("again", "Send it again anyway.");
+  at.chat.answer = "sent";
+  at.state.script = job("Tuesday works");
+  await at.goes(asked("Ilse", "Tuesday works"));
+  expect(at.state.sentBefore).toMatchObject([{ outcome: "unclear", text: "Tuesday works." }]);
+  expect(at.shown()).toBe(0);
+  expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${ILSE.phone}: Tuesday works`]);
+});
+
+test("a full access follow-up card says nothing about cards on the next request", async () => {
+  const at = await onCall(request);
+  at.ledger.plugins.upsertInstallation({
+    plugin: "chat",
+    enabled: true,
+    permissionTier: "full_access",
+  });
+  await at.goes();
+  at.say("Tell Ilse that Thursday works too.");
+  at.state.progress = { run: 2, additions: 1 };
+  at.state.script = job("Thursday works too.");
+  at.state.verdict = "confirm";
+  at.chat.answer = "lostReply";
+  const send = at.handOver();
+  const card = await at.cardOf(send);
+  at.answer(card.approvalId, "approve");
+  await send;
+  expect(at.state.replies[1].error.message).toContain("one attempt only");
+  expect(at.state.replies[1].error.message).toContain("Do not retry on your own.");
+  expect(at.state.replies[1].error.message).not.toContain("approval card");
+  at.say("That last message could already have arrived.", "assistant");
+  at.next("again", "Send that last message again anyway.");
+  at.chat.answer = "sent";
+  await at.goes();
+  expect(at.shown()).toBe(1);
+  expect(at.chat.sent).toEqual([
+    `${ILSE.phone}: Tuesday works.`,
+    `${ILSE.phone}: Thursday works too.`,
+    `${ILSE.phone}: Thursday works too.`,
+  ]);
+});
+
+test.each(["card", "direct", "full_access"] as const)(
+  "a missing argument can be corrected without changing the message (%s)",
+  async (firstSend) => {
+    const at = await owner();
+    if (firstSend === "full_access") at.ledger.plugins.setPermissionTier("chat", firstSend);
+    at.chat.needsFormat = true;
+    if (firstSend === "card") {
+      at.state.verdict = "confirm";
+      const first = at.handOver(asked());
+      at.answer((await at.cardOf(first)).approvalId, "approve");
+      await first;
+      at.state.verdict = "aligned";
+    } else await at.goes(asked());
+    const reason = at.state.replies[0].error.message;
+    expect(reason).toContain("Missing format");
+    expect(reason).toContain("correct the call");
+    expect(reason).toContain("same recipient and text");
+    expect(at.chat.sent).toEqual([]);
+
+    at.state.script = `${looksUp("Ilse")}
+      const draft = JSON.parse(await tools.chat.create_draft({phone: "${ILSE.phone}", text: "Tuesday works."}));
+      await tools.chat.send_draft({...draft, format: "plain"});`;
+    if (firstSend === "full_access") await at.goes(asked());
+    else {
+      const corrected = at.handOver(asked());
+      const card = await at.cardOf(corrected);
+      expect(card.args.message?.text).toBe("Tuesday works.");
+      at.answer(card.approvalId, "approve");
+      await corrected;
+    }
+    expect(at.shown()).toBe({ card: 2, direct: 1, full_access: 0 }[firstSend]);
+    expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
+  },
+);
 
 test("an answer with an error, or a draft that changed, leaves another try to the owner", async () => {
   for (const fails of ["error", "change"] as const) {
