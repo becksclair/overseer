@@ -395,7 +395,12 @@ describe.each(["her own words", "the plain result"])(
     test.each([
       ["sent", "that means accepted for sending", "was accepted for sending"],
       ["declined", "and declined it", "because you declined it"],
-      ["expired", "before the owner had answered it", "because you had not approved it"],
+      [
+        "expired while they were away",
+        "before the owner had answered it",
+        "you had not approved it",
+      ],
+      ["expired in front of them", "which closed without an answer", "you had not approved it"],
       ["refused", "answered the call with an error", "came back with an error"],
       ["unknown", "nobody knows whether it went", "Nobody knows whether the message"],
     ])("%s", async (what, toHer, toThem) => {
@@ -414,8 +419,12 @@ describe.each(["her own words", "the plain result"])(
       const { results } = c.work.coordinator;
       const [found] = results.list(MAC, c.ledger.currentGenerations(MAC));
       expect(results.noteSaid(MAC, found!.handle, answerId(found!), "yes")).toBe(true);
-      c.desk.socket.close();
-      if (what === "expired") {
+      // What she is told of a card that expires depends on whether they could see it.
+      if (what !== "expired in front of them") {
+        c.desk.socket.close();
+        await until(() => !c.runtime.appConnected(MAC));
+      }
+      if (what.startsWith("expired")) {
         onTestFinished(() => void setSystemTime());
         setSystemTime(new Date(Date.now() + 25 * 60 * 60_000));
       } else (await c.owner()).approve(card, what === "declined" ? "deny" : "approve");
@@ -424,6 +433,45 @@ describe.each(["her own words", "the plain result"])(
     });
   },
 );
+
+test("a card that expires while she writes of something else is told in her own words too", async () => {
+  const c = await at();
+  onTestFinished(() => void setSystemTime());
+  const ferry = Promise.withResolvers<void>();
+  onTestFinished(() => ferry.resolve());
+  c.work.helpWith(async (...given) => {
+    if (!given[1].startsWith("Find the ferry")) return filesOnce("It closes at ten")(...given);
+    await ferry.promise;
+    return "The ferry is at nine.";
+  });
+  c.type("kitchen", "Find the ferry and when the kitchen closes, and tell Nora", [
+    finds("ferry"),
+    write("It closes at ten"),
+    { says: "At ten. The message to Nora waits for you, and I still look for the ferry." },
+  ]);
+  const { expiresAt } = (await c.desk.card()) as unknown as PluginMcpApproval;
+  await c.isOver("kitchen");
+  c.desk.socket.close();
+  await until(() => !c.runtime.appConnected(MAC));
+
+  // The other worker ends shortly before the card does, and she is at work on that.
+  setSystemTime(new Date(expiresAt - 30_000));
+  const before = c.work.requests.length;
+  const goOn = c.work.keepBusy();
+  onTestFinished(goOn);
+  ferry.resolve();
+  await until(() => c.helpers()[0]!.status === "completed");
+  // The clock stands still once it is set, and what ended in this millisecond waits for the next.
+  setSystemTime(new Date(expiresAt - 29_000));
+  await until(() => c.work.requests.length > before);
+  expect(toTell(c)).toContain("The ferry is at nine.");
+  expect(toTell(c)).not.toContain("went away before");
+  setSystemTime(new Date(expiresAt + 1));
+  const [, nora] = c.helpers();
+  await until(() => c.work.coordinator.results.messagesOfTurn(nora!.id).length === 1);
+  goOn();
+  await until(() => toTell(c).includes("went away before the owner had answered it"));
+});
 
 test("only what a restart cut off is told as not sent, and not what was replaced before", async () => {
   const c = await at();
@@ -643,7 +691,10 @@ test("new words after a stop are not told to wait for the card that was answered
   const answer = c.work.holdAnswers();
   onTestFinished(answer);
   const desk = await c.owner();
-  desk.approve(await desk.card());
+  const card = await desk.card();
+  // It waits again by now, so it asks the model for nothing more that is meant for the new words.
+  await until(() => c.work.requests.length === 2);
+  desk.approve(card);
   await until(() => c.sent().length === 1);
   const stop = c.runtime.handleOpenAiFunctionCall({
     voiceSessionId: MAC,
