@@ -380,6 +380,25 @@ describe("a card that waits for what was asked for on the call", () => {
   });
 });
 
+test.each([
+  [
+    "en",
+    "earlier work is waiting for the owner's approval on a card",
+    "The chat is writing its answer there.",
+  ],
+  [
+    "es-ES",
+    "un trabajo anterior espera la aprobación de la usuaria en una tarjeta",
+    "El chat está escribiendo allí su respuesta.",
+  ],
+] as const)("a typed request says whether it waits behind a card (%s)", (locale, why, writing) => {
+  const { typedBrief } = controlPrompts(locale);
+  expect(typedBrief({ request: "Is there a ferry?" })).toContain(writing);
+  expect(typedBrief({ request: "Is there a ferry?" })).not.toContain(why);
+  expect(typedBrief({ request: "Is there a ferry?", isBehindCard: true })).toContain(why);
+  expect(typedBrief({ request: "Is there a ferry?", isBehindCard: true })).not.toContain(writing);
+});
+
 /** A job that saves a rule and is refused a change of it. */
 async function refusedChange(voice?: Voice) {
   const at = await onCall(voice, {

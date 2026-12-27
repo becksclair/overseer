@@ -573,7 +573,11 @@ describe("work whose card waits", () => {
     ["a message", draft],
     ["coding work", ["delegate_coding", { task: "Fix the formatter." }] as Call],
   ])("says what holds up later requests, while %s waits after its device left", async (_, call) => {
-    const { work, mac, phone } = await devices();
+    const briefs: string[] = [];
+    const realtime = Object.assign(new FakePhoneRealtime(), {
+      noteWatch: ({ brief }: { brief: string }) => briefs.push(brief) > 0,
+    });
+    const { work, mac, phone } = await devices({ openAiRealtime: realtime });
     const desk = await mac();
     const pocket = await phone();
     const note = await desk.upload("notes.txt", "Notes");
@@ -590,7 +594,7 @@ describe("work whose card waits", () => {
       message: "Waiting for its turn. Earlier work needs your approval.",
     });
     await openCall(work.runtime, "pocket", pocket.socket.epoch);
-    const speak = (providerCallId: string) =>
+    const speak = (providerCallId: string, isLasting?: true) =>
       work.runtime
         .handleOpenAiFunctionCall({
           voiceSessionId: "pocket",
@@ -598,15 +602,30 @@ describe("work whose card waits", () => {
           providerCallId,
           name: "delegate_to_operator",
           instruction: "Plan the week",
+          ...(isLasting && { isLasting }),
         })
         .catch((error: unknown) => error);
     const held = await speak("spoken");
     expect(held).toBeInstanceOf(HeldByApproval);
     expect(held).toMatchObject({ isElsewhere: false });
+    // A lasting wish is kept for later, and says why it has not started.
+    await speak("lasting", true);
+    expect(realtime.outputs.at(-1)?.output).toEqual({ status: "queued_behind_card" });
+    // So does what is typed meanwhile.
+    pocket.socket.send({
+      ...task("pocket", pocket.socket.epoch, "typed", "Plan the year"),
+      source: "android",
+    });
+    await until(() => briefs.length > 0);
+    expect(briefs.at(-1)).toContain(
+      `"Plan the year". It was not said to you on this call. The chat has not started on it, because earlier work is waiting for the owner's approval on a card.`,
+    );
 
     work.ledger.conversation.withhold("mac");
     recordTaskSources(work.ledger.database, "mac", "task-first", "kept-out");
     expect(await speak("spoken again")).toMatchObject({ isElsewhere: true });
+    await speak("lasting again", true);
+    expect(realtime.outputs.at(-1)?.output).toEqual({ status: "queued_behind_card_elsewhere" });
   });
 
   test("ends at once when its part becomes a phone call", async () => {

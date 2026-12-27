@@ -70,8 +70,15 @@ export interface ControlPrompts {
   ) => string;
   /** That a card still waits for them, as something that they are to hear. */
   readonly cardStillWaits: (change: PluginApprovalChange) => string;
-  /** That a request has come in the chat. Without `request` its words are private. */
-  readonly typedBrief: (typed: { askedOn?: AskedOn; request?: string }) => string;
+  /**
+   * That a request has come in the chat. Without `request` its words are private. `isBehindCard`:
+   * it has not started, because earlier work waits for the owner to answer a card.
+   */
+  readonly typedBrief: (typed: {
+    askedOn?: AskedOn;
+    request?: string;
+    isBehindCard?: boolean;
+  }) => string;
   /** What came of a request from the chat. Without `request` its words are private. */
   readonly endingBrief: (ending: {
     /** Set if it was asked for on another device. */
@@ -543,9 +550,9 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       const { subject, nothing, did } = onCard(change, plugin, name);
       return `Not ${did} yet: ${subject}. It waits for their tap on an approval card that is open. ${nothing}.`;
     }),
-  typedBrief: ({ askedOn, request }) => {
+  typedBrief: ({ askedOn, request, isBehindCard }) => {
     return withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
-      return `This is only for you to know, for when they come to it. The owner has just typed a request ${whereAsked(askedOn, device)}${request === undefined ? ", about something private" : `: ${quoted}`}. It was not said to you on this call. The chat is writing its answer there. It does not have all that you were given for this call. What it writes is told to you here.`;
+      return `This is only for you to know, for when they come to it. The owner has just typed a request ${whereAsked(askedOn, device)}${request === undefined ? ", about something private" : `: ${quoted}`}. It was not said to you on this call. ${isBehindCard ? "The chat has not started on it, because earlier work is waiting for the owner's approval on a card. It starts by itself once they have answered that card and that work is done, and then writes its answer there." : "The chat is writing its answer there."} It does not have all that you were given for this call. What it writes is told to you here.`;
     });
   },
   endingBrief: ({

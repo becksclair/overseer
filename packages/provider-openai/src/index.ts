@@ -12158,7 +12158,12 @@ export class OpenAiLiveGateway {
       deliver("commentary", named(outputPrompts.unavailable));
       // By their next words the offer to hold it can be over, or taken.
       this.followNews(call, named(prompts.notStartedYet));
-    } else if (output.status === "queued") deliver("commentary", prompts.acknowledged.queued);
+    } else if (
+      output.status === "queued" ||
+      output.status === "queued_behind_card" ||
+      output.status === "queued_behind_card_elsewhere"
+    )
+      deliver("commentary", prompts.acknowledged[output.status]);
     else if (
       output.status === "not_queued" ||
       output.status === "cancellation_requested" ||

@@ -957,7 +957,7 @@ describe("on a later call, while the work of an earlier one goes on", () => {
     const card = await (await all.owner()).card();
     await all.begin();
     await send("line-2", "steer_operator", "From now on ask for Tom.");
-    expect(all.realtime.outputs.at(-1)!.output).toEqual({ status: "queued" });
+    expect(all.realtime.outputs.at(-1)!.output).toEqual({ status: "queued_behind_card" });
     (await all.owner()).approve(card);
     await until(() => all.ends().length === 2);
     expect(all.ends()).toEqual(["TaskCompleted", "TaskCompleted"]);

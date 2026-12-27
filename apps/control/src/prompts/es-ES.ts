@@ -265,9 +265,9 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       const { subject, nothing, did } = onCard(change, plugin, name);
       return `Aún sin ${{ pedido: "pedir", enviado: "enviar", hecho: "hacer" }[did]}: ${subject}. Espera a que le dé un toque en una tarjeta que está abierta. ${nothing}.`;
     }),
-  typedBrief: ({ askedOn, request }) => {
+  typedBrief: ({ askedOn, request, isBehindCard }) => {
     return withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
-      return `Esto es solo para que lo sepas, por si sale el tema. La usuaria acaba de pedir algo por escrito ${whereAsked(askedOn, device)}${request === undefined ? ", sobre algo privado" : `: ${quoted}`}. No te lo ha dicho en esta llamada. El chat está escribiendo allí su respuesta. No tiene todo lo que se te ha dado para esta llamada. Aquí se te dice lo que escriba.`;
+      return `Esto es solo para que lo sepas, por si sale el tema. La usuaria acaba de pedir algo por escrito ${whereAsked(askedOn, device)}${request === undefined ? ", sobre algo privado" : `: ${quoted}`}. No te lo ha dicho en esta llamada. ${isBehindCard ? "El chat no ha empezado con ello, porque un trabajo anterior espera la aprobación de la usuaria en una tarjeta. Empezará solo cuando ella haya respondido a esa tarjeta y ese trabajo termine, y entonces escribirá allí su respuesta." : "El chat está escribiendo allí su respuesta."} No tiene todo lo que se te ha dado para esta llamada. Aquí se te dice lo que escriba.`;
     });
   },
   endingBrief: ({
