@@ -13,7 +13,7 @@ import { controlPrompts } from "./prompts/index.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { HEARD_LASTING } from "./source-facts.ts";
-import { type Call, CARDS, startTypedWork, type Step, write } from "./typed-work-fixture.ts";
+import { type Call, startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -56,7 +56,7 @@ class Voice extends FakePhoneRealtime {
 async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
   const voice = new Voice();
   const work = await startTypedWork({ openAiRealtime: voice, ...options });
-  const mac = await work.owner("mac", undefined, { ...CARDS, chatApprovalCards: 1 });
+  const mac = await work.owner("mac");
   const { socket } = mac;
   const startsAnother = () =>
     openCall(work.runtime, "mac", socket.epoch, { sessionChannel: "standard" });
@@ -89,7 +89,6 @@ async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
     },
     voice,
     hands,
-    card: () => mac.card(),
     startsAnother,
     hangsUp: () =>
       fetch(`http://127.0.0.1:${work.runtime.port}/v1/openai/calls`, {
@@ -192,35 +191,15 @@ describe("a wish that should stay, heard on a call", () => {
     ["en", "no standing rule and one reminder"],
     ["es-ES", "instrucciones permanentes, ninguna; recordatorios, 1."],
   ] as const)("is not covered by a reminder for something else, in %s", (locale, only) => {
-    const kept = { ...NOTHING_KEPT, reminders: 1 };
     const { keptForWishBrief: brief } = controlPrompts(locale);
-    expect(brief(kept)).toContain(only);
-    expect(brief(kept, true)).toContain(only);
+    expect(brief({ ...NOTHING_KEPT, reminders: 1 })).toContain(only);
   });
 
-  test("is told to her as not saved while the work waits for a card, beside what was saved", async () => {
-    const { hands, follow, card, voice, rules } = await onCall();
-    follow([REMINDS, write("Friday is fine.")]);
-    await hands("delegate_to_operator", `${WORDS} And tell Nora that Friday is fine.`, true);
-    await card();
-    const brief = keptForWishBrief({ ...NOTHING_KEPT, reminders: 1 }, true);
-    await until(() => voice.given.includes(brief));
+  test("is told to her as not saved beside a reminder that was", async () => {
+    const { asks, voice, rules } = await onCall();
+    await asks(`${WORDS} And remind me of the tulips.`, [REMINDS, SAYS_SO]);
     expect(rules()).toEqual([HERON]);
-  });
-
-  test.each([
-    ["it was saved before the card", true, [LISTS, "changes"]],
-    ["nobody heard one", false, []],
-  ] as const)("is not told of with a card if %s", async (_, isLasting, before) => {
-    const { hands, follow, card, changes, voice } = await onCall();
-    follow([
-      ...before.map((step) => (step === "changes" ? changes : step)),
-      write("Friday is fine."),
-    ]);
-    await hands("delegate_to_operator", `${WORDS} And tell Nora that Friday is fine.`, isLasting);
-    await card();
-    await until(() => voice.given.some((given) => given.startsWith("Waiting for an answer")));
-    expect(voice.given.filter((given) => given.startsWith("Up to now"))).toEqual([]);
+    expect(voice.given.at(-2)).toBe(keptForWishBrief({ ...NOTHING_KEPT, reminders: 1 }));
   });
 
   test("whose change was refused is told to her as not saved", async () => {
