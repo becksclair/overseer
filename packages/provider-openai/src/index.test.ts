@@ -1292,7 +1292,8 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test("speaks results as commentary on the delegation and closes delegations folded into it", async () => {
-    const live = harness({ intent: "steer" });
+    const events: Record<string, unknown>[] = [];
+    const live = harness({ intent: "steer", onDiagnostic: (event) => void events.push(event) });
     await live.start();
     live.say("Which branch?");
     live.delegate("item_1");
@@ -1311,6 +1312,13 @@ describe("OpenAiLiveGateway", () => {
       { delegation_id: "item_2", content: expect.stringContaining("No separate reply") },
       { delegation_id: "item_1", content: "main, and the last commit is abc." },
     ]);
+    // What closed the other request does not count as sent with the result.
+    const [closed, result] = live
+      .appends("commentary")
+      .map(({ event_id }) => Number(event_id.split("_").at(-1)));
+    const given = events.find(({ type }) => type === "call.result_given")!;
+    expect(given).toMatchObject({ providerSessionId: "live_1", appends: { last: result } });
+    expect((given.appends as { first: number }).first).toBeGreaterThan(closed!);
     await live.gateway.sendFunctionOutput({
       voiceSessionId: "voice-1",
       providerSessionId: "live_1",

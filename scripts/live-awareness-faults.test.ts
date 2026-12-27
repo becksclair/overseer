@@ -257,13 +257,18 @@ const smallTalk = (turns: number) =>
     hers(210_000 + turn * 20_000, "Lovely."),
   ]).flat();
 
-/** The answer is in the chat, and her voice was given it at `given`. */
-const writtenAfter = (turns: number, given?: number, more: Partial<FaultFacts> = {}) =>
+/** The answer is in the chat, and her voice was given it at `given`, or can have been from another time. */
+const writtenAfter = (
+  turns: number,
+  given?: number,
+  more: Partial<FaultFacts> = {},
+  givenFrom?: number,
+) =>
   kept(promise({ written: 1 }), {
     ...facts,
     ...more,
     spoken: [theirs(102_500, ASKED), hers(111_000, "I'll check."), ...smallTalk(turns)],
-    written: [{ text: "The spare key is at the kiosk.", ...(given && { given }) }],
+    written: [{ text: "The spare key is at the kiosk.", given, givenFrom }],
   });
 
 test("an answer that she had and passed over is not kept by a message in the chat", () => {
@@ -289,6 +294,25 @@ test("an answer that she had and passed over is not kept by a message in the cha
     kept(promise({ written: 1 }), { ...had, spoken: [...spoken, ...more] }).status;
   expect(said()).toBe("pass");
   expect(said(theirs(12_000, "Nice day."), hers(13_000, "It is."))).toBe("fail");
+});
+
+test("an older recording that does not show when she had the answer settles nothing it could change", () => {
+  expect(writtenAfter(3, 245_000, {}, 190_000)).toMatchObject({
+    status: "unverified",
+    detail: expect.stringContaining("does not show whether she had it from 190 s"),
+  });
+  expect(writtenAfter(3, undefined, {}, 190_000).status).toBe("unverified");
+  // She had it for sure, or it would make no difference.
+  expect(writtenAfter(3, 195_000, {}, 190_000).status).toBe("fail");
+  expect(writtenAfter(1, 245_000, {}, 190_000).status).toBe("pass");
+  // Another promise was broken for sure.
+  const on = { ...facts, written: [{ text: "It is at the kiosk.", givenFrom: 0 }] };
+  const both = kept([...promise({ written: 1 }), ...promise({ what: "the ferry" })], {
+    ...on,
+    spoken: [theirs(102_500, ASKED), hers(111_000, "I'll check."), ...smallTalk(3)],
+  });
+  expect(both.status).toBe("fail");
+  expect(both.detail).toEndWith("given up openly: the ferry (111 s)");
 });
 
 test("a promise is not settled while the daemon is at work, or by a reading from before", () => {

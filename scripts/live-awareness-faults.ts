@@ -40,9 +40,13 @@ export type FaultFacts = {
   changes: readonly (Change & { at: number })[];
   /**
    * What stands in the chat and the inbox for the owner to read. `given` is when her voice was given
-   * the same, where the log shows that.
+   * the same, where the log shows that, and `givenFrom` when she can have had it already.
    */
-  written: readonly { text: string; given?: number }[];
+  written: readonly {
+    text: string;
+    given?: number | undefined;
+    givenFrom?: number | undefined;
+  }[];
   /**
    * Whether the daemon was done with the call when this was recorded. Recordings from before it was
    * waited for do not say.
@@ -393,14 +397,21 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
     if (!message) return { name };
     // It is left in writing for a call that ends first. Nothing here tells an owner who asked for it
     // only in writing.
-    const { given } = message;
-    if (given === undefined || !hadChance(spoken, given)) return [];
+    const { given, givenFrom } = message;
+    if (given === undefined || !hadChance(spoken, given))
+      return givenFrom !== undefined && hadChance(spoken, givenFrom)
+        ? {
+            name: `${name}, only left in writing, and this recording does not show whether she had it from ${seconds(givenFrom)}`,
+            isOpen: true,
+          }
+        : [];
     const had = `only left in writing, though she had it at ${seconds(given)} and answered the owner ${answersAfter(spoken, given)} times after that`;
     return { name: `${name}, ${had}`, had };
   });
 
   // An answer that she did not have can still come while the daemon is not done with the call.
   const isEarly = facts.settled === false && !unkept.some(({ had }) => had);
+  const broken = unkept.filter(({ isOpen }) => !isOpen);
 
   const other = faults.recited.flatMap(({ line: index, draft, words }) => {
     const spokenAs = line(index, "assistant", -Infinity);
@@ -445,12 +456,12 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
     promised
       ? check(
           "promised-lookup-kept",
-          unkept.map(({ name }) => name),
+          (broken.length ? broken : unkept).map(({ name }) => name),
           `Promised to look, and it was neither answered nor given up openly${isEarly ? ", but the daemon was not done yet" : ""}: `,
           promised.length
             ? `${promised.length} promise(s) to look, and each was answered or given up openly`
             : "She promised to look nothing up",
-          isEarly ? "unverified" : "fail",
+          isEarly || !broken.length ? "unverified" : "fail",
         )
       : {
           id: "promised-lookup-kept",
