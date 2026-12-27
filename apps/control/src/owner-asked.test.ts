@@ -1891,7 +1891,7 @@ test("the owner sees the name and effect of approval in Spanish", async () => {
   expect(card.reason).toContain('Al enviar, se recordará esta dirección para "Mamá".');
 });
 
-describe("a card for an unconfirmed person, after a purchase that may have gone through", () => {
+describe("the card of a message, after a purchase that may have gone through", () => {
   const ORDER = {
     shop: "Paper & Twine",
     items: [{ name: "Blue notebook, A5", quantity: 2 }],
@@ -1899,25 +1899,24 @@ describe("a card for an unconfirmed person, after a purchase that may have gone 
     currency: "EUR",
   };
   const PAY = `await tools.chat.tag_event({ id: "pay" });`;
+  /** What the card of the message says, and nothing of the purchase. */
   const CARD = {
-    English: {
-      person: 'Sending saves this address for "Mum".',
-      open: "This step could pay for it again.",
-      goesOn: 'the same job goes on with "chat"',
-      looked: "nobody can tell whether this would pay again",
-    },
-    Spanish: {
-      person: 'No se ha podido confirmar que sea "Mum".',
-      open: "Este paso podría volver a pagarla.",
-      goesOn: 'la misma tarea sigue con "chat"',
-      looked: "nadie puede saber si con esto se volvería a pagar",
-    },
+    English: 'Nothing shows that this is "Mum". Sending saves this address for "Mum".',
+    Spanish:
+      'No se ha podido confirmar que sea "Mum". Al enviar, se recordará esta dirección para "Mum".',
+  };
+  const PLAIN = {
+    English: "Review this message before sending.",
+    Spanish: "Revisa el mensaje antes de enviarlo.",
   };
   type Language = keyof typeof CARD;
 
-  /** One worker buys. Another then writes to Mum and pays, and the owner allows only the message. */
-  async function buysThenWrites(language: Language, showsReasons: boolean, isLookedAfter = false) {
-    const at = await owner("Tell Mum that Tuesday works.", "desktop", showsReasons);
+  /** One worker buys. Another then writes and pays, and the owner allows only the message. */
+  async function buysThenWrites(
+    language: Language,
+    { to = "Mum", showsReasons = true, isLookedAfter = false } = {},
+  ) {
+    const at = await owner(`Tell ${to} that Tuesday works.`, "desktop", showsReasons);
     at.ledger.plugins.setPermissionTier("chat", "full_access");
     if (language === "Spanish")
       at.ledger.database.run(
@@ -1948,49 +1947,40 @@ describe("a card for an unconfirmed person, after a purchase that may have gone 
       });
     }
 
-    at.state.script = `${sends(ILSE)} ${PAY}`;
+    at.state.script = `${looksUp("Ilse")} ${sends(ILSE)} ${PAY}`;
     let isDone = false;
-    const writing = at.handOver(asked("Mum")).finally(() => (isDone = true));
+    const writing = at.handOver(asked(to)).finally(() => (isDone = true));
     const { approvalId, reason } = await at.cardOf(writing);
     at.answer(approvalId, "approve");
-    let later = 0;
+    const later: string[] = [];
     for (;;) {
       const next = await until(() => at.waiting() ?? isDone, "a card or the end of the job");
       if (next === true) break;
-      later++;
+      later.push(next.reason);
       at.answer(next.approvalId, "deny");
     }
     expect(at.chat.sent).toHaveLength(1);
     return { reason: reason as string, later, orders: at.chat.calendar.length };
   }
 
-  test.each(["English", "Spanish"] as const)(
-    "says both in %s, and what a yes allows",
-    async (as) => {
-      const { reason, ...counted } = await buysThenWrites(as, true);
-      for (const part of [CARD[as].person, CARD[as].open, CARD[as].goesOn, "Blue notebook, A5"])
-        expect(reason).toContain(part);
-      // They read that the job goes on, so it does.
-      expect(counted).toEqual({ later: 0, orders: 2 });
-    },
-  );
-
-  test.each(["English", "Spanish"] as const)(
-    "lets nothing more happen in %s if the device cannot show that",
-    async (language) => {
-      expect(await buysThenWrites(language, false)).toMatchObject({ later: 1, orders: 1 });
-    },
-  );
-
-  test.each(["English", "Spanish"] as const)(
-    "says in %s what a look leaves open, and allows one step",
-    async (as) => {
-      const { reason, ...counted } = await buysThenWrites(as, true, true);
-      for (const part of [CARD[as].person, CARD[as].looked]) expect(reason).toContain(part);
-      expect(reason).not.toContain(CARD[as].goesOn);
-      expect(counted).toEqual({ later: 1, orders: 1 });
-    },
-  );
+  describe.each(["English", "Spanish"] as const)("in %s", (language) => {
+    test.each([
+      ["on a device that shows reasons", { showsReasons: true }, "could pay for it again"],
+      ["on a device that shows none", { showsReasons: false }, "could pay for it again"],
+      ["after a look has begun", { isLookedAfter: true }, "whether this would pay again"],
+    ])("allows that message and no payment, %s", async (_, more, payment) => {
+      for (const [to, says] of [
+        ["Mum", CARD],
+        ["Ilse", PLAIN],
+      ] as const) {
+        const { reason, later, orders } = await buysThenWrites(language, { to, ...more });
+        expect(reason).toBe(says[language]);
+        // The payment has a card of its own, which the owner declines.
+        expect(later).toEqual([expect.stringContaining(payment)]);
+        expect(orders).toBe(1);
+      }
+    });
+  });
 });
 
 test("speech already in progress when the verdict arrives is included before sending", async () => {

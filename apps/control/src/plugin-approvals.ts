@@ -278,36 +278,17 @@ const NOT_USED =
 
 const nobodyCanTell = (who: string) =>
   `${who} approved a purchase in the same request, and nobody can tell whether this would pay again.`;
-/** What the card of a message says in Spanish for an owner who speaks it. */
-const mayPayAgain = (isSpanish: boolean) =>
-  isSpanish
-    ? "Aprobaste una compra en la misma solicitud, y nadie puede saber si con esto se volvería a pagar."
-    : nobodyCanTell("You");
+const MAY_PAY_AGAIN = nobodyCanTell("You");
 /** For the card of a call that could pay once more for something that may be bought already. */
-function mayBeBought(
-  orders: readonly PurchaseOrder[],
-  goesOnWith: string | undefined,
-  isSpanish: boolean,
-) {
-  const named = orders
-    .map(({ items, price, shop }) =>
-      isSpanish
-        ? `${shownLine(items, "algo")} por ${shownLine(`${price} en ${shop}`, "un precio")}`
-        : `${shownLine(items, "something")} for ${shownLine(purchaseName({ price, shop }), "a price")}`,
-    )
-    .join("; ");
-  const isOne = orders.length === 1;
-  if (isSpanish) {
-    const known = isOne
-      ? `Puede que una compra anterior de esta solicitud se haya completado, y no se sabe en qué quedó: ${named}. Este paso podría volver a pagarla.`
-      : `Puede que varias compras anteriores de esta solicitud se hayan completado, y no se sabe en qué quedaron: ${named}. Este paso podría volver a pagar alguna.`;
-    return goesOnWith === undefined
-      ? known
-      : `${known} Si lo apruebas, la misma tarea sigue con "${goesOnWith}" durante el resto de esta solicitud sin preguntar en cada paso.`;
-  }
-  const known = isOne
-    ? `An earlier purchase in this request may have gone through, and its outcome is not known: ${named}. This step could pay for it again.`
-    : `Earlier purchases in this request may have gone through, and their outcome is not known: ${named}. This step could pay for one of them again.`;
+function mayBeBought(orders: readonly PurchaseOrder[], goesOnWith: string | undefined) {
+  const named = orders.map(
+    (order) =>
+      `${shownLine(order.items, "something")} for ${shownLine(purchaseName(order), "a price")}`,
+  );
+  const known =
+    named.length === 1
+      ? `An earlier purchase in this request may have gone through, and its outcome is not known: ${named[0]}. This step could pay for it again.`
+      : `Earlier purchases in this request may have gone through, and their outcome is not known: ${named.join("; ")}. This step could pay for one of them again.`;
   return goesOnWith === undefined
     ? known
     : `${known} If you approve, the same job goes on with "${goesOnWith}" for the rest of this request without asking at each step.`;
@@ -1206,20 +1187,24 @@ export class PluginApprovals {
         purchase || isOwnTool
           ? undefined
           : mayPayTwice({ plugin, server, tool, arguments: toolArgs, by });
-      /** What the card says about that, and what a yes to those words lets the job go on after. */
+      /**
+       * What the card says about that, and what a yes to those words lets the job go on after. A yes to
+       * a message sends that message and allows nothing else, so its card says nothing of it.
+       */
       const paysTwice = (): { text: string; accepts?: readonly Click[] } | undefined => {
-        const unclear = unclearBefore();
-        if (!unclear) return;
-        const isSpanish = withMessage && options.spanish === true;
-        if (!unclear.length) return { text: mayPayAgain(isSpanish) };
+        const unclear = message ? undefined : unclearBefore();
+        if (!unclear?.length) return unclear && { text: MAY_PAY_AGAIN };
         // Any other reason for a card holds for each call, and so do cards after the last reply.
         const goesOn = isCardForFollowUp && !acted.isOwnerSilent;
         const orders = unclear.map(({ order }) => order);
         return {
-          text: mayBeBought(orders, goesOn ? shownLine(plugin, "plugin") : undefined, isSpanish),
+          text: mayBeBought(orders, goesOn ? shownLine(plugin, "plugin") : undefined),
           ...(goesOn && { accepts: unclear }),
         };
       };
+      const reviewMessage = options.spanish
+        ? "Revisa el mensaje antes de enviarlo."
+        : "Review this message before sending.";
       const to = message ? recipients(message) : purchase && purchaseName(purchase);
       const matches = matchesOf(subject, message, toolArgs);
       const asksFor = {
@@ -1572,7 +1557,8 @@ export class PluginApprovals {
             doubt = "Another message went to them meanwhile.";
           else settlesRecipient = !!stated?.unproven;
         }
-        doubt ??= paysTwice()?.text;
+        // A message that they asked for then has its usual card.
+        doubt ??= message ? unclearBefore() && reviewMessage : paysTwice()?.text;
         // The owner's words do not outlast the request that they started.
         if (!doubt && !current() && !options.goesOn?.()) doubt = "That request is over.";
         if (!doubt && this.#waiting(session, asksFor, message)) return settle("busy");
@@ -1669,9 +1655,7 @@ export class PluginApprovals {
           ...display,
         },
         reason: message
-          ? options.spanish
-            ? "Revisa el mensaje antes de enviarlo."
-            : "Review this message before sending."
+          ? reviewMessage
           : purchase
             ? `An order is about to be placed: ${shownLine(purchaseName(purchase), "a purchase")}. If you approve, the last button is clicked once. If you do not, nothing is bought.`
             : isOwnTool
@@ -1832,9 +1816,9 @@ export class PluginApprovals {
           clearInterval(timer);
           signal.removeEventListener("abort", withdraw);
           if (result === "approved" || result === "declined") {
-            // A yes allows what the card said, and only where the owner could read it.
-            const isRead = result === "approved" && (!message || showsMessageReasons === true);
-            const isSaid = twice && isRead && pending.card.reason.includes(twice.text);
+            // A yes allows what the card said, and nothing that it did not.
+            const isSaid =
+              result === "approved" && twice && pending.card.reason.includes(twice.text);
             record(result, candidate, isSaid ? twice.accepts : undefined);
           }
           if (this.#pending.get(session) === pending) {
