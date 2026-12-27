@@ -244,6 +244,53 @@ describe("a typed message about the work of the call", () => {
     expect(all.told("change").at(-1)!.brief).toContain("The answer: Passed on.");
   });
 
+  test.each(["pending", "dispatching"])(
+    "is on its way if it is passed on again while it is %s",
+    async (state) => {
+      const all = await onCall();
+      const release = await all.working("ferns");
+      // The work reads it at once, and then waits for another helper.
+      all.work.follow([working("cactus"), { says: "The cactus is noted." }]);
+      const { database } = all.work.ledger;
+      const states = () =>
+        database.query<{ state: string }, []>("SELECT state FROM delegation_steers").all();
+      const again: Step = (request) => {
+        expect(states()).toEqual([{ state: "completed" }]);
+        database.run("UPDATE delegation_steers SET state = ?", [state]);
+        return (ADD as (text: string) => Call)(request);
+      };
+      const requests = await all.typeAndWait("change", "Make it the cactus instead", [
+        ADD,
+        again,
+        { says: "Passed on." },
+      ]);
+      expect(resultOf(requests.at(-1)!)).toContain('"status":"on_its_way"');
+      expect(states()).toEqual([{ state }]);
+      database.run("UPDATE delegation_steers SET state = 'completed'");
+      release();
+      await until(() => all.heard().includes("completed"));
+      expect(count(all.requestsOf("call").at(-1)!, "Make it the cactus instead")).toBe(1);
+    },
+  );
+
+  test.each([
+    ["the same device", false],
+    ["another device", true],
+  ] as const)("comes without the talk of the call, typed on %s", async (_, isElsewhere) => {
+    const all = await onCall();
+    const release = await all.working("ferns");
+    all.say("Shall I paint the larch red?");
+    const steps = [ADD, { says: "Passed on." }] satisfies Step[];
+    const typed = "Yes, do that";
+    if (isElsewhere) await all.typeOn(KITCHEN, "change", typed, steps);
+    else await all.typeAndWait("change", typed, steps);
+    release();
+    await until(() => all.heard().includes("completed"));
+    const text = all.requestsOf("call").at(-1)!;
+    expect(count(text, typed)).toBe(1);
+    expect(text).not.toContain("larch");
+  });
+
   test("stops it with its helper, and the call hears that it was cancelled", async () => {
     const all = await onCall();
     const release = await all.working("ferns");

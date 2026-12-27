@@ -40,7 +40,10 @@ export type OtherWork = {
   stop(workId: string): Promise<OtherWorkResult>;
 };
 export type OtherWorkResult =
-  | { status: "added" | "kept" | "stopped" | "stop_requested" | "unconfirmed"; note: string }
+  | {
+      status: "added" | "kept" | "on_its_way" | "stopped" | "stop_requested" | "unconfirmed";
+      note: string;
+    }
   | { kind: "denied"; reason: string };
 
 /** Why the tools did nothing, for the model. */

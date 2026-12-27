@@ -8212,9 +8212,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const steerOwner = taskTrustTier(task) === "owner";
           const isBrain = driverOf(operator.target) === "brain";
           // Brain gets the recent talk with every addition, as with a new request: an answer to her
-          // question says nothing without the question.
+          // question says nothing without the question. What was typed can answer something that the
+          // chat asked, so beside the talk of the call it could pass for a yes to the voice.
           const transcriptTail =
-            steerOwner && (isBrain || claimed.afterHiddenQuestion)
+            steerOwner && !isTypedAddition(claimed) && (isBrain || claimed.afterHiddenQuestion)
               ? ledger.saidOnCall(
                   claimed.sessionId,
                   claimed.providerSessionId,
@@ -13884,6 +13885,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           return {
             status: "kept",
             note: "The work has not begun. The message is kept with it word for word, and the work gets it when it begins, unless it is stopped before that.",
+          };
+        if (earlier?.state === "pending" || earlier?.state === "dispatching")
+          return {
+            status: "on_its_way",
+            note: "This message was already passed on to the work and is on its way there. It is not sent a second time.",
           };
         const sent = earlier ? known[earlier.state] : await dispatchSteer(steer, "chat");
         if (sent === "steer_refused") return nothingDone("The work did not take it.");
