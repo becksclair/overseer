@@ -2450,19 +2450,43 @@ describe("an instruction that waits for consent", () => {
     expect(isSent(local)).toBe(true);
   });
 
-  test("is given up at the stop of a request that has had the job go on since", async () => {
-    using local = fixture();
-    const { lane, tools, jobId, answer } = await waitingSteer(local, true);
-    const next = runningRequest(local, 3);
-    const third = { ...local.scope(), taskId: "task-3", dispatchId: "dispatch-3" };
-    await tools(third).invoke("coding_steer", goOn(jobId), call("go-on"));
-    Object.assign(local.state, { run: 2, running: true });
-    next.stop();
-    await lane.afterStop();
-    expect(local.outstanding()).toBe(false);
-    expect(await answer("asked")).toMatchObject(dropped);
-    expect(isSent(local)).toBe(false);
-  });
+  test.each([
+    { failure: undefined, how: "certainly" },
+    { failure: "ambiguous", how: "perhaps" },
+  ] as const)(
+    "is given up at the stop of a request that $how had it go on",
+    async ({ failure }) => {
+      using local = fixture();
+      const { lane, tools, jobId, answer } = await waitingSteer(local, true);
+      const next = runningRequest(local, 3);
+      const third = { ...local.scope(), taskId: "task-3", dispatchId: "dispatch-3" };
+      if (failure) local.fail.send = failure;
+      await tools(third).invoke("coding_steer", goOn(jobId), call("go-on"));
+      delete local.fail.send;
+      Object.assign(local.state, { run: 2, running: true });
+      next.stop();
+      await lane.afterStop();
+      expect(local.outstanding()).toBe(false);
+      expect(await answer("asked")).toMatchObject(dropped);
+      expect(isSent(local)).toBe(false);
+    },
+  );
+
+  test.each(["definite", "unreachable"] as const)(
+    "still takes the job up again after another one did not reach it (%s)",
+    async (failure) => {
+      using local = fixture();
+      const { tools, jobId, answer } = await waitingSteer(local, true);
+      const { invoke } = tools(otherRequest(local));
+      local.fail.send = failure;
+      expect(await invoke("coding_steer", goOn(jobId), call("failed"))).toMatchObject({
+        kind: "denied",
+      });
+      delete local.fail.send;
+      expect(await answer("approved")).toMatchObject({ status: "sent" });
+      expect(isSent(local)).toBe(true);
+    },
+  );
 
   test("is not given up at a stop of another job", async () => {
     using local = fixture();

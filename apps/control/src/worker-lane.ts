@@ -241,6 +241,10 @@ export function createCodingWorkerLane(options: {
     for (const steer of waitingSteers)
       if (steer.jobId === jobId && !(isStopOfRequest && steer.isAfterStop)) steer.stopped.abort();
   }
+  /** The job has something to do again, so the next stop is a new one for what still waits, too. */
+  function worksAgain(jobId: string) {
+    for (const steer of waitingSteers) if (steer.jobId === jobId) steer.isAfterStop = false;
+  }
 
   /** A rejected project needs manual resolution. An unavailable T3 can recover. */
   async function binding(): Promise<CodingWorkerBinding | "rejected" | undefined> {
@@ -353,9 +357,6 @@ export function createCodingWorkerLane(options: {
                 // An earlier stop is not about this.
                 stop_id: null,
               });
-              // It works again, so the next stop is a new one for what still waits, too.
-              for (const steer of waitingSteers)
-                if (steer.jobId === job.job_id) steer.isAfterStop = false;
             });
         }),
       );
@@ -367,7 +368,10 @@ export function createCodingWorkerLane(options: {
         if (isOutstanding(job)) unreachable(job);
         return fresh ? "stale" : "unknown";
       }
-      if (isAmbiguousWorkerFailure(error)) return "unconfirmed";
+      if (isAmbiguousWorkerFailure(error)) {
+        worksAgain(job.job_id);
+        return "unconfirmed";
+      }
       onError?.(error);
       // Unreachable or signed out: nothing was delivered. An earlier attempt stays pending for
       // a later replay; a fresh one is dropped, never sent later on its own.
@@ -387,6 +391,7 @@ export function createCodingWorkerLane(options: {
       });
       if (outcome === "sent") awaitCodingEnd(database, { ...job, thread_id: job.thread_id! });
     });
+    if (outcome === "sent") worksAgain(job.job_id);
     return outcome;
   }
 
