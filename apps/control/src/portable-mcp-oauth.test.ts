@@ -10,6 +10,7 @@ import {
   PluginOAuthCallbackRegistry,
   PortableMcpAuthRequiredError,
   PortableMcpSignInChangedError,
+  PortableMcpSignInUnreachableError,
   type PortableMcpScopeReviewRequired,
   readPortableMcpSignIn,
   renewExpiredSignIn,
@@ -26,6 +27,8 @@ type MockOAuthOptions = {
   expiresIn?: number;
   failTokenExchange?: boolean;
   onTokenRequest?: () => Promise<void> | void;
+  /** What the token endpoint answers a renewal with, when not as usual. */
+  onRefresh?: () => Response | undefined;
 };
 
 /** Minimal local RFC 9728 + RFC 8414 + RFC 7591 + PKCE S256 mock authorization server. */
@@ -139,6 +142,8 @@ function startMockOAuthServer(options: MockOAuthOptions = {}) {
           });
         }
         if (grantType === "refresh_token") {
+          const answer = options.onRefresh?.();
+          if (answer) return answer;
           const refresh = form.get("refresh_token") ?? "";
           if (!refreshTokens.has(refresh)) {
             return Response.json({ error: "invalid_grant" }, { status: 400 });
@@ -512,6 +517,7 @@ function rotatingSignIn(signIn: string) {
   };
   const provider: StoredSignInProvider = {
     signIn,
+    serverId: { plugin: "notes", server: "notes" },
     redirectUrl: "http://127.0.0.1/callback",
     clientMetadata: { redirect_uris: ["http://127.0.0.1/callback"] },
     clientInformation: () => ({ client_id: "client" }),
@@ -654,6 +660,63 @@ async function approve({ authorizationUrl, waitForCompletion }: OAuthConnectSess
   expect((await fetch(authorizationUrl!)).status).toBe(200);
   await waitForCompletion();
 }
+
+/** A sign-in to the stand-in whose access token has expired, so a request has to renew it. */
+async function expiredSignIn(options: MockOAuthOptions) {
+  const server = startMockOAuthServer(options);
+  const stateDirectory = mkdtempSync(join(tmpdir(), "overseer-oauth-renewal-"));
+  const id = { plugin: "notes", server: "notes" };
+  const runtime = () =>
+    createRuntimeOAuthProvider({ stateDirectory, id, serverUrl: server.mcpUrl });
+  await approve(
+    await startPortableMcpOAuthConnect({
+      stateDirectory,
+      id,
+      serverUrl: server.mcpUrl,
+      oauth: { type: "oauth", client: { mode: "dcr" } },
+    }),
+  );
+  const send = renewExpiredSignIn(runtime(), server.mcpUrl, async (resource, init) => {
+    if (String(resource) !== server.mcpUrl) return fetch(resource, init);
+    const expired = new Headers(init?.headers).get("authorization") === "Bearer access-1";
+    return new Response(null, { status: expired ? 401 : 200 });
+  });
+  return {
+    request: () => send(server.mcpUrl, { headers: { authorization: "Bearer access-1" } }),
+    tokens: () => runtime().tokens(),
+    [Symbol.dispose]() {
+      server[Symbol.dispose]();
+      rmSync(stateDirectory, { recursive: true, force: true });
+    },
+  };
+}
+
+test.each([
+  ["a 503", () => new Response("down", { status: 503 })],
+  ["a 429", () => new Response("slow down", { status: 429 })],
+  [
+    "a cut connection",
+    // Without a reason, which Bun would print.
+    () => new Response(new ReadableStream({ start: (body) => body.error() })),
+  ],
+])("a renewal that meets %s keeps the sign-in", async (_how, broken) => {
+  let down = true;
+  using signIn = await expiredSignIn({ onRefresh: () => (down ? broken() : undefined) });
+  await expect(signIn.request()).rejects.toBeInstanceOf(PortableMcpSignInUnreachableError);
+  expect((await signIn.tokens())?.access_token).toBe("access-1");
+
+  down = false;
+  expect((await signIn.request()).status).toBe(200);
+  expect((await signIn.tokens())?.access_token).toBe("refreshed-1");
+});
+
+test("a renewal that is refused for good asks for a sign-in", async () => {
+  using signIn = await expiredSignIn({
+    onRefresh: () => Response.json({ error: "invalid_grant" }, { status: 400 }),
+  });
+  await expect(signIn.request()).rejects.toBeInstanceOf(PortableMcpAuthRequiredError);
+  expect(await signIn.tokens()).toBeUndefined();
+});
 
 /** Renews a stored sign-in, but holds back the answer until the owner has done something else. */
 async function heldRenewal(refused: boolean) {
