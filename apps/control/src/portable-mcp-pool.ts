@@ -1560,10 +1560,11 @@ export class PortableMcpPool {
     if (!asksToSend) takeDraft();
     cameTo = "unknown";
     const owner = isAsked ? "The owner asked for this message" : "The owner approved this message";
+    const oneAttempt = "That was permission for one attempt only.";
     const anotherSend =
-      "That permission was for one attempt only. You have no permission to retry on your own. If the owner asks to send again, a fresh approval card lets them decide whether to risk a duplicate even if the first outcome stays unknown.";
+      "If the owner knows it may have arrived and asks again, send it without waiting for proof.";
     const maySend = card.reviewed
-      ? ` ${owner} and it may or may not have been sent, which they do not know yet. A draft that still looks unsent does not settle it. ${anotherSend}`
+      ? ` ${owner} and it may or may not have been sent, which they do not know yet. A draft that still looks unsent does not settle it. ${oneAttempt} ${anotherSend}`
       : "";
     const unreadable = (reason: string) =>
       `The plugin answered the call "${toolName}", but Overseer cannot use the answer. ${reason}${maySend}`;
@@ -1657,7 +1658,7 @@ export class PortableMcpPool {
       if (answer === "error") {
         cameTo = "refused";
         throw new PortableMcpError(
-          `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${card.reviewed ? ` ${owner} and does not know that yet. Unless the error settles it, the message may have gone out. ${anotherSend}` : ""}`,
+          `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${card.reviewed ? ` ${owner} and does not know that yet. ${oneAttempt} If the error leaves delivery unclear, the owner needs to know before asking again.` : ""}`,
         );
       }
       if (card.reviewed) {
