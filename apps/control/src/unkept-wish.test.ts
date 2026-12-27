@@ -9,6 +9,7 @@ import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
+import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { HEARD_LASTING } from "./source-facts.ts";
 import { type Call, startTypedWork, type Step } from "./typed-work-fixture.ts";
@@ -19,6 +20,7 @@ const HERON = "When you order coffee, order the Heron.";
 const MARLIN = "When you order coffee, order the Marlin.";
 const { keptForWishBrief } = controlPrompts("en");
 const SAYS_SO: Step = { says: "Got it, the Marlin it is. I've swapped it in." };
+const READS: Call = ["public_web_fetch", { url: "https://coffee.example/" }];
 const LISTS: Call = ["list_standing_instructions"];
 
 /** Keeps what she is given in its order, as the service would get it. */
@@ -45,8 +47,9 @@ async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
   const startsAnother = () =>
     openCall(work.runtime, "mac", socket.epoch, { sessionChannel: "standard" });
   await startsAnother();
-  const store = work.ledger.standingInstructions;
-  store.change({ action: "add", text: HERON }, "assistant");
+  /** A daemon after a kill has a ledger of its own. */
+  const rulesNow = () => work.ledger.standingInstructions;
+  rulesNow().change({ action: "add", text: HERON }, "assistant");
   let calls = 0;
   const hands = (name: FunctionCall["name"], instruction: string, isLasting: boolean) => {
     const call = { voiceSessionId: "mac", providerSessionId: "rtc_mac" };
@@ -62,11 +65,14 @@ async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
     });
   };
   const changes = (): Call => {
-    const { id, revision } = store.list()[0]!;
+    const { id, revision } = rulesNow().list()[0]!;
     return ["update_standing_instruction", { id, revision, text: MARLIN }];
   };
   return {
     ...work,
+    get ledger() {
+      return work.ledger;
+    },
     voice,
     hands,
     startsAnother,
@@ -81,10 +87,13 @@ async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
       typed.send({ ...task(device, typed.epoch, "typed", words), source: "desktop" });
     },
     changes,
-    rules: () => store.list().map(({ text }) => text),
+    rules: () =>
+      rulesNow()
+        .list()
+        .map(({ text }) => text),
     ownerSets(text: string) {
-      const { id, revision } = store.list()[0]!;
-      store.change({ action: "update", id, revision, text }, "owner");
+      const { id, revision } = rulesNow().list()[0]!;
+      rulesNow().change({ action: "update", id, revision, text }, "owner");
     },
     /** Hands the words over and waits for what comes of them. Returns what the Brain was given. */
     async asks(words: string, steps: Step[], isLasting = true) {
@@ -244,5 +253,83 @@ describe("a wish that should stay, heard on a call", () => {
     await hangsUp();
     goOn();
     await until(() => rules()[0] === MARLIN);
+  });
+});
+
+/**
+ * The owner corrects a rule on a call and hangs up while that still waits for typed work. Its job
+ * then reads a web page before it changes the rule. With `isKilled` the daemon is killed while the
+ * job waits, and the owner calls again before it begins. `change` alters what is saved by then.
+ */
+async function readsBeforeSaving(isKilled: boolean, change?: string) {
+  const judged: string[] = [];
+  const all = await onCall({
+    judgeRuleChange: async ({ dialogue }) => {
+      judged.push(JSON.stringify(dialogue));
+      return true;
+    },
+    ownerWeb: () =>
+      createPublicWebVerifyBinding({
+        ownerResearch: true,
+        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        fetch: (async () => new Response("The Finch is back")) as unknown as typeof fetch,
+      }),
+  });
+  const goOn = all.keepBusy();
+  all.follow([SAYS_SO]);
+  await all.types("mac", "Look up the opening hours of the library");
+  await until(() => all.requests.length === 1);
+  await all.hands("steer_operator", WORDS, true);
+  await all.hangsUp();
+  all.follow([
+    // A new daemon first ends the typed work that the old one was at.
+    ...(isKilled ? [SAYS_SO] : []),
+    READS,
+    LISTS,
+    () => all.changes(),
+    SAYS_SO,
+  ]);
+  if (change) all.ledger.database.run(change);
+  if (isKilled) {
+    await all.kill();
+    await all.startsAnother();
+  }
+  goOn();
+  await until(() => outcomes(all.ledger, "mac").length === 2);
+  if (isKilled) await until(() => all.voice.given.at(-1)!.startsWith("completed: "));
+  const last = all.requests.at(-1)!.text;
+  expect(last).toContain("The Finch is back");
+  return { judged, rules: all.rules(), last, given: all.voice.given };
+}
+
+describe("a correction whose job reads a page before it is saved", () => {
+  test.each([
+    ["with a restart while it waits", true],
+    ["without one", false],
+  ])("is judged by the owner's own words, %s", async (_, isKilled) => {
+    const { judged, rules, last } = await readsBeforeSaving(isKilled);
+    expect(judged).toEqual([expect.stringContaining(WORDS)]);
+    expect(rules).toEqual([MARLIN]);
+    expect(last).toContain(HEARD_LASTING);
+  });
+
+  test.each([
+    [
+      "words that nobody may be shown",
+      "UPDATE session_events SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', 'exclude') WHERE event_type = 'UserTurnFinal'",
+    ],
+    [
+      "a request that does not say where its words are",
+      "UPDATE session_events SET envelope_json = json_remove(envelope_json, '$.payload.heard') WHERE event_type = 'TaskAccepted'",
+    ],
+  ])("is not saved after a restart for %s, and the job and the call know", async (_, change) => {
+    const { judged, rules, last, given } = await readsBeforeSaving(true, change);
+    expect(judged).toEqual([]);
+    expect(rules).toEqual([HERON]);
+    expect(last).toContain("Tell them that it is not saved.");
+    // The reply of the job says that it is, and she knows better before that.
+    expect(given.slice(0, -1)).toContainEqual(
+      expect.stringMatching(/^Refused for certain.* a change to the standing rule/),
+    );
   });
 });
