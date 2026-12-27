@@ -620,14 +620,6 @@ export async function spawnWalled(options: {
   programTool?: boolean | undefined;
 }): Promise<Walled> {
   assertWall();
-  const skyCua = process.env.SKY_CUA_ROOT || join(homedir(), ".local", "share", "sky-cua");
-  if (options.programTool) {
-    const missing = PROGRAM_TOOL.filter((part) => !existsSync(join(skyCua, part)));
-    if (missing.length)
-      throw new Error(
-        `The program tool is asked for, and ${skyCua} has no ${missing.join(", ")}. Nothing starts.`,
-      );
-  }
   const { home, write = [], read = [], calls, serves } = options;
   const model = options.env.OVERSEER_BRAIN_MODEL;
   // The stored ChatGPT sign-in that this run needs a copy of.
@@ -640,6 +632,14 @@ export async function spawnWalled(options: {
   // A program could send what it reads wherever the network goes.
   if (stored && options.programTool)
     throw new Error("The program tool never goes with a ChatGPT sign-in");
+  const skyCua = process.env.SKY_CUA_ROOT || join(homedir(), ".local", "share", "sky-cua");
+  if (options.programTool) {
+    const missing = PROGRAM_TOOL.filter((part) => !existsSync(join(skyCua, part)));
+    if (missing.length)
+      throw new Error(
+        `The program tool is asked for, and ${skyCua} has no ${missing.join(", ")}. Nothing starts.`,
+      );
+  }
   const signIn = stored ? await walledSignIn(stored) : undefined;
   // What names the stored sign-in stays outside. Inside, the name is that of the copy.
   const env = environment(

@@ -930,9 +930,17 @@ test.skipIf(!canWall)("a sign-in goes inside only for a run that may have it", a
       output: 2,
       programTool,
     });
-  await expect(start(undefined)).rejects.toThrow("names its model");
-  await expect(start("gpt-6.1-terra", true)).rejects.toThrow("never goes with a ChatGPT sign-in");
-  await expect(start("gpt-6.1-terra")).rejects.toThrow(
-    `good until ${new Date(expires).toISOString()}`,
-  );
+  // The refusals hold whether or not this machine has the program tool installed.
+  const kept = process.env.SKY_CUA_ROOT;
+  process.env.SKY_CUA_ROOT = join(home, "no-program-tool");
+  try {
+    await expect(start(undefined)).rejects.toThrow("names its model");
+    await expect(start("gpt-6.1-terra", true)).rejects.toThrow("never goes with a ChatGPT sign-in");
+    await expect(start("gpt-6.1-terra")).rejects.toThrow(
+      `good until ${new Date(expires).toISOString()}`,
+    );
+  } finally {
+    if (kept === undefined) delete process.env.SKY_CUA_ROOT;
+    else process.env.SKY_CUA_ROOT = kept;
+  }
 });
