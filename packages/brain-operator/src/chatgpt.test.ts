@@ -1,5 +1,5 @@
 /** A request that ChatGPT refuses before any answer: sent again, or ended with a true reason. */
-import { onOwnClock } from "@overseer/test-support/clock";
+import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import type {
   OperatorContract,
@@ -41,11 +41,15 @@ afterEach(async () => {
 async function setup(compaction?: CompactionConfig) {
   const codex = startCodexSseFixture();
   const diagnostics: BrainDiagnostic[] = [];
+  const refusedAt: number[] = [];
   const manager = new BrainOperatorManager({
     systemPrompt: "Synthetic chat",
     credentialsFile: await fixtureCredentials(),
     baseUrl: codex.baseUrl,
-    onDiagnostic: (event) => void diagnostics.push(event),
+    onDiagnostic: (event) => {
+      diagnostics.push(event);
+      if (event.type === "model.refused") refusedAt.push(Date.now());
+    },
     ...(compaction && { compaction }),
   });
   cleanup.push(
@@ -54,7 +58,7 @@ async function setup(compaction?: CompactionConfig) {
   );
   const refused = () => diagnostics.filter(({ type }) => type === "model.refused");
   const operator = await manager.create("voice", 1, MODEL);
-  return { codex, manager, operator, refused };
+  return { codex, manager, operator, refused, refusedAt };
 }
 
 let prompts = 0;
@@ -82,11 +86,10 @@ const ending = (events: OperatorEvent[]) => {
 
 const isSummary = (text: string) => text.includes("Conversation turns to summarize:");
 const tooLong = JSON.stringify({ error: { message: "context_length_exceeded" } });
-/** In how many seconds the reason of the failure is over, give or take the clock of the test. */
-const secondsLeft = (events: OperatorEvent[]) => {
+/** When the reason of the failure is over. */
+const usableFrom = (events: OperatorEvent[]) => {
   const last = events.at(-1);
-  if (last?.kind !== "failed" || !last.until) return undefined;
-  return Math.round((last.until - Date.now()) / 10_000) * 10;
+  return last?.kind === "failed" ? last.until : undefined;
 };
 
 /** Percent used of the plan's two limits, and when they start again. */
@@ -231,13 +234,14 @@ test.each<[string, () => Refusal, string, number | undefined]>([
     HOUR,
   ],
 ])("%s ends the request at once, with the reason", async (_, refusal, reason, seconds) => {
+  // Time stands still, at a whole second because some of the times are given in those.
+  using clock = stoppedClock();
+  await clock.pass(1000 - (Date.now() % 1000));
   const { codex, operator, refused } = await setup();
-  const seen = await onOwnClock(() => {
-    codex.refuseNext(refusal());
-    return send(operator, "hello");
-  });
+  codex.refuseNext(refusal());
+  const seen = await send(operator, "hello");
   expect(ending(seen)).toEqual([reason, true]);
-  expect(secondsLeft(seen)).toBe(seconds);
+  expect(usableFrom(seen)).toBe(seconds && Date.now() + seconds * 1000);
   expect(codex.requests).toHaveLength(1);
   expect(refused()).toMatchObject([{ reason }]);
 });
@@ -266,16 +270,12 @@ test("a request that stays refused is given up after four resends, and the task 
 });
 
 test("a short wait that ChatGPT asks for is kept each time, and told in the end", async () => {
-  const { codex, operator, refused } = await setup();
+  const { codex, operator, refused, refusedAt } = await setup();
   const refusal = { status: 429, headers: { "retry-after": "7" } };
   codex.refuseNext(...Array.from({ length: 5 }, () => refusal));
-  const { seen, leftMs } = await onOwnClock(async () => {
-    const events = await send(operator, "hello");
-    const last = events.at(-1);
-    return { seen: events, leftMs: last?.kind === "failed" && last.until! - Date.now() };
-  });
+  const seen = await onOwnClock(() => send(operator, "hello"));
   expect(ending(seen)).toEqual([chatGptBusy, true]);
-  expect(leftMs).toBeGreaterThan(5_000);
+  expect(usableFrom(seen)).toBe(refusedAt.at(-1)! + 7_000);
   expect(refused().map(({ resendInMs }) => resendInMs)).toEqual([
     7_000,
     7_000,
