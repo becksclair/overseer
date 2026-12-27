@@ -193,10 +193,10 @@ test("an unavailable half of startup is retried and partial results are not cach
     }
     return { chats: [] };
   };
-  expect(await whatsappUnread(read)).toMatchObject({ completed: false });
+  expect(await whatsappUnread(read, "Europe/Madrid")).toMatchObject({ completed: false });
   expect(reads).toBeGreaterThan(1);
   offline = false;
-  expect(await whatsappUnread(read)).toEqual({ completed: true, items: [] });
+  expect(await whatsappUnread(read, "Europe/Madrid")).toEqual({ completed: true, items: [] });
 });
 
 test.each([true, false])(
@@ -210,7 +210,7 @@ test.each([true, false])(
         if (!!args.actionable !== firstActionable) await slow.promise;
         const message = {
           chat_id: "dm",
-          time: new Date().toISOString(),
+          time: "2026-11-20T14:00:00.000Z",
           from_me: false,
           kind: "text",
         };
@@ -229,6 +229,7 @@ test.each([true, false])(
           ],
         };
       },
+      "Europe/Madrid",
       undefined,
       (items) => {
         received.push(items.map(({ text }) => text));
@@ -236,7 +237,9 @@ test.each([true, false])(
       },
     );
     await first.promise;
-    expect(received[0]!.join("\n")).toContain("Lunch?");
+    expect(received[0]!.join("\n")).toContain(
+      "Fri, 20 Nov 2026, 15:00 (Europe/Madrid) · WhatsApp · Nora · Lunch?",
+    );
     slow.resolve();
     const { items } = await request;
     expect(received.at(-1)).toEqual(items.map(({ text }) => text));

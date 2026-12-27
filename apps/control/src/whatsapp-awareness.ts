@@ -4,6 +4,7 @@ import { z } from "zod";
 import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS, type WhatsAppAudio } from "@overseer/protocol";
 import type { Ledger } from "./ledger.ts";
 import { ledgerHint } from "./ledger-hint.ts";
+import { type Clock, clockIn } from "./owner-clock.ts";
 
 export const whatsappServer = { plugin: "whatsapp-mcp", server: "whatsapp" };
 export type WhatsAppRead = (
@@ -185,14 +186,17 @@ async function inbox(
 /** A message as the voice model reads it. An edit or a finished transcript changes its version. */
 export const whatsappText = (u: WhatsAppUpdate) => u.title + " · " + u.summary;
 
-export const whatsappItem = (u: WhatsAppUpdate, actionable = false): AmbientItem => ({
+export const whatsappItem = (u: WhatsAppUpdate, clock: Clock, actionable = false): AmbientItem => ({
   key: u.key,
-  text: (actionable ? "May need a reply · " : "") + [u.time, u.title, u.summary].join(" · "),
+  text:
+    (actionable ? "May need a reply · " : "") +
+    [clock.full(u.time), u.title, u.summary].join(" · "),
   version: u.key + "\n" + u.summary,
 });
 
 export async function whatsappUnread(
   read: WhatsAppRead,
+  timeZone: string | undefined,
   onError?: (error: unknown) => void,
   onReady?: (items: AmbientItem[]) => void,
 ) {
@@ -207,10 +211,11 @@ export async function whatsappUnread(
     }
   };
   const facts = new Map<string, AmbientItem>();
+  const clock = clockIn(timeZone);
   const publish = async (actionable: boolean) => {
     const updates = await load(actionable);
     for (const u of updates)
-      if (actionable || !facts.has(u.key)) facts.set(u.key, whatsappItem(u, actionable));
+      if (actionable || !facts.has(u.key)) facts.set(u.key, whatsappItem(u, clock, actionable));
     if (updates.length) onReady?.([...facts.values()]);
   };
   const results = await Promise.allSettled([publish(false), publish(true)]);

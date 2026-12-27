@@ -3,7 +3,8 @@ import { voiceTurnLeg } from "@overseer/protocol";
 import { readCleared } from "./call-limits.ts";
 import type { TaskDispatch } from "./ledger.ts";
 import { EVENT_TASK, HISTORY_EVENT_TYPES } from "./main-conversation.ts";
-import { clockIn, conversationOf, isShared } from "./said-elsewhere.ts";
+import { clockIn } from "./owner-clock.ts";
+import { conversationOf, isShared } from "./said-elsewhere.ts";
 import { callOf, LATER_WORDS_NOT_SHOWN } from "./source-labels.ts";
 import { hiddenAfterTurns, voiceStarts } from "./spoken-order.ts";
 

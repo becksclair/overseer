@@ -252,8 +252,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   laterWordsNotShown: "Después de esto se dijo algo que no se muestra aquí.",
   rulesRemoved: (removed) =>
     removed.count === 1
-      ? `${savedFrom(removed)}. Esa instrucción ya no está vigente, porque se quitó en los ajustes: ${removed.at}.`
-      : `${savedFrom(removed)}. Esas instrucciones ya no están vigentes, porque se quitaron en los ajustes: ${removed.at}.`,
+      ? `${savedFrom(removed)}. Esa instrucción ya no está vigente, porque se quitó después: ${removed.at}.`
+      : `${savedFrom(removed)}. Esas instrucciones ya no están vigentes, porque se quitaron después: ${removed.at}.`,
   rulesChanged: (changed) =>
     changed.count === 1
       ? `${savedFrom(changed)}. Esa instrucción se cambió después: ${changed.at}. La lista actual la recoge tal como está ahora.`

@@ -1,5 +1,5 @@
 import { AmbientSlots } from "./ambient-context.ts";
-import { clockIn } from "./said-elsewhere.ts";
+import { clockIn } from "./owner-clock.ts";
 import { liveStandingGuidance } from "./standing-instructions.ts";
 import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
@@ -2313,7 +2313,7 @@ describe("operator runtime", () => {
         const { connectionEpoch } = session;
         await openAiCall(runtime, "POST", { connectionEpoch });
         expect(openAiRealtime.created[0]!.persona.effectiveLiveInstructions).toContain(
-          `${rules.prompt(clockIn(undefined))}\nThe owner removed 1 standing rule in Settings: `,
+          `${rules.prompt(clockIn(undefined))}\nThe owner removed 1 standing rule: `,
         );
         inbox.socket.close();
       } finally {

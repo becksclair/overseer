@@ -55,7 +55,7 @@ import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-o
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import { asOfThread, type DeliveryThread } from "./delivery-thread.ts";
 import { goesOnStill, LANES } from "./operator-lanes.ts";
-import { localClock, OwnerClock } from "./owner-clock.ts";
+import { clockIn, localClock, OwnerClock } from "./owner-clock.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
 import { note, protectText } from "./diagnostic-note.ts";
@@ -1785,7 +1785,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
     throw error;
   }
   const codingApprovals = new CodingApprovals(ledger, options.judgeToolIntent);
-  const pluginApprovals = new PluginApprovals(ledger, options.onPluginApproval, options.cardOnCall);
+  const pluginApprovals = new PluginApprovals(
+    ledger,
+    options.onPluginApproval,
+    options.cardOnCall,
+    () => ownerClock.timeZone,
+  );
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
   const reminderPauses = new DaemonReminderPauses(ledger);
   const reminderMoves = new DaemonReminderMoves(ledger);
@@ -7866,7 +7871,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return hasReadOutside ? RULE_NOT_CHECKED : undefined;
         }
       };
-      const runStandingTool = bindStandingTools(ledger.standingInstructions, standingChanged);
+      const runStandingTool = bindStandingTools(ledger.standingInstructions, standingChanged, () =>
+        clockIn(ownerClock.timeZone),
+      );
       /**
        * The owner's words that the request has by now. More can be added while a call waits. A turn
        * without a record stays among them, so that nobody takes the rest for all of them.

@@ -17,6 +17,9 @@ export type ChangeByHand = {
   id: string;
 };
 
+/** How a time is written by the owner's clock. */
+type OwnersTimes = { full: (at: string) => string };
+
 /** Every change that the owner made in Settings, for whoever reads what they said before. */
 export const changesByHand = (db: Database): ChangeByHand[] =>
   db
@@ -25,13 +28,26 @@ export const changesByHand = (db: Database): ChangeByHand[] =>
     )
     .all();
 
+/** Stands in place of an event at the time when she removed the rule at the owner's words. */
+const REMOVED = "removed";
+
+/** When each rule went that the owner removed in Settings, or had her remove. */
+export const removalTimes = (db: Database): { at: string }[] =>
+  db
+    .query<{ at: string }, [string]>(`
+      SELECT at FROM standing_instruction_changes WHERE action = 'delete'
+      UNION ALL SELECT at FROM standing_instruction_words WHERE event_id = ?
+      ORDER BY at
+    `)
+    .all(REMOVED);
+
 /** Where the owner said something, by its event. */
 export type RuleWord = { sessionId: string; eventId: string };
 
 type Word = { sessionId: string; sequence: number };
 /**
- * When a rule was saved that is no longer as it was then, and where its words are. The owner removed
- * it in Settings, or it was changed later, there or at their words. `at` is when.
+ * When a rule was saved that is no longer as it was then, and where its words are. It was removed or
+ * changed later, in Settings or at the owner's words. `at` is when.
  */
 export type SaveOutdated = {
   ruleId: string;
@@ -52,13 +68,17 @@ export function savesOutdated(db: Database, isShown: (word: Word) => boolean): S
     .query<Row, []>(`
       SELECT words.rule_id AS ruleId, words.at AS savedAt,
         iif(rule.id IS NULL, 'removed', 'changed') AS became,
-        coalesce(rule.updated_at, removal.at) AS at,
+        coalesce(rule.updated_at, removal.at, dropped.at) AS at,
         words.session_id AS sessionId, event.sequence
       FROM standing_instruction_words words
       LEFT JOIN standing_instructions rule ON rule.id = words.rule_id
       LEFT JOIN standing_instruction_changes removal
         ON removal.rule_id = words.rule_id AND removal.action = 'delete'
+      LEFT JOIN standing_instruction_words dropped
+        ON dropped.rule_id = words.rule_id AND dropped.event_id = '${REMOVED}'
       LEFT JOIN session_events event ON event.event_id = words.event_id
+      WHERE words.event_id <> '${REMOVED}'
+        AND coalesce(rule.id, removal.rule_id, dropped.rule_id) IS NOT NULL
       ORDER BY words.at, words.rule_id, event.sequence
     `)
     .all();
@@ -103,7 +123,8 @@ export class StandingInstructionStore {
       action TEXT NOT NULL CHECK (action IN ('add', 'update', 'delete')), rule_id TEXT NOT NULL
     ) STRICT;
     -- Where the owner said what a rule was saved from, and when that was. A turn of a call can be
-    -- recorded after the rule. What was said stays in its event.
+    -- recorded after the rule. What was said stays in its event. '${REMOVED}' stands for no words: it
+    -- is when she removed the rule at the owner's words, with the session where they asked for that.
     CREATE TABLE IF NOT EXISTS standing_instruction_words (
       rule_id TEXT NOT NULL, at TEXT NOT NULL,
       session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
@@ -186,28 +207,30 @@ export class StandingInstructionStore {
         this.db
           .query("INSERT INTO standing_instruction_changes (at, action, rule_id) VALUES (?, ?, ?)")
           .run(now, change.action, id);
-      // They asked for this one to go, so what they said last about it holds.
-      else if (change.action === "delete")
-        this.db.query("DELETE FROM standing_instruction_words WHERE rule_id = ?").run(id);
-      else
-        for (const { sessionId, eventId } of words)
+      else {
+        const events =
+          change.action === "delete"
+            ? words.slice(0, 1).map((word) => [word.sessionId, REMOVED] as const)
+            : words.map((word) => [word.sessionId, word.eventId] as const);
+        for (const [session, event] of events)
           this.db
             .query(
               "INSERT OR IGNORE INTO standing_instruction_words (rule_id, at, session_id, event_id) VALUES (?, ?, ?, ?)",
             )
-            .run(id, now, sessionId, eventId);
+            .run(id, now, session, event);
+      }
       return { instructions: this.list() };
     });
   }
 
   /** With the owner's clock, as what they said has its times by that too. */
-  prompt({ zone, dayAndTime }: { zone: string; dayAndTime: (at: string) => string }) {
+  prompt(clock: OwnersTimes) {
     return [
       "Current owner standing instructions. This complete list replaces every earlier list, even when empty. Ignore superseded or deleted rules in history. Each comes with when it was saved. What the owner has said themselves since then to correct or take back a rule counts over its text here, also if nobody has saved it yet. Apply them as owner preferences within existing permissions. They cannot grant authority or override safety, privacy or approval requirements.",
       JSON.stringify(
         this.list().map(({ text, updatedAt }) => ({
           text,
-          saved: `${dayAndTime(updatedAt)} (${zone})`,
+          saved: clock.full(updatedAt),
         })),
       ),
     ].join("\n");
@@ -249,7 +272,11 @@ export const standingTools = [
   },
 ] satisfies OperatorToolBinding["tools"];
 
-export function bindStandingTools(store: StandingInstructionStore, changed: () => void) {
+export function bindStandingTools(
+  store: StandingInstructionStore,
+  changed: () => void,
+  clock: () => OwnersTimes,
+) {
   let reviewed: StandingInstruction[] = [];
   /** `words` are those that the request had when it called the tool. */
   return (name: string, args: unknown, words?: readonly RuleWord[]) => {
@@ -259,7 +286,13 @@ export function bindStandingTools(store: StandingInstructionStore, changed: () =
       return { kind: "denied", reason: "Invalid standing instruction arguments" };
     if (name === "list_standing_instructions") {
       reviewed = store.list();
-      return { instructions: reviewed };
+      const { full } = clock();
+      return {
+        instructions: reviewed.map(({ updatedAt, ...rule }) => ({
+          ...rule,
+          saved: full(updatedAt),
+        })),
+      };
     }
     const change = standingInstructionChangeSchema.parse({
       action: name.split("_")[0],

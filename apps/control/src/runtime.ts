@@ -24,7 +24,7 @@ import {
   type WhatsAppUpdate,
 } from "./whatsapp-awareness.ts";
 import type { MessageOnCard } from "./message-on-card.ts";
-import { localClock } from "./owner-clock.ts";
+import { clockIn, localClock } from "./owner-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { describeWait, hiddenAfterRequest } from "./waited-message.ts";
 import { mediaMime } from "./display-assets.ts";
@@ -174,7 +174,6 @@ import { parseCallMotion } from "./phone-actions.ts";
 import { cameToNothing, type PluginApprovalChange } from "./plugin-approvals.ts";
 import { doneKey, type WorkDone } from "./done-so-far.ts";
 import {
-  clockIn,
   describeRemovals,
   drawsOnOutside,
   type HeardElsewhere,
@@ -6957,10 +6956,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ? "in your other thread of this session"
         : "on other devices and in your other thread of this session";
     };
+    const lastAt =
+      checks.length > 0 && clockIn(options.ownerClock?.timeZone, true).full(checks.at(-1)!.at);
     const which =
       checks.length > 1
-        ? `This happened ${checks.length} times, last at ${checks.at(-1)!.at}: the owner wrote something new`
-        : `At ${checks.at(-1)?.at} the owner wrote something new`;
+        ? `This happened ${checks.length} times, last on ${lastAt}: the owner wrote something new`
+        : `On ${lastAt} the owner wrote something new`;
     const text = [
       checks.length > 0 &&
         `${which} while Overseer, by itself, had you check your last reply to them ${placeOf(checks)}. That check was stopped for it, and the reply stands. A card that was still open was withdrawn, so the owner did not decline it.`,
@@ -15532,7 +15533,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       .filter((u) => u.failed)
       .map(whatsappText)
       .join("\n");
-    const arrived = fresh.filter((u) => !u.failed).map((u) => whatsappItem(u));
+    const arrived = fresh
+      .filter((u) => !u.failed)
+      .map((u) => whatsappItem(u, clockIn(options.ownerClock?.timeZone)));
     for (const plan of plans) {
       if (!plan || !plan.stillHere() || sessionTrustTier(plan.call.voiceSessionId) !== "owner")
         continue;
@@ -15690,8 +15693,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // An answer for an earlier connection is not used, so only its own read counts.
       if (lane.asking === call.providerSessionId) return;
       lane.asking = call.providerSessionId;
-      const { completed, items } = await whatsappUnread(read, options.onError, (ready) =>
-        report(ready, false),
+      const { completed, items } = await whatsappUnread(
+        read,
+        options.ownerClock?.timeZone,
+        options.onError,
+        (ready) => report(ready, false),
       );
       if (lane.asking === call.providerSessionId) delete lane.asking;
       if (completed) report(items, true);

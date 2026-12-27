@@ -1,4 +1,5 @@
-import { clockIn, wasSent } from "./said-elsewhere.ts";
+import { clockIn } from "./owner-clock.ts";
+import { wasSent } from "./said-elsewhere.ts";
 import { mayHaveActed } from "./work-on-record.ts";
 import {
   inSpokenOrder,
@@ -8988,7 +8989,7 @@ export class Ledger {
     });
   }
 
-  /** Rules saved from these turns of a session that were removed in Settings or changed since. */
+  /** Rules saved from these turns of a session that were removed or changed since. */
   private savesOutdatedIn(id: string, turns: readonly { sequence: number }[]) {
     const shown = new Set(turns.map(({ sequence }) => sequence));
     return savesOutdated(

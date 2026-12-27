@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { chromium, type Browser } from "playwright-core";
 import { brainChatPrompt, BRAIN_PROJECT_ID } from "../apps/control/src/operator-drivers.ts";
-import { clockIn } from "../apps/control/src/said-elsewhere.ts";
+import { clockIn } from "../apps/control/src/owner-clock.ts";
 import { StandingInstructionStore } from "../apps/control/src/standing-instructions.ts";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import {

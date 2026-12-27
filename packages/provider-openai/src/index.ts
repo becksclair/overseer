@@ -950,7 +950,7 @@ type DialogueTurn = {
   typed?: true | undefined;
   /** They spoke over it on an earlier connection, whose times mean nothing on this one. */
   spokenOver?: true | undefined;
-  /** The rules saved from this that they have removed in Settings since. */
+  /** The rules saved from this that were removed later. */
   rulesRemoved?: RulesOutdated | undefined;
   /** Those that were changed later. */
   rulesChanged?: RulesOutdated | undefined;

@@ -1,7 +1,7 @@
 import { withoutCredentials } from "./context-pointers.ts";
 import type { PromiseJudge } from "@overseer/provider-openai";
 import type { Ledger } from "./ledger.ts";
-import { clockIn } from "./said-elsewhere.ts";
+import { clockIn } from "./owner-clock.ts";
 
 /**
  * What is saved for the owner and acted on later, each as one line. Who hears a correction has to

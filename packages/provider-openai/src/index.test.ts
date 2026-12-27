@@ -4338,15 +4338,15 @@ describe("OpenAiLiveGateway", () => {
     [
       "en",
       "Something was said after this that is not shown here.",
-      "A standing rule was saved from this, or from what was said before it. That rule no longer holds, as it was removed in Settings: Sun, 27 Dec 2026, 11:47.",
-      "2 standing rules were saved from this, or from what was said right before or after it. Those rules no longer hold, as they were removed in Settings: 11:47 – 11:48.",
+      "A standing rule was saved from this, or from what was said before it. That rule no longer holds, as it was removed later: Sun, 27 Dec 2026, 11:47.",
+      "2 standing rules were saved from this, or from what was said right before or after it. Those rules no longer hold, as they were removed later: 11:47 – 11:48.",
       "A standing rule was saved from this, or from what was said before it. That rule was changed later: Sun, 27 Dec 2026, 11:50. The current list has it as it stands now.",
     ],
     [
       "es-ES",
       "Después de esto se dijo algo que no se muestra aquí.",
-      "De esto, o de algo dicho antes, se guardó una instrucción permanente. Esa instrucción ya no está vigente, porque se quitó en los ajustes: Sun, 27 Dec 2026, 11:47.",
-      "De esto, o de algo dicho justo antes o después, se guardaron 2 instrucciones permanentes. Esas instrucciones ya no están vigentes, porque se quitaron en los ajustes: 11:47 – 11:48.",
+      "De esto, o de algo dicho antes, se guardó una instrucción permanente. Esa instrucción ya no está vigente, porque se quitó después: Sun, 27 Dec 2026, 11:47.",
+      "De esto, o de algo dicho justo antes o después, se guardaron 2 instrucciones permanentes. Esas instrucciones ya no están vigentes, porque se quitaron después: 11:47 – 11:48.",
       "De esto, o de algo dicho antes, se guardó una instrucción permanente. Esa instrucción se cambió después: Sun, 27 Dec 2026, 11:50. La lista actual la recoge tal como está ahora.",
     ],
   ] as const)(

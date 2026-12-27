@@ -29,6 +29,7 @@ import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { DaemonToolTrigger } from "./daemon-tool-policy.ts";
 import { Ledger } from "./ledger.ts";
 import { append } from "./main-conversation-fixture.ts";
+import { clockIn } from "./owner-clock.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { portableMcpRead } from "./portable-mcp-registry.ts";
@@ -1128,8 +1129,9 @@ test("owner voice and typed tools share Settings, with no writes on wakes, repla
   });
   const [row] = gate.ledger.standingInstructions.list();
   expect(row).toMatchObject({ text, revision: 1, createdBy: "assistant" });
-  expect(await invoke(voice, "list_standing_instructions", {})).toMatchObject({
-    instructions: [row],
+  const { updatedAt, ...rule } = row!;
+  expect(await invoke(voice, "list_standing_instructions", {})).toEqual({
+    instructions: [{ ...rule, saved: clockIn(undefined).full(updatedAt) }],
   });
   expect(await invoke(voice, name, { text })).toMatchObject({ alreadySaved: true });
   const typed = gate.tools(scope);

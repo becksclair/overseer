@@ -246,7 +246,7 @@ export type OpenAiLivePrompts = {
   /** Follows it if some of the dialogue was typed. */
   readonly typedDialogue: string;
   readonly laterWordsNotShown: string;
-  /** Stands with words that rules were saved from which have been removed in Settings since. */
+  /** Stands with words that rules were saved from which were removed later, in Settings or not. */
   readonly rulesRemoved: (removed: RulesOutdated) => string;
   /** The same for rules that were changed later, there or at the owner's words. */
   readonly rulesChanged: (changed: RulesOutdated) => string;
@@ -623,8 +623,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   laterWordsNotShown: "Something was said after this that is not shown here.",
   rulesRemoved: (removed) =>
     removed.count === 1
-      ? `${savedFrom(removed)}. That rule no longer holds, as it was removed in Settings: ${removed.at}.`
-      : `${savedFrom(removed)}. Those rules no longer hold, as they were removed in Settings: ${removed.at}.`,
+      ? `${savedFrom(removed)}. That rule no longer holds, as it was removed later: ${removed.at}.`
+      : `${savedFrom(removed)}. Those rules no longer hold, as they were removed later: ${removed.at}.`,
   rulesChanged: (changed) =>
     changed.count === 1
       ? `${savedFrom(changed)}. That rule was changed later: ${changed.at}. The current list has it as it stands now.`

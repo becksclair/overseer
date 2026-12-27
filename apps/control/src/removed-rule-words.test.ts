@@ -5,9 +5,8 @@
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { OwnerClock } from "./owner-clock.ts";
+import { clockIn, OwnerClock } from "./owner-clock.ts";
 import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
-import { clockIn } from "./said-elsewhere.ts";
 import { startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -183,9 +182,14 @@ test("a rule that was saved and then changed for the same request counts once", 
   expect(text.split("standing rule was saved here")).toHaveLength(2);
 });
 
-test.each(["on a call", "in the chat"])(
-  "a call hears of a rule that was changed %s before it hears the words that it was first saved from",
-  async (where) => {
+test.each([
+  ["changed", "on a call"],
+  ["changed", "in the chat"],
+  ["removed", "on a call"],
+  ["removed", "in the chat"],
+] as const)(
+  "a call hears that a rule was %s %s at the words that it was first saved from",
+  async (became, where) => {
     const openAiRealtime = new FakePhoneLines();
     const ownerClock = new OwnerClock();
     ownerClock.seenIn("Europe/Madrid");
@@ -200,13 +204,16 @@ test.each(["on a call", "in the chat"])(
     const mac = await work.owner(MAC);
     const phone = await work.owner(PHONE, "handset");
     await phone.say("order", ORDER, [], saves());
-    const change = "I'd rather have the pier there now.";
+    const change =
+      became === "changed" ? "I'd rather have the pier there now." : "Drop that rule, please.";
     const [list, , says] = saves();
     const steps: ReturnType<typeof saves> = [
       list!,
       () => {
         const { id, revision } = store.list()[0]!;
-        return ["update_standing_instruction", { id, revision, text: "Sign with the pier." }];
+        return became === "changed"
+          ? ["update_standing_instruction", { id, revision, text: "Sign with the pier." }]
+          : ["delete_standing_instruction", { id, revision }];
       },
       says!,
     ];
@@ -226,19 +233,30 @@ test.each(["on a call", "in the chat"])(
       });
       await until(() => outcomes(ledger, MAC).length === 1);
     }
-    expect(store.list()).toMatchObject([{ text: "Sign with the pier.", revision: 2 }]);
+    const { at } = ledger.database
+      .query<{ at: string }, []>("SELECT max(at) AS at FROM standing_instruction_words")
+      .get()!;
 
     await openCall(runtime, MAC, mac.socket.epoch, { desktopAttemptId: crypto.randomUUID() });
     const { persona, contextSnapshot } = openAiRealtime.created.at(-1)!;
-    const { zone, dayAndTime } = clockIn("Europe/Madrid");
-    const at = dayAndTime(store.list()[0]!.updatedAt);
+    const { full, dayAndTime } = clockIn("Europe/Madrid");
     const told = persona.effectiveLiveInstructions;
-    expect(told).toContain(`{"text":"Sign with the pier.","saved":"${at} (${zone})"}`);
-    expect(told.slice(told.indexOf(ORDER))).toContain(
-      `A standing rule was saved here from what was said. It was changed later: ${at}. The current list has it as it stands now.`,
-    );
-    // What it was changed with holds.
-    expect(contextSnapshot!.dialogue.map(({ rulesChanged }) => rulesChanged).join("")).toBe("");
+    const after = told.slice(told.indexOf(ORDER));
+    if (became === "changed") {
+      expect(told).toContain(`[{"text":"Sign with the pier.","saved":"${full(at)}"}]`);
+      expect(after).toContain(
+        `A standing rule was saved here from what was said. It was changed later: ${dayAndTime(at)}. The current list has it as it stands now.`,
+      );
+    } else {
+      expect(told).not.toContain(RULE);
+      expect(after).toContain(
+        `A standing rule was saved here from what was said. That rule no longer holds, as it was removed later: ${dayAndTime(at)}.`,
+      );
+      expect(told).toContain(`The owner removed 1 standing rule: ${full(at)}.`);
+    }
+    // What they said last holds.
+    for (const { rulesChanged, rulesRemoved } of contextSnapshot!.dialogue)
+      expect([rulesChanged, rulesRemoved]).toEqual([undefined, undefined]);
   },
 );
 
