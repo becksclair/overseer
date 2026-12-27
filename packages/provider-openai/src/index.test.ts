@@ -1593,6 +1593,34 @@ describe("OpenAiLiveGateway", () => {
     ]);
   });
 
+  test.each([
+    ["en", "queued_behind_card", "waiting for her approval on a card. That card is in"],
+    [
+      "en",
+      "queued_behind_card_elsewhere",
+      "waiting for her approval on a card. Because of a secret",
+    ],
+    ["es-ES", "queued_behind_card", "espera su aprobación en una tarjeta. Esa tarjeta está"],
+    [
+      "es-ES",
+      "queued_behind_card_elsewhere",
+      "espera su aprobación en una tarjeta. Por un secreto",
+    ],
+  ] as const)(
+    "a request kept behind a card says why it waits (%s, %s)",
+    async (language, status, why) => {
+      const live = harness({ language });
+      await live.start();
+      await live.gateway.sendFunctionOutput({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        providerCallId: "item_1",
+        output: { status },
+      });
+      expect(live.appends("commentary")).toMatchObject([{ content: expect.stringContaining(why) }]);
+    },
+  );
+
   test("restates work and recent results as a standing instruction after Live compacts", async () => {
     const live = harness();
     await live.start();

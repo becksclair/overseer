@@ -52,6 +52,10 @@ export type AcknowledgedStatus =
   | "answer_unconfirmed"
   | "answered"
   | "queued"
+  /** It waits for earlier work, which waits for the owner to answer a card. */
+  | "queued_behind_card"
+  /** The same, with a card that a secret keeps on another device. */
+  | "queued_behind_card_elsewhere"
   | "not_queued"
   | "cancellation_requested"
   /** The work ended before the receipt for the cancel was written. */
@@ -447,6 +451,10 @@ export type FailedWork = {
   isLasting?: boolean;
 };
 
+/** That a request is kept, and why it has not started. She would otherwise make up a reason. */
+const behindCard = (isElsewhere: boolean) =>
+  `Her request is kept, but it has not started. The reason is that earlier work is waiting for her approval on a card. ${isElsewhere ? "Because of a secret, that card opens only on the device she asked from, not on this one" : "That card is in the conversation on the device she is using, too"}. Once she has answered it and that work is done, her request starts by itself, so she need not ask again. Tell her this in a few words, with the reason.`;
+
 const stopped = (what = "") =>
   `Something she wanted stopped has now stopped, and she has not been told. What it had already done stays done.${what && ` It was this: “${what}”`}`;
 
@@ -679,6 +687,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       "You could not confirm delivery of her answer. Tell her now. Do not assume it was accepted or repeat it.",
     answered: "Her answer was passed on and the work is going on.",
     queued: "Tell her briefly that you're holding the request and will try when you can.",
+    queued_behind_card: behindCard(false),
+    queued_behind_card_elsewhere: behindCard(true),
     not_queued: "Nothing was set aside to do later. Do not say it was.",
     cancellation_requested:
       "Cancellation was requested. Do not say it has stopped until confirmed.",

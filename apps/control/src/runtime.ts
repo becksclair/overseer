@@ -5208,6 +5208,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       brief: isOver
         ? endingBrief()
         : prompts.typedBrief({
+            isBehindCard: isBehindCard(task),
             ...(!isPrivate && { request: task.instruction }),
             ...(!isHere && { askedOn: { ...askedOn } }),
           }),
@@ -6127,6 +6128,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!holder || !service.waitingApproval(holder.sessionId, holder.taskId, holder.commandId))
       return;
     return holder;
+  };
+
+  /** Whether this request has not started because other work in its lane waits with a card. */
+  const isBehindCard = (task: Pick<TaskDispatch, "commandId" | "lane">) => {
+    const holder = heldByApproval(lineOf[task.lane]);
+    return holder !== undefined && holder.commandId !== task.commandId;
   };
 
   /**
@@ -16532,13 +16539,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isEndingStopped =
       !externalPhoneSession && (!workSlot.task || workSlot.task.cancelledBy !== undefined);
     const isHeld = !workSlot.free && (comesAfter || isEndingStopped);
-    const holder = externalPhoneSession || isHeld ? undefined : heldByApproval(lineOf.work);
-    if (holder) {
-      const isElsewhere =
-        holder.sessionId !== call.voiceSessionId &&
-        service.isWithheldTask(holder.sessionId, holder.taskId);
-      throw new HeldByApproval(holder.taskId, isElsewhere);
-    }
+    const holder = externalPhoneSession ? undefined : heldByApproval(lineOf.work);
+    const isCardElsewhere =
+      holder !== undefined &&
+      holder.sessionId !== call.voiceSessionId &&
+      service.isWithheldTask(holder.sessionId, holder.taskId);
+    if (holder && !isHeld) throw new HeldByApproval(holder.taskId, isCardElsewhere);
     // Once the line is gone, a free operator would answer nobody, and without the tools of the call.
     const isPassedOn =
       goodbye?.hasEnded || (isCaller && (!workSlot.free || (goodbye && !isCurrentCall())));
@@ -16631,12 +16637,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!isHeld) return dispatchPending(pending, start());
     startsLater.set(commandId, start);
     drainSoon();
-    await delivered("queued", () =>
+    // Without the reason she makes one up.
+    const status = !holder
+      ? "queued"
+      : isCardElsewhere
+        ? "queued_behind_card_elsewhere"
+        : "queued_behind_card";
+    await delivered(status, () =>
       options.openAiRealtime!.sendFunctionOutput({
         voiceSessionId,
         providerSessionId,
         providerCallId: call.providerCallId,
-        output: { status: "queued" },
+        output: { status },
         restsOn: NOTHING,
       }),
     );
