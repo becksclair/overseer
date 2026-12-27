@@ -876,6 +876,7 @@ describe.each(["confirm_draft", "look_up"])("a call that sends nothing (%s)", (t
       expect(said).toContain(problem === "lost reply" ? "No reply" : "Rejected");
       expect(said).not.toContain("Do not retry");
       expect(said).not.toContain("correct the call");
+      expect(said).not.toContain("whether this attempt");
       expect(said).not.toContain("may or may not have been sent");
       expect(said).not.toContain("delivery is unclear");
     },
@@ -900,6 +901,7 @@ describe("a card", () => {
     expect(said).not.toContain("no answer");
     expect(said).toContain("If the error shows that nothing was sent");
     expect(said).toContain("correct the call");
+    expect(said).toContain("whether this attempt could have sent the message and why");
     expect(said).toContain("If delivery is unclear, permission covered one attempt only.");
     expect(said.indexOf("correct the call")).toBeLessThan(said.indexOf("Do not retry"));
     expect(said).toContain("Do not retry on your own.");

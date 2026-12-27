@@ -1585,7 +1585,7 @@ export class PortableMcpPool {
       ? ` It may or may not have been sent. The owner needs to know that before asking again. ${oneAttempt} ${anotherSend}`
       : "";
     const onError = sendsMessage
-      ? `${card.reviewed ? `${owner}. ` : ""}If the error shows that nothing was sent, you can correct the call and send with the same recipient and text. If delivery is unclear, permission covered one attempt only. ${noRetry} The owner needs to know it may have arrived before asking again. ${anotherSend}`
+      ? `${card.reviewed ? `${owner}. ` : ""}If the error shows that nothing was sent, you can correct the call and send with the same recipient and text. If delivery is unclear, permission covered one attempt only. ${noRetry} The owner needs to know it may have arrived before asking again. ${anotherSend} Even if a later send succeeds, say in your result whether this attempt could have sent the message and why.`
       : "";
     const maySend = card.reviewed
       ? ` ${owner} and it may or may not have been sent, which they do not know yet. A draft that still looks unsent does not settle it. ${oneAttempt} ${anotherSend}`
