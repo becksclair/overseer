@@ -2373,6 +2373,16 @@ export class BrainSubagentCoordinator {
         plugins: requestedPlugins,
         model,
         taskId,
+        spawn: {
+          taskName: input.task_name,
+          agentType,
+          plugins: requestedPlugins,
+          ...(readsOnly && { readsOnly }),
+          ...(look && { [LOOK_FIELD]: purchase }),
+          ...(handed.length > 0 && { files: handed.map(({ ref }) => ref) }),
+          ...(resolvedPreloadSkills.length > 0 && { preloadSkills: resolvedPreloadSkills }),
+          model: `${model.instanceId}/${model.model}`,
+        },
       });
       const namedFrom = this.#instructedBy(agentId, sessionId);
       this.#notifyChanged(sessionId);
@@ -2455,16 +2465,6 @@ export class BrainSubagentCoordinator {
       this.#live.set(agentId, live);
       releaseReservation();
 
-      this.#options.store.appendEvent(agentId, sessionId, "spawn", {
-        taskName: input.task_name,
-        agentType,
-        plugins: requestedPlugins,
-        ...(readsOnly && { readsOnly }),
-        ...(look && { [LOOK_FIELD]: purchase }),
-        ...(handed.length > 0 && { files: handed.map(({ ref }) => ref) }),
-        ...(resolvedPreloadSkills.length > 0 && { preloadSkills: resolvedPreloadSkills }),
-        model: `${model.instanceId}/${model.model}`,
-      });
       note("subagent.spawn", {
         session: sessionId,
         agentId,

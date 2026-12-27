@@ -389,29 +389,38 @@ export class BrainSubagentStore {
     loadedSkills?: readonly string[];
     /** The task that asked for it. */
     taskId?: string;
+    /**
+     * What it is started with, as its `spawn` event. It is recorded with the worker, so none is ever
+     * found without what it may do.
+     */
+    spawn?: Record<string, unknown>;
     now?: string;
   }): BrainSubagentRecord {
     const now = input.now ?? new Date().toISOString();
-    this.contribute(input, input.taskId);
-    this.#ready().run(
-      `INSERT INTO brain_subagents
-       (agent_id, voice_session_id, thread_generation, agent_type, task_name, plugins_json,
-        status, model_json, loaded_skills_json, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?)`,
-      [
-        input.agentId,
-        input.voiceSessionId,
-        input.threadGeneration,
-        input.agentType,
-        input.taskName,
-        JSON.stringify([...input.plugins]),
-        JSON.stringify(input.model),
-        JSON.stringify([...(input.loadedSkills ?? [])]),
-        now,
-        now,
-      ],
-    );
-    return this.get(input.agentId)!;
+    return inOneTransaction(this.#ready(), () => {
+      this.contribute(input, input.taskId);
+      this.#ready().run(
+        `INSERT INTO brain_subagents
+         (agent_id, voice_session_id, thread_generation, agent_type, task_name, plugins_json,
+          status, model_json, loaded_skills_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?)`,
+        [
+          input.agentId,
+          input.voiceSessionId,
+          input.threadGeneration,
+          input.agentType,
+          input.taskName,
+          JSON.stringify([...input.plugins]),
+          JSON.stringify(input.model),
+          JSON.stringify([...(input.loadedSkills ?? [])]),
+          now,
+          now,
+        ],
+      );
+      if (input.spawn)
+        this.appendEvent(input.agentId, input.voiceSessionId, "spawn", input.spawn, now);
+      return this.get(input.agentId)!;
+    });
   }
 
   /**

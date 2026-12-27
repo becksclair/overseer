@@ -1636,13 +1636,31 @@ test("a worker that only reads stays one for later instructions, also after a re
   );
   const ledgers: Ledger[] = [];
   const coordinators: BrainSubagentCoordinator[] = [];
+  // Holds a worker where its row is recorded and the rest of it is still being set up.
+  let held: (() => Promise<void>) | undefined;
+  const setUp = Promise.withResolvers<void>();
+  const cut: Promise<unknown>[] = [];
+  // A look at a purchase, as far as starting one goes.
+  const look = Object.assign(async () => true, {
+    taskId: "task-1",
+    mayOpen: () => [],
+    begin: () => () => {},
+    joins: () => {},
+  });
   const start = () => {
     const ledger = new Ledger(join(dir, "ledger.sqlite"));
+    // Answers with the tools it was given.
+    const brain = makeFakeBrainFactory(
+      (_id, _prompt, _turn, tools) => tools?.tools.map(({ name }) => name).join(" ") ?? "",
+    );
     const coordinator = new BrainSubagentCoordinator({
-      // Answers with the tools it was given.
-      brain: makeFakeBrainFactory(
-        (_id, _prompt, _turn, tools) => tools?.tools.map(({ name }) => name).join(" ") ?? "",
-      ),
+      brain: {
+        ...brain,
+        async createSubagent(...args) {
+          await held?.();
+          return brain.createSubagent(...args);
+        },
+      },
       store: ledger.subagents,
       stateStore: ledger.plugins,
       pool: new PortableMcpPool({
@@ -1653,6 +1671,8 @@ test("a worker that only reads stays one for later instructions, also after a re
       }),
       stateDirectory,
       pluginsRoots: [pluginsRoot],
+      // A look reports to the owner.
+      allowResults: () => true,
       resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
     });
     ledgers.push(ledger);
@@ -1661,7 +1681,7 @@ test("a worker that only reads stays one for later instructions, also after a re
       sessionId: "voice-1",
       threadGeneration: 1,
       isCurrent: () => true,
-      authorizePluginCall: async () => true,
+      authorizePluginCall: Object.assign(async () => true, { lookAfter: () => look }),
     });
     let calls = 0;
     const call = (name: string, args: Record<string, unknown>) =>
@@ -1686,18 +1706,46 @@ test("a worker that only reads stays one for later instructions, also after a re
     expect(reader.summary).not.toContain("ask_to_buy");
     expect(writer.summary).toContain("ask_to_buy");
 
+    // The restart cuts off two more: one that only reads, and a look at a purchase.
+    const bothHeld = Promise.withResolvers<void>();
+    let waiting = 0;
+    held = () => {
+      if (++waiting === 2) bothHeld.resolve();
+      return setUp.promise;
+    };
+    cut.push(spawn({ task_name: "Cut off", reads_only: true }));
+    cut.push(spawn({ task_name: "Cut off look", look_after_purchase: "approval-1" }));
+    // Either both get that far, or one of them says why it did not.
+    expect(await Promise.race([bothHeld.promise.then(() => "held"), ...cut])).toBe("held");
+    held = undefined;
+    const idOf = (name: string) =>
+      first.ledger.subagents.listForSession("voice-1").find(({ taskName }) => taskName === name)!
+        .agentId;
+    const [cutReader, cutLook] = [idOf("Cut off"), idOf("Cut off look")];
+
     const second = start();
     const listed = (await second.binding.invoke("list_agents", {}, { toolCallId: "list" })) as {
       data: { agents: { agentId: string; readsOnly?: boolean }[] };
     };
     const onlyReads = listed.data.agents.filter(({ readsOnly }) => readsOnly);
-    expect(onlyReads.map(({ agentId }) => agentId)).toEqual([reader.agentId]);
+    expect(onlyReads.map(({ agentId }) => agentId).toSorted()).toEqual(
+      [reader.agentId, cutReader].toSorted(),
+    );
     expect(
       await second.binding.invoke("read_agent", { target: reader.agentId }, { toolCallId: "read" }),
     ).toMatchObject({ data: { readsOnly: true } });
+    expect(
+      await second.binding.invoke(
+        "send_input",
+        { target: cutLook, message: "And the next one" },
+        { toolCallId: "look-again" },
+      ),
+    ).toMatchObject({ kind: "denied", reason: expect.stringContaining("looked at what became") });
+
     for (const [worker, readsOnly] of [
       [reader, true],
       [writer, undefined],
+      [{ agentId: cutReader }, true],
     ] as const) {
       const { data } = await second.call("send_input", {
         target: worker.agentId,
@@ -1707,6 +1755,8 @@ test("a worker that only reads stays one for later instructions, also after a re
       expect(data.summary.includes("ask_to_buy")).toBe(!readsOnly);
     }
   } finally {
+    setUp.resolve();
+    await Promise.allSettled(cut);
     for (const coordinator of coordinators) await coordinator.close();
     for (const ledger of ledgers) ledger.close();
     rmSync(dir, { recursive: true, force: true });
