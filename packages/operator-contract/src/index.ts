@@ -197,6 +197,12 @@ export type OperatorEvent =
       message: string;
       /** For a reason that passes: how long the provider asked to be left alone. */
       tryAgainInSeconds?: number;
+      /** When the reason is over, in milliseconds since 1970, if the provider named a time. */
+      until?: number;
+      /** Why the model that was to answer in its place did not either. */
+      also?: { message: string; until?: number };
+      /** Another attempt right now would only end in the same way. */
+      isFinal?: true;
       verbatim?: unknown;
       lastPromptId?: string;
       /** The prompts it closed never reached the model, so work that goes on does not cover them. */

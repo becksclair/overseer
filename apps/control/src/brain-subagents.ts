@@ -25,6 +25,7 @@ import type {
   BrainSubagentTranscriptTurn,
   BrainSubagentType,
 } from "./brain-subagent-store.ts";
+import { spokenFailureReason } from "./brain-failure.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
@@ -358,6 +359,8 @@ export type BrainSubagentCoordinatorOptions = {
   unavailable?: ModelAvailability;
   /** The speed the owner's own chats on a model ask for now. */
   brainSpeed?: (model: string) => BrainSpeed | undefined;
+  /** The owner's zone, for when a used-up plan can be used again. */
+  timeZone?: () => string | undefined;
   /** The folder that holds the owner's notes, so that a general worker knows where to look. */
   notesFolder?: string;
 };
@@ -2025,6 +2028,7 @@ export class BrainSubagentCoordinator {
             if (!running) return spawn();
             const allowed = authorize?.lookAfter?.(purchase, input.plugins ?? []);
             if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
+            allowed.joins();
             const joined = await this.#alsoCheck(
               running,
               input,
@@ -3029,7 +3033,11 @@ export class BrainSubagentCoordinator {
             if (live.look?.also.isOver) return LOOK_FILED.reason;
             const { [HAND_OVER_FIELD]: approvalId, ...result } = report;
             const hands = approvalId
-              ? live.currentAuthorize?.handOver?.({ approvalId, from: live.agentId })
+              ? live.currentAuthorize?.handOver?.({
+                  approvalId,
+                  from: live.agentId,
+                  isClear: result.outcome === "answered",
+                })
               : undefined;
             if (typeof hands === "string") return hands;
             // The instruction may repeat what its task had read.
@@ -3052,11 +3060,18 @@ export class BrainSubagentCoordinator {
       let iterator: AsyncIterator<import("@overseer/operator-contract").OperatorEvent> | undefined;
       let settled = false;
       let isRunSettled = false;
+      const settleRun = () => {
+        if (runId !== undefined) this.#settleRun(live, runId);
+        authorize?.turnEnded?.({
+          worker: live.agentId,
+          isClear: runId !== undefined && this.results.isAnswered(runId),
+        });
+      };
       // One step, so that nobody finds the worker at its end without how its job ended.
       const end = (...how: EndOfTurn) => {
         this.#options.store.database.transaction(() => {
           this.#options.store.updateStatus(live.agentId, ...how);
-          if (runId !== undefined) this.#settleRun(live, runId);
+          settleRun();
         })();
         isRunSettled = true;
       };
@@ -3129,7 +3144,9 @@ export class BrainSubagentCoordinator {
             return;
           } else if (event.kind === "failed") {
             settled = true;
-            const msg = sanitizeText(event.message || "Subagent run failed.");
+            const msg = sanitizeText(
+              spokenFailureReason(event, { timeZone: this.#options.timeZone?.() }),
+            );
             end("failed", { lastError: msg });
             this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "failed", {
               error: msg,
@@ -3172,7 +3189,7 @@ export class BrainSubagentCoordinator {
         live.pluginRuntime?.resetTurn();
         await iterator?.return?.(undefined).catch(() => undefined);
         // A second time would take the end of this turn for a result that was filed before it.
-        if (runId !== undefined && !isRunSettled) this.#settleRun(live, runId);
+        if (!isRunSettled) settleRun();
         if (live.activeRun === run) live.activeRun = undefined;
         if (live.activeAbort === abort) live.activeAbort = undefined;
         // It cannot be resumed, so it gives up its place. Its row and its finding stay as they are.

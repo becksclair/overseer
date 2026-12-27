@@ -7,7 +7,12 @@
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { z } from "zod";
 import { aboutCall } from "./action-review.ts";
-import { BOUGHT_BEFORE, COMPARE_FIRST, NOT_YOUR_CLICK, ONE_CLICK } from "./plugin-approvals.ts";
+import {
+  APPROVED_BEFORE,
+  BOUGHT_BEFORE,
+  COMPARE_FIRST,
+  NOT_YOUR_CLICK,
+} from "./plugin-approvals.ts";
 import type { OwnerAnswer, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import { HAND_OVER_FIELD, LOOK_FIELD } from "./purchase-order.ts";
 import { decodeHtmlEntities } from "./public-web-verify.ts";
@@ -172,7 +177,7 @@ function lookLaterRule(approvalId: string | undefined, worker: string | undefine
   const how = worker
     ? `The main Brain can have a worker look again later, with ${id} in spawn_agent, so put that in your report if the outcome is still open.`
     : `If the outcome is still open, you can have a plugin worker look again later, with ${id} in spawn_agent. The owner does not have to ask for it.`;
-  return ` ${how} That worker only reads. It decides when and how often it looks, goes on after this request or call has ended, and what it reports reaches the owner. It ends if Overseer restarts or somebody stops it, and the owner is told so. Once it begins, no approval of this request holds any more: any other purchase whose click is still to be made then needs a new card. From then on only the approval that the owner gave last holds, for one click. It can open an address again only if nothing had named it before, it was opened after the payment, nothing but reading followed and this was the only purchase approved in this request. A script in the page or scrolling counts as more than reading. So open the list of orders once more by its address after those.`;
+  return ` ${how} That worker only reads. It decides when and how often it looks, goes on after this request or call has ended, and what it reports reaches the owner. It ends if Overseer restarts or somebody stops it, and the owner is told so. Once it begins, no approval of this request holds any more: any other purchase whose click is still to be made then needs a new card. From then on only the approval that the owner gave last holds, for one click. It can open an address again only if nothing had named it before, it was opened after the payment, nothing but reading followed and this was the only purchase approved in this request. A script in the page counts as more than reading, and so does scrolling with any tool but browser_scroll. So open the list of orders once more by its address after those.`;
 }
 
 /** How to give the click to the job that is to make it. */
@@ -239,6 +244,9 @@ export async function askToBuy(
     ...(changed && { "Since the last question": changed }),
   };
   const details = aboutCall(Object.keys(order), lines);
+  // As the card has it, without what could be a sign-in code.
+  const onCard = (name: "Shop" | "Items") =>
+    details?.details.find(({ label }) => label === name)?.value ?? lines[name];
   let answer: OwnerAnswer | undefined;
   let reason = "No approval card can be shown for it.";
   const isApproved = await authorize?.({
@@ -253,8 +261,8 @@ export async function askToBuy(
     arguments: { ...order, items: inOneOrder(items) },
     isOwnTool: true,
     purchase: {
-      // As the card has it, without what could be a sign-in code.
-      shop: details?.details.find(({ label }) => label === "Shop")?.value ?? shop,
+      shop: onCard("Shop"),
+      items: onCard("Items").replaceAll("\n", ", "),
       price,
       isChanged: changed !== undefined,
       ...(worker && { worker }),
@@ -278,7 +286,7 @@ export async function askToBuy(
   if (reason.startsWith(COMPARE_FIRST))
     return { kind: "denied", reason: `${reason} Do not make that click before that.` };
   // In these an order may already be on its way.
-  if (reason.startsWith(ONE_CLICK)) return { kind: "denied", reason: `${reason} ${UNSURE}` };
+  if (reason.startsWith(APPROVED_BEFORE)) return { kind: "denied", reason: `${reason} ${UNSURE}` };
   if (reason.startsWith(NOT_YOUR_CLICK)) return { kind: "denied", reason: `${reason} ${LEAVE_IT}` };
   if (reason.includes(BOUGHT_BEFORE))
     return {

@@ -166,7 +166,7 @@ export function bindStandingTools(store: StandingInstructionStore, changed: () =
       return { kind: "denied", reason: "Invalid standing instruction arguments" };
     if (name === "list_standing_instructions") {
       reviewed = store.list();
-      return { instructions: reviewed, privateContext: true };
+      return { instructions: reviewed };
     }
     const change = standingInstructionChangeSchema.parse({
       action: name.split("_")[0],
@@ -174,7 +174,7 @@ export function bindStandingTools(store: StandingInstructionStore, changed: () =
     });
     const result = store.change(change, "assistant", reviewed);
     if (result.alreadySaved || (change.action === "add" && result.conflict === "duplicate"))
-      return { alreadySaved: true, privateContext: true };
+      return { alreadySaved: true };
     if (result.conflict === "duplicate")
       return { kind: "denied", reason: "That instruction already exists." };
     if (result.conflict === "stale")
@@ -193,7 +193,6 @@ export function bindStandingTools(store: StandingInstructionStore, changed: () =
     return {
       action: change.action,
       saved: true,
-      privateContext: true,
       confirmation:
         change.action === "delete"
           ? "Briefly confirm which standing rule was removed."

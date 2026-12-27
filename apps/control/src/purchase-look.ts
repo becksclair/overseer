@@ -19,6 +19,7 @@ export type RequestCall = {
   state: "approved" | "declined" | AllowedCallOutcome;
   /** It asked about a purchase and did nothing itself. */
   purchase?: object;
+  /** It only read, or scrolled. */
   isRead?: boolean;
   opens?: Opening;
   args?: unknown;
@@ -37,12 +38,26 @@ const NAVIGATION: Record<string, readonly string[]> = {
   new_page: ["url", "background", "isolatedContext", "timeout"],
 };
 
+/** The arguments of the one tool that is known to do no more than scroll a page. */
+const SCROLLS: Record<string, readonly string[]> = {
+  browser_scroll: ["tab_id", "target", "appshot_id", "delta_x", "delta_y", "x", "y"],
+};
+
+const takesOnly = (
+  tools: Record<string, readonly string[]>,
+  tool: string,
+  args: Record<string, unknown>,
+) => Object.hasOwn(tools, tool) && Object.keys(args).every((name) => tools[tool]!.includes(name));
+
+/** Whether a call only scrolls, which pays for nothing, although it is not marked as reading. */
+export const onlyScrolls = (tool: string, args: Record<string, unknown>) =>
+  takesOnly(SCROLLS, tool, args);
+
 /** The address that a call opens, if that is all it does. */
 export function openingOf(tool: string, args: Record<string, unknown>): Opening | undefined {
-  const known = Object.hasOwn(NAVIGATION, tool) ? NAVIGATION[tool]! : [];
   const { url, type = "url" } = args;
   // Any other type goes back, forward or to the same page again.
-  if (type !== "url" || Object.keys(args).some((name) => !known.includes(name))) return;
+  if (type !== "url" || !takesOnly(NAVIGATION, tool, args)) return;
   if (typeof url !== "string" || !/^https?:$/u.test(URL.parse(url)?.protocol ?? "")) return;
   return { address: url, arguments: args };
 }

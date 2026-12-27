@@ -441,6 +441,7 @@ async function owner(
     state,
     handOver,
     card,
+    waiting,
     answer,
     bind,
     as: (from: From) => (tools = bind(from)),
@@ -1888,6 +1889,98 @@ test("the owner sees the name and effect of approval in Spanish", async () => {
   at.state.script = sends(ILSE);
   const card = await at.refusedOnCard(asked("Mamá"));
   expect(card.reason).toContain('Al enviar, se recordará esta dirección para "Mamá".');
+});
+
+describe("the card of a message, after a purchase that may have gone through", () => {
+  const ORDER = {
+    shop: "Paper & Twine",
+    items: [{ name: "Blue notebook, A5", quantity: 2 }],
+    total: 23.4,
+    currency: "EUR",
+  };
+  const PAY = `await tools.chat.tag_event({ id: "pay" });`;
+  /** What the card of the message says, and nothing of the purchase. */
+  const CARD = {
+    English: 'Nothing shows that this is "Mum". Sending saves this address for "Mum".',
+    Spanish:
+      'No se ha podido confirmar que sea "Mum". Al enviar, se recordará esta dirección para "Mum".',
+  };
+  const PLAIN = {
+    English: "Review this message before sending.",
+    Spanish: "Revisa el mensaje antes de enviarlo.",
+  };
+  type Language = keyof typeof CARD;
+
+  /** One worker buys. Another then writes and pays, and the owner allows only the message. */
+  async function buysThenWrites(
+    language: Language,
+    { to = "Mum", showsReasons = true, isLookedAfter = false } = {},
+  ) {
+    const at = await owner(`Tell ${to} that Tuesday works.`, "desktop", showsReasons);
+    at.ledger.plugins.setPermissionTier("chat", "full_access");
+    if (language === "Spanish")
+      at.ledger.database.run(
+        "UPDATE session_persona_snapshots SET snapshot_json=json_set(snapshot_json,'$.language','es-ES')",
+      );
+    at.as({});
+    let said = "";
+    at.state.first = async (tools) => {
+      const call = (name: string, args: object) =>
+        tools.invoke(name, args, { toolCallId: crypto.randomUUID() });
+      said = JSON.stringify(await call(PURCHASE_CARD_TOOL, ORDER));
+      if (isLookedAfter)
+        await call("report_result", {
+          outcome: "answered",
+          decision: "Listed",
+          reference: "The list of orders",
+        });
+    };
+    at.state.script = PAY;
+    const buying = at.handOver();
+    at.answer((await at.cardOf(buying)).approvalId, "approve");
+    await buying;
+    at.state.first = undefined;
+    if (isLookedAfter) {
+      at.state.script = "return 1;";
+      await at.goes(undefined, "spawn_agent", {
+        look_after_purchase: /daemon:plugin:[\w-]+/u.exec(said)![0],
+      });
+    }
+
+    at.state.script = `${looksUp("Ilse")} ${sends(ILSE)} ${PAY}`;
+    let isDone = false;
+    const writing = at.handOver(asked(to)).finally(() => (isDone = true));
+    const { approvalId, reason } = await at.cardOf(writing);
+    at.answer(approvalId, "approve");
+    const later: string[] = [];
+    for (;;) {
+      const next = await until(() => at.waiting() ?? isDone, "a card or the end of the job");
+      if (next === true) break;
+      later.push(next.reason);
+      at.answer(next.approvalId, "deny");
+    }
+    expect(at.chat.sent).toHaveLength(1);
+    return { reason: reason as string, later, orders: at.chat.calendar.length };
+  }
+
+  describe.each(["English", "Spanish"] as const)("in %s", (language) => {
+    test.each([
+      ["on a device that shows reasons", { showsReasons: true }, "could pay for it again"],
+      ["on a device that shows none", { showsReasons: false }, "could pay for it again"],
+      ["after a look has begun", { isLookedAfter: true }, "could pay for it again"],
+    ])("allows that message and no payment, %s", async (_, more, payment) => {
+      for (const [to, says] of [
+        ["Mum", CARD],
+        ["Ilse", PLAIN],
+      ] as const) {
+        const { reason, later, orders } = await buysThenWrites(language, { to, ...more });
+        expect(reason).toBe(says[language]);
+        // The payment has a card of its own, which the owner declines.
+        expect(later).toEqual([expect.stringContaining(payment)]);
+        expect(orders).toBe(1);
+      }
+    });
+  });
 });
 
 test("speech already in progress when the verdict arrives is included before sending", async () => {

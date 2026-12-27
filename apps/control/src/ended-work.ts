@@ -14,20 +14,21 @@ export const STOPPED_BY_ITSELF =
  * quote whatever a driver was sent, and those who read a recap get no sources for it.
  */
 const OWN_REASONS = new Set<string | null>([STOPPED_BY_ITSELF]);
-/** Those of them that can have how long to wait after them. */
-const PASSING_REASONS = new Set<string>();
+/** The sentences that these and the reasons with how long to wait are made of. */
+const OWN_SENTENCES = new Set<string>();
 for (const { brainFailures, passingFailures, sourceWithdrawn } of Object.values(
   CONTROL_PROMPTS_BY_LOCALE,
 )) {
   for (const reason of [sourceWithdrawn, ...Object.values(brainFailures)]) OWN_REASONS.add(reason);
-  for (const reason of Object.values(passingFailures)) PASSING_REASONS.add(reason);
+  for (const reason of [...Object.values(brainFailures), ...Object.values(passingFailures)])
+    for (const sentence of reason.split(". ")) OWN_SENTENCES.add(sentence);
 }
 
 /** As much of a recorded reason as is a text of Overseer's own. How long to wait is left out. */
 function ownReason(reason: string | null) {
   if (OWN_REASONS.has(reason)) return reason;
-  const first = reason?.split(". ", 1)[0];
-  return first !== undefined && PASSING_REASONS.has(first) ? first : undefined;
+  const own = reason?.split(". ").filter((sentence) => OWN_SENTENCES.has(sentence));
+  return own?.length ? own.join(". ") : undefined;
 }
 
 type EndType = "TaskCompleted" | "TaskFailed" | "TaskCancelled" | "stopped";

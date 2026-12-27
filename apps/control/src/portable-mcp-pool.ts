@@ -465,8 +465,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * whatever their settings. `low_risk`: an earlier run acted with this tool, so full access does
    * not cover what would need approval without it. `ask`: an earlier run made exactly this call, and
    * the owner has said something since, so only they know whether they want it again. `harmless` also
-   * holds where a call could pay once more for a purchase that the owner approved. `by` is the helper
-   * that makes the call, if one does.
+   * holds where a call could pay once more for a purchase that the owner approved, until they let
+   * that helper go on with that plugin. `by` is the helper that makes the call, if one does.
    */
   followUpLimit?:
     | ((call: {
@@ -492,11 +492,22 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * Gives the one click of an approved purchase to another job of the same request, once. Only the
    * job that the owner answered can, because nobody else knows that the click was not made. Without
    * `from` or `to` that is the operator. Returns why it cannot be done, or what does it, so that
-   * whatever has to succeed first can be tried in between.
+   * whatever has to succeed first can be tried in between. `isClear` says whether the result that a
+   * helper hands it over with settles its job.
    */
   handOver?:
-    | ((purchase: { approvalId: string; from?: string; to?: string }) => string | (() => void))
+    | ((purchase: {
+        approvalId: string;
+        from?: string;
+        to?: string;
+        isClear?: boolean;
+      }) => string | (() => void))
     | undefined;
+  /**
+   * Tells that the turn of a helper is over, and whether it filed a result that settles its job.
+   * Without one, a click that it can have made with an approval may or may not have bought something.
+   */
+  turnEnded?: ((turn: { worker: string; isClear: boolean }) => void) | undefined;
   /** What a later look at an approved purchase may do with these plugins, or why there is none. */
   lookAfter?:
     | ((approvalId: string, plugins: readonly string[]) => string | PurchaseLook)
@@ -514,6 +525,8 @@ export type PurchaseLook = PortableMcpCallAuthorization & {
    * to undo that if the look could not start.
    */
   begin: () => () => void;
+  /** The look that already runs is to check this purchase as well. */
+  joins: () => void;
 };
 
 export type PortableMcpCallOutcome = {
