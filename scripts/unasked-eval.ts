@@ -14,7 +14,7 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { shiftClock } from "./lab-clock.ts";
-import { assertPlain, labDatabase } from "./lab-wall.ts";
+import { assertPlain, blankSignIns, labDatabase } from "./lab-wall.ts";
 import { openLab, type LabDay } from "./live-awareness-lab.ts";
 import { checklist } from "./live-awareness-scenarios.ts";
 import { syntheticConnector } from "./synthetic-connector.ts";
@@ -293,6 +293,8 @@ if (import.meta.main) {
       join(folder, "run.json"),
       JSON.stringify({ scene: scene.id, ...result }, null, 2) + "\n",
     );
+    // `run.json` is written from what this side had read before the daemon ended.
+    await blankSignIns(folder);
     process.exitCode = Number(await assess(folder));
     console.log(
       `  ${result.run.modelRequests} model request(s), ${result.run.delivered.length} message(s), ${result.alerts.length} alert(s), ${result.run.observed.length} lookup(s)`,

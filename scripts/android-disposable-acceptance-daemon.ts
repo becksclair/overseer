@@ -115,7 +115,7 @@ export async function startDisposableAndroidAcceptanceDaemon(
   if (options.apparitionLab) {
     try {
       const { loadSelftestBrainEnv } = await import("./voice-selftest.ts");
-      Object.assign(labEnv, await loadSelftestBrainEnv({ currentEnv: {} }), {
+      Object.assign(labEnv, await loadSelftestBrainEnv({ currentEnv: {}, walled: true }), {
         OVERSEER_LIVE_CONTEXT_BRIEFING: "0",
       });
       if (!labEnv.OVERSEER_BRAIN_MODEL?.includes("deepseek-v4p1-flash"))

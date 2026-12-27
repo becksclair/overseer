@@ -181,6 +181,7 @@ async function played(how: Played) {
     drafts: () => [...made],
     toolCalls: () => [],
     modelsUsed: () => [],
+    brain: () => ({ models: [] }),
     refusedWhatsApp: () => 0,
     foreignEdits: async () => [],
     computerIdle: () => undefined,

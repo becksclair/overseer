@@ -57,6 +57,7 @@ import type { Turn } from "./voice-takes.ts";
 import type { SyntheticConnector } from "./synthetic-connector.ts";
 import { syntheticWhatsApp, type SendFault, type SyntheticChat } from "./synthetic-whatsapp.ts";
 import {
+  brainRecord,
   loadSelftestBrainEnv,
   readDiagnostics,
   selftestEnvironment,
@@ -780,7 +781,7 @@ export async function openLab(options: {
       closers.push(connector.stop);
       await connector.setup(home);
     }
-    const credentials = await loadSelftestBrainEnv();
+    const credentials = await loadSelftestBrainEnv({ walled: true });
     const apiKey = projectOpenAiKey();
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
     const environment = daemonEnvironment(process.env, credentials, apiKey);
@@ -1388,6 +1389,11 @@ export async function openLab(options: {
         return { shared: after(screensShown), read: after(screenReads) };
       },
       modelsUsed,
+      /** Which models answered for her since a moment, their tokens, and why any answer failed. */
+      brain(since: number) {
+        using ledger = labDatabase(database);
+        return brainRecord(ledger, since);
+      },
       /** The tools her own runs called in a session, in order. */
       toolCalls(sessionId: string) {
         using ledger = labDatabase(database);

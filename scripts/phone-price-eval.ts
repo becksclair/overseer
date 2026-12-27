@@ -826,8 +826,13 @@ export function rehearsalBooking(path: () => string, read?: BookingReader): Book
 async function bookingReader(
   onUsage: ReturnType<typeof meterCalls>["observe"],
 ): Promise<BookingReader> {
+  // Named before anything is loaded, so that the keys are those of the model that reads.
+  const currentEnv = { ...process.env, OVERSEER_BRAIN_MODEL: FIREWORKS_BRAIN_MODEL };
   const brain = brainFromEnvironment(
-    { ...(await loadSelftestBrainEnv()), OVERSEER_BRAIN_MODEL: FIREWORKS_BRAIN_MODEL },
+    {
+      ...(await loadSelftestBrainEnv({ currentEnv })),
+      OVERSEER_BRAIN_MODEL: FIREWORKS_BRAIN_MODEL,
+    },
     new Ledger(":memory:").brainTranscripts.transcripts,
     undefined,
     undefined,

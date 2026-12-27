@@ -16,7 +16,7 @@ import { parseArgs } from "node:util";
 import { OWNER_FULL_NAME } from "../packages/personas/src/index.ts";
 import { type ActionApproval, PURCHASE_CARD_TOOL } from "../packages/protocol/src/index.ts";
 import { spendDesk } from "./lab-spend-gate.ts";
-import { assertPlain } from "./lab-wall.ts";
+import { assertPlain, blankSignIns } from "./lab-wall.ts";
 import type { AwarenessCheck } from "./live-awareness-checks.ts";
 import { openLab, type LabDay } from "./live-awareness-lab.ts";
 import { projectOpenAiKey } from "./project-env.ts";
@@ -680,6 +680,8 @@ if (import.meta.main) {
         } catch (error) {
           console.error("  What she wrote was not read:", error);
         }
+        // `run.json` is written from what this side had read before the daemon ended.
+        await blankSignIns(folder);
         passed = (await assess(folder)) && passed;
       }
     console.log(`\nModel calls: $${meter.usd.toFixed(3)}`);
