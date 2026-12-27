@@ -136,6 +136,12 @@ export const HEARD_TOO = "This was said on the call too.";
 /** For what the owner typed in the chat and the thread there passed on. */
 export const TYPED_TOO =
   "The owner typed this in the chat while you were at work, and it is passed on to you word for word. The thread of the chat answers there what in it is not about this work.";
+/** The prompt of such words from another device, which then come beside it. */
+export const TYPED_ELSEWHERE =
+  "The owner has typed something for this work on another device. It comes with this message, unless it was taken back in the meantime.";
+/** For what the owner typed about a request before its work began. */
+export const TYPED_BEFORE =
+  "After the request above and before you began, the owner typed this in the chat, and it is passed on to you word for word. It is the newer word on this work. The thread of the chat answers there what in it is not about this work.";
 /** Goes with words in which the judge of a turn heard something that should stay. */
 export const HEARD_LASTING =
   "A check of these words heard a wish for the future in them, or a correction of something that is kept for the owner. For it, no standing rule and no reminder has been saved, changed or removed yet. Only the tools for these do that, and nothing in a reply does. The check can be wrong.";
