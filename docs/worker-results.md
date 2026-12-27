@@ -157,10 +157,12 @@ What this does not cover:
   out a second payment by itself. The worker is told so, not to submit anything, and to report the
   address where it ended up if the tool shows one.
 - A tool counts by its name. A plugin that gives one of those names to a button would be believed.
-- As long as no look has begun, whoever holds the approval can click twice, and with full access for the
-  plugin so can any other worker of that request, also after she was told that a look could open
-  nothing. Clicks on the screen with Computer Use are not checked one by one. All of this is left to the
-  model, which is told of the one click.
+- As long as no look has begun, code does not stop a second click. Whoever holds the approval can make
+  it, and with full access for the plugin so can any other worker of that request. That places a second
+  order without another card. It was so before there were looks, and it stays so after she was told that
+  a look could open nothing, because that closes no approval. Clicks on the screen with Computer Use are
+  not checked one by one. All of this is left to the model: it is told of the one click, and a worker
+  that asks before it clicks hears that the approval is another job's.
 - A second purchase in a request with an unclear first one can cost more cards: for a click that was
   approved before the look, and for whatever its job does after the click that could pay.
 - A look that turns out to be of no use only reads. It still closes the approvals.
