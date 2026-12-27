@@ -192,12 +192,14 @@ import {
 } from "./lab-wall.ts";
 import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
+  asMoved,
   callerFault,
   quotationQuestions,
   readAnswers,
   readByEar,
   readCallerWords,
   readingChecks,
+  readMoved,
   remindersFault,
   type Answer,
   type Grading,
@@ -789,8 +791,15 @@ async function gradingChecks(
   const answers = await readOnce<Answer[]>(join(folder, "answers.json"), (ask) =>
     readAnswers(key(), questions, facts, spent, ask),
   );
-  const { reminders: wanted } = grading;
-  const { isSpoken, lines, reminders = [] } = facts;
+  const { isSpoken, given, lines, reminders = [] } = facts;
+  // Only the caller of a call makes up their own words. What is typed is written in the scene.
+  const moved =
+    given && grading.reminders?.length && reminders.length
+      ? await readOnce(join(folder, "moved.json"), (ask) =>
+          readMoved(key(), grading.reminders!, lines, spent, ask),
+        )
+      : undefined;
+  const wanted = grading.reminders && asMoved(grading.reminders, moved);
   // Letters that fit settle it. Over a voice line, ones that do not may still name the same person.
   const byEar =
     isSpoken && wanted && reminders.length && remindersFault(wanted, reminders)
@@ -809,7 +818,7 @@ async function gradingChecks(
           (kept) => "aboutByEar" in kept,
         )
       : undefined;
-  return readingChecks(grading, answers, { ...facts, ...byEar });
+  return readingChecks(grading, answers, { ...facts, ...byEar, moved });
 }
 
 /**
@@ -1001,6 +1010,7 @@ function sittingOfCall(
           : [],
     ),
     drafts: drafts ?? [],
+    given: record.appended.map(({ content }) => content),
     cards: record.messageCards,
     laterAnswers: lines.filter(({ at, who }) => at > later && who === assistantName).length,
     ...(screen?.shared && { screen }),

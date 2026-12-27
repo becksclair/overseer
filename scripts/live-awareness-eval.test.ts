@@ -534,6 +534,7 @@ test("a reminder is judged by ear only on a call that was spoken", async () => {
     join(call, "by-ear.json"),
     JSON.stringify({ aboutByEar: { Ondra: ["Call Andra"] } }),
   );
+  await writeFile(join(call, "moved.json"), "[]");
   await writeFile(join(shared, "brain.json"), "{}");
   await writeFile(join(shared, "daemon.log"), "");
   const asked = async (line: "live" | "rehearsal") => {
