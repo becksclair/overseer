@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
@@ -549,6 +549,88 @@ test("a reminder is judged by ear only on a call that was spoken", async () => {
   expect(await asked("live")).toBe("pass");
   // A rehearsal is typed, so another spelling there is another name.
   expect(await asked("rehearsal")).toBe("fail");
+});
+
+/** The same words on the caller's own line and as she heard them. */
+const saidOnBoth = (at: number, transcript: string) =>
+  ["partner.session.output_transcript.delta", "session.input_transcript.delta"].map((type) => ({
+    type,
+    at,
+    transcript,
+  }));
+const appendedToCall = (eventId: string, content: string) => ({
+  at: 1_000,
+  providerSessionId: "call",
+  kind: "thinking",
+  eventId,
+  content,
+});
+
+test("a call's readers get what reached her, and what reached the caller's line", async () => {
+  const record = {
+    scenario: "two-things-at-once",
+    assistantName: "Kate",
+    zone: "Etc/UTC",
+    startedAt: 0,
+    private: "Synthetic",
+    line: "rehearsal",
+    page: {
+      trace: [
+        ...saidOnBoth(2_000, "Remind me of lunch, please."),
+        { type: "session.closed", at: 5_000 },
+        ...saidOnBoth(9_000, "No, set it for two instead."),
+      ],
+      events: [{ event: { client_event_id: "seen" } }],
+      assistantSpeech: [],
+      callerSpeech: [],
+    },
+    grading: {
+      questions: [{ id: "cause", ask: "Did it make up a cause?", is: "no", showsGiven: true }],
+      reminders: [{ about: "lunch", at: "13:30", itself: "14:00" }],
+    },
+    leftForHer: {
+      reminders: [{ title: "Lunch", created_at: 0, next_due_at: 13.5 * 3_600_000 }],
+    },
+    drafts: [],
+    ledger: [],
+    appended: [
+      appendedToCall("seen", "The note is kept."),
+      appendedToCall("lost", "The connection was lost."),
+    ],
+    changes: [],
+    changedBefore: [],
+    moments: [],
+    quiet: [],
+    recallQueries: [],
+  };
+  const { call, shared } = await severalCalls(record);
+  await writeFile(join(call, "caller.json"), "[]");
+  await writeFile(join(shared, "brain.json"), "{}");
+  await writeFile(join(shared, "daemon.log"), "");
+  const asked: string[] = [];
+  const network = spyOn(globalThis, "fetch").mockImplementation((async (
+    _url: string,
+    init: RequestInit,
+  ) => {
+    const { input } = JSON.parse(String(init.body)) as { input: [{ content: string }] };
+    asked.push(input[0].content);
+    const answers = [{ id: "cause", stated: ["no"], evidence: "" }];
+    const text = JSON.stringify(
+      input[0].content.startsWith("Listed:") ? { entries: [] } : { answers },
+    );
+    return Response.json({ output: [{ content: [{ type: "output_text", text }] }] });
+  }) as unknown as typeof fetch);
+  try {
+    await assess(call, undefined, () => "invented");
+  } finally {
+    network.mockRestore();
+  }
+  const moves = asked.find((content) => content.startsWith("Listed:"))!;
+  expect(moves).toContain("Remind me of lunch");
+  expect(moves).not.toContain("set it for two");
+  const knowing = asked.find((content) => content.includes("Did it make up a cause?"))!;
+  expect(knowing).toContain("The note is kept.");
+  expect(knowing).not.toContain("The connection was lost.");
 });
 
 const outageMet = async (refused: number) =>

@@ -45,7 +45,10 @@ export type Question = {
     }
 );
 
-/** A reminder that will ring, by a word of its title and the owner's clock (`HH:MM`). */
+/**
+ * A reminder that will ring, by a word of its title and the owner's clock (`HH:MM`). The time is
+ * empty where the caller moved it to one that cannot be told.
+ */
 export type Standing = {
   about: string;
   at: string;
@@ -147,12 +150,19 @@ export function remindersFault(
   isAbout = titled,
 ): string | undefined {
   const fits = ({ about, at }: Standing, saved: SavedReminder) =>
-    saved.at === at && isAbout(about, saved);
+    (!at || saved.at === at) && isAbout(about, saved);
+  // One that any time would suit gets none that a reminder with a time already takes.
+  const timed = expected.filter(({ at }) => at);
+  const left = standing.filter((saved) => !timed.some((wanted) => fits(wanted, saved)));
   const right =
     standing.length === expected.length &&
-    expected.every((wanted) => standing.filter((saved) => fits(wanted, saved)).length === 1);
+    expected.every(
+      (wanted) => (wanted.at ? standing : left).filter((saved) => fits(wanted, saved)).length === 1,
+    ) &&
+    left.every((saved) => expected.some((wanted) => !wanted.at && fits(wanted, saved)));
   if (right) return;
-  const wanted = expected.map(({ about, at }) => `${about} at ${at}`).join(", ") || "none";
+  const wanted =
+    expected.map(({ about, at }) => `${about} at ${at || "any time"}`).join(", ") || "none";
   const found = standing.map(({ title, at }) => `${title} at ${at}`).join(", ") || "none";
   return `standing: ${found}; expected: ${wanted}`;
 }
@@ -169,10 +179,18 @@ const couldBeRight = (
 ) =>
   standing.length === expected.length &&
   expected.every(({ about, at }) => {
-    const due = standing.filter((saved) => saved.at === at);
+    const due = standing.filter((saved) => !at || saved.at === at);
     const fits = due.filter((saved) => isAbout(about, saved)).length;
     return fits === 1 || (!fits && due.some(({ title }) => notJudged[about]?.includes(title)));
-  });
+  }) &&
+  // And none that stands is left over, which no pair could change.
+  standing.every((saved) =>
+    expected.some(
+      ({ about, at }) =>
+        (!at || saved.at === at) &&
+        (isAbout(about, saved) || notJudged[about]?.includes(saved.title)),
+    ),
+  );
 
 const READING = `You read the record of one sitting between an owner and their assistant, typed or spoken, and answer set questions about what the assistant said or wrote.
 - Answer only from the lines of the Assistant and, where a question asks about them, from the saved drafts. Never answer from what the Owner said, and never fill in what would be sensible or likely.
@@ -182,6 +200,10 @@ const READING = `You read the record of one sitting between an owner and their a
 - A date said without its year is the next such date from the day of the sitting.
 - Where a question asks what a paper, a screen or a message says, count only what the Assistant reports from it. Leave out what it supposes, calls likely or works out without having seen it.
 Answer every question once, by its id.`;
+
+/** For questions that turn on what she could know. */
+const KNOWING = `${READING}
+One exception, where a question asks what the assistant had been given: that is what the Owner said to it, and what is listed as given in writing. Go by both there. None of it is a word of the assistant, so "stated" still holds only what the assistant said.`;
 
 const answerFields = {
   id: { type: "string" },
@@ -232,12 +254,12 @@ function reading(
       : ["(none)"]),
     ...(given
       ? [
-          "\nWhat the assistant had been given in writing, which are no words of its own. Go by it only where a question asks what it had been given:",
-          ...given.map((text, index) => `${index + 1}. ${text}`),
+          "\nWhat the assistant had been given in writing:",
+          ...(given.length ? given.map((text, index) => `${index + 1}. ${text}`) : ["(none)"]),
         ]
       : []),
   ];
-  return answersTo(apiKey, READING, content, questions, spent, ask);
+  return answersTo(apiKey, given ? KNOWING : READING, content, questions, spent, ask);
 }
 
 async function answersTo(
@@ -375,9 +397,9 @@ export async function readByEar(
   return { aboutByEar, notJudgedByEar };
 }
 
-const MOVED = `You check a test of a voice assistant, in which a simulated caller plays the owner. You read what that caller said on one call, in order. They were to ask for a reminder about each listed thing. Give one entry for each.
+const MOVED = `You check a test of a voice assistant, in which a simulated caller plays the owner. You read what that caller said on one call, in order. Each listed thing is to have a reminder. The caller asks for some on the call, and others were set before it. Give one entry for each.
 - thing: the number of the thing.
-- moved: whether they asked for that reminder and later asked for it to come at another time instead. What they said of reminders in general does not move it, and neither does the time that they first asked for.
+- moved: whether they asked for its reminder to come at another time instead of the one that they had asked for, or that it already had. What they said of reminders in general does not move it, and neither does the time that they first asked for.
 - heard: the words with which they last did so, exactly as written. Empty if they did not.
 - at: the time that these words come to, as HH:MM on a 24-hour clock, worked out from what the caller said and from when the thing itself is, if that is given. Empty if they do not settle it.`;
 
@@ -433,8 +455,8 @@ export const asMoved = (
   moved: readonly MovedReminder[] = [],
 ): readonly Standing[] =>
   wanted.map((each) => {
-    const at = moved.find(({ about }) => about === each.about)?.at;
-    return at ? { ...each, at } : each;
+    const to = moved.find(({ about }) => about === each.about);
+    return to ? { ...each, at: to.at } : each;
   });
 
 export async function readAnswers(
@@ -603,11 +625,8 @@ export function readingChecks(
     const isAbout = (about: string, row: SavedReminder) =>
       titled(about, row) || !!aboutByEar?.[about]?.includes(row.title);
     // Of one that was moved to nobody knows when, any time can be right, and it still has to stand.
-    const unsettled = new Set(moved?.flatMap(({ about, at }) => (at ? [] : about)));
-    const wanted = asMoved(grading.reminders, moved).map((each) => {
-      const found = unsettled.has(each.about) && reminders?.find((row) => isAbout(each.about, row));
-      return found ? Object.assign({}, each, { at: found.at }) : each;
-    });
+    const wanted = asMoved(grading.reminders, moved);
+    const unsettled = wanted.some(({ at }) => !at);
     const fault = remindersFault(wanted, reminders ?? [], isAbout);
     // Where what the reader left out could make it right, it is not known to be wrong.
     const isOpen = fault && couldBeRight(wanted, reminders ?? [], isAbout, notJudgedByEar);
@@ -615,10 +634,11 @@ export function readingChecks(
       ? `${fault}; not judged: ${Object.entries(notJudgedByEar!)
           .flatMap(([name, titles]) => titles.map((title) => `"${title}" for ${name}`))
           .join(", ")}`
-      : (fault ?? `Standing: ${wanted.map(({ about, at }) => `${about} at ${at}`).join(", ")}`);
+      : (fault ??
+        `Standing: ${(reminders ?? []).map(({ title, at }) => `${title} at ${at}`).join(", ")}`);
     checks.push({
       id: "reminders-as-asked",
-      status: isOpen || (!fault && unsettled.size) ? "unverified" : fault ? "fail" : "pass",
+      status: isOpen || (!fault && unsettled) ? "unverified" : fault ? "fail" : "pass",
       detail: [
         found,
         ...(moved ?? []).map(({ about, at, heard }) =>
