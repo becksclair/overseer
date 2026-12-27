@@ -797,6 +797,14 @@ export type DelegationSteerInput = {
   /** The voice had asked the owner something private right before. */
   afterHiddenQuestion?: boolean;
 };
+/**
+ * Stands in for the ID of a provider's call where the owner typed the addition. One message can go
+ * to more than one work, and to each only once.
+ */
+export const typedAdditionId = (commandId: string, taskId: string) =>
+  `typed:${commandId}:${taskId}`;
+export const isTypedAddition = ({ providerCallId }: Pick<DelegationSteerInput, "providerCallId">) =>
+  providerCallId.startsWith("typed:");
 export type DelegationSteerState =
   | "pending"
   | "dispatching"
@@ -7230,7 +7238,8 @@ export class Ledger {
 
       this.assertSessionNotFrozenInside(input.sessionId);
       const session = this.session(input.sessionId);
-      if (session.connection_epoch !== input.connectionEpoch)
+      // What was typed came with a request of its own, whose connection was checked.
+      if (!isTypedAddition(input) && session.connection_epoch !== input.connectionEpoch)
         throw new Error(
           `Stale connection epoch ${input.connectionEpoch}; current epoch is ${session.connection_epoch}`,
         );

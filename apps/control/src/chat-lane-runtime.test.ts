@@ -117,7 +117,7 @@ describe("what one thread has", () => {
   });
 });
 
-test("what is typed during a call goes to the thread that works for the call", async () => {
+test("what is typed during a call goes to the thread of the chat", async () => {
   const { work, ledger, begin, typed } = await session();
   await typed("The ferns need water", "Noted.");
   const { socket, hangUp } = await begin();
@@ -125,8 +125,10 @@ test("what is typed during a call goes to the thread that works for the call", a
   socket.send({ ...task(MAC, socket.epoch, "during", "And the cat?"), source: "desktop" });
   await until(() => outcomes(ledger, MAC).length > ended);
   await hangUp();
-  expect(laneOf(ledger, "during")).toBe("work");
-  expect(count(work.requests.at(-1)!.text, "Owner: The ferns need water")).toBe(1);
+  expect(laneOf(ledger, "during")).toBe("chat");
+  const { text } = work.requests.at(-1)!;
+  expect(count(text, "The ferns need water")).toBe(1);
+  expect(text).not.toContain("BEGIN WHAT WAS SAID ELSEWHERE");
 });
 
 describe("helpers", () => {
