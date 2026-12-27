@@ -100,27 +100,27 @@ const RULES_SINCE: Record<
 };
 
 /**
- * How many of the rules saved on a call were removed or changed after it. Its recap can still quote
- * them, and it reads as if they held. It is never said which.
+ * How many of the rules saved from words that the recap of a call was written from were removed or
+ * changed after it. The recap can still quote them, and it reads as if they held. It is never said
+ * which.
  */
 function rulesSince(
   database: Database,
   { sessionId, episodeId, endedAt }: RecappedCall,
   locale: VoiceLocale,
 ): EndedWork[] {
-  for (const table of ["standing_instruction_words", "call_episode_summaries"])
+  for (const table of ["standing_instruction_words", "work_sources"])
     if (!tableExists(database, table)) return [];
-  // The last words of a call can be recorded after it.
-  const said = database.query<unknown, [string, string, number]>(`
-    SELECT 1 FROM call_episode_summaries call JOIN session_events e
-      ON e.session_id = call.voice_session_id AND e.sequence = ?3
-    WHERE call.voice_session_id = ?1 AND call.episode_id = ?2
-      AND (e.created_at BETWEEN call.started_at AND call.ended_at
-        OR e.event_id GLOB 'voice:' || call.provider_session_id || ':*')
+  // The recap is linked to each turn and task that it has the words of.
+  const recapped = database.query<unknown, [string, string, number]>(`
+    SELECT 1 FROM session_events e JOIN work_sources w
+      ON w.session_id = e.session_id AND w.kind = 'episode' AND w.ref_id = ?2
+        AND w.source = iif(e.event_type = 'TaskAccepted', ${EVENT_TASK("e")}, e.event_id)
+    WHERE e.session_id = ?1 AND e.sequence = ?3
   `);
   const saves = savesOutdated(
     database,
-    (word) => word.sessionId === sessionId && !!said.get(sessionId, episodeId, word.sequence),
+    (word) => word.sessionId === sessionId && !!recapped.get(sessionId, episodeId, word.sequence),
   ).filter(({ at }) => at > endedAt);
   const words = RULES_SINCE[locale];
   return (["changed", "removed"] as const).flatMap((became) => {

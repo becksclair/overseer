@@ -35,8 +35,8 @@ const accept = (taskId: string, title: string) =>
 const complete = (taskId: string, summary: string) =>
   append(ledger, MAC, { type: "TaskCompleted", payload: { summary }, taskId });
 
-/** The recap of a call that ends now, written from these tasks. */
-function recap(openLoops: string[], tasks: readonly string[]) {
+/** The recap of a call that ends now, written from these tasks and turns. */
+function recap(openLoops: string[], sources: readonly string[]) {
   const now = new Date().toISOString();
   const episode: CallEpisodeSummary = {
     episodeId: "ep_kayak",
@@ -52,7 +52,7 @@ function recap(openLoops: string[], tasks: readonly string[]) {
     source: "deterministic",
   };
   new CallEpisodeStore(ledger.database).save(episode);
-  linkWork(ledger.database, { sessionId: MAC, kind: "episode", refId: episode.episodeId }, tasks);
+  linkWork(ledger.database, { sessionId: MAC, kind: "episode", refId: episode.episodeId }, sources);
   const pointer = ledger.contextPointers.upsertPointer({
     parentSessionId: MAC,
     kind: "episode",
@@ -260,12 +260,11 @@ test("a short list names the last three, and an opened recap all of them", async
 });
 
 const store = () => ledger.standingInstructions;
-const says = (text: string, eventId: string = crypto.randomUUID()) =>
+const says = (text: string) =>
   append(ledger, MAC, {
     type: "UserTurnFinal",
     payload: { turnId: text, text },
     source: "openai",
-    eventId,
   }).eventId;
 /** She saves a rule from these words. */
 const saves = (text: string, ...words: string[]) =>
@@ -295,10 +294,12 @@ describe("rules that were saved on a call", () => {
     const [boathouse, slices, matte] = ["Boathouse.", "Slices.", "Matte."].map((text) =>
       saves(text, order),
     );
-    const { episode } = recap([], []);
+    const { episode } = recap([], [order]);
     minutes(5);
-    // Said after the call, so its recap does not have it.
-    const later = saves("Later.", says("And one more thing."));
+    // Only the recap of the next call has this one.
+    const next = says("And one more thing.");
+    const later = saves("Later.", next);
+    linkWork(ledger.database, { sessionId: MAC, kind: "episode", refId: "ep_next" }, [next]);
     expect(since(episode)).toEqual([]);
 
     byHand({ ...boathouse!, action: "delete" });
@@ -313,27 +314,18 @@ describe("rules that were saved on a call", () => {
     expect(sentence).not.toMatch(/boathouse|slices|matte|glossy/iu);
   });
 
-  test("in words that were recorded just after it are among them", () => {
-    const { episode } = recap([], []);
-    minutes(1);
-    const rule = saves("Boathouse.", says("Sign with the boathouse.", "voice:past:user:900"));
-    minutes(1);
-    byHand({ ...rule, action: "delete" });
-    expect(endedSentence(since(episode))).toBe(
-      " Ended after that call: 1 standing rule that was saved on it (removed, no longer holds).",
-    );
-  });
-
   test("and removed while it was still up are left to its recap", () => {
-    byHand({ ...saves("Boathouse.", says("Sign with the boathouse.")), action: "delete" });
+    const order = says("Sign with the boathouse.");
+    byHand({ ...saves("Boathouse.", order), action: "delete" });
     minutes(5);
-    expect(since(recap([], []).episode)).toEqual([]);
+    expect(since(recap([], [order]).episode)).toEqual([]);
   });
 
   test("are no part of what was open when it ended", async () => {
-    const rule = saves("Boathouse.", says("Sign with the boathouse."));
+    const order = says("Sign with the boathouse.");
+    const rule = saves("Boathouse.", order);
     accept("kayak", "Book the kayak");
-    const { episode, pointer } = recap(["Book the kayak (accepted)"], ["kayak"]);
+    const { episode, pointer } = recap(["Book the kayak (accepted)"], ["kayak", order]);
     minutes(5);
     byHand({ ...rule, action: "delete" });
     const { greetingHint, instructionsBlock } = await new LiveContextBriefingBuilder({
