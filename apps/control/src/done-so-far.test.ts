@@ -809,14 +809,14 @@ describe("a request from another device that ends during a call", () => {
     await over();
     expect(told().map(({ key }) => key)).toEqual(["typed:far", "typed:far"]);
     expect(told()[0]!.brief).toBe(
-      `This is only for you to know, for when they come to it. The owner has just typed a request on "Fixture": "${FERRY}". It was not said to you on this call. The chat answers it there in writing, so an answer from you would be a second one. What comes of it is told to you here.`,
+      `This is only for you to know, for when they come to it. The owner has just typed a request on "Fixture": "${FERRY}". It was not said to you on this call. The chat is writing its answer there. It does not have all that you were given for this call. What it writes is told to you here.`,
     );
     expect(endings()).toMatchObject([
       { voiceSessionId: "mac", providerSessionId: "rtc_mac", bare: true, isMinor: true },
     ]);
     const [{ brief, toSay }] = endings() as [Voice["noted"][number]];
     expect(brief).toBe(
-      `This is only for you to know, for when they come to it. The request "${FERRY}", typed by the owner on "Fixture", has been answered there, where they can read it. The answer: ${ANSWER}`,
+      `This is only for you to know, for when they come to it. The request "${FERRY}", typed by the owner on "Fixture", is no longer being worked on. The chat has written back there, where they can read it. They know the chat and you as one assistant, but it does not have all that you were given for this call. If it left something open that you know, only you can tell them. What it wrote: ${ANSWER}`,
     );
     expect(toSay).toBeUndefined();
     expect(voice.outputs).toEqual([]);
@@ -847,7 +847,7 @@ describe("a request from another device that ends during a call", () => {
 
   test("is known if it was said on a call there that is over", async () => {
     expect(await saidThere()).toEqual([
-      `This is only for you to know, for when they come to it. The request "${FERRY}", said by the owner on a call on "Fixture", has been answered. Nobody knows whether they have heard that. The answer: ${ANSWER}`,
+      `This is only for you to know, for when they come to it. The request "${FERRY}", said by the owner on a call on "Fixture", is no longer being worked on. Nobody knows whether they have heard what came of it. What came of it: ${ANSWER}`,
     ]);
   });
 
@@ -869,7 +869,7 @@ describe("a request from another device that ends during a call", () => {
     expect(endings()).toMatchObject([{ sources: [] }]);
     expect(endings()[0]!.isCurrent!()).toBe(true);
     expect(endings()[0]!.brief).toEndWith(
-      'A request, typed by the owner on "Fixture", about something private, has been answered there, where they can read it.',
+      'A request, typed by the owner on "Fixture", about something private, is no longer being worked on. The chat has written back there, where they can read it.',
     );
   });
 

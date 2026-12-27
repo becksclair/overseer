@@ -7,6 +7,7 @@
 import { afterEach, expect, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { CodingWorkerHost } from "@overseer/t3-operator";
+import { callCalendarRead } from "./call-calendars.ts";
 import { until } from "@overseer/test-support";
 import { inBothLanes } from "./test-support.ts";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -267,6 +268,7 @@ async function everything(from: From) {
         previousTask: { learn: noted("learn"), isCorrectable: noted("correct", true) },
         ...(from === "computer" && {
           otherWork: { add: noted("add_to_other_work"), stop: noted("stop_other_work") },
+          callCalendar: callCalendarRead(() => undefined),
         }),
       },
     )!;

@@ -1,6 +1,7 @@
 import { areNamed, type SourceKind } from "@overseer/protocol";
 import type { AmbientSource } from "./ambient-context.ts";
 import { SPAWN_AGENT_TOOL_NAME } from "./brain-subagents.ts";
+import { callCalendarTool } from "./call-calendars.ts";
 import { fastmailReadToolName } from "./fastmail-read.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { errandNotes } from "./live-context-briefing.ts";
@@ -21,6 +22,7 @@ const OWNER_SOURCES = Object.keys(READERS) as OwnerSource[];
  * neither list is named as it is, so that a new one cannot be left out unnoticed.
  */
 const OTHER_READERS: Readonly<Record<string, string>> = {
+  [callCalendarTool.name]: "calendar shared with the call",
   contacts_find_name: "contacts",
   list_reminders: "reminders",
   memory_recall: "long-term memory",
@@ -121,7 +123,7 @@ export function placeOf(tool: string): string | undefined {
 /** The tools without those that look through a source. */
 export function withoutSources(tools: ReadonlySet<string>): ReadonlySet<string> {
   const left = new Set(tools);
-  for (const reader of Object.values(READERS)) left.delete(reader);
+  for (const reader of [...Object.values(READERS), callCalendarTool.name]) left.delete(reader);
   return left;
 }
 
@@ -194,6 +196,7 @@ export function toolFacts({
 function withinReach({ tools, workerReads, usablePlugins, listsInNotes }: TurnSources) {
   const own = [...new Set([...tools].flatMap((tool) => placeOf(tool) ?? []))].toSorted();
   const seen = new Set(own);
+  if (tools.has(callCalendarTool.name)) seen.add("calendar");
   const files: string[] = [];
   const plugins: string[] = [];
   let hasUnknown = false;

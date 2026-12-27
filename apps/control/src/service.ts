@@ -68,6 +68,7 @@ import {
   requestTitle,
 } from "./ledger.ts";
 import { CallCalendarInbox } from "./call-calendar-inbox.ts";
+import { type CallCalendarRead, callCalendarTool } from "./call-calendars.ts";
 import type { CameraSettingsRecord } from "./camera-settings.ts";
 import { PhoneLinePassphraseStore, validatePhoneLinePassphrase } from "./phone-line-passphrase.ts";
 import {
@@ -598,7 +599,12 @@ const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_lin
  * What these give back is as somebody wrote it, so she did not put together an address in it. A
  * script or a worker, also one that read a mail or a chat, writes its answer itself.
  */
-const OWNERS_READING: ReadonlySet<string> = new Set(["fastmail", "google-calendar", "obsidian"]);
+const OWNERS_READING: ReadonlySet<string> = new Set([
+  "call-calendar",
+  "fastmail",
+  "google-calendar",
+  "obsidian",
+]);
 /** What the owner keeps with Overseer itself. No label tells of it, because it is not from outside. */
 const KEPT_HERE: ReadonlySet<string> = new Set(["reminders", "routines", "now_followup"]);
 const OWN: Sources = [{ kind: "session" }];
@@ -7524,6 +7530,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         said?: () => RequestWords;
         /** For what the owner typed in the chat, which work outside its thread can be about. */
         otherWork?: OtherWork | undefined;
+        /** For what the owner typed while they are on a call that a device shares its calendar with. */
+        callCalendar?: CallCalendarRead | undefined;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
         previousTask?: PreviousTask | undefined;
         /**
@@ -8119,6 +8127,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? [
               options.obsidianRead?.()?.bind(readsCurrent, { ignoreCase: true }),
               options.googleCalendarRead?.bind(readsCurrent),
+              bindOptions?.callCalendar?.bind(readsCurrent),
             ]
           : [];
       const ownerTools = desktopBrain
@@ -8183,6 +8192,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           t3WatchTools.some((tool) => tool.name === name) ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
+          name === callCalendarTool.name ||
           name === googleDriveReadToolName ||
           name === googleContactsReadToolName ||
           name === skyCuaObserveToolName ||

@@ -46,6 +46,7 @@ export type CodingConsent = (
 // Never forward dynamic plugin names, project IDs, args, or a worker's response to Decisions.
 const knownSources = new Set([
   "background",
+  "call-calendar",
   "coding-worker",
   "daemon",
   "fastmail",
