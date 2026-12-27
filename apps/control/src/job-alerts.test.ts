@@ -551,16 +551,19 @@ function withWorkers(
   const said: string[][] = [];
   const received: string[] = [];
   const known = new Map<string, ResultItem>();
+  /** What the judge finds, and since when it was known what came of what they approved. */
+  const about: { told: boolean; knownAt?: number } = { told: false };
   const alerts = new JobAlerts({
     ledger,
     judge: async (input) => {
       said.push([input.result]);
-      return { told: false, stands: "done" };
+      return { told: about.told, stands: "done" };
     },
     callActive: () => false,
     mayBeSeen,
     workers: () => ({ ...workers }),
     leftForCall: (_sessionId, note) => note,
+    outcomeKnownAt: () => about.knownAt,
     ...(tell && { tell }),
     knownReports: () => known,
     given: (report) => {
@@ -573,7 +576,7 @@ function withWorkers(
   });
   cleanups.push(() => alerts.close());
   alerts.track("voice-1", taskId);
-  return { ledger, workers, alerts, said, received, known };
+  return { ledger, workers, alerts, said, received, known, about };
 }
 const later = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 
@@ -689,6 +692,22 @@ describe("a job that left work to background workers", () => {
     // The conversation does not show what the workers found, so having it open settles nothing.
     alerts.seen("voice-1", 10_000);
     expect(jobs(ledger)[0]!.state).toBe("unread");
+  });
+
+  test.each([
+    ["perhaps heard on the call is still told to them", "partly", 1, 1],
+    ["not heard there counts as told once the check finds that it was", "no", 1, 0],
+    ["perhaps heard there is left to the check if nothing was approved", "partly", undefined, 0],
+  ] as const)("what came of an approval, %s", async (_name, onCall, knownAt, alerted) => {
+    const { ledger, workers, alerts, about } = await handedOn();
+    Object.assign(about, { told: true, knownAt });
+    workers.running = false;
+    workers.finished = [
+      { at: later(-8), text: "Nora did not get the message.", said: onCall, sources: [] },
+    ];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger)).toHaveLength(alerted);
   });
 
   test("tells the result while the last worker waits for a card, and only what follows after it", async () => {

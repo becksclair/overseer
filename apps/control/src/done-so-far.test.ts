@@ -19,7 +19,7 @@ import type { OperatorRuntimeOptions } from "./runtime.ts";
 import * as typedElsewhere from "./said-elsewhere.ts";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { T3ThreadWatcher } from "./t3-thread-watcher.ts";
-import { type Call, startTypedWork, type Step, write } from "./typed-work-fixture.ts";
+import { type Call, startTypedWork, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -144,7 +144,7 @@ describe("what a job that was asked for on the call has done", () => {
     const at = await onCall();
     const { work, desk, voice, asks, waits, results, starts } = at;
     const before = Date.now();
-    await asks([SAVE, MESSAGE, { says: "Nora has her answer." }]);
+    await asks([SAVE, MESSAGE, waitsAgain, { says: "Nora has her answer." }]);
     const card = await desk.card();
     await waits();
     // Until then its result can still say it.
@@ -205,7 +205,7 @@ describe("what a job that was asked for on the call has done", () => {
     expect(typed.voice.followed).toEqual([]);
 
     const left = await onCall();
-    await left.asks([SAVE, MESSAGE]);
+    await left.asks([SAVE, MESSAGE, waitsAgain]);
     const card = await left.desk.card();
     await left.waits();
     await left.hangUp();
@@ -220,7 +220,7 @@ describe("what a job that was asked for on the call has done", () => {
   ])("is followed only on the call that they asked on: %s", async (_, end, times) => {
     const at = await onCall(new Lines());
     const { desk, voice, asks, waits, hangUp, starts } = at;
-    await asks([SAVE, MESSAGE]);
+    await asks([SAVE, MESSAGE, waitsAgain]);
     const card = await desk.card();
     await waits();
     await hangUp(end);
@@ -303,7 +303,13 @@ describe("a card that waits for what was asked for on the call", () => {
   test("is followed for as long as it waits, whatever became of the card before it", async () => {
     const at = await onCall();
     const { work, desk, voice, asks } = at;
-    await asks([MESSAGE, write("The roses are not."), { says: "Nora has one of them." }]);
+    await asks([
+      MESSAGE,
+      waitsAgain,
+      write("The roses are not."),
+      waitsAgain,
+      { says: "Nora has one of them." },
+    ]);
     const first = await desk.card();
     await until(() => voice.cards.length === 1);
     expect(voice.cards[0]!.isPending!()).toBe(true);
@@ -331,7 +337,7 @@ describe("a card that waits for what was asked for on the call", () => {
     const at = await onCall();
     const { work, desk, voice, asks, results } = at;
     const release = work.holdAnswers();
-    await asks([MESSAGE, { says: "Nora has her answer." }]);
+    await asks([MESSAGE, waitsAgain, { says: "Nora has her answer." }]);
     const card = await desk.card();
     await until(() => voice.cards.length === 1);
     desk.approve(card);
@@ -582,7 +588,7 @@ async function refusedChange(voice?: Voice) {
 describe("a job that goes on after one part of it is done", () => {
   test("has her voice know of a saved reminder while a card of the same job waits", async () => {
     const { work, desk, voice, asks, done, waits, results } = await onCall();
-    await asks([SAVE, MESSAGE]);
+    await asks([SAVE, MESSAGE, waitsAgain]);
     const card = await desk.card();
     await waits();
     // The owner can ask now, and the job has no result yet.
@@ -646,7 +652,7 @@ describe("a job that goes on after one part of it is done", () => {
 
   test("is known on a call that starts later, but not once the job is over", async () => {
     const { work, desk, starts, asks, done, waits, hangUp } = await onCall();
-    await asks([SAVE, MESSAGE]);
+    await asks([SAVE, MESSAGE, waitsAgain]);
     const card = await desk.card();
     await waits();
     await hangUp();
@@ -662,7 +668,7 @@ describe("a job that goes on after one part of it is done", () => {
 
   test("is not told to a later call if the owner has undone it in the app since", async () => {
     const { work, desk, starts, asks, done, hangUp } = await onCall();
-    await asks([SAVE, MESSAGE]);
+    await asks([SAVE, MESSAGE, waitsAgain]);
     await desk.card();
     await hangUp();
     expect(done()[0]!.isCurrent!()).toBe(true);
@@ -801,7 +807,7 @@ describe("a job that goes on after one part of it is done", () => {
         const { id, revision } = work.ledger.standingInstructions.list()[0]!;
         return ["update_standing_instruction", { id, revision, text }];
       };
-      await asks([...steps, ...(text ? [change] : []), MESSAGE]);
+      await asks([...steps, ...(text ? [change] : []), MESSAGE, waitsAgain]);
       await desk.card();
       await waits();
       const { length } = done();
@@ -830,6 +836,7 @@ describe("a job that goes on after one part of it is done", () => {
       },
       isRefused!,
       MESSAGE,
+      waitsAgain,
     ]);
     await desk.card();
     await waits();
@@ -1007,7 +1014,7 @@ describe("a request from another device that ends during a call", () => {
     "says that she has not known how it went only if they approved its card (%s)",
     async (answer) => {
       const { work, voice, pocket, typesThere, over, endings } = await withPhone();
-      work.follow([MESSAGE, { says: "Nora has it." }]);
+      work.follow([MESSAGE, waitsAgain, { says: "Nora has it." }]);
       typesThere();
       const card = await pocket.card();
       const isTold = (words: string) => () =>
@@ -1042,7 +1049,7 @@ describe("a request from another device that ends during a call", () => {
     ["the first word of it has reached her", /the plugin has answered/u, true],
   ])("says so only of what she was given: %s", async (_, waits, isKnown) => {
     const { work, voice, pocket, typesThere, over, endings } = await withPhone(new Busy(waits));
-    work.follow([MESSAGE, { says: "Nora has it." }]);
+    work.follow([MESSAGE, waitsAgain, { says: "Nora has it." }]);
     typesThere();
     pocket.approve(await pocket.card());
     await over();

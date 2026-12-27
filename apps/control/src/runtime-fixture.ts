@@ -424,6 +424,7 @@ export class FakeOpenAiRealtime {
     toSay?: () => string | undefined;
     thisConnectionOnly?: boolean;
     isPassing?: boolean;
+    outcomeKnownAt?: number | undefined;
   }[] = [];
   /** How far each of these has got, by its key. */
   readonly reached = new Map<string, FactReach>();
@@ -437,6 +438,7 @@ export class FakeOpenAiRealtime {
     toSay,
     thisConnectionOnly,
     isPassing,
+    outcomeKnownAt,
   }: (typeof this.watched)[number]) {
     this.watched.push({
       key,
@@ -445,6 +447,7 @@ export class FakeOpenAiRealtime {
       ...(toSay && { toSay }),
       ...(thisConnectionOnly && { thisConnectionOnly }),
       ...(isPassing && { isPassing }),
+      ...(outcomeKnownAt !== undefined && { outcomeKnownAt }),
     });
     return true;
   }
@@ -488,6 +491,7 @@ export class FakeOpenAiRealtime {
     request?: string;
     isPending?: () => boolean;
     changedSince?: (() => string | undefined) | undefined;
+    outcomeKnownAt?: number | undefined;
   }> = [];
   /** What the device of the call gives her itself. */
   readonly late: StillUnheard["answers"][number][] = [];

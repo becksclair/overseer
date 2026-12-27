@@ -514,10 +514,14 @@ export const write = (text: string): Call => [
   { task_name: "Write to Nora", message: `Write ${text}`, plugins: ["messenger"] },
 ];
 
-/** Waits for that worker until the owner has answered, as what follows the message depends on it. */
+/**
+ * Waits for the last of her workers until the owner has answered, as what follows the message depends
+ * on it. Without this a request ends while the card of its message is still open, or only after the
+ * answer to it, whichever comes first. So its end does not say that the message went out.
+ */
 export const waitsAgain = (request: string): Call => [
   "wait_agent",
-  { targets: [request.match(/agentId[\\": ]+([\w-]+)/u)![1]] },
+  { targets: [[...request.matchAll(/agentId[\\": ]+([\w-]+)/gu)].at(-1)![1]] },
 ];
 
 /** Coding workers that only note in `jobs` what they were asked to do, and when they are stopped. */
