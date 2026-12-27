@@ -45,7 +45,7 @@ import { generateOpenAiVoicePreview } from "@overseer/provider-openai/voice-prev
 import projectPackage from "../../../package.json";
 import { keptForOwner, withoutCredentialsIn } from "./kept-for-owner.ts";
 import { Ledger } from "./ledger.ts";
-import { OwnerClock } from "./owner-clock.ts";
+import { clockIn, OwnerClock } from "./owner-clock.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
@@ -108,6 +108,7 @@ import { createOperatorRuntime } from "./runtime.ts";
 import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { brainBackgroundReads } from "./brain-background-reads.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
+import { describeSaves } from "./standing-instructions.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { openAiChecks } from "./openai-checks.ts";
 import { createVisionLane } from "./vision-lane.ts";
@@ -845,6 +846,7 @@ async function startDaemon(
     },
     savedOperatorOptions,
     ownerClock,
+    (requests) => describeSaves(ledger.database, requests, clockIn(ownerClock.timeZone)),
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.

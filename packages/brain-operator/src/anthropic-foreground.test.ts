@@ -536,6 +536,36 @@ test("a Claude Brain is given the owner's files", async () => {
   );
 });
 
+test("Claude reads what became of a rule after the prompt that saved it, and files stay with theirs", async () => {
+  const { fixture, manager } = await setup({
+    describeSaves: (ids) => new Map(ids.includes("order") ? [["order", "It was removed."]] : []),
+  });
+  fixture.answer(() => "Done.");
+  const operator = await manager.create("voice", 1, selection());
+  const events = (await operator.events())[Symbol.asyncIterator]();
+  const picture = attached("b.png", "image/png", "not really a picture");
+  const ask = async (commandId: string, attachments = [] as (typeof picture)[]) => {
+    await operator.dispatch(
+      { kind: "prompt", text: commandId, commandId, attachments },
+      { standingInstructions: () => "Use metric" },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+  };
+  await ask("order");
+  await ask("next", [picture]);
+  const { dialogue, lastUserContent } = fixture.requests.at(-1)!;
+  const line =
+    "user: [System update: This note is from the daemon, not from the owner. It was removed.]";
+  expect(dialogue).toEqual([
+    "user: order",
+    line,
+    "assistant: Done.",
+    line,
+    expect.stringMatching(/^user: next/),
+  ]);
+  expect(JSON.stringify(lastUserContent)).toMatch(/"next.*bm90IHJlYWxseSBhIHBpY3R1cmU=/u);
+});
+
 test("a refused request tells the owner why, and none of Anthropic's words", async () => {
   const { fixture, manager, diagnostics } = await setup();
   const refusals: [number, object, string][] = [

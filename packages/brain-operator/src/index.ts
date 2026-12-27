@@ -339,6 +339,11 @@ export type BrainOperatorOptions = {
   chatSystemPrompt?: () => string;
   /** The owner's local time, for each turn whose `deviceContext` does not already give it. */
   localClock?: () => string;
+  /**
+   * What became since of the rules that were saved from these prompts, by command, for a run that has
+   * the owner's rules. Read for each request and never recorded.
+   */
+  describeSaves?: (commandIds: readonly string[]) => ReadonlyMap<string, string>;
   /** Per-open foreground index. Dynamic data never becomes part of the system prompt. */
   foregroundPointerIndex?: (threadId: string) => {
     consume(): string | undefined;
@@ -798,6 +803,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
         ...(this.#options.onCompacted && { onCompacted: this.#options.onCompacted }),
         ...(this.#options.describeTold && { describeTold: this.#options.describeTold }),
         ...(this.#options.localClock && { localClock: this.#options.localClock }),
+        ...(this.#options.describeSaves && { describeSaves: this.#options.describeSaves }),
         ...(this.#options.chatSystemPrompt && { chatSystemPrompt: this.#options.chatSystemPrompt }),
         ...(this.#options.foregroundPointerIndex &&
           usageSurfaceForThread(threadId) === "brain" &&
@@ -1372,8 +1378,44 @@ const tellings = new WeakMap<AgentMessage, readonly unknown[]>();
 const tellingsOf = (messages: readonly AgentMessage[]) =>
   messages.flatMap((message) => tellings.get(message) ?? []);
 
+/** The command of each prompt in a context, and of all those that a summary stands for. */
+const promptIds = new WeakMap<AgentMessage, readonly string[]>();
+const promptIdsOf = (messages: readonly AgentMessage[]) =>
+  messages.flatMap((message) => promptIds.get(message) ?? []);
+
+/**
+ * The history with what became of the rules that were saved from it. The words stand there as they
+ * were said, with the answer that confirmed them, so an order reads as if it still held. The line
+ * stands after both, and after a summary of them. The newest prompt has none, as whoever answers it
+ * saw what became of it.
+ */
+function withSaves(
+  messages: AgentMessage[],
+  describe: NonNullable<BrainOperatorOptions["describeSaves"]>,
+): AgentMessage[] {
+  const earlier = promptIdsOf(messages).slice(0, -1);
+  const lines = earlier.length ? describe(earlier) : new Map<string, string>();
+  if (!lines.size) return messages;
+  let afterReply: string | undefined;
+  return messages.flatMap((message) => {
+    const ids = promptIds.get(message);
+    if (!ids) return message;
+    const note = (text: string | undefined) => (text ? [daemonNote(text, message.timestamp)] : []);
+    const before = note(afterReply);
+    const line = ids.flatMap((id) => lines.get(id) ?? []).join(" ");
+    afterReply = isCompactionSummaryMessage(message) ? undefined : line;
+    return [...before, message, ...note(line)];
+  });
+}
+
 /** Where the host finds what it told in the messages that a summary covers. */
 function toldNote(text: string, told: readonly unknown[], timestamp: number): AgentMessage {
+  const message = daemonNote(text, timestamp);
+  tellings.set(message, told);
+  return message;
+}
+
+function daemonNote(text: string, timestamp: number): AgentMessage {
   const message: AgentMessage = {
     role: "user",
     content: [
@@ -1384,7 +1426,6 @@ function toldNote(text: string, told: readonly unknown[], timestamp: number): Ag
     ],
     timestamp,
   };
-  tellings.set(message, told);
   daemonNotes.add(message);
   return message;
 }
@@ -1450,6 +1491,7 @@ const withServiceTier =
 type OperatorDeps = {
   standIn?: ClaudeStandIn;
   localClock?: BrainOperatorOptions["localClock"];
+  describeSaves?: BrainOperatorOptions["describeSaves"];
   chatSystemPrompt?: BrainOperatorOptions["chatSystemPrompt"];
   pointerIndex?: ReturnType<NonNullable<BrainOperatorOptions["foregroundPointerIndex"]>>;
   models: MutableModels;
@@ -3064,6 +3106,7 @@ class BrainOperator implements OperatorContract {
           throw error;
         }
         this.#trackMessage(message);
+        if (commandId !== undefined) promptIds.set(message, [commandId]);
         const told = commandId === undefined ? undefined : this.#told.get(commandId);
         if (told !== undefined) tellings.set(message, [told]);
         this.#inFull.add(message, this.#nonce);
@@ -3617,6 +3660,7 @@ class BrainOperator implements OperatorContract {
     const compactedAt = new Date(compactedMs).toISOString();
     const summaryMessage = syntheticCompactionMessage(summary, this.#nonce, compactedMs);
     const covered = messages.slice(0, cutIndex);
+    promptIds.set(summaryMessage, promptIdsOf(covered));
     const told = tellingsOf(covered);
     const toldText = told.length > 0 ? this.#deps.describeTold?.(told) : undefined;
     const compacted: AgentMessage[] = [
@@ -3692,6 +3736,9 @@ class BrainOperator implements OperatorContract {
   // Decorate a copy at the provider boundary. Pi history, compaction and the durable
   // transcript keep the original message, including during an overflow retry.
   #withDialogue(model: Model<any>, context: Parameters<MutableModels["streamSimple"]>[1]) {
+    const rules = this.#standingInstructions?.();
+    if (rules && this.#deps.describeSaves)
+      context = { ...context, messages: withSaves(context.messages, this.#deps.describeSaves) };
     // GPT doubts a trace in the owner's role. Other models get it there, where its text says whose
     // it is: Claude's adapter would move a system message behind the next request.
     if (hasSystemMessagesInPlace(model) && context.messages.some(isTrace))
@@ -3712,7 +3759,6 @@ class BrainOperator implements OperatorContract {
           { role: "user", content: this.#finalToolRequest, timestamp: Date.now() },
         ],
       };
-    const rules = this.#standingInstructions?.();
     const chatPrompt = this.#isChat && this.#deps.chatSystemPrompt?.();
     const lead = context.messages[0];
     if ((rules || chatPrompt) && lead?.role === "system")
@@ -5784,6 +5830,7 @@ function restore(
       if (message.role === "user" && !onRecord && !isCarried) drawnOn.add("kept-out");
       return;
     }
+    promptIds.set(message, [commandId]);
     consumed.add(commandId);
     delivered.add(commandId);
     for (const source of untrusted.get(commandId) ?? []) outside.add(source);
@@ -5996,9 +6043,11 @@ function restore(
     const parsedTs = Date.parse(latestCompaction.compactedAt);
     const summaryTs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
     lastCompactedMs = summaryTs;
+    const summaryMessage = syntheticCompactionMessage(latestCompaction.summary, nonce, summaryTs);
+    promptIds.set(summaryMessage, promptIdsOf(covered));
     messages = [
       ...(prefixSystem ? [prefixSystem] : []),
-      syntheticCompactionMessage(latestCompaction.summary, nonce, summaryTs),
+      summaryMessage,
       ...coveredTrace(covered, summaryTs),
       ...(latestCompaction.told === undefined
         ? []
