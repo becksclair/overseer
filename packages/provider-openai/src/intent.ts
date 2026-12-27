@@ -2863,6 +2863,7 @@ export type HeardResult = {
   waitsForUser?: true;
 };
 
+type Judgement = Awaited<ReturnType<HeardJudge>>;
 export type HeardJudge = (
   input: {
     dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
@@ -2899,9 +2900,9 @@ export type HeardJudge = (
   /** By result, the turns that may have settled it. What is left of the unread ones has not. */
   doubtful?: ReadonlyArray<readonly number[]>;
   /** By result, whether the user would miss it if they never heard it. */
-  isMissed?: readonly boolean[];
+  isMissed?: ReadonlyArray<boolean | undefined>;
   /** By result, whether she gave a part of it in one of the unread turns. */
-  isInPart?: readonly boolean[];
+  isInPart?: ReadonlyArray<boolean | undefined>;
   /** By result, which of the requests it answers. In doubt it is left out. */
   answersRequest?: ReadonlyArray<number | undefined>;
   /** By result, which turn of the dialogue it proves wrong or outdated. In doubt it is left out. */
@@ -2910,9 +2911,10 @@ export type HeardJudge = (
   mayCorrect?: ReadonlyArray<readonly number[] | undefined>;
   /** By result, what the judge gave for each question, for the log. */
   readings?: ReadonlyArray<
-    Partial<
-      Record<"closed" | "inPart" | "promised" | "missed" | "done" | "corrects" | "cutOff", number>
-    >
+    | Partial<
+        Record<"closed" | "inPart" | "promised" | "missed" | "done" | "corrects" | "cutOff", number>
+      >
+    | undefined
   >;
   /** In a silence, whether the user would not mind if she did. */
   mayBegin: boolean;
@@ -3221,10 +3223,72 @@ const shareOf = (those: readonly { share: number }[]) =>
   those.reduce((sum, { share }) => sum + share, 0);
 
 /**
+ * How long the verdicts on results wait for that on a card, which came 26 ms after them in the middle
+ * and more than this in one of 28. Without one it stays open.
+ */
+const CARD_GRACE_MS = 300;
+
+/**
  * A judge backed by the Decisions API. After any failure nothing is known of any result. `today`
  * names the day where the user is: she says "tomorrow" where a question has the date.
+ *
+ * What waits for the user on a card is asked about in a request of its own, at the same time. Next to
+ * results it moved the verdicts on these, and one that is wrongly told is lost.
  */
 export function createHeardJudge({
+  graceMs = CARD_GRACE_MS,
+  ...options
+}: DecisionsOptions & { today: () => string; graceMs?: number }): HeardJudge {
+  const judge = heardJudgeOf(options);
+  return async (input, owner) => {
+    const places = [...input.results.keys()];
+    const isCard = (place: number) => input.results[place]!.waitsForUser === true;
+    const cards = places.filter(isCard);
+    const others = places.filter((place) => !isCard(place));
+    if (!cards.length || !others.length) return judge(input, owner);
+    const askOf = (those: readonly number[]) => {
+      const ofThose = <T>(each: readonly T[]) => those.map((place) => each[place]!);
+      const { results, unread, requests, compare } = input;
+      return judge(
+        {
+          ...input,
+          results: ofThose(results),
+          ...(unread && { unread: ofThose(unread) }),
+          ...(requests && { requests: ofThose(requests) }),
+          ...(compare && { compare: ofThose(compare) }),
+        },
+        owner,
+      );
+    };
+    const [asked, askedOfCards] = [askOf(others), askOf(cards)];
+    const ofOthers = await asked;
+    const late = Promise.withResolvers<undefined>();
+    const grace = setTimeout(() => late.resolve(undefined), graceMs);
+    const ofCards = await Promise.race([askedOfCards, late.promise]);
+    clearTimeout(grace);
+    const inPlace = <T>(of: (judged: Judgement) => readonly T[] | undefined) =>
+      places.map((place) =>
+        isCard(place)
+          ? ofCards && of(ofCards)?.[cards.indexOf(place)]
+          : of(ofOthers)?.[others.indexOf(place)],
+      );
+    return {
+      // What they are about to do is the same in both. Either may have failed.
+      ...(ofOthers.verdicts.length ? ofOthers : (ofCards ?? ofOthers)),
+      verdicts: inPlace(({ verdicts }) => verdicts),
+      settledIn: inPlace(({ settledIn }) => settledIn),
+      doubtful: inPlace(({ doubtful }) => doubtful).map((turns) => turns ?? []),
+      isMissed: inPlace(({ isMissed }) => isMissed),
+      isInPart: inPlace(({ isInPart }) => isInPart),
+      answersRequest: inPlace(({ answersRequest }) => answersRequest),
+      corrects: inPlace(({ corrects }) => corrects),
+      mayCorrect: inPlace(({ mayCorrect }) => mayCorrect),
+      readings: inPlace(({ readings }) => readings),
+    };
+  };
+}
+
+function heardJudgeOf({
   today,
   ...options
 }: DecisionsOptions & { today: () => string }): HeardJudge {

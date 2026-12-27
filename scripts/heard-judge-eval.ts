@@ -36,6 +36,7 @@
  * or they had already spoken of was open in all of these moments, and she was given it once more as
  * they left. The last eight moments were written after its wording was final, and seven are right.
  * The other one only hints that the card waits for them. These numbers are of 27 December 2026.
+ * A card is asked about in a request of its own, so it changes nothing for any other result.
  *
  * The date matters only for what they asked her or left to her, which is 31 of the 216 moments. 22 of
  * these fit every date, and 13 of them came out differently on some date, 4 of those only in how clear

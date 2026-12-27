@@ -260,7 +260,9 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   one. So it is on a call on another of the owner's devices, unless a secret keeps the card on its
   own. Once they know that it waits, no later call brings it up again. They know it if she has said
   so, or if they spoke of it themselves as something that they still have to approve
-  (`waitsForUser` in `intent.ts`). That they take it for sent does not count. A call that ends before
+  (`waitsForUser` in `intent.ts`). That they take it for sent does not count. This is asked in a
+  request of its own beside the one on results, and if its answer is late or missing the card stays
+  open. A call that ends before
   either leaves it open for the next one. Cards for anything else are followed only on the call that
   they were asked for on.
 - **A message on its card holds up nobody.** The card of a message outlasts the request that asked for

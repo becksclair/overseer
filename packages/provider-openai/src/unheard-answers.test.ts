@@ -5026,32 +5026,112 @@ test("the judge is asked once about all results, and one it is unsure of stays o
   expect(body.input.at(-1).content).toContain(`{"result":2,"text":"${ROSES}"}`);
 });
 
-test("the judge is asked of a card that waits whether they know that, and of nothing else so", async () => {
-  const card = "Not sent yet: the message to Nora. It waits for their tap.";
+const CARD = "Not sent yet: the message to Nora. It waits for their tap.";
+const OPEN_CARD = { text: CARD, waitsForUser: true } as const;
+
+test("a card that waits is judged besides as many results as without it", async () => {
   const c = await call(() => "awaited");
+  const results = Array.from({ length: 8 }, (_, index) => `${TULIPS} At stall ${index}.`);
+  for (const result of results) await c.result(result, 1_000);
   c.gateway.followResult(
     { voiceSessionId: "session", providerSessionId: "provider" },
-    { ...late().result, about: card, waitsForUser: true },
+    { ...late().result, about: CARD, waitsForUser: true },
   );
-  c.owner(1_000, 2_000, "So.");
+  c.owner(2_000, 3_000, "So.");
   await turnEnds();
-  expect(c.asked[0]!.results).toEqual([{ text: card, waitsForUser: true }]);
+  const judged = c.asked[0]!.results;
+  expect(judged.map(({ text }) => text).toSorted()).toEqual([CARD, ...results].toSorted());
+  expect(judged.find(({ text }) => text === CARD)).toEqual(OPEN_CARD);
+});
 
-  const bodies: any[] = [];
-  const verdictsOn = (...results: Asked["results"]) =>
-    judge((request) => {
-      bodies.push(request);
-      return Response.json({ answers: results.flatMap(() => answers(0.6, 0.9)) });
-    })({ ...asked(), results });
-  // The question about a card is settled by a smaller share.
-  const { verdicts } = await verdictsOn({ text: ROSES }, { text: card, waitsForUser: true });
-  expect(verdicts).toEqual(["likely_told", "told"]);
-  await verdictsOn({ text: ROSES });
-  const [mixed, plain] = bodies;
-  expect(mixed.questions[4].instructions).toContain("still waits for the user");
-  expect(mixed.questions[1]).toEqual(plain.questions[1]);
-  expect(JSON.stringify(mixed.input)).toContain("waitsForUser");
-  expect(JSON.stringify(plain)).not.toContain("waitsForUser");
+const isOfCard = (body: any) => JSON.stringify(body.input).includes("waitsForUser");
+/** The same answers about each result, at a goodbye. */
+const allAre = (body: any, settled: number) =>
+  Response.json({
+    answers: body.questions.map(({ name }: { name: string }) => {
+      if (name === "kept") return likely({ leaving: 0.9, kept: 0 });
+      return answers(settled, 0.9)[["result", "heard", "missed"].indexOf(name.split("_")[0]!)];
+    }),
+  });
+/** Asks of these as they leave. `answer` stands for the API. */
+async function askAsTheyLeave(
+  results: Asked["results"],
+  answer: (body: any) => Response | Promise<Response> = (body) => allAre(body, 0.6),
+  graceMs = 100_000,
+) {
+  const bodies: string[] = [];
+  const judged = await createHeardJudge({
+    apiKey: "fixture",
+    today: () => "Monday, June 8, 2026",
+    graceMs,
+    fetch: (async (_url, init) => {
+      bodies.push(String(init?.body));
+      return answer(JSON.parse(String(init?.body)));
+    }) as typeof fetch,
+  })({
+    dialogue: [
+      { role: "assistant", text: "They are red." },
+      { role: "user", text: "Lovely, bye!" },
+    ],
+    results,
+    unread: results.map(() => [0, 1]),
+    requests: results.map(() => []),
+    compare: results.map(() => []),
+    isSilent: false,
+    isReplyDue: true,
+  });
+  return { bodies, judged };
+}
+
+describe("a card that waits, next to results", () => {
+  const pair = [{ text: TULIPS }, { text: ROSES }] as const;
+
+  test("is asked about by itself, and leaves the request on them as it was", async () => {
+    const without = await askAsTheyLeave(pair);
+    expect(without.bodies).toHaveLength(1);
+    expect(without.judged.verdicts).toEqual(["likely_told", "likely_told"]);
+    const alone = await askAsTheyLeave([OPEN_CARD]);
+    expect(alone.bodies).toHaveLength(1);
+    expect(alone.bodies[0]).toContain("still waits for the user");
+    for (const at of [0, 1, 2]) {
+      const { bodies, judged } = await askAsTheyLeave([
+        ...pair.slice(0, at),
+        OPEN_CARD,
+        ...pair.slice(at),
+      ]);
+      expect(bodies).toEqual([...without.bodies, ...alone.bodies]);
+      // The question about a card is settled by a smaller share.
+      const verdicts = [...without.judged.verdicts];
+      verdicts.splice(at, 0, "told");
+      expect(judged.verdicts).toEqual(verdicts);
+      expect([judged.mayAdd, judged.isLeaving]).toEqual([true, true]);
+    }
+  });
+
+  test("is asked about at the same time, and stays open if its answer is late", async () => {
+    const both = Promise.withResolvers<void>();
+    let requests = 0;
+    const answer = async (body: any) => {
+      if (++requests === 2) both.resolve();
+      // Neither has an answer before both were asked.
+      await both.promise;
+      return isOfCard(body) ? new Promise<Response>(() => {}) : allAre(body, 0.1);
+    };
+    const { judged } = await askAsTheyLeave([OPEN_CARD, ...pair], answer, 0);
+    expect(judged.verdicts).toEqual([undefined, "awaited", "awaited"]);
+    expect(judged.isLeaving).toBe(true);
+  });
+
+  test.each([
+    ["the one on it", true, [undefined, "awaited", "awaited"]],
+    ["the one on them", false, ["awaited", undefined, undefined]],
+  ])("if %s fails, the other still counts", async (_, isCard, expected) => {
+    const { judged } = await askAsTheyLeave([OPEN_CARD, ...pair], (body) =>
+      isOfCard(body) === isCard ? new Response("", { status: 500 }) : allAre(body, 0.1),
+    );
+    expect(judged.verdicts).toEqual(expected as typeof judged.verdicts);
+    expect(judged.isLeaving).toBe(true);
+  });
 });
 
 test("what she had told before it came stays open if the connection ends before she has read it", () => {

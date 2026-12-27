@@ -396,6 +396,21 @@ describe("a card that waits for what was asked for on the call", () => {
       },
     );
 
+    test("names their request also if Overseer's own check of its reply put the card up", async () => {
+      const verdicts = ["partial" as const];
+      const { voice, desk, types, hangUp, starts, work } = await onCall(new Lines(), {
+        judgeReply: async () => verdicts.pop() ?? "complete",
+      });
+      await hangUp();
+      types([{ says: "The tulips are moved." }, MESSAGE]);
+      const card = await desk.card();
+      expect(work.requests.map(({ text }) => text).join()).toContain("The tulips are moved.");
+      await starts();
+      await until(() => voice.cards.length === 1);
+      expect(voice.cards).toMatchObject([{ about: TO_NORA, request: NORA }]);
+      desk.approve(card, "deny");
+    });
+
     test("is not followed on a later call once they know that it waits", async () => {
       const { hangUp, next, voice } = await cardIsUp("said");
       // The end of a call lets go of what is open on it, which tells nobody anything.

@@ -9528,8 +9528,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         about: controlPrompts(sessionLocale(voiceSessionId)).cardStillWaits(change),
         // As private as the note of the card, which names the same.
         sources: cardSources(change, voiceSessionId),
-        // What Overseer started by itself is in no words of theirs.
-        request: asked || ledger.isTyped(commandId) ? requestOf(commandId) : undefined,
+        request: requestOf(commandId),
         ...(change.sendsMessage && { waitsForUser: true }),
         states: heard,
         // Once they have tapped it, it is still open until the plugin has answered.
