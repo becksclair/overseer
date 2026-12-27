@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { type HeardJudge, OpenAiLiveGateway } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
 import { MAC, session } from "./chat-lane-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
@@ -19,6 +20,11 @@ const WAITS = "It waits.";
 const BYE = "That's all, bye!";
 /** It never gets this quiet, however slow the machine is. */
 const NO_PAUSE_MS = 3_600_000;
+/**
+ * A judge reads their words half-way through this. No time limit of a second or more runs out here,
+ * so their turn is not over before that, however slow the machine is.
+ */
+const USER_GAP_MS = 1_800;
 
 const OUTCOMES = [
   ["sent", "It closes at ten", "that means accepted for sending", "It went out to Nora."],
@@ -33,7 +39,10 @@ const given = (request: string) =>
 const takesForKnown: Step = (request) => ["write_to_owner", { already_known: given(request) }];
 
 /** The owner has asked for a message in the chat on the Mac, and is on a call on the phone. */
-async function brisk(what: (typeof OUTCOMES)[number][0] = "sent") {
+async function brisk(
+  what: (typeof OUTCOMES)[number][0],
+  options: Parameters<typeof session>[0] = {},
+) {
   /** What went to her: silently as "thinking", to say as "commentary". */
   const reached: { kind: string; text: string }[] = [];
   /** What the judge takes for the outcome told to them. */
@@ -80,12 +89,13 @@ async function brisk(what: (typeof OUTCOMES)[number][0] = "sent") {
       },
       close() {},
     }),
-    timing: { userTurnGapMs: 20, assistantTurnGapMs: 20, idleNudgeQuietMs: NO_PAUSE_MS },
+    timing: { userTurnGapMs: USER_GAP_MS, assistantTurnGapMs: 20, idleNudgeQuietMs: NO_PAUSE_MS },
   });
   const all = await session({
     openAiRealtime: gateway,
     judgeJob: async () => ({ told: false, stands: "done" }),
     jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
+    ...options,
   });
   const { work } = all;
   if (what === "unknown") work.loseAnswers();
@@ -98,22 +108,23 @@ async function brisk(what: (typeof OUTCOMES)[number][0] = "sent") {
   const { epoch } = pocket.socket;
   await openCall(work.runtime, POCKET, epoch);
   let at = 0;
-  const speaks = (side: "input" | "output") => async (delta: string) => {
+  const speaks = (side: "input" | "output") => (delta: string) => {
     at += 1_000;
     push(`session.${side}_transcript.delta`, { delta, start_ms: at, end_ms: at + 500 });
-    await until(() =>
-      work.ledger
-        .replay(POCKET, 0)
-        .events.some(({ payload }) => (payload as { text?: string }).text === delta),
-    );
   };
+  const saidOnCall = () =>
+    work.ledger.replay(POCKET, 0).events.map(({ payload }) => (payload as { text?: string }).text);
   return {
     ...all,
     desk,
     card,
+    pocket,
     telling,
     owner: speaks("input"),
-    she: speaks("output"),
+    async she(delta: string) {
+      speaks("output")(delta);
+      await until(() => saidOnCall().includes(delta));
+    },
     /** What reached her in this way with these words. */
     reached: (kind: string, words: string) =>
       reached.filter((each) => each.kind === kind && each.text.includes(words)),
@@ -141,13 +152,12 @@ async function brisk(what: (typeof OUTCOMES)[number][0] = "sent") {
 describe.each(OUTCOMES)("a call without a pause, and the message: %s", (what, _, fact, told) => {
   test("she knows at once, and has it to say as they leave", async () => {
     const c = await brisk(what);
-    await c.owner("How is the drawing?");
-    await c.she("It has nerve.");
+    await c.she("So, the drawing has nerve.");
     c.desk.approve(c.card);
     await until(() => c.reached("thinking", fact).length > 0);
     expect(c.reached("thinking", fact)[0]!.text).toContain("It replaces what you were told");
     expect(c.reached("commentary", ASKED)).toEqual([]);
-    await c.owner(BYE);
+    c.owner(BYE);
     // What is long goes ahead silently, and the cue names what it is about.
     await until(() => c.reached("commentary", ASKED).length > 0);
     expect(c.reached("thinking", fact).length).toBeGreaterThan(1);
@@ -198,4 +208,35 @@ describe.each(OUTCOMES)("a call without a pause, and the message: %s", (what, _,
     await until(() => c.posts().includes(told));
     expect(c.alerts()).toEqual([]);
   });
+});
+
+test("their word for the tap, said while a typed question runs, is no request on hold", async () => {
+  const c = await brisk("sent", { isOn: false });
+  const goOn = c.work.keepBusy();
+  const question = "Does the tide table fit?";
+  c.pocket.socket.send({
+    ...task(POCKET, c.pocket.socket.epoch, "tide", question),
+    source: "android",
+  });
+  await until(() => c.work.state("tide") === "active");
+  c.desk.approve(c.card);
+  await until(() => c.reached("thinking", "that means accepted for sending").length > 0);
+  const said = "I'm tapping Send now.";
+  await c.runtime.handleOpenAiFunctionCall({
+    voiceSessionId: POCKET,
+    providerSessionId: "live",
+    providerCallId: "tapping",
+    name: "steer_operator",
+    instruction: said,
+  });
+  const [receipt] = c.reached("commentary", said);
+  expect(receipt!.text).toContain(`the work that is running now, on “${question}”`);
+  expect(receipt!.text).toContain("Nothing else was started or put on hold by it");
+  expect(receipt!.text).toContain(
+    "This says nothing of a message or anything else that has a card",
+  );
+  c.work.follow([{ says: "It fits." }, { says: "Fine." }]);
+  goOn();
+  // The words are not lost.
+  await until(() => c.work.requests.some(({ text }) => text.includes(said)));
 });

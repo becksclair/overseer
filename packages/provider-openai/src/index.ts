@@ -12282,6 +12282,11 @@ export class OpenAiLiveGateway {
     else if (output.status === "queued_after_card") {
       const [what = ""] = requestsIn(spoken(output.what).replace(/\s+/gu, " "), REQUEST_CHARS);
       deliver("commentary", outputPrompts.keptAfterCard(what));
+    } else if (output.status === "queued_after_work") {
+      const [what = "", running = ""] = [output.what, output.running].map(
+        (words) => requestsIn(spoken(words).replace(/\s+/gu, " "), REQUEST_CHARS)[0],
+      );
+      send("commentary", id, outputPrompts.keptAfterWork(what, running), running ? sources : []);
     } else if (
       output.status === "not_queued" ||
       output.status === "cancellation_requested" ||

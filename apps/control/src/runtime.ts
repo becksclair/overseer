@@ -16719,6 +16719,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !isEndingStopped &&
       service.isActingOnCard(workSlot.task!.sessionId, workSlot.task!.taskId);
     const isHeld = !workSlot.free && (comesAfter || isEndingStopped || isAfterCard);
+    const runningNow = comesAfter && !holder && !isEndingStopped ? workSlot.task : undefined;
     const isCardElsewhere =
       holder !== undefined &&
       holder.sessionId !== call.voiceSessionId &&
@@ -16816,20 +16817,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!isHeld) return dispatchPending(pending, start());
     startsLater.set(commandId, start);
     drainSoon();
-    // Without the reason she makes one up.
+    // Without the reason she makes one up, and without the work she takes it for word of another.
     const status = isAfterCard
       ? "queued_after_card"
-      : !holder
-        ? "queued"
-        : isCardElsewhere
-          ? "queued_behind_card_elsewhere"
-          : "queued_behind_card";
+      : runningNow
+        ? "queued_after_work"
+        : !holder
+          ? "queued"
+          : isCardElsewhere
+            ? "queued_behind_card_elsewhere"
+            : "queued_behind_card";
+    const running = runningNow && jobName(voiceSessionId, runningNow);
     await delivered(status, () =>
       options.openAiRealtime!.sendFunctionOutput({
         voiceSessionId,
         providerSessionId,
         providerCallId: call.providerCallId,
-        output: { status, ...(isAfterCard && { what: sanitizedDelegateInstruction }) },
+        output: {
+          status,
+          ...((isAfterCard || running) && { what: sanitizedDelegateInstruction }),
+          ...(running && { running: running.what }),
+        },
+        ...(running && { sources: running.sources }),
+        outcomeKnownAt: undefined,
         restsOn: NOTHING,
       }),
     );
