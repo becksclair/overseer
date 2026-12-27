@@ -79,9 +79,10 @@ function withoutVoiceNotes(record: BrainTranscriptRecord, sessionId: string) {
   const written = (copy: Copied) => ({ ...record, payload: JSON.stringify(copy) });
 
   if (message.role === "user") {
-    // The first part is the owner's own words. What the host added has a paragraph for each matter.
+    // The first part is the owner's own words. The device context has a paragraph for each matter.
+    // Any other part is data, which can quote the tag and is told of as a whole.
     const content = message.content.map((part, index) =>
-      index && part.text?.includes(tag)
+      index && part.text?.startsWith("Device context: ")
         ? {
             ...part,
             text: part.text
