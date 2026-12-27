@@ -322,11 +322,7 @@ import {
 import type { ContinueRecords } from "./continued-thread.ts";
 import { goesOnStill, LANES, otherLane, threadKey, type ThreadOf } from "./operator-lanes.ts";
 import { brainThreadId, parseThreadId } from "./brain-transcript-store.ts";
-import {
-  isForegroundSelection,
-  isRefusedForLonger,
-  LATER_WORDS_MARK,
-} from "@overseer/brain-operator";
+import { isForegroundSelection, LATER_WORDS_MARK } from "@overseer/brain-operator";
 import { isBrainFailure, spokenFailureReason } from "./brain-failure.ts";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
@@ -12922,10 +12918,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           locale,
           timeZone: options.ownerClock?.timeZone,
         });
-        const isFinal =
-          task.retried ||
-          !canPromptAgain(task) ||
-          isRefusedForLonger(event.message, event.tryAgainInSeconds);
+        const isFinal = task.retried || event.isFinal || !canPromptAgain(task);
         // What had come in by then is told with it, once every reply has been judged.
         if (isFinal && task.pendingReplyChecks) {
           task.finishing = true;
@@ -12936,7 +12929,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             .catch((error) => options.onError?.(error));
           return;
         }
-        // One quiet second attempt, unless it would only be refused again. A second failure is final.
+        // One quiet second attempt, unless it would only end in the same way. A second failure is final.
         if (isFinal) failTask(task, base, reason);
         else {
           task.retried = true;
@@ -16664,6 +16657,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           logicalCallId: callIdForUsage(connection),
           model: cfg.model,
           locale: sessionLocale(sessionId),
+          timeZone: options.ownerClock?.timeZone,
           turnLedger,
           contextLedger,
           onPinsChanged: () => {

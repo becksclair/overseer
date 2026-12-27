@@ -7,8 +7,13 @@ import type {
   OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { z } from "zod";
-import { CHATGPT_FAILURES, chatGptFetch, isRefusedForLonger } from "./chatgpt.ts";
-import { BRAIN_FAILURES, type BrainDiagnostic, BrainOperatorManager } from "./index.ts";
+import { CHATGPT_FAILURES, chatGptFetch } from "./chatgpt.ts";
+import {
+  BRAIN_FAILURES,
+  type BrainDiagnostic,
+  BrainOperatorManager,
+  type CompactionConfig,
+} from "./index.ts";
 import {
   fakeCodexToken,
   fixtureCredentials,
@@ -33,7 +38,7 @@ afterEach(async () => {
   cleanup = [];
 });
 
-async function setup() {
+async function setup(compaction?: CompactionConfig) {
   const codex = startCodexSseFixture();
   const diagnostics: BrainDiagnostic[] = [];
   const manager = new BrainOperatorManager({
@@ -41,6 +46,7 @@ async function setup() {
     credentialsFile: await fixtureCredentials(),
     baseUrl: codex.baseUrl,
     onDiagnostic: (event) => void diagnostics.push(event),
+    ...(compaction && { compaction }),
   });
   cleanup.push(
     () => codex.stop(),
@@ -71,7 +77,16 @@ const replies = (events: OperatorEvent[]) =>
   events.flatMap((event) => (event.kind === "assistant-text" ? [event.text] : []));
 const ending = (events: OperatorEvent[]) => {
   const last = events.at(-1);
-  return last?.kind === "failed" ? [last.message, last.tryAgainInSeconds] : [last?.kind];
+  return last?.kind === "failed" ? [last.message, last.isFinal] : [last?.kind];
+};
+
+const isSummary = (text: string) => text.includes("Conversation turns to summarize:");
+const tooLong = JSON.stringify({ error: { message: "context_length_exceeded" } });
+/** In how many seconds the reason of the failure is over, give or take the clock of the test. */
+const secondsLeft = (events: OperatorEvent[]) => {
+  const last = events.at(-1);
+  if (last?.kind !== "failed" || !last.until) return undefined;
+  return Math.round((last.until - Date.now()) / 10_000) * 10;
 };
 
 /** Percent used of the plan's two limits, and when they start again. */
@@ -155,6 +170,28 @@ test.each<[string, () => Refusal, string, number | undefined]>([
     HOUR,
   ],
   [
+    "a full limit with the seconds to its end",
+    () => ({
+      status: 429,
+      headers: {
+        "x-codex-primary-used-percent": "100",
+        "x-codex-primary-reset-after-seconds": `${HOUR}`,
+      },
+    }),
+    chatGptUsedUp,
+    HOUR,
+  ],
+  [
+    "a second full limit that ends later than the time in the error",
+    () => ({
+      status: 429,
+      error: { type: "usage_limit_reached", resets_at: inSeconds(4) },
+      headers: { ...limits(100, 100), "x-codex-primary-reset-at": `${inSeconds(4)}` },
+    }),
+    chatGptUsedUp,
+    HOUR,
+  ],
+  [
     "a full limit without a time",
     () => ({ status: 429, headers: { "x-codex-primary-used-percent": "100" } }),
     chatGptUsedUp,
@@ -184,18 +221,23 @@ test.each<[string, () => Refusal, string, number | undefined]>([
     chatGptBusy,
     HOUR,
   ],
+  [
+    "a wait until a time in an hour",
+    () => ({
+      status: 429,
+      headers: { "retry-after": new Date(inSeconds(HOUR) * 1000).toUTCString() },
+    }),
+    chatGptBusy,
+    HOUR,
+  ],
 ])("%s ends the request at once, with the reason", async (_, refusal, reason, seconds) => {
   const { codex, operator, refused } = await setup();
   const seen = await onOwnClock(() => {
     codex.refuseNext(refusal());
     return send(operator, "hello");
   });
-  const [message, tryAgainInSeconds] = ending(seen);
-  expect(message).toBe(reason);
-  // The clock of the test moves on a little while the refusal is on its way.
-  if (seconds === undefined) expect(tryAgainInSeconds).toBeUndefined();
-  else expect(Math.abs((tryAgainInSeconds as number) - seconds)).toBeLessThanOrEqual(5);
-  expect(isRefusedForLonger(message as string, tryAgainInSeconds as number | undefined)).toBe(true);
+  expect(ending(seen)).toEqual([reason, true]);
+  expect(secondsLeft(seen)).toBe(seconds);
   expect(codex.requests).toHaveLength(1);
   expect(refused()).toMatchObject([{ reason }]);
 });
@@ -213,47 +255,81 @@ test("the words of a refusal decide nothing", async () => {
   expect(codex.requests).toHaveLength(3);
 });
 
-test("a request that stays refused is given up after three resends", async () => {
+test("a request that stays refused is given up after four resends, and the task with it", async () => {
   const { codex, operator, refused } = await setup();
   codex.fail(503, "Bad gateway");
   const seen = await onOwnClock(() => send(operator, "hello"));
-  const [message, seconds] = ending(seen);
-  expect([message, seconds]).toEqual([chatGptBusy, undefined]);
-  expect(isRefusedForLonger(message as string)).toBe(false);
-  expect(codex.requests).toHaveLength(4);
-  expect(refused().map(({ resendInMs }) => resendInMs)).toEqual([250, 750, 2_000, undefined]);
+  expect(ending(seen)).toEqual([chatGptBusy, true]);
+  expect(codex.requests).toHaveLength(5);
+  const waits = refused().map(({ resendInMs }) => resendInMs);
+  expect(waits).toEqual([250, 750, 2_000, 5_000, undefined]);
 });
 
-test("a short wait that ChatGPT asks for is kept, and not told once it is no use", async () => {
+test("a short wait that ChatGPT asks for is kept each time, and told in the end", async () => {
   const { codex, operator, refused } = await setup();
-  codex.refuseNext(
-    ...Array.from({ length: 4 }, () => ({ status: 429, headers: { "retry-after": "7" } })),
-  );
-  const seen = await onOwnClock(() => send(operator, "hello"));
-  expect(ending(seen)).toEqual([chatGptBusy, undefined]);
-  expect(refused().map(({ resendInMs }) => resendInMs)).toEqual([7_000, 7_000, 7_000, undefined]);
+  const refusal = { status: 429, headers: { "retry-after": "7" } };
+  codex.refuseNext(...Array.from({ length: 5 }, () => refusal));
+  const { seen, leftMs } = await onOwnClock(async () => {
+    const events = await send(operator, "hello");
+    const last = events.at(-1);
+    return { seen: events, leftMs: last?.kind === "failed" && last.until! - Date.now() };
+  });
+  expect(ending(seen)).toEqual([chatGptBusy, true]);
+  expect(leftMs).toBeGreaterThan(5_000);
+  expect(refused().map(({ resendInMs }) => resendInMs)).toEqual([
+    7_000,
+    7_000,
+    7_000,
+    7_000,
+    undefined,
+  ]);
 });
 
 const event = (value: object) => `data: ${JSON.stringify(value)}\n\n`;
 
-test("nothing is sent again once an answer began", async () => {
+/** Answers every request with these events after the first of an answer. */
+function answering(...events: object[]) {
   const requests: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
       requests.push(await request.text());
+      const item = { type: "message", id: "msg", role: "assistant", content: [] };
       return new Response(
-        event({ type: "response.created" }) +
-          event({ type: "response.output_item.added", output_index: 0 }) +
-          event({ type: "response.failed", response: { error: { code: "slow_down" } } }),
+        [
+          { type: "response.created", response: { id: "resp" } },
+          { type: "response.output_item.added", output_index: 0, item },
+          { type: "response.output_text.delta", output_index: 0, delta: "It is" },
+          ...events,
+        ]
+          .map(event)
+          .join(""),
+        { headers: { "content-type": "text/event-stream" } },
       );
     },
   });
   cleanup.push(() => server.stop(true));
-  const response = await chatGptFetch(undefined)(server.url, { method: "POST", body: "hello" });
-  expect(await response.text()).toContain("slow_down");
-  expect(requests).toEqual(["hello"]);
+  return { requests, baseUrl: `http://127.0.0.1:${server.port}/backend-api` };
+}
+const failing = (error: object) => ({ type: "response.failed", response: { error } });
+
+test.each<[string, object, [string, true | undefined]]>([
+  ["a used-up plan", { code: "insufficient_quota" }, [chatGptUsedUp, true]],
+  // Nobody asked again yet, so the task may.
+  ["an overload", { code: "slow_down" }, [chatGptBusy, undefined]],
+  ["another error", { code: "invalid_prompt" }, [BRAIN_FAILURES.provider, undefined]],
+])("%s in an answer that began ends it, and nothing is sent again", async (_, error, end) => {
+  const { requests, baseUrl } = answering(failing(error));
+  const manager = new BrainOperatorManager({
+    systemPrompt: "Synthetic chat",
+    credentialsFile: await fixtureCredentials(),
+    baseUrl,
+  });
+  cleanup.push(() => manager.close());
+  const operator = await manager.create("voice", 1, MODEL);
+  expect(ending(await send(operator, "hello"))).toEqual(end);
+  expect(requests).toHaveLength(1);
 });
 
 test("an answer reaches Pi byte for byte, however it is cut up", async () => {
@@ -307,10 +383,7 @@ test("a stop ends the wait itself, however long that is", async () => {
 });
 
 test("another error in the stream reaches Pi whole", async () => {
-  const text = event({
-    type: "response.failed",
-    response: { error: { code: "context_length_exceeded" } },
-  });
+  const text = event(failing({ code: "context_length_exceeded" }));
   const base = (async () => new Response(text)) as unknown as typeof fetch;
   expect(await (await chatGptFetch(base)("http://127.0.0.1")).text()).toBe(text);
 });
@@ -367,7 +440,7 @@ test("the summary of a long chat is asked for again too", async () => {
   const { codex, operator, refused } = await setup();
   await send(operator, "before");
   let isTooLong = true;
-  codex.fail(400, JSON.stringify({ error: { message: "context_length_exceeded" } }), (text) => {
+  codex.fail(400, tooLong, (text) => {
     if (text !== "after" || !isTooLong) return false;
     isTooLong = false;
     codex.refuseNext({ status: 429 });
@@ -376,13 +449,12 @@ test("the summary of a long chat is asked for again too", async () => {
   const seen = await onOwnClock(() => send(operator, "after"));
   expect(ending(seen)).toEqual(["completed"]);
   expect(refused()).toHaveLength(1);
-  const summaries = codex.requests.filter(({ lastUserText }) =>
-    lastUserText.includes("Conversation turns to summarize:"),
-  );
+  const summaries = codex.requests.filter(({ lastUserText }) => isSummary(lastUserText));
   expect(summaries).toHaveLength(2);
 });
 
-test("ChatGPT in Claude's place is asked again too", async () => {
+/** A chat with Claude, for which ChatGPT stands in. */
+async function setupClaude() {
   const claude = startAnthropicFixture();
   const codex = startCodexSseFixture();
   const ambient = process.env.ANTHROPIC_API_KEY;
@@ -408,9 +480,82 @@ test("ChatGPT in Claude's place is asked again too", async () => {
     instanceId: "anthropic",
     model: "claude-sonnet-5-6",
   });
-  claude.refuseOnce(401, JSON.stringify({ error: { type: "authentication_error" } }));
+  return { claude, codex, operator };
+}
+const BAD_KEY = [401, JSON.stringify({ error: { type: "authentication_error" } })] as const;
+const USED_UP: Refusal = {
+  status: 429,
+  error: { type: "usage_limit_reached", resets_in_seconds: HOUR },
+};
+const { claudeKey } = BRAIN_FAILURES;
+
+test("ChatGPT in Claude's place is asked again too", async () => {
+  const { claude, codex, operator } = await setupClaude();
+  claude.refuseOnce(...BAD_KEY);
   codex.refuseNext({ status: 429 });
   expect(replies(await onOwnClock(() => send(operator, "hello")))).toEqual(["Echo: hello"]);
+  expect(codex.requests).toHaveLength(2);
+});
+
+test("a plan that is used up in Claude's place ends the task, and both reasons are told", async () => {
+  const { claude, codex, operator } = await setupClaude();
+  claude.refuseOnce(...BAD_KEY);
+  codex.refuseNext(USED_UP);
+  const seen = await send(operator, "hello");
+  expect(seen.at(-1)).toMatchObject({
+    kind: "failed",
+    message: claudeKey,
+    also: { message: chatGptUsedUp, until: expect.any(Number) },
+    isFinal: true,
+  });
+  expect(codex.requests).toHaveLength(1);
+
+  // Another failure of the stand-in says nothing of a plan, and Claude's reason stands alone.
+  claude.refuseOnce(...BAD_KEY);
+  codex.refuseNext({ status: 400, error: { code: "invalid_prompt" } });
+  const other = (await send(operator, "again")).at(-1);
+  expect(other).toMatchObject({ kind: "failed", message: claudeKey });
+  expect(other).not.toHaveProperty("also");
+  expect(other).not.toHaveProperty("isFinal");
+});
+
+test("a used-up plan ends the summary of a long chat, and the request that waits for it", async () => {
+  const { codex, operator } = await setup();
+  await send(operator, "before");
+  codex.fail(400, tooLong, (text) => {
+    if (text === "after") codex.refuseNext(USED_UP);
+    return text === "after";
+  });
+  expect(ending(await send(operator, "after"))).toEqual([chatGptUsedUp, true]);
+  expect(codex.requests.map(({ lastUserText }) => isSummary(lastUserText))).toEqual([
+    false,
+    false,
+    true,
+  ]);
+});
+
+test("a used-up plan ends the summary that comes before a request, and no request follows", async () => {
+  const { codex, manager } = await setup({ compactAtTokens: 1 });
+  const operator = await manager.create("full", 1, MODEL);
+  await send(operator, "before");
+  codex.refuseNext(USED_UP);
+  expect(ending(await send(operator, "after"))).toEqual([chatGptUsedUp, true]);
+  expect(codex.requests).toHaveLength(2);
+});
+
+test("the summary for a chat that Claude and ChatGPT both refuse ends it with both reasons", async () => {
+  const { claude, codex, operator } = await setupClaude();
+  await send(operator, "before");
+  claude.fail(...BAD_KEY);
+  codex.fail(400, tooLong, (text) => {
+    if (text === "after") codex.refuseNext(USED_UP);
+    return text === "after";
+  });
+  expect((await send(operator, "after")).at(-1)).toMatchObject({
+    message: claudeKey,
+    also: { message: chatGptUsedUp },
+    isFinal: true,
+  });
   expect(codex.requests).toHaveLength(2);
 });
 
@@ -421,32 +566,52 @@ test("the log has the status, the codes and the limits, and nothing else of a re
     status: 429,
     error: {
       type: "usage_limit_reached",
-      code: "sentences do not belong here",
+      code: "account-private-1234",
       message: "private echo",
       plan_type: "private-plan",
       resets_at: resetsAt,
+      resets_in_seconds: "private",
     },
     headers: {
       ...limits(100, 3, resetsAt),
-      "x-codex-primary-window-minutes": "300",
+      "x-codex-primary-window-minutes": "privateWord",
+      "x-private-name-primary-used-percent": "12.5",
+      "x-codex-active-limit": "account-private-5678",
+      "x-codex-credits-has-credits": "False",
+      "x-codex-credits-unlimited": "private",
       "x-codex-credits-balance": "12.34",
-      "x-codex-rate-limit-reached-type": "a whole sentence",
+      "x-codex-rate-limit-reached-type": "a private sentence",
       "chatgpt-account-id": "acct-fixture",
       "set-cookie": "private=1",
       "x-request-id": "private-request",
+      "retry-after": "private",
     },
   });
   await send(operator, "a private question");
-  expect(refused()).toHaveLength(1);
-  const [{ status, errorType, errorCode, limits: logged, isInStream }] = refused() as unknown as [
+  const [{ status, errorType, errorCode, ...rest }] = refused() as unknown as [
     Record<string, unknown>,
   ];
-  expect({ status, errorType, errorCode, logged, isInStream }).toEqual({
+  expect({ status, errorType, errorCode }).toEqual({
     status: 429,
     errorType: "usage_limit_reached",
-    errorCode: undefined,
-    isInStream: false,
-    logged: { ...limits(100, 3, resetsAt), "x-codex-primary-window-minutes": "300" },
+    errorCode: "other",
+  });
+  expect(rest).toMatchObject({
+    resetsAt,
+    resetsInSeconds: "other",
+    activeLimit: "other",
+    limitReached: "other",
+    hasCredits: "False",
+    hasUnlimitedCredits: "other",
+    refusedIn: "status",
+    limits: {
+      "codex-primary-used-percent": 100,
+      "codex-primary-reset-at": resetsAt,
+      "codex-primary-window-minutes": "other",
+      "codex-secondary-used-percent": 3,
+      "codex-secondary-reset-at": resetsAt,
+      "other-primary-used-percent": 12.5,
+    },
   });
   const everything = JSON.stringify(refused());
   for (const secret of ["private", "acct-fixture", "12.34", "sentence", fakeCodexToken()])

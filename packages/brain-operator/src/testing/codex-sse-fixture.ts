@@ -14,7 +14,13 @@ import { freshTestDirectory } from "./test-directory.ts";
 type Item = Record<string, unknown>;
 
 /** How a request is refused. With the status 200 it is accepted first and refused in its stream. */
-export type Refusal = { status?: number; error?: Item; headers?: Record<string, string> };
+export type Refusal = {
+  status?: number;
+  error?: Item;
+  headers?: Record<string, string>;
+  /** Refused there only after a part of the answer. */
+  hasBegun?: true;
+};
 
 export type FixtureRequest = {
   lastUserText: string;
@@ -291,11 +297,13 @@ export function startCodexSseFixture() {
   };
 }
 
-function refuse({ status = 200, error = {}, headers = {} }: Refusal): Response {
+function refuse({ status = 200, error = {}, headers = {}, hasBegun }: Refusal): Response {
   if (status !== 200) return Response.json({ error }, { status, headers });
   const events = [
     { type: "response.created", response: { id: "resp_refused" } },
     { type: "response.in_progress", response: { id: "resp_refused" } },
+    // An answer up to the end of its text, and not the end of its message or of itself.
+    ...(hasBegun ? script("refused", "It is").slice(1, -2) : []),
     { type: "response.failed", response: { id: "resp_refused", status: "failed", error } },
   ];
   return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {

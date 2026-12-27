@@ -156,7 +156,6 @@ export {
   isClaudeBrainSelection,
 } from "./anthropic-foreground.ts";
 import { providerModelEfforts } from "./model-efforts.ts";
-export { isRefusedForLonger } from "./chatgpt.ts";
 export type { BrainDiagnostic } from "./diagnostics.ts";
 export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
@@ -1420,6 +1419,10 @@ type ClaudeStandIn = {
   refused(reason: string): boolean;
   answered(): void;
 };
+
+/** The error of a request that ChatGPT refused in Claude's place. Either reason can be read from it. */
+const bothRefused = (claude: string | undefined, chatGpt: unknown) =>
+  claude ? `${claude}; ${chatGpt}` : `${chatGpt}`;
 
 /** Why another model is taking a run over, and what Claude answered. */
 type Takeover = {
@@ -3123,19 +3126,28 @@ class BrainOperator implements OperatorContract {
           this.#terminal = { kind: "failed", ...this.#ids(), message: this.#deps.budget.failure };
         } else if (last?.role === "assistant" && last.stopReason === "error") {
           // The provider's own error text can echo the request, so it stays in the transcript.
-          const chatGpt =
-            last.provider === BRAIN_PROVIDER ? chatGptFailure(last.errorMessage) : undefined;
-          const tryAgainInSeconds = chatGpt?.tryAgainInSeconds ?? this.#tryAgainInSeconds;
+          const claude = this.#isClaude ? claudeFailure(last.errorMessage) : undefined;
+          const chatGpt = chatGptFailure(last.errorMessage);
+          const tryAgainInSeconds =
+            claude && (this.#tryAgainInSeconds ?? this.#takeover?.tryAgainInSeconds);
           this.#terminal = {
             kind: "failed",
             ...this.#ids(),
             message:
               this.#attachments && last.errorMessage === ATTACHMENT_OVERFLOW
                 ? ATTACHMENT_OVERFLOW
-                : (this.#isClaude && claudeFailure(last.errorMessage)) ||
-                  chatGpt?.reason ||
-                  BRAIN_FAILURES.provider,
+                : (claude ?? chatGpt?.message ?? BRAIN_FAILURES.provider),
             ...(tryAgainInSeconds && { tryAgainInSeconds }),
+            ...(chatGpt &&
+              (claude
+                ? {
+                    also: {
+                      message: chatGpt.message,
+                      ...(chatGpt.until && { until: chatGpt.until }),
+                    },
+                  }
+                : chatGpt.until && { until: chatGpt.until })),
+            ...(chatGpt?.isFinal && { isFinal: true }),
           };
         } else if (!this.#hasReply) {
           this.#terminal = {
@@ -3379,6 +3391,8 @@ class BrainOperator implements OperatorContract {
           }
           // Only a model keeps what matters, so the messages wait until one can be asked.
           if (answer.isPutOff) return undefined;
+          // The request that waits for this summary would be refused too.
+          if (chatGptFailure(answer.error)?.isFinal) throw new Error(`${answer.error}`);
           if (limit.aborted || !canRetry || isRetry)
             return extract(messages.slice(place.index), summary);
           isRetry = true;
@@ -3395,7 +3409,7 @@ class BrainOperator implements OperatorContract {
   /**
    * The complete answer to one part, or why there is none. While Anthropic refuses the account, or
    * what the owner typed meets a limit that passes, the stand-in writes it. `isPutOff` if it got
-   * none that way.
+   * none that way and Claude or the stand-in may still answer the request itself.
    */
   async #requestSummary(
     system: string,
@@ -3407,16 +3421,23 @@ class BrainOperator implements OperatorContract {
     let route = standIn && this.#standingIn;
     let answer = await this.#summaryBy(route, system, turns, summary, signal);
     if (answer.text || !this.#isClaude) return answer;
+    /** Why Claude is out for the rest of the run, unless the stand-in answered in it already. */
+    let out = this.#takeover?.reason;
+    let isOut = route !== undefined;
     if (!route) {
       if (signal.aborted) return answer;
       const error = typeof answer.error === "string" ? answer.error : undefined;
       const reason = await this.#claudeReason(error);
       if (!reason || !(refusesTheAccount(reason) || (standIn && passesInTime(reason))))
         return answer;
+      isOut = refusesTheAccount(reason);
+      if (isOut) out = reason;
       route = await standIn?.route();
       if (route) answer = await this.#summaryBy(route, system, turns, summary, signal);
     }
-    return answer.text ? answer : { ...answer, isPutOff: true };
+    if (answer.text) return answer;
+    if (isOut && chatGptFailure(answer.error)) return { error: bothRefused(out, answer.error) };
+    return { ...answer, isPutOff: true };
   }
 
   /** One request for a summary, to this thread's model or to `route` in its place. */
@@ -3795,7 +3816,7 @@ class BrainOperator implements OperatorContract {
           // The other model failed too, so Claude's reason stands: the owner can act on it.
           // A text too long for that model is not such a failure: it is condensed and sent again.
           if (!isContextOverflowError(event.error.errorMessage)) {
-            const refusal = this.#refusalStands();
+            const refusal = this.#refusalStands(event.error.errorMessage);
             wrapper.push(refusal);
             return wrapper.end(refusal.error);
           }
@@ -3807,9 +3828,13 @@ class BrainOperator implements OperatorContract {
     return wrapper;
   }
 
-  /** Gives up the takeover: the model that was to answer in Claude's place has failed too. */
-  #refusalStands() {
-    const { refusal, tryAgainInSeconds } = this.#takeover!;
+  /**
+   * Gives up the takeover: the model that was to answer in Claude's place has failed too. If that
+   * was ChatGPT refusing the request, the error says both.
+   */
+  #refusalStands(error?: string) {
+    const { reason, refusal, tryAgainInSeconds } = this.#takeover!;
+    if (chatGptFailure(error)) refusal.error.errorMessage = bothRefused(reason, error);
     this.#standingIn = this.#takeover = undefined;
     this.#tryAgainInSeconds = tryAgainInSeconds;
     return refusal;

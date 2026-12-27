@@ -120,41 +120,53 @@ test("a long wait that ChatGPT asks for is told, without a second attempt", asyn
   expect(daemon.fixture.requests).toHaveLength(1);
 });
 
-test("the second attempt after a refusal that lasted knows what is already done", async () => {
+test("a refusal that lasts ends the work plainly, and nothing in it is done twice", async () => {
   using clock = stoppedClock();
   await using daemon = await setup();
-  daemon.afterWatering(() => daemon.fixture.refuseNext(FULL, FULL, FULL, FULL));
+  daemon.afterWatering(() => daemon.fixture.fail(503, "{}"));
   daemon.ask(WATERING);
   await after(clock, () => daemon.ended().length);
-  expect(daemon.ended()).toMatchObject([{ type: "TaskCompleted" }]);
+  expect(daemon.ended()).toMatchObject([
+    {
+      type: "TaskFailed",
+      payload: {
+        message:
+          "ChatGPT turned the request down for now, so this was not finished. You can ask again shortly",
+      },
+    },
+  ]);
   expect(daemon.watered()).toBe(1);
-
-  // The first request, the four refused ones, and the second attempt.
-  const { requests } = daemon.fixture;
-  expect(requests).toHaveLength(6);
-  const again = requests.at(-1)!;
-  expect(again.toolOutputs).toEqual(requests[1]!.toolOutputs);
-  expect(again.toolOutputs).toHaveLength(1);
-  expect(again.lastUserText).toContain("so that nothing is done twice");
+  // The first request, and the one with the tool's result five times.
+  expect(daemon.fixture.requests).toHaveLength(6);
 });
 
-test("a refusal that outlasts both attempts is told plainly", async () => {
-  using clock = stoppedClock();
+test("a plan that is used up in the middle of an answer is told, without a second attempt", async () => {
   await using daemon = await setup();
-  daemon.fixture.fail(503, "{}");
+  daemon.fixture.refuseNext({ hasBegun: true, error: { code: "insufficient_quota" } });
   daemon.ask("hello");
-  await after(clock, () => daemon.ended().length);
-  expect(daemon.ended()[0]!.payload).toMatchObject({
-    message:
-      "ChatGPT turned the request down for now, so this was not finished. You can ask again shortly",
-  });
-  expect(daemon.fixture.requests).toHaveLength(8);
+  await until(() => daemon.ended().length);
+  expect(daemon.ended()).toMatchObject([
+    {
+      type: "TaskFailed",
+      payload: { message: "The ChatGPT plan is used up, so this was not finished" },
+    },
+  ]);
+  expect(daemon.fixture.requests).toHaveLength(1);
+});
+
+test("an answer that an overload breaks off gets the second attempt", async () => {
+  await using daemon = await setup();
+  daemon.fixture.refuseNext({ hasBegun: true, error: { code: "slow_down" } });
+  daemon.ask("hello");
+  await until(() => daemon.ended().length);
+  expect(daemon.ended()).toMatchObject([{ type: "TaskCompleted" }]);
+  expect(daemon.fixture.requests).toHaveLength(2);
 });
 
 test.each([
-  ["the first attempt", 1],
-  ["the second attempt", 5],
-])("a stop from the owner during a wait of %s ends all of it", async (_, sends) => {
+  ["first", 1],
+  ["last", 4],
+])("a stop from the owner during the %s wait ends all of it", async (_, sends) => {
   using clock = stoppedClock();
   await using daemon = await setup();
   const { fixture, ledger, socket } = daemon;
@@ -270,3 +282,15 @@ test.each(["worker", "side question", "question in Analysis Mode"] as const)(
     expect(fixture.requests).toHaveLength(3);
   },
 );
+
+test("Claude's reason and that of ChatGPT in its place are both told", () => {
+  const { chatGptUsedUp, claudeBusy, claudeNoKey } = BRAIN_FAILURES;
+  const also = { message: chatGptUsedUp, until: RESETS_AT * 1000 };
+  const told = { timeZone: "America/New_York" };
+  expect(spokenFailureReason({ message: claudeNoKey, also }, told)).toBe(
+    `Claude could not be used, because there is no working Anthropic key. ${USED_UP}`,
+  );
+  expect(spokenFailureReason({ message: claudeBusy, tryAgainInSeconds: 30, also }, told)).toBe(
+    `Claude is overloaded. Worth asking again in 30 s. ${USED_UP}`,
+  );
+});

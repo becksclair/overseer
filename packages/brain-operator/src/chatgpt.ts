@@ -6,7 +6,7 @@
 import { retryAfterSeconds, waitForClaude as wait } from "./anthropic-foreground.ts";
 
 /** Waits before the same request is sent again. */
-const RESEND_DELAYS_MS = [250, 750, 2_000];
+const RESEND_DELAYS_MS = [250, 750, 2_000, 5_000];
 /** A longer wait that ChatGPT asks for ends the request. */
 const LONGEST_WAIT_MS = 10_000;
 
@@ -31,21 +31,27 @@ const LIMITED = new Set<unknown>(["rate_limit_exceeded", "usage_limit_reached"])
 const OVERLOADED = new Set<unknown>(["overloaded_error", "server_is_overloaded", "slow_down"]);
 const UNAVAILABLE = new Set([502, 503, 504]);
 
-/** When the plan's full limits are over, by the headers. Undefined if none is full. */
-function fullUntil(headers: Headers): number | undefined {
+/** When the last of the plan's full limits is over, by the headers. Undefined if none is full. */
+function fullUntil(headers: Headers, now: number): number | undefined {
   // Credits go on where a limit ends.
   const isTrue = (name: string) => /^(?:true|1)$/iu.test(headers.get(name) ?? "");
   if (isTrue("x-codex-credits-has-credits") || isTrue("x-codex-credits-unlimited")) return;
   const limit = (headers.get("x-codex-active-limit")?.trim() || "codex").replaceAll("_", "-");
-  const resets = ["primary", "secondary"].flatMap((window) => {
+  const ends = ["primary", "secondary"].flatMap((window) => {
     const of = (what: string) =>
       Number.parseFloat(headers.get(`x-${limit}-${window}-${what}`) ?? "");
-    return of("used-percent") >= 100 ? [of("reset-at") * 1000 || 0] : [];
+    if (!(of("used-percent") >= 100)) return [];
+    return [of("reset-at") * 1000 || now + of("reset-after-seconds") * 1000 || 0];
   });
-  return resets.length ? Math.max(...resets) : undefined;
+  return ends.length ? Math.max(...ends) : undefined;
 }
 
-/** What a refusal means, or nothing for an error that no waiting and no plan explains. */
+const inMs = (seconds: unknown) => (typeof seconds === "number" ? seconds * 1000 : NaN);
+
+/**
+ * What a refusal means, wherever it arrives: a short one, or one that lasts, and until when. Nothing
+ * for an error that no waiting and no plan explains.
+ */
 function refusalOf(
   response: Response,
   error: ProviderError,
@@ -57,72 +63,86 @@ function refusalOf(
   if (names.includes("usage_not_included"))
     return { reason: CHATGPT_FAILURES.chatGptNotIncluded, isShort: false };
 
-  const seconds = (field: string) =>
-    typeof error[field] === "number" ? error[field] * 1000 : undefined;
-  const inMs = seconds("resets_in_seconds");
-  const stated = seconds("resets_at") ?? (inMs === undefined ? undefined : now + inMs);
   const isLimit = status === 429 || has(LIMITED);
-  const full = isLimit ? fullUntil(headers) : undefined;
-  const until = stated ?? (full || undefined);
-  if (has(USED_UP) || full === 0 || (isLimit && until && until - now > LONGEST_WAIT_MS))
-    return { reason: CHATGPT_FAILURES.chatGptUsedUp, isShort: false, until };
+  const full = isLimit ? fullUntil(headers, now) : undefined;
+  // The latest of the times that are given, and the start of 1970 if none is.
+  const ends = Math.max(
+    inMs(error.resets_at) || now + inMs(error.resets_in_seconds) || 0,
+    full ?? 0,
+  );
+  const isLong = ends - now > LONGEST_WAIT_MS;
+  if (has(USED_UP) || full === 0 || (isLimit && isLong))
+    return {
+      reason: CHATGPT_FAILURES.chatGptUsedUp,
+      isShort: false,
+      ...(ends > now && { until: ends }),
+    };
   if (!isLimit && !has(OVERLOADED) && !UNAVAILABLE.has(status)) return;
 
-  const askedMs = (retryAfterSeconds(response) ?? 0) * 1000;
-  const again = Math.max(now + askedMs, until ?? 0);
+  const until = Math.max(ends, now + (retryAfterSeconds(response) ?? 0) * 1000);
   return {
     reason: CHATGPT_FAILURES.chatGptBusy,
-    isShort: again - now <= LONGEST_WAIT_MS,
-    ...(again > now && { until: again }),
+    isShort: until - now <= LONGEST_WAIT_MS,
+    ...(until > now && { until }),
   };
 }
 
+const BEGUN = ", after its answer began";
 const UNTIL = ", until ";
 
-/** The error of a request that stays refused. It carries the time through Pi, which keeps text only. */
-const refused = ({ reason, until }: Refusal) =>
-  new Error(until ? `${reason}${UNTIL}${new Date(until).toISOString()}` : reason);
+/** The error of a request that stays refused. It says all through Pi, which keeps only its text. */
+const refused = ({ reason, until }: Refusal, begun = "") =>
+  new Error(`${reason}${begun}${until ? `${UNTIL}${new Date(until).toISOString()}` : ""}`);
 
-/** The reason for the owner in an error that left this route, and how long it lasts from now. */
+/**
+ * Why ChatGPT did not answer, from the text of an error that left this route. `isFinal` unless one
+ * more attempt is worth it, which nobody made yet if the answer had begun.
+ */
 export function chatGptFailure(
-  errorMessage: string | undefined,
-): { reason: string; tryAgainInSeconds?: number } | undefined {
-  const reason = Object.values(CHATGPT_FAILURES).find((why) => errorMessage?.startsWith(why));
-  if (!reason) return;
-  const until = Date.parse(errorMessage!.slice(reason.length + UNTIL.length));
-  return {
-    reason,
-    ...(until && { tryAgainInSeconds: Math.max(1, Math.ceil((until - Date.now()) / 1000)) }),
-  };
+  error: unknown,
+): { message: string; until?: number; isFinal: boolean } | undefined {
+  if (typeof error !== "string") return;
+  const message = Object.values(CHATGPT_FAILURES).find((why) => error.includes(why));
+  if (!message) return;
+  const until = Date.parse(error.split(UNTIL)[1] ?? "");
+  const isShort = message === CHATGPT_FAILURES.chatGptBusy && error.includes(BEGUN) && !until;
+  return { message, ...(until && { until }), isFinal: !isShort };
 }
 
-/** Whether another attempt right now would only meet the same refusal. */
-export const isRefusedForLonger = (message: string, tryAgainInSeconds?: number): boolean =>
-  message === CHATGPT_FAILURES.chatGptUsedUp ||
-  message === CHATGPT_FAILURES.chatGptNotIncluded ||
-  (message === CHATGPT_FAILURES.chatGptBusy && tryAgainInSeconds !== undefined);
+/** What the log has of a value that is not of the kind expected there: only that it was there. */
+const OTHER = "other";
+const kept = (isKept: boolean, value: unknown) =>
+  value === undefined || value === null ? undefined : isKept ? value : OTHER;
+const code = (value: unknown) =>
+  kept(typeof value === "string" && /^[a-z]+(?:_[a-z]+){0,7}$/u.test(value), value);
+const number = (value: unknown) =>
+  typeof value === "string" && /^\d{1,12}(?:\.\d{1,6})?$/u.test(value)
+    ? Number(value)
+    : kept(typeof value === "number", value);
+const truth = (value: string | null) => kept(/^(?:true|false|0|1)$/iu.test(value ?? ""), value);
 
-/** The headers that say how much of a limit is used and when it ends. No balance and no account. */
-const LIMIT_HEADER =
-  /^(?:retry-after|x-codex-active-limit|x-codex-rate-limit-reached-type|x-codex-credits-(?:has-credits|unlimited)|x-[a-z0-9-]+-(?:primary|secondary)-(?:used-percent|window-minutes|reset-at|reset-after-seconds)|x-ratelimit-(?:limit|remaining|reset)-(?:requests|tokens))$/u;
-/** A code, a number or a time. Anything else could be a sentence, and stays out of the log. */
-const PLAIN = /^[\w.:+-]{1,64}$/u;
+const WINDOW_HEADER =
+  /^x-([a-z0-9-]+)-((?:primary|secondary)-(?:used-percent|window-minutes|reset-at|reset-after-seconds))$/u;
 
-const plain = (value: unknown) =>
-  (typeof value === "string" || typeof value === "number") && PLAIN.test(`${value}`)
-    ? value
-    : undefined;
-
-function detailsOf({ status, headers }: Response, error: ProviderError) {
+/** What the log is given of a refusal: no words of it, no account and no balance. */
+function detailsOf(response: Response, error: ProviderError) {
+  const { status, headers } = response;
+  const windows = [...headers].flatMap(([name, value]) => {
+    const [, limit, what] = WINDOW_HEADER.exec(name) ?? [];
+    return what ? [[`${limit === "codex" ? limit : OTHER}-${what}`, number(value)]] : [];
+  });
   return {
     status,
-    errorType: plain(error.type),
-    errorCode: plain(error.code),
-    resetsAt: plain(error.resets_at),
-    resetsInSeconds: plain(error.resets_in_seconds),
-    limits: Object.fromEntries(
-      [...headers].filter(([name, value]) => LIMIT_HEADER.test(name) && PLAIN.test(value)),
-    ),
+    errorType: code(error.type),
+    errorCode: code(error.code),
+    resetsAt: number(error.resets_at),
+    resetsInSeconds: number(error.resets_in_seconds),
+    retryAfterSeconds: retryAfterSeconds(response),
+    activeLimit: code(headers.get("x-codex-active-limit")),
+    limitReached: code(headers.get("x-codex-rate-limit-reached-type")),
+    hasCredits: truth(headers.get("x-codex-credits-has-credits")),
+    hasUnlimitedCredits: truth(headers.get("x-codex-credits-unlimited")),
+    limits: Object.fromEntries(windows),
   };
 }
 
@@ -142,45 +162,67 @@ const isPreamble = (type: unknown) =>
   typeof type !== "string" ||
   /^(?:response\.(?:created|in_progress|queued|metadata)|codex\..+|keepalive)$/u.test(type);
 
-/**
- * Reads a stream up to the first event of its answer. ChatGPT can accept a request and then refuse
- * it there. Gives the error if that comes first, and otherwise the whole response, unread.
- */
-async function beginning(
-  response: Response,
-): Promise<{ error: ProviderError } | { answer: Response }> {
-  if (!response.body) return { answer: response };
-  const reader = response.body.getReader();
+/** The events of a stream, from its chunks: what each one is, and the error it ends the answer with. */
+function eventsOf() {
   const decoder = new TextDecoder();
-  const read: Uint8Array[] = [];
   let text = "";
-  let isOver = false;
-  search: while (!isOver) {
-    const { done, value } = await reader.read();
-    isOver = done;
-    if (value) read.push(value);
-    text += decoder.decode(value, { stream: !done });
+  return (chunk: Uint8Array | undefined) => {
+    text += decoder.decode(chunk, { stream: chunk !== undefined });
     const events = text.split(/\r?\n\r?\n/u);
-    text = isOver ? "" : events.pop()!;
-    for (const event of events) {
+    text = chunk ? events.pop()! : "";
+    return events.map((event) => {
       const data = event
         .split(/\r?\n/u)
         .flatMap((line) => (line.startsWith("data:") ? [line.slice(5).trim()] : []))
         .join("\n");
       const { type, ...rest } = parsed(data);
-      if (isPreamble(type)) continue;
-      if (type !== "response.failed" && type !== "error") break search;
-      const error = asError(type === "error" ? (rest.error ?? rest) : asError(rest.response).error);
-      if (!refusalOf(response, error)) break search;
+      const error =
+        type === "error"
+          ? asError(rest.error ?? rest)
+          : type === "response.failed"
+            ? asError(asError(rest.response).error)
+            : undefined;
+      return { type, error };
+    });
+  };
+}
+
+/**
+ * Reads a stream up to the first event of its answer. ChatGPT can accept a request and then refuse
+ * it there. Gives the error if that comes first, and otherwise the whole response. A refusal later
+ * in it ends it with what `late` makes of the error.
+ */
+async function beginning(
+  response: Response,
+  late: (error: ProviderError) => Error | undefined,
+): Promise<{ error: ProviderError } | { answer: Response }> {
+  if (!response.body) return { answer: response };
+  const reader = response.body.getReader();
+  const read: (Uint8Array | undefined)[] = [];
+  const next = async () => (await reader.read()).value;
+  const early = eventsOf();
+  for (let hasBegun = false; !hasBegun;) {
+    const chunk = await next();
+    read.push(chunk);
+    const first = early(chunk).find(({ type }) => !isPreamble(type));
+    if (first?.error && refusalOf(response, first.error)) {
       await reader.cancel();
-      return { error };
+      return { error: first.error };
     }
+    hasBegun = first !== undefined || chunk === undefined;
   }
   const { status, statusText, headers } = response;
+  const events = eventsOf();
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
-      const next = read.shift() ?? (isOver ? undefined : (await reader.read()).value);
-      if (next) controller.enqueue(next);
+      const chunk = read.length ? read.shift() : await next();
+      for (const { error } of events(chunk)) {
+        const failure = error && late(error);
+        if (!failure) continue;
+        controller.error(failure);
+        return void reader.cancel();
+      }
+      if (chunk) controller.enqueue(chunk);
       else controller.close();
     },
     cancel: (reason) => reader.cancel(reason),
@@ -190,8 +232,8 @@ async function beginning(
 
 /**
  * `base`, sending a request again that ChatGPT refused for a moment, before any answer began. A
- * request that stays refused fails with one of `CHATGPT_FAILURES`. Every other response passes as
- * it came. `onRefusal` is told of each refusal, without its words, the account or the request.
+ * request that stays refused, or is refused after its answer began, fails with one of
+ * `CHATGPT_FAILURES`. Every other response passes as it came. `onRefusal` is told of each refusal, without its words, the account or the request.
  */
 export function chatGptFetch(
   base: typeof fetch | undefined,
@@ -200,9 +242,16 @@ export function chatGptFetch(
   return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     for (let attempt = 0; ; attempt++) {
       const response = await (base ?? globalThis.fetch)(input, init);
+      const tell = (error: ProviderError, refusal: Refusal, more: Record<string, unknown>) =>
+        onRefusal({ ...detailsOf(response, error), reason: refusal.reason, ...more });
       let error: ProviderError;
       if (response.ok) {
-        const begun = await beginning(response);
+        const begun = await beginning(response, (late) => {
+          const refusal = refusalOf(response, late);
+          if (!refusal) return;
+          tell(late, refusal, { refusedIn: "answer" });
+          return refused(refusal, BEGUN);
+        });
         if ("answer" in begun) return begun.answer;
         ({ error } = begun);
       } else {
@@ -218,14 +267,8 @@ export function chatGptFetch(
       const refusal = refusalOf(response, error, now)!;
       const delay = refusal.isShort ? RESEND_DELAYS_MS[attempt] : undefined;
       const waitMs = delay && Math.max(delay, (refusal.until ?? 0) - now);
-      onRefusal({
-        ...detailsOf(response, error),
-        isInStream: response.ok,
-        reason: refusal.reason,
-        resendInMs: waitMs,
-      });
-      // A short wait is over before anybody could ask again, so it is not told.
-      if (!waitMs) throw refused(refusal.isShort ? { ...refusal, until: undefined } : refusal);
+      tell(error, refusal, { refusedIn: response.ok ? "stream" : "status", resendInMs: waitMs });
+      if (!waitMs) throw refused(refusal);
       await wait(waitMs, init?.signal ?? undefined);
     }
   }) as typeof fetch;
