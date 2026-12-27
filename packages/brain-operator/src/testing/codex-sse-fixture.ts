@@ -334,6 +334,8 @@ function offeredTools(top: Item[], input: Item[]): string[] {
       for (const tool of item.tools as Item[]) offered.add(String(tool.name));
     } else if (typeof item.content === "string" && item.content.includes("no longer available")) {
       for (const [, name] of item.content.matchAll(/^- (\S+)$/gm)) offered.delete(name!);
+    } else if (typeof item.content === "string" && item.content.includes("are available again")) {
+      for (const [, name] of item.content.matchAll(/^- (\S+)$/gm)) offered.add(name!);
     }
   }
   return [...offered];
