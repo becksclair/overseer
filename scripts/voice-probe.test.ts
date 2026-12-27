@@ -60,9 +60,9 @@ test("the others are not opened after a bad first session", () => {
   expect(worthGoingOn([])).toBe(true);
 });
 
-test("wording is told apart by persona and does not change with the clock", async () => {
-  const before = wordingOf("kate-public");
-  await Bun.sleep(5);
+test("wording is told apart by persona and does not change with the clock", () => {
+  const before = wordingOf("kate-public", new Date("2026-12-27T02:02:59.999Z"));
+  expect(wordingOf("kate-public", new Date("2026-12-27T02:03:00Z"))).toBe(before);
   expect(wordingOf("kate-public")).toBe(before);
   expect(wordingOf("marta-public")).not.toBe(before);
 });
