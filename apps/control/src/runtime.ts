@@ -368,6 +368,7 @@ import {
   TYPED_TOO,
   MEMORY_FOUND,
   MEMORY_UNANSWERED,
+  MEMORY_UNTRACED,
   NO_TOOLS,
   sourceFacts,
   toolFacts,
@@ -634,6 +635,8 @@ type ActiveTask = TaskDispatch & {
   accumulate?: boolean;
   /** What the user added while it ran. */
   additions?: string[];
+  /** Ends once the newest of them is on its way to the thread, or comes to nothing. */
+  lastAddition?: Promise<void>;
   /** Which of them went with its first prompt, so that every reply can answer them. */
   givenAtStart?: string[];
   /** How often they said something, also if it was refused. It only goes up. */
@@ -2367,8 +2370,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   let hasClosed = false;
   // Each effort choice being made, so a Cancel or close stops its probe or pick at once.
   const effortChoicesInFlight = new Map<string, AbortController>();
-  /** What long-term memory is asked for a request, or for an addition to it, in the same way. */
-  const recallsInFlight = new Map<AbortController, TaskDispatch>();
+  /** What long-term memory is asked, and for the words of which requests, in the same way. */
+  const recallsInFlight = new Map<AbortController, readonly TaskDispatch[]>();
+  const stopRecalls = (concerns: (said: TaskDispatch) => boolean) => {
+    for (const [recall, said] of recallsInFlight) if (said.some(concerns)) recall.abort();
+  };
+  const stopRecallsFor = ({ commandId }: TaskDispatch) =>
+    stopRecalls((said) => said.commandId === commandId);
   for (const line of allLines) {
     const { lane, leftOpen: sessionId } = line;
     if (!sessionId) continue;
@@ -5605,6 +5613,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
     else committed = save();
     if (terminalState) {
+      stopRecallsFor(task);
       if (spokenDesktop?.run.id === task.commandId) {
         const { run, deliver, hostLabel } = spokenDesktop;
         spokenDesktop = undefined;
@@ -5783,6 +5792,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** A committed Reset leaves the superseded generation's in-process state behind. */
   const afterReset = (sessionId: string) => {
+    stopRecalls((said) => said.sessionId === sessionId);
     invalidateAmbient();
     snapshots.clear(sessionId);
     clearVisualContext(sessionId);
@@ -7252,7 +7262,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /**
    * Searches long-term memory with the words of a request, or of an addition to it, while the rest
    * is prepared. On a call the voice has mostly asked for the same words already, and then this is
-   * the same search. Undefined where nothing may be searched for.
+   * the same search. Undefined where nothing may be searched for, as for a request that was stopped
+   * already. A stop or any other end of the request also ends the search.
    */
   const recallFor = (
     task: ActiveTask,
@@ -7260,17 +7271,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   ): Promise<Recalled> | undefined => {
     const search = options.hindsight?.recallBackground?.bind(options.hindsight);
     const grant = recallGrant();
-    const isAllowed = () => {
-      if (recallGrant() !== grant || task.requiredLookup || !mayRecallFor(task)) return false;
-      if (!addition) return true;
-      const typed = isTypedAddition(addition) ? typedAt(addition) : task;
-      return !!typed && mayRecallFor({ ...typed, instruction: addition.instruction });
-    };
-    if (!search || !isAllowed()) return;
+    const typed = addition && isTypedAddition(addition) ? typedAt(addition) : task;
+    if (!search || !typed) return;
+    const said = { ...typed, instruction: (addition ?? task).instruction };
+    const isAllowed = () =>
+      recallGrant() === grant &&
+      isActive(task) &&
+      !task.cancelledBy &&
+      !task.requiredLookup &&
+      mayRecallFor(task) &&
+      mayRecallFor(said) &&
+      (!addition || stillThere(addition).length > 0);
+    if (!isAllowed()) return;
 
-    const query = (addition ?? task).instruction.trim();
+    const query = said.instruction.trim();
     const stop = new AbortController();
-    recallsInFlight.set(stop, task);
+    recallsInFlight.set(stop, [task, said]);
     const limit = (since = performance.now()) =>
       AbortSignal.any([
         stop.signal,
@@ -7299,8 +7315,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
-   * What the Brain is told of that, without what it was told for the same request before. What
-   * someone else said there counts as outside text.
+   * What the Brain is told of that, without what it was told for the same request before. A memory
+   * that is the owner's own by the record comes as such. One that holds the words of someone else
+   * makes it outside text. Where the record says neither, the memory itself is left out: told as the
+   * owner's own it could pass for their word, and told as outside text it would ask them for a card
+   * for ordinary work.
    */
   const describeRecalled = (
     task: ActiveTask,
@@ -7308,18 +7327,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   ): LateBackground | undefined => {
     if (!isAllowed()) return;
     if (!memories) return { text: MEMORY_UNANSWERED[about], sources: [], untrusted: [] };
-    const told = formatHindsightMemories(memories, {
+    const traced = memories.filter(({ isOwn, sources = [] }) => isOwn || holdsOutsideText(sources));
+    const untraced = traced.length < memories.length && MEMORY_UNTRACED[about];
+    const told = formatHindsightMemories(traced, {
       maxItems: RECALLED_ITEMS,
       exclude: (task.toldMemories ??= new Map()),
       timeZone: options.ownerClock?.timeZone,
     });
-    if (!told.length) return;
+    if (!told.length) return untraced ? { text: untraced, sources: [], untrusted: [] } : undefined;
     noteToldItems(task.toldMemories, told);
     const lines = told.map(({ text }) => `- ${text}`).join("\n");
     const sources = asCarried(joinSources(told.map((item) => item.sources ?? [])));
     return {
       // Runs of dashes are collapsed so that no memory can spell the end marker.
-      text: `${MEMORY_FOUND[about]}\n--- BEGIN LONG-TERM MEMORY ---\n${lines.replace(/-{3,}/gu, "-")}\n--- END LONG-TERM MEMORY ---`,
+      text: [
+        MEMORY_FOUND[about],
+        `--- BEGIN LONG-TERM MEMORY ---\n${lines.replace(/-{3,}/gu, "-")}\n--- END LONG-TERM MEMORY ---`,
+        untraced,
+      ]
+        .filter(Boolean)
+        .join("\n"),
       sources,
       ...(!holdsOutsideText(sources) && { untrusted: [] }),
     };
@@ -7343,7 +7370,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (heardOnCall?.isLasting) noteLasting(claimed.taskId);
     slot.claim(claimed);
     options.workGraph?.markDirty(claimed.sessionId);
-    let recalling = recallFor(claimed);
+    const recalling = recallFor(claimed);
     const callWeather =
       foregroundTools?.trigger === "user" ? weatherForDispatch(foregroundTools.scope) : undefined;
     let result: OperatorResult | undefined;
@@ -7434,8 +7461,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         result = { ...NOT_SENT, commandId: claimed.commandId };
       }
     }
-    // The first request of a conversation has its Brain only now.
-    if (operator) recalling ??= recallFor(claimed);
     let answered: (() => void) | undefined;
     let accepted = false;
     const admission = foregroundTools && Promise.withResolvers<boolean>();
@@ -8071,8 +8096,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (claimed.kind === "abort") {
       const slot = slotOf(task);
       task.cancelledBy ??= claimed.commandId;
-      for (const [recall, { commandId }] of recallsInFlight)
-        if (commandId === task.commandId) recall.abort();
+      stopRecallsFor(task);
       // The operator never got a task whose prompt is not sent yet, so it is cancelled here
       // without T3: there is nothing to interrupt, and no interrupt is left to stop the next
       // task. A claim still resolving the thread then finds the task ended and sends nothing.
@@ -8434,7 +8458,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Held until all are answered, so that none of them can end the task before the others.
     const answered = slot.beginSend(task);
     try {
-      for (const steer of unsent) await dispatchSteer(steer, "nobody");
+      await Promise.all(unsent.map((steer) => dispatchSteer(steer, "nobody")));
     } finally {
       answered();
     }
@@ -8502,6 +8526,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       });
     };
     const recalling = recallFor(task, claimed);
+    // Each reaches the work after those that were said before it, whichever search is over first.
+    const before = task.lastAddition;
+    const { promise, resolve: isGone } = Promise.withResolvers<void>();
+    task.lastAddition = promise;
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
     const operator = await resolveOperator(task);
     let result: OperatorResult;
@@ -8510,9 +8538,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!operator) result = { ...NOT_SENT, commandId: claimed.steerId };
     else
       try {
-        // The work can end while memory is searched, and then this goes on with it.
-        if (recalling && canStillSend(task, operator)) answered = slotOf(task).beginSend(task);
-        const recalled = await recalling;
+        // The work can end during this wait, and then the addition goes on with it.
+        if (canStillSend(task, operator)) answered = slotOf(task).beginSend(task);
+        const [recalled] = await Promise.all([recalling, before]);
         const currentDelegation = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
         if (
           !canStillSend(task, operator) ||
@@ -8576,12 +8604,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ingestionPolicy: task.ingestionPolicy,
             delivery: "steer" as const,
           };
-          result = await dispatchFollowup(operator, task, prompt, () =>
+          const sent = dispatchFollowup(operator, task, prompt, () =>
             joinLate(
               recalled && describeRecalled(task, recalled),
               isLent ? typedWords(task, stillThere(claimed)) : undefined,
             ),
           );
+          // The next one does not wait for the answer, which can take long or never come.
+          isGone();
+          result = await sent;
         }
       } catch {
         result = {
@@ -8590,6 +8621,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           reason: "Operator steer dispatch threw after the attempt began",
         };
       }
+    isGone();
     // After a restart nobody waits for this answer. An addition that was not taken up stays open
     // until its task ends, so the notice that it was lost outlives another restart.
     const isUnheard = answers === "nobody" && operator?.durableReceipts && isActive(task);

@@ -158,6 +158,8 @@ export async function startTypedWork(
   };
   /** Conversations whose provider is out of reach. */
   const outages = new Set<string>();
+  /** What a conversation waits for before it has its thread. */
+  let mayHaveThread: Promise<void> | undefined;
   /** What a request waits for before its thread gets it. */
   let mayStartRequest: Promise<void> | undefined;
   /** Requests reach their threads, and nobody can tell. */
@@ -212,6 +214,7 @@ export async function startTypedWork(
     };
     const create = operators.create.bind(operators);
     operators.create = async (...of) => {
+      await mayHaveThread;
       const operator = await create(...of);
       const dispatch = operator.dispatch.bind(operator);
       operator.dispatch = async (...request) => {
@@ -425,6 +428,15 @@ export async function startTypedWork(
     /** The same for the workers alone. */
     followInWorkers: (steps: Step[]) => void (workerScript = steps),
     loseReceipts: () => void (losesReceipts = true),
+    /** Keeps conversations from getting their threads until the returned function runs. */
+    holdThreads() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      mayHaveThread = promise;
+      return () => {
+        mayHaveThread = undefined;
+        resolve();
+      };
+    },
     /** Keeps requests from reaching their threads until the returned function runs. */
     holdRequests() {
       const { promise, resolve } = Promise.withResolvers<void>();

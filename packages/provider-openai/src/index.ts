@@ -13187,8 +13187,12 @@ export class OpenAiLiveGateway {
     const promised = wanted
       .filter((turn) => kept.has(turn) && !this.isForgotten(call, turn))
       .map((turn) => this.promiseTo(call, turn));
-    if (instruction !== undefined)
-      void send({
+    const pass = async () => {
+      // Work that is still starting takes nothing yet, and these words can be for it.
+      let starting;
+      do await (starting = call.starting);
+      while (starting !== call.starting);
+      await send({
         name:
           this.opts.activeTask?.(voiceSessionId) === undefined
             ? "delegate_to_operator"
@@ -13201,6 +13205,8 @@ export class OpenAiLiveGateway {
         ...(promised.length && { promised }),
         ...wanted.map(afterHiddenQuestion).find(({ afterHiddenQuestion: is }) => is),
       });
+    };
+    if (instruction !== undefined) void pass();
   }
 
   /** Arm only after successful non-swap activation. Analysis and untrusted background

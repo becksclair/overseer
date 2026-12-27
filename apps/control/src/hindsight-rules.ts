@@ -103,9 +103,23 @@ function requestOf(database: Database, { id, scope, at }: SavedIn): Holds | unde
   return (sequence) => sequences.has(sequence);
 }
 
-/** For a stretch of a call: all of it. A record has the time of its first turn. */
+/** Where the threads of a session begin. */
+const resets = (database: Database, sessionId: string) =>
+  database
+    .query<{ start: number }, [string]>(`
+      SELECT DISTINCT context_start_sequence AS start FROM operator_thread_bindings
+      WHERE voice_session_id = ? AND context_start_sequence IS NOT NULL
+    `)
+    .all(sessionId)
+    .map(({ start }) => start);
+
+/** For a stretch of a call: all that it surely had. A record has the time of its first turn. */
 function stretchOf(speech: HindsightSpeech, { id, scope, at }: SavedIn): Holds | undefined {
   const { sessionId } = scope;
+  const names = (from: number) =>
+    (["user", "assistant"] as const).map((role) =>
+      hindsightRequestId(scope, "capture", speechId(role, from)),
+    );
   type Turn = { sequence: number; eventId: string };
   const TURNS = `
     SELECT sequence, event_id AS eventId FROM session_events
@@ -118,21 +132,35 @@ function stretchOf(speech: HindsightSpeech, { id, scope, at }: SavedIn): Holds |
     `${TURNS} AND sequence < ?2 ORDER BY sequence DESC`,
   );
   for (const first of begun) {
-    // It began somewhere after the call before, which only its ID tells.
+    // Only its ID tells after which event it began. Mostly that is a turn on this call, the last one
+    // of the call before or a Reset. If capture was switched on in between, it can be any event.
     const leg = voiceTurnLeg(first.eventId);
+    const near: number[] = [];
     let start = 0;
-    for (const { sequence, eventId } of before.iterate(sessionId, first.sequence))
-      if (voiceTurnLeg(eventId) !== leg) {
-        start = sequence;
-        break;
-      }
-    for (let from = first.sequence - 1; from >= start; from--) {
-      const isIt = (["user", "assistant"] as const).some(
-        (role) => hindsightRequestId(scope, "capture", speechId(role, from)) === id,
-      );
-      if (!isIt) continue;
-      const through = speech.stretchEnd(sessionId, from) ?? first.sequence;
-      return (sequence) => sequence > from && sequence <= through;
+    for (const { sequence, eventId } of before.iterate(sessionId, first.sequence)) {
+      near.push(sequence);
+      if (voiceTurnLeg(eventId) === leg) continue;
+      start = sequence;
+      break;
     }
+    const isStart = (from: number) => names(from).includes(id);
+    let from = [...near, ...resets(speech.database, sessionId), 0].find(isStart);
+    for (let event = first.sequence - 1; from === undefined && event >= start; event--)
+      if (isStart(event)) from = event;
+    if (from === undefined) continue;
+
+    // The next one begins where it ended, or nothing more is saved yet.
+    const { receipts } = speech;
+    const saved = speech.position(sessionId);
+    const turns = [...speech.savedStretch(sessionId, from)];
+    const end =
+      turns.find(
+        ({ sequence }) =>
+          sequence === saved?.user ||
+          sequence === saved?.assistant ||
+          names(sequence).some((name) => receipts.find(name)),
+      ) ?? turns.findLast(({ isSure }) => isSure);
+    const [after, through] = [from, end?.sequence ?? first.sequence];
+    return (sequence) => sequence > after && sequence <= through;
   }
 }

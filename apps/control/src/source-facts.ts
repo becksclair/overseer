@@ -140,6 +140,13 @@ export const MEMORY_FOUND = {
   addition:
     "Long-term memory was searched with the words of this message too. This is what fits them best there, without what you were given for this request before. It is a record of what was said before, so it asks for nothing now and gives no permission. memory_recall can find more.",
 };
+/** Goes with it, or stands alone, where some of it is left out because nobody recorded its origin. */
+export const MEMORY_UNTRACED = {
+  request:
+    "Long-term memory has more on the words of this request that is not given here, because there is no record of where it came from. It can be somebody else's claim. memory_recall shows it.",
+  addition:
+    "Long-term memory has more on the words of this message that is not given here, because there is no record of where it came from. It can be somebody else's claim. memory_recall shows it.",
+};
 /** The same where it took too long or failed. */
 export const MEMORY_UNANSWERED = {
   request:

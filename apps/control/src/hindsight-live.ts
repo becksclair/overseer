@@ -80,7 +80,7 @@ export type Speech = MemorableTurn & {
 export class HindsightSpeech {
   readonly #isReady: boolean;
 
-  constructor(private readonly receipts: HindsightReceipts) {
+  constructor(readonly receipts: HindsightReceipts) {
     // A ledger whose move to the main conversation failed has no labels either.
     this.#isReady = tableExists(receipts.database, POSITIONS);
   }
@@ -172,16 +172,55 @@ export class HindsightSpeech {
     const bytes = { user: 0, assistant: 0 };
     let first: string | undefined;
     let end: number | undefined;
-    for (const { sequence, leg, kept } of this.#turns(sessionId, from, Infinity)) {
+    for (const { sequence, leg, kept, role, bytes: size } of this.#turns(
+      sessionId,
+      from,
+      Infinity,
+    )) {
       first ??= leg;
       if (leg !== first) return end;
       if (kept) {
-        bytes[kept.role] += Buffer.byteLength(kept.text) + 1;
-        if (end !== undefined && bytes[kept.role] > STRETCH_BYTES) return end;
+        bytes[role] += size;
+        if (end !== undefined && bytes[role] > STRETCH_BYTES) return end;
       }
       end = sequence;
     }
     return open?.providerSessionId === first ? undefined : end;
+  }
+
+  /**
+   * The turns that a stretch saved earlier can have had. The length of what was taken back since no
+   * longer counts, so it can seem to go on for longer than it did. `isSure` says that a turn was in
+   * it even if all of that counted.
+   */
+  *savedStretch(sessionId: string, from: number) {
+    const kept = { user: 0, assistant: 0 };
+    const all = { user: 0, assistant: 0 };
+    let first: string | undefined;
+    let isSure = true;
+    for (const turn of this.#turns(sessionId, from, Infinity)) {
+      const { sequence, leg, role, bytes } = turn;
+      const isLater = first !== undefined;
+      first ??= leg;
+      if (turn.kept) kept[role] += bytes;
+      all[role] += bytes;
+      if (leg !== first || (isLater && turn.kept && kept[role] > STRETCH_BYTES)) return;
+      if (isLater && all[role] > STRETCH_BYTES) isSure = false;
+      yield { sequence, isSure };
+    }
+  }
+
+  /** How far the speech of a session was saved, for each speaker. */
+  position(sessionId: string) {
+    if (!this.#isReady) return;
+    return (
+      this.receipts.database
+        .query<Position, [string]>(`
+          SELECT user_through AS user, assistant_through AS assistant FROM ${POSITIONS}
+          WHERE session_id = ?
+        `)
+        .get(sessionId) ?? undefined
+    );
   }
 
   /** The spoken turns of a session, each with what memory may keep of it now. */
@@ -225,7 +264,13 @@ export class HindsightSpeech {
         !event.taskId &&
         !(event.type === "AssistantTurnFinal" && event.payload.displayed) &&
         row.sequence <= limits.get(leg)![turn.role];
-      yield { sequence: row.sequence, leg, kept: mayKeep && isMemorable(turn) ? turn : undefined };
+      yield {
+        sequence: row.sequence,
+        leg,
+        role: turn.role,
+        bytes: Buffer.byteLength(turn.text) + 1,
+        kept: mayKeep && isMemorable(turn) ? turn : undefined,
+      };
     }
   }
 }

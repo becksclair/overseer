@@ -245,8 +245,8 @@ export class CollectiveMemory {
   readonly #lifetime = new AbortController();
   #captureReady?: Promise<z.infer<typeof identity>>;
   #revokeCard?: () => void;
-  /** Tells what was spoken on a call. Without it, nothing is said of how a memory came about. */
-  receipts?: Pick<HindsightReceipts, "spoken">;
+  /** Tells how a memory came about. Without it, nothing is said of that. */
+  receipts?: Pick<HindsightReceipts, "spoken" | "owners">;
   /** Tells from which of these memories rules were saved that are no longer as they were. */
   outdatedRules?: (
     saved: readonly { id: string; at: string }[],
@@ -461,6 +461,9 @@ export class CollectiveMemory {
     const ours = shown.flatMap(({ saved }) => saved ?? []);
     const spoken = this.receipts?.spoken(ours);
     const outdated = this.outdatedRules?.(ours);
+    const owners = this.receipts?.owners(
+      shown.flatMap(({ claim, saved }) => (saved ? { ...saved, role: claim.sourceRole } : [])),
+    );
     const rules = new Map<Claim, OutdatedRules>();
     for (const { claim, saved } of shown) {
       if (!saved) continue;
@@ -471,16 +474,21 @@ export class CollectiveMemory {
     const byId = new Map(shown.map((entry) => [entry.found.claim_id, entry]));
     /** Who else wrote each, or a part of it. */
     const writers = new Map<Claim, readonly string[]>();
+    const own = new Set<Claim>();
     const isSettled = new Set<Claim>();
     // The service does not repeat the labels in what it writes from a memory. It can write a summary
     // from others, and those come first.
-    const settle = ({ claim, found }: (typeof shown)[number]): Claim => {
+    const settle = ({ claim, found, saved }: (typeof shown)[number]): Claim => {
       if (isSettled.has(claim)) return claim;
       isSettled.add(claim);
       const from = found.source_fact_ids.map((id) => {
         const source = byId.get(id);
         return source && settle(source);
       });
+      const isOwn = saved
+        ? found.domain !== "shared" && owners?.has(saved.id)
+        : from.length > 0 && from.every((source) => source && own.has(source));
+      if (isOwn) own.add(claim);
       const drawn = joinSources(from.map((source) => source?.sources ?? []));
       if (!claim.sources && areNamed(drawn) && drawn.length) claim.sources = drawn;
       const since = [claim, ...from].flatMap((one) => (one && rules.get(one)) ?? []);
@@ -532,6 +540,11 @@ export class CollectiveMemory {
           }),
         ),
       ],
+      /**
+       * Those that the ledger shows to be from the owner's own conversation, and the summaries of
+       * nothing else. What they drew on outside is in their sources all the same.
+       */
+      own: own as ReadonlySet<Claim>,
       truncated: reduced || (result.truncated ?? result.items.length >= recallLimit),
       omitted: (result.omitted ?? []).reduce(
         (total, entry) => total + entry.count,
