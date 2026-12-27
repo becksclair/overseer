@@ -245,15 +245,11 @@ describe("a new leg begins", () => {
     expect(choose().sessionId).toBe("before");
   });
 
-  test("not for another Brain that its thread takes over, unless somebody called in it", () => {
+  test("not for another Brain that its thread takes over", () => {
     begin("before");
     followsSettings = true;
     change(anotherBrain);
     expect(choose().sessionId).toBe("before");
-    const { isCallersThread } = ledger;
-    ledger.isCallersThread = (sessionId) => sessionId === "before";
-    expect(choose().mode).toBe("start");
-    ledger.isCallersThread = isCallersThread;
     change(anotherVoice);
     expect(choose().mode).toBe("start");
   });
@@ -358,4 +354,13 @@ describe("whatever changed, a device stays with", () => {
     ledger.database.run("UPDATE brain_subagents SET status = 'completed'");
     expect(choose().mode).toBe("start");
   });
+});
+
+// A daemon that stops in the middle leaves the first for good, and nothing ends the second.
+test.each(["sending", "indeterminate"])("a result for a call that stays %s keeps none", (state) => {
+  begin("before");
+  delegate(ledger, "before", "call", exchange(ledger, "before", "Question", "Answer"));
+  outdate();
+  ledger.database.run("UPDATE delegations SET callback_state = ?", [state]);
+  expect(choose().mode).toBe("start");
 });

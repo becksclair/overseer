@@ -53,7 +53,7 @@ import {
 } from "@overseer/protocol";
 import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
-import { LANES } from "./operator-lanes.ts";
+import { goesOnStill, LANES } from "./operator-lanes.ts";
 import { localClock, OwnerClock } from "./owner-clock.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
@@ -301,6 +301,7 @@ import {
   parseCommandEnvelope,
   parseClientDeliveryControlClientMessage,
   parseClientDeliveryControlServerMessage,
+  type ClientDeliveryControlServerMessage,
   sessionDeletionStatusSchema,
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
   OPERATOR_RUNTIME_MODES,
@@ -504,6 +505,10 @@ type SocketData = {
   androidScreen?: AndroidScreenCapture;
   sessionId?: string;
   epoch?: number;
+  /** The thread that the app was told of when it connected. */
+  thread?: Thread;
+  /** The device goes on with another session. */
+  isVisit?: boolean;
   /** Its camera, video and desktop access were given up, as it closed or was displaced. */
   isReleased?: boolean;
   owner?: SessionOwner;
@@ -1389,6 +1394,36 @@ function principal(value: boolean | AuthPrincipal): AuthPrincipal | undefined {
   return value === false ? undefined : value;
 }
 
+type Thread = { threadGeneration: number; contextEpoch: number };
+
+/**
+ * The present thread of a connection whose app was told of an earlier one, if the conversation goes
+ * on from that one. An app hears of its thread only when it connects, and refuses what names
+ * another, so a change of model would cost it all results until it connects again.
+ */
+function threadSince(ledger: Ledger, { sessionId, thread }: SocketData): Thread | undefined {
+  const now = sessionId && thread ? ledger.operatorGeneration(sessionId) : undefined;
+  if (!now || now.threadGeneration === thread!.threadGeneration) return;
+  return goesOnStill(ledger.database, sessionId!, thread!.threadGeneration) ? now : undefined;
+}
+
+/** Sends an app something about its results, in terms of the thread that it knows. */
+function sendDelivery(
+  ledger: Ledger,
+  socket: { send(data: string): unknown },
+  data: SocketData,
+  message: ClientDeliveryControlServerMessage,
+): void {
+  const known = threadSince(ledger, data) && data.thread;
+  const inKnownTerms = (key: string, value: unknown) => {
+    if (!known) return value;
+    if (key === "threadGeneration" || key === "expectedThreadGeneration")
+      return known.threadGeneration;
+    return key === "contextEpoch" || key === "expectedContextEpoch" ? known.contextEpoch : value;
+  };
+  socket.send(JSON.stringify(parseClientDeliveryControlServerMessage(message), inKnownTerms));
+}
+
 function handleClientDeliveryMessage(
   ledger: Ledger,
   socket: { send(data: string): unknown },
@@ -1406,30 +1441,30 @@ function handleClientDeliveryMessage(
     fence.connectionEpoch !== data.epoch
   )
     throw new Error("Client delivery identity does not match the authenticated socket");
-  const response =
-    message.type === "client.delivery.read"
-      ? parseClientDeliveryControlServerMessage({
-          type: "client.delivery.batch",
-          batch: ledger.clientDeliveries(message.request),
-        })
-      : message.type === "client.delivery.ack"
-        ? parseClientDeliveryControlServerMessage({
-            type: "client.delivery.receipt",
-            receipt: ledger.acknowledgeClientDelivery(message.ack),
-          })
-        : (() => {
-            const recovered = ledger.claimLatestLateOutcomeRecovery(message.request);
-            return recovered
-              ? parseClientDeliveryControlServerMessage({
-                  type: "client.delivery",
-                  delivery: recovered.delivery,
-                })
-              : parseClientDeliveryControlServerMessage({
-                  type: "client.late_outcome.empty",
-                  result: message.request,
-                });
-          })();
-  socket.send(JSON.stringify(response));
+  const now = threadSince(ledger, data);
+  if (now && fence.expectedThreadGeneration === data.thread?.threadGeneration) {
+    fence.expectedThreadGeneration = now.threadGeneration;
+    fence.expectedContextEpoch = now.contextEpoch;
+  }
+  if (message.type === "client.delivery.read")
+    return sendDelivery(ledger, socket, data, {
+      type: "client.delivery.batch",
+      batch: ledger.clientDeliveries(message.request),
+    });
+  if (message.type === "client.delivery.ack")
+    return sendDelivery(ledger, socket, data, {
+      type: "client.delivery.receipt",
+      receipt: ledger.acknowledgeClientDelivery(message.ack),
+    });
+  const recovered = ledger.claimLatestLateOutcomeRecovery(message.request);
+  sendDelivery(
+    ledger,
+    socket,
+    data,
+    recovered
+      ? { type: "client.delivery", delivery: recovered.delivery }
+      : { type: "client.late_outcome.empty", result: message.request },
+  );
 }
 
 function readCallDevice(
@@ -2848,14 +2883,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       payload: { kind: "voice_update_batch", batch },
     });
     if (!result.duplicate)
-      (socket as any).send(
-        JSON.stringify(
-          parseClientDeliveryControlServerMessage({
-            type: "client.delivery",
-            delivery: result.delivery,
-          }),
-        ),
-      );
+      sendDelivery(ledger, socket as any, data, {
+        type: "client.delivery",
+        delivery: result.delivery,
+      });
   };
 
   const notifyDecisionWaiters = () => {
@@ -4911,8 +4942,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
           notifySettingsChanged();
           // An app that is open sees at once what the model can do.
-          for (const id of new Set([...clients.values()].flatMap((data) => data.sessionId ?? [])))
-            followSettings(id);
+          for (const { sessionId, isVisit } of clients.values())
+            if (sessionId && !isVisit) followSettings(sessionId);
           return json(updated);
         } catch (error) {
           if (busy(error)) return ledgerBusy();
@@ -6264,6 +6295,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }
             })();
             const generation = ledger.operatorGeneration(init.sessionId);
+            data.thread = generation;
+            data.isVisit = init.visit;
             const acceptsCalendar =
               value.callCalendar === 1 &&
               !!voiceCallId &&
@@ -6327,14 +6360,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 expectedContextEpoch: generation.contextEpoch,
                 afterCursor: 0,
               }))
-                socket.send(
-                  JSON.stringify(
-                    parseClientDeliveryControlServerMessage({
-                      type: "client.delivery",
-                      delivery,
-                    }),
-                  ),
-                );
+                sendDelivery(ledger, socket, data, { type: "client.delivery", delivery });
             data.sessionChannel = init.sessionChannel;
             const phoneLineDeviceId =
               init.sessionChannel === "phone_call"
@@ -9128,14 +9154,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         owner: data.owner,
       });
       if (!result.duplicate)
-        (socket as any).send(
-          JSON.stringify(
-            parseClientDeliveryControlServerMessage({
-              type: "client.delivery",
-              delivery: result.delivery,
-            }),
-          ),
-        );
+        sendDelivery(ledger, socket as any, data, {
+          type: "client.delivery",
+          delivery: result.delivery,
+        });
       return result;
     },
     /** `rest` is what is left to tell of it, if the call has been told a part. */
@@ -9176,14 +9198,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         rest,
       );
       if (result && !result.duplicate)
-        (socket as any).send(
-          JSON.stringify(
-            parseClientDeliveryControlServerMessage({
-              type: "client.delivery",
-              delivery: result.delivery,
-            }),
-          ),
-        );
+        sendDelivery(ledger, socket as any, data, {
+          type: "client.delivery",
+          delivery: result.delivery,
+        });
       return result;
     },
     broadcastPluginsChanged(fingerprint: string): void {

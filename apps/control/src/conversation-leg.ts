@@ -25,8 +25,8 @@ const IS_OF_QUEUED = (work: string) => `EXISTS (
 /**
  * What runs in a leg and would be left behind. A callback that waits for the end of its request
  * says nothing about that request, which can still be queued. Two things do not count, since
- * nothing ever ends them: a callback whose delivery stays uncertain, and a coding thread that has
- * its instructions, because the ledger does not say whether it still works on them.
+ * nothing ever ends them: a callback that may have been delivered, and a coding thread that has its
+ * instructions, because the ledger does not say whether it still works on them.
  */
 const HAS_ACTIVE_WORK = (leg: string) => `(
   EXISTS (SELECT 1 FROM task_dispatches WHERE session_id = ${leg}.session_id
@@ -36,8 +36,6 @@ const HAS_ACTIVE_WORK = (leg: string) => `(
     AND NOT ${IS_OF_QUEUED("action")})
   OR EXISTS (SELECT 1 FROM delegation_steers steer WHERE steer.session_id = ${leg}.session_id
     AND steer.state IN ('pending', 'dispatching') AND NOT ${IS_OF_QUEUED("steer")})
-  OR EXISTS (SELECT 1 FROM delegations WHERE session_id = ${leg}.session_id
-    AND callback_state = 'sending')
   OR EXISTS (SELECT 1 FROM coordinator_worker_tasks WHERE session_id = ${leg}.session_id
     AND state = 'active')
   OR EXISTS (SELECT 1 FROM coding_worker_jobs WHERE session_id = ${leg}.session_id
@@ -94,7 +92,7 @@ const frozen = (settings: VoiceSettings, persona: PersonaSnapshot) => {
 /**
  * The leg that a device goes on with. The owner has one conversation, so no client asks them to
  * begin or pick one: a leg only ends where its persona or voice no longer is the one that they
- * chose, or its Brain model if the thread cannot follow. Nothing is written. A leg that has yet to
+ * chose, or its Brain model if threads do not follow that. Nothing is written. A leg that has yet to
  * begin has an ID that follows from what is there, so it is the same one until it exists, for two
  * requests at once and after a restart.
  */
@@ -109,7 +107,7 @@ export function chooseLeg(
     brainSelection: BrainSelection;
     /** Whether the owner's threads take over the model that Settings has now. */
     followsSettings?: boolean;
-    /** Also while the call is still being connected, or its media may recover. */
+    /** Also while the call is still being connected or given a result, or its media may recover. */
     hasLiveCall: (sessionId: string) => boolean;
   },
 ): Omit<ConversationLeg, "afterSequence"> {
@@ -153,7 +151,7 @@ export function chooseLeg(
       return false;
     const { desired } = ledger.sessionSettings(sessionId);
     if (frozen(desired, persona) !== wanted) return false;
-    if (followsSettings && !ledger.isCallersThread(sessionId)) return true;
+    if (followsSettings) return true;
     const thread = ledger.operatorBinding(sessionId);
     return (
       isChosen(brainSelection(desired)) &&

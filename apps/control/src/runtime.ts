@@ -2672,9 +2672,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       connection && (connection.state !== "closed" || connection.pendingMediaReplacement);
     return isUnended ? callIdForUsage(connection) : undefined;
   };
-  /** Also while the call is being set up, or can still go on. */
+  /** The results that a call is being given right now, by delegation, with their sessions. */
+  const resultsUnderWay = new Map<string, string>();
+  /**
+   * Whether a call is being given a result there. The ledger alone does not tell: a daemon that
+   * stopped meanwhile leaves the same record for good.
+   */
+  const isGivenResult = (sessionId: string) => [...resultsUnderWay.values()].includes(sessionId);
+  /** Also while the call is being set up, can still go on, or is given a last result. */
   const isOnCall = (sessionId: string) =>
-    unendedCallId(sessionId) !== undefined || hasLiveCall(sessionId);
+    unendedCallId(sessionId) !== undefined || hasLiveCall(sessionId) || isGivenResult(sessionId);
   // A task that asks for the transcript gets what the call that is up said, and no other one's.
   ledger.liveCallId = liveCallId;
   /** A hang-up that the provider has yet to confirm is no call that anyone is in. */
@@ -3131,7 +3138,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           return options.operators.brainSelection?.(model) ?? model;
         },
         followsSettings: pickedBrain() !== undefined,
-        hasLiveCall,
+        hasLiveCall: (sessionId) => hasLiveCall(sessionId) || isGivenResult(sessionId),
       }),
     onError: options.onError,
   });
@@ -5144,6 +5151,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       keepStates(claimed, "parts", finished, states);
       noteAnswerHeard(claimed.sessionId, claimed.taskId, states);
     };
+    resultsUnderWay.set(claimed.delegationId, claimed.sessionId);
     try {
       const kept = await realtime.sendFunctionOutput({
         voiceSessionId: claimed.sessionId,
@@ -5201,6 +5209,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.onError?.(error);
       // It may not have been heard.
       showResultNote(event);
+    } finally {
+      resultsUnderWay.delete(claimed.delegationId);
     }
   };
 
@@ -5717,17 +5727,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   };
 
-  /** What a new thread of this session asks for. The owner's own takes what Settings has now. */
+  /**
+   * What a new thread of this session asks for. One in the owner's conversation takes what Settings
+   * has now. A session with a public persona is never part of that, nor one that a caller was on.
+   */
   const askedModel = (sessionId: string): OperatorModelSelection =>
     operatorModel(
-      isPrivateConversation(sessionId) && pickedBrain()
+      ledger.conversation.has(sessionId) && pickedBrain()
         ? ledger.defaultSettings().settings
         : ledger.sessionSettings(sessionId).desired,
     );
 
   /**
    * Goes on with the model that the owner has picked in Settings, before their next work begins. The
-   * thread keeps its model while something needs it, and for good if somebody called in it.
+   * thread keeps its model while something needs it.
    */
   const followSettings = (sessionId: string): void => {
     try {
@@ -5736,7 +5749,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!picked || !binding || driverOf(targetFromBinding(binding)) !== "brain") return;
       const { providerId, modelId, threadGeneration } = binding;
       if (providerId === picked.instanceId && modelId === picked.model) return;
-      if (!isPrivateConversation(sessionId) || ledger.isCallersThread(sessionId)) return;
+      if (!ledger.conversation.has(sessionId)) return;
       const isHeld =
         isOnCall(sessionId) ||
         runningIn(sessionId).length > 0 ||

@@ -3544,10 +3544,15 @@ export class Ledger {
     });
   }
 
-  /** Why the thread of a session has to keep its model for now. */
+  /**
+   * Why the thread of a session has to keep its model for now. Each reason ends once nothing runs.
+   * A result that a call was to be told is none: it is on record for the session, whichever thread
+   * goes on, and one that a call may not have heard would otherwise count for good.
+   */
   whatHoldsModel(sessionId: string, threadGeneration: number): string | undefined {
     return (
-      this.sessionLifecycleBlockerInside(sessionId) ??
+      this.openWorkInside(sessionId) ??
+      this.settlingInside(sessionId) ??
       whatHoldsThread(this.database, sessionId, threadGeneration)
     );
   }
@@ -8011,7 +8016,8 @@ export class Ledger {
       return "while the operator is settling";
   }
 
-  private sessionLifecycleBlockerInside(
+  /** What belongs to a request that has not ended. */
+  private openWorkInside(
     sessionId: string,
     endedTaskIds: readonly string[] = [],
   ): string | undefined {
@@ -8062,6 +8068,19 @@ export class Ledger {
       return "by an outstanding operator action";
     if (outstanding("delegation_steers", ["pending", "dispatching", "indeterminate"]))
       return "by an outstanding delegation steer";
+  }
+
+  private settlingInside(sessionId: string): string | undefined {
+    if (this.settlingOwnersInside().some((settling) => !settling || settling === sessionId))
+      return "while the operator is settling";
+  }
+
+  private sessionLifecycleBlockerInside(
+    sessionId: string,
+    endedTaskIds: readonly string[] = [],
+  ): string | undefined {
+    const openWork = this.openWorkInside(sessionId, endedTaskIds);
+    if (openWork) return openWork;
     const outstandingCallback = this.database
       .query<{ found: number }, [string, string]>(`
         SELECT 1 AS found FROM delegations d
@@ -8087,8 +8106,7 @@ export class Ledger {
       `)
       .get(sessionId);
     if (pendingSettings !== null) return "by a pending settings update";
-    if (this.settlingOwnersInside().some((settling) => !settling || settling === sessionId))
-      return "while the operator is settling";
+    return this.settlingInside(sessionId);
   }
 
   private assertSessionResetAllowedInside(

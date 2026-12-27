@@ -1,7 +1,12 @@
 /** The threads that the owner has on their devices go on with the Brain model picked in Settings. */
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { FIREWORKS_BRAIN_MODEL, FIREWORKS_GLM_MODEL } from "@overseer/operator-contract";
-import { type VoiceSettings, withBrainChoice } from "@overseer/protocol";
+import {
+  createOwningClientDeliveryController,
+  owningClientSessionSchema,
+  type VoiceSettings,
+  withBrainChoice,
+} from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import {
   connect,
@@ -12,7 +17,7 @@ import {
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { reset } from "./main-conversation-fixture.ts";
-import { openCall } from "./phone-runtime-fixture.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { CARDS, startTypedWork, write } from "./typed-work-fixture.ts";
 
@@ -32,8 +37,8 @@ afterEach(() => expect(errors.splice(0)).toEqual([]));
 type Work = Awaited<ReturnType<typeof startTypedWork>>;
 
 /** The owner's phone with a thread on the daemon's default model. */
-async function begun() {
-  const work = await startTypedWork({ onError });
+async function begun(openAiRealtime = new FakePhoneRealtime()) {
+  const work = await startTypedWork({ onError, openAiRealtime });
   enrollPhone(work.ledger, "phone");
   const phone = await work.owner(PHONE, "phone", { ...CARDS, chatApprovalCards: 1 });
   await phone.say("first", "Ottilie is my aunt", [], ["answers"]);
@@ -42,6 +47,14 @@ async function begun() {
 }
 
 const modelOf = ({ ledger }: Work, sessionId = PHONE) => ledger.operatorBinding(sessionId)?.modelId;
+
+/** The session that the daemon has the phone go on with. */
+async function legOf({ runtime }: Work) {
+  const page = await fetch(`http://127.0.0.1:${runtime.port}/v1/conversation`, {
+    headers: { "x-client-id": "android:phone" },
+  });
+  return ((await page.json()) as { leg: { sessionId: string; mode: string } }).leg;
+}
 
 /** Saves the model in Settings, as an app does. */
 async function pick({ runtime }: Work, model: string) {
@@ -82,19 +95,20 @@ test("the next request on the phone runs on the picked model, and knows what cam
   expect(work.ledger.operatorGeneration(PHONE)?.threadGeneration).toBe(2);
 });
 
-test("a device that is connected gets the picked model at once", async () => {
-  const { work } = await begun();
-  await pick(work, NEW);
-  expect(modelOf(work)).toBe(NEW);
-});
+test.each(["session", "archived_session"])(
+  "a connected device gets it at once in a %s",
+  async (kind) => {
+    const { work } = await begun();
+    work.ledger.database.run("UPDATE conversation_legs SET kind = ?", [kind]);
+    await pick(work, NEW);
+    expect(modelOf(work)).toBe(NEW);
+  },
+);
 
 test("an app that comes back goes on with its leg, which can take over the picked model", async () => {
   const { work, phone } = await begun();
   await whileAway(work, phone, () => pick(work, NEW));
-  const page = await fetch(`http://127.0.0.1:${work.runtime.port}/v1/conversation`, {
-    headers: { "x-client-id": "android:phone" },
-  });
-  expect(await page.json()).toMatchObject({ leg: { sessionId: PHONE, mode: "resume" } });
+  expect(await legOf(work)).toMatchObject({ sessionId: PHONE, mode: "resume" });
 });
 
 test("nothing moves until the owner has picked a model that can run", async () => {
@@ -204,6 +218,194 @@ test("a call of the owner begins on the picked model, and keeps the one that it 
   expect((await openAiCall(work.runtime, "DELETE", call, headers)).status).toBe(200);
   await back.say("after", "And now?", [], ["answers"]);
   expect(modelOf(work)).toBe(OLD);
+});
+
+type Owner = Awaited<ReturnType<Work["owner"]>>;
+
+/** The owner asks for something on a call from their phone, which stays up. */
+async function calledOn(work: Work, phone: Owner) {
+  const call = { sessionId: PHONE, connectionEpoch: phone.socket.epoch };
+  const headers = { "x-client-id": "android:phone" };
+  expect((await openAiCall(work.runtime, "POST", call, headers)).status).toBe(200);
+  await work.runtime.handleOpenAiFunctionCall({
+    voiceSessionId: PHONE,
+    providerSessionId: `rtc_${PHONE}`,
+    providerCallId: "ferns",
+    name: "delegate_to_operator",
+    instruction: "Look after the ferns",
+  });
+  const hangUp = async () =>
+    expect((await openAiCall(work.runtime, "DELETE", call, headers)).status).toBe(200);
+  return { hangUp };
+}
+
+async function called(realtime?: FakePhoneRealtime) {
+  const { work, phone } = await begun(realtime);
+  return { work, phone, ...(await calledOn(work, phone)) };
+}
+
+/** What the ledger has about the results that calls were to be given. */
+const callbacks = ({ ledger }: Work) =>
+  ledger.database.query("SELECT callback_state AS state, updated_at FROM delegations").all();
+const hasCallback = (work: Work, state: string) => () =>
+  JSON.stringify(callbacks(work)).includes(`"${state}"`);
+
+describe("once a call is over, a result for it", () => {
+  test("that could not be sent holds nothing, stays on record and is not tried again", async () => {
+    let tries = 0;
+    class Broken extends FakePhoneRealtime {
+      override async sendFunctionOutput() {
+        tries++;
+        throw new Error("The connection broke");
+      }
+    }
+    const { work, phone, hangUp } = await called(new Broken());
+    await until(hasCallback(work, "indeterminate"));
+    await hangUp();
+    expect(errors.splice(0)).toEqual([new Error("The connection broke")]);
+    const before = callbacks(work);
+    const back = await whileAway(work, phone, () => pick(work, NEW));
+    const [asked] = await back.say("next", "And now?", [], ["answers"]);
+    expect(modelOf(work)).toBe(NEW);
+    expect(asked!.text).toContain("Look after the ferns");
+    expect(callbacks(work)).toEqual(before);
+    expect(tries).toBe(1);
+  });
+
+  test("holds nothing either if the daemon was killed while it was sent", async () => {
+    const copies: Uint8Array[] = [];
+    class Killed extends FakePhoneRealtime {
+      override async sendFunctionOutput() {
+        copies.push(work.ledger.database.serialize());
+      }
+    }
+    const { work, phone, hangUp } = await called(new Killed());
+    await until(hasCallback(work, "sent"));
+    await hangUp();
+    phone.socket.close();
+    await work.kill(copies[0]!);
+    const before = callbacks(work);
+    expect(before).toMatchObject([{ state: "sending" }]);
+    await pick(work, NEW);
+    const back = await work.owner(PHONE, "phone");
+    await back.say("next", "And now?", [], ["answers"]);
+    expect(modelOf(work)).toBe(NEW);
+    expect(callbacks(work)).toEqual(before);
+    expect(copies).toHaveLength(1);
+  });
+
+  // The record of a result that cannot be told to a later call stays like this for good.
+  test("that no later call can be told holds nothing", async () => {
+    const { work, hangUp } = await called();
+    await until(hasCallback(work, "sent"));
+    await hangUp();
+    work.ledger.database.run("UPDATE delegations SET callback_state = 'eligible'");
+    await pick(work, NEW);
+    expect(modelOf(work)).toBe(NEW);
+  });
+
+  test("holds the thread while it is still being sent", async () => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    class Slow extends FakePhoneRealtime {
+      override sendFunctionOutput = () => promise;
+    }
+    const { work, phone, hangUp } = await called(new Slow());
+    await until(hasCallback(work, "sending"));
+    await hangUp();
+    await pick(work, NEW);
+    expect(modelOf(work)).toBe(OLD);
+    // Meanwhile the phone stays in a leg that would end otherwise.
+    work.ledger.conversation.withhold(PHONE);
+    expect((await legOf(work)).sessionId).toBe(PHONE);
+    resolve();
+    await until(hasCallback(work, "sent"));
+    expect((await legOf(work)).mode).toBe("start");
+    await phone.say("next", "And now?", [], ["answers"]);
+    expect(modelOf(work)).toBe(NEW);
+  });
+});
+
+test("an app that stays connected still gets results after its thread has moved", async () => {
+  const { work, phone } = await begun();
+  const { socket } = phone;
+  const identity = owningClientSessionSchema.parse(
+    socket.messages.find(({ type }) => type === "session"),
+  );
+  const heard: string[] = [];
+  /** As both apps read their results: whatever names another thread is refused. */
+  const reader = createOwningClientDeliveryController({
+    identity: () => identity,
+    send: async (message) => socket.send(message),
+    onStatus: () => {},
+    onLateOutcome({ payload }) {
+      heard.push(payload.outcome.information);
+      return {};
+    },
+  });
+  let read = 0;
+  /** Reads what comes until there is an answer to what the app asked for. */
+  const answerTo = async (asked: Promise<boolean>) => {
+    let answer: boolean | undefined;
+    void asked.then((value) => (answer = value));
+    await until(async () => {
+      for (; read < socket.messages.length; read++) {
+        const message = socket.messages[read]!;
+        if (String(message.type).startsWith("client.")) await reader.handle(message);
+      }
+      return answer !== undefined || socket.errors.length > 0;
+    });
+    expect(socket.errors).toEqual([]);
+    return answer;
+  };
+
+  // The call ends before she is done, so the result is kept for later.
+  const release = work.keepBusy();
+  const { hangUp } = await calledOn(work, phone);
+  await hangUp();
+  release();
+  const isKept = () =>
+    work.ledger.database.query("SELECT 1 FROM late_outcome_candidates").get() !== null;
+  await until(isKept);
+  await pick(work, NEW);
+  expect(modelOf(work)).toBe(NEW);
+
+  expect(await answerTo(reader.requestLateOutcome())).toBe(true);
+  expect(heard).toEqual(["Done"]);
+  // The daemon has the receipt, so there is no more to tell.
+  expect(await answerTo(reader.requestLateOutcome())).toBe(false);
+
+  // A Reset ends the conversation that the app knows, and it gets nothing of the next one.
+  reset(work.ledger, PHONE);
+  void reader.requestLateOutcome();
+  await until(() => socket.errors.length > 0);
+});
+
+test("a session that a caller was on once stays as it is, also for work of the owner", async () => {
+  const work = await startTypedWork({ onError });
+  const mac = await work.owner(MAC);
+  await mac.say("first", "Ottilie is my aunt", [], ["answers"]);
+  const hangUp = await work.phoneCall(MAC, mac.socket.epoch);
+  await hangUp();
+  expect(work.ledger.isCallersThread(MAC)).toBe(false);
+  await pick(work, NEW);
+  await mac.say("next", "Hello", [], ["answers"]);
+  expect(modelOf(work, MAC)).toBe(OLD);
+  // A Reset does not make it part of the conversation either.
+  reset(work.ledger, MAC);
+  await mac.say("anew", "Hello again", [], ["answers"]);
+  expect(modelOf(work, MAC)).toBe(OLD);
+});
+
+test("a visit to another session moves nothing until the owner asks for something there", async () => {
+  const { work, phone } = await begun();
+  const now = await work.owner("today", "phone");
+  await now.say("today", "Hello", [], ["answers"]);
+  phone.socket.close();
+  const visit = await work.owner(PHONE, "phone", { ...CARDS, visit: true });
+  await pick(work, NEW);
+  expect([modelOf(work), modelOf(work, "today")]).toEqual([OLD, NEW]);
+  await visit.say("next", "Hello again", [], ["answers"]);
+  expect(modelOf(work)).toBe(NEW);
 });
 
 test("the thread of somebody who called stays as it is, also during another call", async () => {
