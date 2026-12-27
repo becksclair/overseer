@@ -2859,6 +2859,8 @@ export type HeardResult = {
   changedSince?: string;
   /** It is no result, but asked of her, by the user or for them, and she has to answer it herself. */
   askedByUser?: true;
+  /** It says that something is not done yet, because it waits for their tap on a card. */
+  waitsForUser?: true;
 };
 
 export type HeardJudge = (
@@ -2943,6 +2945,13 @@ const SETTLED = [
 ].join("\n");
 const SETTLED_BY_CHANGE =
   "- What `changedSince` says of it, if what the result says no longer holds and it says nothing else that the user still has to hear.";
+/** Of a card they have to know that it waits. What comes of it later is told by itself. */
+const SETTLED_BY_KNOWING = [
+  "One that `waitsForUser` marks is not done yet, because it waits for the user to approve it on a card. What they have to know is only that it still waits for them, and not what comes of it later. So what is said above of something that is still to come does not go for it. What settles it:",
+  "- A turn of the assistant in which she has said that it waits for them, that it needs their tap or their yes, or that it has not gone out yet.",
+  "- A turn of the user which shows that they know it already: they have yet to approve it or let it go, want to read or change it first, or will see to it later. Nobody has to tell them then, also if the assistant only takes note of it.",
+  "What does not settle it: the user says that they have approved, tapped or sent it, or takes it for done. They are mistaken then, because it still waits. They only ask her to write it, or ask whether it was done. The assistant only says that she will do it or has written it, or believes them that it is done.",
+].join("\n");
 /**
  * Asked beside the question for the turn. That one has many turns to choose from, and gives some of
  * them a good share also if she has told nothing. This one alone closes more with every turn that
@@ -2960,6 +2969,29 @@ const HEARD_CHOICES = [
       "Yes. Nothing of the above has settled it: she has not said it, or only a part of it, or only that she will",
   },
 ];
+/** The same of a card. Who believes that they tapped it knows of it and still has to hear this. */
+const KNOWN_CHOICES = [
+  {
+    value: "closed",
+    description:
+      "Yes. The assistant has said aloud that it waits for them, needs their tap or has not gone out yet, whatever they answered. Or they spoke of it themselves as something that they have yet to approve, read, change or see to",
+  },
+  {
+    value: "mistaken",
+    description:
+      "No. They take it for approved, sent or done, and after that the assistant has not said that it still waits",
+  },
+  {
+    value: "open",
+    description:
+      "No. Nobody has spoken of it, or they only asked for it or whether it was done, or the assistant only said that she will do it or has written it",
+  },
+];
+/**
+ * This question tells them further apart than the general one: what they did not know came to 0.26 at
+ * most, and what they knew to 0.59 at least, except where she had only hinted at it.
+ */
+const KNOWN_THRESHOLD = 0.5;
 const NONE_SETTLES = {
   value: "none",
   description: "None of these turns. The user still has to hear it from the assistant",
@@ -3020,6 +3052,25 @@ const ASKED_CHOICES = [
       "No. It asks for nothing: it is unfinished or breaks off, or it is only talk, a remark or a rhetorical question. Or they have let it go or no longer need an answer",
   },
 ];
+const stillOpenQuestion = (
+  number: number,
+  { askedByUser, waitsForUser }: Pick<HeardResult, "askedByUser" | "waitsForUser">,
+) => {
+  if (askedByUser)
+    return {
+      instructions: `Does the user still have to get an answer to number ${number} of the list?`,
+      choices: ANSWERED_CHOICES,
+    };
+  if (waitsForUser)
+    return {
+      instructions: `Has it come up on the call that what result ${number} is about still waits for the user?`,
+      choices: KNOWN_CHOICES,
+    };
+  return {
+    instructions: `Does the user still have to hear result ${number} from the assistant?`,
+    choices: HEARD_CHOICES,
+  };
+};
 const CORRECTED = "a result further down the list corrects this one";
 const OVERTAKEN =
   "`changedSince` shows that what it says no longer holds, and it says nothing else that the user still has to hear";
@@ -3201,7 +3252,7 @@ export function createHeardJudge({
     const herLast = dialogue.findLastIndex(({ role }) => role === "assistant");
     const requests = results.map((_, index) => input.requests?.[index] ?? []);
     const questions = [
-      ...results.flatMap(({ changedSince, askedByUser }, index) => [
+      ...results.flatMap(({ changedSince, askedByUser, waitsForUser }, index) => [
         ...(unread[index]!.length || changedSince
           ? [
               {
@@ -3229,10 +3280,7 @@ export function createHeardJudge({
               },
               {
                 name: `heard_${index + 1}`,
-                instructions: askedByUser
-                  ? `Does the user still have to get an answer to number ${index + 1} of the list?`
-                  : `Does the user still have to hear result ${index + 1} from the assistant?`,
-                choices: askedByUser ? ANSWERED_CHOICES : HEARD_CHOICES,
+                ...stillOpenQuestion(index + 1, { askedByUser, waitsForUser }),
               },
             ]
           : []),
@@ -3309,6 +3357,9 @@ export function createHeardJudge({
           ...(results.some(({ changedSince }) => changedSince)
             ? [{ role: "developer" as const, text: SETTLED_BY_CHANGE }]
             : []),
+          ...(results.some(({ waitsForUser }) => waitsForUser)
+            ? [{ role: "developer" as const, text: SETTLED_BY_KNOWING }]
+            : []),
           ...(results.some(({ askedByUser }) => askedByUser)
             ? [{ role: "developer" as const, text: SETTLED_ASKED }]
             : []),
@@ -3373,7 +3424,8 @@ export function createHeardJudge({
         const heard = named.filter(isHeard);
         const isTold =
           (heard.length > 0 || replaced > UNTOLD_THRESHOLD) &&
-          closed - shareOf(inTurns.filter((one) => !isHeard(one))) >= CLOSED_THRESHOLD;
+          closed - shareOf(inTurns.filter((one) => !isHeard(one))) >=
+            (result.waitsForUser ? KNOWN_THRESHOLD : CLOSED_THRESHOLD);
         // Thanks and a goodbye sound as if they needed no word of anything more. So unless it is
         // settled, these words say nothing of a result that they may not even know of.
         const isGoodbye = ({ turn }: { turn: number }) =>

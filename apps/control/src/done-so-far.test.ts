@@ -3,11 +3,13 @@
  * one from another device that ends during the call. Real
  * sockets against the real daemon, with scripted models, a real worker and a made-up plugin.
  */
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, onTestFinished, setSystemTime, spyOn, test } from "bun:test";
+import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
+import { addDiagnosticSink } from "./diagnostic-note.ts";
 import { type DoneThing, stillHolds, watchForDone } from "./done-so-far.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
@@ -38,6 +40,14 @@ const SAVE: Call = [
   { ...TULIPS, settledBy: "at five in the afternoon", asksFor: "new" },
 ];
 const MESSAGE = write("The tulips are fine.");
+const ORDER = {
+  shop: "Tulip Hall",
+  items: [{ name: "Bulbs", quantity: 2 }],
+  total: 4,
+  currency: "EUR",
+  delivery: "By post on Tuesday",
+  pay_with: "the saved card",
+};
 
 type Follow = NonNullable<NonNullable<OperatorRuntimeOptions["openAiRealtime"]>["followResult"]>;
 class Voice extends FakePhoneRealtime {
@@ -50,10 +60,10 @@ class Voice extends FakePhoneRealtime {
   }
   /** What is followed until the owner has heard it, and since when she has had it. */
   readonly followed: { result: Parameters<Follow>[1]; givenAtMs: number | undefined }[] = [];
-  /** The same of cards that wait for them. */
-  readonly cards: Parameters<Follow>[1][] = [];
-  followResult(...[, result, givenAtMs]: Parameters<Follow>) {
-    if (result.id!.startsWith("approval-card:")) this.cards.push(result);
+  /** The same of cards that wait for them, and on which call. */
+  readonly cards: (Parameters<Follow>[1] & { on: string })[] = [];
+  followResult(...[{ voiceSessionId: on }, result, givenAtMs]: Parameters<Follow>) {
+    if (result.id!.startsWith("approval-card:")) this.cards.push({ ...result, on });
     else this.followed.push({ result, givenAtMs });
   }
   /** Keys whose notes still wait to go out. */
@@ -259,6 +269,33 @@ describe("what a job that was asked for on the call has done", () => {
   });
 });
 
+/** They asked for a message, `how` they did, and hung up while its card waits. */
+async function cardIsUp(how: "typed" | "said" = "typed") {
+  const at = await onCall(new Lines());
+  const { voice, desk, asks, waits, types, hangUp, starts } = at;
+  if (how === "typed") {
+    await hangUp();
+    types([MESSAGE]);
+  } else await asks([MESSAGE]);
+  const card = await desk.card();
+  if (how === "said") {
+    await waits();
+    await hangUp();
+  }
+  const before = voice.cards.length;
+  return {
+    ...at,
+    card,
+    /** What the next call follows, once it has word of all the cards that are up. */
+    async next() {
+      const notes = voice.noted.length;
+      await starts();
+      await until(() => voice.noted.length > notes);
+      return voice.cards.slice(before);
+    },
+  };
+}
+
 describe("a card that waits for what was asked for on the call", () => {
   const TO_NORA =
     'Not sent yet: the message to "Nora" through "messenger". It waits for their tap on an approval card that is open. Nothing was sent through this card.';
@@ -313,23 +350,12 @@ describe("a card that waits for what was asked for on the call", () => {
     expect(voice.cards).toHaveLength(1);
   });
 
-  test("is left to the chat if they typed it, and to its own call", async () => {
-    const typed = await onCall();
-    typed.types([MESSAGE]);
-    await typed.desk.card();
-    await typed.waits();
-    expect(typed.voice.cards).toEqual([]);
-
-    const later = await onCall(new Lines());
-    await later.asks([MESSAGE]);
-    await later.desk.card();
-    await later.waits();
-    await later.hangUp();
-    const notes = later.voice.noted.length;
-    await later.starts();
-    // The new call has word of the card all the same.
-    await until(() => later.voice.noted.length > notes);
-    expect(later.voice.cards).toHaveLength(1);
+  test("is left to the chat if they typed it during the call", async () => {
+    const { voice, types, desk, waits } = await onCall();
+    types([MESSAGE]);
+    await desk.card();
+    await waits();
+    expect(voice.cards).toEqual([]);
   });
 
   test.each([
@@ -347,6 +373,122 @@ describe("a card that waits for what was asked for on the call", () => {
     await until(() => voice.noted.length > notes);
     expect(voice.cards).toHaveLength(times);
     if (times === 2) expect(voice.cards[1]).toMatchObject({ about: TO_NORA, states: heard });
+  });
+
+  describe("from before the call", () => {
+    const NORA = "Move the tulips to seven, and tell Nora";
+    test.each([
+      ["typed", "approve", NORA],
+      ["said", "deny", "Remind me of the tulips at five, and tell Nora that they are fine"],
+    ] as const)(
+      "is followed until they answer it, if it holds a message (%s, %s)",
+      async (how, answer, request) => {
+        const { desk, card, voice, next } = await cardIsUp(how);
+        const followed = await next();
+        expect(followed).toMatchObject([
+          { on: "mac", about: TO_NORA, request, states: [], waitsForUser: true },
+        ]);
+        expect(followed[0]!.isPending!()).toBe(true);
+        const times = voice.cards.length;
+        desk.approve(card, answer);
+        await until(() => !followed[0]!.isPending!());
+        expect(voice.cards).toHaveLength(times);
+      },
+    );
+
+    test("is not followed on a later call once they know that it waits", async () => {
+      const { hangUp, next, voice } = await cardIsUp("said");
+      // The end of a call lets go of what is open on it, which tells nobody anything.
+      voice.cards[0]!.onHeard!(["settled"]);
+      const [second] = await next();
+      expect(second!.isPending!()).toBe(true);
+      // Her last words can be read after the hang-up, when the next call is up already.
+      await hangUp();
+      expect(await next()).toHaveLength(2);
+      const third = voice.cards.at(-1)!;
+      second!.onTold!();
+      expect(third.isPending!()).toBe(false);
+      await hangUp();
+      expect(await next()).toHaveLength(2);
+    });
+
+    test("is not followed if it had expired", async () => {
+      const { work, starts, voice } = await cardIsUp();
+      onTestFinished(() => void setSystemTime());
+      setSystemTime(new Date(Date.now() + 25 * 60 * 60_000));
+      // Its worker goes on only once the card has closed.
+      const { database } = work.ledger;
+      await until(
+        () => !!database.query("SELECT 1 FROM brain_subagents WHERE status = 'completed'").get(),
+      );
+      await starts();
+      await until(() => voice.created.length === 2);
+      expect(voice.cards).toEqual([]);
+      expect(voice.noted.filter(({ brief }) => brief.startsWith("Waiting"))).toEqual([]);
+    });
+
+    test("is followed as well if another one was up before it", async () => {
+      const { work, desk, card, types, next, voice } = await cardIsUp();
+      let queued = 0;
+      addDiagnosticSink({
+        record: (type) => void (queued += Number(type === "approval.queued")),
+        protect: () => {},
+      });
+      await until(() => work.state("typed") === "completed");
+      types([write("The roses are not.")], "roses");
+      await until(() => queued === 1);
+      const [first] = await next();
+      expect(voice.cards).toHaveLength(1);
+      desk.approve(card);
+      await desk.card(card);
+      await until(() => voice.cards.length === 2);
+      const [, second] = voice.cards;
+      expect(second!.id).not.toBe(first!.id);
+      expect([first, second].map((one) => one!.isPending!())).toEqual([false, true]);
+    });
+
+    test.each([
+      ["is followed on their call on another device", false],
+      ["is not followed on another device if a secret came in", true],
+    ])("%s", async (_what, isSecret) => {
+      const { work, desk, card, voice } = await cardIsUp();
+      const keepHere = () => {
+        work.ledger.conversation.withhold("mac");
+        recordTaskSources(work.ledger.database, "mac", "task-typed", "kept-out");
+      };
+      if (isSecret) keepHere();
+      enrollPhone(work.ledger, "phone");
+      const pocket = await work.owner("pocket", "phone", CARDS);
+      await openCall(work.runtime, "pocket", pocket.socket.epoch, { sessionChannel: "standard" });
+      await until(() => voice.created.length === 2);
+      if (isSecret) {
+        expect(voice.cards).toEqual([]);
+        return;
+      }
+      const [followed] = voice.cards;
+      expect(voice.cards).toMatchObject([{ on: "pocket", about: TO_NORA, request: NORA }]);
+      expect(followed!.isPending!()).toBe(true);
+      keepHere();
+      expect(followed!.isPending!()).toBe(false);
+      desk.approve(card, "deny");
+    });
+
+    test("is left to the call that it was asked on if it holds something else", async () => {
+      const at = await onCall(new Lines());
+      const { work, voice, asks, waits, hangUp, starts } = at;
+      work.helpWith(async (tools) =>
+        JSON.stringify(await tools.invoke(PURCHASE_CARD_TOOL, ORDER, { toolCallId: "buy" })),
+      );
+      await asks([MESSAGE]);
+      await waits();
+      expect(voice.cards.map(({ waitsForUser }) => waitsForUser)).toEqual([undefined]);
+      await hangUp();
+      const notes = voice.noted.length;
+      await starts();
+      // The new call has word of the card all the same.
+      await until(() => voice.noted.length > notes);
+      expect(voice.cards).toHaveLength(1);
+    });
   });
 
   test.each([

@@ -33,6 +33,7 @@ export type StoredAnswer = Pick<
   | "sources"
   | "request"
   | "task"
+  | "waitsForUser"
   | "notesToHer"
   | "isPending"
   | "isKnown"
@@ -121,6 +122,8 @@ export type UnheardAnswer = {
    * else brings it back. She gets it once silently and once as a cue, and in doubt it is let go.
    */
   isAsked?: true;
+  /** It says that something waits for their tap on a card, which is all that they have to know. */
+  waitsForUser?: true;
   /** What of it was not written for them, but left for her to deal with, such as a question. */
   notesToHer?: readonly NoteToHer[] | undefined;
   /** It is such a note, in the words in which it was left. */
@@ -417,6 +420,7 @@ export function forJudge({
   toldInPart = [],
   changedSince,
   isAsked,
+  waitsForUser,
 }: Pick<
   UnheardAnswer,
   | "about"
@@ -429,6 +433,7 @@ export function forJudge({
   | "toldInPart"
   | "changedSince"
   | "isAsked"
+  | "waitsForUser"
 >): HeardResult | undefined {
   const isPart = Boolean(whole || task);
   const isAfterHer = isFresh ? { cameAfterHerLastWords: true as const } : {};
@@ -447,6 +452,7 @@ export function forJudge({
     ...(task && { helperTask: shortened(task) }),
     ...known,
     ...(change && { changedSince: change }),
+    ...(waitsForUser && { waitsForUser }),
   };
 }
 

@@ -1090,17 +1090,18 @@ test("the card of a call is followed there from when it opens, behind one of the
   await delegate("Tell Nora that the tulips are fine");
   await until(() => isQueued);
   stopListening();
-  expect(followed).toEqual([]);
+  // That one was up before the call.
+  expect(followed).toMatchObject([{ request: "Tell her" }]);
 
   const owner = await all.owner();
   owner.approve(typed);
   const asked = await owner.card(typed);
-  await until(() => followed.length > 0);
-  expect(followed).toMatchObject([{ request: "Tell Nora that the tulips are fine" }]);
-  expect(followed[0]!.isPending!()).toBe(true);
+  await until(() => followed.length > 1);
+  expect(followed[1]).toMatchObject({ request: "Tell Nora that the tulips are fine" });
+  expect(followed.map(({ isPending }) => isPending!())).toEqual([false, true]);
   owner.approve(asked, "deny");
-  await until(() => !followed[0]!.isPending!());
-  expect(followed).toHaveLength(1);
+  await until(() => !followed[1]!.isPending!());
+  expect(followed).toHaveLength(2);
 });
 
 test("a request that waits behind the card of a scene goes on when that card is withdrawn", async () => {

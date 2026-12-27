@@ -5026,6 +5026,34 @@ test("the judge is asked once about all results, and one it is unsure of stays o
   expect(body.input.at(-1).content).toContain(`{"result":2,"text":"${ROSES}"}`);
 });
 
+test("the judge is asked of a card that waits whether they know that, and of nothing else so", async () => {
+  const card = "Not sent yet: the message to Nora. It waits for their tap.";
+  const c = await call(() => "awaited");
+  c.gateway.followResult(
+    { voiceSessionId: "session", providerSessionId: "provider" },
+    { ...late().result, about: card, waitsForUser: true },
+  );
+  c.owner(1_000, 2_000, "So.");
+  await turnEnds();
+  expect(c.asked[0]!.results).toEqual([{ text: card, waitsForUser: true }]);
+
+  const bodies: any[] = [];
+  const verdictsOn = (...results: Asked["results"]) =>
+    judge((request) => {
+      bodies.push(request);
+      return Response.json({ answers: results.flatMap(() => answers(0.6, 0.9)) });
+    })({ ...asked(), results });
+  // The question about a card is settled by a smaller share.
+  const { verdicts } = await verdictsOn({ text: ROSES }, { text: card, waitsForUser: true });
+  expect(verdicts).toEqual(["likely_told", "told"]);
+  await verdictsOn({ text: ROSES });
+  const [mixed, plain] = bodies;
+  expect(mixed.questions[4].instructions).toContain("still waits for the user");
+  expect(mixed.questions[1]).toEqual(plain.questions[1]);
+  expect(JSON.stringify(mixed.input)).toContain("waitsForUser");
+  expect(JSON.stringify(plain)).not.toContain("waitsForUser");
+});
+
 test("what she had told before it came stays open if the connection ends before she has read it", () => {
   const given = new UnheardAnswers();
   const answer: UnheardAnswer = {

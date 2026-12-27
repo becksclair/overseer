@@ -253,8 +253,16 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   until they have heard that it waits. She is given it again silently, then for a reply or a silence,
   and at their goodbye. It ends once the card is answered, closes or is left behind by a Reset. That
   rests on the record of this card, so a tap on the one before it does not count, and neither does
-  the owner's word that they tapped it. The card of a typed request is in the chat, and one from
-  before the call is not followed on it.
+  the owner's word that they tapped it. The card of a request that is typed during the call is in the
+  chat.
+- **Waiting since before the call.** The card of a message is followed as well if it was asked for
+  before the call began, typed or said, and also if it only comes up during the call after another
+  one. So it is on a call on another of the owner's devices, unless a secret keeps the card on its
+  own. Once they know that it waits, no later call brings it up again. They know it if she has said
+  so, or if they spoke of it themselves as something that they still have to approve
+  (`waitsForUser` in `intent.ts`). That they take it for sent does not count. A call that ends before
+  either leaves it open for the next one. Cards for anything else are followed only on the call that
+  they were asked for on.
 - **A message on its card holds up nobody.** The card of a message outlasts the request that asked for
   it. The Brain's wait for a worker ends once nothing but such cards is left to wait for and it has not
   heard of them yet. It can then answer with all that is known, and the next request can start. What a

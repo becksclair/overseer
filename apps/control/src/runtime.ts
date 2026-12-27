@@ -2697,6 +2697,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       heard?: readonly HeardState[];
     }
   >();
+  /** The open cards of which the owner knows that they wait, from any call. No later one repeats it. */
+  const waitsTold = new Set<string>();
   /** The last change on a connection that is not among them, as while it is being made. */
   const earlyStandby = new Map<string, LiveStandbyChange>();
   /** News of what she watches reaches a call that is up, or that waits for new media. */
@@ -9493,36 +9495,56 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /**
    * The note of a card is silent, so she can pass it over, and the owner hangs up in the belief that
-   * it was sent. So a card for what they asked for on this call is followed there until they have
-   * heard that it waits, or it no longer does. A tap on another card says nothing of this one.
+   * it was sent. So it is followed on the call until they have heard that it waits, or it no longer
+   * does. That goes for a card for what they asked for on this call, and for a message that they had
+   * asked for before it, on any device. A tap on another card says nothing of this one.
    */
-  const followWaitingCard = (change: PluginApprovalChange, connection: OpenAiConnection) => {
-    const { sessionId, threadGeneration, approvalId } = change;
+  const followWaitingCard = (
+    change: PluginApprovalChange,
+    { voiceSessionId, connection }: { voiceSessionId: string; connection: OpenAiConnection },
+  ) => {
+    const { sessionId, taskId: task, threadGeneration, approvalId } = change;
+    const { providerSessionId } = connection;
     const noteKey = cardNoteKey(connection, approvalId);
     const { heard = [] } = cardsNoted.get(noteKey) ?? {};
-    const asked = ledger.delegationForTask(sessionId, change.taskId);
-    const legs = callLegs(ledger.database, sessionId, connection.providerSessionId);
-    if (heard.includes("settled") || !asked || !legs.includes(asked.providerSessionId)) return;
+    if (heard.includes("settled") || waitsTold.has(approvalId)) return;
+    const { commandId } = ledger.taskOutcome(sessionId, task) ?? {};
+    const request = commandId && ledger.taskDispatchForCommand(commandId);
+    if (!request) return;
+    const isHere = voiceSessionId === sessionId;
+    const asked = ledger.delegationForTask(sessionId, task);
+    const isOfThisCall =
+      isHere &&
+      !!asked &&
+      callLegs(ledger.database, sessionId, providerSessionId).includes(asked.providerSessionId);
+    if (!isOfThisCall) {
+      const call = change.sendsMessage && sessionCall(voiceSessionId, callIdForUsage(connection));
+      if (!call || request.createdAt >= call.startedAt) return;
+    }
     options.openAiRealtime?.followResult?.(
-      { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId },
+      { voiceSessionId, providerSessionId },
       {
         id: approvalCardKey(approvalId),
-        about: controlPrompts(sessionLocale(sessionId)).cardStillWaits(change),
+        about: controlPrompts(sessionLocale(voiceSessionId)).cardStillWaits(change),
         // As private as the note of the card, which names the same.
-        sources: cardSources(change, sessionId),
-        request: requestOf(asked.commandId),
+        sources: cardSources(change, voiceSessionId),
+        // What Overseer started by itself is in no words of theirs.
+        request: asked || ledger.isTyped(commandId) ? requestOf(commandId) : undefined,
+        ...(change.sendsMessage && { waitsForUser: true }),
         states: heard,
         // Once they have tapped it, it is still open until the plugin has answered.
         isPending: () =>
+          !waitsTold.has(approvalId) &&
           ledger.isCurrentGeneration(sessionId, threadGeneration) &&
-          service
-            .cardsWaitingFor(sessionId, change.taskId)
-            .some((card) => card.approvalId === approvalId) &&
-          isOwnersSession(sessionId),
+          service.cardsWaitingFor(sessionId, task).some((card) => card.approvalId === approvalId) &&
+          (isHere
+            ? isOwnersSession(sessionId)
+            : isOwnersPart(voiceSessionId) && service.showsTask(sessionId, task) === true),
         onHeard(states) {
           const noted = cardsNoted.get(noteKey);
           if (noted) noted.heard = states;
         },
+        onTold: () => void waitsTold.add(approvalId),
       },
     );
   };
@@ -9533,6 +9555,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /** Tells the calls that are up of a card, and what came of it, or `ifMoved` where it is open now. */
   const noteApprovalCard = (change: PluginApprovalChange, ifMoved = false) => {
+    if (change.state !== "waiting") waitsTold.delete(change.approvalId);
     // A Reset leaves the card behind, with what it was about. Another call still takes it to wait.
     const isCleared = !ledger.isCurrentGeneration(change.sessionId, change.threadGeneration);
     const isWithheld = service.isWithheldTask(change.sessionId, change.taskId);
@@ -9594,7 +9617,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...(before?.heard && { heard: before.heard }),
       });
       service.cardToldOnCall(change, callIdForUsage(connection));
-      if (isHere && change.state === "waiting") followWaitingCard(change, connection);
+      if (change.state === "waiting") followWaitingCard(change, call);
       if (change.message) tellCardText(change, change.message, call);
     }
   };
