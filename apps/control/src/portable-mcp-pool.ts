@@ -1580,7 +1580,13 @@ export class PortableMcpPool {
     const oneAttempt = `That was permission for one attempt only. ${noRetry}`;
     const anotherSend =
       "If the owner knows it may have arrived and asks again, send it without waiting for proof.";
-    const onFailure = tool.sendsMessage ? ` ${noRetry}` : "";
+    const onFailure = tool.sendsMessage
+      ? ` It may or may not have been sent. The owner needs to know that before asking again. ${oneAttempt} ${anotherSend}`
+      : "";
+    const onError =
+      card.reviewed || tool.sendsMessage
+        ? `${card.reviewed ? `${owner}. ` : ""}If delivery is unclear, the owner needs to know it may have arrived before asking again. ${oneAttempt} ${anotherSend} If the error shows that nothing was sent, you can correct the call and send with the same recipient and text.`
+        : "";
     const maySend = card.reviewed
       ? ` ${owner} and it may or may not have been sent, which they do not know yet. A draft that still looks unsent does not settle it. ${oneAttempt} ${anotherSend}`
       : onFailure;
@@ -1635,7 +1641,10 @@ export class PortableMcpPool {
       const file = options.includeFile ? extractToolFile(result.content) : undefined;
       return {
         trust: "untrusted",
-        ...withoutHandedBytes({ data, text }, files),
+        ...withoutHandedBytes(
+          { data, text: result.isError && onError ? `${text}\n${onError}` : text },
+          files,
+        ),
         ...(file && { file }),
         isError: result.isError === true,
         durationMs,
@@ -1676,7 +1685,7 @@ export class PortableMcpPool {
       if (answer === "error") {
         cameTo = "refused";
         throw new PortableMcpError(
-          `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${card.reviewed ? ` ${owner} and does not know that yet. ${oneAttempt} If the error leaves delivery unclear, the owner needs to know before asking again.` : onFailure}`,
+          `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${onError && ` ${onError}`}`,
         );
       }
       if (card.reviewed) {
