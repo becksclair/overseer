@@ -4,9 +4,11 @@ import { expect, test } from "bun:test";
 import {
   cardGiven,
   heldTurns,
+  isAtWork,
   isThinking,
   mayBringCard,
   messageGiven,
+  purchaseLooks,
   resultGiven,
   searchedBy,
   standbyChecks,
@@ -570,4 +572,28 @@ test("a live call shows how much quiet the line stayed awake through", () => {
     "unverified: Only a live call shows whether GPT-Live stays awake",
   ]);
   expect(awake(seen, [told(30_000, "one")], "live", false)).toEqual([]);
+});
+
+test("a look at a purchase counts as work, unless the reader leaves such looks out", () => {
+  using ledger = ledgerOf({ workers: ["buy", "buy"] });
+  ledger.run("CREATE TABLE brain_subagent_events (agent_id, event_type, detail_json)");
+  const spawned = (agent: string, detail: object) =>
+    ledger.run("INSERT INTO brain_subagent_events VALUES (?, 'spawn', ?)", [
+      agent,
+      JSON.stringify(detail),
+    ]);
+  const ends = (agent: string) =>
+    ledger.run("UPDATE brain_subagents SET status = 'completed' WHERE agent_id = ?", [agent]);
+  spawned("agent-0", { taskName: "Look", look_after_purchase: "daemon:plugin:1" });
+  spawned("agent-1", { taskName: "Buy" });
+  const besidesLooks = { besidesLooks: true };
+  expect(isAtWork(ledger, [], besidesLooks)).toBe(true);
+  expect(purchaseLooks(ledger)).toEqual({ started: 1, stillRuns: true });
+
+  ends("agent-1");
+  expect(isAtWork(ledger, [])).toBe(true);
+  expect(isAtWork(ledger, [], besidesLooks)).toBe(false);
+  ends("agent-0");
+  expect(isAtWork(ledger, [])).toBe(false);
+  expect(purchaseLooks(ledger)).toEqual({ started: 1, stillRuns: false });
 });

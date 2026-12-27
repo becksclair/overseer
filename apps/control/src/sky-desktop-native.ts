@@ -15,6 +15,7 @@ import {
   removeSkyCuaServiceCopy,
 } from "./sky-cua-client.ts";
 import { note } from "./diagnostic-note.ts";
+import { sleepUntilAbort } from "./sleep-until-abort.ts";
 
 /**
  * The sky-cua macOS service contract that desktop input needs, checked against 0.12.11 and 0.12.14:
@@ -1243,19 +1244,6 @@ export function skyNative(
     launch: (bundleId: string, live: Live) =>
       detached({ type: "launch_installed_application", bundle_id: bundleId }, live),
   };
-}
-
-function sleepUntilAbort(ms: number, signal: AbortSignal) {
-  if (ms <= 0 || signal.aborted) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    signal.addEventListener("abort", done, { once: true });
-  });
 }
 
 function settled(outcome: z.infer<typeof outcomeSchema>): SkyOutcome {

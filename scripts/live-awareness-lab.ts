@@ -45,7 +45,13 @@ import {
   spawnWalled,
   type Walled,
 } from "./lab-wall.ts";
-import { isAtWork, mayBringCard, waitsOnlyForOwner, type LogEntry } from "./live-awareness-log.ts";
+import {
+  isAtWork,
+  mayBringCard,
+  purchaseLooks,
+  waitsOnlyForOwner,
+  type LogEntry,
+} from "./live-awareness-log.ts";
 import type { ComputerJob } from "./live-awareness-open-work.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
@@ -1193,10 +1199,14 @@ export async function openLab(options: {
         console.log("  Her work had not ended after three minutes, and the scene goes on");
       },
       /** Whether she or one of her workers is still at something, a card that waits included. */
-      async isAtWork() {
+      async isAtWork(but?: Parameters<typeof isAtWork>[2]) {
         const entries = await readDiagnostics<LogEntry & { seq: number }>(home);
         // While she writes she is not done.
-        return glance(database, (ledger) => isAtWork(ledger, entries)) ?? true;
+        return glance(database, (ledger) => isAtWork(ledger, entries, but)) ?? true;
+      },
+      purchaseLooks() {
+        using ledger = labDatabase(database);
+        return purchaseLooks(ledger);
       },
       /** Each time that her work was waited for in vain. */
       workWentOn,

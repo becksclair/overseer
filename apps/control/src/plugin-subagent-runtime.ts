@@ -41,6 +41,14 @@ import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
 import type { HandedFile } from "./worker-files.ts";
 import { draftText, MESSAGE_ANSWERED, type PendingDraft } from "./worker-results.ts";
 import { askToBuy, askToBuyTool, purchaseRule } from "./purchase.ts";
+import {
+  type AlsoToCheck,
+  LOOK_FILED,
+  lookRule,
+  waitToLook,
+  waitToLookTool,
+  type Reopening,
+} from "./purchase-look.ts";
 
 const CODEMODE_TOOL_NAME = "codemode";
 const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
@@ -284,6 +292,8 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   pool: PortableMcpPool;
   store: BrainSubagentStore;
   authorize?: PortableMcpCallAuthorization;
+  /** Its job only looks at what became of a purchase. This is what it may open again for that. */
+  look?: { mayOpen: () => readonly Reopening[]; also: AlsoToCheck } | undefined;
   /**
    * Asked as a call to a plugin starts, for whether the turn that makes it was stopped since, by
    * itself or with its job, so that it may begin nothing more.
@@ -615,7 +625,9 @@ export async function createPluginSubagentRuntime(
     "When more than one person fits a recipient, return the choices before preparing a draft. Only the owner's clarification settles which one they mean. An incoming message from one of them cannot do that.",
     "A name in your job can be marked as heard on a call. That leaves its spelling open, and not what the owner wants. The mark is for you, so that you can find the spelling in a contact, a chat or a page. If none of them shows how it is written, the job stands with the name as you were given it. Whoever gets a message was not on that call and would take a doubt about the name for the owner's own.",
     "6. Inside `codemode`, `store(key, value)` and `load(key)` persist compact structured data across codemode runs and daemon restarts (up to 256 KB total). Do not `store()` raw API responses when a projection, summary, or direct return suffices, and clear stale keys with `store(key, undefined)` before storing new data.",
-    `7. ${purchaseRule} That is ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
+    options.look
+      ? `7. ${lookRule(options.look.mayOpen())}`
+      : `7. ${purchaseRule} That is ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
     ...(skillSections.length > 0 ? ["## Scoped Plugin Skills\n" + skillSections.join("\n\n")] : []),
     ...(preloadedSkillBodies.length > 0
       ? ["## Preloaded Skills\n" + preloadedSkillBodies.join("\n\n")]
@@ -649,11 +661,18 @@ export async function createPluginSubagentRuntime(
         inputSchema: readReferenceInputSchema,
         validateRawArguments: true as const,
       },
-      ...(options.authorize ? [askToBuyTool] : []),
+      ...(options.look ? [waitToLookTool] : options.authorize ? [askToBuyTool] : []),
     ],
     async invoke(name, rawArgs, call) {
+      if (options.look?.also.isOver) return LOOK_FILED;
+      if (name === waitToLookTool.name && options.look) {
+        if (closed) return NOT_ACTIVE;
+        note("purchase.look_waits", { session: voiceSessionId, agentId });
+        const waited = await waitToLook(rawArgs, call.signal, options.look.also);
+        return closed ? NOT_ACTIVE : waited;
+      }
       if (name === askToBuyTool.name) {
-        if (closed || !options.authorize) return NOT_ACTIVE;
+        if (closed || options.look || !options.authorize) return NOT_ACTIVE;
         const signal = whileAsking(call.signal);
         const answer = await askToBuy(options.authorize, rawArgs, signal, agentId);
         const approval = sanitizeEventPayload({
@@ -872,6 +891,7 @@ export async function createPluginSubagentRuntime(
                   let answer: OwnerAnswer | undefined;
                   const approved = await options.authorize!({
                     ...invocation,
+                    by: agentId,
                     onCard() {
                       if (requested && invocation.message)
                         drafts.set(requested.key, { number: requested.number, state: "open" });
@@ -960,7 +980,10 @@ export async function createPluginSubagentRuntime(
             const asked = options.authorize?.askedByOwner?.();
             const wrappedAuthorize =
               authorize &&
-              Object.assign(authorize, { followUpLimit: options.authorize?.followUpLimit });
+              Object.assign(authorize, {
+                followUpLimit: (asks: Parameters<NonNullable<typeof authorize.followUpLimit>>[0]) =>
+                  options.authorize?.followUpLimit?.({ ...asks, by: agentId }),
+              });
 
             let outcome;
             try {
@@ -976,6 +999,8 @@ export async function createPluginSubagentRuntime(
                   // The sandbox does not say why it stops, and a deadline says more than a cancel.
                   signal: AbortSignal.any([clock.signal, toolCtx.signal]),
                   authorize: wrappedAuthorize,
+                  ...(options.look &&
+                    matched.annotations?.readOnlyHint === true && { readOnlyOnly: true }),
                   onDraft,
                   isStopped,
                   ...(options.files && { files: options.files }),

@@ -43,6 +43,7 @@ import {
   evaluatePluginToolPermission,
   type PortableMcpCallAuthorization,
   type PortableMcpPool,
+  type PurchaseLook,
 } from "./portable-mcp-pool.ts";
 import {
   defaultPortablePluginRoots,
@@ -51,7 +52,8 @@ import {
   type DiscoveredPortablePluginPackage,
 } from "./portable-plugins.ts";
 import { CLICK_HANDED } from "./purchase.ts";
-import { HAND_OVER_FIELD } from "./purchase-order.ts";
+import { AlsoToCheck, LOOK_BROKE_OFF, LOOK_FILED, LOOK_STOPPED } from "./purchase-look.ts";
+import { HAND_OVER_FIELD, LOOK_FIELD } from "./purchase-order.ts";
 import {
   isPhoneCallSession,
   type SessionChannel,
@@ -188,6 +190,24 @@ const handOverSchema = z
     `Only if this plugin worker is to make the last click of a purchase that the owner approved: the ID of that approval, from ${PURCHASE_CARD_TOOL}. It says that you have not made that click: after a click there is nothing to hand over, and never do it if you cannot tell. It can be done once, and the click is only that worker's then.`,
   );
 
+const lookSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .optional()
+  .describe(
+    `Only for a plugin worker that is to look later at what became of a purchase whose click was made: the ID of its approval, from ${PURCHASE_CARD_TOOL}. That worker can only read. It waits between its looks for as long as it decides, also after this request or call has ended, and its report reaches the owner. It always runs in the background. A request has one look at a time: a second start passes its message on to the one that runs. One that has ended is over, so to look again, start a new one.`,
+  );
+
+const NO_CARDS = "There are no approval cards in this session.";
+const lookIsOver = (agentId: string) => ({
+  denied: `Subagent "${agentId}" looked at what became of a purchase. That look has ended and cannot go on. To look again, start a new subagent with spawn_agent. It takes ${LOOK_FIELD} only in the request that the purchase was approved in.`,
+});
+const noLook = (reason: string) => ({
+  kind: "denied" as const,
+  reason: `No look was started. ${reason}`,
+});
+
 const spawnAgentArgsSchema = z.strictObject({
   task_name: z.string().trim().min(1).max(120),
   message: z
@@ -225,6 +245,7 @@ const spawnAgentArgsSchema = z.strictObject({
       "The material this job is about. It binds the result to that project, and a later revision marks earlier results out of date.",
     ),
   [HAND_OVER_FIELD]: handOverSchema,
+  [LOOK_FIELD]: lookSchema,
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
@@ -450,6 +471,10 @@ async function computePluginInventoryFsStamp(
   return `${rootTokens.join("|")}#${oauthDirToken}#${oauthFileTokens.join(",")}#${trackedTokens.join("|")}`;
 }
 
+type EndOfTurn = [
+  status: "completed" | "failed" | "cancelled",
+  details?: Parameters<BrainSubagentStore["updateStatus"]>[2],
+];
 type LiveSubagent = {
   agentId: string;
   voiceSessionId: string;
@@ -474,6 +499,10 @@ type LiveSubagent = {
   namedFrom?: Sources;
   /** Its results go through `report_result`. */
   files: boolean;
+  /** What it may do for as long as it lives, if it only looks at what became of a purchase. */
+  look?: (PurchaseLook & { also: AlsoToCheck }) | undefined;
+  /** Overseer or its plugin stops, and nobody has called the job off. */
+  isBrokenOff?: boolean;
   /** The row of its last run, if it files results. */
   runId?: number | undefined;
   /** The request that gave it its present instruction. It belongs to that one alone. */
@@ -651,6 +680,8 @@ export class BrainSubagentCoordinator {
   /** By request, the workers that its latest tool calls waited for. */
   readonly #awaited = new Map<string, Set<string>>();
   readonly #reservedSpawnsBySession = new Map<string, number>();
+  /** By request, the start of a look that is under way. */
+  readonly #startingLooks = new Map<string, Promise<unknown>>();
   readonly #sessionCloseEpoch = new Map<string, number>();
   readonly #pluginCloseEpoch = new Map<string, number>();
   #allPluginsCloseEpoch = 0;
@@ -847,7 +878,8 @@ export class BrainSubagentCoordinator {
 
   /**
    * What the session's workers have finished, as Kate may see it now. A worker whose plugin was
-   * disabled is left out. `undefined` means that the session may hold no results at all.
+   * disabled is left out, but for how a look at a purchase ended without an answer. `undefined`
+   * means that the session may hold no results at all.
    *
    * With `later`, as a model gets them that was not there: without the words of those that may
    * repeat what a camera or a screen showed. The call that asked for one keeps it.
@@ -861,7 +893,10 @@ export class BrainSubagentCoordinator {
     const { database } = this.#options.store;
     return this.results
       .list(voiceSessionId, generations)
-      .filter(({ handle, plugins }) => this.#mayTellOf(handle, plugins))
+      .filter(({ handle, plugins, error }) =>
+        // How a look ended is Overseer's own sentence, and the owner still has to hear it.
+        this.#mayTellOf(handle, error && this.#purchasesOf(handle) ? [] : plugins),
+      )
       .map((result) =>
         later
           ? forLaterReader(
@@ -985,26 +1020,49 @@ export class BrainSubagentCoordinator {
     );
   }
 
+  /**
+   * The approvals of the purchases that a look was to check, also those it was given while it ran.
+   * An instruction that names none can be about any. No other worker has them.
+   */
+  #purchasesOf(agentId: string): (string | null)[] | undefined {
+    const given = this.#options.store.given(agentId, LOOK_FIELD);
+    return given[0] ? given : undefined;
+  }
+
   /** What the workers of one job have done, for the owner to read. */
   jobWorkers(voiceSessionId: string, generations: Generations, taskId: string): JobWorkers {
     const workers = this.results.forJob(voiceSessionId, generations, taskId);
     const results = this.workerResults(voiceSessionId, generations) ?? [];
     const running = workers.filter((worker) => worker.running);
+    const others = running.filter(({ agentId }) => !this.#live.get(agentId)?.look);
+    const isOnCard = others.every(({ agentId }) => this.isAwaitingApproval(agentId));
     return {
       running: running.length > 0,
-      onCard:
-        running.length > 0 && running.every(({ agentId }) => this.isAwaitingApproval(agentId)),
+      onCard: others.length > 0 && isOnCard,
+      onlyLooks: running.length > 0 && others.length === 0,
       finished: workers
         .flatMap(({ agentId }) => {
-          const result = results.find(({ handle }) => handle === agentId);
+          const index = results.findIndex(({ handle }) => handle === agentId);
+          const result = results[index];
           const record = this.#options.store.get(agentId);
-          if (!result || !record || result.outcome === "cancelled") return [];
+          if (!result || !record) return [];
+          const purchases = this.#purchasesOf(agentId);
+          // The payment was made all the same, so what became of it is still open for the owner.
+          if (result.outcome === "cancelled" && !purchases) return [];
+          // What a newer look at all of them found takes the place of this one.
+          const isReplaced = results.slice(index + 1).some((later) => {
+            const covered = later.outcome === "answered" && this.#purchasesOf(later.handle);
+            return covered && purchases?.every((one) => one !== null && covered.includes(one));
+          });
+          if (isReplaced) return [];
           const { updatedAt, summary } = record;
           const text = [
             ...(result.drafts ?? []).map(draftText),
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
             result.uncertain,
-            result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
+            purchases
+              ? result.error
+              : result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
           ];
           const report = workerResultItem(result);
           // When it filed nothing, the worker's own last words are all we have besides its status.
@@ -1013,6 +1071,7 @@ export class BrainSubagentCoordinator {
             // Closing a worker changes its record, but not what it had found.
             at: this.results.finishedAt(result.handle) ?? updatedAt,
             failed: result.outcome === "failed",
+            isOwed: purchases !== undefined,
             toldAt: this.results.toldAt(result),
             said: this.results.saidOnCall(voiceSessionId, result.handle),
             text: text.filter(Boolean).join("\n"),
@@ -1523,10 +1582,11 @@ export class BrainSubagentCoordinator {
    */
   #noteStop(live: LiveSubagent | undefined): () => boolean {
     if (!live) return () => false;
-    const { activeRun: run, taskId, voiceSessionId } = live;
+    const { activeRun: run, taskId, voiceSessionId, look } = live;
     const { database } = this.#options.store;
     return () =>
       live.closing ||
+      look?.also.isOver === true ||
       (run !== undefined && this.#stoppedRuns.has(run)) ||
       (taskId !== undefined && isTaskStopped(database, voiceSessionId, taskId));
   }
@@ -1636,7 +1696,7 @@ export class BrainSubagentCoordinator {
     void this.invalidatePluginInventory();
     this.#pluginCloseEpoch.set(pluginName, (this.#pluginCloseEpoch.get(pluginName) ?? 0) + 1);
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.includes(pluginName));
-    await Promise.all(matching.map((entry) => this.#closeLive(entry)));
+    await Promise.all(matching.map((entry) => this.#breakOff(entry)));
     for (const session of this.results.sessionsWithPlugin(pluginName)) this.#notifyChanged(session);
   }
 
@@ -1644,7 +1704,7 @@ export class BrainSubagentCoordinator {
     void this.invalidatePluginInventory();
     this.#allPluginsCloseEpoch += 1;
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.length > 0);
-    await Promise.all(matching.map((entry) => this.#closeLive(entry)));
+    await Promise.all(matching.map((entry) => this.#breakOff(entry)));
     for (const session of this.results.sessionsWithPlugin()) this.#notifyChanged(session);
   }
 
@@ -1655,7 +1715,7 @@ export class BrainSubagentCoordinator {
     void this.invalidatePluginInventory();
     const all = [...this.#live.values()];
     // The daemon stops, not the workers' jobs. After a restart their handles open again.
-    await Promise.all(all.map((entry) => this.#closeLive(entry, true)));
+    await Promise.all(all.map((entry) => this.#breakOff(entry, true)));
   }
 
   /** Bind the Codex-style subagent tools + `list_plugins` to one Brain dispatch turn. */
@@ -1947,17 +2007,33 @@ export class BrainSubagentCoordinator {
             !isCurrent()
           )
             return { kind: "denied", reason: "Cancelled while a plugin was updating." };
-          return this.#handleSpawn(
-            sessionId,
-            threadGeneration,
-            input,
-            call.toolCallId,
-            authorize,
-            call.signal,
-            sessionContext,
-            params.taskId,
-            call.ownerAdded,
-          );
+          const spawn = () =>
+            this.#handleSpawn(
+              sessionId,
+              threadGeneration,
+              input,
+              call.toolCallId,
+              authorize,
+              call.signal,
+              sessionContext,
+              params.taskId,
+              call.ownerAdded,
+            );
+          const purchase = input[LOOK_FIELD];
+          if (!purchase) return spawn();
+          return this.#oneLook(sessionId, params.taskId, async (running) => {
+            if (!running) return spawn();
+            const allowed = authorize?.lookAfter?.(purchase, input.plugins ?? []);
+            if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
+            const joined = await this.#alsoCheck(
+              running,
+              input,
+              call,
+              sessionContext,
+              params.taskId,
+            );
+            return joined ?? spawn();
+          });
         }
 
         if (name === SEND_INPUT_TOOL_NAME) {
@@ -2023,6 +2099,70 @@ export class BrainSubagentCoordinator {
     };
   }
 
+  /**
+   * A request has one look at a time. Starts one, or passes on to the one that runs. They come one
+   * after the other, so that each finds the one before it.
+   */
+  async #oneLook<T>(
+    sessionId: string,
+    taskId = "",
+    start: (running: LiveSubagent | undefined) => Promise<T>,
+  ): Promise<T> {
+    const isRunning = ({ look, voiceSessionId }: LiveSubagent) =>
+      look?.taskId === taskId && voiceSessionId === sessionId && !look.also.isOver;
+    const before = this.#startingLooks.get(taskId);
+    const started = Promise.resolve(before)
+      .catch(() => undefined)
+      .then(() => start([...this.#live.values()].find(isRunning)));
+    this.#startingLooks.set(taskId, started);
+    try {
+      return await started;
+    } finally {
+      if (this.#startingLooks.get(taskId) === started) this.#startingLooks.delete(taskId);
+    }
+  }
+
+  /**
+   * Gives a look that runs something else to check, within its one turn. Its answer still belongs to
+   * the request that started it. Undefined if it ended before it got that.
+   */
+  async #alsoCheck(
+    live: LiveSubagent,
+    { message, [LOOK_FIELD]: purchase }: { message: string; [LOOK_FIELD]?: string | undefined },
+    call: { toolCallId: string; signal?: AbortSignal | undefined },
+    sessionContext: SessionChannelContext,
+    taskId: string | undefined,
+  ) {
+    const { agentId, voiceSessionId } = live;
+    const came = await live.look?.also.pass(message, call.signal);
+    if (came === "withdrawn")
+      return { kind: "denied" as const, reason: "The instruction was withdrawn." };
+    const record = this.#options.store.get(agentId);
+    if (came !== "taken" || !record) return;
+    this.#options.store.contribute(live, taskId);
+    this.#options.store.appendEvent(agentId, voiceSessionId, "input", {
+      [LOOK_FIELD]: purchase,
+      messagePreview: sanitizeText(message.slice(0, 240)),
+    });
+    return {
+      kind: "untrusted" as const,
+      source: "portable-mcp",
+      sourceLabels: this.#labels([record]),
+      data: {
+        ...this.#summary(record, sessionContext, call.toolCallId),
+        note: "A request has one look at a time. This one ran already, so it was told to check this too.",
+      },
+    };
+  }
+
+  /** The workers that take a place. A look has given up its own once it is over, whatever it still says. */
+  #activeCount(sessionId: string): number {
+    return [...this.#live.values()].filter(
+      ({ voiceSessionId, closing, look }) =>
+        voiceSessionId === sessionId && !closing && !look?.also.isOver,
+    ).length;
+  }
+
   async #handleSpawn(
     sessionId: string,
     threadGeneration: number,
@@ -2034,9 +2174,7 @@ export class BrainSubagentCoordinator {
     taskId: string | undefined,
     ownerAdded?: () => boolean,
   ) {
-    const activeCount = [...this.#live.values()].filter(
-      (entry) => entry.voiceSessionId === sessionId && !entry.closing,
-    ).length;
+    const activeCount = this.#activeCount(sessionId);
     const reservedCount = this.#reservedSpawnsBySession.get(sessionId) ?? 0;
     if (activeCount + reservedCount >= MAX_ACTIVE_AGENTS_PER_SESSION) {
       return {
@@ -2081,6 +2219,20 @@ export class BrainSubagentCoordinator {
           : "Files cannot be handed over in this session.",
       };
     }
+
+    const purchase = input[LOOK_FIELD];
+    let look: LiveSubagent["look"];
+    if (purchase) {
+      if (agentType !== "plugin")
+        return noLook("It needs a plugin that can read the page, named in `plugins`.");
+      if (input[HAND_OVER_FIELD]) return noLook("A worker either makes the click or looks later.");
+      if (!mayRead) return noLook("Its report could not reach the owner from this session.");
+      const allowed = authorizePluginCall?.lookAfter?.(purchase, requestedPlugins);
+      if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
+      look = Object.assign(allowed, { also: new AlsoToCheck() });
+    }
+    const authorizeCalls = look ?? authorizePluginCall;
+    let undoLook = look?.begin();
 
     // Reserve slot synchronously before any async work to bound parallel spawn_agent calls.
     this.#reservedSpawnsBySession.set(sessionId, reservedCount + 1);
@@ -2198,13 +2350,14 @@ export class BrainSubagentCoordinator {
           store: this.#options.store,
           authorize: authorizeWorker(
             () => liveRef,
-            authorizePluginCall,
+            authorizeCalls,
             () => this.#notifyChanged(sessionId),
           ),
           draftsChanged: () => this.#notifyChanged(sessionId),
           noteUse: this.#notePluginUse(() => liveRef),
           noteStop: () => this.#noteStop(liveRef),
           files: handed,
+          look,
         });
         if (isSpawnInvalidated()) {
           await pluginRuntime.close().catch(() => undefined);
@@ -2246,7 +2399,8 @@ export class BrainSubagentCoordinator {
         ),
         operator,
         pluginRuntime,
-        currentAuthorize: authorizePluginCall,
+        currentAuthorize: authorizeCalls,
+        look,
         checking: 0,
         awaitingApproval: new Set(),
         awaitingTurn: new Set(),
@@ -2264,6 +2418,7 @@ export class BrainSubagentCoordinator {
         taskName: input.task_name,
         agentType,
         plugins: requestedPlugins,
+        ...(look && { [LOOK_FIELD]: purchase }),
         ...(handed.length > 0 && { files: handed.map(({ ref }) => ref) }),
         ...(resolvedPreloadSkills.length > 0 && { preloadSkills: resolvedPreloadSkills }),
         model: `${model.instanceId}/${model.model}`,
@@ -2288,6 +2443,7 @@ export class BrainSubagentCoordinator {
         taskId,
         about: input.about,
       });
+      undoLook = undefined;
       const photoCopies = handed
         .filter(({ photo, noPhoto }) => photo ?? noPhoto)
         .map(({ name, photo, noPhoto }) =>
@@ -2296,7 +2452,7 @@ export class BrainSubagentCoordinator {
             : { name, failed: noPhoto },
         );
       const madeCopies = photoCopies.length > 0 && { photoCopies };
-      if (input.wait === false) {
+      if (input.wait === false || look) {
         const record = this.#options.store.get(agentId);
         if (!record)
           return { kind: "denied" as const, reason: "Subagent record is no longer present." };
@@ -2349,6 +2505,7 @@ export class BrainSubagentCoordinator {
         reason: `Could not start subagent "${input.task_name}": ${safeErr}`,
       };
     } finally {
+      undoLook?.();
       releaseReservation();
     }
   }
@@ -2397,6 +2554,11 @@ export class BrainSubagentCoordinator {
         kind: "denied" as const,
         reason: `Plugin "${plugin}" is only available in phone-call sessions.`,
       };
+    }
+    if (live.look) {
+      const call = { toolCallId: callId, signal: parentSignal };
+      const joined = await this.#alsoCheck(live, input, call, sessionContext, taskId);
+      return joined ?? { kind: "denied" as const, reason: lookIsOver(live.agentId).denied };
     }
 
     const last = this.results.tiers(live.agentId).at(-1);
@@ -2577,6 +2739,7 @@ export class BrainSubagentCoordinator {
         denied: `Subagent "${agentId}" is not active in this session. Spawn a new one with spawn_agent.`,
       };
     }
+    if (this.#purchasesOf(agentId)) return lookIsOver(agentId);
     if (!REHYDRATABLE_STATUSES.has(record.status)) {
       return {
         denied: `Subagent "${agentId}" is ${record.status} and cannot be resumed. Spawn a new one with spawn_agent.`,
@@ -2584,9 +2747,7 @@ export class BrainSubagentCoordinator {
     }
     if (this.#closed) return { denied: `Subagent "${agentId}" is no longer active.` };
 
-    const activeCount = [...this.#live.values()].filter(
-      (entry) => entry.voiceSessionId === sessionId && !entry.closing,
-    ).length;
+    const activeCount = this.#activeCount(sessionId);
     const reservedCount = this.#reservedSpawnsBySession.get(sessionId) ?? 0;
     if (activeCount + reservedCount >= MAX_ACTIVE_AGENTS_PER_SESSION) {
       return {
@@ -2825,12 +2986,17 @@ export class BrainSubagentCoordinator {
   }
 
   /** Ends the turn's row. A result the worker filed stands, even when the turn then broke off. */
-  #settleRun(agentId: string, run: number) {
+  #settleRun({ agentId, look, isBrokenOff }: LiveSubagent, run: number) {
+    look?.also.end();
     const record = this.#options.store.get(agentId);
     if (!record) return;
     const { status, lastError } = record;
-    const state = status === "completed" ? "unfiled" : status === "failed" ? "failed" : "cancelled";
-    const settled = this.results.settle(run, state, lastError ?? undefined);
+    // Nobody called a look off that broke off, and the owner still waits for its answer.
+    const hasFailed = status === "failed" || (look && isBrokenOff && status !== "completed");
+    const state = status === "completed" ? "unfiled" : hasFailed ? "failed" : "cancelled";
+    const ofLook = { failed: LOOK_BROKE_OFF, cancelled: LOOK_STOPPED, unfiled: undefined };
+    const error = look ? ofLook[state] : state === "failed" ? lastError : undefined;
+    const settled = this.results.settle(run, state, error ?? undefined);
     if (!settled && status === "failed")
       this.#options.store.updateStatus(agentId, "completed", { lastError: null });
   }
@@ -2850,7 +3016,9 @@ export class BrainSubagentCoordinator {
       live.files && source
         ? `Project: ${source.project}\nRevision: ${source.revision ?? "not stated"}\n\n${request}`
         : request;
-    const runId = live.files ? this.results.begin(live, details) : undefined;
+    const runId = live.files
+      ? this.results.begin(live, { ...details, ifBrokenOff: live.look && LOOK_BROKE_OFF })
+      : undefined;
     live.runId = runId;
     live.taskId = details.taskId;
     const tools =
@@ -2858,6 +3026,7 @@ export class BrainSubagentCoordinator {
         ? live.pluginRuntime?.binding
         : withReportTool(this.#reads(live), (report, read) => {
             if (live.activeAbort !== abort || live.closing) return "This turn is over.";
+            if (live.look?.also.isOver) return LOOK_FILED.reason;
             const { [HAND_OVER_FIELD]: approvalId, ...result } = report;
             const hands = approvalId
               ? live.currentAuthorize?.handOver?.({ approvalId, from: live.agentId })
@@ -2866,8 +3035,11 @@ export class BrainSubagentCoordinator {
             // The instruction may repeat what its task had read.
             const sources = joinSources([read, ...this.#instructed(live)]);
             const refused = this.results.file(runId, result, sources);
-            // The click goes with a report that is on record, and with no other.
-            if (!refused) hands?.();
+            if (!refused) {
+              // The click goes with a report that is on record, and with no other.
+              hands?.();
+              live.look?.also.end();
+            }
             return refused;
           });
     this.#options.store.updateStatus(live.agentId, "running", { lastError: null });
@@ -2879,6 +3051,15 @@ export class BrainSubagentCoordinator {
     run = (async () => {
       let iterator: AsyncIterator<import("@overseer/operator-contract").OperatorEvent> | undefined;
       let settled = false;
+      let isRunSettled = false;
+      // One step, so that nobody finds the worker at its end without how its job ended.
+      const end = (...how: EndOfTurn) => {
+        this.#options.store.database.transaction(() => {
+          this.#options.store.updateStatus(live.agentId, ...how);
+          if (runId !== undefined) this.#settleRun(live, runId);
+        })();
+        isRunSettled = true;
+      };
       try {
         const events = await live.operator.events(abort.signal);
         iterator = events[Symbol.asyncIterator]();
@@ -2934,10 +3115,7 @@ export class BrainSubagentCoordinator {
             answerText = event.text.trim();
           } else if (event.kind === "completed") {
             settled = true;
-            this.#options.store.updateStatus(live.agentId, "completed", {
-              summary: answerText || "(no text summary)",
-              lastError: null,
-            });
+            end("completed", { summary: answerText || "(no text summary)", lastError: null });
             this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "completed", {
               summaryLength: answerText.length,
               loadedSkills: live.pluginRuntime?.loadedSkills() ?? [],
@@ -2952,7 +3130,7 @@ export class BrainSubagentCoordinator {
           } else if (event.kind === "failed") {
             settled = true;
             const msg = sanitizeText(event.message || "Subagent run failed.");
-            this.#options.store.updateStatus(live.agentId, "failed", { lastError: msg });
+            end("failed", { lastError: msg });
             this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "failed", {
               error: msg,
             });
@@ -2964,7 +3142,7 @@ export class BrainSubagentCoordinator {
             return;
           } else if (event.kind === "cancelled") {
             settled = true;
-            this.#options.store.updateStatus(live.agentId, "cancelled");
+            end("cancelled");
             this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "cancelled", {});
             note("subagent.cancelled", { session: live.voiceSessionId, agentId: live.agentId });
             return;
@@ -2972,7 +3150,7 @@ export class BrainSubagentCoordinator {
         }
         if (!settled && !live.closing) {
           settled = true;
-          this.#options.store.updateStatus(live.agentId, "cancelled");
+          end("cancelled");
           this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "cancelled", {});
           note("subagent.cancelled", { session: live.voiceSessionId, agentId: live.agentId });
         }
@@ -2980,7 +3158,7 @@ export class BrainSubagentCoordinator {
         const msg = sanitizeText(error instanceof Error ? error.message : String(error));
         if (!live.closing && !settled && this.#options.store.get(live.agentId)) {
           settled = true;
-          this.#options.store.updateStatus(live.agentId, "failed", { lastError: msg });
+          end("failed", { lastError: msg });
           this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "failed", {
             error: msg,
           });
@@ -2993,9 +3171,12 @@ export class BrainSubagentCoordinator {
       } finally {
         live.pluginRuntime?.resetTurn();
         await iterator?.return?.(undefined).catch(() => undefined);
-        if (runId !== undefined) this.#settleRun(live.agentId, runId);
+        // A second time would take the end of this turn for a result that was filed before it.
+        if (runId !== undefined && !isRunSettled) this.#settleRun(live, runId);
         if (live.activeRun === run) live.activeRun = undefined;
         if (live.activeAbort === abort) live.activeAbort = undefined;
+        // It cannot be resumed, so it gives up its place. Its row and its finding stay as they are.
+        if (live.look) void this.#closeLive(live, true).catch(() => undefined);
         this.#notifyChanged(live.voiceSessionId);
       }
     })();
@@ -3069,6 +3250,12 @@ export class BrainSubagentCoordinator {
       deadline.clear();
       parentSignal?.removeEventListener("abort", onParentAbort);
     }
+  }
+
+  /** Closes a worker although nobody has called its job off. */
+  #breakOff(live: LiveSubagent, resumable = false): Promise<void> {
+    live.isBrokenOff = true;
+    return this.#closeLive(live, resumable);
   }
 
   async #closeLive(live: LiveSubagent, resumable = false): Promise<void> {
