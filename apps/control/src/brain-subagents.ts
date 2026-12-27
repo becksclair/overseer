@@ -211,7 +211,7 @@ const noLook = (reason: string) => ({
 const NOTHING_TO_OPEN = {
   kind: "not_started" as const,
   can_open_again: [],
-  note: `Nobody is looking after this purchase yet, and the owner hears of it again only if you start a look. The same call once more starts it as it is. It could then open no address again, only read the page as it is open now, and that may never show an order that is listed later. A look can open an address again that was opened as an address after the payment, if nothing had named it before and only reading followed. Reaching a page with a click does not count. So a plugin worker can first open the list of orders by its address, in another tab than the payment, and do nothing else, because the click of this purchase was made or may have been made. Only a worker that is started with ${LOOK_FIELD} is held to reading. No approval was closed yet. You are told this once.`,
+  note: `No follow-up look has started. To start a look as it is, repeat this call in your next response. It could then open no address again, only read the page as it is open now, and that may never show an order that is listed later. A look can open an address again that was opened as an address after the payment, if nothing had named it before and only reading followed. Reaching a page with a click does not count. So a plugin worker can first open the list of orders by its address, in another tab than the payment, and do nothing else, because the click of this purchase was made or may have been made. Only a worker that is started with ${LOOK_FIELD} is held to reading. This attempt changed no approvals. You are told this once.`,
 };
 
 const spawnAgentArgsSchema = z.strictObject({
