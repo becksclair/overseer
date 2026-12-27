@@ -52,8 +52,8 @@ import {
   type DiscoveredPortablePluginPackage,
 } from "./portable-plugins.ts";
 import { CLICK_HANDED } from "./purchase.ts";
-import { AlsoToCheck, LOOK_BROKE_OFF, LOOK_STOPPED } from "./purchase-look.ts";
-import { HAND_OVER_FIELD, LOOK_FIELD } from "./purchase-order.ts";
+import { AlsoToCheck, LOOK_BROKE_OFF, LOOK_FILED, LOOK_STOPPED } from "./purchase-look.ts";
+import { HAND_OVER_FIELD, LOOK_FIELD, OPEN_PAGE_FIELD } from "./purchase-order.ts";
 import {
   isPhoneCallSession,
   type SessionChannel,
@@ -207,6 +207,12 @@ const noLook = (reason: string) => ({
   kind: "denied" as const,
   reason: `No look was started. ${reason}`,
 });
+/** What she hears before anything is closed, while the list can still be opened without a new card. */
+const NOTHING_TO_OPEN = {
+  kind: "not_started" as const,
+  can_open_again: [],
+  note: `No look was started yet, and every approval is as it was. This look could open no address again. It could only read the page as it is open now, and that may never show an order that is listed later. A look can open an address again that was opened as an address after the payment, if nothing had named it before and only reading followed. A page that was reached with a click does not count. So a plugin worker can first open the list of orders by its address, in another tab than the payment, and then the look can start. To start it as it is, for example because that is enough or changed nothing, add ${OPEN_PAGE_FIELD}: true.`,
+};
 
 const spawnAgentArgsSchema = z.strictObject({
   task_name: z.string().trim().min(1).max(120),
@@ -246,6 +252,12 @@ const spawnAgentArgsSchema = z.strictObject({
     ),
   [HAND_OVER_FIELD]: handOverSchema,
   [LOOK_FIELD]: lookSchema,
+  [OPEN_PAGE_FIELD]: z
+    .literal(true)
+    .optional()
+    .describe(
+      `Only with ${LOOK_FIELD}, once you were told that this look could open no address again: starts it all the same. It then only reads the page as it is open now.`,
+    ),
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
@@ -895,7 +907,7 @@ export class BrainSubagentCoordinator {
       .list(voiceSessionId, generations)
       .filter(({ handle, plugins, error }) =>
         // How a look ended is Overseer's own sentence, and the owner still has to hear it.
-        this.#mayTellOf(handle, error && this.#purchaseOf(handle) ? [] : plugins),
+        this.#mayTellOf(handle, error && this.#purchasesOf(handle) ? [] : plugins),
       )
       .map((result) =>
         later
@@ -1020,9 +1032,13 @@ export class BrainSubagentCoordinator {
     );
   }
 
-  /** The approval that a look was started for. No other worker has one. */
-  #purchaseOf(agentId: string): string | undefined {
-    return this.#options.store.startedWith(agentId, LOOK_FIELD);
+  /**
+   * The approvals of the purchases that a look was to check, also those it was given while it ran.
+   * An instruction that names none can be about any. No other worker has them.
+   */
+  #purchasesOf(agentId: string): (string | null)[] | undefined {
+    const given = this.#options.store.given(agentId, LOOK_FIELD);
+    return given[0] ? given : undefined;
   }
 
   /** What the workers of one job have done, for the owner to read. */
@@ -1042,25 +1058,21 @@ export class BrainSubagentCoordinator {
           const result = results[index];
           const record = this.#options.store.get(agentId);
           if (!result || !record) return [];
-          const purchase = this.#purchaseOf(agentId);
+          const purchases = this.#purchasesOf(agentId);
           // The payment was made all the same, so what became of it is still open for the owner.
-          if (result.outcome === "cancelled" && !purchase) return [];
-          // What a newer look at it found takes the place of this one.
-          const isReplaced =
-            purchase &&
-            results
-              .slice(index + 1)
-              .some(
-                (later) =>
-                  later.outcome === "answered" && this.#purchaseOf(later.handle) === purchase,
-              );
+          if (result.outcome === "cancelled" && !purchases) return [];
+          // What a newer look at all of them found takes the place of this one.
+          const isReplaced = results.slice(index + 1).some((later) => {
+            const covered = later.outcome === "answered" && this.#purchasesOf(later.handle);
+            return covered && purchases?.every((one) => one !== null && covered.includes(one));
+          });
           if (isReplaced) return [];
           const { updatedAt, summary } = record;
           const text = [
             ...(result.drafts ?? []).map(draftText),
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
             result.uncertain,
-            purchase
+            purchases
               ? result.error
               : result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
           ];
@@ -1071,7 +1083,7 @@ export class BrainSubagentCoordinator {
             // Closing a worker changes its record, but not what it had found.
             at: this.results.finishedAt(result.handle) ?? updatedAt,
             failed: result.outcome === "failed",
-            isOwed: purchase !== undefined,
+            isOwed: purchases !== undefined,
             toldAt: this.results.toldAt(result),
             said: this.results.saidOnCall(voiceSessionId, result.handle),
             text: text.filter(Boolean).join("\n"),
@@ -1582,10 +1594,11 @@ export class BrainSubagentCoordinator {
    */
   #noteStop(live: LiveSubagent | undefined): () => boolean {
     if (!live) return () => false;
-    const { activeRun: run, taskId, voiceSessionId } = live;
+    const { activeRun: run, taskId, voiceSessionId, look } = live;
     const { database } = this.#options.store;
     return () =>
       live.closing ||
+      look?.also.isOver === true ||
       (run !== undefined && this.#stoppedRuns.has(run)) ||
       (taskId !== undefined && isTaskStopped(database, voiceSessionId, taskId));
   }
@@ -2026,7 +2039,7 @@ export class BrainSubagentCoordinator {
             if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
             const joined = await this.#alsoCheck(
               running,
-              input.message,
+              input,
               call,
               sessionContext,
               params.taskId,
@@ -2127,7 +2140,7 @@ export class BrainSubagentCoordinator {
    */
   async #alsoCheck(
     live: LiveSubagent,
-    message: string,
+    { message, [LOOK_FIELD]: purchase }: { message: string; [LOOK_FIELD]?: string | undefined },
     call: { toolCallId: string; signal?: AbortSignal | undefined },
     sessionContext: SessionChannelContext,
     taskId: string | undefined,
@@ -2140,6 +2153,7 @@ export class BrainSubagentCoordinator {
     if (came !== "taken" || !record) return;
     this.#options.store.contribute(live, taskId);
     this.#options.store.appendEvent(agentId, voiceSessionId, "input", {
+      [LOOK_FIELD]: purchase,
       messagePreview: sanitizeText(message.slice(0, 240)),
     });
     return {
@@ -2221,6 +2235,15 @@ export class BrainSubagentCoordinator {
       if (!mayRead) return noLook("Its report could not reach the owner from this session.");
       const allowed = authorizePluginCall?.lookAfter?.(purchase);
       if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
+      const opensWithoutCard = (name: string) =>
+        this.#options.stateStore.getInstallation(name)?.permissionTier === "full_access";
+      if (
+        !input[OPEN_PAGE_FIELD] &&
+        !allowed.mayOpen().length &&
+        allowed.canOpenMore() &&
+        requestedPlugins.some(opensWithoutCard)
+      )
+        return NOTHING_TO_OPEN;
       look = Object.assign(allowed, { also: new AlsoToCheck() });
     }
     const authorizeCalls = look ?? authorizePluginCall;
@@ -2549,7 +2572,7 @@ export class BrainSubagentCoordinator {
     }
     if (live.look) {
       const call = { toolCallId: callId, signal: parentSignal };
-      const joined = await this.#alsoCheck(live, input.message, call, sessionContext, taskId);
+      const joined = await this.#alsoCheck(live, input, call, sessionContext, taskId);
       return joined ?? { kind: "denied" as const, reason: lookIsOver(live.agentId).denied };
     }
 
@@ -2731,12 +2754,12 @@ export class BrainSubagentCoordinator {
         denied: `Subagent "${agentId}" is not active in this session. Spawn a new one with spawn_agent.`,
       };
     }
+    if (this.#purchasesOf(agentId)) return lookIsOver(agentId);
     if (!REHYDRATABLE_STATUSES.has(record.status)) {
       return {
         denied: `Subagent "${agentId}" is ${record.status} and cannot be resumed. Spawn a new one with spawn_agent.`,
       };
     }
-    if (this.#purchaseOf(agentId)) return lookIsOver(agentId);
     if (this.#closed) return { denied: `Subagent "${agentId}" is no longer active.` };
 
     const activeCount = [...this.#live.values()].filter(
@@ -3020,6 +3043,7 @@ export class BrainSubagentCoordinator {
         ? live.pluginRuntime?.binding
         : withReportTool(this.#reads(live), (report, read) => {
             if (live.activeAbort !== abort || live.closing) return "This turn is over.";
+            if (live.look?.also.isOver) return LOOK_FILED.reason;
             const { [HAND_OVER_FIELD]: approvalId, ...result } = report;
             const hands = approvalId
               ? live.currentAuthorize?.handOver?.({ approvalId, from: live.agentId })
@@ -3168,6 +3192,8 @@ export class BrainSubagentCoordinator {
         if (runId !== undefined && !isRunSettled) this.#settleRun(live, runId);
         if (live.activeRun === run) live.activeRun = undefined;
         if (live.activeAbort === abort) live.activeAbort = undefined;
+        // It cannot be resumed, so it gives up its place. Its row and its finding stay as they are.
+        if (live.look) void this.#closeLive(live, true).catch(() => undefined);
         this.#notifyChanged(live.voiceSessionId);
       }
     })();

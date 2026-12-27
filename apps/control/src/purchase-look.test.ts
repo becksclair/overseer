@@ -320,6 +320,9 @@ const spawn = (message: string, more: object = {}): Call => [
 const agentsIn = (text: string) => text.match(/\bag_\w+/gu)!;
 const approvalIn = (text: string) => text.match(/daemon:plugin:[\w-]+/gu)!.at(-1)!;
 const later = (request: string) => spawn("Look", { look_after_purchase: approvalIn(request) });
+/** She starts it although it can open no address again. */
+const asItIs = (request: string) =>
+  spawn("Look", { look_after_purchase: approvalIn(request), look_at_open_page_only: true });
 
 type Does = (tools: ReturnType<typeof handsOf>) => Promise<string>;
 /** What a scripted worker does with its tools. */
@@ -327,11 +330,11 @@ function handsOf(binding: OperatorToolBinding, url: string, signal: AbortSignal)
   let calls = 0;
   const invoke = async (name: string, args: unknown) =>
     JSON.stringify(await binding.invoke(name, args, { toolCallId: `call-${++calls}`, signal }));
+  const runs = (code: string) => invoke("codemode", { code });
   const uses = (tool: string, args: object) =>
-    invoke("codemode", {
-      code: `return await tools.messenger.${tool}(${JSON.stringify(args)});`,
-    });
+    runs(`return await tools.messenger.${tool}(${JSON.stringify(args)});`);
   return {
+    isStopped: new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true })),
     names: binding.tools.map(({ name }) => name),
     /** What it found, or else what it saw while the outcome is still open. */
     reports: (decision: string, isFound = false) =>
@@ -349,6 +352,7 @@ function handsOf(binding: OperatorToolBinding, url: string, signal: AbortSignal)
         currency: "EUR",
         ...(changed && { changed }),
       }),
+    runs,
     uses,
     click: () => uses("submit", { target: `${url}/order` }),
     opens: (path: string, tab_id = "tab-1") =>
@@ -542,12 +546,114 @@ describe("a later look", () => {
         return answer;
       },
     );
-    await at.order();
+    await at.order([spawn("Buy"), asItIs, "answers"]);
     await until(() => tried.length === 1);
     expect(tried[0]).toContain("may be out of date");
     expect(at.shop.opened).toBe(1);
     expect(at.work.workers.at(-1)!.prompt).toContain("There is no address that you can open again");
   });
+
+  test.each([
+    ["another worker", () => spawn("Open the list")],
+    [
+      "the worker that bought",
+      (request: string): Call => [
+        "send_input",
+        { target: agentsIn(request)[0]!, message: "Open the list" },
+      ],
+    ],
+  ])("can open what %s opened by its address after a click, with no new card", async (_, opens) => {
+    const seen: string[] = [];
+    let isBought = false;
+    const at = await shopping(
+      async (tools) => {
+        seen.push(await tools.opens("/orders"));
+        return "Looked";
+      },
+      async (tools) => {
+        if (isBought) return tools.opens("/orders");
+        isBought = true;
+        const approved = await tools.asks();
+        await tools.click();
+        // It gets to the list by a link, which can have been anything.
+        await tools.uses("remember", { text: "A link in the page" });
+        return approved;
+      },
+    );
+    await at.order([spawn("Buy"), opens, later, "answers"]);
+    await until(() => seen.length === 1, "the look to open the list");
+    expect(seen[0]).toContain("No orders");
+    expect(at.shop.opened).toBe(2);
+    expect(at.desk.socket.errors).toEqual([]);
+    expect(at.shop.orders).toBe(1);
+  });
+
+  test("that could open nothing says so before it closes an approval, and can open the list after that", async () => {
+    const seen: string[] = [];
+    let isAsked = false;
+    const at = await shopping(
+      async ({ opens }) => {
+        seen.push(await opens("/orders"));
+        return "Looked";
+      },
+      async (tools) => {
+        if (isAsked) return `${await tools.click()} ${await tools.opens("/orders")}`;
+        isAsked = true;
+        const approved = await tools.asks();
+        await tools.uses("remember", { text: "Something else" });
+        return approved;
+      },
+    );
+    let startedBefore = -1;
+    const requests = await at.order([
+      spawn("Buy"),
+      later,
+      (request) => {
+        startedBefore = at.looks().length;
+        return ["send_input", { target: agentsIn(request)[0]!, message: "Go on" }];
+      },
+      later,
+      "answers",
+    ]);
+    const { text } = requests.at(-1)!;
+    expect(text.split("This look could open no address again")).toHaveLength(2);
+    expect(text).toMatch(/can_open_again\W+\[\]/u);
+    expect(startedBefore).toBe(0);
+    await until(() => seen.length === 1, "the look to open the list");
+    expect(seen[0]).toContain("No orders");
+    // The click that was still to come ran on its own approval, with no other card.
+    expect(at.shop.orders).toBe(1);
+    expect(at.desk.socket.errors).toEqual([]);
+    expect(at.looks()).toHaveLength(1);
+  });
+
+  test.each([
+    ["the plugin needs a card for every address", "allow_low_risk", 1],
+    ["an earlier look has begun in the request", "full_access", 2],
+  ] as const)(
+    "starts at once if %s, as opening one first would not help",
+    async (_, tier, looks) => {
+      const at = await shopping(
+        async () => "Looked",
+        async (tools) => {
+          const approved = await tools.asks();
+          await tools.click();
+          return approved;
+        },
+      );
+      const requests = await at.order([
+        spawn("Buy"),
+        ...(looks > 1 ? [asItIs] : []),
+        (request) => {
+          at.work.ledger.plugins.setPermissionTier("messenger", tier);
+          return later(request);
+        },
+        "answers",
+      ]);
+      expect(requests.at(-1)!.text).not.toContain("No look was started");
+      expect(at.looks()).toHaveLength(looks);
+    },
+  );
 
   test("hears that the tab is gone, and is offered no other", async () => {
     let answer = "";
@@ -611,7 +717,7 @@ describe("a later look", () => {
         return approved;
       },
     );
-    await at.order();
+    await at.order([spawn("Buy"), asItIs, "answers"]);
     await until(() => answer !== "");
     expect(answer).toContain("did not run");
     expect(at.shop.orders).toBe(1);
@@ -698,7 +804,7 @@ describe("a later look", () => {
           return approved;
         },
       );
-      await at.order();
+      await at.order([spawn("Buy"), asItIs, "answers"]);
       await until(() => answer !== "");
       expect(answer).toContain("did not run");
       expect(at.shop.checkouts).toBe(2);
@@ -760,8 +866,8 @@ describe("a later look", () => {
     [
       "files its result",
       // It is over by that, although it goes on for a while.
-      async ({ reports, waits }: ReturnType<typeof handsOf>) =>
-        (await reports("Still open")) + (await waits(600)),
+      async ({ reports, isStopped }: ReturnType<typeof handsOf>) =>
+        (await reports("Still open")) + (await isStopped),
     ],
     ["ends without one", async () => "Still open"],
     ["is over already", undefined],
@@ -1018,49 +1124,197 @@ describe("a later look", () => {
     expect(at.looks()).toHaveLength(1);
   });
 
-  test("tells of each purchase what the look for that one found", async () => {
+  /** The purchases of each of two looks: what it is started for, and what it is given on the way. */
+  const [NOTEBOOKS, PENS] = [0, 1];
+  test.each([
+    ["another purchase", [NOTEBOOKS], [PENS], true],
+    ["one of its two purchases", [NOTEBOOKS, PENS], [NOTEBOOKS], true],
+    ["its first of what it was told by a message", [NOTEBOOKS, "message"], [NOTEBOOKS], true],
+    ["the same two purchases", [NOTEBOOKS, PENS], [PENS, NOTEBOOKS], false],
+    ["its purchase and one more", [NOTEBOOKS], [NOTEBOOKS, PENS], false],
+  ] as const)(
+    "is told besides a newer one that found something about %s: %p, %p: %p",
+    async (_, first, second, isTold) => {
+      const covers = [first, second];
+      const FOUND = ["PT-1001 is listed.", "PT-1002 is listed."] as const;
+      let bought = 0;
+      let runs = 0;
+      const at = await shopping(
+        async ({ reports, waits }) => {
+          const run = runs++;
+          if (covers[run]!.length > 1) await waits(600);
+          return reports(FOUND[run]!, true);
+        },
+        async (tools) => {
+          if (bought < 2) {
+            const approved = await tools.asks(++bought * 10);
+            await tools.click();
+            return approved;
+          }
+          await until(() => at.looks()[0]!.status === "completed", "the first look to end");
+          return "Nothing more to buy";
+        },
+      );
+      const { ledger, runtime } = at.work;
+      ledger.setOwnWriting(ledger.ownWriting().revision, false);
+      // While the owner is on a call, nothing is told beside it.
+      const onCall = { sessionId: "mac", connectionEpoch: at.desk.socket.epoch };
+      await openCall(runtime, "mac", onCall.connectionEpoch, { sessionChannel: "standard" });
+      const approvals: string[] = [];
+      /** Goes on with `next`, once the approval that just came is noted. */
+      const noting = (next: () => Call) => (request: string) => {
+        approvals.push(approvalIn(request));
+        return next();
+      };
+      const looks = (run: number) =>
+        covers[run]!.map((what) => (): Call => {
+          if (what !== "message") return spawn("Look", { look_after_purchase: approvals[what] });
+          return ["send_input", { target: at.looks()[run]!.agentId, message: "And the ink" }];
+        });
+      const [begins, ...joins] = looks(0);
+      const said = at.desk.say(
+        "buy",
+        "Order notebooks, and then pens",
+        [],
+        [
+          spawn("Buy"),
+          noting(() => spawn("Buy pens")),
+          noting(begins!),
+          ...joins,
+          spawn("Buy more"),
+          ...looks(1),
+          "answers",
+        ],
+      );
+      const card = await at.desk.card();
+      at.desk.approve(card);
+      at.desk.approve(await at.desk.card(card));
+      await said;
+      await until(() => at.looks()[1]?.status === "completed", "the second look to end");
+      expect(at.looks()).toHaveLength(2);
+      await openAiCall(runtime, "DELETE", onCall);
+      await at.isSettled();
+      expect(FOUND.map((text) => at.count(text))).toEqual([isTold ? 1 : 0, 1]);
+    },
+  );
+
+  test("does not take the place of what another worker found", async () => {
+    const [CLOSED, LISTED_NOW] = ["The other shop is closed.", "The order is listed as PT-1001."];
     let bought = 0;
-    let runs = 0;
     const at = await shopping(
-      async ({ reports }) => reports(["PT-1001 is listed.", "PT-1002 is listed."][runs++]!, true),
+      async ({ reports }) => {
+        const others = at.work.ledger.subagents.listForSession("mac");
+        const { agentId } = others.find(({ taskName }) => taskName === "Buy elsewhere")!;
+        const isDone = () => at.work.ledger.subagents.get(agentId)!.status === "completed";
+        await until(isDone, "the other worker to end");
+        return reports(LISTED_NOW, true);
+      },
       async (tools) => {
-        if (bought < 2) {
-          const approved = await tools.asks(++bought * 10);
-          await tools.click();
-          return approved;
-        }
-        await until(() => at.looks()[0]!.status === "completed", "the first look to end");
-        return "Nothing more to buy";
+        if (!bought++) return BUYS(tools);
+        return tools.reports(CLOSED, true);
       },
     );
     const { ledger, runtime } = at.work;
     ledger.setOwnWriting(ledger.ownWriting().revision, false);
     const onCall = { sessionId: "mac", connectionEpoch: at.desk.socket.epoch };
     await openCall(runtime, "mac", onCall.connectionEpoch, { sessionChannel: "standard" });
-    const approvals: string[] = [];
-    const buysPens = (request: string): Call => {
-      approvals.push(approvalIn(request));
-      return spawn("Buy pens");
+    let approval = "";
+    const elsewhere = (request: string) => {
+      approval = approvalIn(request);
+      return spawn("Buy elsewhere", { wait: false });
     };
-    const looksAtFirst = (request: string) => {
-      approvals.push(approvalIn(request));
-      return spawn("Look", { look_after_purchase: approvals[0] });
-    };
-    const looksAtSecond = () => spawn("Look", { look_after_purchase: approvals[1] });
-    const said = at.desk.say(
-      "buy",
-      "Order notebooks, and then pens",
-      [],
-      [spawn("Buy"), buysPens, looksAtFirst, spawn("Buy more"), looksAtSecond, "answers"],
-    );
-    const first = await at.desk.card();
-    at.desk.approve(first);
-    at.desk.approve(await at.desk.card(first));
-    await said;
-    await until(() => at.looks()[1]?.status === "completed", "the second look to end");
+    const looks = () => spawn("Look", { look_after_purchase: approval });
+    await at.order([spawn("Buy"), elsewhere, looks, "answers"]);
+    await until(() => at.looks()[0]!.status === "completed", "the look to end");
     await openAiCall(runtime, "DELETE", onCall);
     await at.isSettled();
-    expect([at.count("PT-1001 is listed."), at.count("PT-1002 is listed.")]).toEqual([1, 1]);
+    expect([at.count(CLOSED), at.count(LISTED_NOW)]).toEqual([1, 1]);
+  });
+
+  test("ends when it files its result: nothing more of it runs or is filed", async () => {
+    const FOUND = "The order is listed as PT-1001.";
+    const after: string[] = [];
+    const at = await shopping(async (tools) => {
+      const waited = tools.waits(600);
+      const script = tools.runs(
+        "for (let i = 0; ; i++) await tools.messenger.look({ text: `Seen ${i}` });",
+      );
+      await until(() => at.work.notes.some((note) => note.startsWith("look Seen")));
+      await tools.reports(FOUND, true);
+      // What was under way ends as well.
+      after.push(await waited, await script);
+      const { opened } = at.shop;
+      after.push(await tools.opens("/orders"), await tools.waits(600));
+      after.push(await tools.reports("The order is listed as PT-1001 now.", true));
+      expect(at.shop.opened).toBe(opened);
+      return "Looked";
+    });
+    const { ledger, coordinator } = at.work;
+    ledger.setOwnWriting(ledger.ownWriting().revision, false);
+    await at.order();
+    await until(() => at.looks()[0]!.status === "completed", "the look to end");
+    await at.isSettled();
+    expect(after).toHaveLength(5);
+    for (const answer of after.toSpliced(1, 1))
+      expect(answer).toContain("This look ended when its result was filed.");
+    expect(after[1]).toContain('"ok":false');
+    expect(at.count("PT-1001")).toBe(1);
+    expect(coordinator.results.get(at.looks()[0]!)).toMatchObject({ number: 1, decision: FOUND });
+  });
+
+  test("gives up its place among the workers once it has ended, but not its finding", async () => {
+    let runs = 0;
+    const at = await shopping(async ({ reports }) => reports(`Look ${++runs} saw nothing.`));
+    const waits = (): Call => ["wait_agent", { targets: [at.looks().at(-1)!.agentId] }];
+    const looks = Array.from({ length: 8 }, () => [later, waits]).flat();
+    const requests = await at.order([spawn("Buy"), ...looks, "answers"]);
+    expect(requests.at(-1)!.text).not.toContain("Active subagent limit");
+    expect(at.looks().map(({ status }) => status)).toEqual(Array(8).fill("completed"));
+    const { coordinator } = at.work;
+    const found = at.looks().map((look) => coordinator.results.get(look)?.decision);
+    expect(found).toEqual(Array.from({ length: 8 }, (_, run) => `Look ${run + 1} saw nothing.`));
+  });
+
+  test("is left alone by a request that is cancelled while its message waits", async () => {
+    using passing = whenPassing();
+    const goesOn = Promise.withResolvers<void>();
+    const heard: string[] = [];
+    const at = await shopping(async ({ waits }) => {
+      await goesOn.promise;
+      heard.push(await waits());
+      return "Looked";
+    });
+    await at.order();
+    const { agentId } = at.looks()[0]!;
+    at.work.follow([["send_input", { target: agentId, message: "Look for the pens too" }]]);
+    at.desk.socket.send(task("mac", at.desk.socket.epoch, "more", "Look for the pens too"));
+    await passing.begun;
+    at.desk.cancel("more");
+    // The look has not gone on yet, so this does not wait for it.
+    await until(() => at.work.state("more") === "cancelled", "the cancel to take effect");
+    expect(at.looks()).toMatchObject([{ status: "running" }]);
+    goesOn.resolve();
+    await until(() => at.looks()[0]!.status === "completed", "the look to end");
+    expect(heard[0]).not.toContain("also_check");
+  });
+
+  test("ends with its own request, also while a second start of that waits for it", async () => {
+    using passing = whenPassing();
+    const at = await shopping(async ({ isStopped }) => {
+      await isStopped;
+      return "Looked";
+    });
+    at.work.follow([spawn("Buy"), later, later]);
+    at.desk.socket.send(task("mac", at.desk.socket.epoch, "buy", "Order two blue notebooks"));
+    at.desk.approve(await at.desk.card());
+    await passing.begun;
+    at.desk.cancel("buy");
+    await until(() => at.work.state("buy") === "cancelled", "the cancel to take effect");
+    await until(() => at.looks()[0]!.status !== "running", "the look to end");
+    expect(at.looks()).toHaveLength(1);
+    await at.leaves();
+    await until(() => at.items().length === 1, "the end of the look to reach the inbox");
+    expect(at.items()[0]!.summary).toBe(LOOK_STOPPED);
   });
 
   test.each([

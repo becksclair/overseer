@@ -506,6 +506,8 @@ export type PurchaseLook = PortableMcpCallAuthorization & {
   /** The request, which has one look at a time. */
   taskId: string;
   mayOpen: () => readonly Reopening[];
+  /** Whether it could open one that is opened now, before it begins, without a new card. */
+  canOpenMore: () => boolean;
   /**
    * From now on the click of every purchase that was approved in this request counts as made. It is
    * called before anything of the look is prepared, so that no click comes in between. Gives back how

@@ -43,6 +43,7 @@ import { draftText, MESSAGE_ANSWERED, type PendingDraft } from "./worker-results
 import { askToBuy, askToBuyTool, purchaseRule } from "./purchase.ts";
 import {
   type AlsoToCheck,
+  LOOK_FILED,
   lookRule,
   waitToLook,
   waitToLookTool,
@@ -662,6 +663,7 @@ export async function createPluginSubagentRuntime(
       ...(options.look ? [waitToLookTool] : options.authorize ? [askToBuyTool] : []),
     ],
     async invoke(name, rawArgs, call) {
+      if (options.look?.also.isOver) return LOOK_FILED;
       if (name === waitToLookTool.name && options.look) {
         if (closed) return NOT_ACTIVE;
         note("purchase.look_waits", { session: voiceSessionId, agentId });

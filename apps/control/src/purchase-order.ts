@@ -3,6 +3,8 @@ export const HAND_OVER_FIELD = "purchase_approval";
 
 /** Where the ID goes for a later look at what became of the purchase. */
 export const LOOK_FIELD = "look_after_purchase";
+/** Starts a look that can open no address again. */
+export const OPEN_PAGE_FIELD = "look_at_open_page_only";
 
 /** What a question about a purchase asks for. */
 export type PurchaseOrder = {

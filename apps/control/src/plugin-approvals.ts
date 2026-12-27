@@ -47,7 +47,14 @@ import type {
 } from "./portable-mcp-pool.ts";
 import { isHarmless } from "./portable-mcp-pool.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
-import { lookLimits, mayHavePaid, openingOf, reopenable, type Opening } from "./purchase-look.ts";
+import {
+  canReopen,
+  lookLimits,
+  mayHavePaid,
+  openingOf,
+  reopenable,
+  type Opening,
+} from "./purchase-look.ts";
 import { mayBeSameOrder, type PurchaseOrder } from "./purchase-order.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 
@@ -1865,7 +1872,9 @@ export class PluginApprovals {
             for (const one of open) delete one.isLookedAfter;
           };
         };
-        return Object.assign(look, { mayOpen, begin, taskId: scope.taskId });
+        // Once a look has begun, opening an address needs a card.
+        const canOpenMore = () => !hasLook() && canReopen(callsSoFar());
+        return Object.assign(look, { mayOpen, canOpenMore, begin, taskId: scope.taskId });
       },
       followUpLimit(call: ToolOfServer & { arguments: Record<string, unknown>; by?: string }) {
         const calls = madeEarlier(call);

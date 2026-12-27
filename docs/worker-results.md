@@ -103,6 +103,13 @@ Code holds the limits, whatever access the plugin has:
   such call, opening an address may itself have been the payment, and nothing can be opened again. The
   same goes once a second purchase was approved in the request. Then the worker reads the open tab and
   says that it may be out of date.
+- If a look could open nothing again, she is told so before it begins and before any approval is closed:
+  it could only read the page as it is open now, and the list can first be opened by its address, by any
+  worker of the request. With full access for the plugin that needs no new card. She then decides, and
+  can start it as it is with `look_at_open_page_only`. She is not told if opening an address first would
+  not help: after a second approved purchase, once a look has begun in the request, if nothing that can
+  have paid followed the approval, or if the plugin asks the owner before it opens an address. A look
+  puts up no card, so with such a plugin it can never open one.
 - It cannot click, type, scroll, run a script or put up a card. A tool that the plugin asks the
   owner about before each call stays closed too.
 - Once a look begins, every approval of a purchase in that request is closed: of any order, for any job
@@ -116,10 +123,11 @@ Code holds the limits, whatever access the plugin has:
   before it.
 - The question about a purchase goes by the same rule. It does not say of a closed or used approval
   that it stands, but asks the owner again.
-- A look is one worker with one turn. It has ended once it filed its result, answered, failed or was
-  stopped, and then it takes no more instructions. To look again, she starts a new one in the same
-  request, with its own finding and its own notice. In a later request that approval is not known, so
-  there she uses an ordinary worker.
+- A look is one worker with one turn. It has ended once it filed its first result, answered, failed or
+  was stopped. Then it takes no more instructions, none of its tools runs any more and nothing else can
+  be filed. It gives up its place among the workers of the conversation, and its finding stays. To look
+  again, she starts a new one in the same request, with its own finding and its own notice. In a later
+  request that approval is not known, so there she uses an ordinary worker.
 - A request has one look at a time. A second start, or an instruction to the look that runs, reaches it
   when it waits. It then gives up that wait and reports on both, to the request that started it. If it
   ends before it waits again, a second start begins a new look and an instruction is refused. Until one
@@ -134,9 +142,11 @@ ends, and the owner is told that the look broke off and that the outcome is stil
 stops it, alone or with its request, they are told that it was stopped, and the same. That is
 Overseer's own sentence, so it also reaches them when nothing else of that plugin may. It says nothing
 about the payment. Each look is told once. If the owner could not be told of one before the next look
-at the same purchase ended, for example during a call, they are told of both. If that next one filed an
-answer, they are told only that. A look takes one of the places for workers in its conversation.
-Computer Use on the desktop has no later look.
+ended, for example during a call, they are told of both. Only if that next one filed an answer and was
+to check every purchase that the older one was to check, it takes the place of the older one. An
+instruction that names no approval can be about any purchase, so a look that got one is always told. A
+look that runs takes one of the places for workers in its conversation. Computer Use on the desktop has
+no later look.
 
 What this does not cover:
 

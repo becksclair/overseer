@@ -94,6 +94,22 @@ export function mayHavePaid(calls: readonly RequestCall[], approval: RequestCall
 }
 
 /**
+ * The last call since the approval that did more than open an address, which is the last that can have
+ * paid. Without one, nothing can be opened again, whatever is opened from now on. The same goes if more
+ * than one purchase was approved.
+ */
+function lastActOf(ran: readonly RequestCall[]): number | undefined {
+  const approvals = ran.filter(({ purchase }) => purchase);
+  const lastAct = ran.findLastIndex(
+    ({ opens, purchase, isRead }) => !opens && !purchase && !isRead,
+  );
+  return approvals.length === 1 && lastAct > ran.indexOf(approvals[0]!) ? lastAct : undefined;
+}
+
+/** Whether an address that is opened now could be one that a look may open again. */
+export const canReopen = (calls: readonly RequestCall[]) => lastActOf(toRun(calls)) !== undefined;
+
+/**
  * What a look may open again. Nobody can tell which call paid, so it takes the last one since the
  * approval that did more than open an address: whichever paid came no later. An address counts if it
  * was opened after that and its path is nowhere in what any call until then was given. Without such a
@@ -102,11 +118,8 @@ export function mayHavePaid(calls: readonly RequestCall[], approval: RequestCall
  */
 export function reopenable(calls: readonly RequestCall[]): Reopening[] {
   const ran = toRun(calls);
-  const lastAct = ran.findLastIndex(
-    ({ opens, purchase, isRead }) => !opens && !purchase && !isRead,
-  );
-  const approvals = ran.filter(({ purchase }) => purchase);
-  if (approvals.length !== 1 || lastAct < ran.indexOf(approvals[0]!)) return [];
+  const lastAct = lastActOf(ran);
+  if (lastAct === undefined) return [];
   const given = textOf(ran.slice(0, lastAct + 1));
   const found = new Map<string, Reopening>();
   for (const call of ran.slice(lastAct + 1)) {
@@ -140,12 +153,19 @@ export const waitToLookTool = {
   validateRawArguments: true as const,
 };
 
+/** For the worker of a look that goes on after its result was filed. */
+export const LOOK_FILED = {
+  kind: "denied" as const,
+  reason:
+    "This look ended when its result was filed. That result stands, and nothing more of this look runs or is filed.",
+};
+
 type Passed = "taken" | "over" | "withdrawn";
 
 /** What a look is to check as well, once it runs. It gets that when it waits, and then waits no longer. */
 export class AlsoToCheck {
   readonly #unread = new Set<{ message: string; settle: (as: Passed) => void }>();
-  /** Aborts once there is something to take. */
+  /** Aborts once there is something to take, or once nothing more can come. */
   came = new AbortController();
   /** A look that has ended, whichever way, takes nothing more. */
   isOver = false;
@@ -177,6 +197,7 @@ export class AlsoToCheck {
   #empty(as: Passed): string[] {
     const unread = [...this.#unread];
     this.#unread.clear();
+    this.came.abort();
     this.came = new AbortController();
     for (const { settle } of unread) settle(as);
     return unread.map(({ message }) => message);
@@ -199,6 +220,7 @@ export async function waitToLook(
     await sleepUntilAbort(Math.min(left, CLOCK_CHECK_MS), ends);
     if (signal?.aborted)
       return { kind: "denied" as const, reason: "The look was stopped while it waited." };
+    if (also.isOver) return LOOK_FILED;
     const more = also.take();
     if (more.length)
       return { kind: "done" as const, now: new Date().toISOString(), also_check: more };
@@ -208,7 +230,7 @@ export async function waitToLook(
 
 /** What the worker is told instead of the rule for the last click of a purchase. */
 export const lookRule = (calls: readonly Reopening[]) =>
-  `The owner approved a purchase. Its one click was made or may have been made, and nobody knows yet whether the order went through. This job finds out by looking, for example at the shop's own list of orders. ${lookLimits(calls)} Overseer refuses every other call, and this job cannot ask for an approval. What a page does by itself while it loads is not checked, so that alone does not rule out a second payment. Do not submit anything. If a page wants something confirmed, paid or sent again, leave it and report that. If a page that you open again does not come, because its tab is gone for example, say so and do not look for another way. A page can lead on to another one, so if what you see has an address, report the one where you ended up. Between looks, wait with ${waitToLookTool.name} for as long as you think right: a shop can be slow to list an order. The owner hears nothing of this look until you report, and your report is what they get, so end with it: the order is listed and how it stands, or it is still open and what you saw. However long an order stays missing, that does not show that it failed or that nothing was charged. Only the shop or the card's own statement can.`;
+  `The owner approved a purchase. Its one click was made or may have been made, and nobody knows yet whether the order went through. This job finds out by looking, for example at the shop's own list of orders. ${lookLimits(calls)} Overseer refuses every other call, and this job cannot ask for an approval. What a page does by itself while it loads is not checked, so that alone does not rule out a second payment. Do not submit anything. If a page wants something confirmed, paid or sent again, leave it and report that. If a page that you open again does not come, because its tab is gone for example, say so and do not look for another way. A page can lead on to another one, so if what you see has an address, report the one where you ended up. Between looks, wait with ${waitToLookTool.name} for as long as you think right: a shop can be slow to list an order. The owner hears nothing of this look until you report, and your report is what they get. The first result you file ends this look, whatever you were told about filing another one, so do that last: the order is listed and how it stands, or it is still open and what you saw. However long an order stays missing, that does not show that it failed or that nothing was charged. Only the shop or the card's own statement can.`;
 
 /** For the owner, if the look ended without a report. How it ended says nothing about the payment. */
 const withoutAnswer = (ended: string) =>
