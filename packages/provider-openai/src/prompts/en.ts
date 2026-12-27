@@ -842,7 +842,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       "Tell her briefly that you couldn't start this right now. Ask if she'd like you to hold the request and try when you can. Wait for a clear yes.",
     partial: (summary, added) =>
       added.length > 0
-        ? `An answer is in: ${summary}\nWhat she has said since is still with the work: ${each(added)}.`
+        ? `An answer is in: ${summary}\nWhat she has added since is still with the work: ${each(added)}.`
         : `Part of the result is in, and the rest is still being worked on: ${summary}`,
     answerRefused:
       "Her answer did not get through. Tell her so in a few words and ask the question again.",
