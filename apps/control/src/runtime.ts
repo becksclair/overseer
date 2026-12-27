@@ -13203,7 +13203,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   reason: withNotices(
                     task,
                     event.reason === "source-withdrawn"
-                      ? controlPrompts(sessionLocale(task.sessionId)).sourceWithdrawn
+                      ? controlPrompts(sessionLocale(task.sessionId))[
+                          isUntouched(ledger.database, task.sessionId, task.taskId)
+                            ? "sourceWithdrawnUntouched"
+                            : "sourceWithdrawn"
+                        ]
                       : STOPPED_BY_ITSELF,
                   ),
                 },

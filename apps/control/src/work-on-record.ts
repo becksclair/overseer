@@ -52,8 +52,8 @@ function doneByWorkers(
      * may have gone out unrecorded. A filed result does not end a turn.
      */
     mayHaveUnrecorded: false,
-    /** How many turns of workers are on record. A session that keeps no results records none. */
-    turns: 0,
+    /** How many workers have a turn on record. A session that keeps no results records none. */
+    workers: 0,
     /** How each card stands, also one that nobody has answered. */
     states: [] as WorkerCard["state"][],
   };
@@ -68,7 +68,7 @@ function doneByWorkers(
       WHERE r.voice_session_id = ? AND r.task_id = ? ORDER BY r.seq
     `)
     .all(sessionId, taskId);
-  found.turns = runs.length;
+  found.workers = new Set(runs.map(({ agentId }) => agentId)).size;
   for (const { agentId, startedAt, until, isRunning } of runs) {
     let isCompleted = false;
     if (isRunning) found.atWork.push(helperWorkSources(database, sessionId, agentId));
@@ -213,9 +213,16 @@ const BECAME: Readonly<Record<string, string>> = {
   indeterminate: MAYBE,
 };
 
+/** How a call that was taken out of its thread had ended. An unknown end is none. */
+const REMOVED_ENDS: Readonly<Record<string, "done" | "failed" | undefined>> = {
+  finished: "done",
+  failed: "failed",
+};
+
 /**
- * The operator's own tool calls in a request, and how each one ended. Undefined if its thread has no
- * record of the request.
+ * The operator's own tool calls in a request, and how each one ended if that is known. Once a source
+ * was taken back, the names of the calls since then stand under `removed`. Undefined if its thread
+ * has no record of the request.
  */
 function ownCalls(database: Database, sessionId: string, taskId: string) {
   const request = database
@@ -240,22 +247,32 @@ function ownCalls(database: Database, sessionId: string, taskId: string) {
     .query<{ payload: string }, [string, number, number, number]>(`
       SELECT payload FROM brain_transcript_entries
       WHERE voice_session_id = ? AND thread_generation = ? AND sequence > ? AND sequence < ?
-        AND kind = 'message' AND payload ->> '$.message.role' IN ('assistant', 'toolResult')
+        AND kind = 'message' AND (payload ->> '$.message.role' IN ('assistant', 'toolResult')
+          OR payload -> '$.removed' IS NOT NULL)
       ORDER BY sequence
     `)
     .all(sessionId, generation, first, end ?? Number.MAX_SAFE_INTEGER)) {
-    const { message } = JSON.parse(payload) as {
-      message:
+    const { message, removed } = JSON.parse(payload) as {
+      message?:
         | { role: "assistant"; content: { type: string; id: string; name: string }[] }
         | { role: "toolResult"; toolCallId: string; isError?: boolean };
+      removed?: {
+        calls?: { id: string; name: string; outcome?: string }[];
+        result?: { id: string; outcome: string };
+      };
     };
-    if (message.role === "assistant") {
+    for (const { id, name, outcome = "" } of removed?.calls ?? [])
+      calls.set(id, { name, ended: REMOVED_ENDS[outcome] });
+    const cut = removed?.result;
+    const cutCall = cut && calls.get(cut.id);
+    if (cutCall) cutCall.ended = REMOVED_ENDS[cut.outcome];
+    if (message?.role === "assistant") {
       for (const { type, id, name } of message.content)
         if (type === "toolCall") calls.set(id, { name });
-      continue;
+    } else if (message?.role === "toolResult") {
+      const call = calls.get(message.toolCallId);
+      if (call) call.ended = message.isError ? "failed" : "done";
     }
-    const call = calls.get(message.toolCallId);
-    if (call) call.ended = message.isError ? "failed" : "done";
   }
   return [...calls.values()];
 }
@@ -379,12 +396,14 @@ export function mayHaveActed(database: Database, sessionId: string, taskId: stri
     ...ownCardsOf(database, sessionId, taskId),
   ];
   const calls = ownCalls(database, sessionId, taskId) ?? [];
+  const begun = calls.filter(({ name, ended }) => name === "spawn_agent" && ended !== "failed");
   return (
     wentToT3(database, sessionId, taskId) ||
     // A call is written down only once it has answered.
     workers.mayHaveUnrecorded ||
-    // Without a record of any turn, what a worker did cannot be told.
-    (workers.turns === 0 &&
+    // What a worker did cannot be told without a record of it, which goes with what it was given.
+    workers.workers < begun.length ||
+    (workers.workers === 0 &&
       calls.some(({ name }) => name === "spawn_agent" || name === "send_input")) ||
     workers.calls.length > 0 ||
     workers.states.some((state) => !NEVER_CAME.has(state)) ||
