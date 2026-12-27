@@ -1,5 +1,6 @@
 /** A request that ChatGPT refuses before any answer: sent again, or ended with a true reason. */
 import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import type {
   OperatorContract,
@@ -396,17 +397,22 @@ test("another error in the stream reaches Pi whole", async () => {
   expect(await (await chatGptFetch(base)("http://127.0.0.1")).text()).toBe(text);
 });
 
+/** One tool, `call:water_plants {}`, that does `work`. */
+const watering = (work: () => unknown): OperatorToolBinding => ({
+  tools: [{ name: "water_plants", description: "Waters", inputSchema: z.strictObject({}) }],
+  async invoke() {
+    await work();
+    return { watered: true };
+  },
+});
+
 test("a refusal in the middle of the work repeats that request and no step before it", async () => {
   const { codex, operator } = await setup();
   let runs = 0;
-  const tools: OperatorToolBinding = {
-    tools: [{ name: "water_plants", description: "Waters", inputSchema: z.strictObject({}) }],
-    async invoke() {
-      runs++;
-      codex.refuseNext({ status: 429 }, { error: { code: "server_is_overloaded" } });
-      return { watered: true };
-    },
-  };
+  const tools = watering(() => {
+    runs++;
+    codex.refuseNext({ status: 429 }, { error: { code: "server_is_overloaded" } });
+  });
   const seen = await onOwnClock(() => send(operator, "call:water_plants {}", tools));
   expect(ending(seen)).toEqual(["completed"]);
   expect(runs).toBe(1);
@@ -542,13 +548,59 @@ test("a used-up plan ends the summary of a long chat, and the request that waits
   ]);
 });
 
-test("a used-up plan ends the summary that comes before a request, and no request follows", async () => {
-  const { codex, manager } = await setup({ compactAtTokens: 1 });
-  const operator = await manager.create("full", 1, MODEL);
+/** Settings that count the summaries as they are started: each one reads its time limit first. */
+function counted(settings: CompactionConfig) {
+  let started = 0;
+  const compaction: CompactionConfig = {
+    ...settings,
+    get limitMs() {
+      started++;
+      return 60_000;
+    },
+  };
+  return { compaction, started: () => started };
+}
+
+test("a used-up plan ends the summary that comes before a request, and nothing follows", async () => {
+  const { compaction, started } = counted({ compactAtTokens: 1 });
+  const { codex, operator } = await setup(compaction);
   await send(operator, "before");
   codex.refuseNext(USED_UP);
   expect(ending(await send(operator, "after"))).toEqual([chatGptUsedUp, true]);
+  // What a run prepares in the background is started before anyone hears of its end.
+  expect(started()).toBe(1);
   expect(codex.requests).toHaveLength(2);
+});
+
+test("a summary in the background that meets a used-up plan is not started again in that run", async () => {
+  const { compaction, started } = counted({ backgroundTriggerTokens: 1, keepRecentTokens: 1 });
+  const { codex, operator, refused } = await setup(compaction);
+  await send(operator, "before");
+  codex.fail(429, JSON.stringify({ error: USED_UP.error }), isSummary);
+  const tools = watering(() => until(() => refused().length === 1));
+  expect(ending(await send(operator, "call:water_plants {}", tools))).toEqual(["completed"]);
+  expect(started()).toBe(1);
+
+  // The next run tries it once more.
+  expect(ending(await send(operator, "after"))).toEqual(["completed"]);
+  expect(started()).toBe(2);
+});
+
+test("a used-up plan ends the summary that is being prepared in the background", async () => {
+  const signals: AbortSignal[] = [];
+  const { codex, operator } = await setup({
+    backgroundTriggerTokens: 1,
+    keepRecentTokens: 1,
+    summarize: ({ signal }) => {
+      signals.push(signal!);
+      return new Promise((_, reject) => signal!.addEventListener("abort", reject));
+    },
+  });
+  await send(operator, "before");
+  const tools = watering(() => codex.refuseNext(USED_UP));
+  const seen = await send(operator, "call:water_plants {}", tools);
+  expect(ending(seen)).toEqual([chatGptUsedUp, true]);
+  expect(signals.map(({ aborted }) => aborted)).toEqual([true]);
 });
 
 test("the summary for a chat that Claude and ChatGPT both refuse ends it with both reasons", async () => {

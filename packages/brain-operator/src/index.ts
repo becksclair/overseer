@@ -1602,6 +1602,8 @@ class BrainOperator implements OperatorContract {
   #preparedCompaction: PreparedCompaction | undefined;
   #backgroundCompaction: Promise<void> | undefined;
   #backgroundCompactionAbort: AbortController | undefined;
+  /** ChatGPT refused a request of this run for longer, so nothing is prepared in the background. */
+  #isRefused = false;
   #pendingCompactedMessages: AgentMessage[] | undefined;
   #lastCompactedMs = 0;
   /** Commands whose receipt allows memory capture; any other policy keeps them out of it. */
@@ -2897,6 +2899,7 @@ class BrainOperator implements OperatorContract {
     switch (event.type) {
       case "agent_start":
         this.#runs++;
+        this.#isRefused = false;
         this.#run = [];
         this.#turns = 0;
         this.#turnLimitReached = false;
@@ -3125,6 +3128,10 @@ class BrainOperator implements OperatorContract {
           const chatGpt = chatGptFailure(last.errorMessage);
           const claude =
             chatGpt?.claude ?? (this.#isClaude ? claudeFailure(last.errorMessage) : undefined);
+          if (chatGpt?.isFinal) {
+            this.#isRefused = true;
+            this.#backgroundCompactionAbort?.abort();
+          }
           const tryAgainInSeconds =
             claude && (this.#tryAgainInSeconds ?? this.#takeover?.tryAgainInSeconds);
           this.#terminal = {
@@ -3271,6 +3278,7 @@ class BrainOperator implements OperatorContract {
     if (
       !this.#compactionEnabled() ||
       this.#backgroundCompaction ||
+      this.#isRefused ||
       this.#closed ||
       this.#storageLost ||
       this.#observation
@@ -3386,10 +3394,12 @@ class BrainOperator implements OperatorContract {
             share /= 2;
             continue;
           }
+          const isRefused = chatGptFailure(answer.error)?.isFinal;
+          if (isRefused) this.#isRefused = true;
           // Only a model keeps what matters, so the messages wait until one can be asked.
           if (answer.isPutOff) return undefined;
           // The request that waits for this summary would be refused too.
-          if (chatGptFailure(answer.error)?.isFinal) throw new Error(`${answer.error}`);
+          if (isRefused) throw new Error(`${answer.error}`);
           if (limit.aborted || !canRetry || isRetry)
             return extract(messages.slice(place.index), summary);
           isRetry = true;
