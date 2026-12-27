@@ -48,6 +48,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
   let cards = 0;
   let answer: "approve" | "deny" | undefined = "approve";
   let reason = "";
+  let approve: ((decision: "approve" | "deny") => unknown) | undefined;
   let isOver = false;
   const bind = (asker: DaemonToolScope) =>
     approvals.bind(
@@ -60,19 +61,18 @@ async function request(permissionTier: (typeof TIERS)[number]) {
         cards += 1;
         const decision = answer;
         ({ reason } = card);
-        if (!decision) return;
-        queueMicrotask(() =>
+        approve = (given) =>
           approvals.respond(
             {
               ...command(asker.sessionId, asker.connectionEpoch, `answer-${cards}`),
               type: "ApprovalRespond",
               taskId: asker.taskId,
-              payload: { approvalId: card.approvalId, decision },
+              payload: { approvalId: card.approvalId, decision: given },
             },
             asker,
             false,
-          ),
-        );
+          );
+        if (decision) queueMicrotask(() => approve?.(decision));
       },
       { progress: () => ({ ...progress }), goesOn: () => true },
     );
@@ -100,6 +100,8 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     declines: () => void (answer = "deny"),
     approves: () => void (answer = "approve"),
     looksAway: () => void (answer = undefined),
+    /** Answers the card that they had looked away from. */
+    approvesNow: () => approve?.("approve"),
     sentBack: () => void (progress.run += 1),
     /** The request has ended, and the owner lets the work of a call go on in the background. */
     ends: () => void (isOver = true),
@@ -315,6 +317,15 @@ describe("after the request has ended, with full access", () => {
     expect(await at.use("next")).toContain("approved a purchase in the same request");
     expect(at.calls).toEqual(["next"]);
   });
+
+  test("the job that has the approval goes on after its click, to see what came of it", async () => {
+    const at = await request("full_access");
+    await at.asksToBuy(23.4, { worker: "worker-1" });
+    at.ends();
+    for (const _ of ["the click", "the list of orders"])
+      expect(await at.use("next", {}, "worker-1")).toBeUndefined();
+    expect(at.cards()).toBe(1);
+  });
 });
 
 test("once a look has begun, another click needs a new card while the request still runs", async () => {
@@ -332,7 +343,7 @@ test("once a look has begun, another click needs a new card while the request st
   expect(await at.use("next")).toBeUndefined();
 });
 
-describe("once a look has begun, no approval of that order lets anybody click", () => {
+describe("once a look has begun, no approval from before lets anybody click", () => {
   const changed = "Delivery was added. That click was not made.";
   type At = Awaited<ReturnType<typeof request>>;
   /** Asks at the first price, and returns the ID of the approval. */
@@ -341,6 +352,11 @@ describe("once a look has begun, no approval of that order lets anybody click", 
     expect(answer.kind).toBe("approved");
     return idOf(answer);
   };
+  function handsOver(at: At, approvalId: string, from: string | undefined, to: string) {
+    const hands = at.handOver({ approvalId, to, ...(from && { from }) });
+    if (typeof hands !== "function") throw new Error(hands);
+    hands();
+  }
   /** Whether a click of `by` goes out without another card. */
   async function clicks(at: At, by?: string) {
     const before = at.calls.filter((name) => name === "next").length;
@@ -367,8 +383,7 @@ describe("once a look has begun, no approval of that order lets anybody click", 
   test("after it was handed over and the price changed", async () => {
     const at = await request("full_access");
     const first = await asks(at, 23.4);
-    const hands = at.handOver({ approvalId: first, to: "worker-1" });
-    if (typeof hands === "function") hands();
+    handsOver(at, first, undefined, "worker-1");
     const second = await asks(at, 27.9, { worker: "worker-1", changed });
     expect(await clicks(at, "worker-1")).toBe(true);
     expect(at.lookAfter(second)).toBeFunction();
@@ -385,38 +400,54 @@ describe("once a look has begun, no approval of that order lets anybody click", 
     for (const by of ["worker-1", "worker-2"]) expect(await clicks(at, by)).toBe(false);
   });
 
-  test("nor once the request is over, if the order was asked about again", async () => {
-    const at = await request("full_access");
-    await asks(at, 23.4, { worker: "worker-1" });
-    await asks(at, 27.9, { worker: "worker-2", changed });
-    at.ends();
-    expect(await clicks(at, "worker-1")).toBe(false);
-    expect(await clicks(at, "worker-2")).toBe(true);
+  test("also of another order, whoever has it, used or not", async () => {
+    for (const isHandedOver of [false, true])
+      for (const isUsed of [false, true]) {
+        const at = await request("full_access");
+        const first = await asks(at, 23.4, { worker: "worker-1" });
+        const other = await asks(at, 12, { worker: "worker-2", shop: "Pens & Co" });
+        expect(await clicks(at, "worker-1")).toBe(true);
+        if (isUsed) expect(await clicks(at, "worker-2")).toBe(true);
+        if (isHandedOver) handsOver(at, other, "worker-2", "worker-3");
+        expect(at.lookAfter(first)).toBeFunction();
+        // What only reads, or stays within the plugin by its own word, goes on.
+        expect(await at.use("look", { text: "orders" }, "worker-2")).toBeUndefined();
+        expect(await at.use("remember", NOTE, "worker-2")).toBeUndefined();
+        for (const by of ["worker-1", "worker-2", "worker-3", undefined])
+          expect(await clicks(at, by)).toBe(false);
+      }
   });
 
-  test("while the approval of another order is good for its one click", async () => {
+  test("also if nothing was submitted yet, which costs a card", async () => {
+    const at = await request("full_access");
+    const approvalId = await asks(at, 23.4, { worker: "worker-1" });
+    expect(at.lookAfter(approvalId)).toContain("its click was not made");
+    // Another worker did something, and nobody can tell that this was not the click.
+    expect(await clicks(at, "worker-2")).toBe(true);
+    expect(at.lookAfter(approvalId)).toBeFunction();
+    expect(await clicks(at, "worker-1")).toBe(false);
+    const cards = at.cards();
+    expect(await at.use("next", {}, "worker-1")).toBeUndefined();
+    expect(at.cards()).toBe(cards + 1);
+  });
+
+  test("but one that is answered after that is good for one call of its job", async () => {
     const at = await request("full_access");
     const first = await asks(at, 23.4, { worker: "worker-1" });
-    await asks(at, 12, { worker: "worker-2" });
     expect(await clicks(at, "worker-1")).toBe(true);
+    at.looksAway();
+    const asked = at.asksToBuy(12, { worker: "worker-2" });
+    await until(() => at.cards() === 2);
     expect(at.lookAfter(first)).toBeFunction();
-    // What stays within the plugin by its own word was not that click.
+    at.approvesNow();
+    const second = idOf(await asked);
+    expect(await clicks(at, "worker-1")).toBe(false);
+    // What stays within the plugin by its own word is not that call.
     expect(await at.use("remember", NOTE, "worker-2")).toBeUndefined();
     expect(await clicks(at, "worker-2")).toBe(true);
     expect(await clicks(at, "worker-2")).toBe(false);
-  });
-
-  test("while one that was handed over is good for it once its worker has it", async () => {
-    const at = await request("full_access");
-    const first = await asks(at, 23.4, { worker: "worker-1" });
-    const other = await asks(at, 12, { worker: "worker-2" });
-    const hands = at.handOver({ approvalId: other, from: "worker-2", to: "worker-3" });
-    if (typeof hands === "function") hands();
-    expect(await clicks(at, "worker-1")).toBe(true);
-    expect(at.lookAfter(first)).toBeFunction();
-    for (const by of ["worker-2", "worker-3"]) expect(await clicks(at, by)).toBe(false);
-    await asks(at, 12, { worker: "worker-3" });
-    expect(await clicks(at, "worker-3")).toBe(true);
+    // Handing it over does not make it good for another.
+    handsOver(at, second, "worker-2", "worker-3");
     expect(await clicks(at, "worker-3")).toBe(false);
   });
 

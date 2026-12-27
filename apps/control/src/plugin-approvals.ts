@@ -47,15 +47,8 @@ import type {
 } from "./portable-mcp-pool.ts";
 import { isHarmless } from "./portable-mcp-pool.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
-import {
-  lookLimits,
-  mayHavePaid,
-  openingOf,
-  reopenable,
-  visitsOf,
-  type Opening,
-} from "./purchase-look.ts";
-import { isSameShop, mayBeSameOrder, type PurchaseOrder } from "./purchase-order.ts";
+import { lookLimits, mayHavePaid, openingOf, reopenable, type Opening } from "./purchase-look.ts";
+import { mayBeSameOrder, type PurchaseOrder } from "./purchase-order.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 
 export const pluginApprovalPrefix = "daemon:plugin:";
@@ -453,8 +446,6 @@ type Acted = {
   /** Only for the last click of a purchase. */
   purchase?: {
     order: PurchaseOrder;
-    /** Shared by all questions about one order, of which only the last approval is in force. */
-    orderId: symbol;
     /** The order as the card showed it, which stays what was approved. */
     shown: string;
     approvalId: string | undefined;
@@ -469,17 +460,15 @@ type Acted = {
     knownTo: Set<string | undefined>;
     /** How often who got the click was told to show in the fields what has changed. */
     compared: number;
-    /** A later look at what became of it has begun, so its click counts as made. */
+    /** A later look has begun since, so its click counts as made. */
     isLookedAfter?: true;
   };
-  /** The helper that made the call, or else it was the operator. */
-  by: string | undefined;
-  /** By what the tool says of itself, it can have been the click of a purchase. */
-  canPay: boolean;
-  isRead?: true;
+  /** The purchases that it can have been the click of, as whoever made it had their approval. */
+  spends: readonly object[];
+  isRead: boolean;
   /** The address that it opened, if it did no more than that. */
   opens?: Opening;
-  visits: readonly string[];
+  args: unknown;
   state: "approved" | "declined" | AllowedCallOutcome;
   /** The action that she had stated for it, if she had, or each that it can have been. */
   asked?: string[];
@@ -1050,53 +1039,23 @@ export class PluginApprovals {
                 isOf(call)(what) && what.state !== "not_run" && what.state !== "refused",
             );
     /**
-     * Whether nobody can tell if a click of `by` would pay for something once more. That is so for
-     * everybody once a look at a purchase has begun, and for the rest of the work once the request is
-     * over. Only whoever has an approval that is still in force may still have to make its click.
+     * Whether nobody can tell if a click of `by` would pay for something once more. That is so for the
+     * rest of the work once the request is over, though not for the job that has an approval. A look
+     * closes all approvals from before it. One that was given since is good for one call of its job.
      */
     const isAfterPurchase = (by: string | undefined) => {
-      const bought = callsSoFar().filter(({ state, purchase }) => state === "approved" && purchase);
-      const isClosed = bought.some(({ purchase }) => purchase!.isLookedAfter) || !current();
-      return bought.length > 0 && isClosed && !bought.some((what) => isInForce(what, by));
-    };
-    /**
-     * Whether `by` may still have to make the click of this approval: nobody looks after it, whoever
-     * was handed it has taken it up, the order was not asked about again, and nothing that can have
-     * been its click went out.
-     */
-    const isInForce = (approval: Acted, by: string | undefined) => {
-      const { worker, isLookedAfter, handed, orderId } = approval.purchase!;
-      if (worker !== by || isLookedAfter || handed === "waits" || handed === "over") return false;
       const calls = callsSoFar();
-      return (
-        calls.findLast(({ purchase }) => purchase?.orderId === orderId) === approval &&
-        !mayHavePaid(
-          calls.filter((call) => call === approval || (call.canPay && call.by === by)),
-          approval,
-        )
+      const bought = calls.flatMap(
+        ({ state, purchase }) => (state === "approved" && purchase) || [],
       );
-    };
-    /**
-     * What was asked before about the order of this question. Whoever asks again is to say so, and of
-     * what they knew at the same shop it counts also if they do not. Two orders of one shop can be
-     * taken for one by that, which costs no more than another card.
-     */
-    const versionsOf = (question: PurchaseOrder & { isChanged: boolean; worker?: string }) => {
-      const { isChanged, shop, worker } = question;
-      const earlier = callsSoFar().flatMap(({ purchase }) => purchase ?? []);
-      const same = earlier.filter(
-        ({ order, worker: holder, knownTo }) =>
-          isSameShop(order.shop, shop) &&
-          (isChanged ||
-            holder === worker ||
-            knownTo.has(worker) ||
-            mayBeSameOrder(order, question)),
+      const hasLook = bought.some(({ isLookedAfter }) => isLookedAfter);
+      if (!bought.length || (!hasLook && current())) return false;
+      const spent = new Set(
+        calls.flatMap(({ state, spends }) => (state === "not_run" ? [] : spends)),
       );
-      // The shop can have another name in the new question.
-      const ids = new Set(
-        (isChanged ? [...same, ...earlier.slice(-1)] : same).map(({ orderId }) => orderId),
+      return !bought.some(
+        (one) => one.worker === by && !one.isLookedAfter && !(hasLook && spent.has(one)),
       );
-      return earlier.filter(({ orderId }) => ids.has(orderId));
     };
     const callsSoFar = () => acted.all().map(({ what }) => what);
     const approvedPurchase = (approvalId: string) =>
@@ -1231,12 +1190,10 @@ export class PluginApprovals {
       const own = [...matches, fingerprint({ args: toolArgs })];
       const record = (state: "approved" | "declined", card: PluginMcpApproval | undefined) => {
         const isRead = tool.annotations?.readOnlyHint === true;
-        const isAction = !purchase && !message;
-        const visits = isAction ? visitsOf(toolArgs) : [];
-        if (isRead && (state === "declined" || !visits.length)) return;
-        const opens = isAction && !isRead ? openingOf(tool.name, toolArgs) : undefined;
-        const orderId = Symbol("order");
-        for (const earlier of purchase ? versionsOf(purchase) : []) earlier.orderId = orderId;
+        if (isRead && state === "declined") return;
+        const opens = purchase || message || isRead ? undefined : openingOf(tool.name, toolArgs);
+        const canPay = !purchase && !isOwnTool && !isHarmless(tool.annotations);
+        const held = callsSoFar().flatMap(({ purchase: one }) => (one?.worker === by && one) || []);
         const call: Acted = {
           plugin,
           server,
@@ -1245,7 +1202,6 @@ export class PluginApprovals {
           ...(purchase && {
             purchase: {
               order: purchase,
-              orderId,
               shown: card?.args.summary ?? "",
               approvalId: card?.approvalId,
               worker: purchase.worker,
@@ -1254,11 +1210,10 @@ export class PluginApprovals {
             },
           }),
           ...(action && !isRead && { asked: action.of.map(actionKey) }),
-          by,
-          canPay: !purchase && !isOwnTool && !isHarmless(tool.annotations),
-          ...(isRead && { isRead }),
+          spends: canPay ? held : [],
+          isRead,
           ...(opens && { opens }),
-          visits,
+          args: toolArgs,
           state,
         };
         acted.add(call);
@@ -1845,9 +1800,8 @@ export class PluginApprovals {
           return "Whoever was handed the click of that purchase has not taken it up yet, so there is nothing to look after.";
         // What a worker does is on record. What the operator does on the screen itself is not.
         if (purchase.purchase.worker && !mayHavePaid(callsSoFar(), purchase)) return NOT_USED;
-        for (const { purchase: click } of callsSoFar())
-          if (click?.orderId === purchase.purchase.orderId) click.isLookedAfter = true;
-        const mayOpen = () => reopenable(callsSoFar(), purchase);
+        for (const { purchase: click } of callsSoFar()) if (click) click.isLookedAfter = true;
+        const mayOpen = () => reopenable(callsSoFar());
         const look: PortableMcpCallAuthorization = (call) => {
           const { plugin, server, tool, decision, refuse } = call;
           const isStopped = [this.#shutdown.signal, options.signal, call.signal].some(
@@ -1871,7 +1825,7 @@ export class PluginApprovals {
           );
           return false;
         };
-        return Object.assign(look, { mayOpen, approvalId });
+        return Object.assign(look, { mayOpen, taskId: scope.taskId });
       },
       followUpLimit(call: ToolOfServer & { arguments: Record<string, unknown>; by?: string }) {
         const calls = madeEarlier(call);

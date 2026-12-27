@@ -197,9 +197,17 @@ const lookSchema = z
   .min(1)
   .optional()
   .describe(
-    `Only for a plugin worker that is to look later at what became of a purchase whose click was made: the ID of its approval, from ${PURCHASE_CARD_TOOL}. That worker can only read. It waits between its looks for as long as it decides, also after this request or call has ended, and its report reaches the owner. It always runs in the background.`,
+    `Only for a plugin worker that is to look later at what became of a purchase whose click was made: the ID of its approval, from ${PURCHASE_CARD_TOOL}. That worker can only read. It waits between its looks for as long as it decides, also after this request or call has ended, and its report reaches the owner. It always runs in the background. A request has one look at a time: a second start passes its message on to the one that runs.`,
   );
 
+const NO_CARDS = "There are no approval cards in this session.";
+/** What else the look that runs is to check. It gives up its wait for that and goes on at once. */
+const passedOn = ({ agentId }: LiveSubagent, message: string) => ({
+  target: agentId,
+  message,
+  interrupt: true,
+  wait: false,
+});
 const noLook = (reason: string) => ({
   kind: "denied" as const,
   reason: `No look was started. ${reason}`,
@@ -500,6 +508,8 @@ type LiveSubagent = {
   look?: PurchaseLook | undefined;
   /** Overseer or its plugin stops, and nobody has called the job off. */
   isBrokenOff?: boolean;
+  /** Its turn is ended only to give it something new. */
+  goesOn?: boolean;
   /** The row of its last run, if it files results. */
   runId?: number | undefined;
   /** The request that gave it its present instruction. It belongs to that one alone. */
@@ -677,7 +687,7 @@ export class BrainSubagentCoordinator {
   /** By request, the workers that its latest tool calls waited for. */
   readonly #awaited = new Map<string, Set<string>>();
   readonly #reservedSpawnsBySession = new Map<string, number>();
-  /** By approval, the start of a look at that purchase that is under way. */
+  /** By request, the start of a look that is under way. */
   readonly #startingLooks = new Map<string, Promise<unknown>>();
   readonly #sessionCloseEpoch = new Map<string, number>();
   readonly #pluginCloseEpoch = new Map<string, number>();
@@ -1091,7 +1101,7 @@ export class BrainSubagentCoordinator {
       const isFiled = turn === lastFiled;
       const text = isFiled
         ? [result?.decision, result?.uncertain].filter(Boolean).join("\n")
-        : ((isFinding ? summary : error) ?? "");
+        : ((isFinding ? summary : (error ?? LOOK_STOPPED)) ?? "");
       // What the job is given of a worker is its last filed result, or else how its last turn ended.
       const report = turn === (lastFiled ?? last) && result ? workerResultItem(result) : undefined;
       if (report && isFinding && !isFiled) report.text += `\n${text}`;
@@ -2044,19 +2054,20 @@ export class BrainSubagentCoordinator {
             );
           const purchase = input[LOOK_FIELD];
           if (!purchase) return spawn();
-          return this.#afterOtherStarts(purchase, async () => {
-            const running = this.#runningLook(purchase, sessionId);
-            const record = running && this.#options.store.get(running.agentId);
-            if (!record) return spawn();
-            return {
-              kind: "untrusted",
-              source: "portable-mcp",
-              sourceLabels: this.#labels([record]),
-              data: {
-                ...this.#summary(record, sessionContext, call.toolCallId, call.signal?.aborted),
-                note: "This look at the purchase was running already, so no second one was started.",
-              },
-            };
+          return this.#oneLook(sessionId, params.taskId, async (running) => {
+            if (!running) return spawn();
+            const allowed = authorize?.lookAfter?.(purchase);
+            if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
+            return this.#handleSendInput(
+              sessionId,
+              threadGeneration,
+              passedOn(running, input.message),
+              call.toolCallId,
+              authorize,
+              call.signal,
+              sessionContext,
+              params.taskId,
+            );
           });
         }
 
@@ -2075,16 +2086,22 @@ export class BrainSubagentCoordinator {
             !isCurrent()
           )
             return { kind: "denied", reason: "Cancelled while a plugin was updating." };
-          return this.#handleSendInput(
-            sessionId,
-            threadGeneration,
-            input,
-            call.toolCallId,
-            authorize,
-            call.signal,
-            sessionContext,
-            params.taskId,
-            call.ownerAdded,
+          const send = (given: typeof input) =>
+            this.#handleSendInput(
+              sessionId,
+              threadGeneration,
+              given,
+              call.toolCallId,
+              authorize,
+              call.signal,
+              sessionContext,
+              params.taskId,
+              call.ownerAdded,
+            );
+          const look = this.#live.get(input.target)?.look;
+          if (!look) return send(input);
+          return this.#oneLook(sessionId, look.taskId, (running) =>
+            send(running ? passedOn(running, input.message) : { ...input, wait: false }),
           );
         }
 
@@ -2123,29 +2140,30 @@ export class BrainSubagentCoordinator {
     };
   }
 
-  /** The worker that looks at this purchase now. */
-  #runningLook(approvalId: string, voiceSessionId: string): LiveSubagent | undefined {
-    return [...this.#live.values()].find(
-      (live) =>
-        live.look?.approvalId === approvalId &&
-        live.voiceSessionId === voiceSessionId &&
-        live.activeRun &&
-        !live.closing &&
-        !this.#stoppedRuns.has(live.activeRun),
-    );
-  }
-
-  /** Starts looks at one purchase one after the other, so that each finds the one before it. */
-  async #afterOtherStarts<T>(approvalId: string, start: () => Promise<T>): Promise<T> {
-    const before = this.#startingLooks.get(approvalId);
+  /**
+   * A request has one look at a time. Starts one, or passes on to the one that runs. They come one
+   * after the other, so that each finds the one before it.
+   */
+  async #oneLook<T>(
+    sessionId: string,
+    taskId = "",
+    start: (running: LiveSubagent | undefined) => Promise<T>,
+  ): Promise<T> {
+    const isRunning = ({ look, voiceSessionId, activeRun, closing }: LiveSubagent) =>
+      look?.taskId === taskId &&
+      voiceSessionId === sessionId &&
+      activeRun &&
+      !closing &&
+      !this.#stoppedRuns.has(activeRun);
+    const before = this.#startingLooks.get(taskId);
     const started = Promise.resolve(before)
       .catch(() => undefined)
-      .then(start);
-    this.#startingLooks.set(approvalId, started);
+      .then(() => start([...this.#live.values()].find(isRunning)));
+    this.#startingLooks.set(taskId, started);
     try {
       return await started;
     } finally {
-      if (this.#startingLooks.get(approvalId) === started) this.#startingLooks.delete(approvalId);
+      if (this.#startingLooks.get(taskId) === started) this.#startingLooks.delete(taskId);
     }
   }
 
@@ -2216,8 +2234,7 @@ export class BrainSubagentCoordinator {
       if (input[HAND_OVER_FIELD]) return noLook("A worker either makes the click or looks later.");
       if (!mayRead) return noLook("Its report could not reach the owner from this session.");
       const allowed = authorizePluginCall?.lookAfter?.(purchase);
-      if (typeof allowed !== "function")
-        return noLook(allowed ?? "There are no approval cards in this session.");
+      if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
       look = allowed;
     }
     const authorizeCalls = look ?? authorizePluginCall;
@@ -2556,6 +2573,7 @@ export class BrainSubagentCoordinator {
 
     let runPromise: Promise<void>;
     let open: ReturnType<typeof openCards>;
+    let passed: string | undefined;
     const gone = () =>
       open
         ? ` The card for ${open.unnamed} that it had open was withdrawn before the owner answered it.`
@@ -2591,8 +2609,13 @@ export class BrainSubagentCoordinator {
         // #startTurn consumes its terminal cancelled/completed event cleanly before turn 2 starts.
         const run = live.activeRun;
         open = openCards(live);
+        if (live.look)
+          passed =
+            "A request has one look at a time. This one ran already, so it was told to check this too.";
+        live.goesOn = true;
         await this.#abortTurn(live);
         await run.catch(() => undefined);
+        live.goesOn = false;
       }
 
       if (
@@ -2608,16 +2631,7 @@ export class BrainSubagentCoordinator {
         };
       }
 
-      const { look } = live;
-      if (
-        look &&
-        (this.#startingLooks.has(look.approvalId) || this.#runningLook(look.approvalId, sessionId))
-      )
-        return {
-          kind: "denied" as const,
-          reason: "Not delivered. Another worker looks at that purchase now, and one is enough.",
-        };
-      live.currentAuthorize = look ?? authorizePluginCall;
+      live.currentAuthorize = live.look ?? authorizePluginCall;
       const approvalId = input[HAND_OVER_FIELD];
       const kept = approvalId && handClick(live, approvalId);
       if (kept) return { kind: "denied" as const, reason: `Not delivered. ${kept}${gone()}` };
@@ -2652,6 +2666,7 @@ export class BrainSubagentCoordinator {
         data: {
           ...this.#summary(record, sessionContext, callId, parentSignal?.aborted),
           ...withdrawn(),
+          ...(passed && { note: passed }),
         },
       };
     }
@@ -2981,14 +2996,18 @@ export class BrainSubagentCoordinator {
   }
 
   /** Ends the turn's row. A result the worker filed stands, even when the turn then broke off. */
-  #settleRun({ agentId, look, isBrokenOff }: LiveSubagent, run: number) {
+  #settleRun({ agentId, look, isBrokenOff, goesOn }: LiveSubagent, run: number) {
     const record = this.#options.store.get(agentId);
     if (!record) return;
     const { status, lastError } = record;
     // Nobody called a look off that broke off, and the owner still waits for its answer.
     const hasFailed = status === "failed" || (look && isBrokenOff && status !== "completed");
     const state = status === "completed" ? "unfiled" : hasFailed ? "failed" : "cancelled";
-    const ofLook = { failed: LOOK_BROKE_OFF, cancelled: LOOK_STOPPED, unfiled: undefined };
+    const ofLook = {
+      failed: LOOK_BROKE_OFF,
+      cancelled: goesOn ? undefined : LOOK_STOPPED,
+      unfiled: undefined,
+    };
     const error = look ? ofLook[state] : state === "failed" ? lastError : undefined;
     const settled = this.results.settle(run, state, error ?? undefined);
     if (!settled && status === "failed")

@@ -170,7 +170,7 @@ function lookLaterRule(approvalId: string | undefined, worker: string | undefine
   const how = worker
     ? `The main Brain can have a worker look again later, with ${id} in spawn_agent, so put that in your report if the outcome is still open.`
     : `If the outcome is still open, you can have a plugin worker look again later, with ${id} in spawn_agent. The owner does not have to ask for it.`;
-  return ` ${how} That worker only reads. It decides when and how often it looks, goes on after this request or call has ended, and what it reports reaches the owner. It ends if Overseer restarts or somebody stops it, and the owner is told so. It can open an address again only if that was opened after the payment and nothing but reading followed. A script in the page or scrolling counts as more than reading. So open the list of orders once more by its address after those.`;
+  return ` ${how} That worker only reads. It decides when and how often it looks, goes on after this request or call has ended, and what it reports reaches the owner. It ends if Overseer restarts or somebody stops it, and the owner is told so. Once it begins, no approval of this request holds any more: any other purchase whose click is still to be made then needs a new card. It can open an address again only if nothing had named it before, it was opened after the payment, nothing but reading followed and this was the only purchase approved in this request. A script in the page or scrolling counts as more than reading. So open the list of orders once more by its address after those.`;
 }
 
 /** How to give the click to the job that is to make it. */

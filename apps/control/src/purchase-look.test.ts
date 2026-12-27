@@ -15,7 +15,6 @@ import {
   LOOK_STOPPED,
   openingOf,
   reopenable,
-  visitsOf,
   type RequestCall,
   waitToLook,
   waitToLookTool,
@@ -65,20 +64,16 @@ const call = (more: Partial<RequestCall> = {}): RequestCall => ({
   ...more,
 });
 
+const again = (...calls: RequestCall[]) =>
+  reopenable(calls).map(({ opens: { address } }) => address);
+
 describe("what a look may open again", () => {
   const opens = (url: string, more: Partial<RequestCall> = {}) => navigates({ url }, more);
   const navigates = (args: Record<string, unknown>, more: Partial<RequestCall> = {}) => {
     const opening = openingOf("browser_open", args);
-    return call({
-      tool: "open",
-      visits: visitsOf(args),
-      ...(opening && { opens: opening }),
-      ...more,
-    });
+    return call({ tool: "open", args, ...(opening && { opens: opening }), ...more });
   };
   const approval = call({ purchase: {}, state: "approved" });
-  const again = (...calls: RequestCall[]) =>
-    reopenable(calls, approval).map(({ opens: { address } }) => address);
 
   test("is what was opened after the last call that can have paid", () => {
     expect(again(opens(CHECKOUT), approval, call(), opens(ORDERS))).toEqual([ORDERS]);
@@ -106,6 +101,9 @@ describe("what a look may open again", () => {
       navigates({ url: CHECKOUT.replace("https:", "http:") }),
       navigates({ pages: [{ href: CHECKOUT }] }),
       navigates({ code: `location.href = "${CHECKOUT}"` }),
+      navigates({ code: `location.href = "${CHECKOUT.replace("https:", "")}"` }),
+      navigates({ code: `location.href = "${CHECKOUT.replaceAll("/", "\\/")}"` }),
+      navigates({ code: 'location.href = "/checkout"' }),
       navigates({ url: CHECKOUT, asText: true }, { isRead: true }),
     ];
     for (const earlier of calls) {
@@ -118,9 +116,28 @@ describe("what a look may open again", () => {
     expect(again(approval, calls.at(-1)!, opens(ORDERS))).toEqual([]);
   });
 
-  test("is nothing that was opened after another approval, which that may have paid for", () => {
+  test("is nothing that was named before in another spelling of the same path", () => {
+    const [plain, encoded] = [`${SITE}/caja/año nuevo`, `${SITE}/caja/a%C3%B1o%20nuevo`];
+    for (const [before, since] of [
+      [plain, encoded],
+      [encoded, plain],
+      [CHECKOUT, `${CHECKOUT}/`],
+      [CHECKOUT, `${CHECKOUT}?step=2`],
+      // Every other address holds the path of the first page as well.
+      [CHECKOUT, SITE],
+      [`${SITE}/50%zz`, `${SITE}/50%zz`],
+    ] as const)
+      expect(again(opens(before), approval, call(), opens(since))).toEqual([]);
+    const script = navigates({ code: `location.href = "${plain.replaceAll("/", "\\/")}"` });
+    expect(again(script, approval, call(), opens(plain))).toEqual([]);
+  });
+
+  test("is nothing once a second purchase was approved, as it may belong to that one", () => {
     const other = call({ purchase: {}, state: "approved" });
-    expect(again(approval, call(), opens(ORDERS), other, opens(`${SITE}/pay`))).toEqual([ORDERS]);
+    const declined = call({ purchase: {}, state: "declined" });
+    expect(again(approval, call(), opens(ORDERS), other)).toEqual([]);
+    expect(again(approval, call(), other, call(), opens(ORDERS))).toEqual([]);
+    expect(again(declined, approval, call(), opens(ORDERS))).toEqual([ORDERS]);
   });
 
   test("is nothing if opening an address may itself have been the payment", () => {
@@ -129,8 +146,6 @@ describe("what a look may open again", () => {
     // Neither of these was carried out, so neither can have paid.
     expect(again(approval, call({ state: "not_run" }), opens(ORDERS))).toEqual([]);
     expect(again(approval, call({ state: "declined" }), opens(ORDERS))).toEqual([]);
-    const other = call({ purchase: {}, state: "approved" });
-    expect(again(approval, other, opens(ORDERS))).toEqual([]);
   });
 
   test("is nothing that did not open", () => {
@@ -527,17 +542,59 @@ describe("a later look", () => {
     expect(at.shop.orders).toBe(1);
   });
 
-  test("runs once for one purchase, however often it is started", async () => {
-    const look = waiting();
-    const at = await shopping(look.looks);
-    const requests = await at.order([spawn("Buy"), later, later, "answers"]);
-    expect(at.work.workers).toHaveLength(2);
-    expect(requests.at(-1)!.text).toContain("was running already");
-    const [first, second] = requests.slice(-2).map(({ text }) => agentsIn(text).at(-1));
-    expect(second).toBe(first!);
+  test("runs once for a request, also for two purchases, and is told what else to check", async () => {
+    let bought = 0;
+    let looks = 0;
+    const tried: string[] = [];
+    const second = waiting();
+    const first = waiting();
+    const at = await shopping(
+      async (tools) => {
+        tried.push(await tools.opens("/orders"));
+        return (looks++ ? second : first).looks(tools);
+      },
+      async ({ asks, click, opens }) => {
+        const approved = await asks(++bought * 10);
+        await click();
+        if (bought === 1) await opens("/orders");
+        return approved;
+      },
+    );
+    const { coordinator, ledger } = at.work;
+    ledger.setOwnWriting(ledger.ownWriting().revision, false);
+    const lookAtBoth = (request: string) =>
+      spawn("Look for the pens too", { look_after_purchase: approvalIn(request) });
+    const said = at.desk.say(
+      "buy",
+      "Order notebooks, and then pens",
+      [],
+      [spawn("Buy"), later, spawn("Buy pens"), lookAtBoth, "answers"],
+    );
+    const card = await at.desk.card();
+    at.desk.approve(card);
+    await first.begun;
+    at.desk.approve(await at.desk.card(card));
+    const requests = await said;
+    await second.begun;
+    const found = ledger.subagents
+      .listForSession("mac")
+      .filter(({ taskName }) => taskName.startsWith("Look"));
+    expect(found).toHaveLength(1);
+    const [{ agentId }] = found as [(typeof found)[0]];
+    expect(requests.at(-1)!.text).toContain("it was told to check this too");
+    expect(requests.at(-1)!.text).not.toContain(LOOK_STOPPED);
+    expect(JSON.stringify(ledger.subagents.listEvents(agentId))).toContain("Look for the pens too");
+    // The list may belong to either purchase, so it is not opened again from then on.
+    expect(tried[0]).toContain("No orders");
+    expect(tried[1]).toContain("did not run");
+    await coordinator.stop(coordinator.jobOf(agentId)!.id, () => true)!.done;
+    const isSettled = () => !ledger.database.query("SELECT 1 FROM job_alerts").get();
+    await until(isSettled, "the owner to have the outcome");
+    expect(at.told().join("\n").split(LOOK_STOPPED)).toHaveLength(2);
+    expect(at.shop.orders).toBe(2);
   });
 
-  test("can be started again after one that ended, which then takes up no other instruction", async () => {
+  test("can be started again after one that ended, and gets what that one is told from then on", async () => {
     let looks = 0;
     const second = waiting();
     const at = await shopping(async (tools) => (looks++ ? second.looks(tools) : "Still open"));
@@ -551,8 +608,10 @@ describe("a later look", () => {
       "answers",
     ]);
     expect(at.work.workers).toHaveLength(3);
-    expect(requests.at(-1)!.text).toContain("Another worker looks at that purchase now");
-    expect(looks).toBe(2);
+    const told = requests.at(-1)!.text;
+    expect(told).toContain("it was told to check this too");
+    expect(agentsIn(told).at(-1)).not.toBe(first);
+    await until(() => looks === 3);
   });
 
   test.each([
@@ -647,14 +706,14 @@ describe("a later look", () => {
       const count = (text: string) => at.told().join("\n").split(text).length - 1;
       const lookOf = () =>
         ledger.subagents.listForSession("mac").find(({ taskName }) => taskName === "Look");
-      const again = (): Call => [
+      const lookAgain = (): Call => [
         "send_input",
         { target: lookOf()!.agentId, message: "Look again", wait: false },
       ];
       await at.order();
       await until(() => count(FOUND) === 1, "what it found to reach the inbox");
       // It takes that turn for another request.
-      await at.desk.say("more", "Look again", [], [again, "answers"]);
+      await at.desk.say("more", "Look again", [], [lookAgain, "answers"]);
       await second.begun;
       await coordinator.stop(coordinator.jobOf(lookOf()!.agentId)!.id, () => true)!.done;
       await until(() => count(LOOK_STOPPED) > 0, "the end of its next turn to reach the inbox");
@@ -694,16 +753,12 @@ describe("a later look", () => {
   });
 
   test("tells the end of a turn only for the request that it was for", async () => {
-    let bought = 0;
     let looks = 0;
+    let bought = 0;
     const second = waiting();
     const at = await shopping(
       async (tools) => (looks++ ? second.looks(tools) : "The order is not listed yet."),
-      async ({ asks, click }) => {
-        const approved = await asks(++bought * 10);
-        await click();
-        return approved;
-      },
+      async (tools) => (bought++ ? tools.asks(12) : BUYS(tools)),
     );
     const { coordinator, ledger } = at.work;
     ledger.setOwnWriting(ledger.ownWriting().revision, false);
@@ -716,15 +771,14 @@ describe("a later look", () => {
         spawn("Buy"),
         later,
         (request) => ["wait_agent", { targets: [(agent = agentsIn(request).at(-1)!)] }],
-        spawn("Buy pens"),
-        // This one goes on, so the first request still waits for news.
-        later,
+        // Its card stays open, so the first request still waits for news.
+        spawn("Buy pens", { wait: false }),
         "answers",
       ],
     );
     const first = await at.desk.card();
     at.desk.approve(first);
-    at.desk.approve(await at.desk.card(first));
+    const open = await at.desk.card(first);
     await said;
     await at.desk.say(
       "more",
@@ -732,14 +786,13 @@ describe("a later look", () => {
       [],
       [() => ["send_input", { target: agent, message: "Look again", wait: false }], "answers"],
     );
-    await until(() => looks === 3);
+    await second.begun;
     await coordinator.stop(coordinator.jobOf(agent)!.id, () => true)!.done;
     const ends = () => at.told().join("\n").split(LOOK_STOPPED).length - 1;
     await until(() => ends() > 0, "the end of that turn to reach the inbox");
-    await coordinator.closeForPlugin("messenger");
+    at.desk.approve(open, "deny");
     const isSettled = () => !ledger.database.query("SELECT 1 FROM job_alerts").get();
     await until(isSettled, "the owner to have the outcome of both requests");
-    expect(at.told().join()).toContain(LOOK_BROKE_OFF);
     expect(ends()).toBe(1);
   });
 

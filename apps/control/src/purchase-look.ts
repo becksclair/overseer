@@ -1,9 +1,9 @@
 /**
  * A later look at what became of a purchase whose outcome is open (owner decision, 26 December
  * 2026). A worker does it on its own, also after the request or the call has ended. When and how
- * often it looks is its own decision. What is enforced here is that it only reads and belongs to
- * one purchase.
+ * often it looks is its own decision. What is enforced here is that it only reads.
  */
+import { unescape } from "node:querystring";
 import { z } from "zod";
 import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
 import { sleepUntilAbort } from "./sleep-until-abort.ts";
@@ -19,12 +19,9 @@ export type RequestCall = {
   state: "approved" | "declined" | AllowedCallOutcome;
   /** It asked about a purchase and did nothing itself. */
   purchase?: object;
-  /** It only read, and is known here for the addresses that it was given. */
-  isRead?: true;
-  /** Set if it did no more than open one. Then a look may be able to repeat it. */
+  isRead?: boolean;
   opens?: Opening;
-  /** Every address that it was given, also by a call that did more. */
-  visits?: readonly string[];
+  args?: unknown;
 };
 export type Reopening = RequestCall & { opens: Opening };
 
@@ -51,23 +48,12 @@ export function openingOf(tool: string, args: Record<string, unknown>): Opening 
 }
 
 /**
- * One spelling for each page. The part after "#" stays in the browser, and a browser adds a scheme
- * that was left out or changes it.
+ * Whether the path of an address occurs in what calls were given. Its host can be left out there or
+ * be spelled in another way.
  */
-function pageOf(address: string) {
-  const known = URL.parse(address);
-  const url = /^https?:$/u.test(known?.protocol ?? "") ? known : URL.parse(`https://${address}`);
-  return url ? url.host + url.pathname + url.search : undefined;
-}
-
-/** An address in a longer text, such as a script. */
-const ADDRESS = /https?:\/\/[^\s"'`<>\\]+/giu;
-
-/** The pages that the arguments of a call name, whatever the tool does with them. */
-export function visitsOf(args: unknown): string[] {
-  if (typeof args === "string")
-    return [args, ...(args.match(ADDRESS) ?? [])].flatMap((address) => pageOf(address) ?? []);
-  return typeof args === "object" && args !== null ? Object.values(args).flatMap(visitsOf) : [];
+function isNamedIn(text: string, address: string) {
+  const path = new URL(address).pathname.replace(/\/+$/u, "");
+  return [path, unescape(path)].some((form) => text.includes(form.toLowerCase()));
 }
 
 const toRun = (calls: readonly RequestCall[]) =>
@@ -82,24 +68,24 @@ export function mayHavePaid(calls: readonly RequestCall[], approval: RequestCall
 /**
  * What a look may open again. Nobody can tell which call paid, so it takes the last one since the
  * approval that did more than open an address: whichever paid came no later. An address counts if it
- * was opened after that and not visited at any time before, however that was done. Without such a
- * call, opening the address may itself have been the payment, and then none counts. The same goes for
- * what was opened after the approval of another purchase.
+ * was opened after that and its path is nowhere in what any call until then was given. Without such a
+ * call, opening the address may itself have been the payment, and then none counts. Neither does any
+ * if more than one purchase was approved, as it may belong to the other.
  */
-export function reopenable(calls: readonly RequestCall[], approval: RequestCall): Reopening[] {
+export function reopenable(calls: readonly RequestCall[]): Reopening[] {
   const ran = toRun(calls);
-  const since = ran.indexOf(approval) + 1;
   const lastAct = ran.findLastIndex(
     ({ opens, purchase, isRead }) => !opens && !purchase && !isRead,
   );
-  if (since === 0 || lastAct < since) return [];
-  const before = new Set(ran.slice(0, lastAct + 1).flatMap(({ visits = [] }) => visits));
-  const after = ran.slice(lastAct + 1);
-  const nextPurchase = after.findIndex(({ purchase }) => purchase);
+  const approvals = ran.filter(({ purchase }) => purchase);
+  if (approvals.length !== 1 || lastAct < ran.indexOf(approvals[0]!)) return [];
+  const before = JSON.stringify(ran.slice(0, lastAct + 1).map(({ args }) => args));
+  // A script can have a backslash before each slash.
+  const given = before.replaceAll("\\", "").toLowerCase();
   const found = new Map<string, Reopening>();
-  for (const call of nextPurchase < 0 ? after : after.slice(0, nextPurchase)) {
+  for (const call of ran.slice(lastAct + 1)) {
     const { opens, state } = call;
-    if (opens && state === "done" && !before.has(pageOf(opens.address)!))
+    if (opens && state === "done" && !isNamedIn(given, opens.address))
       found.set(shownCall(call as Reopening), call as Reopening);
   }
   return [...found.values()];
@@ -111,7 +97,7 @@ export const shownCall = ({ plugin, tool, opens }: Reopening) =>
 const listed = (calls: readonly Reopening[]) =>
   calls.length
     ? `Opening these again, with exactly these arguments:\n${calls.map((call) => `- ${shownCall(call)}`).join("\n")}`
-    : "There is no address that you can open again, because none was opened after the payment with nothing but reading since. Read the tab that is open, and say in your report that it may be out of date.";
+    : "There is no address that you can open again. That takes one that was new after the payment, with nothing but reading since, and no second purchase that was approved in the request. Read the tab that is open, and say in your report that it may be out of date.";
 
 export const lookLimits = (calls: readonly Reopening[]) =>
   `This job only looks at what became of a purchase, so it can use tools that only read, and nothing else. ${listed(calls)}`;

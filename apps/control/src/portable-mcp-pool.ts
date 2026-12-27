@@ -498,15 +498,16 @@ export type PortableMcpCallAuthorization = ((invocation: {
     | ((purchase: { approvalId: string; from?: string; to?: string }) => string | (() => void))
     | undefined;
   /**
-   * What a later look at an approved purchase may do, or why there is none. From then on the click
-   * counts as made.
+   * What a later look at an approved purchase may do, or why there is none. From then on the click of
+   * every purchase that was approved in this request counts as made.
    */
   lookAfter?: ((approvalId: string) => string | PurchaseLook) | undefined;
 };
 
 /** Allows only reading, and opening again what was opened after the payment. */
 export type PurchaseLook = PortableMcpCallAuthorization & {
-  approvalId: string;
+  /** The request, which has one look at a time. */
+  taskId: string;
   mayOpen: () => readonly Reopening[];
 };
 
