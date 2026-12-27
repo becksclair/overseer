@@ -1,7 +1,7 @@
 ext {
     openAiWebRtc = 'io.github.webrtc-sdk:android-prefixed-stripped:150.7871.09'
     wearDataLayer = 'com.google.android.gms:play-services-wearable:20.0.1'
-    minSdkVersion = 24
+    minSdkVersion = 36
     compileSdkVersion = 37
     compileSdkMinorVersion = 2
     targetSdkVersion = 36
