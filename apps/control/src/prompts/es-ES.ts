@@ -267,7 +267,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     }),
   typedBrief: ({ askedOn, request }) => {
     return withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
-      return `Esto es solo para que lo sepas, por si sale el tema. La usuaria acaba de pedir algo por escrito ${whereAsked(askedOn, device)}${request === undefined ? ", sobre algo privado" : `: ${quoted}`}. No te lo ha dicho en esta llamada. El chat le responde allí por escrito, así que una respuesta tuya sería la segunda. Aquí se te cuenta en qué queda.`;
+      return `Esto es solo para que lo sepas, por si sale el tema. La usuaria acaba de pedir algo por escrito ${whereAsked(askedOn, device)}${request === undefined ? ", sobre algo privado" : `: ${quoted}`}. No te lo ha dicho en esta llamada. El chat está escribiendo allí su respuesta. No tiene todo lo que se te ha dado para esta llamada. Aquí se te dice lo que escriba.`;
     });
   },
   endingBrief: ({
@@ -286,8 +286,14 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       return `Lo que ha pedido ${asked} ${where}, ${request === undefined ? "sobre algo privado" : quoted},`;
     });
     const isRead = isSpoken ? "No se sabe si lo ha oído." : "El chat se lo muestra.";
+    const cameOfIt = isSpoken
+      ? "No se sabe si ha oído lo que ha salido de ello."
+      : "El chat le ha escrito allí, donde puede leerlo.";
+    const wrote = isSpoken
+      ? "Lo que ha salido"
+      : "Para la usuaria, el chat y tú sois una sola asistente, pero el chat no tiene todo lo que se te ha dado para esta llamada. Si ha dejado algo sin resolver que tú sabes, solo tú puedes decírselo. Lo que ha escrito";
     const became = {
-      completed: `ya tiene respuesta${isSpoken ? `. ${isRead}` : " allí, donde puede leerla."}${summary ? ` La respuesta: ${summary}` : ""}`,
+      completed: `ya no está en marcha. ${cameOfIt}${summary ? ` ${wrote}: ${summary}` : ""}`,
       failed: `ha fallado. ${isRead}${reason ? ` El motivo: ${reason}` : ""}`,
       cancelled: `se ha cancelado. ${isRead}${reason ? ` El motivo: ${reason}` : ""}`,
     }[status];

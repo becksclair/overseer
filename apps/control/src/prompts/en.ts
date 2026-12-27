@@ -541,7 +541,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     }),
   typedBrief: ({ askedOn, request }) => {
     return withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
-      return `This is only for you to know, for when they come to it. The owner has just typed a request ${whereAsked(askedOn, device)}${request === undefined ? ", about something private" : `: ${quoted}`}. It was not said to you on this call. The chat answers it there in writing, so an answer from you would be a second one. What comes of it is told to you here.`;
+      return `This is only for you to know, for when they come to it. The owner has just typed a request ${whereAsked(askedOn, device)}${request === undefined ? ", about something private" : `: ${quoted}`}. It was not said to you on this call. The chat is writing its answer there. It does not have all that you were given for this call. What it writes is told to you here.`;
     });
   },
   endingBrief: ({
@@ -565,8 +565,15 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     const isRead = isSpoken
       ? "Nobody knows whether they have heard that."
       : "The chat shows them that.";
+    const cameOfIt = isSpoken
+      ? "Nobody knows whether they have heard what came of it."
+      : "The chat has written back there, where they can read it.";
+    // Nothing here knows whether that answers them, and she can.
+    const wrote = isSpoken
+      ? "What came of it"
+      : "They know the chat and you as one assistant, but it does not have all that you were given for this call. If it left something open that you know, only you can tell them. What it wrote";
     const became = {
-      completed: `has been answered${isSpoken ? `. ${isRead}` : " there, where they can read it."}${summary ? ` The answer: ${summary}` : ""}`,
+      completed: `is no longer being worked on. ${cameOfIt}${summary ? ` ${wrote}: ${summary}` : ""}`,
       failed: `has failed. ${isRead}${reason ? ` The reason: ${reason}` : ""}`,
       cancelled: `was cancelled. ${isRead}${reason ? ` The reason: ${reason}` : ""}`,
     }[status];

@@ -174,7 +174,7 @@ describe("something typed during a call", () => {
     expect(more).toEqual([]);
     expect(came).toMatchObject({ bare: true, isMinor: true, sources: [] });
     expect(came!.brief).toContain(`"Do the ferns need water?"`);
-    expect(ended!.brief).toContain("The answer: They do.");
+    expect(ended!.brief).toContain("What it wrote: They do.");
     for (const { toSay } of [came!, ended!]) expect(toSay).toBeUndefined();
     expect(all.heard()).toEqual(spoken);
 
@@ -210,7 +210,7 @@ describe("something typed during a call", () => {
     connected.resolve();
     await opened;
     expect(all.told("ferns").map(({ brief }) => brief)).toEqual([
-      expect.stringContaining("The answer: They do."),
+      expect.stringContaining("What it wrote: They do."),
     ]);
   });
 
@@ -242,7 +242,7 @@ describe("a typed message about the work of the call", () => {
     expect(count(text, "Make it the cactus instead")).toBe(1);
     expect(count(text, TYPED_TOO)).toBe(1);
     expect(text).not.toContain("Passed on.");
-    expect(all.told("change").at(-1)!.brief).toContain("The answer: Passed on.");
+    expect(all.told("change").at(-1)!.brief).toContain("What it wrote: Passed on.");
   });
 
   test.each(["pending", "dispatching"])(
@@ -892,7 +892,7 @@ test("a message typed on another device reaches the work of the call as well", a
   // The call hears of it from its beginning, and where it was typed.
   expect(all.told("change").map(({ brief }) => brief)).toEqual([
     expect.stringContaining("has just typed a request on"),
-    expect.stringContaining("The answer: Passed on."),
+    expect.stringContaining("What it wrote: Passed on."),
   ]);
   release();
   await until(() => all.heard().includes("completed"));

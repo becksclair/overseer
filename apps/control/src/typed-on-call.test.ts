@@ -73,7 +73,7 @@ describe("a request that is typed during a call", () => {
       await c.ended();
       const [note, ...others] = c.ending();
       expect(note!.brief).toContain("Find the ferry");
-      expect(note!.brief).toEndWith("The answer: The ferry leaves at nine.");
+      expect(note!.brief).toEndWith("What it wrote: The ferry leaves at nine.");
       expect(note).toMatchObject({ sources: MAIL, bare: true });
       expect(others).toEqual([]);
       // Nothing is said of it, and the request made by voice needs no such note.
@@ -99,7 +99,7 @@ describe("a request that is typed during a call", () => {
       await c.ended();
       const { brief } = c.ending()[0]!;
       const [read, hers] = brief.split("this was written for you to deal with");
-      expect(read).toContain(`The answer: ${answer}${left}`);
+      expect(read).toContain(`What it wrote: ${answer}${left}`);
       expect(hers).toContain(`“${left}”`);
       expect(hers).not.toContain("ferry");
       // The chat holds every word of it, because no call waited for this answer.
@@ -137,7 +137,7 @@ describe("a request that is typed during a call", () => {
       operatorFinish(c.operator, "end");
       await c.ended();
       expect(c.ending()).toMatchObject([{ sources: [] }]);
-      expect(c.ending()[0]!.brief).toContain("has been answered");
+      expect(c.ending()[0]!.brief).toContain("The chat has written back there");
       expect(c.ending()[0]!.brief).not.toMatch(/ferry/iu);
       // As it comes in there are only their own words, unless it is private from the start.
       if (more !== undefined && "ingestionPolicy" in more)
