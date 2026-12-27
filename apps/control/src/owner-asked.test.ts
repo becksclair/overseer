@@ -1345,7 +1345,17 @@ test("after an unknown outcome it is never sent again by itself", async () => {
   expect(at.shown()).toBe(0);
 });
 
-test("after a lost reply an informed request to send again still needs a fresh card", async () => {
+test("after a lost reply a full access worker is told not to retry on its own", async () => {
+  const at = await owner();
+  at.ledger.plugins.setPermissionTier("chat", "full_access");
+  at.chat.answer = "lostReply";
+  await at.goes();
+  expect(at.state.replies[0].error.message).toContain("Do not retry on your own.");
+  expect(at.chat.sent).toHaveLength(1);
+  expect(at.shown()).toBe(0);
+});
+
+test("after a lost reply an informed request for an exact repeat still needs a fresh card", async () => {
   const at = await onCall(request);
   at.state.verdict = "confirm";
   at.chat.answer = "lostReply";
@@ -1356,6 +1366,7 @@ test("after a lost reply an informed request to send again still needs a fresh c
   expect(at.chat.sent).toHaveLength(1);
   expect(at.state.replies[0].error.message).toContain("may or may not have been sent");
   expect(at.state.replies[0].error.message).toContain("one attempt only");
+  expect(at.state.replies[0].error.message).toContain("Do not retry on your own.");
   expect(at.state.replies[0].error.message).toContain("without waiting for proof");
 
   at.say("It may have gone through, so another copy could arrive.", "assistant");
@@ -1384,6 +1395,7 @@ test("after a lost reply without a card a changed full stop goes back to the jud
   await at.goes(asked());
   expect(at.state.replies[0].error.message).toContain("The owner asked for this message");
   expect(at.state.replies[0].error.message).toContain("one attempt only");
+  expect(at.state.replies[0].error.message).toContain("Do not retry on your own.");
   expect(at.state.replies[0].error.message).not.toContain("a fresh approval card");
   at.say("It may have gone through, so another copy could arrive.", "assistant");
   at.next("again", "Send it again anyway.");
@@ -1413,6 +1425,7 @@ test("a full access follow-up card says nothing about cards on the next request"
   at.answer(card.approvalId, "approve");
   await send;
   expect(at.state.replies[1].error.message).toContain("one attempt only");
+  expect(at.state.replies[1].error.message).toContain("Do not retry on your own.");
   expect(at.state.replies[1].error.message).not.toContain("approval card");
   at.say("That last message could already have arrived.", "assistant");
   at.next("again", "Send that last message again anyway.");

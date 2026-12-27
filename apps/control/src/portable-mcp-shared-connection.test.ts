@@ -858,6 +858,7 @@ describe("a card", () => {
     expect(said).not.toContain("no answer");
     if ("error" in answer) {
       expect(said).toContain("one attempt only");
+      expect(said).toContain("Do not retry on your own.");
       expect(said).not.toContain("duplicate");
       expect(said).not.toContain("approval card");
     }
@@ -876,6 +877,7 @@ describe("a card", () => {
       expect(said).toContain("The plugin answered");
       expect(said).toContain("may or may not have been sent");
       expect(said).toContain("one attempt only");
+      expect(said).toContain("Do not retry on your own.");
       expect(said).toContain("without waiting for proof");
       expect(await sending.cameTo).toBe("unreadable");
     }
