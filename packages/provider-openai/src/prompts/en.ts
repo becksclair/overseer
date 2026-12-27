@@ -64,7 +64,9 @@ export type AcknowledgedStatus =
   /** No result comes of it on this call, so nothing else tells that it is over. */
   | "stopped"
   /** Kept until the work whose card they have just answered is done. */
-  | "queued_after_card";
+  | "queued_after_card"
+  /** Kept until the work that runs is done, which it can be about. */
+  | "queued_after_work";
 
 export type WaitingStatus = "offered" | "queued";
 
@@ -144,6 +146,11 @@ export type FunctionOutputPrompts = {
   readonly stopped: (what: string) => string;
   /** What she said is kept until work whose card she has just answered is done. */
   readonly keptAfterCard: (what: string) => string;
+  /**
+   * The same behind work that runs. `running` is what that is on, if the call may say it. A judge
+   * heard a wish in it that should stay if it `isLasting`, and she could take kept words for that.
+   */
+  readonly keptAfterWork: (what: string, running: string, isLasting: boolean) => string;
   readonly unavailable: string;
   /**
    * `added` is what the owner has said since, which it does not answer. It can be a mere goodbye, so
@@ -466,6 +473,13 @@ const behindCard = (isElsewhere: boolean) =>
 const keptAfterCard = (what = "") =>
   `What she just said was taken for a request${what && `: “${what}”`}. It has not started yet, because the work that she has just answered a card for is still finishing. It goes on by itself right after that, so she need not say it again. Whether it asks for anything is yours to judge. If it does, tell her in a few words that it comes next. If not, there is nothing on hold to speak of: just answer what she said.`;
 
+/**
+ * The same behind other work. She took "holding the request" for word of a message whose card was
+ * open, so this says what it is about and what it is not.
+ */
+const keptAfterWork = (what = "", running = "", isLasting = false) =>
+  `What she just said was kept with the work that is running now${running && `, on “${running}”`}${what && `. She said: “${what}”`}. It is passed on by itself as soon as that work is done, so she need not say it again.${isLasting ? " It was taken for a wish that should stay. Nothing is saved for it yet, and you will be told what was." : ""} Nothing else was started or put on hold by it. This says nothing of a message or anything else that has a card: that stands as you were last told of it. Whether what she said asks for anything is yours to judge. If it does, tell her in a few words that it comes next. If not, just answer what she said.`;
+
 const stopped = (what = "") =>
   `Something she wanted stopped has now stopped, and she has not been told. What it had already done stays done.${what && ` It was this: “${what}”`}`;
 
@@ -708,6 +722,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     cancellation_refused: "The cancellation request failed. Tell her briefly.",
     stopped: stopped(),
     queued_after_card: keptAfterCard(),
+    queued_after_work: keptAfterWork(),
   },
   notWork:
     "This was taken for something you can answer yourself, so nothing was looked up or started for it. Answer her yourself, in your own voice.",
@@ -903,6 +918,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     cancelled: "That work was cancelled. Nothing more will come of it.",
     stopped,
     keptAfterCard,
+    keptAfterWork,
     unavailable:
       "Tell her briefly that you couldn't start this right now. Ask if she'd like you to hold the request and try when you can. Wait for a clear yes.",
     partial: (summary, added) =>

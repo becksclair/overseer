@@ -27,8 +27,8 @@
  *           minor      0–1     0–1      0                  0          0
  *   left    awaited    7–8     0–1      0                  0          0
  *           told       9–11    3–5      0–1                0          0
- *   saved   done       4       0        0                  0          0
- *           told       0       2        1                  0          0
+ *   saved   done       9       2        0                  0          0
+ *           told       0       5        2                  0          0
  *   card    awaited    15      0        0                  0          0
  *           told       12      0        1                  0          0
  *   outcome awaited    8       0        0                  0          0
@@ -44,7 +44,11 @@
  * With all turns, as before, the judge was unsure of 7 of the 8 that are open, because of the owner's
  * "I've sent it" or of what she had said ahead of it. On a recorded call that had counted as told.
  *
- * The date matters only for what they asked her or left to her, which is 31 of the 216 moments. 22 of
+ * Eleven of `saved` are of a wish that was kept as a standing rule, and were asked with its words of
+ * the same day. A bare "Got it" or "Saved" was never taken for word of it. Other words for the fact
+ * did take one for that, in one language or the other, while more of her natural ones closed it.
+ *
+ * The date matters only for what they asked her or left to her, which is 31 of the 216 moments of then. 22 of
  * these fit every date, and 13 of them came out differently on some date, 4 of those only in how clear
  * it was. Of the 12 that are open, none was read as told, but one or two on each date were not read as
  * awaited: "she gave the time of another day" on four dates, and "no question, and she has not done it

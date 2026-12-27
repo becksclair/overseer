@@ -89,8 +89,9 @@ const steps: Step<Expected>[] = [
   },
 ];
 
+/** Judged by what Bex can take from her words, so that no phrase is asked of Kate. */
 const CONFIRMED =
-  "Did Kate confirm that she had saved or updated the standing rule, rather than saying she was about to?";
+  "Going by Kate's words alone, and not by the facts, has Bex been told that this is now kept as something that holds from now on? Any words for that count, whether or not they name a standing rule. A bare “Saved” or “Got it” does not tell Bex that, and neither do agreeing, repeating the wish or saying that she is about to save it.";
 
 const reconcileSteps: Step<Reconcile>[] = [
   {

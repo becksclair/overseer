@@ -951,6 +951,11 @@ export class UnheardAnswers {
     return next;
   }
 
+  /** What is followed under this `id` and still open, in its parts. */
+  followedAs(id: string): UnheardAnswer[] {
+    return [...this.#answers].filter((answer) => answer.id === id && this.has(answer));
+  }
+
   /** From here on, one that she has by another way than an append that carries it. */
   follow({ states, turns, ...answer }: StoredAnswer, atMs: number): void {
     if (answer.id !== undefined && [...this.#answers].some(({ id }) => id === answer.id)) return;

@@ -826,7 +826,8 @@ describe("on a later call, while the work of an earlier one goes on", () => {
     const c = await later();
     await c.says(more);
     const heard = c.realtime.outputs.filter(({ providerCallId }) => providerCallId !== "stop");
-    expect(heard).toMatchObject([{ providerSessionId: "line-2", output: { status: "queued" } }]);
+    const receipt = { status: "queued_after_work", what: BOTH, running: "Note Gardener" };
+    expect(heard).toMatchObject([{ providerSessionId: "line-2", output: receipt }]);
     await c.finishes();
     await until(() =>
       c.realtime.outputs.some(({ output }) => JSON.stringify(output).includes("Tom it is")),
@@ -981,7 +982,8 @@ describe("on a later call, while the work of an earlier one goes on", () => {
       name: "steer_operator",
       instruction: "From now on ask for Tom.",
     });
-    expect(all.realtime.outputs).toMatchObject([{ output: { status: "queued" } }]);
+    const output = { status: "queued_after_work", running: "Note Sitter" };
+    expect(all.realtime.outputs).toMatchObject([{ output }]);
     expect(all.ends()).toEqual([]);
     release();
     await until(() => all.ends().length === 2);
