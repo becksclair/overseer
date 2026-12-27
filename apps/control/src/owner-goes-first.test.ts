@@ -185,6 +185,7 @@ async function conversation(
         name: "steer_operator" | "delegate_to_operator",
         instruction: string,
         sessionId = "mac",
+        isLasting = false,
       ) =>
         at.runtime.handleOpenAiFunctionCall({
           voiceSessionId: sessionId,
@@ -192,7 +193,9 @@ async function conversation(
           providerCallId: instruction,
           name,
           instruction,
+          ...(isLasting && { isLasting }),
         }),
+      outputs: () => realtime.outputs.map(({ output }) => output),
     },
   };
   return at;
@@ -264,6 +267,42 @@ describe("a message of the owner while the check waits at a card", () => {
     await at.ends("next");
     expect(at.progress("next")[0]).toBe("Waiting for its turn");
   });
+
+  test.each([
+    ["not that a card is why it waits", false],
+    ["why it waits, if the check cannot end before other work of it has", true],
+  ])("is told to a call with %s", async (_, isKept) => {
+    const at = await conversation();
+    at.letSend();
+    at.ask([at.sends]);
+    await at.onPhone.sees();
+    await at.onCall.start();
+    if (isKept) {
+      const outstanding = spyOn(at.ledger, "hasOutstandingCoordinatorWork").mockReturnValue(true);
+      onCleanup(() => outstanding.mockRestore());
+    }
+    at.write("next", "What is the weather like?");
+    const note = () => at.onCall.noted.find(({ key }) => key === "typed:next");
+    await until(() => note() !== undefined);
+    expect(note()!.brief.includes("approval on a card")).toBe(isKept);
+  });
+});
+
+test("a wish that waits for work the owner has stopped is not told that a card holds it", async () => {
+  const stop = holdStops();
+  const at = await conversation();
+  at.follow([at.sends, "answers"]);
+  at.write("ask", "Send the menu to Ana");
+  await at.onPhone.sees();
+  await at.onCall.start();
+  at.desk.cancel("ask");
+  await until(stop.isStopping);
+  // The card is still up, and goes away with the work.
+  expect(at.onPhone.shown().open).toHaveLength(1);
+  await at.onCall.say("delegate_to_operator", "Water the roses on Mondays", "mac", true);
+  expect(at.onCall.outputs()).toEqual([{ status: "queued" }]);
+  stop.letGo();
+  expect(await at.ends("ask")).toBe("cancelled");
 });
 
 test("a message ends the check while she is still at work on it", async () => {

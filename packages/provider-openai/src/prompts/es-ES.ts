@@ -66,6 +66,10 @@ function desktopHostFacts(label: DesktopHostLabelInput, prompts: OpenAiLivePromp
 
 const each = (texts: readonly string[]) => texts.map((text) => `«${text}»`).join("; ");
 
+/** That a request is kept, and why it has not started. She would otherwise make up a reason. */
+const behindCard = (isElsewhere: boolean) =>
+  `Su petición está guardada, pero no ha empezado. El motivo es que un trabajo anterior espera su aprobación en una tarjeta. ${isElsewhere ? "Por un secreto, esa tarjeta solo se abre en el dispositivo desde el que lo pidió, no en este" : "Esa tarjeta está también en la conversación del dispositivo que está usando"}. Cuando la haya respondido y ese trabajo termine, su petición empezará sola, así que no tiene que volver a pedirla. Díselo en pocas palabras, con el motivo.`;
+
 const stopped = (what = "") =>
   `Algo que quería parar ya ha parado, y todavía no lo sabe. Lo que ya había hecho, hecho queda.${what && ` Era esto: «${what}»`}`;
 
@@ -297,6 +301,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       "No has podido confirmar la entrega de su respuesta. Díselo ahora. No des por hecho que se aceptó ni la repitas.",
     answered: "Su respuesta se ha pasado y el trabajo sigue adelante.",
     queued: "Dile brevemente que guardas la petición y que lo intentarás cuando puedas.",
+    queued_behind_card: behindCard(false),
+    queued_behind_card_elsewhere: behindCard(true),
     not_queued: "No se ha reservado nada para más tarde. No digas que sí.",
     cancellation_requested:
       "Se ha pedido la cancelación. No digas que se ha detenido hasta que se confirme.",
