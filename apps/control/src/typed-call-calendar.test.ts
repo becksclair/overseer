@@ -15,13 +15,14 @@ import { FakePhoneRealtime } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { recordedSources } from "./source-labels.ts";
-import { CARDS, type Step, startTypedWork } from "./typed-work-fixture.ts";
+import { CARDS, deleteHistory, type Step, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
 const PHONE = "pocket";
 const COMPUTER = "mac";
 const ASKED = "When does my pottery class start tomorrow?";
+const GONE = "The calendar that the call had can no longer be read";
 const READ: Step = [callCalendarTool.name];
 const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
 const LISTED = `${tomorrow} 19:00 – ${tomorrow} 20:30 · Pottery class`;
@@ -53,14 +54,16 @@ async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
     { isOn: true },
   );
   enrollPhone(work.ledger, "device");
-  const voiceCallId = crypto.randomUUID();
-  const phone = await work.owner(PHONE, "device", {
-    ...CARDS,
-    callCalendar: 1,
-    voiceCallId,
-    callDevice: { kind: "phone", name: "Fixture", timeZone: "UTC" },
-  });
-  const { epoch } = phone.socket;
+  let voiceCallId = crypto.randomUUID();
+  const connect = () =>
+    work.owner(PHONE, "device", {
+      ...CARDS,
+      callCalendar: 1,
+      voiceCallId,
+      callDevice: { kind: "phone", name: "Fixture", timeZone: "UTC" },
+    });
+  let phone = await connect();
+  let { epoch } = phone.socket;
   const callOf = async (method: "POST" | "DELETE") => {
     const call = { sessionId: PHONE, connectionEpoch: epoch, voiceCallId };
     const from = { "x-client-id": "android:device" };
@@ -75,6 +78,12 @@ async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
       timeZone: "UTC",
       ...sent,
     });
+  /** Returns once the daemon has it. The call then hears the time again. */
+  const heard = async (sent: object) => {
+    const before = told.length;
+    send(sent);
+    await until(() => told.length > before);
+  };
   /** Returns once the daemon has it, as it takes what a connection sends in turn. */
   const share = async (sent: object) => {
     send(sent);
@@ -96,7 +105,25 @@ async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
     send,
     share,
     type,
+    shareNow: (events: object[]) => heard({ events }),
+    stopSharing: () => heard({ shared: false, events: [] }),
+    async revoke() {
+      const url = `http://127.0.0.1:${work.runtime.port}/v1/android/devices/device`;
+      expect((await fetch(url, { method: "DELETE" })).status).toBe(200);
+    },
     hangUp: () => callOf("DELETE"),
+    /** The app is opened again, with no call. */
+    async comeBack() {
+      phone = await work.owner(PHONE, "device");
+      ({ epoch } = phone.socket);
+    },
+    /** The next call from the same phone. */
+    async callAgain() {
+      voiceCallId = crypto.randomUUID();
+      phone = await connect();
+      ({ epoch } = phone.socket);
+      await callOf("POST");
+    },
   };
 }
 
@@ -148,7 +175,7 @@ test("it reads what the phone shares by then", async () => {
   await until(() => work.state("asked") === "completed");
   const [asked, answered] = work.requests.slice(before);
   expect(asked!.tools).toContain(callCalendarTool.name);
-  expect(answered!.text).toContain("The device has stopped sharing its calendar");
+  expect(answered!.text).toContain(GONE);
   const { first } = await type([{ says: "I cannot see it." }]);
   expect(first.tools).not.toContain(callCalendarTool.name);
 });
@@ -237,20 +264,105 @@ test("a later question does not get it, nor does what they asked for aloud", asy
   expect(first.tools).not.toContain(callCalendarTool.name);
 });
 
-test("a phone that was removed takes its calendar along", async () => {
-  const { share, work } = await onCall();
-  await share({ events: [pottery()] });
+type Call = Awaited<ReturnType<typeof onCall>>;
+
+/** A question on the computer that waits for its thread. Returns what its last request holds. */
+async function askedOnComputer({ work }: Pick<Call, "work">) {
   const { socket } = await work.owner(COMPUTER);
   const release = work.holdRequests();
-  work.followInChat([READ, { says: "I cannot see it any more." }]);
+  work.followInChat([READ, { says: "At 19:00, or I cannot see it any more." }]);
   socket.send({ ...task(COMPUTER, socket.epoch, "asked", ASKED), source: "desktop" });
   await until(() => work.state("asked"));
-  const url = `http://127.0.0.1:${work.runtime.port}/v1/android/devices/device`;
-  expect((await fetch(url, { method: "DELETE" })).status).toBe(200);
-  release();
-  await until(() => outcomes(work.ledger, COMPUTER).length > 0);
-  const { text, tools } = work.requests.at(-1)!;
+  return async () => {
+    release();
+    await until(() => outcomes(work.ledger, COMPUTER).length > 0);
+    return work.requests.at(-1)!;
+  };
+}
+
+test("a phone that was removed takes its calendar along", async () => {
+  const call = await onCall();
+  await call.share({ events: [pottery()] });
+  const answered = await askedOnComputer(call);
+  await call.revoke();
+  const { text, tools } = await answered();
   expect(tools).toContain(callCalendarTool.name);
-  expect(text).toContain("The device has stopped sharing its calendar");
+  expect(text).toContain(GONE);
   expect(text).not.toContain("Pottery class");
+});
+
+const LATER = [pottery("21:00", "22:00")];
+test.each<[string, (call: Call) => Promise<unknown>]>([
+  [
+    "their phone is removed after it came back without a call",
+    async (call) => {
+      await call.comeBack();
+      await call.revoke();
+    },
+  ],
+  [
+    "their phone is removed during the next call",
+    async (call) => {
+      await call.callAgain();
+      await call.revoke();
+    },
+  ],
+  [
+    "their phone shares nothing with the next call",
+    async (call) => {
+      await call.callAgain();
+      await call.stopSharing();
+    },
+  ],
+  [
+    "their phone stops sharing during the next call",
+    async (call) => {
+      await call.callAgain();
+      await call.shareNow(LATER);
+      await call.stopSharing();
+    },
+  ],
+  [
+    "what was said on their phone is deleted",
+    ({ work, phone }) =>
+      deleteHistory(work, { sessionId: PHONE, socket: phone.socket, deviceId: "device" }),
+  ],
+  [
+    "someone else takes over the session of the call",
+    async ({ work, comeBack }) => {
+      const { connectionEpoch } = work.ledger.currentSessionConnection(PHONE)!;
+      for (const owner of ["operator", "android"] as const)
+        work.ledger.appendEvent(PHONE, connectionEpoch, {
+          eventId: `owned-by-${owner}`,
+          source: "system",
+          ingestionPolicy: "exclude",
+          type: "SessionOwnerChanged",
+          payload: { owner },
+        });
+      await comeBack();
+    },
+  ],
+  [
+    "the session of the call leaves their conversation",
+    async ({ work }) => work.ledger.conversation.leave(PHONE),
+  ],
+])("nothing of the calendar is left to read once %s", async (_, happens) => {
+  const call = await onCall();
+  await call.share({ events: [pottery()] });
+  const answered = await askedOnComputer(call);
+  await call.hangUp();
+  await happens(call);
+  const { text, tools } = await answered();
+  expect(tools).toContain(callCalendarTool.name);
+  expect(text).toContain(GONE);
+  expect(text).not.toContain("Pottery class");
+});
+
+test("the calendar of the last call stays for a question from then while the phone shares", async () => {
+  const call = await onCall();
+  await call.share({ events: [pottery()] });
+  const answered = await askedOnComputer(call);
+  await call.hangUp();
+  await call.callAgain();
+  expect((await answered()).text).toContain(LISTED);
 });

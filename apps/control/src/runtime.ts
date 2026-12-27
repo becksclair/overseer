@@ -2398,8 +2398,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     calendarAtMs?: number;
     /** Which of the device's calendars that covers. */
     calendarScope?: string;
-    /** The device sent one and has taken it back since. A dropped connection does not do that. */
-    hasWithdrawnCalendar?: boolean;
+    /** What the device has allowed by sending it. */
+    calendarShare?: CalendarShare;
+  };
+  /**
+   * Holds for all that a device sends until it stops sharing or is removed, in whichever call that
+   * is. A dropped connection or a hangup does not end it.
+   */
+  type CalendarShare = { hasEnded: boolean };
+  /** By device, the one that holds. */
+  const calendarShares = new Map<string, CalendarShare>();
+  const endCalendarShare = (deviceId: string) => {
+    const share = calendarShares.get(deviceId);
+    if (share) share.hasEnded = true;
+    calendarShares.delete(deviceId);
   };
   const androidCallIntents = new Map<string, AndroidCallIntent>();
   type OpenAiCreation = {
@@ -3035,9 +3047,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const callConnectLatency = new CallConnectLatencyStore();
   /** Hangs up a revoked device's calls here, since the device may never see that it was revoked. */
   const endCallsForDevice = async (deviceId: string) => {
+    endCalendarShare(deviceId);
     const endCall = async (sessionId: string) => {
       const intent = androidCallIntents.get(sessionId);
-      if (intent) intent.ended = intent.hasWithdrawnCalendar = true;
+      if (intent) intent.ended = true;
 
       const creation = creatingOpenAiCalls.get(sessionId);
       if (creation) {
@@ -4507,36 +4520,38 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /**
    * The calendar that a device shares with the call that is up, for what the owner types meanwhile,
    * on that device or another one. The request keeps what was shared if they hang up before it is
-   * answered, unless the device takes it back.
+   * answered, for as long as `mayRead` holds.
    */
   const calendarForTyped = (sessionId: string) => {
-    const isSharing = (callId: string) => {
-      const intent = androidCallIntents.get(callId);
-      return !!intent?.calendar && !intent.ended && hasLiveCall(callId) && isOwnersSession(callId);
-    };
-    const callId = isSharing(sessionId)
-      ? sessionId
-      : isOwnersPart(sessionId)
-        ? [...androidCallIntents.keys()].find((id) => isOwnersPart(id) && isSharing(id))
-        : undefined;
+    const isTheirs = (callId: string) =>
+      isOwnersSession(callId) &&
+      (callId === sessionId || (isOwnersPart(callId) && isOwnersPart(sessionId)));
+    const callId = [sessionId, ...androidCallIntents.keys()].find((id) => {
+      const intent = androidCallIntents.get(id);
+      return intent?.calendar && !intent.ended && hasLiveCall(id) && isTheirs(id);
+    });
     const intent = callId && androidCallIntents.get(callId);
-    if (!intent) return;
+    const ownerEventId = callId && latestSessionOwnerEventId(ledger.database, callId);
+    if (!intent || !ownerEventId) return;
     const ambient =
       creatingOpenAiCalls.get(callId)?.ambient ?? openAiConnections.get(callId)?.ambient;
-    let shared: CallCalendar | undefined;
+    /** By now the call can be over and its intent gone, so this rests on nothing that is. */
+    const mayRead = ({ hasEnded }: CalendarShare) =>
+      !hasEnded && ownsSessionSince(ledger.database, callId, ownerEventId) && isTheirs(callId);
+    let shared: (CallCalendar & { share: CalendarShare }) | undefined;
     const read = () => {
-      if (intent.hasWithdrawnCalendar) return;
-      const { calendar, calendarAtMs: sentAtMs } = intent;
-      if (calendar && sentAtMs !== undefined)
+      const { calendar, calendarShare: share, calendarAtMs: sentAtMs } = intent;
+      if (calendar && share && sentAtMs !== undefined)
         shared = {
           snapshot: calendar,
+          share,
           sentAtMs,
           timeZone:
             ambient?.timeZone ??
             intent.callDevice?.timeZone ??
             Intl.DateTimeFormat().resolvedOptions().timeZone,
         };
-      return shared;
+      return shared && mayRead(shared.share) ? shared : undefined;
     };
     read();
     return callCalendarRead(read, (version) => ambient?.slots.replaced(version) === true);
@@ -7401,9 +7416,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         }),
                       previousTask: previousTaskOf(claimed),
                       ...(canReachOtherWork && { otherWork: otherWorkOf(claimed) }),
-                      ...(currentTrustTier === "owner" && {
-                        callCalendar: calendarForTyped(claimed.sessionId),
-                      }),
+                      ...(currentTrustTier === "owner" &&
+                        effectiveTrigger === "user" && {
+                          callCalendar: calendarForTyped(claimed.sessionId),
+                        }),
                     },
                   );
             // A correction of a completed file change has only file tools.
@@ -9843,7 +9859,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 return;
               const changed = snapshot !== null && intent.calendar !== undefined;
               intent.calendar = snapshot ?? undefined;
-              intent.hasWithdrawnCalendar = snapshot === null;
+              const deviceId = ledger.sessionDeviceId(sessionId);
+              if (deviceId && !snapshot) endCalendarShare(deviceId);
+              else if (deviceId) {
+                intent.calendarShare = calendarShares.get(deviceId) ?? { hasEnded: false };
+                calendarShares.set(deviceId, intent.calendarShare);
+              }
               intent.calendarAtMs = Date.now();
               intent.calendarScope = scope;
               const connection = openAiConnections.get(sessionId);

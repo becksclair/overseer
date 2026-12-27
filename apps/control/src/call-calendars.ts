@@ -60,7 +60,7 @@ export type CallCalendar = { snapshot: DeviceCalendar; sentAtMs: number; timeZon
 
 /**
  * For a request that the owner typed while the call was up. `read` gives what is shared by then, or
- * nothing if the device has stopped sharing. `isReplaced` knows what another calendar has changed.
+ * nothing if that may no longer be read. `isReplaced` knows what another calendar has changed.
  */
 export const callCalendarRead = (
   read: () => CallCalendar | undefined,
@@ -79,7 +79,7 @@ export const callCalendarRead = (
           return {
             kind: "unavailable",
             reason:
-              "The device has stopped sharing its calendar with the call. What it holds is unknown, not empty.",
+              "The calendar that the call had can no longer be read. What it holds is unknown, not empty.",
           };
         const { snapshot, sentAtMs, timeZone } = calendar;
         if (snapshot.overflow)
