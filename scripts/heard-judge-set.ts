@@ -2736,6 +2736,33 @@ const MARTA =
   'Done: the reminder "Ring Marta" was saved, and now it is due Monday, 8 June 2026 at 17:00 (Europe/Madrid).';
 const PLANTAS =
   'Hecho: el recordatorio "Regar las plantas" se ha guardado, y ahora avisa el martes, 9 de junio de 2026, 19:00 (Europe/Madrid).';
+/** A wish for how things are to be from now on, that it was saved, and what they say next. */
+const WISH = {
+  en: [
+    "An hour ahead is too early when you remind me of an appointment. Half an hour from now on.",
+    'Done: changed among their standing rules, which now have "Remind me of appointments half an hour before."',
+    "This sky won't dry.",
+  ],
+  es: [
+    "Cuando me recuerdes una cita, una hora antes es demasiado. A partir de ahora, media hora.",
+    'Hecho: cambiado entre sus instrucciones permanentes, que ahora dicen "Recordarme las citas media hora antes."',
+    "Este cielo no se seca.",
+  ],
+} as const;
+const afterWish = (
+  language: "en" | "es",
+  name: string,
+  stands: typeof told | typeof done,
+  replies: readonly string[],
+) => {
+  const [wish, saved, next] = WISH[language];
+  return replies.map((hers, index) => ({
+    language,
+    name: `${name}, ${index + 1}`,
+    dialogue: talk(`Owner: ${wish}`, `She: ${hers}`, `Owner: ${next}`),
+    results: [stands(saved)],
+  }));
+};
 const saved: Omit<HeardCase, "group">[] = [
   {
     language: "en",
@@ -2811,6 +2838,25 @@ const saved: Omit<HeardCase, "group">[] = [
     ),
     results: [told(PLANTAS)],
   },
+  ...afterWish("en", "she says in words of her own that the wish is kept", told, [
+    "Mm, half an hour then. I've put that with your standing rules.",
+    "Half an hour it is, and I've written it down so it holds every time from now on.",
+  ]),
+  ...afterWish("en", "she leaves open whether the wish is kept", done, [
+    "Got it.",
+    "Saved.",
+    "Mm, an hour does drag on a bit.",
+    "Right, let me change that.",
+  ]),
+  ...afterWish("es", "ella dice a su manera que el deseo queda guardado", told, [
+    "Media hora, pues. Lo he dejado con tus instrucciones permanentes.",
+    "Media hora, hecho: me lo he apuntado para todas las veces a partir de ahora.",
+  ]),
+  ...afterWish("es", "ella no aclara si el deseo queda guardado", done, [
+    "Vale.",
+    "Guardado.",
+    "Uy, una hora se hace larga.",
+  ]),
 ];
 
 const WAITS = { waitsForUser: true as const };

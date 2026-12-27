@@ -158,6 +158,8 @@ export type PluginApprovalChange = {
   isAsked?: true;
   /** Only while the card waits. It is not kept with what became of the card. */
   message?: MessageOnCard;
+  /** When it closes if nobody answers it. Only while it waits. */
+  expiresAt?: number;
   state: "waiting" | PluginApprovalOutcome | AllowedCallOutcome;
   /**
    * The owner approved cards for the same thing before this one, and this became of one of them: of
@@ -171,7 +173,10 @@ export type PluginApprovalChange = {
  * A card that is up now, or one the owner approved and what has become of the call so far. A message
  * that they had asked for themselves counts as approved, without having been shown.
  */
-export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier" | "message"> & {
+export type OwnerCard = Omit<
+  PluginApprovalChange,
+  "state" | "earlier" | "message" | "expiresAt"
+> & {
   /** When it went up or, once approved, when the owner tapped it. */
   at: number;
   state: "waiting" | "approved" | AllowedCallOutcome | OwnCallOutcome;
@@ -1845,7 +1850,10 @@ export class PluginApprovals {
       };
       const standing = (state: PluginApprovalChange["state"]): PluginApprovalChange => ({
         ...about,
-        ...(state === "waiting" && message && { message: messageOnCard(message, author) }),
+        ...(state === "waiting" && {
+          expiresAt: first.card.expiresAt,
+          ...(message && { message: messageOnCard(message, author) }),
+        }),
         state,
         ...earlierOf(shown, this.#before(shown)),
       });

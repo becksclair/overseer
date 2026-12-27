@@ -15,6 +15,7 @@ import { openAiCall, resetCommand } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { isWithheldFromMemory } from "./private-memory.ts";
 import { callOf, helperSource, recordSources } from "./source-labels.ts";
+import { clockIn } from "./owner-clock.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { startTypedWork, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 
@@ -225,6 +226,21 @@ describe("a message that waits for the owner's approval during a call", () => {
     expect(shown[0]!.isCurrent!()).toBe(true);
     expect(other).toEqual([]);
   });
+
+  test.each(["standard", "later"] as const)(
+    "is told with the time at which its card closes (%s)",
+    async (when) => {
+      const { desk, asks, waits, ofCard, starts } = await onCall(when);
+      asks(WRITTEN);
+      const { expiresAt } = (await desk.card()) as unknown as { expiresAt: number };
+      if (when === "later") await starts();
+      await waits();
+      const closes = clockIn(undefined).full(new Date(expiresAt).toISOString());
+      expect(ofCard()[0]!.brief).toContain(
+        `Left alone, it stays open until ${closes} and then closes by itself, with nothing sent through it.`,
+      );
+    },
+  );
 
   test("goes out as its start and its end if it is very long", async () => {
     const { desk, asks, waits, texts } = await onCall();

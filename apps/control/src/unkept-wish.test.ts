@@ -156,7 +156,9 @@ describe("a wish that should stay, heard on a call", () => {
     expect(rules()).toEqual([finch]);
     const brief = voice.given.at(-2);
     expect(brief).toBe(keptForWishBrief({ ...ONE_RULE, replaced: 1 }));
-    expect(brief).toContain("has saved, changed or removed one standing rule and no reminder");
+    expect(brief).toContain(
+      "has saved, changed or removed one of their standing rules and no reminder",
+    );
     expect(brief).toContain("Since then, it has been changed or removed again");
   });
 

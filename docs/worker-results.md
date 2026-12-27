@@ -247,7 +247,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   nor is a secret on another device. If an earlier note was about the same thing, one that names
   nothing takes its place. A change of a standing rule is always noted on a call that has the rules,
   which is given each change of them anyway. What waits for a card is told with that card instead.
-- **Waiting for a tap.** The note of an approval card is silent, and Kate can pass it over. An owner who
+- **Waiting for a tap.** The note of an approval card is silent, and Kate can pass it over. It says when
+  the card closes by itself, so that she knows how long it can wait. An owner who
   believes that they tapped it would then hang up although nothing was sent. So a card for something
   that they asked for on the call is followed like a result (`followWaitingCard` in `runtime.ts`)
   until they have heard that it waits. She is given it again silently, then for a reply or a silence,

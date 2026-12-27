@@ -540,6 +540,20 @@ describe("a card that waits for what was asked for on the call", () => {
     };
     expect(controlPrompts("en").cardStillWaits(change)).toBe(en);
     expect(controlPrompts("es-ES").cardStillWaits(change)).toBe(es);
+    // Its first note says until when, in the same words of what the card does.
+    const openUntil = "Mon, 8 Jun 2026, 12:58 (Europe/Madrid)";
+    const [did, hecho] =
+      "isPurchase" in card
+        ? ["ordered", "pedido"]
+        : card.sendsMessage
+          ? ["sent", "enviado"]
+          : ["done", "hecho"];
+    expect(controlPrompts("en").approvalCardBrief({ ...change, openUntil })).toContain(
+      ` Left alone, it stays open until ${openUntil} and then closes by itself, with nothing ${did} through it.`,
+    );
+    expect(controlPrompts("es-ES").approvalCardBrief({ ...change, openUntil })).toContain(
+      ` Si no le da, sigue abierta hasta el ${openUntil} y luego se cierra sola, sin que se haya ${hecho} nada con ella.`,
+    );
   });
 });
 
@@ -734,7 +748,7 @@ describe("a job that goes on after one part of it is done", () => {
     await desk.card();
     expect(work.ledger.standingInstructions.list()).toHaveLength(2);
     expect(recordedSources(work.ledger.database, "mac", "task-typed")).toBe("kept-out");
-    expect(done().map(({ brief }) => /"(Always|Use)[^"]*" was saved/u.test(brief))).toEqual([
+    expect(done().map(({ brief }) => /added .* now have "(Always|Use)/u.test(brief))).toEqual([
       true,
       true,
     ]);
@@ -773,16 +787,18 @@ describe("a job that goes on after one part of it is done", () => {
     // What was refused can be what others wrote, and this is told as Overseer's own word.
     expect(known[0]).not.toContain("Heron");
     expect(done()).toHaveLength(2);
-    expect(done()[1]!.brief).toContain('the standing rule "Order the Marlin" was saved');
+    expect(done()[1]!.brief).toContain(
+      'added to their standing rules, which now have "Order the Marlin".',
+    );
     for (const note of done()) expect(note.isCurrent!()).toBe(true);
     // Only what was saved is still to be heard once it has ended.
     expect(voice.followed.map(({ result }) => result.about)).toEqual([
-      'Done: the standing rule "Order the Marlin" was saved.',
+      'Done: added to their standing rules, which now have "Order the Marlin".',
     ]);
   });
 
   describe("a rule that was saved, and then not changed", () => {
-    const SAVED = 'the standing rule "Order the Marlin" was saved';
+    const SAVED = 'added to their standing rules, which now have "Order the Marlin"';
     const STAYS = 'the standing rule "Order the Marlin", which stays as it is';
 
     test("is still to be heard once the job has ended", async () => {
@@ -799,7 +815,11 @@ describe("a job that goes on after one part of it is done", () => {
     const KESTREL = "Order the Kestrel";
     test.each([
       ["both, the refusal last", undefined, [SAVED, STAYS]],
-      ["a later change alone", KESTREL, [`the standing rule "${KESTREL}" was changed`]],
+      [
+        "a later change alone",
+        KESTREL,
+        [`changed among their standing rules, which now have "${KESTREL}"`],
+      ],
     ])("tells a call that starts meanwhile of %s", async (_, text, told) => {
       const at = await refusedChange(new Lines());
       const { work, desk, asks, waits, done, hangUp, starts, steps } = at;
@@ -843,7 +863,9 @@ describe("a job that goes on after one part of it is done", () => {
     const known = done().map(({ brief }) => brief);
     expect(known).toEqual([
       expect.stringContaining('"Order the Marlin", which stays as it is'),
-      expect.stringContaining('"Order the Kestrel" was changed'),
+      expect.stringContaining(
+        'changed among their standing rules, which now have "Order the Kestrel"',
+      ),
       expect.stringContaining('"Order the Kestrel", which stays as it is'),
     ]);
     await hangUp();
@@ -1032,6 +1054,48 @@ describe("a request from another device that ends during a call", () => {
       expect(brief.startsWith("This is only for you to know")).toBe(!isApproved);
     },
   );
+
+  const ONLY_YOU = "If it left something open that you know, only you can tell them.";
+
+  /** The note of a card waits here, as in Analysis Mode. */
+  class HeldCards extends Voice {
+    override noteWatch(input: Voice["noted"][number]) {
+      if (input.key.startsWith("approval-card:")) this.waiting.add(input.key);
+      return super.noteWatch(input);
+    }
+  }
+
+  test.each(["is open", "is open and not told of yet", "has been answered"] as const)(
+    "leaves what is open to her unless it is a card of its own that %s",
+    async (card) => {
+      const { work, voice, pocket, typesThere, over, endings } = await withPhone(
+        card === "is open and not told of yet" ? new HeldCards() : new Voice(),
+      );
+      const isOpen = card !== "has been answered";
+      // The answer comes while the card waits, or once its worker has read the tap.
+      work.follow([MESSAGE, ...(isOpen ? [] : [waitsAgain]), { says: "It waits on a card." }]);
+      typesThere();
+      const shown = await pocket.card();
+      await until(() => voice.noted.some(({ brief }) => brief.startsWith("Waiting for an answer")));
+      if (!isOpen) pocket.approve(shown, "deny");
+      await over();
+      const [{ brief }] = endings() as [Voice["noted"][number]];
+      expect(brief).toContain("What it wrote: It waits on a card.");
+      expect(brief.includes(ONLY_YOU)).toBe(!isOpen);
+      if (isOpen) pocket.approve(shown, "deny");
+    },
+  );
+
+  test.each([
+    ["en", ONLY_YOU],
+    ["es-ES", "Si ha dejado algo sin resolver que tú sabes, solo tú puedes decírselo."],
+  ] as const)("leaves that out with an open card only, in %s", (locale, words) => {
+    const ending = { request: FERRY, status: "completed", summary: ANSWER } as const;
+    const { endingBrief } = controlPrompts(locale);
+    const whole = endingBrief(ending);
+    expect(whole).toContain(` ${words} `);
+    expect(endingBrief({ ...ending, isCardOpen: true })).toBe(whole.replace(` ${words}`, ""));
+  });
 
   /** Notes of cards that say this are only left for the call, as while she speaks. */
   class Busy extends Voice {
@@ -1338,6 +1402,31 @@ describe("what a tool has done", () => {
       expect(stillHolds(there, over)).toBe(false);
       expect(stillHolds(gone, over)).toBe(true);
     }
+  });
+
+  test.each([
+    [
+      "en",
+      [
+        'Done: added to their standing rules, which now have "Go".',
+        'Done: changed among their standing rules, which now have "Go".',
+        'Done: the standing rule "Go" was deleted.',
+      ],
+    ],
+    [
+      "es-ES",
+      [
+        'Hecho: añadido a sus instrucciones permanentes, que ahora dicen "Go".',
+        'Hecho: cambiado entre sus instrucciones permanentes, que ahora dicen "Go".',
+        'Hecho: la instrucción permanente "Go" se ha borrado.',
+      ],
+    ],
+  ] as const)("says in %s what became of a rule", (locale, told) => {
+    const { doneFact } = controlPrompts(locale);
+    const became = (["saved", "changed", "deleted"] as const).map((did) =>
+      doneFact({ kind: "rule", did, id: "r", text: "Go" }),
+    );
+    expect(became).toEqual([...told]);
   });
 
   test.each([

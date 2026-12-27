@@ -61,14 +61,16 @@ export interface ControlPrompts {
   /**
    * State of an approval card, for a voice model that cannot see it. Every device of the owner with
    * the app open shows it, or because of a secret just the one that asked. `keptTo` says whether
-   * the call is on that one. `toSay`: worded for her to say once they are not speaking, when what
-   * the owner approved did not come about. With "new card", another one for the same is up by then.
+   * the call is on that one. `openUntil` is when it closes by itself. `toSay`: worded for her to say
+   * once they are not speaking, when what the owner approved did not come about. With "new card",
+   * another one for the same is up by then.
    */
   readonly approvalCardBrief: (
     change: PluginApprovalChange & {
       keptTo?: "this device" | "another device";
       /** Its request was answered while the card was still up. */
       hasEnded?: boolean;
+      openUntil?: string;
     },
     toSay?: "no card" | "new card",
   ) => string;
@@ -96,6 +98,8 @@ export interface ControlPrompts {
     leftToHer?: readonly string[];
     /** The call was told that they approved its card, and until now not how that went. */
     wasApproved?: boolean;
+    /** The call was told of a card of it that still waits, which is what the summary leaves open. */
+    isCardOpen?: boolean;
   }) => string;
   /**
    * What a request has verifiably done or was refused, although it goes on. She is not to speak
@@ -358,7 +362,8 @@ function doneInWords(done: Exclude<DoneThing, { did: "refused" }>, name: string)
       return `the reminder ${name} was ${did}, and now ${when.join(" and ")} (${timezone})`;
     }
     case "rule":
-      return `the standing rule ${name} was ${done.did}`;
+      if (done.did === "deleted") return `the standing rule ${name} was deleted`;
+      return `${done.did === "changed" ? "changed among" : "added to"} their standing rules, which now have ${name}`;
     case "thread":
       return `the coding thread ${name} is ${done.did === "watched" ? "now" : "no longer"} watched for them`;
   }
@@ -487,7 +492,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) =>
     withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
-      const { sendsMessage, state, earlier, keptTo, isAsked, hasEnded } = change;
+      const { sendsMessage, state, earlier, keptTo, isAsked, hasEnded, openUntil } = change;
       const isIn = hasEnded
         ? "comes by itself, on this call or in the chat: the request itself was answered before"
         : "is in the task's result";
@@ -540,7 +545,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       }
       switch (state) {
         case "waiting":
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${before} You hear of an answer at once${before ? ", so a tap they speak of was on an earlier card" : `. Until then nothing is known to be ${did}, ${saysTapped}`}.`;
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${openUntil ? ` Left alone, it stays open until ${openUntil} and then closes by itself, with nothing ${did} through it.` : ""}${before} You hear of an answer at once${before ? ", so a tap they speak of was on an earlier card" : `. Until then nothing is known to be ${did}, ${saysTapped}`}.`;
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":
@@ -579,6 +584,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     reason = message,
     leftToHer = [],
     wasApproved = false,
+    isCardOpen = false,
   }) => {
     const isSpoken = askedOn?.isSpoken === true;
     const asked = isSpoken ? "said by the owner on a call" : "typed by the owner";
@@ -598,7 +604,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     // Nothing here knows whether that answers them, and she can.
     const wrote = isSpoken
       ? "What came of it"
-      : "They know the chat and you as one assistant, but it does not have all that you were given for this call. If it left something open that you know, only you can tell them. What it wrote";
+      : `They know the chat and you as one assistant, but it does not have all that you were given for this call.${isCardOpen ? "" : " If it left something open that you know, only you can tell them."} What it wrote`;
     const known = wasApproved
       ? "On this call you were told that they approved its card, and until now not how that went. So whatever you have said of that, you said without knowing. "
       : "";
@@ -682,7 +688,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "The result that comes now was written before its author knew the latest about the approval card. Where they differ, what you were told about the card is what holds.",
   keptForWishBrief: ({ rules, reminders, replaced }) => {
     const count = rules + reminders;
-    return `Up to now, the work that the next result is about has saved, changed or removed ${howMany(rules, "standing rule")} and ${howMany(reminders, "reminder")}. That is certain, whatever the result says.${count ? " If more was wished for than that, nothing is saved for the rest." : ""}${
+    return `Up to now, the work that the next result is about has saved, changed or removed ${rules ? `${rules === 1 ? "one" : rules} of their standing rules` : "no standing rule"} and ${howMany(reminders, "reminder")}. That is certain, whatever the result says.${count ? " If more was wished for than that, nothing is saved for the rest." : ""}${
       replaced === 0
         ? ""
         : ` Since then, ${replaced === count ? (count === 1 ? "it has" : "all of them have") : `${replaced} of them ${replaced === 1 ? "has" : "have"}`} been changed or removed again, and what holds is how it is now.`
