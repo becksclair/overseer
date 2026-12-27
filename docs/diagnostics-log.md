@@ -28,7 +28,8 @@ Each file is JSON Lines, one event per line, named
   reconnection, and everything the voice model was told to say or note.
   `call.result_given` says when it was given a result, and to which request
   (`delegationId`), also if it was only noted. `appends` has the numbers of the
-  first and the last thing that was sent to the voice model with it.
+  first and the last thing that was sent to the voice model with it, on the
+  session in `providerSessionId`.
 - **Judging and routing.** The text judged, the verdict with its confidence,
   probabilities and latency, the chosen route and its reason, and turns that
   did not become work. Requests and answers of the smaller judges too.
