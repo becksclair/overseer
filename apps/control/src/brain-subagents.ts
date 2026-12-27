@@ -25,6 +25,7 @@ import type {
   BrainSubagentTranscriptTurn,
   BrainSubagentType,
 } from "./brain-subagent-store.ts";
+import { spokenFailureReason } from "./brain-failure.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
@@ -358,6 +359,8 @@ export type BrainSubagentCoordinatorOptions = {
   unavailable?: ModelAvailability;
   /** The speed the owner's own chats on a model ask for now. */
   brainSpeed?: (model: string) => BrainSpeed | undefined;
+  /** The owner's zone, for when a used-up plan can be used again. */
+  timeZone?: () => string | undefined;
   /** The folder that holds the owner's notes, so that a general worker knows where to look. */
   notesFolder?: string;
 };
@@ -3129,7 +3132,9 @@ export class BrainSubagentCoordinator {
             return;
           } else if (event.kind === "failed") {
             settled = true;
-            const msg = sanitizeText(event.message || "Subagent run failed.");
+            const msg = sanitizeText(
+              spokenFailureReason(event, { timeZone: this.#options.timeZone?.() }),
+            );
             end("failed", { lastError: msg });
             this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "failed", {
               error: msg,
