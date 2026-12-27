@@ -422,6 +422,15 @@ Keep the model and key file configured until bound Fireworks sessions are finish
 
 The brain keeps its full transcript in the ledger (`brain_transcript_entries`), so a restart resumes the same context. Work interrupted mid-run is closed as failed and never re-sent. The runtime's usual recovery then asks for the work to be checked and finished.
 
+#### When ChatGPT refuses a request
+
+A request to the Codex brain can be refused before any answer begins. This applies to chats, workers, side questions, Analysis Mode, summaries and a ChatGPT model that answers in Claude's place.
+
+- **A refusal that passes** is sent again: a rate limit without a full plan behind it, an overload, or HTTP 502, 503 or 504. The same request goes out up to three more times, after 250 ms, 750 ms and 2 s, or after the wait ChatGPT asks for if that is ten seconds or less. Steps before it are not repeated. Nothing is sent again once an answer has begun, and a stop ends the wait.
+- **A used-up plan** is not asked again. Overseer reads it from the type and code of the error, the time it names and the limits in its headers, never from its wording. You are told that the plan is used up, until when if ChatGPT says so, and that the work was not finished. A longer wait and a plan that does not include this use end the work in the same way. No other model answers instead.
+- **The second attempt** that a failed task gets is skipped in those cases. After a refusal that passes it still happens, in the same conversation, and checks first what is already done.
+- **The diagnostics log**, if it is on, has a `model.refused` entry for each refusal, with the status, the error's type and code and the rate-limit headers. It has no token, account, balance or text.
+
 #### Signing the brain in
 
 The Codex brain uses its own ChatGPT sign-in, never the Codex CLI's. To create it on a Mac install, run this in Terminal:

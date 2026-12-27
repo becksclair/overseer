@@ -148,6 +148,7 @@ import {
   retryAfterSeconds,
   waitForClaude,
 } from "./anthropic-foreground.ts";
+import { CHATGPT_FAILURES, chatGptFailure, chatGptFetch } from "./chatgpt.ts";
 import { EXCLUDE_CAPTURE, resultDetails, resultSources } from "./source-labels.ts";
 export {
   claudeBrainCatalog,
@@ -155,6 +156,7 @@ export {
   isClaudeBrainSelection,
 } from "./anthropic-foreground.ts";
 import { providerModelEfforts } from "./model-efforts.ts";
+export { isRefusedForLonger } from "./chatgpt.ts";
 export type { BrainDiagnostic } from "./diagnostics.ts";
 export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
@@ -726,8 +728,6 @@ export class BrainOperatorManager implements OperatorManagerContract {
       this.#assertPin(existing, model);
       return existing;
     }
-    // A loopback override must not be redirected elsewhere with the prompt and token.
-    const pinned = this.#options.baseUrl ? noRedirectFetch : undefined;
     const { onDiagnostic } = this.#options;
     const tap = onDiagnostic && new BrainTap(threadId, onDiagnostic);
     const models = keyed?.models ?? this.#models;
@@ -760,9 +760,11 @@ export class BrainOperatorManager implements OperatorManagerContract {
         checkAuth: () => this.#checkAuth(undefined, model.instanceId, model.model),
         ...(admit && { admit }),
         // Pi reads the credential again inside the request, so a child is admitted at the fetch.
-        fetch: admit
-          ? (claude?.fetchWhile(admit) ?? admittedFetch(admit, keyed?.fetch ?? pinned))
-          : (keyed?.fetch ?? pinned),
+        fetch: keyed
+          ? admit
+            ? (claude?.fetchWhile(admit) ?? admittedFetch(admit, keyed.fetch))
+            : keyed.fetch
+          : this.#chatGptFetch(tap, admit),
         ...(keyed && { streamOptions: keyed.streamOptions, efforts: keyed.efforts }),
         ...(claude &&
           this.#usualModel && { standIn: this.#claudeStandIn(this.#usualModel, threadId, tap) }),
@@ -862,6 +864,15 @@ export class BrainOperatorManager implements OperatorManagerContract {
     return () => (isBrainSpeed(own) ? own : this.#options.speed?.(model.model));
   }
 
+  /** Sends to ChatGPT, asking `admit` before every send, including a resend. */
+  #chatGptFetch(tap: BrainTap | undefined, admit?: () => boolean): typeof fetch {
+    // A loopback override must not be redirected elsewhere with the prompt and token.
+    const pinned = this.#options.baseUrl ? noRedirectFetch : undefined;
+    return chatGptFetch(admit ? admittedFetch(admit, pinned) : pinned, (details) =>
+      tap?.note("model.refused", details),
+    );
+  }
+
   #claudeStandIn(
     usualModel: (threadId: string) => OperatorModelSelection,
     threadId: string,
@@ -883,7 +894,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
           models: tap?.models(models) ?? models,
           model: fireworks?.model ?? this.#model(selection),
           reasoning: level === "off" ? undefined : level,
-          fetch: fireworks?.fetch ?? (this.#options.baseUrl ? noRedirectFetch : undefined),
+          fetch: fireworks?.fetch ?? this.#chatGptFetch(tap),
           streamOptions: fireworks?.streamOptions,
           computerRoute: fireworks && (tap?.route(fireworks) ?? fireworks),
           tier: () => (fireworks ? fireworksTier(speed()) : codexTier(speed())),
@@ -3112,14 +3123,19 @@ class BrainOperator implements OperatorContract {
           this.#terminal = { kind: "failed", ...this.#ids(), message: this.#deps.budget.failure };
         } else if (last?.role === "assistant" && last.stopReason === "error") {
           // The provider's own error text can echo the request, so it stays in the transcript.
+          const chatGpt =
+            last.provider === BRAIN_PROVIDER ? chatGptFailure(last.errorMessage) : undefined;
+          const tryAgainInSeconds = chatGpt?.tryAgainInSeconds ?? this.#tryAgainInSeconds;
           this.#terminal = {
             kind: "failed",
             ...this.#ids(),
             message:
               this.#attachments && last.errorMessage === ATTACHMENT_OVERFLOW
                 ? ATTACHMENT_OVERFLOW
-                : (this.#isClaude && claudeFailure(last.errorMessage)) || BRAIN_FAILURES.provider,
-            ...(this.#tryAgainInSeconds && { tryAgainInSeconds: this.#tryAgainInSeconds }),
+                : (this.#isClaude && claudeFailure(last.errorMessage)) ||
+                  chatGpt?.reason ||
+                  BRAIN_FAILURES.provider,
+            ...(tryAgainInSeconds && { tryAgainInSeconds }),
           };
         } else if (!this.#hasReply) {
           this.#terminal = {
@@ -5159,6 +5175,7 @@ export const BRAIN_FAILURES = {
   noReply: "The brain finished without a reply",
   interrupted: "The brain run was interrupted before it answered",
   ...CLAUDE_FAILURES,
+  ...CHATGPT_FAILURES,
 } as const;
 const INTERRUPTED = BRAIN_FAILURES.interrupted;
 const isStoppedByCut = (event?: OperatorEvent) =>

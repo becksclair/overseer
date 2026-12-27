@@ -23,6 +23,7 @@ import {
   type UsageCostInspector,
   type WorkGraphInspector,
 } from "./analysis-tools.ts";
+import { spokenFailureReason } from "./brain-failure.ts";
 import { AnalysisScratchpad } from "./analysis-scratchpad.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { AnalysisReplay } from "./analysis-replay.ts";
@@ -370,7 +371,7 @@ export class AnalysisModeCoordinator {
             recordTakeaway(answerText);
             return { ok: true, text: answerText };
           } else if (event.kind === "failed") {
-            return { ok: false, reason: event.message || "Analysis brain run failed." };
+            return { ok: false, reason: spokenFailureReason(event, deps) };
           } else if (event.kind === "cancelled") {
             return { ok: false, reason: "Analysis query was cancelled.", cancelled: true };
           }

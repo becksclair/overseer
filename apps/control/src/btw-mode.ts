@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorContract, OperatorModelSelection } from "@overseer/operator-contract";
 import { parseEventEnvelope, type BtwAskResponse, type EventEnvelope } from "@overseer/protocol";
+import { spokenFailureReason } from "./brain-failure.ts";
 import { readCleared } from "./call-limits.ts";
 import { isHiddenReply, LATER_WORDS_NOT_SHOWN, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import { inSpokenOrder, ownerTurnsBeforeHidden } from "./spoken-order.ts";
@@ -28,6 +29,8 @@ export type BtwCoordinatorOptions = {
   model?: OperatorModelSelection;
   /** Optional read-only view of the ongoing main conversation. */
   getContextSnapshot?: BtwContextProvider;
+  /** The owner's zone, for when a used-up plan can be used again. */
+  timeZone?: () => string | undefined;
 };
 
 export type BtwAskInput = {
@@ -403,7 +406,10 @@ export class BtwCoordinator {
                   }
                 : this.#failure(requestId, "Side-question brain returned no answer.");
             } else if (event.kind === "failed") {
-              return this.#failure(requestId, event.message || "Side-question brain run failed.");
+              return this.#failure(
+                requestId,
+                spokenFailureReason(event, { timeZone: this.#options.timeZone?.() }),
+              );
             } else if (event.kind === "cancelled") {
               return this.#failure(requestId, "Side question was cancelled.", true);
             }
