@@ -18,6 +18,29 @@ import { forCard, HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-disp
 import { brainThreadId } from "./brain-transcript-store.ts";
 import type { ActionDetails } from "./action-review.ts";
 import { ApprovedCardStore } from "./approved-cards.ts";
+import {
+  approvedRepeat,
+  askedBut,
+  boughtBefore,
+  cardLanguage,
+  declinedBefore,
+  doneBefore,
+  DOUBTS,
+  earlierMessage,
+  mayBeBought,
+  mayPayAgain,
+  nobodyCanTell,
+  orderWaits,
+  ownerSilent,
+  ownToolWaits,
+  pluginWaits,
+  type Reason,
+  remembersRecipient,
+  reviewMessage,
+  statedRepeat,
+  together,
+  type Words,
+} from "./card-reasons.ts";
 import { note } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { untilAborted } from "./live-context-briefing.ts";
@@ -101,9 +124,6 @@ const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
 };
 const BEING_CHECKED =
   "Nothing was done, and the owner was not asked: another call for the same thing that they asked for is being checked right now. Look at what became of that one first. If this one is still needed then, it can be tried again.";
-
-const UNRECORDED =
-  "Overseer needs a record of this before it is done, and could not write one just now.";
 
 /** What a card shows of a call. Not every app can show a message or a long summary. */
 export type ShownCall = Pick<PluginMcpApproval["args"], "message" | "summary">;
@@ -280,23 +300,6 @@ const NOT_USED =
 /** For a job that hands its click over with a result that does not settle whether it made it. */
 const CLICK_LEFT_OPEN = `Nothing was filed. With that result nobody can tell whether the click was made, and what you did since the approval can have been it. If you know that you did not make it, file a result that settles that, and hand it over with it. If you cannot tell, file your result without ${HAND_OVER_FIELD}.`;
 
-const nobodyCanTell = (who: string) =>
-  `${who} approved a purchase in the same request, and nobody can tell whether this would pay again.`;
-const MAY_PAY_AGAIN = nobodyCanTell("You");
-/** For the card of a call that could pay once more for something that may be bought already. */
-function mayBeBought(orders: readonly PurchaseOrder[], goesOnWith: string | undefined) {
-  const named = orders.map(
-    (order) =>
-      `${shownLine(order.items, "something")} for ${shownLine(purchaseName(order), "a price")}`,
-  );
-  const known =
-    named.length === 1
-      ? `An earlier purchase in this request may have gone through, and its outcome is not known: ${named[0]}. This step could pay for it again.`
-      : `Earlier purchases in this request may have gone through, and their outcome is not known: ${named.join("; ")}. This step could pay for one of them again.`;
-  return goesOnWith === undefined
-    ? known
-    : `${known} If you approve, the same job goes on with "${goesOnWith}" for the rest of this request without asking at each step.`;
-}
 const AFTER_PURCHASE = `${nobodyCanTell("The owner")} It needs the owner's answer on a new card, and none could be shown for it now. Report what you have, and that this was not done.`;
 /** With a no, for a job that can have had an approval from before. */
 const NO_APPROVAL_HOLDS =
@@ -374,6 +377,10 @@ const askedOn = ({
       : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
 
 const purchaseName = ({ shop, price }: { shop: string; price: string }) => `${price} at ${shop}`;
+const shownPurchase = (order: PurchaseOrder): Words => ({
+  en: shownLine(purchaseName(order), "a purchase"),
+  "es-ES": shownLine(`${order.price} en ${order.shop}`, "una compra"),
+});
 
 /** What the card for a call asks, in the words the operator hears it in. */
 export const callAsks = (
@@ -582,7 +589,7 @@ function matchesOf(
   return [...saved, ...deliveries, fingerprint({ content })];
 }
 
-function recipients(message: OutgoingMessage): string | undefined {
+export function recipients(message: OutgoingMessage): string | undefined {
   const names =
     "kind" in message
       ? [message.recipient.name ?? message.recipient.number]
@@ -592,9 +599,11 @@ function recipients(message: OutgoingMessage): string | undefined {
   return names?.filter(Boolean).join(", ") || undefined;
 }
 
-type Pending = {
+/** A card as the owner sees it, and the exact reason, which their own words for it leave out. */
+type ShownCard = { card: PluginMcpApproval; exact: string };
+
+type Pending = ShownCard & {
   owner: DaemonToolOwner;
-  card: PluginMcpApproval;
   files: ReviewedFiles | undefined;
   shown: OwnerCard;
   /** That this card waits, with what has become of an earlier one by now. */
@@ -616,7 +625,7 @@ const visible = (text: string, unseen = HIDDEN_CONTROL_CHARS) =>
     hidden.replace(/[^]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`),
   );
 
-const shownLine = (text: string, fallback: string) =>
+export const shownLine = (text: string, fallback: string) =>
   visible(text).replace(LINE_BREAK_CHARS, " ").replace(/\s+/g, " ").trim() || fallback;
 
 /**
@@ -718,6 +727,11 @@ export class PluginApprovals {
     return this.#current(owner)?.card;
   }
 
+  /** Why a card waits, as exact as the worker hears it. */
+  exactReason({ approvalId }: Pick<PluginMcpApproval, "approvalId">): string | undefined {
+    return [...this.#pending.values()].find(({ card }) => card.approvalId === approvalId)?.exact;
+  }
+
   /**
    * What the owner approved in this conversation and the card that is up now, oldest first. A Reset
    * leaves nothing of it.
@@ -780,21 +794,21 @@ export class PluginApprovals {
    * Keeps that something is about to be done, with what `claim` writes, or says why it must not be.
    * Other tasks after a restart know of it only from here, so nothing may go out before this.
    */
-  #keep(card: OwnerCard, claim: () => string | undefined): string | undefined {
-    let refusal: string | undefined;
+  #keep(card: OwnerCard, claim: () => Reason | undefined): Reason | undefined {
+    let refusal: Reason | undefined;
     try {
       this.ledger.database
         .transaction(() => {
           refusal = claim();
           // Takes back whatever was written beside it.
-          if (refusal) throw new Error(refusal);
+          if (refusal) throw new Error(refusal.exact);
           this.#store.add(card);
         })
         .immediate();
     } catch (error) {
       if (refusal) return refusal;
       note("approval.unsaved", { error });
-      return UNRECORDED;
+      return DOUBTS.unrecorded;
     }
     return undefined;
   }
@@ -1114,7 +1128,6 @@ export class PluginApprovals {
        * job is handed over, and says later what the request itself leaves in doubt.
        */
       ownerAsks?: (asked: OwnerAsked) => AskedCheck;
-      spanish?: boolean;
       onDecision?: (entry: {
         plugin: string;
         server: string;
@@ -1252,23 +1265,23 @@ export class PluginApprovals {
        * What the card says about that, and what a yes to those words lets the job go on after. A yes to
        * a message sends that message and allows nothing else, so its card says nothing of it.
        */
-      const paysTwice = (): { text: string; accepts?: readonly Click[] } | undefined => {
+      const paysTwice = (): { says: Reason; accepts?: readonly Click[] } | undefined => {
         const unclear = message ? undefined : unclearBefore();
-        if (!unclear?.length) return unclear && { text: MAY_PAY_AGAIN };
+        if (!unclear?.length) return unclear && { says: mayPayAgain };
         // Cards by the plugin's own access hold for each call, and so do those after the last reply.
         const goesOn =
           permissionTier === "full_access" &&
           !acted.isOwnerSilent &&
           !mayPayTwice(thisCall, unclear);
-        const orders = unclear.map(({ order }) => order);
+        const orders = unclear.map(({ order }) => ({
+          items: shownLine(order.items, "something"),
+          price: shownPurchase(order),
+        }));
         return {
-          text: mayBeBought(orders, goesOn ? shownLine(plugin, "plugin") : undefined),
+          says: mayBeBought(orders, goesOn ? shownLine(plugin, "plugin") : undefined),
           ...(goesOn && { accepts: unclear }),
         };
       };
-      const reviewMessage = options.spanish
-        ? "Revisa el mensaje antes de enviarlo."
-        : "Review this message before sending.";
       const to = message ? recipients(message) : purchase && purchaseName(purchase);
       const matches = matchesOf(subject, message, toolArgs);
       const asksFor = {
@@ -1408,7 +1421,7 @@ export class PluginApprovals {
             for (const { purchase: click } of held) if (!mayBeMade(click!)) delete click!.outcome;
           });
       };
-      let doubt: string | undefined;
+      let doubt: Reason | undefined;
       const stated = message && asked?.match(message, plugin);
       const action = message
         ? undefined
@@ -1463,7 +1476,7 @@ export class PluginApprovals {
             ...(card && { approvalId: card.approvalId }),
             ...(to && { to }),
             ...(isAsked && { isAsked }),
-            ...(doubt && { doubt }),
+            ...(doubt && { doubt: doubt.exact }),
             says: isAsked
               ? `The owner had asked for exactly this ${withMessage ? `message${to ? ` to ${quotedLabel(to)}` : ""}` : "action"} themselves, so they were shown no card.`
               : !approved
@@ -1586,7 +1599,7 @@ export class PluginApprovals {
         ...(to && { to }),
       };
       // What it did before, or after they had their answer, the card says.
-      if (requestChanged) doubt = "You have added something since.";
+      if (requestChanged) doubt = DOUBTS.hasAdded;
       else if (
         permissionTier !== "ask" &&
         asked &&
@@ -1596,12 +1609,10 @@ export class PluginApprovals {
       ) {
         let stillCurrent: (() => boolean) | undefined;
         doubt = stated ? stated.differs : action!.differs;
-        if (action && tool.annotations?.destructiveHint === true)
-          doubt ??= "The plugin says that it can take something away for good.";
+        if (action && tool.annotations?.destructiveHint === true) doubt ??= DOUBTS.pluginDestroys;
         const previous = beforeRequest(this.#everywhere(session));
         const confirmed = previous === "card" ? undefined : previous;
-        if (stated && asked.fromDraft && author?.sources === "kept-out")
-          doubt = "This draft may contain private material.";
+        if (stated && asked.fromDraft && author?.sources === "kept-out") doubt = DOUBTS.isPrivate;
         const [claim] = freeClaims();
         const proposed = stated
           ? stated.asked
@@ -1616,20 +1627,19 @@ export class PluginApprovals {
           const before = sentBefore();
           const other = await asked
             .doubt(proposed, signal, confirmed?.since, before)
-            .catch(() => "Nobody could check that you asked for it.");
+            .catch(() => DOUBTS.nobodyCompared);
           // What follows runs in one go until the call or its card holds the claim.
           if (claim) this.#beingChecked.delete(claim.id);
           if (typeof other === "function") stillCurrent = other;
-          if (typeof other === "string") doubt ??= other;
-          else if (stillCurrent && !stillCurrent()) doubt = "You have added something since.";
-          else if (sentBefore().some((card) => !before.includes(card)))
-            doubt = "Another message went to them meanwhile.";
+          if (typeof other === "object") doubt ??= other;
+          else if (stillCurrent && !stillCurrent()) doubt = DOUBTS.hasAdded;
+          else if (sentBefore().some((card) => !before.includes(card))) doubt = DOUBTS.anotherWent;
           else settlesRecipient = !!stated?.unproven;
         }
         // A message that they asked for then has its usual card.
-        doubt ??= message ? unclearBefore() && reviewMessage : paysTwice()?.text;
+        doubt ??= message ? unclearBefore() && reviewMessage : paysTwice()?.says;
         // The owner's words do not outlast the request that they started.
-        if (!doubt && !current() && !options.goesOn?.()) doubt = "That request is over.";
+        if (!doubt && !current() && !options.goesOn?.()) doubt = DOUBTS.requestOver;
         if (!doubt && this.#waiting(session, asksFor, message)) return settle("busy");
         if (!doubt) {
           const tries = this.#everywhere(session);
@@ -1640,11 +1650,7 @@ export class PluginApprovals {
               (earlier !== confirmed || !stillCurrent || confirmed?.taskId === scope.taskId)) ||
             mayBeDone(asksFor, tries)
           )
-            doubt = action
-              ? "Check whether you want this done again."
-              : options.spanish
-                ? "Comprueba si quieres volver a enviarlo."
-                : "Check whether you want to send this again.";
+            doubt = action ? DOUBTS.doAgain : DOUBTS.sendAgain;
         }
         // Their no holds for the call and for what was stated, whatever changes about the other.
         const isDeclined = (what: Acted) =>
@@ -1654,10 +1660,8 @@ export class PluginApprovals {
             [...(what.asked ?? []), ...what.matches],
             [...action!.of.map(actionKey), ...own],
           );
-        if (!doubt && action && acted.some(isDeclined))
-          doubt = "You said no to this before, in the same request.";
-        if (!doubt && action && !freeClaims().length)
-          doubt = "What you asked for was done or tried once already in this request.";
+        if (!doubt && action && acted.some(isDeclined)) doubt = DOUBTS.saidNo;
+        if (!doubt && action && !freeClaims().length) doubt = DOUBTS.triedOnce;
         if (!doubt) {
           const now = Date.now();
           this.#approvedAt = Math.max(now, this.#approvedAt + 1);
@@ -1723,86 +1727,71 @@ export class PluginApprovals {
           destructive,
           ...display,
         },
-        reason: message
-          ? reviewMessage
-          : purchase
-            ? `An order is about to be placed: ${shownLine(purchaseName(purchase), "a purchase")}. If you approve, the last button is clicked once. If you do not, nothing is bought.`
-            : isOwnTool
-              ? `This needs your approval.${destructive ? " It can change or remove something for good." : ""}`
-              : destructive
-                ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
-                : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
+        reason: "",
       };
-      if (same) {
-        const declined = same.what.state === "declined";
-        candidate.reason +=
-          message && options.spanish
-            ? declined
-              ? " Ya lo rechazaste en esta solicitud."
-              : " Ya se hizo una vez en esta solicitud."
-            : declined
-              ? " You declined exactly this before, in the same request."
-              : " The same request already did exactly this once.";
+      const language = cardLanguage(this.ledger, session);
+      const reasons: Reason[] = [];
+      if (message && doubt) reasons.push(doubt);
+      else {
+        const bought = purchases.filter(({ what }) => what.state === "approved");
+        if (bought.length)
+          reasons.push(boughtBefore(bought.map(({ what }) => shownPurchase(what.purchase!.order))));
+        reasons.push(
+          message
+            ? reviewMessage
+            : purchase
+              ? orderWaits(shownPurchase(purchase))
+              : isOwnTool
+                ? ownToolWaits(destructive)
+                : pluginWaits({
+                    plugin: safePlugin,
+                    tool: safeTool,
+                    tier: permissionTier,
+                    destructive,
+                    reachesOut: tool.annotations?.openWorldHint === true,
+                    usedBefore:
+                      !same &&
+                      madeEarlier({ plugin, server, tool }).some(
+                        ({ what }) => what.state !== "declined",
+                      ),
+                    doubt,
+                  }),
+        );
+        if (same) reasons.push(same.what.state === "declined" ? declinedBefore : doneBefore);
+        if (acted.isOwnerSilent) reasons.push(ownerSilent);
+        if (doubt) reasons.push(askedBut(doubt));
       }
-      const bought = purchases.filter(({ what }) => what.state === "approved");
-      if (bought.length)
-        candidate.reason = `You already approved ${bought.map(({ what }) => shownLine(purchaseName(what.purchase!.order), "a purchase")).join(" and ")} in the same request. If that went through, this is another order. ${candidate.reason}`;
-      if (acted.isOwnerSilent)
-        candidate.reason +=
-          " This comes from a check after the last reply. You have not said anything since.";
-      if (doubt)
-        candidate.reason = message
-          ? doubt
-          : `${candidate.reason} You asked for this, but it needs your look: ${doubt}`;
-      if (settlesRecipient && stated?.asked) {
-        const name = quotedLabel(stated.asked.to);
-        if (options.spanish) {
-          candidate.reason = `No se ha podido confirmar que sea ${name}. Al enviar, se recordará esta dirección para ${name}.`;
-        } else candidate.reason += ` Sending saves this address for ${name}.`;
-      }
+      if (settlesRecipient && stated?.asked) reasons.push(remembersRecipient(stated.asked.to));
       // Last, so that whatever else the card has to say cannot take its place.
       const twice = paysTwice();
-      if (twice && !candidate.reason.includes(twice.text)) candidate.reason += ` ${twice.text}`;
-      const repeated = (done: boolean): PluginMcpApproval => ({
-        ...candidate,
-        args: {
-          ...candidate.args,
-          ...(message && { message: { ...message, mayAlreadyBeSent: true } }),
-        },
-        reason: stated
-          ? options.spanish
-            ? `${candidate.reason} ${done ? "Este mensaje ya se envió." : "Puede que este mensaje ya se haya enviado."}`
-            : `${candidate.reason} This message ${done ? "has already been sent" : "may already have been sent"} to this person.`
-          : action
-            ? `${candidate.reason} The same ${done ? "has been done" : "may have been done"} before.`
-            : same
-              ? candidate.reason
-              : message && options.spanish
-                ? `${candidate.reason} Ya aprobaste este mensaje y ${done ? "se envió" : "puede que ya se haya enviado"}.`
-                : `${candidate.reason} You approved the same before, and it ${done ? "has been done" : "may have worked"}.`,
-      });
+      if (twice && !together(reasons).exact.includes(twice.says.exact)) reasons.push(twice.says);
+      const saysRepeat = (done: boolean) =>
+        stated || action ? [statedRepeat(!!stated, done)] : same ? [] : [approvedRepeat(done)];
       // A different message needs a warning in the reason alone. The repeat flag tells
       // the app to say that this very message may already have been sent.
-      const withEarlier = (card: PluginMcpApproval) => {
-        if (!message) return card;
-        const name = addresses.length === 1 && to ? quotedLabel(to) : undefined;
-        const warning = options.spanish
-          ? `Puede que ya se haya enviado un mensaje anterior a ${name ?? "uno de estos destinatarios"}.`
-          : `An earlier message to ${name ?? "one of these recipients"} may have gone out.`;
-        return { ...card, reason: `${card.reason} ${warning}` };
+      const warnsOfEarlier = message
+        ? [earlierMessage(addresses.length === 1 ? to : undefined)]
+        : [];
+      const showing = (more: readonly Reason[], isRepeat: boolean): ShownCard | undefined => {
+        const whole = together([...reasons, ...more]);
+        const { data: card } = pluginMcpApprovalSchema.safeParse({
+          ...candidate,
+          ...(isRepeat &&
+            message && {
+              args: { ...candidate.args, message: { ...message, mayAlreadyBeSent: true } },
+            }),
+          reason: whole[language],
+        });
+        return card && Buffer.byteLength(JSON.stringify(card)) <= MAX_CARD_BYTES
+          ? { card, exact: whole.exact }
+          : undefined;
       };
       // Each can be due while the card is up, so all have to fit.
-      const sent = repeated(true);
-      const [first, repeat, done, earlierWarning, doneAndOther] = [
-        candidate,
-        repeated(false),
-        sent,
-        withEarlier(candidate),
-        withEarlier(sent),
-      ].map((version) => {
-        const card = pluginMcpApprovalSchema.safeParse(version).data;
-        return card && Buffer.byteLength(JSON.stringify(card)) <= MAX_CARD_BYTES ? card : undefined;
-      });
+      const first = showing([], false);
+      const repeat = showing(saysRepeat(false), true);
+      const done = showing(saysRepeat(true), true);
+      const earlierWarning = showing(warnsOfEarlier, false);
+      const doneAndOther = showing([...saysRepeat(true), ...warnsOfEarlier], true);
       if (!first || !repeat || !done || !earlierWarning || !doneAndOther)
         return settle("unshowable");
 
@@ -1842,7 +1831,7 @@ export class PluginApprovals {
       const wasSilent = acted.isOwnerSilent;
       const lost = (): PluginApprovalOutcome | undefined => {
         if (!valid() || (wasSilent && !acted.isOwnerSilent)) return "withdrawn";
-        if (Date.now() >= first.expiresAt)
+        if (Date.now() >= first.card.expiresAt)
           return screen(display) === "no_screen" && options.ownerReturns?.()
             ? "away"
             : "unanswered";
@@ -1877,9 +1866,10 @@ export class PluginApprovals {
                 message &&
                 this.#claim(scope, message, stated?.asked, false, callOutcome, asked?.fromDraft);
               // The device it was asked on may have left. The card's own record then stands alone.
-              return refusal === UNRECORDED ? refusal : undefined;
+              return refusal === DOUBTS.unrecorded ? refusal : undefined;
             });
-            if (unkept) throw new Error(`Nothing was done, and the card stays open. ${unkept}`);
+            if (unkept)
+              throw new Error(`Nothing was done, and the card stays open. ${unkept.exact}`);
           } else keepAnswer?.();
           settled = true;
           clearInterval(timer);
@@ -1887,7 +1877,7 @@ export class PluginApprovals {
           if (result === "approved" || result === "declined") {
             // A yes allows what the card said, and nothing that it did not.
             const isSaid =
-              result === "approved" && twice && pending.card.reason.includes(twice.text);
+              result === "approved" && twice && pending.card.reason.includes(twice.says[language]);
             record(result, candidate, isSaid ? twice.accepts : undefined);
           }
           if (this.#pending.get(session) === pending) {
@@ -1943,14 +1933,14 @@ export class PluginApprovals {
         timer.unref?.();
         const pending: Pending = {
           owner: scope,
-          card: version(),
+          ...version(),
           files,
           shown,
           waiting: () => standing("waiting"),
           review: () => {
-            const card = version();
-            if (card === pending.card) return;
-            pending.card = card;
+            const next = version();
+            if (next.card === pending.card) return;
+            Object.assign(pending, next);
             refresh();
           },
           current: () => lost() === undefined,
@@ -2097,7 +2087,7 @@ export class PluginApprovals {
     isOnlyIfNew: boolean,
     outcome: Promise<AllowedCallOutcome> | undefined,
     fromDraft = false,
-  ): string | undefined {
+  ): Reason | undefined {
     const ofRequest = `request-message:${sessionId}:${taskId}:`;
     const sentTo = recipientKeys(message).map((key) => `${ofRequest}to:${fingerprint(key)}:`);
     // A worker cannot mint another permission by paraphrasing the draft. The marker
@@ -2135,18 +2125,16 @@ export class PluginApprovals {
         )
         .get(prefix, `${prefix.slice(0, -1)};`, Number(fromDraft)) !== null;
     let claimed: DaemonApprovalCommand[] = [];
-    let refusal: string | undefined;
+    let refusal: Reason | undefined;
     try {
       database
         .transaction(() => {
           const session = this.ledger.actionSession(sessionId);
-          if (!session) refusal = "That conversation is gone.";
+          if (!session) refusal = DOUBTS.conversationGone;
           else if (isOnlyIfNew && (ids.some(isTaken) || (!fromDraft && single.some(isTaken))))
-            refusal = "This request has already sent it, tried to, or had your no.";
+            refusal = DOUBTS.sentOrRefused;
           else if (isOnlyIfNew && sentTo.some(blocksRecipient))
-            refusal = fromDraft
-              ? "This request already tried to send them a message."
-              : "It is not certain that an earlier message to them came through.";
+            refusal = fromDraft ? DOUBTS.triedToWrite : DOUBTS.earlierUnclear;
           else {
             claimed = ids.filter((id) => !isTaken(id)).map((id) => commandOf(id, session.provider));
             for (const command of claimed) this.ledger.reserveDaemonApprovalReceipt(command);
@@ -2154,7 +2142,7 @@ export class PluginApprovals {
         })
         .immediate();
     } catch {
-      return UNRECORDED;
+      return DOUBTS.unrecorded;
     }
     if (refusal) return refusal;
     void outcome

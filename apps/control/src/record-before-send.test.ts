@@ -92,7 +92,7 @@ test.each(
     at.fails("INSERT");
     const { card, ends } = await at.ask(owner, "request");
     expect(notes).toEqual([]);
-    expect(card?.reason).toContain("needs a record of this before it is done");
+    expect(card?.reason).toContain("has to write this down before it is done");
 
     owner.approve(card!);
     await until(() => owner.socket.errors.length);
@@ -105,7 +105,7 @@ test.each(
     await ends;
     expect(notes).toEqual([done]);
 
-    expect(await at.askAgain()).toMatch(/has already been sent|has been done before/u);
+    expect(await at.askAgain()).toMatch(/has already been sent|has already been done before/u);
     expect(notes).toEqual([done]);
   },
 );
@@ -144,7 +144,7 @@ test.each(["mac", "phone"] as const)(
     work.follow([[spawn, { ...writes, owner_asked: { messages: [{ to: "Mum", text }] } }]]);
     owner.socket.send(task(mac, owner.socket.epoch, "request", "Tell Mum that noon works."));
     const card = await owner.card();
-    expect(card.reason).toContain('Sending saves this address for "Mum".');
+    expect(card.reason).toContain('this contact is remembered as "Mum".');
 
     const { database } = work.ledger;
     const kept = () =>

@@ -10,9 +10,21 @@ import { type EarlierTurn, type SentBefore, TOOL_INTENT_LIMITS } from "@overseer
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { LINE_BREAK_CHARS } from "./approval-display.ts";
+import {
+  DOUBTS,
+  missingDetail,
+  namesakes,
+  notOnePerson,
+  otherDetail,
+  otherServer,
+  reachedElsewhere,
+  type Reason,
+  renamed,
+  RISKS,
+  unknownRecipient,
+} from "./card-reasons.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { canonicalJson } from "./portable-mcp-target.ts";
-import { quotedLabel } from "./prompts/en.ts";
 
 const askedMessageSchema = z.strictObject({
   to: z
@@ -265,7 +277,7 @@ type ProposedAction = {
   nth: number;
 };
 
-/** Says why the owner has to be asked after all, for them to read, or nothing if they need not. */
+/** Says why the owner has to be asked after all, or nothing if they need not. */
 export type AskedDoubt = (
   asked: ProposedMessage | ProposedAction,
   signal: AbortSignal,
@@ -273,7 +285,7 @@ export type AskedDoubt = (
   after?: number,
   /** What went out to the same person before, or may have, for a message that was stated. */
   sentBefore?: readonly OwnerCard[],
-) => Promise<string | undefined | (() => boolean)>;
+) => Promise<Reason | undefined | (() => boolean)>;
 
 /** Checks what was stated for one job. */
 export type AskedCheck = {
@@ -292,8 +304,8 @@ export type KnownRecipients = {
 export type Match = {
   /** The statement, or the proposal that has to go to the judge. */
   asked?: ProposedMessage;
-  /** Why it is not simply that, for the owner to read. */
-  differs?: string;
+  /** Why it is not simply that. */
+  differs?: Reason;
   /** Only this is not shown: that the stated name is this person. The owner's approval settles it. */
   unproven?: Recipient;
   /** A known namesake cannot be resolved by falling back to the draft's address. */
@@ -306,8 +318,8 @@ type StatedTimes = { asked: StatedAction; times: number };
 type ActionMatch = {
   /** The statement that the call belongs to. If nothing tells which it is, each that it can be. */
   of: [StatedTimes, ...StatedTimes[]];
-  /** Why it is not simply that, for the owner to read. */
-  differs?: string;
+  /** Why it is not simply that. */
+  differs?: Reason;
   needsCheck?: true;
 };
 
@@ -328,10 +340,10 @@ const leftOpen = ({
   worker_fills.filter((name) => !isSet(args[name]));
 
 /** What the owner has to see about a stated call, whoever asked for it. */
-function riskOf({ destroys, pays, reaches_others }: StatedAction): string | undefined {
-  if (destroys) return "It can take something away for good.";
-  if (pays) return "It can cost money.";
-  if (reaches_others) return "It can reach other people.";
+function riskOf({ destroys, pays, reaches_others }: StatedAction): Reason | undefined {
+  if (destroys) return RISKS.destroys;
+  if (pays) return RISKS.pays;
+  if (reaches_others) return RISKS.reachesOthers;
 }
 
 /**
@@ -345,8 +357,8 @@ const saysMore = (one: StatedAction, other: StatedAction) => {
   );
 };
 
-/** Why the arguments of a call are not the stated ones, for the owner to read. */
-function differsFrom(stated: StatedAction, args: Record<string, unknown>): string | undefined {
+/** Why the arguments of a call are not the stated ones. */
+function differsFrom(stated: StatedAction, args: Record<string, unknown>): Reason | undefined {
   const open = leftOpen(stated);
   // An empty value can erase what is there, so it is a difference like any other.
   for (const [name, value] of Object.entries(args))
@@ -355,11 +367,11 @@ function differsFrom(stated: StatedAction, args: Record<string, unknown>): strin
       !open.includes(name) &&
       !isDeepStrictEqual(value, stated.arguments[name])
     )
-      return `${quotedLabel(name)} is not what you asked for.`;
+      return otherDetail(name);
   const missing = [...Object.keys(statedValues(stated)), ...open].find(
     (name) => !isSet(args[name]),
   );
-  if (missing) return `${quotedLabel(missing)} is missing.`;
+  if (missing) return missingDetail(missing);
 }
 
 const ISO_TIME =
@@ -528,8 +540,7 @@ export class AskedByOwner {
    * supplied by a worker is never evidence. The judge must still find the request itself. */
   #draft(message: OutgoingMessage, plugin: string): Match {
     const recipient = onlyRecipient(message);
-    if (!recipient)
-      return { differs: "It does not go to one person alone with an address that can be checked." };
+    if (!recipient) return { differs: notOnePerson(message) };
     const people =
       "kind" in message
         ? this.#chats.filter((list) => list.plugin === plugin).flatMap((list) => list.people)
@@ -538,7 +549,7 @@ export class AskedByOwner {
     if (
       "kind" in message ? !PHONE_NUMBER.test(address) : !/^[^<>@,;\s]+@[^<>@,;\s]+$/.test(address)
     )
-      return { differs: "The recipient's address cannot be checked." };
+      return { differs: DOUBTS.unusualRecipient };
     const listed = people.find(
       (person) => !person.isNameTheirs && addressKey(person.address) === addressKey(address),
     );
@@ -577,7 +588,7 @@ export class AskedByOwner {
     const { messages } = this.asked;
     if (!messages?.length) return this.#draft(message, plugin);
     const said = messages.filter(({ text }) => words(message.text) === words(text));
-    if (!said.length) return { differs: "The text is not word for word what you said." };
+    if (!said.length) return { differs: DOUBTS.otherWords };
     const tried = said.map((asked) => this.#compare(asked, message, plugin));
     const exact = tried.findIndex(({ differs }) => !differs);
     if (exact >= 0) return { asked: said[exact]! };
@@ -632,9 +643,9 @@ export class AskedByOwner {
     const differs =
       (risky && riskOf(risky)) ??
       (others.length
-        ? "It is not clear which of the things that you asked for this is."
+        ? DOUBTS.unclearWhich
         : isOneOfSeveral && !asked.server
-          ? `It was not said that ${quotedLabel(server)} should do it.`
+          ? otherServer(server)
           : differsFrom(asked, args));
     return {
       of: [first, ...others],
@@ -646,19 +657,16 @@ export class AskedByOwner {
   }
 
   #compare({ to, subject }: StatedMessage, message: OutgoingMessage, plugin: string): Match {
-    if (message.attachments.length) return { differs: "It has a file attached." };
-    if (message.hiddenCharacters)
-      return { differs: "It has characters in it that cannot be seen." };
+    if (message.attachments.length) return { differs: DOUBTS.hasFile };
+    if (message.hiddenCharacters) return { differs: DOUBTS.hasHidden };
     const recipient = onlyRecipient(message);
-    if (!recipient)
-      return { differs: "It does not go to one person alone with an address that can be checked." };
+    if (!recipient) return { differs: notOnePerson(message) };
     const { address } = recipient;
     const isTo = (other: string) => addressKey(other) === addressKey(address);
 
     let listed: Listed[];
     if ("kind" in message) {
-      if (message.replyTo || message.reactionTo)
-        return { differs: "It answers one particular message." };
+      if (message.replyTo || message.reactionTo) return { differs: DOUBTS.answersOne };
       const covering = this.#chats.filter(
         (list) => list.plugin === plugin && spelling(to).includes(list.query),
       );
@@ -672,33 +680,31 @@ export class AskedByOwner {
       const isAnswer = mails.some(isAnswerTo);
       // She states it before the mail is read, so she cannot know its subject.
       if (subject ? words(message.subject) !== words(subject) : !isAnswer)
-        return { differs: "The subject is not one that you agreed." };
-      if (message.plainText !== undefined)
-        return { differs: "Its plain version says something else." };
-      if (message.mayAlreadyBeSent) return { differs: "It may have been sent already." };
+        return { differs: DOUBTS.otherSubject };
+      if (message.plainText !== undefined) return { differs: DOUBTS.otherPlainText };
+      if (message.mayAlreadyBeSent) return { differs: DOUBTS.mayBeSent };
       // Only an answer goes to someone whom nothing but a mail names.
       listed = isAnswer ? mails.map(({ from }) => from) : [];
     }
     if (isTo(to)) return {};
-    if (PHONE_NUMBER.test(to) || to.includes("@"))
-      return { differs: "This is a different address from the one you gave." };
+    if (PHONE_NUMBER.test(to) || to.includes("@")) return { differs: DOUBTS.otherAddress };
 
     const shown = isShown(to, address, listed);
-    if (shown === "ambiguous")
-      return { differs: `More than one person matches ${quotedLabel(to)}.`, ambiguous: true };
+    if (shown === "ambiguous") return { differs: namesakes(to), ambiguous: true };
     const known = this.known.of(plugin, nameKey(to));
     const now = "kind" in message ? recipient.name : undefined;
     const before = known.find((one) => isTo(one.address));
     if (before && nameKey(before.name ?? "") === nameKey(now ?? "")) return {};
     if (!before && known.length)
       return {
-        differs: `Until now, ${quotedLabel(to)} was ${known.map((one) => one.address).join(" or ")}.`,
+        differs: reachedElsewhere(
+          to,
+          known.map(({ address: one }) => one),
+        ),
       };
     if (!before && shown) return {};
     return {
-      differs: before
-        ? `The name of ${quotedLabel(to)} has changed there.`
-        : `Nothing shows that this is ${quotedLabel(to)}.`,
+      differs: before ? renamed(to) : unknownRecipient(to),
       unproven: { ...(now && { name: now }), address },
     };
   }

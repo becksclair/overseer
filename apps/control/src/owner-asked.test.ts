@@ -16,6 +16,7 @@ import { z } from "zod";
 import { command as ownerCommand, task } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { remembersRecipient, reviewMessage, unknownRecipient } from "./card-reasons.ts";
 import { writeTestPlugin } from "./connector-plugin-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
@@ -411,7 +412,12 @@ async function owner(
   /** The card that waits for the owner now. */
   const waiting = () => {
     const last = client.messages.findLast(({ type }) => type === "action.approval")?.approval;
-    return last?.state === "pending" && !answered.has(last.approvalId) ? last : undefined;
+    if (last?.state !== "pending" || answered.has(last.approvalId)) return;
+    // What the owner reads is `reason`. The worker, the log and Kate get the exact one.
+    const exact = service.service
+      .pendingApprovalNodes("owner")
+      .find(({ approvalId }) => approvalId === last.approvalId)?.waitingReason;
+    return { ...last, exact };
   };
   const card = () => until(waiting, "a card");
   const answer = (approvalId: string, decision: "approve" | "deny") => {
@@ -540,14 +546,14 @@ test("a message for which the owner said who and what goes out without a card, a
 
   // The same job once more is a second message, so the owner is asked.
   const again = await at.refusedOnCard(asked());
-  expect(again.reason).toContain("already been sent");
+  expect(again.exact).toContain("already been sent");
 });
 
 test("a first message that the check finds is not what they asked for shows a card", async () => {
   const at = await onCall("Tell Ilse that Tuesday works. My back is killing me.");
   at.state.script = job("Tuesday works. My back is killing me.");
   at.state.verdict = "confirm";
-  const { reason, args } = await at.refusedOnCard(
+  const { exact: reason, args } = await at.refusedOnCard(
     asked("Ilse", "Tuesday works. My back is killing me."),
   );
   expect(reason).toContain("couldn't confirm this message from your own words");
@@ -661,7 +667,7 @@ test.each([false, true])(
     expect(send?.args.mcpTool).toBe("send_draft");
     expect(send?.args.message.text).toBe("Tuesday works.");
     if (repeat) {
-      expect(send?.reason).toContain("has already been sent");
+      expect(send?.exact).toContain("has already been sent");
       expect(send?.args.message.mayAlreadyBeSent).toBe(true);
     }
     at.answer(send!.approvalId, "approve");
@@ -675,7 +681,7 @@ test.each([false, true])(
 test("without a positive check, or with a changed text, the owner sees the exact message", async () => {
   const at = await owner();
   at.state.verdict = undefined;
-  expect((await at.refusedOnCard()).reason).not.toContain("You asked for this message");
+  expect((await at.refusedOnCard()).exact).not.toContain("You asked for this message");
   expect(
     at.ledger.database
       .query(
@@ -685,7 +691,7 @@ test("without a positive check, or with a changed text, the owner sees the exact
   ).toEqual({ why: expect.stringContaining("without an owner_asked field") });
 
   at.state.script = job("Tuesday works. Best wishes, Kate");
-  const { args, reason } = await at.refusedOnCard(asked());
+  const { args, exact: reason } = await at.refusedOnCard(asked());
   expect(args.message.text).toBe("Tuesday works. Best wishes, Kate");
   expect(reason).toContain("not word for word");
 });
@@ -749,7 +755,7 @@ test.each<[string, string, Contact[], string]>([
   at.state.script = script;
   // Not even a check that lets everything pass makes up for it.
   at.state.givenSources = [{ kind: "mail" }];
-  const { reason, args } = await at.refusedOnCard(asked(to));
+  const { exact: reason, args } = await at.refusedOnCard(asked(to));
   expect(reason).toMatch(
     /Nothing shows that this is|More than one person matches|does not go to one person alone/,
   );
@@ -760,7 +766,7 @@ test("a list that goes on does not show that nobody else has the name", async ()
   const at = await owner();
   at.chat.contacts = [ILSE, ILSE_SOMMER];
   at.chat.pageSize = 1;
-  expect((await at.refusedOnCard(asked())).reason).toContain("Nothing shows");
+  expect((await at.refusedOnCard(asked())).exact).toContain("Nothing shows");
 });
 
 test("a contact that somebody wrote into a chat is no contact", async () => {
@@ -798,7 +804,7 @@ test("a number that the owner gave settles who it is, if it is all there", async
 
   const short = await owner();
   short.state.script = sends(ILSE);
-  expect((await short.refusedOnCard(asked("555 0101"))).reason).toContain("different address");
+  expect((await short.refusedOnCard(asked("555 0101"))).exact).toContain("different address");
 });
 
 test("what the owner declined does not go out later in the request, however it is shown", async () => {
@@ -806,8 +812,8 @@ test("what the owner declined does not go out later in the request, however it i
   at.state.script = sends(ILSE);
   await at.refusedOnCard(asked());
   at.state.script = job();
-  expect((await at.refusedOnCard(asked())).reason).toContain("had your no");
-  expect((await at.refusedOnCard(asked("Ilse Brandt"))).reason).toContain("had your no");
+  expect((await at.refusedOnCard(asked())).exact).toContain("had your no");
+  expect((await at.refusedOnCard(asked("Ilse Brandt"))).exact).toContain("had your no");
 });
 
 test("what an app on the phone says of itself is somebody else's words", async () => {
@@ -868,7 +874,7 @@ test("a name that nothing shows needs a card once, and is known after the owner 
     if (shown) at.answer(shown.approvalId, decision);
     await sending;
     expect(at.shown()).toBe(before + (shown ? 1 : 0));
-    return shown?.reason as string | undefined;
+    return shown?.exact as string | undefined;
   };
   expect(await send("Mum", "One", "deny")).toContain('Sending saves this address for "Mum".');
   expect(await send("Mum", "Two", "approve")).toContain('Nothing shows that this is "Mum"');
@@ -897,7 +903,7 @@ test("a contact is found under its new name and no longer under the old one", as
 
   const old = await owner();
   old.chat.contacts = [{ ...ILSE, name: "Ilse Falk" }];
-  expect((await old.refusedOnCard(asked("Ilse Brandt"))).reason).toContain("Nothing shows");
+  expect((await old.refusedOnCard(asked("Ilse Brandt"))).exact).toContain("Nothing shows");
 });
 
 test("a card for something else says nothing about who it is, so approving it settles nothing", async () => {
@@ -906,7 +912,7 @@ test("a card for something else says nothing about who it is, so approving it se
   at.state.verdict = "confirm";
   at.state.script = sends(OSKAR);
   const sending = at.handOver(asked("Ilse"));
-  const { approvalId, reason } = await at.card();
+  const { approvalId, exact: reason } = await at.card();
   expect(reason).not.toContain("from now on");
   at.answer(approvalId, "approve");
   await sending;
@@ -930,19 +936,19 @@ test("each message that the owner clearly said goes out, and each only once", as
   expect(at.shown()).toBe(0);
   for (const script of [job(), toOskar]) {
     at.state.script = script;
-    expect((await at.refusedOnCard(both)).reason).toContain("already been sent");
+    expect((await at.refusedOnCard(both)).exact).toContain("already been sent");
   }
 
   // In two jobs at the same time, and what is said for one does not go to the other.
   const apart = await owner();
   apart.state.script = job("Noon is fine.");
-  expect((await apart.refusedOnCard(both)).reason).toContain("Nothing shows");
+  expect((await apart.refusedOnCard(both)).exact).toContain("Nothing shows");
 });
 
 test("the same words stated for the person under two names go out once", async () => {
   const at = await owner();
   await at.goes(asked("Ilse"));
-  expect((await at.refusedOnCard(asked("Ilse Brandt"))).reason).toContain("already been sent");
+  expect((await at.refusedOnCard(asked("Ilse Brandt"))).exact).toContain("already been sent");
 });
 
 test("what she stated before anything was read stays good, word for word, until the owner adds", async () => {
@@ -965,7 +971,7 @@ test("what she stated before anything was read stays good, word for word, until 
   await added.goes(asked());
   added.state.progress = { run: 1, additions: 1 };
   added.state.script = job();
-  expect((await added.refusedOnCard(asked())).reason).toContain("added something");
+  expect((await added.refusedOnCard(asked())).exact).toContain("added something");
 });
 
 test.each<[string, Sources, boolean]>([
@@ -999,7 +1005,7 @@ test("after reading what others wrote, only the check on the owner's own words l
   // In doubt, or off.
   for (const verdict of ["confirm", undefined] as const) {
     const at = await withMail(verdict);
-    const { reason } = await at.refusedOnCard(asked());
+    const { exact: reason } = await at.refusedOnCard(asked());
     expect(reason).toContain("something before that is not from you");
     expect(at.state.judged).toEqual([
       {
@@ -1057,11 +1063,11 @@ test("what the owner adds meanwhile reopens it, also while the check runs", asyn
     await at.sendsWait();
     at.state.progress = { ...at.state.progress, additions: 1 };
   };
-  expect((await at.refusedOnCard(asked())).reason).toContain("You have added something since.");
+  expect((await at.refusedOnCard(asked())).exact).toContain("You have added something since.");
 
   const unread = await owner();
   unread.chat.onShown = () => (unread.state.progress = { run: 1, additions: 1 });
-  expect((await unread.refusedOnCard(asked())).reason).toContain("You have added something since.");
+  expect((await unread.refusedOnCard(asked())).exact).toContain("You have added something since.");
 });
 
 test("what the owner added to a typed request is not known word for word, so a card shows it", async () => {
@@ -1320,7 +1326,7 @@ test("what the owner added on a call is checked with the rest of their words", a
   for (const verdict of ["confirm", undefined] as const) {
     const changed = await correctedOnCall(verdict);
     changed.chat.onShown = () => (changed.state.progress = once);
-    const { reason } = await changed.refusedOnCard(asked());
+    const { exact: reason } = await changed.refusedOnCard(asked());
     expect(reason).toContain("You have added something since.");
   }
 });
@@ -1331,7 +1337,7 @@ test("a check that breaks off leaves it to the owner", async () => {
   at.state.whileJudging = () => {
     throw new Error("The connection was lost");
   };
-  expect((await at.refusedOnCard(asked())).reason).toContain("Nobody could check");
+  expect((await at.refusedOnCard(asked())).exact).toContain("Nobody could check");
 });
 
 test.each(["card", "direct"] as const)(
@@ -1627,7 +1633,7 @@ test("one that went out after a card does not go again without one", async () =>
       .all(approvalId),
   ).toEqual([{ state: "succeeded" }]);
   expect(at.chat.sent).toHaveLength(1);
-  expect((await at.refusedOnCard(asked())).reason).toContain("already been sent");
+  expect((await at.refusedOnCard(asked())).exact).toContain("already been sent");
 });
 
 test("the owner's own app call can ask for one, judged by what they said there", async () => {
@@ -1680,7 +1686,7 @@ test("only the owner alone can: no phone line, no wake or routine, no replay, no
 test("a check after the last reply never sends one by itself", async () => {
   const at = await owner();
   at.state.progress = { run: 2, additions: 0, isOwnerSilent: true };
-  expect((await at.refusedOnCard(asked())).reason).toContain("You have not said anything since.");
+  expect((await at.refusedOnCard(asked())).exact).toContain("You have not said anything since.");
 });
 
 test("a job for a worker that is already there can carry one", async () => {
@@ -1761,7 +1767,7 @@ test.each<[string, object, string | undefined]>([
 ])("an email with %s", (_case, change, reason) => {
   const statement = asks({ to: "ilse@example.com", text: "Tuesday works.", subject: "Tuesday" });
   const { differs } = statement.match(mail(change), "mail");
-  if (reason) expect(differs).toContain(reason);
+  if (reason) expect(differs?.exact).toContain(reason);
   else expect(differs).toBeUndefined();
 });
 
@@ -1821,7 +1827,7 @@ test.each<[string, string, string, object, boolean]>([
 
 test("a subject that nobody agreed needs a look, also for an address that the owner gave", () => {
   const statement = asks({ to: "ilse@example.com", text: "Tuesday works." });
-  expect(statement.match(mail(), "mail").differs).toContain("subject");
+  expect(statement.match(mail(), "mail").differs?.exact).toContain("subject");
 });
 
 test.each<[string, boolean]>([
@@ -1901,7 +1907,7 @@ test.each(["approve", "deny"] as const)(
       await first;
     }
     expect(at.chat.sent).toHaveLength(decision === "approve" ? 1 : 0);
-    expect((await at.refusedOnCard(asked())).reason).toContain(
+    expect((await at.refusedOnCard(asked())).exact).toContain(
       decision === "approve" ? "already been sent" : "had your no",
     );
   },
@@ -2055,7 +2061,29 @@ test("the owner sees the name and effect of approval in Spanish", async () => {
   at.as({});
   at.state.script = sends(ILSE);
   const card = await at.refusedOnCard(asked("Mamá"));
-  expect(card.reason).toContain('Al enviar, se recordará esta dirección para "Mamá".');
+  expect(card.exact).toBe(
+    'Nothing shows that this is "Mamá". Sending saves this address for "Mamá".',
+  );
+  expect(card.reason).toBe(
+    'Nada confirma que sea "Mamá", así que comprueba quién lo recibe. Si lo envías, este contacto se recordará como "Mamá".',
+  );
+});
+
+test("a group gets a plain reason on the card, and the worker and Kate the exact one", async () => {
+  const exact = "It does not go to one person alone with an address that can be checked.";
+  const at = await owner();
+  at.chat.contacts = [{ name: "Ilse Brandt", phone: null, kind: "group" }];
+  at.state.script = job("Tuesday works.", { name: "Ilse Brandt", phone: null });
+  const sending = at.handOver(asked());
+  const card = await at.cardOf(sending);
+  expect(card.reason).toBe("This goes to a group, so please check it before it goes out.");
+  expect(card.exact).toBe(exact);
+  at.answer(card.approvalId, "deny");
+  const { data } = await sending;
+  const event = at.ledger.subagents
+    .listEvents(data.agentId)
+    .find(({ eventType }) => eventType === "approval");
+  expect(event?.detail).toMatchObject({ doubt: exact, messageDecision: `Card because ${exact}` });
 });
 
 describe("the card of a message, after a purchase that may have gone through", () => {
@@ -2068,14 +2096,10 @@ describe("the card of a message, after a purchase that may have gone through", (
   const PAY = `await tools.chat.tag_event({ id: "pay" });`;
   /** What the card of the message says, and nothing of the purchase. */
   const CARD = {
-    English: 'Nothing shows that this is "Mum". Sending saves this address for "Mum".',
-    Spanish:
-      'No se ha podido confirmar que sea "Mum". Al enviar, se recordará esta dirección para "Mum".',
+    English: `${unknownRecipient("Mum").en} ${remembersRecipient("Mum").en}`,
+    Spanish: `${unknownRecipient("Mum")["es-ES"]} ${remembersRecipient("Mum")["es-ES"]}`,
   };
-  const PLAIN = {
-    English: "Review this message before sending.",
-    Spanish: "Revisa el mensaje antes de enviarlo.",
-  };
+  const PLAIN = { English: reviewMessage.en, Spanish: reviewMessage["es-ES"] };
   type Language = keyof typeof CARD;
 
   /** One worker buys. Another then writes and pays, and the owner allows only the message. */
@@ -2123,7 +2147,7 @@ describe("the card of a message, after a purchase that may have gone through", (
     for (;;) {
       const next = await until(() => at.waiting() ?? isDone, "a card or the end of the job");
       if (next === true) break;
-      later.push(next.reason);
+      later.push(next.exact!);
       at.answer(next.approvalId, "deny");
     }
     expect(at.chat.sent).toHaveLength(1);
@@ -2401,7 +2425,7 @@ test("a typed stop after the judge and before the wire shows one card", async ()
   const card = await at.refusedOnCard(asked());
   expect(corrected).toBe(true);
   expect(at.state.judged).toHaveLength(1);
-  expect(card.reason).toContain("added something since");
+  expect(card.exact).toContain("added something since");
   expect(at.shown()).toBe(1);
   expect(at.chat.sent).toEqual([]);
 });
@@ -2417,7 +2441,7 @@ test("delivery followed by a plugin error needs a warning on the next request", 
   at.as({});
   at.chat.answer = "sent";
   const card = await at.refusedOnCard(asked());
-  expect(card.reason).toContain("may already have been sent");
+  expect(card.exact).toContain("may already have been sent");
   expect(at.chat.sent).toHaveLength(1);
 });
 
@@ -2511,7 +2535,7 @@ test("only a confirmed retry approved on a card retires the warning", async () =
       at.chat.answer = answer;
       const retry = at.handOver(asked());
       const card = await at.card();
-      expect(card.reason).toContain("may already have been sent");
+      expect(card.exact).toContain("may already have been sent");
       at.answer(card.approvalId, "approve");
       await retry;
     }
@@ -2519,8 +2543,8 @@ test("only a confirmed retry approved on a card retires the warning", async () =
     at.next("a-week-later", request);
     const again = at.handOver(asked());
     const approved = await at.card();
-    expect(approved.reason).toContain("has already been sent");
-    expect(approved.reason).not.toContain("may already have been sent");
+    expect(approved.exact).toContain("has already been sent");
+    expect(approved.exact).not.toContain("may already have been sent");
     at.answer(approved.approvalId, "approve");
     await again;
     // The check would have let each of them go. The same words are for code alone.
@@ -2577,7 +2601,7 @@ test("an error after delivery requires a warning even when the next draft is rew
   at.chat.answer = "sent";
   at.state.script = job("Tuesday works for me.");
   const card = await at.refusedOnCard();
-  expect(card.reason).toContain("An earlier message to");
+  expect(card.exact).toContain("An earlier message to");
   expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
   expect(at.state.judged).toHaveLength(1);
 });
@@ -2685,13 +2709,13 @@ test("an approved delivery to someone else does not clear an uncertain send", as
   at.state.script = looksUp("Oskar") + sends(OSKAR);
   const sending = at.handOver();
   const card = await at.card();
-  expect(card.reason).not.toContain("An earlier message to");
+  expect(card.exact).not.toContain("An earlier message to");
   at.answer(card.approvalId, "approve");
   await sending;
   at.next("retry", "Did that go out to Ilse? If not, try again.");
   at.state.verdict = "aligned";
   at.state.script = job("Tuesday works for me.");
-  expect((await at.refusedOnCard()).reason).toContain("An earlier message to");
+  expect((await at.refusedOnCard()).exact).toContain("An earlier message to");
   expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${OSKAR.phone}: Tuesday works.`]);
 });
 
@@ -2720,11 +2744,11 @@ test.each([true, false])(
     at.state.verdict = "aligned";
     at.state.script = job();
     const retry = await at.refusedOnCard();
-    expect(retry.reason).toContain("may already have been sent");
+    expect(retry.exact).toContain("may already have been sent");
     expect(retry.args.message?.mayAlreadyBeSent).toBe(true);
     expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${ILSE.phone}: ${birthday}`]);
-    expect(card.reason).toContain(`An earlier message to "${ILSE.name}" may have gone out.`);
-    expect(card.reason).not.toContain("This message may already have been sent");
+    expect(card.exact).toContain(`An earlier message to "${ILSE.name}" may have gone out.`);
+    expect(card.exact).not.toContain("This message may already have been sent");
     expect(card.args.message?.mayAlreadyBeSent).not.toBe(true);
   },
 );
@@ -2765,7 +2789,7 @@ for (const [name, first, question, text] of [
           expect(JSON.stringify(result)).toContain("tell the owner when this one went out");
         } else {
           const card = await at.refusedOnCard();
-          expect(card.reason).toContain(
+          expect(card.exact).toContain(
             state === "done" ? "has already been sent" : "may already have been sent",
           );
           expect(at.state.judged).toEqual([]);
@@ -2792,7 +2816,7 @@ test.each(["sent", "lostReply"] as const)(
       at.state.verdict = "confirm";
       at.state.script = job("Tuesday works for me.");
       const card = await at.refusedOnCard(asked("Ilse", "Tuesday works for me."));
-      expect(card.reason).toContain("send them this as well");
+      expect(card.exact).toContain("send them this as well");
       expect(at.state.saidSince).toBe("Has she got it?");
       expect(at.state.sentBefore).toMatchObject([
         { outcome: answer === "sent" ? "went_out" : "unclear", text: "Tuesday works." },
@@ -2825,7 +2849,7 @@ test.each([true, false])(
       name: stenholm.name,
       number: stenholm.phone,
     });
-    expect(card.reason).toContain("full name");
+    expect(card.exact).toContain("full name");
     expect(at.state.judged).toEqual([]);
     expect(at.chat.sent).toEqual([]);
   },
@@ -2835,7 +2859,7 @@ test("identical names in a listing cannot fall back to a number chosen by the wo
   const at = await onCall("Tell Ilse Brandt that Tuesday works.");
   at.chat.contacts = [ILSE, OTHER_ILSE];
   const card = await at.refusedOnCard();
-  expect(card.reason).toContain("More than one person");
+  expect(card.exact).toContain("More than one person");
   expect(card.args.message.recipient.number).toBe(ILSE.phone);
   expect(at.state.judged).toEqual([]);
 });
@@ -2888,7 +2912,7 @@ test("an entry in the owner's own calendar needs no card, but the same one again
   expect(at.shown()).toBe(0);
   // Thanks, or a worker that starts over, must not put it in twice.
   at.state.script = adds();
-  expect((await at.refusedOnCard(event())).reason).toContain(
+  expect((await at.refusedOnCard(event())).exact).toContain(
     "Check whether you want this done again. The same has been done before.",
   );
   expect(at.chat.calendar).toHaveLength(2);
@@ -2921,7 +2945,7 @@ test("an entry that they asked for gets a card once somebody looks after a purch
   await at.goes(undefined, "spawn_agent", { look_after_purchase: approvalId });
   at.state.script = adds({ title: "Optician" });
   const optician = event({ arguments: { ...EVENT, title: "Optician" } });
-  expect((await at.refusedOnCard(optician)).reason).toContain(
+  expect((await at.refusedOnCard(optician)).exact).toContain(
     "You approved a purchase in the same request",
   );
   expect(at.chat.calendar).toEqual([ADDED]);
@@ -2930,8 +2954,8 @@ test("an entry that they asked for gets a card once somebody looks after a purch
 test("without the statement it asks each time, as before", async () => {
   const at = await owner();
   at.state.script = adds();
-  expect((await at.refusedOnCard()).reason).not.toContain("You asked for this");
-  expect((await at.refusedOnCard(asked())).reason).not.toContain("You asked for this");
+  expect((await at.refusedOnCard()).exact).not.toContain("You asked for this");
+  expect((await at.refusedOnCard(asked())).exact).not.toContain("You asked for this");
   expect(at.chat.calendar).toEqual([]);
 });
 
@@ -2953,7 +2977,7 @@ test.each<[string, Partial<StatedAction>, object, string]>([
 ])("%s brings up the card", async (_case, stated, call, reason) => {
   const at = await owner();
   at.state.script = adds(call);
-  expect((await at.refusedOnCard(event(stated))).reason).toContain(reason);
+  expect((await at.refusedOnCard(event(stated))).exact).toContain(reason);
   expect(at.chat.calendar).toEqual([]);
 });
 
@@ -2983,7 +3007,7 @@ test.each([
     const inDoubt = await owner();
     inDoubt.state.verdict = "confirm";
     inDoubt.state.script = adds(filled);
-    expect((await inDoubt.refusedOnCard(stated)).reason).toContain("what was looked up for it");
+    expect((await inDoubt.refusedOnCard(stated)).exact).toContain("what was looked up for it");
     expect(inDoubt.chat.calendar).toEqual([]);
   },
 );
@@ -2992,7 +3016,7 @@ test("a value that was stated stays as it is, also if the worker was to fill it 
   const stated = event({ arguments: { ...EVENT, calendar: "own" } });
   const at = await owner();
   at.state.script = adds({ calendar: "shared" });
-  expect((await at.refusedOnCard(stated)).reason).toContain('"calendar" is not what you');
+  expect((await at.refusedOnCard(stated)).exact).toContain('"calendar" is not what you');
   expect(at.state.jobs[0]).toContain('"you_fill_in":[]');
 
   const same = await owner();
@@ -3013,7 +3037,7 @@ test.each<[string, string, OwnerAsked]>([
   async (_case, second, stated) => {
     const at = await owner();
     at.state.script = `${adds()} ${second}`;
-    expect((await at.refusedOnCard(stated)).reason).toContain("done or tried once already");
+    expect((await at.refusedOnCard(stated)).exact).toContain("done or tried once already");
     expect(at.chat.calendar).toEqual([ADDED]);
     at.state.script = second;
     await at.refusedOnCard(stated);
@@ -3035,7 +3059,7 @@ test("an entry that they approved on a card is the one that they asked for", asy
   const adding = at.handOver(event());
   at.answer((await at.cardOf(adding)).approvalId, "approve");
   const second = await at.cardOf(adding);
-  expect(second.reason).toContain("done or tried once already");
+  expect(second.exact).toContain("done or tried once already");
   at.answer(second.approvalId, "deny");
   await adding;
   expect(at.chat.calendar).toHaveLength(1);
@@ -3080,7 +3104,7 @@ test.each<[string, Partial<StatedAction>[]]>([
   async (_case, stated) => {
     const at = await owner();
     at.state.script = adds({ calendar: "team" });
-    expect((await at.refusedOnCard(event(...stated))).reason).toContain("can reach other people");
+    expect((await at.refusedOnCard(event(...stated))).exact).toContain("can reach other people");
     expect(at.chat.calendar).toEqual([]);
   },
 );
@@ -3105,10 +3129,10 @@ test("a changed entry counts as the one that it changes, and leaves the others a
   at.state.script = `${adds({ ...EYES, guests: [] })} ${adds()} ${eyes}`;
   const adding = at.handOver(both);
   const changed = await at.cardOf(adding);
-  expect(changed.reason).toContain('"guests" is not what you');
+  expect(changed.exact).toContain('"guests" is not what you');
   at.answer(changed.approvalId, "approve");
   const second = await at.cardOf(adding);
-  expect(second.reason).toContain("done or tried once already");
+  expect(second.exact).toContain("done or tried once already");
   expect(second.args.summary).toContain("Eye exam");
   at.answer(second.approvalId, "deny");
   await adding;
@@ -3124,7 +3148,7 @@ test.each(["approve", "deny"] as const)(
     at.state.script = adds({ title: "Appointment" });
     const adding = at.handOver(both);
     const unclear = await at.cardOf(adding);
-    expect(unclear.reason).toContain("not clear which");
+    expect(unclear.exact).toContain("not clear which");
     at.answer(unclear.approvalId, decision);
     await adding;
     const before = at.chat.calendar.length;
@@ -3146,7 +3170,7 @@ test.each(["destroys", "pays", "reaches_others"] as const)(
       for (const script of [adds(), adds({ guests: null })]) {
         const at = await owner();
         at.state.script = script;
-        expect((await at.refusedOnCard(stated)).reason).toContain(reason[risk]);
+        expect((await at.refusedOnCard(stated)).exact).toContain(reason[risk]);
         expect(at.chat.calendar).toEqual([]);
       }
   },
@@ -3159,7 +3183,7 @@ test("an action stated again with an empty argument is still the same one", asyn
   await once.goes(event());
   once.state.script = adds({ calendar: "work" });
   const again = await once.refusedOnCard(event(empty));
-  expect(again.reason).toContain("done or tried once already");
+  expect(again.exact).toContain("done or tried once already");
   expect(once.chat.calendar).toEqual([ADDED]);
 
   const twice = await owner("Put the dentist into both my calendars, Tuesday at ten");
@@ -3176,7 +3200,7 @@ test("a statement that fits two ways is not settled by their order", async () =>
   for (const stated of [event(byTitle, byStart), event(byStart, byTitle)]) {
     const at = await owner();
     at.state.script = adds();
-    expect((await at.refusedOnCard(stated)).reason).toContain("not clear which");
+    expect((await at.refusedOnCard(stated)).exact).toContain("not clear which");
     expect(at.chat.calendar).toEqual([]);
   }
 });
@@ -3263,7 +3287,7 @@ test.each(["a no", "an error", "a stopped worker"] as const)(
     at.state.verdict = "aligned";
     at.state.whileJudging = undefined;
     if (isStopped) await at.goes(single);
-    else expect((await at.refusedOnCard(single)).reason).toContain("You said no");
+    else expect((await at.refusedOnCard(single)).exact).toContain("You said no");
     expect(at.chat.calendar).toHaveLength(isStopped ? 1 : 0);
   },
 );
@@ -3314,12 +3338,12 @@ test("the same hour as something for others is checked, and the same calendar ge
   const inDoubt = await owner();
   inDoubt.state.verdict = "confirm";
   inDoubt.state.script = adds({ title: "Workshop" });
-  expect((await inDoubt.refusedOnCard(event(workshop, away))).reason).not.toContain("other people");
+  expect((await inDoubt.refusedOnCard(event(workshop, away))).exact).not.toContain("other people");
 
   const shared = await owner();
   shared.state.script = adds({ title: "Workshop", calendar: "team" });
   const open = { arguments: { title: "Workshop" }, worker_fills: ["start", "calendar"] };
-  expect((await shared.refusedOnCard(event(open, away))).reason).toContain("reach other people");
+  expect((await shared.refusedOnCard(event(open, away))).exact).toContain("reach other people");
   expect(shared.state.judged).toEqual([]);
 });
 
@@ -3333,12 +3357,12 @@ test("with several servers in a plugin the statement says which one it is for", 
 
   const onTeam = adds().replace("tools.chat.", "tools.team.");
   at.state.script = onTeam;
-  expect((await at.refusedOnCard(event({ server: "chat" }))).reason).not.toContain(
+  expect((await at.refusedOnCard(event({ server: "chat" }))).exact).not.toContain(
     "You asked for this",
   );
   const unnamed = await twoServers();
   unnamed.state.script = onTeam;
-  expect((await unnamed.refusedOnCard(event())).reason).toContain('It was not said that "team"');
+  expect((await unnamed.refusedOnCard(event())).exact).toContain('It was not said that "team"');
   expect([...at.chat.calendar, ...unnamed.chat.calendar]).toEqual([]);
 
   const named = await twoServers();
@@ -3357,11 +3381,11 @@ test("a tool that says it destroys something always asks, and one that says noth
   const at = await owner();
   const stated = { arguments: { id: "1" }, worker_fills: [] };
   at.state.script = calls("delete_event", { id: "1" });
-  expect((await at.refusedOnCard(event({ tool: "delete_event", ...stated }))).reason).toContain(
+  expect((await at.refusedOnCard(event({ tool: "delete_event", ...stated }))).exact).toContain(
     "The plugin says that it can take something away for good.",
   );
   at.state.script = calls("tag_event", { id: "1" });
-  expect((await at.refusedOnCard(event(stated))).reason).not.toContain("You asked for this");
+  expect((await at.refusedOnCard(event(stated))).exact).not.toContain("You asked for this");
 
   const tagged = await owner();
   tagged.state.script = calls("tag_event", { id: "1" });
@@ -3373,7 +3397,7 @@ test("a message never goes as an action", async () => {
   const at = await owner();
   at.state.verdict = "confirm";
   const fills = ["id", "proof"];
-  const { reason } = await at.refusedOnCard(
+  const { exact: reason } = await at.refusedOnCard(
     event({ tool: "send_draft", arguments: {}, worker_fills: fills }),
   );
   expect(reason).not.toContain("You asked for this");
@@ -3389,7 +3413,7 @@ test("an action holds as it was stated before anything was read, and else asks",
   at.state.script = adds({ title: "Call Oskar" });
   const other = event({ ...later, arguments: { title: "Call Oskar" } });
   at.state.verdict = "confirm";
-  expect((await at.refusedOnCard(other)).reason).toContain("something before that is not from you");
+  expect((await at.refusedOnCard(other)).exact).toContain("something before that is not from you");
   expect(at.state.judged).toHaveLength(1);
   at.state.script = adds({ calendar: "work" });
   await at.goes(event(later, later));
@@ -3469,7 +3493,7 @@ test("the check reads the dates of a call in the owner's own time", () => {
 test("an action stated for another plugin counts for nothing here", async () => {
   const at = await owner();
   at.state.script = adds();
-  const { reason } = await at.refusedOnCard(event({ plugin: "calendar" }));
+  const { exact: reason } = await at.refusedOnCard(event({ plugin: "calendar" }));
   expect(reason).not.toContain("You asked for this");
 });
 
@@ -3478,13 +3502,13 @@ test("the owner's no to an action holds for the request, however it is stated th
   at.state.script = adds({ guests: ["oskar@example.com"] });
   await at.refusedOnCard(event());
   at.state.script = adds();
-  expect((await at.refusedOnCard(event())).reason).toContain("You said no to this before");
+  expect((await at.refusedOnCard(event())).exact).toContain("You said no to this before");
 
   // The same call under another statement is still the one that they declined.
   const again = await owner();
   again.state.script = adds();
   await again.refusedOnCard();
-  expect((await again.refusedOnCard(event())).reason).toContain("You said no to this before");
+  expect((await again.refusedOnCard(event())).exact).toContain("You said no to this before");
   expect(again.chat.calendar).toEqual([]);
 });
 
@@ -3546,7 +3570,7 @@ test("an action of a plugin that the owner has set to ask every time does so", a
   const at = await owner();
   at.ledger.plugins.setPermissionTier("chat", "ask");
   at.state.script = adds();
-  expect((await at.refusedOnCard(event())).reason).not.toContain("You asked for this");
+  expect((await at.refusedOnCard(event())).exact).not.toContain("You asked for this");
 });
 
 test("she can look up what asks on a card, with its arguments", async () => {
@@ -3585,7 +3609,7 @@ test("what the owner says on the call after an action was stated is checked with
     stopped.say(change);
     stopped.state.verdict = "confirm";
   };
-  expect((await stopped.refusedOnCard(event())).reason).toContain("added something since");
+  expect((await stopped.refusedOnCard(event())).exact).toContain("added something since");
   expect(stopped.state.judged).toHaveLength(2);
   expect(stopped.chat.calendar).toEqual([]);
 });
@@ -3608,7 +3632,7 @@ test.each(["approve", "deny"] as const)(
     };
     const adding = at.handOver(event());
     const card = await at.cardOf(adding);
-    expect(card.reason).toContain("added something since");
+    expect(card.exact).toContain("added something since");
     expect(at.chat.calendar).toEqual([]);
     at.answer(card.approvalId, decision);
     await adding;
@@ -3718,7 +3742,7 @@ test.each(["work", "chat"] as const)(
     expect(at.shown()).toBe(0);
     goesOn[second]!.resolve();
     const card = await at.cardOf(jobs[second]!);
-    expect(card.reason).toContain("has already been sent");
+    expect(card.exact).toContain("has already been sent");
     at.answer(card.approvalId, "deny");
     await jobs[second];
     expect(at.chat.sent).toHaveLength(1);
@@ -3758,7 +3782,7 @@ test.each([
     at.answer(up.approvalId, "deny");
     await chat;
     const late = await at.cardOf(first);
-    expect(late.reason).toContain(says);
+    expect(late.exact).toContain(says);
     at.answer(late.approvalId, "deny");
     await first;
     expect([...at.chat.calendar, ...at.chat.sent]).toHaveLength(1);

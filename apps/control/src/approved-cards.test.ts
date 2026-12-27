@@ -659,6 +659,8 @@ describe("a card for what the owner approved before", () => {
     const both = pocket.seen.at(-1)!;
     expect(both.reason).toContain(DONE);
     expect(both.reason).toContain('An earlier message to "Nora"');
+    // What the worker and Kate would get of it by now says the same.
+    expect(approvals.exactReason(both)).toMatch(/has been done\. An earlier message to "Nora"/u);
     const warning = size(both) - size(earlier);
     const longest = TEXT.length + MAX_CARD_BYTES - size(both);
     expect(size(await send(never, "x".repeat(longest)))).toBe(MAX_CARD_BYTES - warning);

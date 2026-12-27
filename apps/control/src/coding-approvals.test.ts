@@ -3,6 +3,7 @@ import { until } from "@overseer/test-support";
 import type { CodingApproval } from "@overseer/protocol";
 import type { ToolIntentJudge } from "@overseer/provider-openai";
 import { type CodingWorkerBinding, T3McpError } from "@overseer/t3-operator";
+import { ownerSilent, readOutside } from "./card-reasons.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
 import type { RequestProgress } from "./request-progress.ts";
@@ -163,6 +164,8 @@ async function fixture(
       active = undefined;
     },
     card: async () => (await next((f) => f.type === "action.approval" && !!f.approval)).approval!,
+    /** Why the open card waits, as Kate gets it. */
+    exactReason: () => service.pendingApprovalNodes(sessionId)[0]?.waitingReason,
     async decide(
       approvalId: string,
       commandId = "approve",
@@ -258,7 +261,8 @@ test("classifies only eligible calls and releases only the owner's exact task", 
     { ...tainted, toolCallId: "repeat" },
   );
   const result = await f.card();
-  expect(result).toMatchObject({ tool: "delegate_coding" });
+  expect(result).toMatchObject({ tool: "delegate_coding", reason: readOutside.en });
+  expect(f.exactReason()).toBe(readOutside.exact);
   await f.decide(result.approvalId, "repeat", "deny");
   expect(await second).toMatchObject({ kind: "denied" });
   expect(f.effects).toEqual(["launch", instruction]);
@@ -406,7 +410,9 @@ test.each([
   using clock = spyOn(Date, "now");
   const job = f.tools.invoke("delegate_coding", { task: instruction }, { toolCallId: "job" });
   if (outcome !== "not asked") {
-    const { approvalId, expiresAt } = await f.card();
+    const { approvalId, expiresAt, reason } = await f.card();
+    expect(reason).toBe(ownerSilent.en);
+    expect(f.exactReason()).toBe(ownerSilent.exact);
     if (outcome === "declined") await f.decide(approvalId, "job", "deny");
     else clock.mockReturnValue(expiresAt);
   }
