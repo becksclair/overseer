@@ -9,20 +9,39 @@ import {
 import { z } from "zod";
 import { inOneTransaction } from "./leg-reads.ts";
 
-export class StandingInstructionStore {
-  /**
-   * When the owner changed a rule in Settings, for whoever reads what they said before. Not what it
-   * said, and only since the daemon started.
-   */
-  readonly byHand: { at: string; action: StandingInstructionChange["action"]; id: string }[] = [];
+/** A change that the owner made to a rule in Settings. Not what the rule said. */
+export type ChangeByHand = {
+  sequence: number;
+  at: string;
+  action: StandingInstructionChange["action"];
+  id: string;
+};
 
+/** Every change that the owner made in Settings, for whoever reads what they said before. */
+export const changesByHand = (db: Database): ChangeByHand[] =>
+  db
+    .query<ChangeByHand, []>(
+      "SELECT sequence, at, action, rule_id AS id FROM standing_instruction_changes ORDER BY sequence",
+    )
+    .all();
+
+export class StandingInstructionStore {
   constructor(private readonly db: Database) {}
 
   static migrate(db: Database) {
     db.exec(`CREATE TABLE IF NOT EXISTS standing_instructions (
       id TEXT PRIMARY KEY, text TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL,
       created_by TEXT NOT NULL, updated_at TEXT NOT NULL
+    ) STRICT;
+    -- Those by the owner in Settings, where no conversation has them. Never what a rule said.
+    CREATE TABLE IF NOT EXISTS standing_instruction_changes (
+      sequence INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL,
+      action TEXT NOT NULL CHECK (action IN ('add', 'update', 'delete')), rule_id TEXT NOT NULL
     ) STRICT`);
+  }
+
+  get byHand(): ChangeByHand[] {
+    return changesByHand(this.db);
   }
 
   list(): StandingInstruction[] {
@@ -87,7 +106,10 @@ export class StandingInstructionStore {
         case "delete":
           this.db.query("DELETE FROM standing_instructions WHERE id = ?").run(id);
       }
-      if (author === "owner") this.byHand.push({ at: now, action: change.action, id });
+      if (author === "owner")
+        this.db
+          .query("INSERT INTO standing_instruction_changes (at, action, rule_id) VALUES (?, ?, ?)")
+          .run(now, change.action, id);
       return { instructions: this.list() };
     });
   }
