@@ -186,7 +186,8 @@ What it does not catch, and leaves to the model:
 - A second click of the same job before its turn ends, or of another job meanwhile.
 - A result that is filed as settled although it is not. Once a turn with a possible click has ended with
   one, later turns of that job do not open the question again.
-- An approval that she kept to herself while a worker clicked, and clicks on the screen with Computer Use.
+- An approval that she kept to herself while a worker clicked, and a click of her own, on the screen with
+  Computer Use or from a script. She has no plugin tools, so only a worker clicks with a plugin.
 - A second click with another plugin, or in a later request.
 - Another purchase by a job that the owner let go on with that plugin.
 - A payment by opening an address, or with a tool that wrongly says that it is harmless.

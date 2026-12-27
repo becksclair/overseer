@@ -582,6 +582,52 @@ describe("a second click while the request still runs, before any look", () => {
     for (const page of seen) expect(page).toContain("No orders");
     expect(at.shop.orders).toBe(1);
   });
+
+  /** So the end of her own turn has nothing to tell of a click: only a worker's can. */
+  test.each([
+    ["work", false],
+    ["chat", true],
+  ])("she cannot make the click herself in the %s lane, with full access too", async (_, isOn) => {
+    const shop = openShop();
+    const work = await startTypedWork({}, { isOn });
+    work.ledger.plugins.setPermissionTier("messenger", "full_access");
+    work.helpWith((binding, _given, signal) => handsOf(binding, shop.url, signal).click());
+    const desk = await work.owner("mac", undefined, CARDS);
+    const order = { target: `${shop.url}/order` };
+    const names = ["submit", "messenger__submit", "messenger.submit"];
+    let before = -1;
+    const said = desk.say(
+      "buy",
+      "Order notebooks",
+      [],
+      [
+        [
+          PURCHASE_CARD_TOOL,
+          {
+            shop: "Paper & Twine",
+            items: [{ name: "Blue notebook, A5", quantity: 2 }],
+            total: 23.4,
+            currency: "EUR",
+          },
+        ],
+        ...names.map((name): Call => [name, order]),
+        ["codemode", { code: `return await tools.messenger.submit(${JSON.stringify(order)});` }],
+        () => {
+          before = shop.orders;
+          return spawn("Click");
+        },
+        "answers",
+      ],
+    );
+    desk.approve(await desk.card());
+    const asked = await said;
+    for (const { tools } of asked)
+      for (const name of [...names, "codemode"]) expect(tools).not.toContain(name);
+    expect(asked.at(-1)!.text.split("There is no such tool here")).toHaveLength(names.length + 2);
+    expect(before).toBe(0);
+    // The same click by a worker reaches the shop.
+    expect(shop.orders).toBe(1);
+  });
 });
 
 describe("a later look", () => {
