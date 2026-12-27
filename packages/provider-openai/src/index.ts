@@ -12055,7 +12055,10 @@ export class OpenAiLiveGateway {
       deliver("commentary", prompts.acknowledged[output.status]);
       this.followNews(call, prompts.acknowledged[output.status]);
     } else if (output.status === "partial") {
-      deliverResult(outputPrompts.partial(spoken(summary)));
+      const added = Array.isArray(output.added)
+        ? output.added.flatMap((words) => requestsIn(spoken(words), REQUEST_CHARS))
+        : [];
+      deliverResult(outputPrompts.partial(spoken(summary), added));
       if (summary) told(summary);
     } else if (output.status === "answered") deliver("conclude", prompts.acknowledged.answered);
     else if (output.status === "answer_refused") {

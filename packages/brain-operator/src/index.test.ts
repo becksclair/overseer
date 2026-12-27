@@ -1632,6 +1632,10 @@ describe("brain operator", () => {
     fixture.resume();
     const run = await untilTerminal(events);
     expect(texts(run)).toEqual(["Echo: first", "Echo: actually, second"]);
+    // Each answer says how far it had read.
+    expect(
+      run.flatMap((event) => (event.kind === "assistant-text" ? event.lastPromptId : [])),
+    ).toEqual(["c1", "c2"]);
     expect(run.at(-1)?.kind).toBe("completed");
     expect(fixture.requests.map((r) => r.lastUserText)).toEqual(["first", "actually, second"]);
   });

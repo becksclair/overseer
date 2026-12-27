@@ -478,7 +478,10 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     stopped,
     unavailable:
       "Dile brevemente que no has podido empezarlo ahora mismo. Pregúntale si quiere que guardes la petición y lo intentes cuando puedas. Espera un sí claro.",
-    partial: (summary) => `Ya está parte del resultado y el resto se sigue trabajando: ${summary}`,
+    partial: (summary, added) =>
+      added.length > 0
+        ? `Ya hay una respuesta: ${summary}\nLo que ha dicho después sigue en manos del trabajo: ${each(added)}.`
+        : `Ya está parte del resultado y el resto se sigue trabajando: ${summary}`,
     answerRefused:
       "Su respuesta no ha llegado. Díselo en pocas palabras y vuelve a hacerle la pregunta.",
     answerUnclear:

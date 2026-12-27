@@ -4011,6 +4011,53 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test.each([
+    ["the request alone", 0, 0],
+    ["the first addition", 1, 1],
+    ["everything", 2, 2],
+    ["something nobody knows", undefined, 2],
+  ] as const)("a part that answers %s names what was added since", async (_, read, answered) => {
+    const operator = new FakeOperator();
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
+      partialReplyDelayMs: 0,
+    });
+    try {
+      const add = (instruction: string) =>
+        runtime.handleOpenAiFunctionCall({
+          ...voiceCall,
+          providerCallId: instruction,
+          name: "steer_operator",
+          instruction,
+        });
+      const isPart = ({ output }: (typeof openAiRealtime.outputs)[number]) =>
+        (output as { status: string }).status === "partial";
+      await add("Also count\nthe tests");
+      // One that the work never took is not something it has yet to answer.
+      const dispatch = operator.dispatch.bind(operator);
+      operator.dispatch = async ({ commandId }) => ({ kind: "rejected", commandId, reason: "no" });
+      await add("Also paint it blue");
+      operator.dispatch = dispatch;
+      await add("And name the branch");
+      const prompts = operator.actions.map(({ commandId }) => commandId);
+      expect(prompts).toHaveLength(3);
+
+      operatorReply(operator, "part", "Four files.", read === undefined ? "gone" : prompts[read]);
+      await until(() => openAiRealtime.outputs.some(isPart));
+      const { output, request } = openAiRealtime.outputs.find(isPart)!;
+      const additions = ["Also count the tests", "And name the branch"];
+      const added = additions.slice(answered);
+      expect(output).toEqual({
+        status: "partial",
+        summary: "Four files.",
+        ...(added.length > 0 && { added }),
+      });
+      // It is an answer to the others only.
+      expect(request?.split("\n").slice(1)).toEqual(additions.slice(0, answered));
+    } finally {
+      await close();
+    }
+  });
+
   test("Brain speaks each part once while the original tables and code stay in chat", async () => {
     const operator = new FakeOperator();
     operator.target.projectId = BRAIN_PROJECT_ID;

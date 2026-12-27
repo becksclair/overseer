@@ -137,7 +137,11 @@ export type FunctionOutputPrompts = {
   /** The job in the owner's words, if the call may say it. */
   readonly stopped: (what: string) => string;
   readonly unavailable: string;
-  readonly partial: (summary: string) => string;
+  /**
+   * `added` is what the owner has said since, which it does not answer. It can be a mere goodbye, so
+   * it is not called unanswered. The voice has to know that it was passed on, or does that again.
+   */
+  readonly partial: (summary: string, added: readonly string[]) => string;
   readonly answerRefused: string;
   readonly answerUnclear: string;
   readonly retrying: string;
@@ -836,8 +840,10 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     stopped,
     unavailable:
       "Tell her briefly that you couldn't start this right now. Ask if she'd like you to hold the request and try when you can. Wait for a clear yes.",
-    partial: (summary) =>
-      `Part of the result is in, and the rest is still being worked on: ${summary}`,
+    partial: (summary, added) =>
+      added.length > 0
+        ? `An answer is in: ${summary}\nWhat she has said since is still with the work: ${each(added)}.`
+        : `Part of the result is in, and the rest is still being worked on: ${summary}`,
     answerRefused:
       "Her answer did not get through. Tell her so in a few words and ask the question again.",
     answerUnclear:

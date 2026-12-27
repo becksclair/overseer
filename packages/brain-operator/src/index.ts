@@ -3113,6 +3113,7 @@ class BrainOperator implements OperatorContract {
           text,
           finalized: true,
           sources,
+          ...(this.#lastPromptId !== undefined && { lastPromptId: this.#lastPromptId }),
         });
         return;
       }
