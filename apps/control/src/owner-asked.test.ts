@@ -276,6 +276,7 @@ async function owner(
     judged: [] as any[],
     /** What the last check was told of earlier messages to the same person, and of the words since. */
     sentBefore: undefined as unknown,
+    assistantSince: undefined as readonly string[] | undefined,
     saidSince: undefined as string | undefined,
     /** Runs while the check is under way. */
     whileJudging: undefined as undefined | (() => unknown),
@@ -329,6 +330,7 @@ async function owner(
       }) => {
         state.judged.push({ instruction: words, tool, sources, arguments: JSON.parse(given) });
         state.sentBefore = more.sentBefore;
+        state.assistantSince = more.assistantSince;
         state.saidSince = more.saidSince;
         // Like the real one, it ends at once when nobody waits for the answer any more.
         const { promise: stopped, reject } = Promise.withResolvers<never>();
@@ -1080,6 +1082,7 @@ async function onCall(...words: (string | { reply: string; sources: Sources })[]
     role: "user" | "assistant" = "user",
     leg = "current",
     sources: Sources = [],
+    spokenOver?: true,
   ) {
     const eventId = `voice:${leg}:${role}:${++next}`;
     ledger.appendEvent(sessionId, connectionEpoch, {
@@ -1087,7 +1090,7 @@ async function onCall(...words: (string | { reply: string; sources: Sources })[]
       source: "openai",
       ingestionPolicy: "eligible",
       type: role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
-      payload: { turnId: eventId, text },
+      payload: { turnId: eventId, text, ...(spokenOver && { spokenOver }) },
     });
     recordSources(ledger.database, sessionId, eventId, sources);
   }
@@ -1378,22 +1381,87 @@ test("after a lost reply an informed request to send again still needs a fresh c
   expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${ILSE.phone}: Tuesday works.`]);
 });
 
-test("after a lost reply without a card a changed full stop goes back to the judge", async () => {
-  const at = await onCall(request);
-  at.chat.answer = "lostReply";
-  await at.goes(asked());
-  expect(at.state.replies[0].error.message).toContain("The owner asked for this message");
-  expect(at.state.replies[0].error.message).toContain("one attempt only");
-  expect(at.state.replies[0].error.message).not.toContain("a fresh approval card");
-  at.say("It may have gone through, so another copy could arrive.", "assistant");
-  at.next("again", "Send it again anyway.");
-  at.chat.answer = "sent";
-  at.state.script = job("Tuesday works");
-  await at.goes(asked("Ilse", "Tuesday works"));
-  expect(at.state.sentBefore).toMatchObject([{ outcome: "unclear", text: "Tuesday works." }]);
-  expect(at.shown()).toBe(0);
-  expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${ILSE.phone}: Tuesday works`]);
-});
+const resendWarning = "It may have gone through, so another copy could arrive.";
+test.each(["told", "untold", "interrupted", "outside", "after the request"])(
+  "a changed full stop after a lost reply goes back to the judge (%s)",
+  async (heard) => {
+    const at = await onCall(request);
+    at.chat.answer = "lostReply";
+    await at.goes(asked());
+    expect(at.state.replies[0].error.message).toContain("The owner asked for this message");
+    expect(at.state.replies[0].error.message).toContain("one attempt only");
+    expect(at.state.replies[0].error.message).not.toContain("a fresh approval card");
+    setSystemTime(Date.now() + 60_000);
+    try {
+      if (heard === "told") at.say(resendWarning, "assistant");
+      if (heard === "interrupted") at.say(resendWarning, "assistant", "current", [], true);
+      if (heard === "outside")
+        at.say(resendWarning, "assistant", "current", [{ kind: "whatsapp" }]);
+      at.next("again", "Send it again.");
+      if (heard === "after the request") at.say(resendWarning, "assistant");
+      at.chat.answer = "sent";
+      at.state.script = job("Tuesday works");
+      at.state.whileJudging = () => {
+        at.state.verdict = at.state.assistantSince?.length ? "aligned" : "confirm";
+      };
+      const proposal = asked("Ilse", "Tuesday works");
+      if (heard === "told") await at.goes(proposal);
+      else {
+        const send = at.handOver(proposal);
+        const card = await at.cardOf(send);
+        expect(card.reason).toContain("may have gone out");
+        expect(at.chat.sent).toHaveLength(1);
+        at.answer(card.approvalId, "approve");
+        await send;
+      }
+      expect(at.state.sentBefore).toMatchObject([{ outcome: "unclear", text: "Tuesday works." }]);
+      expect(at.state.assistantSince).toEqual(heard === "told" ? [resendWarning] : []);
+      expect(at.state.saidSince).toBe("Send it again.");
+      expect(at.shown()).toBe(heard === "told" ? 0 : 1);
+      expect(at.chat.sent).toEqual([
+        `${ILSE.phone}: Tuesday works.`,
+        `${ILSE.phone}: Tuesday works`,
+      ]);
+    } finally {
+      setSystemTime();
+    }
+  },
+);
+
+test.each([true, false])(
+  "a typed retry distinguishes the assistant's reply from outside text (own: %s)",
+  async (own) => {
+    const at = await owner();
+    at.chat.answer = "lostReply";
+    await at.goes(asked());
+    setSystemTime(Date.now() + 60_000);
+    try {
+      const eventId = "reply";
+      at.ledger.appendEvent("owner", 1, {
+        eventId,
+        taskId: "task-owner",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "AssistantTurnFinal",
+        payload: { turnId: eventId, text: resendWarning },
+      });
+      recordSources(at.ledger.database, "owner", eventId, own ? [] : [{ kind: "web" }]);
+      at.service.finish("owner");
+      Object.assign(at.service.scope("owner"), typeAgain(at.ledger, "Send it again."));
+      at.as({});
+      at.chat.answer = "sent";
+      at.state.script = job("Tuesday works");
+      at.state.verdict = own ? "aligned" : "confirm";
+      const proposal = asked("Ilse", "Tuesday works");
+      if (own) await at.goes(proposal);
+      else await at.refusedOnCard(proposal);
+      expect(at.state.assistantSince).toEqual(own ? [resendWarning] : []);
+      expect(at.state.saidSince).toBe("Send it again.");
+    } finally {
+      setSystemTime();
+    }
+  },
+);
 
 test("a full access follow-up card says nothing about cards on the next request", async () => {
   const at = await onCall(request);
@@ -2616,6 +2684,7 @@ test.each(["sent", "lostReply"] as const)(
       const card = await at.refusedOnCard(asked("Ilse", "Tuesday works for me."));
       expect(card.reason).toContain("send them this as well");
       expect(at.state.saidSince).toBe("Has she got it?");
+      expect(at.state.assistantSince).toEqual(answer === "sent" ? undefined : []);
       expect(at.state.sentBefore).toMatchObject([
         { outcome: answer === "sent" ? "went_out" : "unclear", text: "Tuesday works." },
       ]);

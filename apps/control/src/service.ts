@@ -8349,11 +8349,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const sentBefore = readSent();
             // Words that waited their turn can have been in the check of an earlier message already.
             const lastSent = Math.max(...before.map(({ since }) => since));
+            const readWarnings = () => {
+              if (!sentBefore.some(({ outcome }) => outcome === "unclear")) return;
+              const since = Math.max(
+                ...before.filter((card) => card.state !== "done").map((card) => card.since),
+              );
+              if (!dispatch) return ledger.assistantOnCallSince(dispatchId, since);
+              return earlier?.flatMap(({ by, isOutside, incomplete, at, text }) =>
+                by === "assistant" && !isOutside && !incomplete && Date.parse(at) > since
+                  ? [text]
+                  : [],
+              );
+            };
+            let assistantSince: string[] | undefined;
             const stillCurrent = () => {
               if (speechPending()) return false;
               // What was said before can leave memory, and then nothing may rest on it.
               if (earlier && !isDeepStrictEqual(readEarlier(), earlier)) return false;
-              if (!isDeepStrictEqual(readSent(), sentBefore)) return false;
+              if (
+                !isDeepStrictEqual(readSent(), sentBefore) ||
+                !isDeepStrictEqual(readWarnings(), assistantSince)
+              )
+                return false;
               const now = wordsToJudge(after);
               return now?.revision === words.revision && now.additions === words.additions;
             };
@@ -8371,6 +8388,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               (isAction ? proposed.nth : 0) < (clean.get(statementKey(stated)) ?? 0);
             if (isFirst && isAction) return stillCurrent;
             earlier = readEarlier();
+            assistantSince = readWarnings();
             // The early check can have said no to words that nobody may look at again.
             const mayGoUnanswered =
               isFirst && JSON.stringify([words.revision, earlier]) === handedOver;
@@ -8400,6 +8418,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   ...askAboutMessage(proposed, words.instruction, earlierTurns(earlier), after),
                   ...(sentBefore.length && {
                     sentBefore,
+                    ...(assistantSince && { assistantSince }),
                     saidSince: words.said
                       .filter(({ at }) => at > lastSent)
                       .map(({ text }) => text)

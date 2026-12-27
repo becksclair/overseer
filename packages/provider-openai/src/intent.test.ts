@@ -517,10 +517,36 @@ describe("createToolIntentJudge with a message before it to the same person", ()
   const sentBefore = [
     { at: "Monday at 9:00 AM", outcome: "unclear", text: "Noon works." },
   ] as const;
+  test("a confirmed send adds no question about a possible duplicate", async () => {
+    let sent: any;
+    const judge = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: (async (_url: string, init: RequestInit) => {
+        sent = JSON.parse(String(init.body));
+        return Response.json(messageAnswer({ ...clear, again: "yes" }));
+      }) as unknown as typeof fetch,
+    });
+    expect(
+      await judge({
+        instruction: "Tell Ilse noon works again.",
+        tool: "send_message",
+        arguments: JSON.stringify({ recipient: "Ilse", text: "Noon works." }),
+        sources: [],
+        sentBefore: [{ ...sentBefore[0], outcome: "went_out" }],
+        saidSince: "Tell Ilse noon works again.",
+        signal: new AbortController().signal,
+      }),
+    ).toBe("aligned");
+    expect(JSON.stringify(sent)).not.toContain("assistant_since");
+    expect(sent.text.format.schema.required).not.toContain("informed");
+  });
   test.each([
-    [{ ...clear, again: "yes" }, "aligned"],
-    [{ ...clear, again: "no" }, "confirm"],
-    [{ ...clear, again: "unsure" }, "confirm"],
+    [{ ...clear, again: "yes", informed: "yes" }, "aligned"],
+    [{ ...clear, again: "yes", informed: "no" }, "confirm"],
+    [{ ...clear, again: "yes", informed: "unsure" }, "confirm"],
+    [{ ...clear, again: "yes" }, "confirm"],
+    [{ ...clear, again: "no", informed: "yes" }, "confirm"],
+    [{ ...clear, again: "unsure", informed: "yes" }, "confirm"],
     [clear, "confirm"],
   ])("%j is %s", async (answer, expected) => {
     let sent: any;
@@ -537,12 +563,14 @@ describe("createToolIntentJudge with a message before it to the same person", ()
       arguments: JSON.stringify({ recipient: "Ilse", text: "Noon is fine." }),
       sources: [],
       sentBefore,
+      assistantSince: ["It may already have arrived."],
       saidSince: "Has she got it?",
       signal: new AbortController().signal,
     });
     expect<string | undefined>(verdict).toBe(expected);
     expect(JSON.parse(sent.input[0].content[0].text)).toMatchObject({
       sent_before: sentBefore,
+      assistant_since: ["It may already have arrived."],
       said_since: "Has she got it?",
     });
     expect(sent.text.format.schema.required).toContain("again");
