@@ -372,8 +372,6 @@ export type EarlierSaid = {
   at: string;
   /** The reply can hold what somebody else wrote. */
   isOutside?: true;
-  /** A hidden or partial reply cannot establish what the owner was told. */
-  incomplete?: true;
 };
 const momentInWords = (at: number, timeZone: string | undefined) =>
   new Date(at).toLocaleString("en-US", { dateStyle: "full", timeStyle: "short", timeZone });

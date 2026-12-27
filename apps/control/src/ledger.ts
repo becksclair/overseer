@@ -8648,7 +8648,6 @@ export class Ledger {
           text,
           at,
           ...(!isOwner && !areOnly(sources, OWNERS_OWN) && { isOutside: true }),
-          ...(!isOwner && (isHidden || words !== text) && { incomplete: true }),
         });
         room -= utf8Bytes(text);
       }
@@ -8697,45 +8696,10 @@ export class Ledger {
       .get(sessionId, conversation, before, message.createdAt, event.sequence)!;
   }
 
-  /** The call's own replies before the request. An interrupted or outside reply cannot establish
-   * what the caller knew. Read the same turns and privacy marks again when checking the verdict. */
-  assistantOnCallSince(commandId: string, since: number): string[] {
-    const task = this.storedTail(commandId);
-    const from = task?.stored.from;
-    if (!task || !from?.isSpoken || !from.callId || this.conversation.isWithheld(task.sessionId))
-      return [];
-    const { sessionId } = task;
-    const turns = this.pickedTurns(
-      sessionId,
-      from,
-      readCleared(this.database, sessionId, from.callId),
-    );
-    const request = turns.findIndex((event) => event.type === "UserTurnFinal");
-    if (request < 0) return [];
-    const replies: string[] = [];
-    let room = TOOL_INTENT_LIMITS.earlierBytes;
-    for (const event of turns.slice(request + 1)) {
-      if (Date.parse(event.createdAt) <= since) continue;
-      const leg = voiceTurnLeg(event.eventId);
-      if (
-        !leg ||
-        (this.usage.logicalCallForLeg(sessionId, leg) ?? leg) !== from.callId ||
-        event.type !== "AssistantTurnFinal" ||
-        event.payload.spokenOver ||
-        isHiddenReply(this.database, sessionId, event.eventId, from.callId) ||
-        !areOnly(eventSources(this.database, sessionId, [event]), OWNERS_OWN)
-      )
-        continue;
-      const bytes = utf8Bytes(event.payload.text);
-      if (bytes > Math.min(room, TOOL_INTENT_LIMITS.earlierTurnBytes)) break;
-      replies.unshift(event.payload.text);
-      room -= bytes;
-    }
-    return replies;
-  }
-
-  private pickedTurns(sessionId: string, from: TailPick, cleared: Cleared) {
-    return this.database
+  /** Reads the turns that were picked, as they are now. */
+  private readPicked(sessionId: string, from: TailPick, isOutside = false) {
+    const cleared = readCleared(this.database, sessionId, from.isSpoken ? from.callId : undefined);
+    const turns = this.database
       .query<{ envelope_json: string }, [string, string]>(`
         SELECT envelope_json FROM json_each(?2) picked
         JOIN session_events ON session_id = ?1 AND event_id = picked.value
@@ -8746,12 +8710,6 @@ export class Ledger {
       .map(({ envelope_json }) => parseEventEnvelope(JSON.parse(envelope_json)))
       .filter(isTurn)
       .filter((event) => !cleared.hides(event));
-  }
-
-  /** Reads the turns that were picked, as they are now. */
-  private readPicked(sessionId: string, from: TailPick, isOutside = false) {
-    const cleared = readCleared(this.database, sessionId, from.isSpoken ? from.callId : undefined);
-    const turns = this.pickedTurns(sessionId, from, cleared);
     const marked = ownerTurnsBeforeHidden(this.database, sessionId, from.turns, { cleared });
     const since = isOutside ? { isOutside } : undefined;
     return this.readTailInside(sessionId, turns, from, marked, since);
