@@ -1681,7 +1681,8 @@ export class PortableMcpPool {
           `Plugin MCP call "${toolName}" got no answer: ${reason}.${maySend}`,
         );
       }
-      throw new PortableMcpError(`Plugin MCP call "${toolName}" failed: ${reason}${onFailure}`);
+      const stop = onFailure && !reason.endsWith(".") ? "." : "";
+      throw new PortableMcpError(`Plugin MCP call "${toolName}" failed: ${reason}${stop}${onFailure}`);
     }
   }
 
