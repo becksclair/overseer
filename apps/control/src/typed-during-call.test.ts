@@ -12,7 +12,9 @@ import { addToOtherWorkTool, stopOtherWorkTool } from "./other-work.ts";
 import type { Realtime } from "./outbound-errand-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import { TYPED_TOO } from "./source-facts.ts";
+import { excludeTask, reset } from "./main-conversation-fixture.ts";
+import { TYPED_BEFORE, TYPED_ELSEWHERE, TYPED_TOO } from "./source-facts.ts";
+import { type Ledger, typedAdditionId } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
 import { type Card, type Step, write } from "./typed-work-fixture.ts";
 
@@ -68,9 +70,24 @@ async function onCall(options: Parameters<typeof session>[0] = {}) {
       source: "desktop",
       ...more,
     });
+  /** Types on another device of the owner, and returns the requests that the chat's model got. */
+  const typeOn = async (sessionId: string, id: string, words: string, steps: Step[]) => {
+    const { socket } = await work.owner(sessionId);
+    const before = requestsOf("chat").length;
+    work.followInChat(steps);
+    socket.send({ ...task(sessionId, socket.epoch, id, words), source: "desktop" });
+    await until(
+      () =>
+        outcomes(work.ledger, sessionId).some(({ taskId }) => taskId === `task-${id}`) ||
+        socket.errors.length,
+    );
+    expect(socket.errors).toEqual([]);
+    return requestsOf("chat").slice(before);
+  };
   return {
     ...all,
     owner,
+    typeOn,
     connectAgain: all.owner,
     hangUp: () => openAiCall(work.runtime, "DELETE", { sessionId: MAC, connectionEpoch: epoch }),
     say,
@@ -270,27 +287,6 @@ describe("a typed message about the work of the call", () => {
     expect(all.requestsOf("call").at(-1)).not.toContain("larch");
   });
 
-  test("is known to work that has not begun, once that does", async () => {
-    const all = await onCall();
-    const release = await all.working("ferns");
-    // A lasting wish is a request of its own, which comes after the work of the call.
-    await all.ask("Always water the cactus", { isLasting: true });
-
-    const requests = await all.typeAndWait("change", "Make it the orchid instead", [
-      (request) => {
-        const held = listed(request).find(({ state }) => state === "not_begun");
-        return [addToOtherWorkTool.name, { work_id: held!.work_id }];
-      },
-      { says: "It will know." },
-    ]);
-    expect(resultOf(requests.at(-1)!)).toContain("Nothing was done. It has not begun yet.");
-    all.work.follow([{ says: "The ferns are noted." }, { says: "The orchid it is." }]);
-    release();
-    await until(() => all.heard().filter((status) => status === "completed").length === 2);
-    const text = all.requestsOf("call").at(-1)!;
-    expect(count(text, "Make it the orchid instead")).toBe(1);
-  });
-
   test("is not lost if the daemon ends before the work has it", async () => {
     const all = await onCall();
     await all.working("ferns");
@@ -396,21 +392,292 @@ async function bothAtOnce(first: "typed" | "spoken" | "in one go", asked = true)
   return { ...all, release, chatsPrompt: promptOf("chat"), callsPrompt: promptOf("call") };
 }
 
+const KITCHEN = "kitchen";
+/** Passes the message on to the work that has not begun, or stops that. */
+const withHeld =
+  (name: string): Step =>
+  (request) => [
+    name,
+    { work_id: listed(request).find(({ state }) => state === "not_begun")!.work_id },
+  ];
+const ADD_TO_HELD = withHeld(addToOtherWorkTool.name);
+const STOP_HELD = withHeld(stopOtherWorkTool.name);
+const correction = "Make it the orchid instead";
+
+describe.each(["the same device", "another device"])(
+  "a correction from %s to work that has not begun",
+  (where) => {
+    const isElsewhere = where === "another device";
+    /** The work of the call is under way, and a wish waits for it that is then corrected. */
+    async function corrected() {
+      const all = await onCall();
+      const release = await all.working("ferns");
+      // A lasting wish is a request of its own, which comes after the work of the call.
+      await all.ask("Always water the cactus", { isLasting: true });
+      const wish = all.callsTask();
+      await all.typeAndWait("earlier", "How are you?", [{ says: "Fine." }]);
+      const steps: Step[] = [ADD_TO_HELD, ADD_TO_HELD, { says: "It will know." }];
+      const requests = isElsewhere
+        ? await all.typeOn(KITCHEN, "change", correction, steps)
+        : await all.typeAndWait("change", correction, steps);
+      const steers = () =>
+        all.work.ledger.database
+          .query<{ state: string; instruction: string }, [string]>(
+            "SELECT state, instruction FROM delegation_steers WHERE task_id = ?",
+          )
+          .all(wish);
+      const asked = all.requestsOf("call").length;
+      return {
+        ...all,
+        release,
+        wish,
+        result: resultOf(requests.at(-1)!),
+        steers,
+        /** What the model was given for the wish. */
+        wishes: () =>
+          all
+            .requestsOf("call")
+            .slice(asked)
+            .filter((text) => text.includes("Always water the cactus")),
+        /** Lets the work of the call end, and the wish after it. */
+        async goOn() {
+          all.work.follow([{ says: "The ferns are noted." }, { says: "Kept." }]);
+          release();
+          await until(() => all.heard().filter((status) => status === "completed").length === 2);
+        },
+      };
+    }
+
+    test("is kept with it and is in its first prompt, once and word for word", async () => {
+      const all = await corrected();
+      expect(all.result).toContain('"status":"kept"');
+      expect(all.steers()).toEqual([{ state: "pending", instruction: correction }]);
+      await all.goOn();
+      const [first] = all.wishes();
+      expect(count(first!, `${TYPED_BEFORE}\\nOwner: ${correction}`)).toBe(1);
+      expect(first).not.toContain(TYPED_TOO);
+      expect(all.steers()).toEqual([{ state: "completed", instruction: correction }]);
+    });
+
+    test("is given to it once after a restart", async () => {
+      const all = await corrected();
+      all.work.follow([{ says: "The ferns are noted." }, { says: "Kept." }]);
+      await all.work.kill();
+      await until(() => all.work.state(commandOf(all.work.ledger, all.wish)) === "completed");
+      expect(all.wishes()).toHaveLength(1);
+      expect(count(all.wishes()[0]!, `${TYPED_BEFORE}\\nOwner: ${correction}`)).toBe(1);
+      expect(all.steers()).toEqual([{ state: "completed", instruction: correction }]);
+    });
+
+    test("is not given again if the daemon ends once the work has it", async () => {
+      const all = await corrected();
+      const give = all.ledger.giveHeldAdditions.bind(all.ledger);
+      const reached = Promise.withResolvers<void>();
+      all.ledger.giveHeldAdditions = (...of) => {
+        const given = give(...of);
+        if (given.length > 0) reached.resolve();
+        return given;
+      };
+      const { transitionTaskDispatch } = all.ledger;
+      let saved: Uint8Array | undefined;
+      all.ledger.transitionTaskDispatch = function (...of) {
+        // Its thread has the prompt, and nothing here says so yet.
+        if (of[0] === commandOf(this, all.wish)) saved ??= this.database.serialize();
+        return transitionTaskDispatch.apply(this, of);
+      };
+      await all.goOn();
+      await reached.promise;
+      await all.work.kill(saved);
+      await until(() => !["dispatching", "indeterminate"].includes(all.steers()[0]!.state));
+      expect(all.steers()).toEqual([{ state: "completed", instruction: correction }]);
+      const { ledger } = all.work;
+      await until(() => outcomes(ledger, MAC).some(({ taskId }) => taskId === all.wish));
+      for (const text of all.wishes()) expect(text).not.toContain(TYPED_TOO);
+    });
+
+    test("comes after the first prompt if it is too late for that", async () => {
+      const all = await corrected();
+      const { ledger } = all;
+      const give = ledger.giveHeldAdditions.bind(ledger);
+      ledger.giveHeldAdditions = (commandId) => {
+        const given = give(commandId);
+        // The prompt is put together, and nobody has said yet that its thread has it.
+        if (given.length > 0) {
+          const { steerId: _, state: _state, ...first } = given[0]!;
+          ledger.commitDelegationSteer({
+            ...first,
+            steerId: "late",
+            providerCallId: typedAdditionId("earlier", all.wish),
+            instruction: "And water it on Mondays",
+          });
+        }
+        return given;
+      };
+      all.work.follow([{ says: "The ferns are noted." }, { says: "Kept." }, { says: "Mondays." }]);
+      all.release();
+      await until(() => all.heard().filter((status) => status === "completed").length === 2);
+      expect(all.steers().map(({ state }) => state)).toEqual(["completed", "completed"]);
+      expect(count(all.wishes()[0]!, "Mondays")).toBe(0);
+      expect(count(all.wishes().at(-1)!, "And water it on Mondays")).toBe(1);
+      expect(count(all.wishes().at(-1)!, TYPED_TOO)).toBe(1);
+    });
+
+    test("goes with it if it is stopped before it begins", async () => {
+      const all = await corrected();
+      const steps = [STOP_HELD, { says: "Stopped." }] satisfies Step[];
+      await all.typeAndWait("stop", "Forget the cactus", steps);
+      expect(all.steers()).toEqual([{ state: "failed", instruction: correction }]);
+      all.work.follow([{ says: "The ferns are noted." }]);
+      all.release();
+      await until(() => all.heard().includes("completed"));
+      expect(all.wishes()).toEqual([]);
+      expect(all.work.state(commandOf(all.ledger, all.wish))).toBe("cancelled");
+    });
+
+    if (isElsewhere)
+      test.each([
+        ["withheld", (ledger: Ledger) => ledger.conversation.withhold(KITCHEN)],
+        ["Reset", (ledger: Ledger) => reset(ledger, KITCHEN)],
+      ] as const)("is gone if that is %s before the work begins", async (_, takeBack) => {
+        const all = await corrected();
+        takeBack(all.ledger);
+        expect(all.steers()).toEqual([{ state: "failed", instruction: "" }]);
+        await all.goOn();
+        expect(all.wishes()).toHaveLength(1);
+        expect(all.wishes()[0]).not.toContain("orchid");
+      });
+  },
+);
+const commandOf = (ledger: Ledger, taskId: string) =>
+  ledger.delegationForTask(MAC, taskId)!.commandId;
+
+describe("what is shown of another device", () => {
+  test("is only that something runs there, once it is withheld, and that can be stopped", async () => {
+    const all = await onCall();
+    const release = await all.working("beryllium");
+    const [seen] = await all.typeOn(KITCHEN, "one", "Hello?", [{ says: "Yes." }]);
+    expect(listed(seen!)).toEqual([expect.objectContaining({ request: "Note beryllium" })]);
+
+    all.ledger.conversation.withhold(MAC);
+    const steps = [ADD, STOP, { says: "Stopped." }] satisfies Step[];
+    const requests = await all.typeOn(KITCHEN, "two", "Hello again?", steps);
+    // Neither the new list nor what the thread was shown before names it.
+    for (const text of requests) expect(text).not.toContain("beryllium");
+    expect(listed(requests[0]!)).toEqual([
+      expect.objectContaining({ request: "not shown here", takes_additions: false }),
+    ]);
+    expect(resultOf(requests[1]!)).toContain("It runs on a device that takes no part");
+    expect(resultOf(requests[2]!)).toContain('"status":"stopped"');
+    release();
+    await until(() => all.heard().includes("cancelled"));
+  });
+
+  test("leaves the thread with a Reset of that device, also if it was only a title", async () => {
+    const all = await onCall();
+    const release = await all.working("beryllium");
+    // Not a word of the call is in the prompt but for the title.
+    await all.typeOn(KITCHEN, "one", "Hello?", [{ says: "Yes." }]);
+    const { database } = all.ledger;
+    expect(
+      database
+        .query("SELECT pointer_id AS id FROM leg_reads WHERE session_id = ? AND pointer_id = ?")
+        .get(KITCHEN, `request:${MAC}:${all.callsTask()}`),
+    ).not.toBeNull();
+    release();
+    await until(() => all.heard().includes("completed"));
+    await all.hangUp();
+    reset(all.ledger, MAC);
+    const [asked] = await all.typeOn(KITCHEN, "two", "Hello again?", [{ says: "Yes." }]);
+    expect(asked).toContain("Hello?");
+    expect(asked).not.toContain("beryllium");
+  });
+
+  test("leaves the work that it was typed for", async () => {
+    const all = await onCall();
+    const release = await all.working("ferns");
+    all.work.follow([working("cactus"), { says: "Both are noted." }]);
+    await all.typeOn(KITCHEN, "change", correction, [ADD, { says: "Passed on." }]);
+    await until(() => all.requestsOf("call").at(-1)!.includes(`Owner: ${correction}`));
+    release();
+    await until(() => all.heard().includes("completed"));
+    reset(all.ledger, KITCHEN);
+
+    all.work.follow([{ says: "Yes." }]);
+    const asked = all.requestsOf("call").length;
+    await all.ask("Is that all?");
+    await until(() => all.requestsOf("call").length > asked);
+    expect(all.requestsOf("call").at(-1)).toContain("Note ferns");
+    expect(all.requestsOf("call").at(-1)).not.toContain("orchid");
+  });
+
+  test("is not given to work if that device is withheld on the way", async () => {
+    const all = await onCall();
+    const release = await all.working("ferns");
+    all.work.follow([working("cactus"), { says: "Noted." }]);
+    let goOn: (() => void) | undefined;
+    const add: Step = (request) => {
+      goOn = all.work.holdRequests();
+      return [addToOtherWorkTool.name, { work_id: listed(request).at(-1)!.work_id }];
+    };
+    const { socket } = await all.work.owner(KITCHEN);
+    all.work.followInChat([add]);
+    socket.send({ ...task(KITCHEN, socket.epoch, "change", correction), source: "desktop" });
+    const { database } = all.ledger;
+    await until(() => database.query("SELECT 1 FROM delegation_steers").get());
+    all.ledger.conversation.withhold(KITCHEN);
+    // Its own chat had read of the call, so that is stopped as well.
+    await until(() => all.work.state("change") === "cancelled");
+    goOn!();
+    release();
+    await until(() => all.heard().includes("completed"));
+    expect(all.requestsOf("call").at(-1)).toContain(TYPED_ELSEWHERE);
+    expect(all.requestsOf("call").at(-1)).not.toContain("orchid");
+  });
+
+  test("stays if the work it names turns out to be private while the chat still answers", async () => {
+    const all = await onCall();
+    const release = await all.working("beryllium");
+    const go = all.work.keepBusy();
+    const answer = all.typeOn(KITCHEN, "one", "Hello?", [{ says: "Yes." }]);
+    await until(() => listed(all.requestsOf("chat").at(-1)!).length > 0);
+    excludeTask(all.ledger, MAC, all.callsTask());
+    go();
+    await answer;
+    expect(outcomes(all.ledger, KITCHEN)).toEqual([
+      expect.objectContaining({ payload: expect.objectContaining({ summary: "Yes." }) }),
+    ]);
+    release();
+  });
+
+  test("is noted for the call as soon as it is told of a message", async () => {
+    const all = await onCall();
+    const release = all.work.holdRequests();
+    const { socket } = await all.work.owner(KITCHEN);
+    socket.send({
+      ...task(KITCHEN, socket.epoch, "change", "Check the dandelions"),
+      source: "desktop",
+    });
+    await until(() => all.told("change").length > 0);
+    expect(all.told("change")[0]!.brief).toContain("Check the dandelions");
+    expect(
+      all.ledger.database
+        .query("SELECT pointer_id AS id FROM call_told WHERE source_session_id = ?")
+        .all(KITCHEN),
+    ).toEqual([{ id: `request:${KITCHEN}:task-change` }]);
+    release();
+    await until(() => outcomes(all.ledger, KITCHEN).length > 0);
+  });
+});
+
 test("a message typed on another device reaches the work of the call as well", async () => {
   const all = await onCall();
   const release = await all.working("ferns");
-  const kitchen = await all.work.owner("kitchen");
-  const asked = all.requestsOf("chat").length;
-  all.work.followInChat([ADD, { says: "Passed on." }]);
-  kitchen.socket.send({
-    ...task("kitchen", kitchen.socket.epoch, "change", "Make it the cactus"),
-    source: "desktop",
-  });
-  await until(() => outcomes(all.ledger, "kitchen").length > 0);
-  expect(listed(all.requestsOf("chat")[asked]!)).toEqual([
+  const steps = [ADD, { says: "Passed on." }] satisfies Step[];
+  const requests = await all.typeOn(KITCHEN, "change", "Make it the cactus", steps);
+  expect(listed(requests[0]!)).toEqual([
     expect.objectContaining({ request: "Note ferns", on_device: expect.any(String) }),
   ]);
-  expect(resultOf(all.requestsOf("chat").at(-1)!)).toContain('"status":"added"');
+  expect(resultOf(requests.at(-1)!)).toContain('"status":"added"');
   // The call hears of it from its beginning, and where it was typed.
   expect(all.told("change").map(({ brief }) => brief)).toEqual([
     expect.stringContaining("has just typed a request on"),

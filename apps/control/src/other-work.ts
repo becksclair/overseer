@@ -1,7 +1,8 @@
-import type { OperatorToolBinding } from "@overseer/operator-contract";
-import type { Sources } from "@overseer/protocol";
+import type { LateBackground, OperatorToolBinding } from "@overseer/operator-contract";
+import { joinSources } from "@overseer/protocol";
 import type { AskedOn, OpenWork } from "@overseer/provider-openai";
 import { z } from "zod";
+import { drawsOnOutside } from "./said-elsewhere.ts";
 
 /*
  * What the owner types goes to the thread of the chat, also while another thread works for them, as
@@ -39,7 +40,7 @@ export type OtherWork = {
   stop(workId: string): Promise<OtherWorkResult>;
 };
 export type OtherWorkResult =
-  | { status: "added" | "stopped" | "stop_requested" | "unconfirmed"; note: string }
+  | { status: "added" | "kept" | "stopped" | "stop_requested" | "unconfirmed"; note: string }
   | { kind: "denied"; reason: string };
 
 /** Why the tools did nothing, for the model. */
@@ -75,10 +76,13 @@ type Listed = Pick<OpenWork, "what" | "state" | "by" | "sources"> & {
 };
 
 /** What runs outside the thread of a typed request, for its prompt, if anything does. */
-export function describeOtherWork(
-  works: readonly Listed[],
-): { text: string; sources: Sources[] } | undefined {
+export function describeOtherWork(works: readonly Listed[]): LateBackground | undefined {
   if (!works.length) return;
+  const sources = joinSources(
+    works.flatMap(({ what, sources: own, askedOn }) =>
+      what === undefined ? [] : [own, askedOn ? [{ kind: "session" as const }] : []],
+    ),
+  );
   const lines = works.map(({ id, what, by, state, call, askedOn, takesAdditions }) =>
     JSON.stringify({
       work_id: id,
@@ -96,6 +100,8 @@ export function describeOtherWork(
       ...lines,
       `It does not have this message, and goes on as it is unless you pass the message on with ${addToOtherWorkTool.name} or stop it with ${stopOtherWorkTool.name}. What is asked for in it is being done there.`,
     ].join("\n"),
-    sources: works.flatMap(({ what, sources }) => (what === undefined ? [] : [sources])),
+    sources,
+    // The words of a request are the owner's, as in what was said elsewhere.
+    untrusted: drawsOnOutside(sources) ? ["transcript", "background"] : ["transcript"],
   };
 }

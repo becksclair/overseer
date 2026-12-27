@@ -738,6 +738,9 @@ export type TaskDispatchState =
   | "completed"
   | "failed"
   | "cancelled";
+/** Whether a request is accepted and its thread does not have it yet. */
+export const isBeforeStart = (state: TaskDispatchState) =>
+  state === "queued" || state === "pending" || state === "dispatching";
 
 export type TaskDispatch = {
   commandId: string;
@@ -805,6 +808,12 @@ export const typedAdditionId = (commandId: string, taskId: string) =>
   `typed:${commandId}:${taskId}`;
 export const isTypedAddition = ({ providerCallId }: Pick<DelegationSteerInput, "providerCallId">) =>
   providerCallId.startsWith("typed:");
+/** The command of the message that a typed addition is. */
+export const typedCommandOf = ({
+  providerCallId,
+  taskId,
+}: Pick<DelegationSteerInput, "providerCallId" | "taskId">) =>
+  providerCallId.slice("typed:".length, -`:${taskId}`.length);
 export type DelegationSteerState =
   | "pending"
   | "dispatching"
@@ -1245,7 +1254,10 @@ export class Ledger {
     this.configure();
     // An upgrade can take something back too.
     onWithdrawn(this.database, {
-      leg: (sessionId) => forgetInObjectives(this.database, sessionId),
+      leg: (sessionId) => {
+        forgetInObjectives(this.database, sessionId);
+        this.forgetPassedOn(sessionId);
+      },
       calls: (...withdrawal) => withdrawFromCalls(this.database, ...withdrawal),
     });
     this.migrate(path);
@@ -5731,6 +5743,12 @@ export class Ledger {
         this.database
           .query("DELETE FROM operator_followup_sends WHERE task_command_id = ?")
           .run(commandId);
+      if (current.state === "dispatching")
+        this.settleGivenInside(
+          current.sessionId,
+          current.taskId,
+          state === "active" ? "completed" : state === "indeterminate" ? state : "failed",
+        );
       return this.taskDispatch(commandId)!;
     });
   }
@@ -5799,6 +5817,8 @@ export class Ledger {
               AND state IN ('pending','dispatching','indeterminate')
           `)
           .run(now, now, dispatch.sessionId, dispatch.taskId);
+        if (dispatch.state === "dispatching")
+          this.settleGivenInside(dispatch.sessionId, dispatch.taskId, "failed");
         this.settleOpenSteersInside();
         // The call that asked is told how it ended.
         if (state === "completed")
@@ -7210,7 +7230,8 @@ export class Ledger {
   }
 
   /**
-   * Atomically accepts one additional prompt for an already-running delegation.
+   * Atomically accepts one additional prompt for an already-running delegation. What the owner typed
+   * is also kept for one that has not begun, which gets it with its first prompt.
    * This deliberately does not create a command receipt, task dispatch, event,
    * or delegation: the existing task remains the sole lifecycle owner.
    */
@@ -7262,7 +7283,8 @@ export class Ledger {
         .get(input.sessionId, input.taskId);
       if (!task || task.connection_epoch !== input.connectionEpoch)
         throw new Error("Steering task identity mismatch");
-      if (task.state !== "active") throw new Error(`Task ${input.taskId} is not active`);
+      if (task.state !== "active" && !(isTypedAddition(input) && isBeforeStart(task.state)))
+        throw new Error(`Task ${input.taskId} is not active`);
 
       const now = new Date().toISOString();
       try {
@@ -7325,6 +7347,62 @@ export class Ledger {
           )
       `)
       .run(now, now);
+  }
+
+  /**
+   * Takes what was typed for a request before it began, to go with its first prompt. From here on it
+   * shares the fate of that prompt.
+   */
+  giveHeldAdditions(commandId: string): DurableDelegationSteer[] {
+    return this.database
+      .query<DelegationSteerRow, [string, string]>(`
+        UPDATE delegation_steers SET state = 'dispatching', updated_at = ?
+        WHERE state = 'pending' AND EXISTS (
+          SELECT 1 FROM task_dispatches t
+          WHERE t.command_id = ? AND t.state = 'dispatching'
+            AND t.session_id = delegation_steers.session_id
+            AND t.task_id = delegation_steers.task_id
+        ) RETURNING *
+      `)
+      .all(new Date().toISOString(), commandId)
+      .map((row) => this.mapDelegationSteer(row))
+      .toSorted((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+  }
+
+  /** What a request was given with its first prompt went where that prompt did. */
+  private settleGivenInside(
+    sessionId: string,
+    taskId: string,
+    state: Extract<DelegationSteerState, "completed" | "failed" | "indeterminate">,
+  ): void {
+    const now = new Date().toISOString();
+    this.database
+      .query(`
+        UPDATE delegation_steers SET state = ?, updated_at = ?, completed_at = ?
+        WHERE session_id = ? AND task_id = ? AND state = 'dispatching'
+      `)
+      .run(state, now, state === "completed" || state === "failed" ? now : null, sessionId, taskId);
+  }
+
+  /**
+   * Work on another device keeps no copy of what was typed in a session that is Reset, withheld or
+   * deleted. What it has not been given yet, it never gets.
+   */
+  private forgetPassedOn(sessionId: string): void {
+    if (!tableExists(this.database, "delegation_steers")) return;
+    const now = new Date().toISOString();
+    this.database
+      .query(`
+        UPDATE delegation_steers
+        SET instruction = '', updated_at = ?2,
+          completed_at = CASE state WHEN 'pending' THEN ?2 ELSE completed_at END,
+          state = CASE state WHEN 'pending' THEN 'failed' ELSE state END
+        WHERE session_id <> ?1 AND provider_call_id IN (
+          SELECT 'typed:' || t.command_id || ':' || delegation_steers.task_id
+          FROM task_dispatches t WHERE t.session_id = ?1
+        )
+      `)
+      .run(sessionId, now);
   }
 
   claimDelegationSteer(steerId: string): DurableDelegationSteer | null {
