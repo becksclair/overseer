@@ -1353,9 +1353,11 @@ test.each(["card", "direct"] as const)(
     at.answer((await at.cardOf(corrected)).approvalId, "approve");
     await corrected;
     expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
-    const generation = at.service.scope("owner").threadGeneration;
+    const { taskId, threadGeneration: generation } = at.service.scope("owner");
     const news = at.service.service.ownerCardNews("owner", generation)!;
+    expect(news.taskIds).toEqual([taskId, taskId]);
     expect(news.text).toContain("earlier attempt");
+    expect(news.text).toContain("answered it with an error");
     expect(news.text).toContain("without an error");
     expect(news.text).not.toContain("both copies");
     news.accepted("read");
@@ -1491,6 +1493,7 @@ test.each(["card", "direct", "full_access"] as const)(
     expect(reason).toContain("Missing format");
     expect(reason).toContain("correct the call");
     expect(reason).toContain("same recipient and text");
+    expect(reason).toContain("whether this attempt could have sent the message and why");
     expect(at.chat.sent).toEqual([]);
 
     at.state.script = `${looksUp("Ilse")}

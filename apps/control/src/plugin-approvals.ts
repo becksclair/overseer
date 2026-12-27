@@ -440,8 +440,9 @@ const isKnown = ({ state }: OwnerCard) =>
 const isUnclear = ({ state }: OwnerCard) => state === "unknown" || state === "unreadable";
 
 /**
- * A worker can correct a refused send before reporting back. Giving the operator only the error
- * then contradicts the result beside it. Match the whole message, never just a reused draft ID.
+ * A worker can correct a failed send before reporting back. Giving the operator only the error
+ * then contradicts the result beside it. Match the whole message within the same request, even
+ * when another worker made the correction. A reused draft ID alone is not enough.
  * Even when the operator already knows about the first attempt, it needs the later outcome.
  */
 function retriedMessages(cards: readonly OwnerCard[]) {
@@ -451,9 +452,9 @@ function retriedMessages(cards: readonly OwnerCard[]) {
     if (!card.sendsMessage) continue;
     const content = card.matches.at(-1);
     if (!content) continue;
-    const key = `${card.plugin}:${content}`;
+    const key = JSON.stringify([card.taskId, card.plugin, content]);
     const tries = earlier.get(key);
-    if (card.state === "refused" || isUnclear(card)) {
+    if (cameToNothing(card.state)) {
       if (tries) tries.push(card);
       else earlier.set(key, [card]);
     } else if (card.state === "done" && tries) {
@@ -852,11 +853,14 @@ export class PluginApprovals {
           const brief = ownerCardBrief(card);
           if (!attempt) return brief + onCall;
           if (attempt === "earlier") return `This was an earlier attempt. ${brief}${onCall}`;
+          const later = card.cutOff
+            ? "This later attempt had the same recipient and text."
+            : "This later attempt with the same recipient and text was answered without an error.";
           const unknown =
             attempt === "both_possible"
               ? " The earlier outcome is still unknown, so both copies may have arrived."
               : "";
-          return `${brief} The later attempt with the same recipient and text was answered without an error.${unknown}${onCall}`;
+          return `${brief} ${later}${unknown}${onCall}`;
         })
         .filter(Boolean)
         .join("\n"),
