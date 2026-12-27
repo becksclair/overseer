@@ -18,7 +18,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { joinSources } from "@overseer/protocol";
 import { pluginSources } from "./source-labels.ts";
 import { z } from "zod";
-import type { BrainSubagentStore } from "./brain-subagent-store.ts";
+import type { BrainSubagentStore, UnansweredCard } from "./brain-subagent-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
@@ -26,6 +26,7 @@ import type { CachedMcpTool } from "./plugin-state-store.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
 import type {
   AllowedCallOutcome,
+  CardToAnswer,
   OwnerAnswer,
   PortableMcpCallAuthorization,
   PortableMcpPool,
@@ -900,10 +901,27 @@ export async function createPluginSubagentRuntime(
                   if (asks) resumeClock ??= clock.hold();
                   let refusal: string | undefined;
                   let answer: OwnerAnswer | undefined;
+                  let unanswered: string | undefined;
+                  const cardOf = ({ approvalId, to }: Pick<OwnerAnswer, "approvalId" | "to">) => ({
+                    id: approvalId ?? unanswered ?? crypto.randomUUID(),
+                    plugin: invocation.plugin,
+                    tool: invocation.tool.name,
+                    sendsMessage: !!invocation.message,
+                    ...(invocation.message && { saysWhatSentMeans: true as const }),
+                    ...(to && { to }),
+                    at: new Date().toISOString(),
+                  });
+                  // On record, so that a daemon that ends meanwhile leaves behind that it had none.
+                  const waits = (state: UnansweredCard["state"], card: CardToAnswer) => {
+                    unanswered = card.approvalId;
+                    store.noteOwnerCard(agentId, voiceSessionId, { ...cardOf(card), state });
+                  };
                   const approved = await options.authorize!({
                     ...invocation,
                     by: agentId,
-                    onCard() {
+                    onQueued: (card) => waits("queued", card),
+                    onCard(card) {
+                      waits("waiting", card);
                       if (requested && invocation.message)
                         drafts.set(requested.key, { number: requested.number, state: "open" });
                     },
@@ -921,25 +939,15 @@ export async function createPluginSubagentRuntime(
                     },
                   });
                   if (requested) drafts.delete(requested.key);
-                  const at = new Date().toISOString();
                   if (answer) {
-                    const { outcome, approvalId, to, says, isAsked } = answer;
+                    const { outcome, says, isAsked } = answer;
+                    const card = { ...cardOf(answer), ...(isAsked && { isAsked }) };
                     const approval: (typeof ownerApprovals)[number] = {
                       tool: invocation.tool.name,
-                      at,
+                      at: card.at,
                       answer: says,
                     };
                     ownerApprovals.push(approval);
-                    const card = {
-                      id: approvalId ?? crypto.randomUUID(),
-                      plugin: invocation.plugin,
-                      tool: invocation.tool.name,
-                      sendsMessage: !!invocation.message,
-                      ...(invocation.message && { saysWhatSentMeans: true as const }),
-                      ...(to && { to }),
-                      ...(isAsked && { isAsked }),
-                      at,
-                    };
                     store.noteOwnerCard(agentId, voiceSessionId, { ...card, state: outcome });
                     if (approved)
                       cameTo = invocation.outcome?.then((state) => {

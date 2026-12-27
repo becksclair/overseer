@@ -93,6 +93,11 @@ export type WorkerCard = {
   saysWhatSentMeans?: true;
 };
 
+/** A card that has no answer yet: it is up, or first waits for the answer to another one. */
+export type UnansweredCard = Omit<WorkerCard, "state"> & { state: "waiting" | "queued" };
+export const isUnanswered = (card: WorkerCard | UnansweredCard): card is UnansweredCard =>
+  card.state === "waiting" || card.state === "queued";
+
 export type BrainSubagentTranscriptTurn = {
   sequence: number;
   role: "user" | "assistant";
@@ -560,7 +565,7 @@ export class BrainSubagentStore {
    * Startup sweep: a turn that was `running` when the daemon stopped can't still be running, so it
    * becomes `interrupted` (with an event saying so) and can be resumed by `send_input`. Idle and
    * completed subagents keep their state and survive the restart. A call that the owner approved and
-   * that was under way then has an unknown outcome.
+   * that was under way then has an unknown outcome. One whose card had no answer was never made.
    */
   abandonUnsettled(now = new Date().toISOString()): number {
     const database = this.#ready();
@@ -568,18 +573,21 @@ export class BrainSubagentStore {
       const open = database
         .query<{ agent_id: string; voice_session_id: string; detail_json: string }, []>(
           `SELECT agent_id, voice_session_id, detail_json FROM brain_subagent_events e
-           WHERE event_type = 'owner_card' AND detail_json ->> 'state' = 'approved'
+           WHERE event_type = 'owner_card'
+             AND detail_json ->> 'state' IN ('approved', 'waiting', 'queued')
              AND NOT EXISTS (SELECT 1 FROM brain_subagent_events later
                WHERE later.agent_id = e.agent_id AND later.seq > e.seq
                  AND later.event_type = 'owner_card'
                  AND later.detail_json ->> 'id' = e.detail_json ->> 'id')`,
         )
         .all();
-      for (const { agent_id, voice_session_id, detail_json } of open)
-        this.noteOwnerCard(agent_id, voice_session_id, {
-          ...(JSON.parse(detail_json) as WorkerCard),
-          state: "unknown",
-        });
+      const cutOff = { approved: "unknown", waiting: "withdrawn", queued: "over" } as const;
+      for (const { agent_id, voice_session_id, detail_json } of open) {
+        const card = JSON.parse(detail_json) as Omit<WorkerCard, "state"> & {
+          state: keyof typeof cutOff;
+        };
+        this.noteOwnerCard(agent_id, voice_session_id, { ...card, state: cutOff[card.state] });
+      }
       const swept = database
         .query<{ agent_id: string; voice_session_id: string }, []>(
           `SELECT agent_id, voice_session_id FROM brain_subagents WHERE status = 'running'`,
@@ -670,7 +678,7 @@ export class BrainSubagentStore {
   }
 
   /** Noted again as its state changes. The last one counts. */
-  noteOwnerCard(agentId: string, voiceSessionId: string, card: WorkerCard): void {
+  noteOwnerCard(agentId: string, voiceSessionId: string, card: WorkerCard | UnansweredCard): void {
     this.appendEvent(agentId, voiceSessionId, "owner_card", card);
   }
 

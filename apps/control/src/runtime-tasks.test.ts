@@ -1126,10 +1126,26 @@ describe("sending work back to the operator", () => {
               { task: "Fix the formatter" },
               { toolCallId: "job", untrustedSources: ["gmail"] },
             );
-            expect((await card()).tool).toBe("delegate_coding");
-            expect(await authorizePluginCall!(email)).toBeFalse();
-            expect(refusal).toContain("already waiting");
-            void coding;
+            const newer = await card();
+            expect(newer.tool).toBe("delegate_coding");
+            // Another request has its card up, so this one comes up once that is answered.
+            const askedAgain = authorizePluginCall!(email);
+            const deny = ({ approvalId, taskId }: typeof shown) =>
+              inbox.socket.send(
+                JSON.stringify({
+                  ...ownerCommand("voice-1", session.connectionEpoch, `deny-${approvalId}`),
+                  taskId,
+                  type: "ApprovalRespond",
+                  payload: { approvalId, decision: "deny" },
+                }),
+              );
+            deny(newer);
+            await coding;
+            const next = await card();
+            expect(next.args.message.text).toBe("Violet text");
+            deny(next);
+            expect(await askedAgain).toBeFalse();
+            expect(refusal).toContain("chose not to go ahead");
             return;
           }
           expect(openAiRealtime.watched.at(-1)?.brief).toContain("The owner approved the card");

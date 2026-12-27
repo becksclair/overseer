@@ -2439,43 +2439,63 @@ export function createControlService(options: ControlServiceOptions = {}) {
     daemonToolOwner(sessionId) ?? awayContext(sessionId, "work");
   const codingCard = (scopes: readonly DaemonToolScope[]) =>
     cardIn(scopes, (scope) => scope && codingApprovals.currentCard(scope));
-  /** The thread whose request or helper has a card up. Only one card is up at a time. */
-  const threadWithCard = (sessionId: string): number | undefined => {
+  /** The request that has a card up, also through a helper. Only one card is up at a time. */
+  const requestWithCard = (sessionId: string): string | undefined => {
     const [plugin] = pluginApprovals.waitingIn(new Set([sessionId]));
     const scope = daemonToolScopes(sessionId).find(
       (each) =>
         codingApprovals.currentCard(each) || drafts.currentCard(each, each)?.state === "pending",
     );
-    return (plugin ?? scope)?.threadGeneration;
+    return (plugin ?? scope)?.taskId;
   };
-  /** Those who wait for a change of the cards of a session. */
-  const cardWaiters = new Map<string, Set<() => void>>();
+  /** Those whose card is to come up next in a session, in this order. */
+  const cardQueues = new Map<string, { taskId: string; look: () => void }[]>();
   /**
-   * A card of the other lane goes first, and this one then has its turn. So a card holds up what it
-   * is for, and the owner is asked one thing at a time. In its own lane a second one is refused.
+   * The card of another request goes first, and this one then has its turn. So a card holds up what
+   * it is for, and the owner is asked one thing at a time. A second one of the same request is
+   * refused by whoever puts it up.
    */
   async function turnForCard(
-    { sessionId, threadGeneration }: DaemonToolScope,
+    { sessionId, taskId }: DaemonToolScope,
     signal?: AbortSignal,
     onQueued?: () => void,
   ): Promise<void> {
-    for (let isQueued = false; ; isQueued = true) {
-      const up = threadWithCard(sessionId);
-      if (signal?.aborted || up === undefined || up === threadGeneration) return;
-      if (!isQueued) {
-        note("approval.queued", { session: sessionId });
-        onQueued?.();
+    const queue = cardQueues.get(sessionId) ?? [];
+    cardQueues.set(sessionId, queue);
+    const place = { taskId, look: () => {} };
+    queue.push(place);
+    try {
+      for (let isQueued = false; ; isQueued = true) {
+        if (signal?.aborted) return;
+        const up = requestWithCard(sessionId);
+        if (up === taskId || (up === undefined && queue[0] === place)) return;
+        if (!isQueued) {
+          note("approval.queued", { session: sessionId });
+          onQueued?.();
+        }
+        const { promise, resolve } = Promise.withResolvers<void>();
+        place.look = resolve;
+        const stop = () => resolve();
+        signal?.addEventListener("abort", stop, { once: true });
+        await promise.finally(() => signal?.removeEventListener("abort", stop));
       }
-      const { promise, resolve } = Promise.withResolvers<void>();
-      const waiters = cardWaiters.get(sessionId) ?? new Set();
-      cardWaiters.set(sessionId, waiters.add(resolve));
-      signal?.addEventListener("abort", resolve as () => void, { once: true });
-      await promise.finally(() => {
-        signal?.removeEventListener("abort", resolve as () => void);
-        waiters.delete(resolve);
+    } finally {
+      // Its own card goes up before anything else runs, so the next one looks only after that.
+      setImmediate(() => {
+        queue.splice(queue.indexOf(place), 1);
+        queue[0]?.look();
       });
     }
   }
+  /** Whether this request waits to put up a card until another one is answered. */
+  const awaitsCardTurn = (sessionId: string, taskId: string) => {
+    const up = requestWithCard(sessionId);
+    return (
+      up !== undefined &&
+      up !== taskId &&
+      cardQueues.get(sessionId)?.some((place) => place.taskId === taskId) === true
+    );
+  };
   /** The cards that wait in a session now, whether or not the device that holds it is connected. */
   function openCards(sessionId: string): ConversationCard[] {
     const owner = isOwnersSession(sessionId) ? cardOwner(sessionId) : undefined;
@@ -2525,7 +2545,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     if (socket) sendApprovalCards(socket);
     options.workGraph?.markDirty(sessionId);
     cardsMoved(sessionId);
-    for (const next of cardWaiters.get(sessionId) ?? []) next();
+    cardQueues.get(sessionId)?.[0]?.look();
   }
   /** The same for a change that the device which holds the session hears of by itself. */
   function cardsMoved(sessionId: string): void {
@@ -9316,6 +9336,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (card) => card.taskId === taskId && card.kind !== "question" && card.kind !== "approval",
       )?.card;
     },
+    awaitsCardTurn,
+    isActingOnCard: (sessionId: string, taskId: string) =>
+      pluginApprovals.isActingOnCard(sessionId, taskId),
     /** The tasks of the cards and questions that wait for the owner in a session. */
     waitingCards: (sessionId: string) =>
       openCards(sessionId).map(({ taskId, kind }) => ({

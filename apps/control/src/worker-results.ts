@@ -14,10 +14,12 @@ import {
   type AmbientMessage,
   type AmbientState,
 } from "./ambient-context.ts";
-import type {
-  BrainSubagentRecord,
-  BrainSubagentStatus,
-  WorkerCard,
+import {
+  type BrainSubagentRecord,
+  type BrainSubagentStatus,
+  isUnanswered,
+  type UnansweredCard,
+  type WorkerCard,
 } from "./brain-subagent-store.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { RUNS_NOW } from "./ended-work.ts";
@@ -86,7 +88,7 @@ export const workerReportSchema = z
   });
 export type WorkerReport = z.infer<typeof workerReportSchema>;
 
-export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain sees only what you file with ${REPORT_RESULT_TOOL_NAME}, so call it once for each new job, and again if a correction changes your answer. Then end with one short line of text. When a follow-up only asks for a detail, answer it in text and leave the filed result as it is. Overseer adds its own record of what the owner was asked on an approval card and answered, so leave cards out of your account.`;
+export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain sees only what you file with ${REPORT_RESULT_TOOL_NAME}, so call it once for each new job, and again if a correction changes your answer. What you file reaches it at once, also while you go on. A message that you send can wait long for the owner to approve it on a card, and whatever you have found and not filed by then waits with it. So if the job asks for more than the message, file the rest before you send it, and once you know what came of the message, file all of it again. Then end with one short line of text. When a follow-up only asks for a detail, answer it in text and leave the filed result as it is. Overseer adds its own record of what the owner was asked on an approval card and answered, so leave cards out of your account.`;
 
 /** A source that a worker's tools go to. The notes are files too, but the owner's own. */
 export type WorkerPlace = "files" | "notes" | { plugin: string };
@@ -295,7 +297,12 @@ function threadParts(thread: string): [string, number] {
 }
 
 /** A run whose worker stopped without settling it, as after a restart. */
-function settledState({ state, status }: RunRow): WorkerOutcome | undefined {
+function settledState(
+  { state, status }: RunRow,
+  hasMessage = () => false,
+): WorkerOutcome | undefined {
+  // The daemon ended and nobody called it off, so the owner still counts on that message.
+  if (state === "cancelled" && status === "interrupted" && hasMessage()) return "failed";
   if (state !== "running") return state;
   if (status === "interrupted" || status === "failed") return "failed";
   if (status === "cancelled" || status === "closed") return "cancelled";
@@ -857,10 +864,35 @@ export class WorkerResultStore {
       )
       .all(voiceSessionId, listed(generations));
     for (const { agent_id, detail_json } of rows) {
-      const card = JSON.parse(detail_json) as WorkerCard;
+      const card = JSON.parse(detail_json) as WorkerCard | UnansweredCard;
+      if (isUnanswered(card)) continue;
       cards.set(agent_id, (cards.get(agent_id) ?? new Map()).set(card.id, card));
     }
     return cards;
+  }
+
+  /**
+   * What became of each message that a worker was to send since its last instruction, and since when
+   * that is known. A card that an earlier instruction had left behind is not among them.
+   */
+  messagesOfTurn(agentId: string): (WorkerCard & { settledAt: string })[] {
+    const cards = new Map<string, (WorkerCard | UnansweredCard) & { settledAt: string }>();
+    const rows = this.#db()
+      .query<{ detail_json: string; created_at: string }, [string]>(
+        `SELECT detail_json, created_at FROM brain_subagent_events
+         WHERE agent_id = ?1 AND event_type = 'owner_card'
+           AND seq > coalesce((SELECT max(seq) FROM brain_subagent_events
+             WHERE agent_id = ?1 AND event_type = 'input'), 0)
+         ORDER BY seq`,
+      )
+      .all(agentId);
+    for (const { detail_json, created_at } of rows) {
+      const card = JSON.parse(detail_json) as WorkerCard | UnansweredCard;
+      cards.set(card.id, { ...card, settledAt: created_at });
+    }
+    return [...cards.values()].flatMap((card) =>
+      !card.sendsMessage || isUnanswered(card) || card.state === "approved" ? [] : [card],
+    );
   }
 
   /** What a worker had begun since its last instruction, if it was stopped before the answer. */
@@ -906,16 +938,18 @@ export class WorkerResultStore {
       const settled = runs.filter((run) => settledState(run));
       const run = results.at(-1) ?? settled.at(-1);
       if (!run) return [];
-      const outcome = settledState(run)!;
-      const last = settledState(settled.at(-1)!)!;
+      const asked = cards.get(run.agent_id);
+      const hasMessage = () => this.messagesOfTurn(run.agent_id).length > 0;
+      const outcome = settledState(run, hasMessage)!;
+      const last = settledState(settled.at(-1)!, hasMessage)!;
       const later = settled.filter(({ seq }) => seq > run.seq).length;
-      const error = run.error ?? (run.state === "running" ? STOPPED : undefined);
+      const error =
+        run.error ?? (run.state === "running" || outcome === "failed" ? STOPPED : undefined);
       const now = run.project ? latest.get(run.project) : undefined;
       // A correction that names no revision still rests on the one this worker read.
       const revision =
         run.used_revision ??
         runs.findLast(({ seq, used_revision }) => seq < run.seq && used_revision)?.used_revision;
-      const asked = cards.get(run.agent_id);
       const drafts = this.pendingDrafts?.(run.agent_id);
       const used = filed(outcome) && usesOf(run, runs);
       // The state of a run that had filed its result does not say that it was stopped afterwards.
@@ -1230,6 +1264,18 @@ const forOwner = {
     uncertain: "Still open: ",
     superseded: (revision: string) =>
       `The project has moved on to ${revision} since, so this may no longer be right.`,
+    message: (to = "", isAsked = false) => {
+      const allowed = isAsked ? "asked for" : "approved";
+      const message = `message${to && ` to ${to}`}`;
+      return {
+        sent: `The ${message} was accepted for sending.`,
+        declined: `The ${message} was not sent, because you declined it.`,
+        refused: `The ${message} came back with an error, although you had ${allowed} it.`,
+        unreached: `The ${message} was not sent, although you had ${allowed} it.`,
+        unknown: `Nobody knows whether the ${message} was sent.`,
+        unapproved: `The ${message} was not sent, because you had not approved it yet.`,
+      };
+    },
   },
   "es-ES": {
     answered: "",
@@ -1239,8 +1285,41 @@ const forOwner = {
     uncertain: "Queda abierto: ",
     superseded: (revision: string) =>
       `El proyecto va ya por ${revision}, así que puede que esto haya cambiado.`,
+    message: (to = "", isAsked = false) => {
+      const allowed = isAsked ? "pedido" : "aprobado";
+      const message = `mensaje${to && ` para ${to}`}`;
+      return {
+        sent: `El ${message} se ha aceptado para su envío.`,
+        declined: `El ${message} no se ha enviado, porque lo rechazaste.`,
+        refused: `El ${message} ha dado un error, aunque lo habías ${allowed}.`,
+        unreached: `El ${message} no se ha enviado, aunque lo habías ${allowed}.`,
+        unknown: `No se sabe si el ${message} se ha enviado.`,
+        unapproved: `El ${message} no se ha enviado, porque todavía no lo habías aprobado.`,
+      };
+    },
   },
 } satisfies Record<VoiceLocale, unknown>;
+
+/** What became of a message, by the record of its card, for the owner. */
+export function messageOutcome(card: WorkerCard, locale: VoiceLocale = "en"): string {
+  const { state, to, isAsked } = card;
+  const w = forOwner[locale].message(to, isAsked);
+  switch (state) {
+    case "done":
+      return w.sent;
+    case "declined":
+      return w.declined;
+    case "refused":
+      return w.refused;
+    case "not_run":
+      return w.unreached;
+    case "unknown":
+    case "unreadable":
+      return w.unknown;
+    default:
+      return w.unapproved;
+  }
+}
 
 /** What a result says to the owner, without how it came about. Nothing if it has no answer. */
 export function workerAnswer(result: WorkerResult, locale: VoiceLocale = "en"): string | undefined {

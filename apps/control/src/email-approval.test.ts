@@ -1,3 +1,4 @@
+import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { describe, expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -739,7 +740,7 @@ test("an approved email that another one replaced meanwhile is reported as not s
   for (const change of later) expect(change).not.toHaveProperty("message");
 });
 
-test("the Brain waits for the owner's answer, but hears at once what the owner adds", async () => {
+test("the Brain hears of a card at once, can wait for the answer, and hears what the owner adds", async () => {
   await using mail = await mailbox();
   using timers = stoppedClock();
   const coordinator = mail.coordinator(async (_id, _prompt, _turn, tools) => {
@@ -758,26 +759,33 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
       }
     ).data;
   try {
-    let returned = false;
-    const spawning = call("spawn_agent", {
-      agent_type: "plugin",
-      task_name: "Send",
-      message: "Send it",
-      plugins: ["mail"],
-      timeout_ms: 1_000,
-    }).finally(() => (returned = true));
-    const card = await mail.card();
-    await timers.pass(1_400);
-    expect(returned).toBe(false);
-
-    added = true;
-    const waiting = await timers.through(spawning);
+    // The card outlasts the request, so she hears of it at once and can answer without it.
+    const waiting = await timers.through(
+      call("spawn_agent", {
+        agent_type: "plugin",
+        task_name: "Send",
+        message: "Send it",
+        plugins: ["mail"],
+        timeout_ms: 1_000,
+      }),
+    );
     expect(waiting).toMatchObject({
       status: "running",
       approvalCard: expect.stringMatching(
-        /waiting for the owner's answer.*need not bring it up again/u,
+        /waiting for the owner's answer.*need not bring it up again.*stays up after your answer/u,
       ),
     });
+    const card = await mail.card();
+    // Waiting again is for the answer itself, however long that takes.
+    let returned = false;
+    const waitingAgain = call("wait_agent", {
+      targets: [waiting.agentId],
+      timeout_ms: 1_000,
+    }).finally(() => (returned = true));
+    await timers.pass(1_400);
+    expect(returned).toBe(false);
+    added = true;
+    await timers.through(waitingAgain);
     // Something said between two waits is still unheard when the second one starts.
     await timers.through(call("wait_agent", { targets: [waiting.agentId] }));
     // Waiting would last until the owner answers a card they want changed.
@@ -845,6 +853,16 @@ test("a job only waits for the owner once none of its workers can go on without 
     await coordinator.close();
   }
 });
+
+/** Waits for what comes of a worker's card. The first wait for it can end with the card. */
+const waitAgain = async (binding: OperatorToolBinding, agentId: string) => {
+  const waited = (await binding.invoke(
+    "wait_agent",
+    { targets: [agentId] },
+    { toolCallId: crypto.randomUUID() },
+  )) as { data: { agents: { agentId: string; result: string; ownerCards?: string }[] } };
+  return waited.data.agents[0]!;
+};
 
 /** A worker whose email waits on its card, and a way to use the helper tools on it. */
 async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>, taskId?: string) {
@@ -935,6 +953,7 @@ test("a card that takes the place of one taken away is not reported as unsent", 
     await until(() => mail.changes.length > 2, "the next card");
     mail.answer((await mail.card()).approvalId, "approve");
     const { card } = (await changing).data;
+    await waitAgain(binding, spawned.data.agentId);
     expect(mail.state.sent).toEqual(["v1"]);
     expect(card).toContain("Nothing was sent or done on that earlier card");
     expect(card).not.toContain("Nothing was sent or done for it");
@@ -1099,11 +1118,11 @@ test.each([
       "spawn_agent",
       { agent_type: "plugin", task_name: "Send", message: "Send it", plugins: ["mail"] },
       { toolCallId: crypto.randomUUID() },
-    ) as Promise<{ data: { agentId: string; result: string } }>;
+    ) as Promise<{ data: { agentId: string } }>;
     const { approvalId } = await mail.card();
     if ("changes" in scene) mail.state.draft = { ...syntheticDraft(), digest: "v2" };
     mail.answer(approvalId, decision);
-    return (await spawning).data;
+    return waitAgain(binding, (await spawning).data.agentId);
   };
   try {
     const { agentId, result } = await ask();
@@ -1167,6 +1186,7 @@ test("stopping a worker withdraws the next card, even after an approved email we
     );
     mail.answer((await mail.card()).approvalId, "approve");
     await again;
+    await waitAgain(binding, agentId);
     expect(mail.state.sent).toEqual(["v1", "v1"]);
   } finally {
     await coordinator.close();
@@ -1214,7 +1234,11 @@ test("a second card says what became of the one the owner had approved", async (
     mail.state.draft = { ...syntheticDraft(), text: "Something else" };
     mail.answer(first.approvalId, "approve");
     // The operator hears of it from the first worker that answers it afterwards, once.
-    expect((await sending).ownerCards).toMatch(/approved the message to "Mara".*came to nothing/u);
+    const sent = await sending;
+    const later = await waitAgain(binding, sent.agentId);
+    expect(`${sent.ownerCards} ${later.ownerCards}`).toMatch(
+      /approved the message to "Mara".*came to nothing/u,
+    );
     expect(mail.news()).toBeUndefined();
     expect(mail.changes[0]).toMatchObject({ to: "Mara" });
     expect(outcomes()).toEqual(["waiting", "approved", "not_run"]);
@@ -1809,6 +1833,19 @@ for (const locale of ["en", "es-ES"] as const) {
       expect(message).toContain(oneTap);
       expect(message).toContain(tappedSend);
       expect(told({ ...card, state, sendsMessage: false })).toContain(tappedIt);
+    }
+  });
+
+  test(`what a plugin said is told apart from a request that has its answer (${locale})`, () => {
+    const [inResult, byItself] =
+      locale === "en"
+        ? ["is in the task's result", "comes by itself, on this call or in the chat"]
+        : ["está en el resultado de la tarea", "llega por sí solo, en esta llamada o en el chat"];
+    for (const state of ["done", "refused"] as const) {
+      expect(told({ ...card, state })).toContain(inResult);
+      const later = told({ ...card, state, hasEnded: true });
+      expect(later).toContain(byItself);
+      expect(later).not.toContain(inResult);
     }
   });
 

@@ -15,7 +15,14 @@ import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { isTaskStopped } from "./stopped-tasks.ts";
-import { type Call, CARDS, codingLane, startTypedWork, type Step } from "./typed-work-fixture.ts";
+import {
+  type Call,
+  CARDS,
+  codingLane,
+  startTypedWork,
+  type Step,
+  waitsAgain,
+} from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -165,6 +172,7 @@ describe("a job from a call that the owner stops", () => {
         "Tell Nora",
         spawn("Nora"),
         script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
+        waitsAgain,
       );
       all.desk.approve(await all.desk.card());
       await until(() => all.notes.length > 0);

@@ -514,6 +514,12 @@ export const write = (text: string): Call => [
   { task_name: "Write to Nora", message: `Write ${text}`, plugins: ["messenger"] },
 ];
 
+/** Waits for that worker until the owner has answered, as what follows the message depends on it. */
+export const waitsAgain = (request: string): Call => [
+  "wait_agent",
+  { targets: [request.match(/agentId[\\": ]+([\w-]+)/u)![1]] },
+];
+
 /** Coding workers that only note in `jobs` what they were asked to do, and when they are stopped. */
 export function codingLane(
   ledger: Ledger,

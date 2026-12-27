@@ -70,6 +70,10 @@ const each = (texts: readonly string[]) => texts.map((text) => `«${text}»`).jo
 const behindCard = (isElsewhere: boolean) =>
   `Su petición está guardada, pero no ha empezado. El motivo es que un trabajo anterior espera su aprobación en una tarjeta. ${isElsewhere ? "Por un secreto, esa tarjeta solo se abre en el dispositivo desde el que lo pidió, no en este" : "Esa tarjeta está también en la conversación del dispositivo que está usando"}. Cuando la haya respondido y ese trabajo termine, su petición empezará sola, así que no tiene que volver a pedirla. Díselo en pocas palabras, con el motivo.`;
 
+/** That words of hers wait for a moment. They can also ask for nothing, as "le doy ahora". */
+const keptAfterCard = (what = "") =>
+  `Lo que acaba de decir se ha tomado por una petición${what && `: «${what}»`}. Aún no ha empezado, porque el trabajo cuya tarjeta acaba de responder todavía está terminando. Justo después sigue solo, así que no tiene que repetirlo. Si pide algo o no, júzgalo tú. Si lo pide, dile en pocas palabras que es lo siguiente. Si no, no hay nada pendiente de lo que hablar: responde sin más a lo que ha dicho.`;
+
 const stopped = (what = "") =>
   `Algo que quería parar ya ha parado, y todavía no lo sabe. Lo que ya había hecho, hecho queda.${what && ` Era esto: «${what}»`}`;
 
@@ -310,6 +314,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       "El trabajo que te ha pedido cancelar ya ha terminado. Cómo ha terminado se te comunica aparte, y esa es toda la respuesta. No hace falta una respuesta aparte.",
     cancellation_refused: "La petición de cancelación ha fallado. Díselo brevemente.",
     stopped: stopped(),
+    queued_after_card: keptAfterCard(),
   },
   notWork:
     "Se ha entendido que puedes contestarlo tú, así que no se ha consultado ni iniciado nada para ello. Respóndele tú misma, en tu propia voz.",
@@ -507,6 +512,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     finishedBefore: (parts) => `Antes de que fallara ya había llegado esto: ${parts}`,
     cancelled: "Ese trabajo se ha cancelado. No habrá más resultados.",
     stopped,
+    keptAfterCard,
     unavailable:
       "Dile brevemente que no has podido empezarlo ahora mismo. Pregúntale si quiere que guardes la petición y lo intentes cuando puedas. Espera un sí claro.",
     partial: (summary, added) =>

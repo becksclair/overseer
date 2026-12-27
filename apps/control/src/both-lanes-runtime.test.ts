@@ -20,7 +20,7 @@ import {
 import { createPhoneTrustGate } from "./phone-trust-gate.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall, resetCommand } from "./runtime-fixture.ts";
-import { write } from "./typed-work-fixture.ts";
+import { type Call, waitsAgain, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -70,7 +70,7 @@ async function cardLeft({ work, typed, owner }: Both) {
 /** The same while the request is still at work. */
 async function writing({ work, owner: device }: Both) {
   const owner = await device();
-  work.follow([write("See you at eight")]);
+  work.follow([write("See you at eight"), waitsAgain]);
   const input = task(MAC, owner.socket.epoch, "nora", "Tell Nora about eight");
   owner.socket.send({ ...input, source: "desktop" });
   return owner.card();
@@ -1006,10 +1006,16 @@ test("each goes on by itself after a kill, and none is done twice", async () => 
   expect(open()).toEqual({});
 });
 
-test("a job that waits for an approval does not hold up the chat, and the cards take turns", async () => {
+test("work that waits for the approval of a message holds up nobody, and the cards take turns", async () => {
   const { work, owner: device, begin, open, ends, typed } = await both();
   const { hangUp } = await begin();
-  work.follow([write("See you at eight")]);
+  const waitsFor = 180_000;
+  /** Her request goes on after the message, so it waits for the answer to the card. */
+  const waitsLong = (request: string): Call => {
+    const [name, targets] = waitsAgain(request);
+    return [name, { ...targets, timeout_ms: waitsFor }];
+  };
+  work.follow([write("See you at eight"), waitsLong]);
   await work.runtime.handleOpenAiFunctionCall({
     voiceSessionId: MAC,
     providerSessionId: `rtc_${MAC}`,
@@ -1017,23 +1023,22 @@ test("a job that waits for an approval does not hold up the chat, and the cards 
     name: "delegate_to_operator",
     instruction: "Tell Nora that we meet at eight",
   });
-  await until(() => open().work === "active");
-  await hangUp();
   const first = await (await device()).card();
+  await until(() => work.requests.length === 2);
+  await hangUp();
   await typed("Do the ferns need water?", "They do.");
   expect(open()).toEqual({ work: "active" });
 
   const owner = await device();
-  const [spawn, args] = write("Bring the ferns");
-  const waitsFor = 180_000;
-  work.follow([[spawn, { ...args, timeout_ms: waitsFor }]]);
+  work.follow([write("Bring the ferns"), waitsLong]);
   let isQueued = false;
   const stopListening = addDiagnosticSink({
     record: (type) => (isQueued ||= type === "approval.queued"),
     protect: () => {},
   });
+  const asked = work.requests.length;
   owner.socket.send({ ...task(MAC, owner.socket.epoch, "ferns", "Ask her"), source: "desktop" });
-  await until(() => isQueued);
+  await until(() => isQueued && work.requests.length === asked + 2);
   stopListening();
   // Both have asked, and only the one whose card is up waits for the owner.
   const shown = await owner.card();
@@ -1073,6 +1078,7 @@ test("the card of a call is followed there from when it opens, behind one of the
   all.work.follow([write("The roses are not")]);
   desk.socket.send({ ...task(MAC, desk.socket.epoch, "roses", "Tell her"), source: "desktop" });
   const typed = await desk.card();
+  await until(() => all.work.state("roses") === "completed");
 
   const { delegate } = await calling(all);
   let isQueued = false;
@@ -1084,7 +1090,6 @@ test("the card of a call is followed there from when it opens, behind one of the
   await delegate("Tell Nora that the tulips are fine");
   await until(() => isQueued);
   stopListening();
-  expect(all.open()).toEqual({ work: "active", chat: "active" });
   expect(followed).toEqual([]);
 
   const owner = await all.owner();
@@ -1151,7 +1156,7 @@ test("a request that waits behind the card of a scene goes on when that card is 
   page.abort();
   await tap;
   owner.approve(await owner.card(scene));
-  await until(() => ends().length === 1);
+  await until(() => ends().length === 1 && work.notes.length > 0);
   expect(work.notes).toEqual(["send_message Bring the ferns"]);
 });
 

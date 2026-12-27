@@ -6136,12 +6136,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
   ];
 
-  /** The task that holds a lane while its card waits for the owner. */
+  /** The task that holds a lane while its card, or one that is up before it, waits for the owner. */
   const heldByApproval = ({ slot }: Line) => {
     const holder = slot.task;
     // One that is being stopped waits for no answer, though its card can still be up.
     if (!holder || holder.cancelledBy !== undefined) return;
-    if (!service.waitingApproval(holder.sessionId, holder.taskId, holder.commandId)) return;
+    if (
+      !service.waitingApproval(holder.sessionId, holder.taskId, holder.commandId) &&
+      !service.awaitsCardTurn(holder.sessionId, holder.taskId)
+    )
+      return;
     return holder;
   };
 
@@ -6645,6 +6649,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         sessionId,
         ledger.currentGenerations(sessionId),
         jobId,
+        sessionLocale(sessionId),
       ) ?? { running: false, onCard: false, onlyLooks: false, finished: [] },
     tell: (work) => ownPosts.offer(work),
     isOutOfReach: (work) => isOwnerOnCall() && callsFor(work).length === 0,
@@ -9521,11 +9526,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
     );
   };
+  /** Whether this request has its answer, so that what comes of its card is told apart from that. */
+  const isRequestAnswered = (of: Pick<PluginApprovalChange, "sessionId" | "taskId">) => {
+    const end = ledger.taskOutcome(of.sessionId, of.taskId)?.terminalEventSequence;
+    return !!end && ledger.eventAt(of.sessionId, end)?.type === "TaskCompleted";
+  };
   /** Tells the calls that are up of a card, and what came of it, or `ifMoved` where it is open now. */
   const noteApprovalCard = (change: PluginApprovalChange, ifMoved = false) => {
     // A Reset leaves the card behind, with what it was about. Another call still takes it to wait.
     const isCleared = !ledger.isCurrentGeneration(change.sessionId, change.threadGeneration);
     const isWithheld = service.isWithheldTask(change.sessionId, change.taskId);
+    const told = { ...change, hasEnded: isRequestAnswered(change) };
     for (const call of callsForCard(change, isCleared)) {
       const { voiceSessionId, connection } = call;
       const noteKey = cardNoteKey(connection, change.approvalId);
@@ -9544,7 +9555,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // A card each, so that what became of one outlasts the next.
         key: approvalCardKey(change.approvalId),
         brief: approvalCardBrief({
-          ...change,
+          ...told,
           ...(isWithheld && { keptTo: isSameDevice ? "this device" : "another device" }),
         }),
         sources: cardSources(change, voiceSessionId),
@@ -9566,9 +9577,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...(cameToNothing(change.state) && {
           toSay: () => {
             const since = service.cardSince(change);
-            if (!since) return approvalCardBrief(change, "no card");
+            if (!since) return approvalCardBrief(told, "no card");
             // What becomes of a newer one is told with that one.
-            if (since.state === "waiting") return approvalCardBrief(change, "new card");
+            if (since.state === "waiting") return approvalCardBrief(told, "new card");
           },
         }),
       });
@@ -16581,8 +16592,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What they stopped can still be ending, for example while an approved message goes out.
     const isEndingStopped =
       !externalPhoneSession && (!workSlot.task || workSlot.task.cancelledBy !== undefined);
-    const isHeld = !workSlot.free && (comesAfter || isEndingStopped);
     const holder = externalPhoneSession ? undefined : heldByApproval(lineOf.work);
+    // What they approved on its card is just being done. Nobody has to ask again for that.
+    const isAfterCard =
+      !externalPhoneSession &&
+      !holder &&
+      !comesAfter &&
+      !isEndingStopped &&
+      service.isActingOnCard(workSlot.task!.sessionId, workSlot.task!.taskId);
+    const isHeld = !workSlot.free && (comesAfter || isEndingStopped || isAfterCard);
     const isCardElsewhere =
       holder !== undefined &&
       holder.sessionId !== call.voiceSessionId &&
@@ -16681,17 +16699,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     startsLater.set(commandId, start);
     drainSoon();
     // Without the reason she makes one up.
-    const status = !holder
-      ? "queued"
-      : isCardElsewhere
-        ? "queued_behind_card_elsewhere"
-        : "queued_behind_card";
+    const status = isAfterCard
+      ? "queued_after_card"
+      : !holder
+        ? "queued"
+        : isCardElsewhere
+          ? "queued_behind_card_elsewhere"
+          : "queued_behind_card";
     await delivered(status, () =>
       options.openAiRealtime!.sendFunctionOutput({
         voiceSessionId,
         providerSessionId,
         providerCallId: call.providerCallId,
-        output: { status },
+        output: { status, ...(isAfterCard && { what: sanitizedDelegateInstruction }) },
         restsOn: NOTHING,
       }),
     );
