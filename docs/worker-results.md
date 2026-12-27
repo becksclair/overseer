@@ -24,7 +24,7 @@ The synthetic file behind it has 120 records and 18,351 bytes. The line has 448 
 | `empty`     | worker | It looked in the right place and nothing is there.                                                                                                                                 |
 | `unknown`   | worker | The evidence does not settle it. What is missing is required.                                                                                                                      |
 | `failed`    | code   | The worker broke off. This says nothing about the answer.                                                                                                                          |
-| `cancelled` | code   | It was stopped before it had an answer.                                                                                                                                            |
+| `cancelled` | code   | It was stopped before it had an answer. Actions without a card that it had begun by then are named.                                                                                |
 | `unfiled`   | code   | It finished without filing. A tool that waited gets its plain text. In the background Kate is told that it finished and reads the text through the handle, because it can be long. |
 
 A result filed before a turn breaks off stands. A report may have any length, and nothing is cut.
@@ -76,6 +76,92 @@ the same answers under `ownerApprovals` in the result of its run.
 Plugins that send messages rarely say what their answer leaves open. The WhatsApp plugin's "sent"
 means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record
 and `ownerApprovals` say what is known, and neither tells anyone how to word it.
+
+## A later look at a purchase
+
+After an approved click a shop can take a while to say what became of the order. Kate can start a
+plugin worker for that with `look_after_purchase` in `spawn_agent`, which takes the ID of the
+approval. It runs in the background, also after the request or the call has ended. She and the worker
+decide when and how often it looks, with `wait_to_look_again`. Its report reaches the owner like any
+other late result. The answer to the request does not wait for it.
+
+Code holds the limits, whatever access the plugin has:
+
+- It calls tools that the plugin marks as read-only.
+- It can also repeat a call that opened an address after the payment, with the same tool and exactly
+  the same arguments. Only tools that are known to do nothing but load an address count: `browser_open`
+  and `browser_navigate` of the owner's browser plugin, `navigate_page` and `new_page` of Chrome
+  DevTools MCP and `browser_navigate` of Playwright MCP, with arguments that change nothing about that.
+  A script to run in the page or a reload does not. Any other tool that takes a `url` may be a button.
+- Nobody can tell which call paid. So the address must have been opened after the last call since the
+  approval that did more than open one, and nothing until then may have named its path, in whatever
+  argument of whatever call. The path counts as it is written and as a browser asks for it, so
+  `/shop/./checkout` is `/shop/checkout`. An argument that is an address is taken as a whole. In any
+  other one, such as a script, the parts with a slash between spaces, quotes and signs like `=` count.
+  That is a comparison of text, so it can also rule out an address that has nothing to do with the
+  payment, and it can miss a path that a script writes in another way or puts together. If there was no
+  such call, opening an address may itself have been the payment, and nothing can be opened again. The
+  same goes once a second purchase was approved in the request. Then the worker reads the open tab and
+  says that it may be out of date.
+- It cannot click, type, scroll, run a script or put up a card. A tool that the plugin asks the
+  owner about before each call stays closed too.
+- Once a look begins, every approval of a purchase in that request is closed: of any order, for any job
+  and whether its click was made or not. None can be handed over any more. From then on every other
+  call of that request needs a new card, whichever worker makes it and although the owner asked for
+  it. Reading goes on, and so does a tool that says of itself that it destroys nothing and reaches
+  nobody else. Overseer's own tools have their own rules. They are closed before the look is prepared,
+  so that no click comes in between, and hold as before if it could not start.
+- After that at most one approval holds: the one from the owner's latest answer to a question about a
+  purchase, for one such call of the job that got it. Every later answer, a yes or a no, closes those
+  before it.
+- The question about a purchase goes by the same rule. It does not say of a closed or used approval
+  that it stands, but asks the owner again.
+- A look is one worker with one turn. It has ended once it filed its first result, answered, failed or
+  was stopped. Then it takes no more instructions, none of its tools runs any more and nothing else can
+  be filed. From then on it takes no place among the workers of the conversation, also while its model
+  still talks, and its finding stays. To look again, she starts a new one in the same request, with its
+  own finding and its own notice. In a later request that approval is not known, so there she uses an
+  ordinary worker.
+- A request has one look at a time. A second start, or an instruction to the look that runs, reaches it
+  when it waits. It then gives up that wait and reports on both, to the request that started it. If it
+  ends before it waits again, a second start begins a new look and an instruction is refused. Until one
+  or the other is clear, that call waits. An approval that the owner gave since the look began stays as
+  it was.
+- If a worker holds the approval and nothing but reading followed it, its click was not made. Then no
+  look starts, and she is told so. For an approval that she holds herself nobody can tell, because the
+  record does not show what she does on the screen.
+
+A look lives in memory with the approval. If Overseer restarts or the plugin is closed or disabled, it
+ends, and the owner is told that the look broke off and that the outcome is still open. If the owner
+stops it, alone or with its request, they are told that it was stopped, and the same. That is
+Overseer's own sentence, so it also reaches them when nothing else of that plugin may. It says nothing
+about the payment. Each look is told once. If the owner could not be told of one before the next look
+ended, for example during a call, they are told of both. Only if that next one filed an answer and was
+to check every purchase that the older one was to check, it takes the place of the older one. An
+instruction that names no approval can be about any purchase, so a look that got one is always told. A
+look that runs takes one of the places for workers in its conversation. Computer Use on the desktop has
+no later look.
+
+What this does not cover:
+
+- A page can lead on to another while it loads, and Overseer does not see that. So a look does not rule
+  out a second payment by itself. The worker is told so, not to submit anything, and to report the
+  address where it ended up if the tool shows one.
+- A tool counts by its name. A plugin that gives one of those names to a button would be believed.
+- A look can only read a page again that was reached with a click, as the tab shows it. An order that is
+  listed later may then never appear. If the list of orders was opened by its address after the payment,
+  the look can open it again. Any worker of the request can do that before the look begins, and with full
+  access for the plugin it needs no new card. Without full access each opening of an address brings up
+  the plugin's card, and a look puts up none, so it can never open one.
+- As long as no look has begun, code does not stop a second click. Whoever holds the approval can make
+  it, and with full access for the plugin so can any other worker of that request. That places a second
+  order without another card, as it was before there were looks. Clicks on the screen with Computer Use
+  are not checked one by one. All of this is left to the model: it is told of the one click, and a worker
+  that asks before it clicks hears that the approval is another job's.
+- A second purchase in a request with an unclear first one can cost more cards: for a click that was
+  approved before the look, and for whatever its job does after the click that could pay.
+- A look that turns out to be of no use only reads. It still closes the approvals.
+- A later request of the owner starts anew. It has the usual cards of its plugins.
 
 ## Who holds what
 
@@ -436,6 +522,9 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   only that the run is over. The watch leaves its event unread until then. If the job cannot be
   followed any more, the watch tells it. If the owner had the end from a watch before, nothing is
   posted, and what came of the job stays unread in the inbox without an alert.
+- **A coding job that was stopped with its request.** That is told like any other end, because the
+  owner stopped the request and may not have thought of the job. One that they had stopped by itself,
+  or that a Reset ends, is not told.
 - **Two minutes at most.** An outcome waits no longer than that for other work, for a call on another
   device or because she was interrupted, however often. The owner then gets it as it is, with an alert.
   Nothing begins that time anew except a restart. A card can hold the operator for days, so nothing

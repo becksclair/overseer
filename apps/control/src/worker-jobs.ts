@@ -40,13 +40,22 @@ export function migrateCodingWorkerJobs(database: Database): void {
   `);
 }
 
-/** Names the request that wrote a waiting instruction, so that its Cancel can call it off. */
-export function addCodingSendTask(database: Database): void {
-  const marked = database
+const hasJobColumn = (database: Database, column: string): boolean =>
+  database
     .query<{ name: string }, []>("PRAGMA table_info(coding_worker_jobs)")
     .all()
-    .some(({ name }) => name === "send_task");
-  if (!marked) database.exec("ALTER TABLE coding_worker_jobs ADD COLUMN send_task TEXT");
+    .some(({ name }) => name === column);
+
+/** Names the request that wrote a waiting instruction, so that its Cancel can call it off. */
+export function addCodingSendTask(database: Database): void {
+  if (!hasJobColumn(database, "send_task"))
+    database.exec("ALTER TABLE coding_worker_jobs ADD COLUMN send_task TEXT");
+}
+
+/** Keeps the id of the interrupt that is under way, or was last. T3 answers a repeated one only once. */
+export function addCodingStopId(database: Database): void {
+  if (!hasJobColumn(database, "stop_id"))
+    database.exec("ALTER TABLE coding_worker_jobs ADD COLUMN stop_id TEXT");
 }
 
 const IS_OPEN = "state IN ('launching', 'open', 'cancelling')";
@@ -77,6 +86,27 @@ export function openCodingJobs(database: Database, sessionId: string, generation
     )
     .all(sessionId, generation);
 }
+
+/**
+ * Whether the owner stopped every request that this job has worked for. One that another request
+ * has written to is that one's work too, so it goes on.
+ */
+export const isStoppedWithRequest = (
+  database: Database,
+  job: { session_id: string; thread_id: string },
+): boolean =>
+  tableExists(database, "work_sources") &&
+  database
+    .query<{ isStopped: 0 | 1 | null }, [string, string]>(
+      `SELECT min(EXISTS (
+         SELECT 1 FROM task_dispatches task JOIN operator_actions stop
+           ON stop.session_id = task.session_id AND stop.task_id = task.task_id
+         WHERE task.session_id = link.session_id AND task.task_id = link.source
+           AND task.state = 'cancelled' AND stop.kind = 'abort' AND stop.state != 'failed')
+       ) AS isStopped FROM work_sources link
+       WHERE link.session_id = ? AND link.kind = 't3_thread' AND link.ref_id = ?`,
+    )
+    .get(job.session_id, job.thread_id)?.isStopped === 1;
 
 /** The sessions with such a job. */
 export const sessionsWithCodingJobs = (database: Database): string[] =>
@@ -120,7 +150,10 @@ export function codingResultSources(database: Database, sessionId: string, dedup
   return thread ? codingWorkSources(database, sessionId, thread) : undefined;
 }
 
-export function awaitCodingEnd(database: Database, job: StartedJob): void {
+export function awaitCodingEnd(
+  database: Database,
+  job: Pick<StartedJob, "job_id" | "session_id">,
+): void {
   database.run(
     "INSERT OR IGNORE INTO job_alerts (task_id, session_id, created_at) VALUES (?, ?, ?)",
     [awaited(job.job_id), job.session_id, new Date().toISOString()],
@@ -155,9 +188,14 @@ export function codingEnd(
       .get(awaited(job.id), itemAlert(key))
   )
     return "awaited";
-  const saved = database.query("SELECT 1 FROM phone_inbox_items WHERE dedupe_key = ?").get(key);
-  return saved ? "told" : undefined;
+  return isCodingEndSaved(database, job.id, thread.runId) ? "told" : undefined;
 }
+
+/** Whether the end of this run is in the owner's inbox. */
+export const isCodingEndSaved = (database: Database, jobId: string, runId: string): boolean =>
+  database
+    .query("SELECT 1 FROM phone_inbox_items WHERE dedupe_key = ?")
+    .get(endedKey(jobId, runId)) !== null;
 
 /** Whether a watch of its thread has told the owner of the end that this item is about. */
 export function isEndToldByWatch(database: Database, dedupeKey: string): boolean {
@@ -207,7 +245,10 @@ export function saveCodingEnd(
       dedupeKey,
       title: request?.instruction.trim() || "A coding job",
       text: [CODING_END[status] ?? `It ended as ${status}.`, latest].filter(Boolean).join("\n\n"),
-      status: status === "completed" ? "finished" : status === MANUAL ? "needs_decision" : "failed",
+      ...(status !== STOPPED_WITH_REQUEST && {
+        status:
+          status === "completed" ? "finished" : status === MANUAL ? "needs_decision" : "failed",
+      }),
       priority: "normal",
     });
     database.run(
@@ -218,12 +259,15 @@ export function saveCodingEnd(
 }
 
 const MANUAL = "manual";
+export const STOPPED_WITH_REQUEST = "stopped_with_request";
 const CODING_END: Record<string, string> = {
   completed: "The coding job is done.",
   failed: "The coding job failed.",
   interrupted: "The coding job was interrupted.",
   cancelled: "The coding job was cancelled in T3 Code.",
   rolled_back: "The coding job was rolled back.",
+  [STOPPED_WITH_REQUEST]:
+    "The coding job was stopped along with the request that had started it. Its thread in T3 Code and what it had done so far are still there, so it can be taken up again.",
   [MANUAL]:
     "The coding job can no longer be followed from here, so how it ended is not known. It is in T3 Code.",
 };
@@ -245,7 +289,7 @@ type PendingSend = { job_id: string; session_id: string; thread_id: string | nul
 
 /**
  * Takes back a saved instruction, so that nothing sends it again. It was saved just before its
- * send, so whether it arrived stays unknown.
+ * send, so whether it arrived stays unknown. If it did, the owner has to hear how that ends.
  */
 export function dropPendingSend(database: Database, job: PendingSend): void {
   inOneTransaction(database, () => {
@@ -259,6 +303,7 @@ export function dropPendingSend(database: Database, job: PendingSend): void {
       { sessionId: job.session_id, kind: "t3_thread", refId: job.thread_id! },
       true,
     );
+    awaitCodingEnd(database, job);
   });
 }
 
@@ -282,11 +327,7 @@ export function dropCancelledSends(database: Database, sessionId: string, taskId
 
 /** Full access is granted only to new jobs. Retire restricted work even with T3 offline. */
 export function migrateStockCodingJobs(database: Database): void {
-  const marked = database
-    .query<{ name: string }, []>("PRAGMA table_info(coding_worker_jobs)")
-    .all()
-    .some(({ name }) => name === "stock_full_access");
-  if (marked) return;
+  if (hasJobColumn(database, "stock_full_access")) return;
   database.exec(`
     ALTER TABLE coding_worker_jobs ADD COLUMN stock_full_access INTEGER NOT NULL
       DEFAULT 0 CHECK (stock_full_access IN (0, 1));

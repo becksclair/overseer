@@ -296,6 +296,28 @@ describe("a helper with full access at the last page of a shop", () => {
     expect(work.workers[0]!.prompt).toContain(purchaseRule);
   });
 
+  test("buys nothing on a yes that could not be recorded", async () => {
+    const { shop, work, mac, answers, buys, start } = await shopping();
+    work.helpWith((tools) => buys(tools));
+    const desk = await mac();
+    start(desk);
+    const card = await desk.card();
+    const { database } = work.ledger;
+    database.run(`CREATE TEMP TRIGGER broken BEFORE INSERT ON main.approved_cards
+      BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
+    desk.approve(card);
+    await until(() => desk.socket.errors.length);
+    expect(desk.socket.errors[0]).toContain("Nothing was done, and the card stays open.");
+    expect(answers).toEqual([]);
+    expect(shop.orders).toBe(0);
+
+    database.run("DROP TRIGGER broken");
+    desk.approve(card);
+    await isDone(work);
+    expect(answers).toMatchObject([{ kind: "approved", clicks: 1 }]);
+    expect(shop.orders).toBe(1);
+  });
+
   test("buys nothing after a no, and a second try does not ask again", async () => {
     const { shop, work, mac, answers, askWith, buys, start } = await shopping();
     work.helpWith(async (tools) => {
@@ -590,8 +612,10 @@ describe("she and a helper", () => {
       [],
       [
         ASKS,
-        [PURCHASE_CARD_TOOL, { ...RED, changed: "These are the red ones" }],
         (request) => spawn({ message: "Blue", purchase_approval: approvals(request)[0] }),
+        // A yes to a question that says what is different ends the approval before it.
+        waiting,
+        [PURCHASE_CARD_TOOL, { ...RED, changed: "These are the red ones" }],
         (request) =>
           spawn({
             message: "Red",

@@ -1,0 +1,248 @@
+/**
+ * What the Brain and the voice know of a wish that should stay, heard on a call, while nothing has
+ * been saved for it. Real sockets against the real daemon, with a scripted Brain.
+ */
+import { describe, expect, test } from "bun:test";
+import type { FunctionCall } from "@overseer/provider-openai";
+import { until } from "@overseer/test-support";
+import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { controlPrompts } from "./prompts/index.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { HEARD_LASTING } from "./source-facts.ts";
+import { type Call, startTypedWork, type Step } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+
+const HERON = "When you order coffee, order the Heron.";
+const MARLIN = "When you order coffee, order the Marlin.";
+const { keptForWishBrief } = controlPrompts("en");
+const SAYS_SO: Step = { says: "Got it, the Marlin it is. I've swapped it in." };
+const LISTS: Call = ["list_standing_instructions"];
+
+/** Keeps what she is given in its order, as the service would get it. */
+class Voice extends FakePhoneRealtime {
+  readonly given: string[] = [];
+  noteWatch(input: { brief: string }) {
+    this.given.push(input.brief);
+    return true;
+  }
+  override async sendFunctionOutput(
+    input: Parameters<FakePhoneRealtime["sendFunctionOutput"]>[0],
+  ): Promise<void> {
+    input.beforeTold?.();
+    const { status, summary } = input.output as { status?: string; summary?: string };
+    if (summary) this.given.push(`${status}: ${summary}`);
+    return super.sendFunctionOutput(input);
+  }
+}
+
+async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
+  const voice = new Voice();
+  const work = await startTypedWork({ openAiRealtime: voice, ...options });
+  const { socket } = await work.owner("mac");
+  const startsAnother = () =>
+    openCall(work.runtime, "mac", socket.epoch, { sessionChannel: "standard" });
+  await startsAnother();
+  const store = work.ledger.standingInstructions;
+  store.change({ action: "add", text: HERON }, "assistant");
+  let calls = 0;
+  const hands = (name: FunctionCall["name"], instruction: string, isLasting: boolean) => {
+    const call = { voiceSessionId: "mac", providerSessionId: "rtc_mac" };
+    const turn = { ...call, role: "user" as const, startMs: ++calls * 1_000 };
+    work.runtime.recordVoiceTurn({ ...turn, text: instruction, sources: [] });
+    return work.runtime.handleOpenAiFunctionCall({
+      ...call,
+      providerCallId: `request-${calls}`,
+      name,
+      instruction,
+      said: [turn],
+      ...(isLasting && { isLasting }),
+    });
+  };
+  const changes = (): Call => {
+    const { id, revision } = store.list()[0]!;
+    return ["update_standing_instruction", { id, revision, text: MARLIN }];
+  };
+  return {
+    ...work,
+    voice,
+    hands,
+    startsAnother,
+    hangsUp: () =>
+      fetch(`http://127.0.0.1:${work.runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "mac", connectionEpoch: socket.epoch }),
+      }),
+    async types(device: string, words: string) {
+      const { socket: typed } = device === "mac" ? { socket } : await work.owner(device);
+      typed.send({ ...task(device, typed.epoch, "typed", words), source: "desktop" });
+    },
+    changes,
+    rules: () => store.list().map(({ text }) => text),
+    ownerSets(text: string) {
+      const { id, revision } = store.list()[0]!;
+      store.change({ action: "update", id, revision, text }, "owner");
+    },
+    /** Hands the words over and waits for what comes of them. Returns what the Brain was given. */
+    async asks(words: string, steps: Step[], isLasting = true) {
+      const asked = work.requests.length;
+      const done = outcomes(work.ledger, "mac").length;
+      work.follow(steps);
+      await hands("delegate_to_operator", words, isLasting);
+      await until(() => outcomes(work.ledger, "mac").length > done);
+      await until(() => voice.given.some((given) => given.startsWith("completed: ")));
+      return work.requests[asked]!.text;
+    },
+  };
+}
+const WORDS = "It's the Marlin I want, not the Heron.";
+
+describe("a wish that should stay, heard on a call", () => {
+  test("that the Brain only says is seen to is told to her as not saved, ahead of its reply", async () => {
+    const { asks, voice, rules } = await onCall();
+    expect(await asks(WORDS, [SAYS_SO])).toContain(HEARD_LASTING);
+    expect(rules()).toEqual([HERON]);
+    expect(voice.given).toEqual([
+      keptForWishBrief(0),
+      expect.stringContaining("completed: Got it, the Marlin it is."),
+    ]);
+  });
+
+  test("that the Brain has saved is not told to her as unsaved", async () => {
+    const { asks, voice, rules, changes } = await onCall();
+    await asks(WORDS, [LISTS, changes, SAYS_SO]);
+    expect(rules()).toEqual([MARLIN]);
+    expect(voice.given).not.toContain(keptForWishBrief(0));
+    // There can have been more in the words than that.
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(1));
+  });
+
+  test("that the owner changed again before the reply is not told to her as never saved", async () => {
+    const { asks, voice, rules, changes, ownerSets } = await onCall();
+    const finch = "When you order coffee, order the Finch.";
+    await asks(WORDS, [LISTS, changes, () => (ownerSets(finch), LISTS), SAYS_SO]);
+    expect(rules()).toEqual([finch]);
+    const brief = voice.given.at(-2);
+    expect(brief).toBe(keptForWishBrief(1, 1));
+    expect(brief).toContain("has saved, changed or removed just one standing rule or reminder");
+    expect(brief).toContain("Since then, it has been changed or removed again");
+  });
+
+  test.each([
+    ["en", "no standing rule and no reminder", ["it has", "1 of them has", "all of them have"]],
+    [
+      "es-ES",
+      "ninguna instrucción permanente ni ningún recordatorio",
+      ["ese cambio se ha", "uno de esos cambios se ha", "todos esos cambios se han"],
+    ],
+  ] as const)(
+    "is called unsaved only if nothing was ever saved for it, in %s",
+    (locale, none, say) => {
+      const { keptForWishBrief: brief } = controlPrompts(locale);
+      expect(brief(0)).toContain(none);
+      // The judge can have heard one in plain talk, so she is told of none.
+      for (const count of [0, 1, 2]) expect(brief(count)).not.toMatch(/heard|oído/);
+      const replaced = [brief(1, 1), brief(2, 1), brief(2, 2)];
+      for (const [index, words] of say.entries()) {
+        expect(replaced[index]).toContain(words);
+        expect(replaced[index]).not.toContain(none);
+      }
+    },
+  );
+
+  test("whose change was refused is told to her as not saved", async () => {
+    const { asks, voice, rules, changes } = await onCall({ judgeRuleChange: async () => false });
+    await asks(WORDS, [LISTS, changes, SAYS_SO]);
+    expect(rules()).toEqual([HERON]);
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(0));
+  });
+
+  test("is not what other work is", async () => {
+    const { asks, voice } = await onCall();
+    expect(await asks("Order the Marlin today.", [SAYS_SO], false)).not.toContain(HEARD_LASTING);
+    expect(voice.given).not.toContain(keptForWishBrief(0));
+  });
+
+  test("is known with an addition to work that is under way", async () => {
+    const { asks, hands, keepBusy, voice, requests } = await onCall();
+    const goOn = keepBusy();
+    const asked = asks("What is the weather like?", [LISTS, SAYS_SO, SAYS_SO], false);
+    await until(() => requests.length === 1);
+    const added = hands("steer_operator", WORDS, true);
+    goOn();
+    await Promise.all([asked, added]);
+    expect(requests[0]!.text).not.toContain(HEARD_LASTING);
+    expect(requests.at(-1)!.text).toContain(HEARD_LASTING);
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(0));
+  });
+
+  test("is not covered by one thing that was saved, if there was another in the same words", async () => {
+    const { asks, voice, changes } = await onCall();
+    const words = `${WORDS} And my tables should be outside.`;
+    await asks(words, [LISTS, changes, SAYS_SO]);
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(1));
+    expect(voice.given.at(-2)).toContain("nothing is saved for the rest");
+  });
+
+  test("is not taken for saved because a new call is told what was saved before it", async () => {
+    const { asks, hands, keepBusy, voice, requests, rules, changes, startsAnother } =
+      await onCall();
+    let goOn!: () => void;
+    const asked = asks(
+      "Make it the Marlin, not the Heron.",
+      [
+        LISTS,
+        changes,
+        () => {
+          goOn = keepBusy();
+          return LISTS;
+        },
+        SAYS_SO,
+        SAYS_SO,
+      ],
+      false,
+    );
+    await until(() => rules()[0] === MARLIN && requests.length === 3);
+    await hands("steer_operator", "And my tables should be outside from now on.", true);
+    await startsAnother();
+    goOn();
+    await asked;
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(0));
+  });
+
+  test.each([
+    ["on the same device", "mac"],
+    ["on another device", "pad"],
+  ])("comes after what they have typed, %s", async (_, device) => {
+    const { hands, keepBusy, follow, types, ledger, voice, requests, rules, changes } =
+      await onCall();
+    const goOn = keepBusy();
+    follow([SAYS_SO, LISTS, changes, SAYS_SO]);
+    await types(device, "Look up the opening hours of the library");
+    await until(() => requests.length === 1);
+    // Beside work of another device, the voice has none on this one to add it to.
+    await hands(device === "mac" ? "steer_operator" : "delegate_to_operator", WORDS, true);
+    expect(voice.outputs.at(-1)?.output).toEqual({ status: "queued" });
+    expect(rules()).toEqual([HERON]);
+    goOn();
+    await until(() => voice.given.some((given) => given.startsWith("completed: ")));
+    expect(rules()).toEqual([MARLIN]);
+    expect(requests.at(-1)!.text).toContain(HEARD_LASTING);
+    expect(ledger.delegationSteers()).toEqual([]);
+  });
+
+  test("is saved though they hang up before its turn comes", async () => {
+    const { hands, hangsUp, keepBusy, follow, types, requests, rules, changes } = await onCall();
+    const goOn = keepBusy();
+    follow([SAYS_SO, LISTS, changes, SAYS_SO]);
+    await types("mac", "Look up the opening hours of the library");
+    await until(() => requests.length === 1);
+    await hands("steer_operator", WORDS, true);
+    await hangsUp();
+    goOn();
+    await until(() => rules()[0] === MARLIN);
+  });
+});

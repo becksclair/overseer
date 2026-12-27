@@ -120,9 +120,11 @@ export function buildPhoneCallContextBlock(input: {
   courierCheckAvailable?: boolean;
   /** The phone line's zone. Defaults to this computer's. */
   timeZone?: string;
+  /** Defaults to the present moment. */
+  now?: Date;
 }): string {
   const isSpanish = resolveVoiceLocale(input.locale) === "es-ES";
-  const now = callClock(new Date(), input.timeZone);
+  const now = callClock(input.now ?? new Date(), input.timeZone);
   const lines: string[] = [
     "## Phone Call Runtime Context",
     `- Call direction: ${input.callDirection}`,
@@ -208,6 +210,8 @@ export function buildExternalPublicPhoneInstructions(input: {
   courierCheckAvailable?: boolean;
   allowOwnerEscalation: boolean;
   timeZone?: string;
+  /** Defaults to the present moment. */
+  now?: Date;
   validatedLessons?: readonly ValidatedPhoneCallLesson[];
   validatedLessonsOptions?: BuildValidatedPhoneCallLessonsOptions;
 }): { instructions: string; assistantName: string; locale: VoiceLocale } {
@@ -227,6 +231,7 @@ export function buildExternalPublicPhoneInstructions(input: {
       allowOwnerEscalation: input.allowOwnerEscalation,
       courierCheckAvailable: input.courierCheckAvailable,
       timeZone: input.timeZone,
+      now: input.now,
     }),
   ];
   if (input.persona.id !== "marta-public") {

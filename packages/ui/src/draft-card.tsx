@@ -1,6 +1,7 @@
 import { draftMessageSchema, type DraftCard as DraftCardState } from "@overseer/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { type StillUp, createAnsweredCard } from "./answered-card";
 import { Button } from "./button";
 
 type PendingDraft = Extract<DraftCardState, { state: "pending" }>;
@@ -23,6 +24,7 @@ const outcomeText: Record<Extract<DraftCardState, { state: "resolved" }>["outcom
   indeterminate: "Send outcome unknown. Check the conversation before sending again.",
 };
 
+type Attempt = { of: string; opening?: number; error?: string };
 type Edit = { of: string } & Record<"subject" | "body", string>;
 
 export function DraftCard({
@@ -36,16 +38,16 @@ export function DraftCard({
   actions: DraftCardActions;
   /** What was decided elsewhere. It takes the place of the buttons. */
   decided?: string;
-  /** Changes when it is open again because an answer was not taken after all. */
+  /** Changes when it is open again. Who shows it tells what became of an answer from before. */
   opening?: number;
   /** Whether the owner has typed something that is not in the draft. */
   onEdit?: (draftId: string, isUnsaved: boolean) => void;
 }) {
   const [expiredAt, setExpiredAt] = useState<number>();
-  /** Of the revision that it names, so that another one starts afresh. */
-  const [attempt, setAttempt] = useState<{ of: string; error?: string }>();
+  /** Of the revision and the opening that it names, so that another one starts afresh. */
+  const [lastAttempt, setAttempt] = useState<Attempt>();
   const [edit, setEdit] = useState<Edit>();
-  const submitting = useRef<string>(undefined);
+  const submitting = useRef<Attempt>(undefined);
   const fieldId = useId();
 
   // A closed draft can come without its text.
@@ -58,8 +60,11 @@ export function DraftCard({
   const expired = expiresAt !== undefined && expiredAt === expiresAt;
 
   const revision = shown?.revisionHash;
-  const error = attempt?.of === revision ? attempt?.error : undefined;
-  const busy = attempt !== undefined && attempt.of === revision && error === undefined;
+  const isOfNow = (attempt?: Attempt) =>
+    attempt?.of === revision && attempt?.opening === opening ? attempt : undefined;
+  const attempt = isOfNow(lastAttempt);
+  const error = attempt?.error;
+  const busy = attempt !== undefined && error === undefined;
   const isUnsaved =
     edit !== undefined && (edit.subject !== (shown?.subject ?? "") || edit.body !== shown?.body);
   // Another revision with the same text is the one that this edit made.
@@ -71,10 +76,6 @@ export function DraftCard({
     return () => clearTimeout(timer);
   }, [expiresAt]);
   useEffect(() => onEdit?.(draft.draftId, isUnsaved), [onEdit, draft.draftId, isUnsaved]);
-  useEffect(() => {
-    submitting.current = undefined;
-    setAttempt(undefined);
-  }, [opening]);
   // It is saved, so a later change by another device leaves nothing behind.
   const isSaved = edit !== undefined && !editing;
   useEffect(() => {
@@ -83,19 +84,19 @@ export function DraftCard({
 
   async function run(action: (draft: PendingDraft) => Promise<void>) {
     if (!pending || Date.now() >= pending.expiresAt) return;
-    const { revisionHash: of } = pending;
-    if (submitting.current === of) return;
-    submitting.current = of;
-    setAttempt({ of });
+    if (isOfNow(submitting.current)) return;
+    const sent: Attempt = { of: pending.revisionHash, opening };
+    submitting.current = sent;
+    setAttempt(sent);
     try {
       await action(pending);
       // The daemon's next card supplies the new revision or the durable outcome.
     } catch (failure) {
-      submitting.current = undefined;
-      setAttempt({
-        of,
-        error: failure instanceof Error ? failure.message : "The draft could not be updated.",
-      });
+      if (submitting.current === sent) submitting.current = undefined;
+      const problem =
+        failure instanceof Error ? failure.message : "The draft could not be updated.";
+      // Another one can be under way by now.
+      setAttempt((current) => (current === sent ? { ...sent, error: problem } : current));
     }
   }
   function save(change: Edit) {
@@ -104,6 +105,7 @@ export function DraftCard({
     const issue = parsed.error.issues[0]!;
     setAttempt({
       of: pending!.revisionHash,
+      opening,
       error: `${issue.path[0] === "subject" ? "Subject" : "Message"}: ${issue.message}`,
     });
   }
@@ -269,12 +271,23 @@ export function DraftCard({
   );
 }
 
-export function mountDraftCard(host: HTMLElement, actions: DraftCardActions) {
+export function mountDraftCard(
+  host: HTMLElement,
+  actions: {
+    [Name in keyof DraftCardActions]: (
+      ...of: [...Parameters<DraftCardActions[Name]>, stillUp: StillUp]
+    ) => Promise<void>;
+  },
+) {
   const root = createRoot(host);
+  const answered = createAnsweredCard();
   let draft: DraftCardState | null = null;
   /** What the owner typed for this one is nowhere else yet, so it outlasts the draft. */
   let unsaved: DraftCardState | null = null;
   function render() {
+    const { opening, stillUp } = answered.show(
+      draft?.state === "pending" ? `${draft.draftId} ${draft.revisionHash}` : undefined,
+    );
     const kept = unsaved && unsaved.draftId !== draft?.draftId ? unsaved : null;
     host.hidden = !draft && !kept;
     root.render(
@@ -282,9 +295,14 @@ export function mountDraftCard(host: HTMLElement, actions: DraftCardActions) {
         (shown) =>
           shown && (
             <DraftCard
+              // It can have text of the owner in it, so it stays and frees its buttons itself.
               key={shown.draftId}
+              opening={opening}
               draft={shown}
-              actions={actions}
+              actions={{
+                respond: (of, action) => actions.respond(of, action, stillUp),
+                edit: (of, change) => actions.edit(of, change, stillUp),
+              }}
               decided={shown === kept ? "This draft is not open here right now." : undefined}
               onEdit={onEdit}
             />

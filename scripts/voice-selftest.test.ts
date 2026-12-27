@@ -35,6 +35,7 @@ import {
   FEMALE_PARTNER_VOICES,
   fromLocalDriver,
   holdResumeCue,
+  brainRecord,
   loadSelftestBrainEnv,
   mixToMono,
   parseDtmfDigitsFromTelemetry,
@@ -1492,9 +1493,21 @@ test("--with-brain flag parses cleanly and loadSelftestBrainEnv loads only allow
     });
     // The daemon will not start with a Fireworks key beside a Codex Brain model.
     const codex = { OVERSEER_BRAIN_MODEL: "gpt-6.1-terra" };
-    expect(await loadSelftestBrainEnv({ envPath, currentEnv: codex })).toEqual({
+    expect(await loadSelftestBrainEnv({ envPath, currentEnv: codex, walled: true })).toEqual({
       OPENAI_API_KEY: "sk-test-openai",
     });
+    // On one, the stored sign-in is named where nothing else names one, and only behind the wall:
+    // a daemon outside it would renew and rewrite that sign-in.
+    const signIn = "/invented/brain-credentials.json";
+    const named = async (currentEnv: NodeJS.ProcessEnv, walled = true) =>
+      (await loadSelftestBrainEnv({ envPath, currentEnv, signIn, walled }))
+        .OVERSEER_BRAIN_CREDENTIALS;
+    expect(await named(codex)).toBe(signIn);
+    await expect(named(codex, false)).rejects.toThrow("Only a run behind the wall takes");
+    const elsewhere = { ...codex, OVERSEER_BRAIN_CREDENTIALS: "/elsewhere.json" };
+    expect(await named(elsewhere)).toBeUndefined();
+    expect(await named(elsewhere, false)).toBeUndefined();
+    expect(await named({ OVERSEER_BRAIN_MODEL: "explicit-override-model" }, false)).toBeUndefined();
     expect(loaded.OVERSEER_DATABASE).toBeUndefined();
     expect(loaded.OVERSEER_HINDSIGHT_PRODUCTION_BASE_URL).toBeUndefined();
     expect(loaded.OVERSEER_HINDSIGHT_PRODUCTION_COMPANION_TOKEN).toBeUndefined();
@@ -1507,6 +1520,51 @@ test("--with-brain flag parses cleanly and loadSelftestBrainEnv loads only allow
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+/** An answer of hers as the daemon keeps it. */
+const keptAnswer = (message: object) =>
+  JSON.stringify({ message: { role: "assistant", ...message } });
+
+test("a run's record says which models answered, with their tokens and why any failed", () => {
+  using ledger = new Database(":memory:");
+  migrateUsageLedger(ledger);
+  ledger.run(
+    "CREATE TABLE brain_transcript_entries (kind TEXT, payload TEXT, committed_at TEXT) STRICT",
+  );
+  const [before, during] = ["2026-01-01T10:00:00.000Z", "2026-01-01T11:00:00.000Z"];
+  const usage = ledger.prepare(
+    `INSERT INTO usage_events (surface, provider, model, billing_mode, pricing_version,
+      input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, reasoning_tokens,
+      total_tokens, cost_usd, created_at)
+      VALUES ('brain', 'openai-codex', 'gpt-6.1-terra', 'subscription', 'invented', ?, 20, 0, 5, 0, 0, 0, ?)`,
+  );
+  for (const [input, at] of [
+    [900, before],
+    [100, during],
+    [200, during],
+  ] as const)
+    usage.run(input, at);
+  const entry = ledger.prepare("INSERT INTO brain_transcript_entries VALUES ('message', ?, ?)");
+  entry.run(keptAnswer({ stopReason: "error", errorMessage: "An earlier one" }), before);
+  entry.run(keptAnswer({ stopReason: "stop" }), during);
+  entry.run(keptAnswer({ stopReason: "error", errorMessage: "You have hit your limit" }), during);
+
+  expect(brainRecord(ledger, Date.parse(during))).toEqual({
+    models: [
+      {
+        provider: "openai-codex",
+        model: "gpt-6.1-terra",
+        requests: 2,
+        inputTokens: 300,
+        cachedInputTokens: 40,
+        cacheWriteTokens: 0,
+        outputTokens: 10,
+      },
+    ],
+    failures: ["You have hit your limit"],
+  });
+  expect(brainRecord(ledger, Date.parse(during) + 1)).toEqual({ models: [] });
 });
 
 test("parseVoiceSelftestOptions parses and validates live partner harness hooks", () => {

@@ -343,6 +343,8 @@ test("codemode store() and load() persist across a runtime rebuilt from SQLite a
     const first = await open(ledger);
     try {
       expect(first.runtime.systemPrompt).toContain("`store(key, value)` and `load(key)`");
+      // It writes to others, and the job is all it knows of a call.
+      expect(first.runtime.systemPrompt).toContain("marked as heard on a call");
       expect(first.runtime.loadedSkills()).toEqual(["notes-plugin/notes-guide"]);
       const stored = await run(
         first.runtime,

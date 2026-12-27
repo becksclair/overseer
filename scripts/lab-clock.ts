@@ -5,6 +5,9 @@
  */
 const RealDate = Date;
 
+/** The time it is, also where this process has been put on another date. */
+export const realNow = () => RealDate.now();
+
 export function shiftClock(offsetMs: number) {
   const now = () => RealDate.now() + offsetMs;
   class ShiftedDate extends RealDate {

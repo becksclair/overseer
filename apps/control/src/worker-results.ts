@@ -107,6 +107,8 @@ type WorkerUse = z.infer<typeof workerUsesSchema>[number];
 /** What a finished run says. Only code sets `failed` and `cancelled`. */
 export type WorkerOutcome = WorkerReport["outcome"] | "unfiled" | "failed" | "cancelled";
 export type PendingDraft = { number: number; state: "saved" | "open" };
+type WorkerAction = { plugin: string; tool: string };
+
 export type WorkerResult = {
   /** Live facts from the coordinator, kept out of a worker's own report. */
   drafts?: readonly PendingDraft[];
@@ -135,6 +137,8 @@ export type WorkerResult = {
   supersededBy?: string;
   /** What the owner was asked about its calls and answered, as Overseer itself saw it. */
   cards?: readonly WorkerCard[];
+  /** Actions that its latest run had begun without a card when it was stopped, whatever it filed. */
+  cutOff?: readonly WorkerAction[];
   /** How the latest run ended that filed nothing new, and how many there were since the result. */
   followUp?: { state: "unfiled" | "failed" | "cancelled"; number: number };
   /** What the job was to find, in the words of the request that started it. */
@@ -455,10 +459,12 @@ export class WorkerResultStore {
       taskId?: string;
       /** A follow-up without it goes on with what the worker was started for. */
       about?: string;
+      /** What to tell of this turn if the daemon is gone before it can record how it ended. */
+      ifBrokenOff?: string | undefined;
     } = {},
   ): number {
     const { agentId, voiceSessionId, threadGeneration } = worker;
-    const { source, profile, requestedTier, taskId, about } = options;
+    const { source, profile, requestedTier, taskId, about, ifBrokenOff } = options;
     if (profile)
       this.#db().run("INSERT OR IGNORE INTO brain_profile_workers (thread_id) VALUES (?)", [
         `subagent:${agentId}`,
@@ -466,8 +472,8 @@ export class WorkerResultStore {
     const { lastInsertRowid } = this.#db().run(
       `INSERT INTO brain_worker_runs
        (agent_id, voice_session_id, thread_generation, state, project, profile, requested_tier,
-        task_id, about, started_at)
-       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, COALESCE(?, (SELECT about FROM brain_worker_runs
+        task_id, error, about, started_at)
+       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, COALESCE(?, (SELECT about FROM brain_worker_runs
          WHERE agent_id = ? ORDER BY seq DESC LIMIT 1)), ?)`,
       [
         agentId,
@@ -477,6 +483,7 @@ export class WorkerResultStore {
         profile ?? null,
         requestedTier ?? null,
         taskId ?? null,
+        ifBrokenOff ?? null,
         clean(about),
         agentId,
         new Date().toISOString(),
@@ -849,6 +856,20 @@ export class WorkerResultStore {
     return cards;
   }
 
+  /** What a worker had begun since its last instruction, if it was stopped before the answer. */
+  #cutOff(agentId: string, isCancelled: boolean): WorkerAction[] {
+    return this.#db()
+      .query<WorkerAction, [string, boolean]>(
+        `WITH turn AS (SELECT event_type, detail_json FROM brain_subagent_events
+           WHERE agent_id = ?1 AND seq > coalesce((SELECT max(seq) FROM brain_subagent_events
+             WHERE agent_id = ?1 AND event_type = 'input'), 0))
+         SELECT DISTINCT detail_json ->> 'plugin' AS plugin, detail_json ->> 'tool' AS tool
+         FROM turn WHERE event_type = 'mcp_call' AND detail_json ->> 'isUnsettled'
+           AND (?2 OR EXISTS (SELECT 1 FROM turn WHERE event_type = 'cancelled'))`,
+      )
+      .all(agentId, isCancelled);
+  }
+
   /** Every worker of these threads of a session that has finished something, oldest first. */
   list(voiceSessionId: string, generations: Generations): WorkerResult[] {
     const rows = this.#db()
@@ -890,6 +911,8 @@ export class WorkerResultStore {
       const asked = cards.get(run.agent_id);
       const drafts = this.pendingDrafts?.(run.agent_id);
       const used = filed(outcome) && usesOf(run, runs);
+      // The state of a run that had filed its result does not say that it was stopped afterwards.
+      const cutOff = this.#cutOff(run.agent_id, last === "cancelled");
       const result: WorkerResult = {
         handle: run.agent_id,
         taskName: scrubOwnerPointerText(run.task_name),
@@ -902,10 +925,11 @@ export class WorkerResultStore {
         ...(used && { used }),
         ...(asked && { cards: [...asked.values()] }),
         ...(drafts?.length && { drafts }),
+        ...(cutOff.length && { cutOff }),
         ...(run.decision && { decision: run.decision }),
         ...(run.reference && { reference: run.reference }),
         ...(run.uncertain && { uncertain: run.uncertain }),
-        ...(outcome === "failed" && error && { error }),
+        ...((outcome === "failed" || outcome === "cancelled") && error && { error }),
         ...(run.profile && { profile: run.profile }),
         ...(run.about && { about: run.about }),
         ...(run.project && {
@@ -990,6 +1014,8 @@ const words = {
     unfiled: "Finished, but filed no result. Read its answer through the handle.",
     failed: "The worker failed, so this says nothing about the answer. ",
     cancelled: "Stopped before it had an answer.",
+    cutOff: (actions: readonly WorkerAction[]) =>
+      `Stopped after it had begun ${actions.map(({ plugin, tool }) => `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`).join(" and ")}, so that may have gone through.`,
     reference: "Decided by: ",
     uncertain: "Still open: ",
     certain: "No open points reported.",
@@ -1083,6 +1109,8 @@ const words = {
     unfiled: "Ha terminado sin entregar un resultado. Lee su respuesta con el identificador.",
     failed: "El trabajo ha fallado, así que no dice nada sobre la respuesta. ",
     cancelled: "Se ha parado antes de tener una respuesta.",
+    cutOff: (actions: readonly WorkerAction[]) =>
+      `Se ha parado cuando ya había empezado ${actions.map(({ plugin, tool }) => `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`).join(" y ")}, así que puede haberse hecho.`,
     reference: "Lo decide: ",
     uncertain: "Queda abierto: ",
     certain: "No indica dudas.",
@@ -1149,8 +1177,12 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   if (!result.isHidden && result.drafts) body.push(...result.drafts.map(w.draft));
   if (result.interim)
     body.push(outcome === "answered" ? w.stillOpen(result.interim) : w.interim(result.interim));
-  if (result.isHidden) body.push(`${w[outcome].trim()} ${REPLY_NOT_SHOWN}`);
-  else if (outcome === "unfiled" || outcome === "cancelled") body.push(w[outcome]);
+  // What may have gone through says that it was stopped, too.
+  const ended = outcome === "cancelled" && result.cutOff ? w.cutOff(result.cutOff) : w[outcome];
+  if (result.isHidden) body.push(`${ended.trim()} ${REPLY_NOT_SHOWN}`);
+  else if (outcome === "cancelled" && result.error)
+    body.push(sentence(result.error), ...(result.cutOff ? [ended] : []));
+  else if (outcome === "unfiled" || outcome === "cancelled") body.push(ended);
   else if (outcome === "failed") body.push(w.failed + (result.error ? sentence(result.error) : ""));
   else {
     if (supersededBy) body.push(w.superseded(supersededBy));
@@ -1177,6 +1209,7 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   if (source) body.push(w.source(source.project, source.revision));
   if (result.profile) body.push(w.profile + sentence(result.profile));
   if (result.followUp) body.push(w.followUp[result.followUp.state](result.followUp.number));
+  if (result.cutOff && outcome !== "cancelled") body.push(w.cutOff(result.cutOff));
   return `[${result.handle}] ${result.taskName}. ${body.join(" ").trim()}`;
 }
 
@@ -1206,7 +1239,8 @@ const forOwner = {
 export function workerAnswer(result: WorkerResult, locale: VoiceLocale = "en"): string | undefined {
   const w = forOwner[locale];
   const { outcome, decision = "", uncertain, supersededBy, error, isHidden } = result;
-  if (isHidden || outcome === "unfiled" || outcome === "cancelled") return;
+  if (isHidden || outcome === "unfiled") return;
+  if (outcome === "cancelled") return error && sentence(error);
   if (outcome === "failed") return sentence(error ? `${w.failed}: ${error}` : w.failed);
   return [
     w[outcome] + sentence(decision),

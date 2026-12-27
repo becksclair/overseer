@@ -1726,7 +1726,7 @@ const approvalFiles = createApprovalFiles({
 });
 const actionApprovalCard = mountActionApprovalCard(
   $("#action-approval-root"),
-  async (pending, decision) => {
+  async (pending, decision, stillUp) => {
     if (!thread.ready) throw new Error("Not connected right now. Try again in a moment.");
     try {
       await sendCommand(
@@ -1735,7 +1735,8 @@ const actionApprovalCard = mountActionApprovalCard(
         pending.taskId,
       );
     } catch (error) {
-      showError(error);
+      // The card shows it, unless it has gone meanwhile.
+      if (!stillUp()) showError(error);
       throw error;
     }
   },
@@ -1762,7 +1763,7 @@ function receiveActionApproval(raw: unknown) {
 }
 
 const draftCard = mountDraftCard($("#draft-card-root"), {
-  async respond(pending, action) {
+  async respond(pending, action, stillUp) {
     if (!thread.ready) throw new Error("Not connected right now. Try again in a moment.");
     try {
       await sendCommand(
@@ -1776,11 +1777,11 @@ const draftCard = mountDraftCard($("#draft-card-root"), {
         pending.taskId,
       );
     } catch (error) {
-      showError(error);
+      if (!stillUp()) showError(error);
       throw error;
     }
   },
-  async edit(pending, change) {
+  async edit(pending, change, stillUp) {
     if (!thread.ready) throw new Error("Not connected right now. Try again in a moment.");
     try {
       await sendCommand(
@@ -1794,7 +1795,7 @@ const draftCard = mountDraftCard($("#draft-card-root"), {
         pending.taskId,
       );
     } catch (error) {
-      showError(error);
+      if (!stillUp()) showError(error);
       throw error;
     }
   },
@@ -1840,6 +1841,7 @@ const ownerCards = mountOwnerCards($("#owner-cards-root"), {
       showPendingPrompt(null);
   },
   onLateAnswer: (commandId) => void commands.accept(commandId, false, undefined),
+  onUntold: showError,
   onChange() {
     chat.cards(ownerCards.shown());
     attention.check();

@@ -184,9 +184,12 @@ export type TurnIntentRequest = {
   askIfAsked?: boolean;
   /**
    * What is saved for the user now, such as their standing rules and reminders, in their words. Given,
-   * also if it is empty, it is judged whether the turn leaves something that is kept for them wrong.
+   * also if it is empty, it is judged whether the turn leaves something that is kept for them wrong,
+   * and whether it says how something is to be done from now on.
    */
   kept?: readonly string[];
+  /** Called if it does either, so the turn is work of which something should stay. */
+  onLasting?: () => void;
   /**
    * Analysis Mode, the assistant's private diagnostic mode. `available` lets the turn ask to enter
    * it. `active` judges a turn spoken inside it, and `recall` a turn right after it that may ask
@@ -225,6 +228,8 @@ export type TurnAnswer = {
   asksMore?: { choice: string; confidence: number };
   /** Whether what is kept for the user has to change after the turn, where it was asked. */
   changesKept?: { choice: string; confidence: number };
+  /** Whether the turn says how something is to be done from now on, where it was asked. */
+  lastingWish?: { choice: string; confidence: number };
   /** What they put right that they had said before, where it was asked. */
   putsRight?: { choice: string; confidence: number };
 };
@@ -608,6 +613,30 @@ const CHANGES_KEPT: Question = {
 const CHANGES_KEPT_MIN_CONFIDENCE = 0.3;
 
 /**
+ * Asked beside it. A wish for the future said in passing sounds like talk, a request and an offer all
+ * at once, so as one more choice of the intent it loses to those. `scripts/changes-kept-eval.ts`
+ * counts it, with wishes for one time as the counterexamples.
+ */
+const LASTING_WISH: Question = {
+  name: "lasting_wish",
+  instructions:
+    "Does the user's last turn contain a standing wish for the assistant, even as an aside?",
+  choices: [
+    {
+      value: "yes",
+      description:
+        'A standing wish says how the assistant should do a kind of thing in general, also by only stating how it should be. Example: "when you book a table, ask for one outside", "my tables should be outside", "I\'d rather sit outside, for when you book"',
+    },
+    {
+      value: "no",
+      description:
+        'No standing wish. Example: "book a table outside for tonight", "sit me outside until the rain stops", "I often end up outside", "my sister always sits outside", "Ann, sit outside", "yes, outside, as I said"',
+    },
+  ],
+};
+const LASTING_WISH_MIN_CONFIDENCE = 0.25;
+
+/**
  * Asked beside it while she may use the Mac. Elsewhere a correction that it is unsure of still goes to
  * the work, as a turn that adds to it. Here that choice gives way to those of the Mac, which took "not
  * Nora, I meant her sister" for something to be done on the screen, or for talk.
@@ -797,6 +826,11 @@ const LOOKED_INTO = new Set([
   "other_work",
 ]);
 
+/**
+ * The words wait for the judge, and there is no second try. Of 4,901 recorded turns, 20 had no answer
+ * within 4 seconds.
+ */
+const TURN_TIMEOUT_MS = 8_000;
 const HANGUP_MIN_CONFIDENCE = 0.7;
 const ANALYSIS_MIN_CONFIDENCE = 0.7;
 const DESKTOP_PHRASE_MIN_CONFIDENCE = 0.75;
@@ -1098,6 +1132,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       hiddenReply,
       onAsksNoState,
       kept,
+      onLasting,
       askIfAsked,
       onLookupMode,
       signal,
@@ -1413,9 +1448,14 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           signal,
         );
       } catch (error) {
-        options.onError?.(error);
+        if (!signal?.aborted) options.onError?.(error);
         return [];
       }
+    };
+    let hasVerdict = false;
+    const giveVerdict = (verdict: JobsVerdict | undefined) => {
+      hasVerdict = true;
+      stoppable?.onVerdict(verdict);
     };
     const tellVerdict = (
       answers: Awaited<ReturnType<typeof judgeJobs>>,
@@ -1423,12 +1463,12 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     ) => {
       if (!stoppable) return;
       const verdict = jobsVerdict(stoppable.jobs, answers);
-      stoppable.onVerdict(verdict && { ...verdict, ...changed?.(verdict) });
+      giveVerdict(verdict && { ...verdict, ...changed?.(verdict) });
     };
     const judgedJobs = listed ? judgeJobs() : undefined;
     try {
       const [answer, ...additional] = await decideWithConfidence(
-        { ...options, owner },
+        { ...options, owner, timeoutMs: options.timeoutMs ?? TURN_TIMEOUT_MS },
         [
           {
             role: "developer",
@@ -1629,12 +1669,13 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(askIfAsked ? [ASKED] : []),
           ...(onAsksNoState ? [ASKS_STATE] : []),
           ...(asksPutsRight ? [PUTS_RIGHT] : []),
-          ...(kept ? [CHANGES_KEPT] : []),
+          ...(kept ? [CHANGES_KEPT, LASTING_WISH] : []),
           CALLED_OFF,
         ],
         signal,
       );
       const calledOff = additional.pop();
+      const lastingWish = kept && additional.pop();
       const changesKept = kept && additional.pop();
       const putsRight = asksPutsRight ? additional.pop() : undefined;
       const asksState = onAsksNoState && additional.pop();
@@ -1645,25 +1686,43 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       const needsScreen = askScreen ? additional.pop() : undefined;
       const callsOffReminder =
         calledOff?.choice === "reminder" && calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE;
+      const needsNoScreen =
+        needsScreen?.choice === "no" && needsScreen.confidence >= OFF_SCREEN_MIN_CONFIDENCE;
       const isOffScreen =
-        needsScreen?.choice === "no" &&
-        needsScreen.confidence >= OFF_SCREEN_MIN_CONFIDENCE &&
+        needsNoScreen &&
         !(
           operatesScreen?.choice === "yes" && operatesScreen.confidence >= OFF_SCREEN_MIN_CONFIDENCE
         );
-      const isCorrection =
-        answer?.choice === "standing_instructions" ||
-        (changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE) ||
+      const soundsLikeCorrection =
+        changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE;
+      // Not held to `isOffScreen` as well: that lost two of 110 counted corrections, which sounded
+      // like something to do on the Mac, such as "The sitter rule is wrong, drop the bit about Nora."
+      const correctsKept =
+        (soundsLikeCorrection && (!askScreen || needsNoScreen)) ||
         (putsRight?.choice === "arrangement" &&
           (askScreen
             ? isOffScreen && putsRight.confidence >= PUTS_RIGHT_MIN_CONFIDENCE.offScreen
             : putsRight.confidence >= PUTS_RIGHT_MIN_CONFIDENCE.unasked));
-      const changesKeptThings = callsOffReminder || isCorrection;
       const isForSomebodyElse = answer?.choice === "ambient";
+      const isAboutScreen =
+        needsScreen?.choice === "yes" ||
+        ((answer?.choice === "visual" || answer?.choice === "desktop") &&
+          (!needsScreen || operatesScreen?.choice === "yes"));
+      // What is on the screen, or done there, goes nowhere else for the sake of a wish. Only the
+      // question of a wish asks whether it is one for the assistant, so the surer of the two decides.
+      const isWish =
+        lastingWish?.choice === "yes" &&
+        lastingWish.confidence >= LASTING_WISH_MIN_CONFIDENCE &&
+        !isAboutScreen &&
+        !(isForSomebodyElse && answer!.confidence >= lastingWish.confidence);
+      const changesKeptThings =
+        isWish || correctsKept || callsOffReminder || answer?.choice === "standing_instructions";
       let aboutJobs = await judgedJobs;
-      if (!changesKeptThings) {
+      // A mere correction sounds like a stop to somebody who does not know what is saved, also where
+      // nobody knows whether the words are about the screen.
+      if (!changesKeptThings && !soundsLikeCorrection) {
         if (aboutJobs) tellVerdict(aboutJobs);
-      } else if (isForSomebodyElse) {
+      } else if (isForSomebodyElse && !isWish) {
         if (aboutJobs) tellVerdict(aboutJobs, () => ({ chance: 0 }));
       } else if (listed || answer?.choice === "cancel") {
         // Only somebody who knows what is saved can tell a stop from words about that. Told of it
@@ -1675,7 +1734,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         // As with any stop that cannot be judged, she asks. There can be one beside a correction
         // whatever that is taken for.
         if (!aboutJobs?.[0])
-          stoppable?.onVerdict({
+          giveVerdict({
             chance: 1,
             which: "unclear",
             asksMore: false,
@@ -1732,13 +1791,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(whichJob && { whichJob: verdictOf(whichJob) }),
           ...(asksMore && { asksMore: verdictOf(asksMore) }),
           ...(changesKept && { changesKept: verdictOf(changesKept) }),
+          ...(lastingWish && { lastingWish: verdictOf(lastingWish) }),
           ...(putsRight && { putsRight: verdictOf(putsRight) }),
         },
       );
       if (!answer) return "unsure";
-      // A request of its own, whatever it was taken for, unless it was said to somebody else. What
-      // it stops beside that is for the judge of the jobs.
-      if (changesKeptThings && !isForSomebodyElse) return activeTask ? "steer" : "delegate";
       if (LOOKED_INTO.has(answer.choice)) {
         if (shown?.choice === "phone_screen") {
           onOfferedScreen?.("yes");
@@ -1757,7 +1814,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       if (answer.choice === "visual") {
         // Something to be done on the screen is never only looked at.
         if (operatesScreen?.choice === "yes") return "desktop";
-        if (needsScreen?.choice === "no") return "none";
+        if (needsScreen?.choice !== "no") return "visual";
       }
       if (
         needsScreen?.choice === "yes" &&
@@ -1765,6 +1822,12 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         LOOKED_INTO.has(answer.choice)
       )
         return "visual";
+      // A request of its own, whatever it was taken for, unless it was said to somebody else. What
+      // it stops beside that is for the judge of the jobs.
+      if (isWish || (correctsKept && !isForSomebodyElse)) onLasting?.();
+      if (isWish || (changesKeptThings && !isForSomebodyElse))
+        return activeTask ? "steer" : "delegate";
+      if (answer.choice === "visual") return "none";
       // Only a choice offered for this turn can reach here. The selected intent
       // routes the words. It cannot grant access, unlock a held task by itself,
       // or bypass the caller and connection checks at dispatch.
@@ -1777,7 +1840,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         onThreshold?.("ANALYSIS_MIN_CONFIDENCE", ANALYSIS_MIN_CONFIDENCE);
         return answer.confidence >= ANALYSIS_MIN_CONFIDENCE ? "analysis" : "unsure";
       }
-      if (answer.choice === "standing_instructions") return activeTask ? "steer" : "delegate";
       // The host reads `acknowledge` from the answer: it leaves the last report in place.
       if (answer.choice === "ambient" || answer.choice === "acknowledge") return "desktop_comment";
       const choice =
@@ -1813,10 +1875,13 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         instant.confidence >= DESKTOP_PHRASE_MIN_CONFIDENCE
       )
         onDesktopPhrase?.(DESKTOP_PHRASES[instant.choice].phrase);
-      // What sounds like a stop may only be for her to be quiet, or be said to somebody else.
-      if (choice === "cancel" && stoppable && !listed) tellVerdict(await judgeJobs());
+      // What sounds like a stop may only be for her to be quiet, or be said to somebody else. A
+      // verdict that was given came from somebody who knows what is saved, even if it is open.
+      if (choice === "cancel" && stoppable && !hasVerdict) tellVerdict(await judgeJobs());
       return choice as TurnIntent;
     } catch (error) {
+      // After a Reset nothing is left to tell anybody.
+      if (signal?.aborted) return "unsure";
       options.onError?.(error);
       // Nobody knows whether they change something that is saved, so she asks before a job stops.
       if (judgedJobs)

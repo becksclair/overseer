@@ -40,6 +40,8 @@ function pluginServer() {
     looked: [] as string[],
     cancelled: [] as string[],
     sent: 0,
+    /** How often it was asked what a card is to show. */
+    shown: 0,
     connections: 0,
     pid: process.pid,
     /** The process before this one was still running when this one started. */
@@ -97,6 +99,7 @@ function pluginServer() {
       setInterval(() => {}, 1_000);
     }
     if (tool === "send" || tool === "wipe") state.sent += 1;
+    if (tool === "show") state.shown += 1;
     return JSON.stringify(state);
   };
   return {
@@ -476,6 +479,43 @@ describe("once its job is stopped, a call", () => {
     expect(await plugin.state()).toMatchObject({ sent: 0, connections: 1 });
   });
 
+  test("is known not to have gone out if it ends while its sign-in is read", async () => {
+    await using plugin = await connectedPlugin("http", { signIn: true });
+    const stop = new AbortController();
+    const ended = Promise.withResolvers<AllowedCallOutcome | undefined>();
+    const reading = Promise.withResolvers<void>();
+    const mayRead = Promise.withResolvers<void>();
+    const tokens = OverseerMcpOAuthProvider.prototype.tokens;
+    let isApproved = false;
+    using _ = spyOn(OverseerMcpOAuthProvider.prototype, "tokens").mockImplementation(
+      async function (this: OverseerMcpOAuthProvider) {
+        if (isApproved) {
+          reading.resolve();
+          await mayRead.promise;
+        }
+        return tokens.call(this);
+      },
+    );
+    const result = plugin.pool.callTool(
+      id,
+      "wipe",
+      { name: "v1" },
+      {
+        signal: stop.signal,
+        authorize({ outcome }) {
+          ended.resolve(outcome);
+          return (isApproved = true);
+        },
+      },
+    );
+    await reading.promise;
+    stop.abort(new Error("Stopped"));
+    await expect(result).rejects.toThrow("did not run");
+    expect(await ended.promise).toBe("not_run");
+    mayRead.resolve();
+    expect(plugin.web.sentAs).toEqual([]);
+  });
+
   test("has already gone out to a program", async () => {
     await using plugin = await connectedPlugin("stdio");
     expect((await stopAtTheLastMoment(plugin)).cameTo).toBe("done");
@@ -537,6 +577,22 @@ describe("once its job is stopped, a call", () => {
       "did not run. The job it belongs to was stopped first.",
     );
     expect({ asked, cards }).toEqual({ asked: [], cards: 0 });
+  });
+
+  test("does not read what an action is about if the stop comes as that begins", async () => {
+    await using plugin = await connectedPlugin("stdio");
+    let isStopped = false;
+    const options = {
+      authorize: () => true,
+      isStopped() {
+        if (!isStopped) queueMicrotask(() => (isStopped = true));
+        return isStopped;
+      },
+    };
+    await expect(plugin.pool.callTool(id, "book", { name: "v1" }, options)).rejects.toThrow(
+      "The job it belongs to was stopped first.",
+    );
+    expect((await plugin.state()).shown).toBe(0);
   });
 
   test("does not read its message again over a new connection", async () => {

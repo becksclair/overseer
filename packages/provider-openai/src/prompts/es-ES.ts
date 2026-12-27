@@ -296,6 +296,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   notWork:
     "Se ha entendido que puedes contestarlo tú, así que no se ha consultado ni iniciado nada para ello. Respóndele tú misma, en tu propia voz.",
   answerHer: "Respóndele tú misma, en tu propia voz.",
+  nothingDone:
+    "Esto se ha tomado por charla, así que no se ha consultado, iniciado, cambiado ni guardado nada para ello.",
   handOverAgain:
     "Sobre el traspaso que acabas de hacer: si en realidad pedía algo que hay que mirar o hacer, vuelve a pasarlo una vez más y no se retendrá por el mismo motivo. No digas que lo vas a mirar, ni que algo no está, sin hacerlo.",
   heldWords: (words) => `Sobre sus palabras «${words}».`,

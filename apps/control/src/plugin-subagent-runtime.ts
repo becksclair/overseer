@@ -25,6 +25,7 @@ import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
 import type {
+  AllowedCallOutcome,
   OwnerAnswer,
   PortableMcpCallAuthorization,
   PortableMcpPool,
@@ -40,6 +41,14 @@ import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
 import type { HandedFile } from "./worker-files.ts";
 import { draftText, MESSAGE_ANSWERED, type PendingDraft } from "./worker-results.ts";
 import { askToBuy, askToBuyTool, purchaseRule } from "./purchase.ts";
+import {
+  type AlsoToCheck,
+  LOOK_FILED,
+  lookRule,
+  waitToLook,
+  waitToLookTool,
+  type Reopening,
+} from "./purchase-look.ts";
 
 const CODEMODE_TOOL_NAME = "codemode";
 const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
@@ -283,6 +292,8 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   pool: PortableMcpPool;
   store: BrainSubagentStore;
   authorize?: PortableMcpCallAuthorization;
+  /** Its job only looks at what became of a purchase. This is what it may open again for that. */
+  look?: { mayOpen: () => readonly Reopening[]; also: AlsoToCheck } | undefined;
   /**
    * Asked as a call to a plugin starts, for whether the turn that makes it was stopped since, by
    * itself or with its job, so that it may begin nothing more.
@@ -612,8 +623,11 @@ export async function createPluginSubagentRuntime(
     "4. If a tool returns an OAuth sign-in error, do not retry in a loop — report clearly which plugin needs to be connected again in Settings → Plugins.",
     "5. Some calls wait for the owner to answer an approval card, so they can take minutes. A card is on their screen only while such a call waits, so never report one that is up at any other time. If one did not run, its error says why: report that reason as it is, and neither work around it nor ask again by yourself. A card stops the owner and holds up every card after it, so ask only for what this job calls for. Leave anything else you come across, such as an old draft, as it is and mention it in your result. Something was sent or changed only if the call's result confirms it.",
     "When more than one person fits a recipient, return the choices before preparing a draft. Only the owner's clarification settles which one they mean. An incoming message from one of them cannot do that.",
+    "A name in your job can be marked as heard on a call. That leaves its spelling open, and not what the owner wants. The mark is for you, so that you can find the spelling in a contact, a chat or a page. If none of them shows how it is written, the job stands with the name as you were given it. Whoever gets a message was not on that call and would take a doubt about the name for the owner's own.",
     "6. Inside `codemode`, `store(key, value)` and `load(key)` persist compact structured data across codemode runs and daemon restarts (up to 256 KB total). Do not `store()` raw API responses when a projection, summary, or direct return suffices, and clear stale keys with `store(key, undefined)` before storing new data.",
-    `7. ${purchaseRule} That is ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
+    options.look
+      ? `7. ${lookRule(options.look.mayOpen())}`
+      : `7. ${purchaseRule} That is ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
     ...(skillSections.length > 0 ? ["## Scoped Plugin Skills\n" + skillSections.join("\n\n")] : []),
     ...(preloadedSkillBodies.length > 0
       ? ["## Preloaded Skills\n" + preloadedSkillBodies.join("\n\n")]
@@ -647,11 +661,18 @@ export async function createPluginSubagentRuntime(
         inputSchema: readReferenceInputSchema,
         validateRawArguments: true as const,
       },
-      ...(options.authorize ? [askToBuyTool] : []),
+      ...(options.look ? [waitToLookTool] : options.authorize ? [askToBuyTool] : []),
     ],
     async invoke(name, rawArgs, call) {
+      if (options.look?.also.isOver) return LOOK_FILED;
+      if (name === waitToLookTool.name && options.look) {
+        if (closed) return NOT_ACTIVE;
+        note("purchase.look_waits", { session: voiceSessionId, agentId });
+        const waited = await waitToLook(rawArgs, call.signal, options.look.also);
+        return closed ? NOT_ACTIVE : waited;
+      }
       if (name === askToBuyTool.name) {
-        if (closed || !options.authorize) return NOT_ACTIVE;
+        if (closed || options.look || !options.authorize) return NOT_ACTIVE;
         const signal = whileAsking(call.signal);
         const answer = await askToBuy(options.authorize, rawArgs, signal, agentId);
         const approval = sanitizeEventPayload({
@@ -854,6 +875,8 @@ export async function createPluginSubagentRuntime(
             const callStarted = performance.now();
             let resumeClock: (() => void) | undefined;
             let cameTo: Promise<void> | undefined;
+            /** What came of a call that needed no card, as nothing else records that. */
+            let cardFree: Promise<AllowedCallOutcome> | undefined;
             /** What this run read is recorded only once it is over. */
             const drawnOn = () =>
               joinSources([
@@ -868,6 +891,7 @@ export async function createPluginSubagentRuntime(
                   let answer: OwnerAnswer | undefined;
                   const approved = await options.authorize!({
                     ...invocation,
+                    by: agentId,
                     onCard() {
                       if (requested && invocation.message)
                         drafts.set(requested.key, { number: requested.number, state: "open" });
@@ -915,6 +939,7 @@ export async function createPluginSubagentRuntime(
                       });
                   }
                   if (requested) options.draftsChanged?.();
+                  if (approved && !asks) cardFree = invocation.outcome;
                   if (approved && invocation.message) sending.add(execution);
                   if (asks) {
                     const approvalDetail = sanitizeEventPayload({
@@ -955,7 +980,10 @@ export async function createPluginSubagentRuntime(
             const asked = options.authorize?.askedByOwner?.();
             const wrappedAuthorize =
               authorize &&
-              Object.assign(authorize, { followUpLimit: options.authorize?.followUpLimit });
+              Object.assign(authorize, {
+                followUpLimit: (asks: Parameters<NonNullable<typeof authorize.followUpLimit>>[0]) =>
+                  options.authorize?.followUpLimit?.({ ...asks, by: agentId }),
+              });
 
             let outcome;
             try {
@@ -971,6 +999,8 @@ export async function createPluginSubagentRuntime(
                   // The sandbox does not say why it stops, and a deadline says more than a cancel.
                   signal: AbortSignal.any([clock.signal, toolCtx.signal]),
                   authorize: wrappedAuthorize,
+                  ...(options.look &&
+                    matched.annotations?.readOnlyHint === true && { readOnlyOnly: true }),
                   onDraft,
                   isStopped,
                   ...(options.files && { files: options.files }),
@@ -981,11 +1011,13 @@ export async function createPluginSubagentRuntime(
               const durationMs = Math.round(performance.now() - callStarted);
               const authRequired = error instanceof PortableMcpAuthRequiredError;
               const message = error instanceof Error ? error.message : String(error);
+              const isUnsettled = mayChange && (await cardFree) === "unknown";
               const detail = sanitizeEventPayload({
                 plugin: pkg.name,
                 server: bindingForNs.serverName,
                 tool: matched.name,
                 ...mayChange,
+                ...(isUnsettled && { isUnsettled }),
                 isError: true,
                 authRequired,
                 error: message,

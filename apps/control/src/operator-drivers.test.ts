@@ -151,12 +151,53 @@ describe("operator drivers", () => {
       { ...selected, OVERSEER_BRAIN_MODEL: latest.replace("1214", "1215") },
       { ...selected, OVERSEER_BRAIN_MODEL: "accounts/fireworks/models/deepseek-v4p1-flash-1214" },
       { OVERSEER_FIREWORKS_KEY_FILE: selected.OVERSEER_FIREWORKS_KEY_FILE },
-      { ...selected, OVERSEER_BRAIN_MODEL: "gpt-6.1-terra" },
+      { ...selected, OVERSEER_BRAIN_MODEL: "gpt-6.1-tera" },
       { ...selected, OVERSEER_FIREWORKS_KEY_FILE: "relative.key" },
       { ...selected, OVERSEER_BRAIN_CREDENTIALS: selected.OVERSEER_FIREWORKS_KEY_FILE },
       { ...selected, OVERSEER_BRAIN_BASE_URL: "http://127.0.0.1:8081" },
     ])
       expect(() => fireworksKeyFromEnvironment(invalid)).toThrow("Fireworks");
+  });
+  test("a Fireworks key beside a ChatGPT model stays usable and selects nothing", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "fireworks-beside-"));
+    const key = join(directory, "api.key");
+    await writeFile(key, "fw_test-only\n", { mode: 0o600 });
+    const environment = {
+      OVERSEER_BRAIN_MODEL: DEFAULT_BRAIN_MODEL,
+      OVERSEER_FIREWORKS_KEY_FILE: key,
+      OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials(),
+    };
+    const configured = brainFromEnvironment(environment, NO_TRANSCRIPTS);
+    const drivers = new OperatorDrivers(fakeT3().manager, configured, () => "brain");
+    try {
+      expect(fireworksKeyFromEnvironment(environment)).toBe(key);
+      expect(configured.foreground).toBeUndefined();
+      expect(configured.model).toBe(DEFAULT_BRAIN_MODEL);
+      expect(drivers.brainSelection({ ...T3_MODEL, options: [] })).toEqual(BRAIN_MODEL);
+      expect(drivers.brainChoices().map(({ model }) => model)).toEqual([
+        DEFAULT_BRAIN_MODEL,
+        latest,
+        glm,
+      ]);
+      // A session that began on Fireworks keeps its model and has a key for it.
+      const model = {
+        instanceId: FIREWORKS_PROVIDER,
+        model: latest,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      };
+      const old = await drivers.bind({ ...BRAIN_TARGET, model });
+      expect(old.target.model).toEqual(model);
+      await configured.manager.probe(undefined, FIREWORKS_PROVIDER);
+
+      for (const invalid of [
+        { ...environment, OVERSEER_FIREWORKS_KEY_FILE: "relative.key" },
+        { ...environment, OVERSEER_BRAIN_CREDENTIALS: key },
+      ])
+        expect(() => fireworksKeyFromEnvironment(invalid)).toThrow("Fireworks");
+    } finally {
+      await drivers.close();
+      await rm(directory, { force: true, recursive: true });
+    }
   });
   test("only an explicit priority leaves the live Ultrafast router", () => {
     const name = "OVERSEER_FIREWORKS_SERVICE_TIER";

@@ -241,7 +241,7 @@ try {
   );
   const disposable = await startDisposableAndroidAcceptanceDaemon(repositoryRoot, {
     displayName: "Android OpenAI coding acceptance",
-    brain: await loadSelftestBrainEnv({ optional: true }),
+    brain: await loadSelftestBrainEnv({ optional: true, walled: true }),
     acceptanceDelegationInstruction: instruction,
   });
   cleanupDaemon = disposable.cleanup;

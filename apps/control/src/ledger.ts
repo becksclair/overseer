@@ -187,6 +187,7 @@ import { migrateJobAlerts } from "./job-alerts.ts";
 import { migrateOwnWriting, readOwnWriting, writeOwnWriting } from "./own-writing.ts";
 import {
   addCodingSendTask,
+  addCodingStopId,
   dropCancelledSends,
   migrateCodingWorkerJobs,
   migrateStockCodingJobs,
@@ -239,9 +240,11 @@ import {
   whatHoldsThread,
   writeHistory,
 } from "./continued-thread.ts";
+import { asOfThread } from "./delivery-thread.ts";
 import {
   addOperatorLanes,
   hasOperatorLanes,
+  generationsSinceReset,
   type NextThread,
   type ThreadOrigin,
   IS_IN_LANE,
@@ -1762,6 +1765,7 @@ export class Ledger {
     // anything at all.
     if (version < 84) this.transaction(() => addCodingSendTask(this.database));
     if (version < 90) this.transaction(() => addOperatorLanes(this.database));
+    if (version < 91) this.transaction(() => addCodingStopId(this.database));
     if (version < 81 && !this.moveToMainConversation(version)) return;
     // Add later versions below. They never run on a ledger whose move failed.
     if (version < 82)
@@ -1806,7 +1810,7 @@ export class Ledger {
         settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
-    if (version < 90) this.database.exec("PRAGMA user_version = 90");
+    if (version < 91) this.database.exec("PRAGMA user_version = 91");
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */
@@ -3543,6 +3547,19 @@ export class Ledger {
   }
 
   /**
+   * Why the thread of a session has to keep its model for now. Each reason ends once nothing runs.
+   * A result that a call was to be told is none: it is on record for the session, whichever thread
+   * goes on, and one that a call may not have heard would otherwise count for good.
+   */
+  whatHoldsModel(sessionId: string, threadGeneration: number): string | undefined {
+    return (
+      this.openWorkInside(sessionId) ??
+      this.settlingInside(sessionId) ??
+      whatHoldsThread(this.database, sessionId, threadGeneration)
+    );
+  }
+
+  /**
    * Goes on with another model in a new thread, which begins with the history of the present one and
    * takes over what it has open. A stop leaves either the old one or all of the new one.
    */
@@ -3556,8 +3573,8 @@ export class Ledger {
     bindingOf: (generation: OperatorGeneration) => OperatorBinding,
   ): OperatorGeneration {
     return this.transaction(() => {
-      this.assertSessionLifecycleIdleInside(sessionId, "Changing the model");
-      const held = whatHoldsThread(this.database, sessionId, from);
+      this.assertSessionNotFrozenInside(sessionId);
+      const held = this.whatHoldsModel(sessionId, from);
       if (held) throw new Error(`Changing the model is blocked ${held}`);
       const old = this.database
         .query<
@@ -8001,7 +8018,8 @@ export class Ledger {
       return "while the operator is settling";
   }
 
-  private sessionLifecycleBlockerInside(
+  /** What belongs to a request that has not ended. */
+  private openWorkInside(
     sessionId: string,
     endedTaskIds: readonly string[] = [],
   ): string | undefined {
@@ -8052,6 +8070,19 @@ export class Ledger {
       return "by an outstanding operator action";
     if (outstanding("delegation_steers", ["pending", "dispatching", "indeterminate"]))
       return "by an outstanding delegation steer";
+  }
+
+  private settlingInside(sessionId: string): string | undefined {
+    if (this.settlingOwnersInside().some((settling) => !settling || settling === sessionId))
+      return "while the operator is settling";
+  }
+
+  private sessionLifecycleBlockerInside(
+    sessionId: string,
+    endedTaskIds: readonly string[] = [],
+  ): string | undefined {
+    const openWork = this.openWorkInside(sessionId, endedTaskIds);
+    if (openWork) return openWork;
     const outstandingCallback = this.database
       .query<{ found: number }, [string, string]>(`
         SELECT 1 AS found FROM delegations d
@@ -8077,8 +8108,7 @@ export class Ledger {
       `)
       .get(sessionId);
     if (pendingSettings !== null) return "by a pending settings update";
-    if (this.settlingOwnersInside().some((settling) => !settling || settling === sessionId))
-      return "while the operator is settling";
+    return this.settlingInside(sessionId);
   }
 
   private assertSessionResetAllowedInside(
@@ -9312,9 +9342,20 @@ export class Ledger {
     });
   }
 
+  /**
+   * What the app has not confirmed yet. It counts as of the present thread if that goes on from the
+   * one that it was sent in, but nothing from before a Reset does.
+   */
   clientDeliveries(input: unknown): ClientDeliveryBatch {
     const request = clientDeliveryReadSchema.parse(input);
     const binding = this.assertClientDeliveryFence(request);
+    const { from } = generationsSinceReset(
+      this.database,
+      request.voiceSessionId,
+      binding.threadGeneration,
+    );
+    const isEarlier = (generation: number) =>
+      generation >= from && generation < binding.threadGeneration;
     const receipt = this.database
       .query<ClientDeliveryReceiptRow, [string, string, number]>(`
         SELECT * FROM client_delivery_receipts
@@ -9325,8 +9366,9 @@ export class Ledger {
       receipt &&
       receipt.owner === request.owner &&
       receipt.connection_epoch === request.connectionEpoch &&
-      receipt.thread_generation === binding.threadGeneration &&
-      receipt.context_epoch === binding.contextEpoch
+      (isEarlier(receipt.thread_generation) ||
+        (receipt.thread_generation === binding.threadGeneration &&
+          receipt.context_epoch === binding.contextEpoch))
         ? receipt.through_cursor
         : 0;
     const deliveries = this.database
@@ -9344,7 +9386,10 @@ export class Ledger {
         request.afterCursor,
         CLIENT_DELIVERY_LIMITS.maxBatch,
       )
-      .map((row) => this.mapClientDelivery(row));
+      .map((row) => {
+        const delivery = this.mapClientDelivery(row);
+        return isEarlier(row.thread_generation) ? asOfThread(delivery, binding) : delivery;
+      });
     return clientDeliveryBatchSchema.parse({
       schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
       voiceSessionId: request.voiceSessionId,
