@@ -260,6 +260,17 @@ export class CallRecords {
       .run(endedAt, Number(isPrivate), sessionId, callId);
   }
 
+  /** The calls that were up at this time and are over, the last first. Private ones are left out. */
+  endedAround(at: string): { sessionId: string; startedAt: string; endedAt: string }[] {
+    return this.#database
+      .query<{ sessionId: string; startedAt: string; endedAt: string }, [string, string]>(`
+        SELECT voice_session_id AS sessionId, started_at AS startedAt, ended_at AS endedAt
+        FROM call_records WHERE started_at <= ? AND ended_at >= ? AND private = 0
+        ORDER BY started_at DESC
+      `)
+      .all(at, at);
+  }
+
   /** Adds to what is known of a call that goes on. Later states of the same answer replace earlier. */
   saveUnheard(sessionId: string, callId: string, change: Partial<Unheard>) {
     this.#database

@@ -6,15 +6,16 @@ import { describe, expect, test } from "bun:test";
 import { type HeardJudge, OpenAiLiveGateway } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { session } from "./chat-lane-fixture.ts";
+import { MAC, session } from "./chat-lane-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import { write } from "./typed-work-fixture.ts";
+import { type Step, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
 const POCKET = "pocket";
 const ASKED = "Tell Nora when it closes";
+const WAITS = "It waits.";
 const BYE = "That's all, bye!";
 /** It never gets this quiet, however slow the machine is. */
 const NO_PAUSE_MS = 3_600_000;
@@ -25,10 +26,16 @@ const OUTCOMES = [
   ["unknown", "It closes at ten", "got no answer", "Nobody knows if it went out."],
 ] as const;
 
+/** The IDs of the work that she was given to write about. */
+const given = (request: string) =>
+  [...request.matchAll(/\\"id\\":\\"(task-[^\\]+)\\"/gu)].map(([, id]) => id!);
+
+const takesForKnown: Step = (request) => ["write_to_owner", { already_known: given(request) }];
+
 /** The owner has asked for a message in the chat on the Mac, and is on a call on the phone. */
 async function brisk(what: (typeof OUTCOMES)[number][0] = "sent") {
   /** What went to her: silently as "thinking", to say as "commentary". */
-  const given: { kind: string; text: string }[] = [];
+  const reached: { kind: string; text: string }[] = [];
   /** What the judge takes for the outcome told to them. */
   const telling = new Set<string>();
   const judgeHeard: HeardJudge = async ({ dialogue, results, unread, isReplyDue }) => {
@@ -69,7 +76,7 @@ async function brisk(what: (typeof OUTCOMES)[number][0] = "sent") {
       send(data) {
         const { type, content } = JSON.parse(String(data));
         const kind = /^session\.(\w+)\.append$/u.exec(type)?.[1];
-        if (kind) given.push({ kind, text: String(content) });
+        if (kind) reached.push({ kind, text: String(content) });
       },
       close() {},
     }),
@@ -85,7 +92,7 @@ async function brisk(what: (typeof OUTCOMES)[number][0] = "sent") {
   enrollPhone(work.ledger, "handset");
   const desk = await all.owner();
   const text = OUTCOMES.find(([each]) => each === what)![1];
-  await desk.say("nora", ASKED, [], [write(text), { says: "It waits." }]);
+  await desk.say("nora", ASKED, [], [write(text), { says: WAITS }]);
   const card = await desk.card();
   const pocket = await work.owner(POCKET, "handset");
   const { epoch } = pocket.socket;
@@ -104,16 +111,25 @@ async function brisk(what: (typeof OUTCOMES)[number][0] = "sent") {
     ...all,
     desk,
     card,
-    given,
     telling,
     owner: speaks("input"),
     she: speaks("output"),
     /** What reached her in this way with these words. */
     reached: (kind: string, words: string) =>
-      given.filter((each) => each.kind === kind && each.text.includes(words)),
+      reached.filter((each) => each.kind === kind && each.text.includes(words)),
     /** She takes what they said for a request. */
     handsOff: (id: string) => push("session.delegation.created", { delegation: { id } }),
     hangUp: () => openAiCall(work.runtime, "DELETE", { sessionId: POCKET, connectionEpoch: epoch }),
+    /** What came of it that reached the owner as it is. The first answer is theirs to read as well. */
+    alerts: () =>
+      work.ledger.phoneErrands
+        .listInboxItems({ kind: "job_result" })
+        .filter(({ priority, summary }) => priority === "high" && summary !== WAITS),
+    posts: () =>
+      work.ledger
+        .replay(MAC, 0)
+        .events.filter(({ eventId }) => eventId.startsWith("own-post:"))
+        .map(({ payload }) => (payload as { text: string }).text),
     /** What she was given to write about after the call. */
     toWrite: () =>
       work.requests
@@ -143,12 +159,43 @@ describe.each(OUTCOMES)("a call without a pause, and the message: %s", (what, _,
     expect(c.toWrite()).toEqual([]);
   });
 
-  test("she writes of it after the call if she did not tell them", async () => {
+  test("she learns after the call that it ended on it, and that nothing shows they know", async () => {
     const c = await brisk(what);
     c.desk.approve(c.card);
     await until(() => c.reached("thinking", fact).length > 0);
+    // Whoever asked for something and approved it can seem to know the rest.
+    c.work.follow([takesForKnown, takesForKnown]);
     c.desk.socket.close();
     await c.hangUp();
-    await until(() => c.toWrite().some((text) => text.includes(ASKED)));
+    await until(() => c.alerts().length > 0);
+    const [first, second] = c.toWrite();
+    for (const words of [
+      ASKED,
+      "The owner approved something for this. That does not show that they know what came of it.",
+      "It ended while the owner was on a call with you, from ",
+      "Nothing shows that they heard of it there.",
+    ])
+      expect(first).toContain(words);
+    expect(second).toContain("clearly shows that they know what came of it");
+    expect(c.alerts()).toHaveLength(1);
+  });
+
+  test("it is hers to write if they hang up right after the tap", async () => {
+    const c = await brisk(what);
+    const answer = c.work.holdAnswers();
+    c.desk.approve(c.card);
+    await until(() => c.work.notes.length > 0);
+    c.desk.socket.close();
+    await c.hangUp();
+    await Bun.sleep(300);
+    expect([c.toWrite(), c.reached("thinking", fact)]).toEqual([[], []]);
+    c.work.follow([(request) => ["write_to_owner", { message: told, covers: given(request) }]]);
+    answer();
+    await until(() => c.toWrite().length > 0);
+    const [facts] = c.toWrite();
+    expect(facts).toContain("The owner approved something for this.");
+    expect(facts).not.toContain("on a call with you");
+    await until(() => c.posts().includes(told));
+    expect(c.alerts()).toEqual([]);
   });
 });

@@ -6790,6 +6790,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       standingInstructions: () => ownerRules(sessionId),
     }),
     transaction: (work) => ledger.database.transaction(work)(),
+    callAt(at) {
+      const call = callRecords.endedAround(at).find(({ sessionId }) => isOwnersSession(sessionId));
+      if (!call) return;
+      const { full } = clockIn(options.ownerClock?.timeZone, true);
+      return { from: full(call.startedAt), to: full(call.endedAt) };
+    },
     answersSince(sessionId, after) {
       const answers = readSharedTurns(ledger.database, sessionId, { after }).turns.filter(
         ({ message }) => message.role === "assistant" && !message.isHidden,

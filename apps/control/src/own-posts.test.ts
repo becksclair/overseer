@@ -20,7 +20,7 @@ import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall, resetCommand } from "./runtime-fixture.ts";
-import { type MayWrite, OwnPosts } from "./own-posts.ts";
+import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { everyCommit } from "./test-support.ts";
 import { WorkerResultStore } from "./worker-results.ts";
@@ -2063,15 +2063,21 @@ function alone(isHeld = false, opens = true) {
     turns: () => turns,
     onCall,
     /** Work ends, by default on the Mac. Another session has its own outcome in `settled`. */
-    ends(sessionId = "mac", outcome = "At nine.", toldInChat?: () => Promise<boolean>) {
+    ends(
+      sessionId = "mac",
+      outcome = "At nine.",
+      { toldInChat, approved }: Partial<Pick<EndedWork, "toldInChat" | "approved">> = {},
+    ) {
       let isUntold = true;
       posts.offer({
         id: sessionId === "mac" ? "job" : sessionId,
         ...(toldInChat && { toldInChat }),
+        ...(approved && { approved }),
         sessionId,
         about: "When does the bakery open?",
         status: "finished",
         outcome,
+        endedAt: new Date().toISOString(),
         forCall: "The bakery opens at nine.",
         sources: [],
         isUntold: () => isUntold,
@@ -2088,12 +2094,8 @@ function alone(isHeld = false, opens = true) {
       whenFree();
     },
     turn: () => turn,
-    writes: () =>
-      turn!.context.tools!.invoke(
-        "write_to_owner",
-        { message: "It opens at nine.", covers: ["job"] },
-        { toolCallId: "write" },
-      ),
+    writes: (args: object = { message: "It opens at nine.", covers: ["job"] }) =>
+      turn!.context.tools!.invoke("write_to_owner", args, { toolCallId: "write" }),
   };
 }
 /** She has been given a finished job and has not answered. */
@@ -2114,7 +2116,7 @@ describe("one turn, without a daemon", () => {
   test("a late verdict cannot settle a changed result or hold the operator", async () => {
     const { ends, turn, settled, posts, turns } = alone();
     const verdict = Promise.withResolvers<boolean>();
-    ends("mac", "At nine.", () => verdict.promise);
+    ends("mac", "At nine.", { toldInChat: () => verdict.promise });
     expect(turns()).toBe(0);
     ends("mac", "At ten.");
     await until(() => turn() !== undefined);
@@ -2125,6 +2127,44 @@ describe("one turn, without a daemon", () => {
     posts.takes(endOf(turn()!.commandId));
     await until(() => settled.length > 0);
     expect(settled).toEqual(["alert"]);
+  });
+
+  test.each([
+    ["already_known", false, false, "alert"],
+    ["already_known", true, false, "alert"],
+    ["not_worth_a_message", false, false, "alert"],
+    // That it was done, as they wanted, can wait for them in the inbox.
+    ["not_worth_a_message", true, false, "inbox"],
+    // She has answered them since, and may know that it was about this.
+    ["already_known", false, true, "inbox"],
+    ["not_worth_a_message", false, true, "inbox"],
+  ] as const)(
+    "work that they approved, left as %s (done: %s, answered since: %s), reaches them as: %s",
+    async (as, isDone, isAnswered, settledAs) => {
+      const { ends, turn, writes: calls, settled, posted } = alone();
+      ends("mac", "Nobody knows.", { approved: { isDone, mayHaveRead: () => isAnswered } });
+      await until(() => turn() !== undefined);
+      const leaves = () => calls({ [as]: ["job"] });
+      if (settledAs === "alert") {
+        expect(await leaves()).toMatchObject({
+          written: false,
+          reason: expect.stringContaining("clearly shows that they know"),
+          open: ["job"],
+        });
+        expect(settled).toEqual([]);
+      }
+      expect(await leaves()).toMatchObject({ written: false, open: [] });
+      expect([settled, posted]).toEqual([[settledAs], []]);
+    },
+  );
+
+  test("she can still write of what they approved after she took it for known", async () => {
+    const { ends, turn, writes: calls, settled, posted } = alone();
+    ends("mac", "Refused.", { approved: { isDone: false, mayHaveRead: () => false } });
+    await until(() => turn() !== undefined);
+    await calls({ already_known: ["job"] });
+    expect(await calls()).toMatchObject({ written: true, open: [] });
+    expect([settled, posted]).toEqual([["told"], ["It opens at nine."]]);
   });
 
   test("goes on when earlier work of its thread reports its end", async () => {
