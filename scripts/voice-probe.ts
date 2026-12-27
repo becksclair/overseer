@@ -80,7 +80,7 @@ const personas = loadBundledPersonas();
 const skyphoneSkills = await loadSkyphoneSkills();
 if (!skyphoneSkills.length) throw new Error("Her phone playbooks could not be loaded");
 
-function sessionFor({ persona: id, brief }: ProbeSpec) {
+function sessionFor({ persona: id, brief }: ProbeSpec, now = new Date()) {
   const persona = personas.get(id)!;
   const locale = resolveVoiceLocale(persona.language);
   const { instructions } = buildExternalPublicPhoneInstructions({
@@ -90,6 +90,7 @@ function sessionFor({ persona: id, brief }: ProbeSpec) {
     outboundBrief: brief,
     skyphoneSkills,
     allowOwnerEscalation: true,
+    now,
   });
   return { locale, instructions, voice: resolvePersonaVoice(persona, "openai") };
 }
@@ -98,13 +99,12 @@ export const digest = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
 
 /** Changes with anything she is told about how to speak, and with how a code is written for her. */
-export function wordingOf(persona: ProbeSpec["persona"]) {
-  const { instructions, voice } = sessionFor({
-    persona,
-    brief: "40066718, 5WB2203K7, RES-0014, +44 7700 900 338",
-    lines: [],
-  });
-  return digest([instructions.replaceAll(callClock(new Date()), ""), voice]);
+export function wordingOf(persona: ProbeSpec["persona"], now = new Date()) {
+  const { instructions, voice } = sessionFor(
+    { persona, brief: "40066718, 5WB2203K7, RES-0014, +44 7700 900 338", lines: [] },
+    now,
+  );
+  return digest([instructions.replaceAll(callClock(now), ""), voice]);
 }
 
 export type Reading = { says: string; said: string; heard: string[]; wrong: boolean };
