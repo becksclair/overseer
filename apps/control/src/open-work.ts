@@ -1,3 +1,4 @@
+import type { OperatorLane } from "@overseer/operator-contract";
 import { areNamed, asCarried, type PhoneErrandState, type Sources } from "@overseer/protocol";
 import {
   isUnconfirmedJob,
@@ -64,6 +65,8 @@ type Options = {
   ) => { id: string; taskId: string | undefined; isStopping: boolean } | undefined;
   /** By the owner's calendar. */
   isToday: (atMs: number) => boolean;
+  /** For a thread of this session, which knows its own work: what that has is left out. */
+  exceptLane?: OperatorLane | undefined;
 };
 
 /**
@@ -206,6 +209,7 @@ function workOf(
     isToday,
   } = options;
   const { database } = ledger;
+  const exceptLane = askedOn ? undefined : options.exceptLane;
   // Nobody has worked on it yet, or only its request is named, and that is the owner's own.
   const own: Sources = [];
   const isElsewhere = askedOn !== undefined;
@@ -233,6 +237,7 @@ function workOf(
   for (const running of options.running) {
     if (running.sessionId !== sessionId || !isOwnersTask(running)) continue;
     listed.add(running.taskId);
+    if (running.lane === exceptLane) continue;
     const { step, waitsFor, sources } = activeWork(sessionId, running.taskId) ?? {};
     const state: OpenWorkState = running.cancelledBy
       ? "stopping"
@@ -272,13 +277,22 @@ function workOf(
     if (offered !== undefined) works.push({ what: offered, state: "offered", sources: own });
   }
   for (const task of ledger.queuedTaskDispatches())
-    if (task.sessionId === sessionId && !listed.has(task.taskId) && isOwnersTask(task)) {
+    if (
+      task.sessionId === sessionId &&
+      task.lane !== exceptLane &&
+      !listed.has(task.taskId) &&
+      isOwnersTask(task)
+    ) {
       const work = requested(task, "held", task.queuedAt ?? task.createdAt);
       work.job = jobOf(task.taskId, task.instruction, work.what, { isHeld: true });
       works.push(work);
     }
 
-  const generations = ledger.currentGenerations(sessionId);
+  const exceptThread =
+    exceptLane && ledger.operatorGeneration(sessionId, exceptLane)?.threadGeneration;
+  const generations = ledger
+    .currentGenerations(sessionId)
+    .filter((generation) => generation !== exceptThread);
   const helpers = generations.flatMap((it) => ledger.subagents.atWork(sessionId, it));
   for (const { agentId, taskName, since } of helpers) {
     const sources = helperNameSources(options, sessionId, agentId, isElsewhere);

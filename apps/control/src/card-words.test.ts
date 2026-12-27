@@ -74,6 +74,8 @@ async function onCall(call: "standard" | "later" = "standard") {
       work.follow([write(text)]);
       desk.socket.send(task("mac", epoch, "send", `Tell Nora: ${READ_OUT}`));
     },
+    /** What the call was given of the card itself, and not of the request that was typed. */
+    ofCard: () => voice.noted.filter(({ key }) => key.startsWith("approval-card:")),
     waits: () => until(() => voice.noted.some(({ brief }) => brief.startsWith("Waiting"))),
     /** What the call was given of a card's text, and of not having seen it. */
     texts: () => about().filter((told) => !isUnseen(told)),
@@ -91,7 +93,7 @@ describe("a message that waits for the owner's approval during a call", () => {
     ["short", WRITTEN],
     ["longer than one append", `${"A café in every line. ".repeat(200)}The end.`],
   ])("is known to the voice word for word (%s)", async (_length, text) => {
-    const { work, desk, voice, asks, waits, texts, unseen } = await onCall();
+    const { work, desk, ofCard, asks, waits, texts, unseen } = await onCall();
     asks(text);
     const card = await desk.card();
     await waits();
@@ -104,7 +106,7 @@ describe("a message that waits for the owner's approval during a call", () => {
     expect(told!.sources).toEqual([{ kind: "connector", ref: "messenger" }]);
     expect(told!.isCurrent!()).toBe(true);
     expect(unseen()).toEqual([]);
-    expect(JSON.stringify(voice.noted)).not.toContain("café");
+    expect(JSON.stringify(ofCard())).not.toContain("café");
 
     desk.approve(card);
     await until(() => work.state("send") === "completed");
@@ -569,14 +571,14 @@ describe("a message that waits on the owner's Mac while they are on a call elsew
   );
 
   test("is known to a call on the Mac itself as open there alone, once a secret comes in", async () => {
-    const { voice, work, desk, asks, waits } = await onCall();
+    const { ofCard, work, desk, asks, waits } = await onCall();
     asks(WRITTEN);
     await desk.card();
     await waits();
     work.ledger.conversation.withhold("mac");
     recordTaskSources(work.ledger.database, "mac", "task-send", "kept-out");
-    await until(() => voice.noted.length === 2);
-    expect(voice.noted[1]!.brief).toContain("is open only on this device, due to a secret.");
+    await until(() => ofCard().length === 2);
+    expect(ofCard()[1]!.brief).toContain("is open only on this device, due to a secret.");
   });
 
   test("is not left as waiting if a Reset of the Mac takes its card away", async () => {

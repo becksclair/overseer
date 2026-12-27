@@ -52,19 +52,26 @@ async function typing(sources: Sources = MAIL, more: object = {}) {
     ...call,
     operator,
     given: () => given.filter(({ key }) => key === "typed:typed"),
+    /** What she was given of its end. */
+    ending: () => given.filter(({ key }) => key === "typed:typed").slice(1),
     ended: () => until(() => ["completed", "failed", "cancelled"].includes(stateOf("typed")!)),
   };
 }
 
 describe("a request that is typed during a call", () => {
-  test("reaches her silently with its answer once it has ended", async () => {
+  test("reaches her silently as it comes in, and with its answer once it has ended", async () => {
     const c = await typing();
     try {
-      expect(c.given()).toEqual([]);
+      const [came, ...more] = c.given();
+      expect(came!.brief).toContain(
+        'The owner has just typed a request in this chat: "Find the ferry"',
+      );
+      expect(came).toMatchObject({ sources: [], bare: true });
+      expect(more).toEqual([]);
       operatorReply(c.operator, "reply", "The ferry leaves at nine.");
       operatorFinish(c.operator, "end");
       await c.ended();
-      const [note, ...others] = c.given();
+      const [note, ...others] = c.ending();
       expect(note!.brief).toContain("Find the ferry");
       expect(note!.brief).toEndWith("The answer: The ferry leaves at nine.");
       expect(note).toMatchObject({ sources: MAIL, bare: true });
@@ -72,7 +79,7 @@ describe("a request that is typed during a call", () => {
       // Nothing is said of it, and the request made by voice needs no such note.
       expect(c.openAiRealtime.outputs).toHaveLength(1);
       expect(c.openAiRealtime.watched.filter(({ key }) => key.startsWith("typed:"))).toHaveLength(
-        1,
+        2,
       );
     } finally {
       await c.close();
@@ -90,7 +97,7 @@ describe("a request that is typed during a call", () => {
       operatorReply(c.operator, "reply", `${answer}<${tag}>${left}</${tag}>`);
       operatorFinish(c.operator, "end");
       await c.ended();
-      const { brief } = c.given()[0]!;
+      const { brief } = c.ending()[0]!;
       const [read, hers] = brief.split("this was written for you to deal with");
       expect(read).toContain(`The answer: ${answer}${left}`);
       expect(hers).toContain(`“${left}”`);
@@ -112,8 +119,8 @@ describe("a request that is typed during a call", () => {
       await until(() => c.operator.actions.length > tries);
       operatorFail(c.operator, "end-again", "The timetable is gone");
       await c.ended();
-      expect(c.given()[0]!.brief).toContain("has failed");
-      expect(c.given()[0]!.brief).toContain("The timetable is gone");
+      expect(c.ending()[0]!.brief).toContain("has failed");
+      expect(c.ending()[0]!.brief).toContain("The timetable is gone");
     } finally {
       await c.close();
     }
@@ -129,9 +136,12 @@ describe("a request that is typed during a call", () => {
       operatorReply(c.operator, "reply", `The ferry leaves.\n<${tag}>Ferry at nine.</${tag}>`);
       operatorFinish(c.operator, "end");
       await c.ended();
-      expect(c.given()).toMatchObject([{ sources: [] }]);
-      expect(c.given()[0]!.brief).toContain("has been answered");
-      expect(c.given()[0]!.brief).not.toMatch(/ferry/iu);
+      expect(c.ending()).toMatchObject([{ sources: [] }]);
+      expect(c.ending()[0]!.brief).toContain("has been answered");
+      expect(c.ending()[0]!.brief).not.toMatch(/ferry/iu);
+      // As it comes in there are only their own words, unless it is private from the start.
+      if (more !== undefined && "ingestionPolicy" in more)
+        expect(c.given()[0]!.brief).not.toMatch(/ferry/iu);
     } finally {
       await c.close();
     }
@@ -169,11 +179,11 @@ describe("a request that is typed during a call", () => {
       operatorReply(c.operator, "reply", "The ferry leaves at nine.");
       operatorFinish(c.operator, "end");
       await c.ended();
-      expect(c.given()).toEqual([]);
+      expect(c.ending()).toEqual([]);
       connected.resolve();
       expect((await answer).status).toBe(200);
-      await until(() => c.given().length > 0);
-      expect(c.given()).toEqual([
+      await until(() => c.ending().length > 0);
+      expect(c.ending()).toEqual([
         expect.objectContaining({ brief: expect.stringContaining("The ferry leaves at nine.") }),
       ]);
     } finally {

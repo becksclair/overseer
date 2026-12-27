@@ -1,6 +1,6 @@
 # A lane of her own
 
-Design for the rest of stage 3 of [ADR 0005](adr/0005-one-continuous-conversation.md): Kate answers in the chat while a long job runs, and can change model. Built so far are her prompt for what the owner types outside a call, and steps 1, 2, 3, 4 and 6 of the [order](#order-each-step-shipping-alone) below: the chat has its own thread and its own model where there is a usable Anthropic key, and goes on while a job of a call runs. Without a key, or with `OVERSEER_CHAT_LANE=0`, everything runs in `work`.
+Design for the rest of stage 3 of [ADR 0005](adr/0005-one-continuous-conversation.md): Kate answers in the chat while a long job runs, and can change model. Built so far are her prompt for what the owner types, and steps 1, 2, 3, 4 and 6 of the [order](#order-each-step-shipping-alone) below: the chat has its own thread and its own model where there is a usable Anthropic key, and goes on while a call is up and while a job of a call runs. Without a key, or with `OVERSEER_CHAT_LANE=0`, everything runs in `work`, and what is typed during a call waits for the work of that call.
 
 In the whole daemon one foreground task may be unfinished in each lane. One `OperatorSlot` and one event subscription per lane enforce that. So a job left over from a call holds up the next work of a call, and no chat.
 
@@ -8,10 +8,10 @@ In the whole daemon one foreground task may be unfinished in each lane. One `Ope
 
 | Lane   | Takes                                                         | Thread                                               |
 | ------ | ------------------------------------------------------------- | ---------------------------------------------------- |
-| `chat` | What the owner types outside a call                           | A new one, Kate's own                                |
+| `chat` | What the owner types, also while a call is up                 | A new one, Kate's own                                |
 | `work` | Everything else: work from a call, phone errands, Mac control | The session's present one, with its prompt and cache |
 
-Some of what is typed belongs to the work as well: while a call is up or the owner has handed the Mac over in that session, and a request that comes with a window, a chosen Drive document or a contact, as only `work` can look at those. A session that somebody else called first stays one thread, with the limits of a caller. Where the owner has a chat, a caller is refused and the owner is told.
+Some of what is typed belongs to the work as well: while the owner has handed the Mac over in that session, and a request that comes with a window, a chosen Drive document or a contact, as only `work` can look at those. A session that somebody else called first stays one thread, with the limits of a caller. Where the owner has a chat, a caller is refused and the owner is told.
 
 A lane has one thread per session and one unfinished task. **No thread ever serves two lanes.** Everything below rests on that.
 
@@ -28,7 +28,9 @@ A lane has one thread per session and one unfinished task. **No thread ever serv
 - **What became of approvals,** once they are answered. A card that still waits in the other lane is not told.
 - **What is open:** requests, helpers, coding jobs and phone errands of both.
 
-The `chat` thread begins with the history of `work`, so none of that is news to it.
+The `chat` thread begins with the history of `work`, so none of that is news to it. A request is saved before its prompt is put together, so of two that come in at the same moment, the later one always knows of the other.
+
+**During a call** both are at it at once: the voice hands its work to `work`, and what is typed is answered in `chat`. The voice is told silently when a typed request comes in, in its words, and when it has ended, with the answer. She neither reads it out nor answers it, and knows of it if they speak about it. The words of a private one stay out of both notes. If the same message to the same person is asked for in both ways, the check for repeats at the send holds the second one back on a card, also if both began in the same moment. A plugin with full access has no such check, and there it is left to what each side knows.
 
 **A long job of her own.** She hands it to a helper, which already runs outside the slot, and ends her turn. When to do that is her judgment. A message typed while she still works joins that run at its next step, as an addition from a call does today.
 
@@ -40,7 +42,11 @@ If it is unclear, or the judge is not sure enough, nothing is stopped. Only a si
 
 **On another device.** The list has the jobs of every session in the owner's conversation, each with its device, and a stop reaches them as an answer to a card does. The daemon checks both sessions again when the stop arrives. A call with somebody else, and a session outside of the conversation, can stop nothing elsewhere. Kate then says that it goes on. She says that a job has stopped only after the daemon has ended it and its helpers. A message that the owner approved is still sent, so if that takes longer than a few seconds she first hears that the stop was asked for, and later that the job has stopped. No result of such a job comes on the call, so she is given this to say, with the name of the job if the call may know it. The daemon takes the same Cancel from an app on another device. The apps have no button for that yet.
 
-**An addition names no job.** What is said to be added goes to the call's own work, or begins new work if there is none. The `work` thread knows what the chat is at, so it can tell when the words were about that.
+**A spoken addition names no job.** What is said to be added goes to the call's own work, or begins new work if there is none. The `work` thread knows what the chat is at, so it can tell when the words were about that.
+
+**A typed one is passed on by the chat.** Each prompt of the `chat` thread lists the work outside of it, with an ID and what it is at. If a message is about such work, she passes it on with `add_to_other_work` or stops the work with `stop_other_work`. Whether it is about that is her judgment. The work gets the owner's message word for word, once, and nothing else of the chat. It must be work from a call. If that has not begun, the message is stored with it (`delegation_steers`) and goes with its first prompt, so already its first step goes by it. That happens once, also across a restart, and not at all if the work is stopped before. A private message is not passed on. A stop is the owner's Cancel, with the helpers of that work, and the call hears of it.
+
+**Work on another device** is on that list as well, and takes a message in the same way. In the thread of that work, such a message comes beside the prompt and not as its text, so it leaves the thread again if its device is withheld, Reset or deleted. What the work had not been given by then it never gets. Of a device that is withheld, the list says only that something runs there. That can be stopped, but takes no message.
 
 **In the app** Cancel stops the newest task of the session that still runs, and the one before it when pressed again.
 
@@ -58,7 +64,7 @@ If it is unclear, or the judge is not sure enough, nothing is stopped. Only a si
 
 **A stopped coding job can go on.** Kate can write to it again, and it takes up its work in the same thread. While T3 is still stopping it, she is told to wait for that. An instruction that was written before a stop, and still waited for a judgment, a card or its turn, is not sent afterwards, because it would revive the job. Its card goes away, and she is told why. If T3 never confirmed the task and the thread has had no run, she is told to start a new job instead. Each stop has an ID of its own (`stop_id`), because T3 carries out a repeated one only once. Built.
 
-**Neither lane may instruct, interrupt or close a helper of the other.** `list_agents` and `read_agent` show them, and every other tool says that they belong to the other thread. Only the owner's Cancel reaches across. Built.
+**Neither lane may instruct, interrupt or close a helper of the other.** `list_agents` and `read_agent` show them, and every other tool says that they belong to the other thread. Only the owner's Cancel reaches across, from the app, a call or `stop_other_work`. Built.
 
 ## What else depends on the single slot
 

@@ -314,6 +314,7 @@ const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
   "spawn_agent",
   "wait_agent",
   // The same twice is as good as once, or a card comes first.
+  "add_to_other_work",
   "cancel_after_call_playback",
   "draft_message",
   "end_phone_call",
@@ -326,6 +327,7 @@ const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
   "remove_watch_rule",
   "session_plan_update",
   "show_in_conversation",
+  "stop_other_work",
   "stop_watching_t3_thread",
   "unsubscribe_connector_event",
   "walk_to_place",
