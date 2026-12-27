@@ -324,7 +324,7 @@ const later = (request: string) => spawn("Look", { look_after_purchase: approval
 const asItIs = [later, later];
 /** How often she was told so in the last of these requests to the model. */
 const putOff = (requests: { text: string }[]) =>
-  requests.at(-1)!.text.split("No look was started yet").length - 1;
+  requests.at(-1)!.text.split("Nobody is looking after this purchase yet").length - 1;
 
 type Does = (tools: ReturnType<typeof handsOf>) => Promise<string>;
 /** What a scripted worker does with its tools. */
