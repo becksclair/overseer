@@ -7,6 +7,8 @@ export const LOOK_FIELD = "look_after_purchase";
 /** What a question about a purchase asks for. */
 export type PurchaseOrder = {
   shop: string;
+  /** Each with its quantity, in one line. */
+  items: string;
   /** With its currency, as the card shows it. */
   price: string;
 };
