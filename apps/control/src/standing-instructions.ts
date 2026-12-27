@@ -333,7 +333,7 @@ export function bindStandingTools(
       confirmation:
         change.action === "delete"
           ? "Briefly confirm which standing rule was removed."
-          : "The owner wants to hear that it was saved, and not only that you will do it. Tell them once, conversationally and in your own words, that this is now kept with their standing rules.",
+          : "The owner wants to hear that it was saved, and not only that you will do it. Tell them once, conversationally and in your own words, that this is now kept with their standing rules (in Spanish, their “instrucciones permanentes”).",
     };
   };
 }
