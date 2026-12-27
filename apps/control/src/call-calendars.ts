@@ -1,9 +1,14 @@
 /**
  * Who answers from the owner's calendars on a call. The voice was given them and has no tool to
  * look further. The operator has no calendar for work that was handed over on a call, so it leaves
- * the answer to the voice. Each of them has to know this, or both wait for the other to look.
+ * the answer to the voice. Each of them has to know this, or both wait for the other to look. What
+ * the owner types meanwhile is answered in the chat, which can read the same calendars itself.
  */
+import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { z } from "zod";
 import type { AmbientSlots } from "./ambient-context.ts";
+import { type DeviceCalendar, deviceCalendarItems } from "./device-calendar.ts";
+import { wallClock } from "./reminders.ts";
 
 const REACH = {
   deviceCalendar:
@@ -41,3 +46,63 @@ export function callCalendarContext(slots: Slots | undefined, tag?: string): str
   if (stopped)
     return `${stopped} If a question rests on those plans, use another calendar if your tools have one. If they have none, say right away that the plans cannot be checked now. Anywhere else you could look is an offer, not something to keep Bex waiting for.`;
 }
+
+export const callCalendarTool = {
+  name: "read_call_calendar",
+  description:
+    "Read the calendars that the owner's device shares with the call that they are on, as it last sent them: every event from two days before to three days after. The voice assistant on that call has the same. Any other day is unknown, not free.",
+  inputSchema: z.strictObject({}),
+  validateRawArguments: true,
+} as const;
+
+/** What the device last shared with a call. */
+export type CallCalendar = { snapshot: DeviceCalendar; sentAtMs: number; timeZone: string };
+
+/**
+ * For a request that the owner typed while the call was up. `read` gives what is shared by then, or
+ * nothing if the device has stopped sharing. `isReplaced` knows what another calendar has changed.
+ */
+export const callCalendarRead = (
+  read: () => CallCalendar | undefined,
+  isReplaced: (version: string) => boolean = () => false,
+) => ({
+  bind: (isAuthorized: () => boolean) =>
+    ({
+      tools: [callCalendarTool],
+      async invoke(name, args, { signal }) {
+        if (signal?.aborted || !isAuthorized())
+          return { kind: "denied", reason: "Calendar read is no longer authorized" };
+        if (name !== callCalendarTool.name || !callCalendarTool.inputSchema.safeParse(args).success)
+          return { kind: "denied", reason: "Invalid calendar read request" };
+        const calendar = read();
+        if (!calendar)
+          return {
+            kind: "unavailable",
+            reason:
+              "The device has stopped sharing its calendar with the call. What it holds is unknown, not empty.",
+          };
+        const { snapshot, sentAtMs, timeZone } = calendar;
+        if (snapshot.overflow)
+          return {
+            kind: "unavailable",
+            reason:
+              "The device has more events around today than it can share with a call, so it sent none of them. What they are is unknown, not empty.",
+          };
+        const events = deviceCalendarItems(snapshot, "en", timeZone, Date.now(), sentAtMs)
+          .filter(({ isReach }) => !isReach)
+          .map(({ text, version, fact = version }) =>
+            fact && isReplaced(fact)
+              ? `${text} (since moved or cancelled in another calendar of the owner)`
+              : text,
+          );
+        const data = {
+          sentAt: wallClock(sentAtMs, timeZone),
+          timeZone,
+          covers: "From two days before sentAt to three days after. A later change can be missing.",
+          events,
+        };
+        return { kind: "untrusted", source: "call-calendar", data };
+      },
+    }) satisfies OperatorToolBinding,
+});
+export type CallCalendarRead = ReturnType<typeof callCalendarRead>;

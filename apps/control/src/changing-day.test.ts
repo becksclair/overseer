@@ -1254,9 +1254,10 @@ test("a request typed during a call is answered in the chat, with no note for th
   const typed = await day.type("The roofer can come tomorrow at 10:15.");
   expect(typed).not.toContain("for-voice");
   expect(typed).not.toContain("leave that question to the voice assistant");
-  // Here it cannot look, and it knows whom the owner could ask.
-  expect(typed).toContain("Out of reach: calendar, mail, and notes, so what is there is unknown");
-  expect(typed).toContain("was given some of the owner's calendar and notes.");
+  // It can look in the calendar itself. For the notes it knows whom the owner could ask.
+  expect(typed).toContain("own tools (calendar shared with the call,");
+  expect(typed).toContain("Out of reach: mail and notes, so what is there is unknown");
+  expect(typed).toContain("was given some of the owner's notes.");
 });
 
 test("work from a public persona is not told where the owner's things are", async () => {

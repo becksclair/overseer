@@ -2,6 +2,7 @@ import {
   learnFromPreviousToolName,
   markCorrectionToolName,
 } from "./learning/brain-learning-tools.ts";
+import { callCalendarTool } from "./call-calendars.ts";
 import { getCallWeather } from "./daemon-tool-policy.ts";
 import { standingTools } from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
@@ -50,6 +51,8 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   endPhoneCallToolName,
   sendDtmfToolName,
   endVoiceCallToolName,
+  // It comes with a call, as the one above does.
+  callCalendarTool.name,
 ]);
 
 const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [

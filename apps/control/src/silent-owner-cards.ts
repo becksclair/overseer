@@ -25,6 +25,7 @@ import {
   UNSUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME,
   UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME,
 } from "./connector-event-tools.ts";
+import { callCalendarTool } from "./call-calendars.ts";
 import { PEEK_CONTEXT_TOOL_NAME, SEARCH_POINTERS_TOOL_NAME } from "./context-pointer-peek.ts";
 import { fastmailReadToolName } from "./fastmail-read.ts";
 import { gmailLabelReadToolName } from "./gmail-label-read.ts";
@@ -86,6 +87,7 @@ const ONLY_READ: ReadonlySet<string> = new Set([
   "get_session_voice",
   "get_daemon_health",
   "get_call_weather",
+  callCalendarTool.name,
   "find_android_intents",
   "find_nearby_place",
   voicePlaces.name,

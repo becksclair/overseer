@@ -12,6 +12,7 @@ export const EXCLUDE_CAPTURE = "exclude-from-memory";
 /** The outside sources that a tool result comes from, by the name in its fence. */
 const KINDS: Readonly<Record<string, readonly SourceKind[]>> = {
   "google-calendar": ["calendar"],
+  "call-calendar": ["calendar"],
   pa_calendar: ["calendar"],
   phone_calendar: ["calendar"],
   obsidian: ["notes"],

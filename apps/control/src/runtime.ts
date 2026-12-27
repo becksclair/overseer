@@ -531,7 +531,12 @@ import { keypadDocRef, PhoneCallObservation } from "./phone-call-observation.ts"
 import { DEFAULT_IMAGE_FIT_MAX_BYTES, fitImage } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
-import { callCalendarContext, heldCalendars } from "./call-calendars.ts";
+import {
+  type CallCalendar,
+  callCalendarContext,
+  callCalendarRead,
+  heldCalendars,
+} from "./call-calendars.ts";
 import {
   addsNothing,
   NOTHING_TO_ADD,
@@ -2393,6 +2398,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     calendarAtMs?: number;
     /** Which of the device's calendars that covers. */
     calendarScope?: string;
+    /** The device sent one and has taken it back since. A dropped connection does not do that. */
+    hasWithdrawnCalendar?: boolean;
   };
   const androidCallIntents = new Map<string, AndroidCallIntent>();
   type OpenAiCreation = {
@@ -3030,7 +3037,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const endCallsForDevice = async (deviceId: string) => {
     const endCall = async (sessionId: string) => {
       const intent = androidCallIntents.get(sessionId);
-      if (intent) intent.ended = true;
+      if (intent) intent.ended = intent.hasWithdrawnCalendar = true;
 
       const creation = creatingOpenAiCalls.get(sessionId);
       if (creation) {
@@ -4496,6 +4503,43 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.openAiRealtime?.isCallActive?.({ voiceSessionId: sessionId, providerSessionId }) ===
         true;
     if (isCurrent()) return { isCurrent, read: () => callWeatherData(surroundings.measured) };
+  };
+  /**
+   * The calendar that a device shares with the call that is up, for what the owner types meanwhile,
+   * on that device or another one. The request keeps what was shared if they hang up before it is
+   * answered, unless the device takes it back.
+   */
+  const calendarForTyped = (sessionId: string) => {
+    const isSharing = (callId: string) => {
+      const intent = androidCallIntents.get(callId);
+      return !!intent?.calendar && !intent.ended && hasLiveCall(callId) && isOwnersSession(callId);
+    };
+    const callId = isSharing(sessionId)
+      ? sessionId
+      : isOwnersPart(sessionId)
+        ? [...androidCallIntents.keys()].find((id) => isOwnersPart(id) && isSharing(id))
+        : undefined;
+    const intent = callId && androidCallIntents.get(callId);
+    if (!intent) return;
+    const ambient =
+      creatingOpenAiCalls.get(callId)?.ambient ?? openAiConnections.get(callId)?.ambient;
+    let shared: CallCalendar | undefined;
+    const read = () => {
+      if (intent.hasWithdrawnCalendar) return;
+      const { calendar, calendarAtMs: sentAtMs } = intent;
+      if (calendar && sentAtMs !== undefined)
+        shared = {
+          snapshot: calendar,
+          sentAtMs,
+          timeZone:
+            ambient?.timeZone ??
+            intent.callDevice?.timeZone ??
+            Intl.DateTimeFormat().resolvedOptions().timeZone,
+        };
+      return shared;
+    };
+    read();
+    return callCalendarRead(read, (version) => ambient?.slots.replaced(version) === true);
   };
   const effectivePhonePersona = (
     sessionId: string,
@@ -7357,6 +7401,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         }),
                       previousTask: previousTaskOf(claimed),
                       ...(canReachOtherWork && { otherWork: otherWorkOf(claimed) }),
+                      ...(currentTrustTier === "owner" && {
+                        callCalendar: calendarForTyped(claimed.sessionId),
+                      }),
                     },
                   );
             // A correction of a completed file change has only file tools.
@@ -9796,6 +9843,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 return;
               const changed = snapshot !== null && intent.calendar !== undefined;
               intent.calendar = snapshot ?? undefined;
+              intent.hasWithdrawnCalendar = snapshot === null;
               intent.calendarAtMs = Date.now();
               intent.calendarScope = scope;
               const connection = openAiConnections.get(sessionId);

@@ -1,6 +1,8 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import type { AmbientSource } from "./ambient-context.ts";
-import { callCalendarContext } from "./call-calendars.ts";
+import { callCalendarContext, callCalendarRead, callCalendarTool } from "./call-calendars.ts";
+import type { DeviceCalendar } from "./device-calendar.ts";
+import { wallClock } from "./reminders.ts";
 
 const told = (complete: AmbientSource[], { hasStopped = false, isTyped = false } = {}) =>
   callCalendarContext(
@@ -37,4 +39,60 @@ test("a calendar that is no longer shared leaves only the other one to answer fr
   const none = told([], { hasStopped: true })!;
   expect(none).toContain("say right away that the plans cannot be checked now");
   expect(none).not.toContain("for-voice");
+});
+
+const isRoofer = (version: string) => version.endsWith("roofer");
+
+describe("what the chat reads of the calendar that a call has", () => {
+  const sentAtMs = Date.now();
+  const today = new Date(sentAtMs).toISOString().slice(0, 10);
+  const plan = (title: string) =>
+    ({
+      title,
+      allDay: false,
+      start: `${today}T10:00:00Z`,
+      endExclusive: `${today}T11:00:00Z`,
+    }) as const;
+  const read = (
+    snapshot: DeviceCalendar,
+    {
+      isReplaced,
+      isAuthorized = true,
+      args = {},
+    }: { isReplaced?: (version: string) => boolean; isAuthorized?: boolean; args?: object } = {},
+  ) =>
+    callCalendarRead(() => ({ snapshot, sentAtMs, timeZone: "UTC" }), isReplaced)
+      .bind(() => isAuthorized)
+      .invoke(callCalendarTool.name, args, { toolCallId: "read" });
+
+  test("names each event, and one that another calendar has changed since", async () => {
+    const events = [plan("Pottery class"), plan("Roofer")];
+    expect(await read({ events }, { isReplaced: isRoofer })).toEqual({
+      kind: "untrusted",
+      source: "call-calendar",
+      data: {
+        sentAt: wallClock(sentAtMs, "UTC"),
+        timeZone: "UTC",
+        covers: "From two days before sentAt to three days after. A later change can be missing.",
+        events: [
+          expect.stringMatching(/ · Pottery class$/u),
+          expect.stringMatching(/ · Roofer \(since moved or cancelled in another calendar/u),
+        ],
+      },
+    });
+  });
+
+  test("says that there are none, and never takes too many for none", async () => {
+    expect(await read({ events: [] })).toMatchObject({ kind: "untrusted", data: { events: [] } });
+    expect(await read({ events: [], overflow: true })).toMatchObject({
+      kind: "unavailable",
+      reason: expect.stringContaining("unknown, not empty"),
+    });
+  });
+
+  test("is nothing without the right to it", async () => {
+    const events = [plan("Pottery class")];
+    expect(await read({ events }, { isAuthorized: false })).toMatchObject({ kind: "denied" });
+    expect(await read({ events }, { args: { day: today } })).toMatchObject({ kind: "denied" });
+  });
 });

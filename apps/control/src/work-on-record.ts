@@ -298,6 +298,7 @@ const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
   "op_list_items",
   "op_resolve_secret",
   "peek_context",
+  "read_call_calendar",
   "phone_calendar_list",
   "public_web_fetch",
   "public_web_search",
