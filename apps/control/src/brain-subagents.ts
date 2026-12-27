@@ -2029,7 +2029,6 @@ export class BrainSubagentCoordinator {
             if (!running) return spawn();
             const allowed = authorize?.lookAfter?.(purchase, input.plugins ?? []);
             if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
-            allowed.joins();
             const joined = await this.#alsoCheck(
               running,
               input,
@@ -2037,7 +2036,10 @@ export class BrainSubagentCoordinator {
               sessionContext,
               params.taskId,
             );
-            return joined ?? spawn();
+            if (!joined) return spawn();
+            // Whoever was not told of the purchase does not look after it.
+            if (joined.kind !== "denied") allowed.joins();
+            return joined;
           });
         }
 

@@ -911,6 +911,19 @@ describe("once the job with the approval has ended its turn after a possible cli
       expect(at.reason()).not.toContain("Pens & Co");
     });
 
+    test.each([true, false])(
+      "once the look that runs is at one approved since then as well, settled: %p",
+      async (isClear) => {
+        const at = await request("full_access");
+        at.lookAfter(await buys(at, "buyer", false));
+        expect(await goesOn(at, "other")).toBeTrue();
+        at.joinsLook(await buys(at, "second buyer", isClear, { shop: "Pens & Co" }));
+        expect(await goesOn(at, "other")).toBeTrue();
+        expect(at.reason()).toContain("EUR 23.40 at Pens & Co");
+        expect(at.reason()).not.toContain("Paper & Twine");
+      },
+    );
+
     test("after the start of a second look came to nothing", async () => {
       const at = await request("full_access");
       const settled = await buys(at, "buyer", true);

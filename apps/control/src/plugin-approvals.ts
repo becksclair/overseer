@@ -2017,9 +2017,7 @@ export class PluginApprovals {
             for (const one of open) delete one.isLookedAfter;
           };
         };
-        const joins = () => {
-          if (target.isLookedAfter) target.isLookedAfter = "this";
-        };
+        const joins = () => void (target.isLookedAfter = "this");
         return Object.assign(look, { mayOpen, begin, joins, taskId: scope.taskId });
       },
       followUpLimit(call: ToolOfServer & { arguments: Record<string, unknown>; by?: string }) {
