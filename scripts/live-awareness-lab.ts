@@ -781,7 +781,7 @@ export async function openLab(options: {
       closers.push(connector.stop);
       await connector.setup(home);
     }
-    const credentials = await loadSelftestBrainEnv();
+    const credentials = await loadSelftestBrainEnv({ walled: true });
     const apiKey = projectOpenAiKey();
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
     const environment = daemonEnvironment(process.env, credentials, apiKey);

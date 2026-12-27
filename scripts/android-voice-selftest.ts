@@ -13,7 +13,7 @@ import {
 } from "./android-acceptance-enrollment.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import { transcribeVoiceFixture } from "./voice-fixture-service.ts";
-import { labDatabase } from "./lab-wall.ts";
+import { blankSignIns, labDatabase } from "./lab-wall.ts";
 import { NO_PURPOSE, projectOpenAiKey } from "./project-env.ts";
 import { loadSelftestBrainEnv } from "./voice-selftest.ts";
 
@@ -98,6 +98,7 @@ async function verifySpokenAnswer(
   await writeFile(join(evidence, "spoken-answer.json"), JSON.stringify(verdict, null, 2), {
     mode: 0o600,
   });
+  await blankSignIns(evidence);
   if (!verdict.passed)
     throw new Error(
       `Incorrect code in ${!verdict.operatorMatched ? "Brain task completion" : "emulator speaker audio"}; see ${evidence}`,
@@ -219,7 +220,7 @@ async function main() {
   const run = await startDisposableAndroidAcceptanceDaemon(root, {
     emulatorLoopback: true,
     displayName: "Overseer emulator demo",
-    brain: await loadSelftestBrainEnv({ optional: true }),
+    brain: await loadSelftestBrainEnv({ optional: true, walled: true }),
   });
   const route = `tcp:${run.daemonPort}`;
   let enrolled: (() => Promise<void>) | undefined;
@@ -355,6 +356,8 @@ async function main() {
         if (forwarded) await adb("reverse", "--remove", route);
       },
       run.cleanup,
+      // The evidence folder has copies of what the daemon kept, taken while it ran.
+      () => blankSignIns(evidence),
       async () => {
         process.off("SIGINT", abort);
         process.off("SIGTERM", abort);

@@ -180,7 +180,15 @@ import {
 } from "./live-awareness-lab.ts";
 import { spendDesk } from "./lab-spend-gate.ts";
 import type { DraftKept } from "./synthetic-whatsapp.ts";
-import { assertPlain, glance, isCodexBrainModel, labDatabase, labWrite } from "./lab-wall.ts";
+import {
+  assertPlain,
+  blankSignIns,
+  glance,
+  isCodexBrainModel,
+  labDatabase,
+  labWrite,
+  withoutSignIns,
+} from "./lab-wall.ts";
 import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
   callerFault,
@@ -1723,7 +1731,7 @@ export async function run(
   if (sittings.some((sitting) => sitting?.turns.some(({ files }) => files?.length))) {
     const named =
       process.env.OVERSEER_BRAIN_MODEL ||
-      (await loadSelftestBrainEnv({ optional: true })).OVERSEER_BRAIN_MODEL;
+      (await loadSelftestBrainEnv({ optional: true, walled: true })).OVERSEER_BRAIN_MODEL;
     if (isCodexBrainModel(named)) {
       console.error(
         `${id}: not started. It attaches files, which ${named ?? "her default model"} does not take.`,
@@ -1948,7 +1956,8 @@ export async function run(
     } finally {
       desk?.close();
       closed = true;
-      await lab.close();
+      // This side copied from the lab into folders of the run that the daemon never had.
+      await lab.close().finally(() => blankSignIns(evidence));
     }
     closedAt = Date.now();
     // Made now that the daemon has ended, when nothing can swap what they read and write.
@@ -1958,7 +1967,8 @@ export async function run(
   /** What answered for her since a moment. A failure is said here too, so that a run can stop. */
   const brainSince = (since: number) => {
     const brain = lab.brain(since);
-    for (const why of brain.failures ?? []) console.log(`  Her model failed: ${why}`);
+    for (const why of brain.failures ?? [])
+      console.log(`  Her model failed: ${withoutSignIns(why)}`);
     return brain;
   };
   /** A look that breaks says nothing of her, and must not cost the evidence of a paid call. */

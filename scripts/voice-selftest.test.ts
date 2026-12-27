@@ -1493,18 +1493,21 @@ test("--with-brain flag parses cleanly and loadSelftestBrainEnv loads only allow
     });
     // The daemon will not start with a Fireworks key beside a Codex Brain model.
     const codex = { OVERSEER_BRAIN_MODEL: "gpt-6.1-terra" };
-    expect(await loadSelftestBrainEnv({ envPath, currentEnv: codex })).toEqual({
+    expect(await loadSelftestBrainEnv({ envPath, currentEnv: codex, walled: true })).toEqual({
       OPENAI_API_KEY: "sk-test-openai",
     });
-    // On one, the stored sign-in is named where nothing else names one, and no other time.
+    // On one, the stored sign-in is named where nothing else names one, and only behind the wall:
+    // a daemon outside it would renew and rewrite that sign-in.
     const signIn = "/invented/brain-credentials.json";
-    const named = async (currentEnv: NodeJS.ProcessEnv) =>
-      (await loadSelftestBrainEnv({ envPath, currentEnv, signIn })).OVERSEER_BRAIN_CREDENTIALS;
+    const named = async (currentEnv: NodeJS.ProcessEnv, walled = true) =>
+      (await loadSelftestBrainEnv({ envPath, currentEnv, signIn, walled }))
+        .OVERSEER_BRAIN_CREDENTIALS;
     expect(await named(codex)).toBe(signIn);
-    expect(
-      await named({ ...codex, OVERSEER_BRAIN_CREDENTIALS: "/elsewhere.json" }),
-    ).toBeUndefined();
-    expect(await named({ OVERSEER_BRAIN_MODEL: "explicit-override-model" })).toBeUndefined();
+    await expect(named(codex, false)).rejects.toThrow("Only a run behind the wall takes");
+    const elsewhere = { ...codex, OVERSEER_BRAIN_CREDENTIALS: "/elsewhere.json" };
+    expect(await named(elsewhere)).toBeUndefined();
+    expect(await named(elsewhere, false)).toBeUndefined();
+    expect(await named({ OVERSEER_BRAIN_MODEL: "explicit-override-model" }, false)).toBeUndefined();
     expect(loaded.OVERSEER_DATABASE).toBeUndefined();
     expect(loaded.OVERSEER_HINDSIGHT_PRODUCTION_BASE_URL).toBeUndefined();
     expect(loaded.OVERSEER_HINDSIGHT_PRODUCTION_COMPANION_TOKEN).toBeUndefined();

@@ -141,6 +141,7 @@ import { freePort } from "../packages/test-support/src/index.ts";
 import { freshDesktop } from "./desktop-freshness.ts";
 import {
   assertWall,
+  blankSignIns,
   isCodexBrainModel,
   labDatabase,
   labOpen,
@@ -879,7 +880,12 @@ export async function loadSelftestBrainEnv(
     currentEnv?: NodeJS.ProcessEnv;
     /** Loads nothing where there is no such file, for a run that the environment can serve. */
     optional?: boolean;
-    /** Where a ChatGPT sign-in is stored when nothing names one. */
+    /**
+     * Set by a caller whose environment goes behind the wall, which takes a copy of a ChatGPT
+     * sign-in that cannot renew it. Only such a run is given the stored one when nothing names one.
+     */
+    walled?: boolean;
+    /** Where that sign-in is stored. */
     signIn?: string | undefined;
   } = {},
 ): Promise<Record<string, string>> {
@@ -913,11 +919,17 @@ export async function loadSelftestBrainEnv(
   const model = currentEnv.OVERSEER_BRAIN_MODEL || loaded.OVERSEER_BRAIN_MODEL;
   if (isCodexBrainModel(model)) {
     delete loaded.OVERSEER_FIREWORKS_KEY_FILE;
-    // The account's own, whatever `HOME` says, and only for a run that says what it is for.
-    const stored = join(userInfo().homedir, ".overseer", "brain-credentials.json");
-    const { signIn = opensKeys() ? stored : undefined } = options;
     const named = currentEnv.OVERSEER_BRAIN_CREDENTIALS || loaded.OVERSEER_BRAIN_CREDENTIALS;
-    if (model && !named && signIn) loaded.OVERSEER_BRAIN_CREDENTIALS = signIn;
+    if (model && !named) {
+      if (!options.walled)
+        throw new Error(
+          `${model} signs in with ChatGPT, and OVERSEER_BRAIN_CREDENTIALS names no sign-in. Only a run behind the wall takes the stored one, as a copy that cannot renew it.`,
+        );
+      // The account's own, whatever `HOME` says, and only for a run that says what it is for.
+      const stored = join(userInfo().homedir, ".overseer", "brain-credentials.json");
+      const { signIn = opensKeys() ? stored : undefined } = options;
+      if (signIn) loaded.OVERSEER_BRAIN_CREDENTIALS = signIn;
+    }
   }
   return loaded;
 }
@@ -2647,7 +2659,7 @@ export async function placeCall(
     Boolean(options?.isolatedHome || selected.apparitionLab || selected.line === "rehearsal");
   if (walled) assertWall();
   freshDesktop({ reuseOnly: !selected.build });
-  const brainEnv = selected.withBrain ? await loadSelftestBrainEnv() : {};
+  const brainEnv = selected.withBrain ? await loadSelftestBrainEnv({ walled }) : {};
   const inherited = selftestEnvironment(process.env);
   const openAiKey = projectOpenAiKey();
   const mergedEnv: NodeJS.ProcessEnv = {
@@ -3961,6 +3973,8 @@ export async function placeCall(
     const safeReport = redactSecretFromReport(report, selected.ownerPassphrase);
     Object.assign(report, safeReport);
     await writeFile(join(evidence, "report.json"), `${JSON.stringify(safeReport, null, 2)}\n`);
+    // The report is written from what this side had read, which the daemon's folders are not.
+    await blankSignIns(evidence);
   }
   if (unrecorded) throw unrecorded.error;
 

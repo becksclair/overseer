@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { stoppedClock } from "../packages/test-support/src/clock.ts";
 import { until } from "../packages/test-support/src/index.ts";
+import { walledSignIn } from "./lab-wall.ts";
 import { assess, assessTyped, run } from "./live-awareness-eval.ts";
 import { callerRole, CANARY, type Step } from "./live-awareness-scenarios.ts";
 import { liveUsd, meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
@@ -182,6 +183,38 @@ test("a sitting's record says what answered for her, and a failed answer is said
   expect((await Bun.file(join(home, record!)).json()).brain).toEqual(brain());
   expect(said.mock.calls.flat()).toContain("  Her model failed: You have hit your limit");
 });
+
+test.skipIf(process.platform !== "linux")(
+  "a sign-in that the runner copied into the run is blanked before anything is graded",
+  async () => {
+    const [claims, proof] = [`claims-${crypto.randomUUID()}`, `proof-${crypto.randomUUID()}`];
+    const access = `invented-head.${claims}.${proof}`;
+    const file = join(await freshTestDirectory("awareness-sign-in-"), "brain-credentials.json");
+    const entry = { type: "oauth", access, expires: Date.now() + 24 * 60 * 60_000 };
+    await writeFile(file, JSON.stringify({ "openai-codex": entry }));
+    await walledSignIn(file);
+    judges = [greeted, judged({ claims: [], remarks: [] })];
+    // What the lab's ledger says of a failed answer goes into the sitting's record.
+    const brain = () => ({ models: [], failures: [`Refused: Bearer ${access}`] });
+    using said = spyOn(console, "log");
+    const { ran, home } = await sitting("rehearsal", { labbed: { brain } });
+
+    await expect(ran).rejects.toThrow("The ChatGPT access token was in");
+
+    const [record] = await Array.fromAsync(
+      new Bun.Glob("runs/*/typed/private/typed.json").scan(home),
+    );
+    const kept = await readFile(join(home, record!), "utf8");
+    expect(kept).toContain("Refused: Bearer invented-head.***");
+    const shown = said.mock.calls.flat().join("\n");
+    for (const part of [claims, proof]) {
+      expect(kept).not.toContain(part);
+      expect(shown).not.toContain(part);
+    }
+    // No judge was sent any of it.
+    expect(judges).toHaveLength(2);
+  },
+);
 
 test("a sitting that attaches files does not start on a model that takes none", async () => {
   const kept = process.env.OVERSEER_BRAIN_MODEL;

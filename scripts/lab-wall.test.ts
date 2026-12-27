@@ -22,10 +22,12 @@ import { hostname, networkInterfaces, homedir, tmpdir, userInfo } from "node:os"
 import { basename, dirname, join, resolve } from "node:path";
 import { freePort } from "../packages/test-support/src/index.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
+import { shiftClock } from "./lab-clock.ts";
 import type { Ask } from "./lab-wall-probe.ts";
 import {
   assertPlain,
   assertWall,
+  blankSignIns,
   emptySandbox,
   glance,
   labDatabase,
@@ -36,6 +38,7 @@ import {
   WALLED_PROJECT,
   WALLED_SKY_CUA,
   walledSignIn,
+  withoutSignIns,
 } from "./lab-wall.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
@@ -763,6 +766,8 @@ test.skipIf(!canWall)(
 
 const HOUR_MS = 60 * 60_000;
 const invented = (what: string) => `invented-${what}-${crypto.randomUUID()}`;
+/** As long as `part`, and nothing of it. */
+const starred = (part: string) => "*".repeat(part.length);
 
 /** A ChatGPT sign-in as it is stored, invented throughout. */
 async function signInFile(expires = Date.now() + 240 * HOUR_MS) {
@@ -905,7 +910,7 @@ test.skipIf(!canWall)(
       [evidence],
     );
     await expect(leaking.walled.exited).rejects.toThrow(
-      `wrote the ChatGPT access token into ${join(evidence, "said.log")}`,
+      `The ChatGPT access token was in ${join(evidence, "said.log")}`,
     );
     const [, claims, proof] = access.split(".");
     const said = await readFile(join(evidence, "said.log"), "utf8");
@@ -913,6 +918,126 @@ test.skipIf(!canWall)(
     expect(said).not.toContain(claims!);
     expect(said).not.toContain(proof!);
     expect(said).toHaveLength(`Bearer ${access}\n`.length);
+  },
+  120_000,
+);
+
+test("the end of a sign-in is judged by the real clock, also where a scene shifts the date", async () => {
+  const short = await signInFile(Date.now() + HOUR_MS);
+  const long = await signInFile(Date.now() + 3 * HOUR_MS);
+  const real = Date;
+  try {
+    shiftClock(-30 * 24 * HOUR_MS);
+    await expect(walledSignIn(short.file)).rejects.toThrow("Nothing starts");
+    shiftClock(30 * 24 * HOUR_MS);
+    expect(await walledSignIn(long.file)).toBeDefined();
+  } finally {
+    globalThis.Date = real;
+  }
+});
+
+test("what the runner copied out of a lab is looked through too, and no link leads out", async () => {
+  const { file, access } = await signInFile();
+  await walledSignIn(file);
+  const [, claims, proof] = access.split(".");
+  const run = await scratch(tmpdir(), "lab-run-");
+  const outside = await scratch(tmpdir(), "lab-outside-");
+  const copy = join(run, "typed", "private", "typed.json");
+  await mkdir(dirname(copy), { recursive: true });
+  await writeFile(join(outside, "kept"), access);
+  await symlink(join(outside, "kept"), join(run, "typed", "link"));
+  await symlink(outside, join(run, "typed", "folder"));
+
+  await blankSignIns(run);
+
+  // Twice in one file, and each time all of both parts.
+  await writeFile(copy, `{"why":"Bearer ${access}","again":"${proof}"}`, { mode: 0o600 });
+  await expect(blankSignIns(run)).rejects.toThrow(
+    `The ChatGPT access token was in ${copy}. It is blanked there now.`,
+  );
+  expect(await readFile(copy, "utf8")).toBe(
+    `{"why":"Bearer ${access.split(".")[0]}.${starred(claims!)}.${starred(proof!)}","again":"${starred(proof!)}"}`,
+  );
+  expect((await stat(copy)).mode & 0o777).toBe(0o600);
+  expect(await readFile(join(outside, "kept"), "utf8")).toBe(access);
+  await blankSignIns(run);
+  expect(withoutSignIns(`refused ${access}`)).not.toContain(claims!);
+
+  // One file that cannot be read does not end the scan, and is not passed over in silence.
+  const shut = join(run, "a-shut");
+  await writeFile(shut, access, { mode: 0o000 });
+  await writeFile(copy, access);
+  await expect(blankSignIns(run)).rejects.toThrow(
+    `${copy}. Not all of ${run} could be scanned and blanked, so the access token may remain there.`,
+  );
+  expect(await readFile(copy, "utf8")).not.toContain(proof!);
+});
+
+test.skipIf(!canWall)(
+  "a sign-in is blanked also in folders that the wall could not clean, and the run says so",
+  async () => {
+    const { file, access } = await signInFile();
+    const [, claims, proof] = access.split(".");
+    const home = await scratch(tmpdir(), "lab-wall-home-");
+    const lab = await scratch("/var/tmp", "lab-wall-root-");
+    const evidence = join(lab, "runs", "one", "private");
+    const outside = await scratch(tmpdir(), "lab-outside-");
+    await mkdir(evidence, { recursive: true });
+    await writeFile(join(outside, "kept"), access);
+    // It leaves the token in both folders, a link to a file outside that cannot be taken out, and
+    // a folder that cannot be looked into.
+    const leaves = `
+      const fs = require("node:fs");
+      const file = process.env.OVERSEER_BRAIN_CREDENTIALS;
+      const { access } = JSON.parse(fs.readFileSync(file, "utf8"))["openai-codex"];
+      const evidence = process.env.OVERSEER_PROJECT_DIR;
+      fs.writeFileSync(evidence + "/said", access);
+      fs.writeFileSync(process.env.HOME + "/said", access);
+      fs.mkdirSync(evidence + "/held");
+      fs.symlinkSync(${JSON.stringify(join(outside, "kept"))}, evidence + "/held/link");
+      fs.chmodSync(evidence + "/held", 0o500);
+      fs.mkdirSync(process.env.HOME + "/shut");
+      fs.chmodSync(process.env.HOME + "/shut", 0);
+    `;
+    using spawn = spyOn(Bun, "spawn");
+    const walled = await spawnWalled({
+      command: ["bun", "--no-env-file", "-e", leaves],
+      home,
+      write: [evidence],
+      env: {
+        OVERSEER_BRAIN_CREDENTIALS: file,
+        OVERSEER_BRAIN_MODEL: "gpt-6.1-terra",
+        OVERSEER_PROJECT_DIR: evidence,
+      },
+      calls: [],
+      serves: [],
+      output: 2,
+    });
+    made.push(`${home}.unclean`);
+    for (const [command] of spawn.mock.calls)
+      for (const argument of command as unknown as string[])
+        if (argument.endsWith("/rules.nft")) made.push(dirname(argument));
+    const moved = [join(`${evidence}.unclean`, "said"), join(`${home}.unclean`, "said")];
+    try {
+      const failed = await walled.exited.then(
+        () => undefined,
+        (error: Error) => error,
+      );
+      expect(failed?.message).toContain("nothing in its folders is to be read");
+      expect(failed?.message).toContain(`The ChatGPT access token was in ${moved.join(", ")}.`);
+      expect(failed?.message).toContain("so the access token may remain there.");
+      // The cleanup's own error stays with it.
+      expect(failed?.cause).toMatchObject({ code: "EACCES" });
+      for (const path of moved) {
+        const left = await readFile(path, "utf8");
+        expect(left).not.toContain(claims!);
+        expect(left).not.toContain(proof!);
+      }
+      expect(await readFile(join(outside, "kept"), "utf8")).toBe(access);
+    } finally {
+      await chmod(join(`${home}.unclean`, "shut"), 0o700);
+      await chmod(join(`${evidence}.unclean`, "held"), 0o700);
+    }
   },
   120_000,
 );
