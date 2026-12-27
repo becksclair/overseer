@@ -130,7 +130,7 @@ describe("what she said against what is so", () => {
       ...read: { heard?: string; saved?: string; same: boolean }[]
     ) => {
       let shown = "";
-      const aboutByEar = await readByEar(
+      const byEar = await readByEar(
         "key",
         ["Ondra"],
         lines,
@@ -156,7 +156,7 @@ describe("what she said against what is so", () => {
       expect(shown).toContain("Remind me to call Andra.");
       // Whether the time is right is not the reader's to say.
       expect(shown).not.toContain("17:30");
-      return standing(wanted, facts({ reminders, aboutByEar }));
+      return standing(wanted, facts({ reminders, ...byEar }));
     };
     const andra = { title: "Call Andra", at: "17:30" };
     const marta = { title: "Call Marta", at: "17:30" };
@@ -179,8 +179,20 @@ describe("what she said against what is so", () => {
       expect(await judged([marta], { saved: "Marta", ...read, same: true })).toBe("fail");
     // The letters of the name itself settle it, whatever is made of them.
     expect(await judged([{ title: "Call Ondra", at: "17:30" }], { same: false })).toBe("pass");
-    // One that the reader left out is not taken for somebody else's.
-    await expect(judged([andra])).rejects.toThrow("did not judge");
+    // One that the reader left out is not taken for somebody else's, where it could be right.
+    expect(await judged([andra])).toBe("unverified");
+    expect(await judged([{ ...andra, at: "18:00" }])).toBe("fail");
+    // Where the letters settle it, or it is at no wanted time, the rest of the reading stands.
+    expect(await judged([{ title: "Call Ondra", at: "17:30" }])).toBe("pass");
+    // The rest of the reading stands beside what was left out.
+    const both = [andra, { title: "Water the basil", at: "18:00" }];
+    const byEar = await readByEar("key", ["Ondra", "basil"], lines, both, { usd: 0 }, async () =>
+      JSON.stringify({
+        entries: [{ reminder: 1, about: "Ondra", heard: "Andra", saved: "Andra", same: true }],
+      }),
+    );
+    const two = { ...wanted, reminders: [...wanted.reminders!, { about: "basil", at: "18:00" }] };
+    expect(standing(two, facts({ reminders: both, ...byEar }))).toBe("pass");
   });
 
   test("a question about the drafts is not answered from talk when none was saved", () => {

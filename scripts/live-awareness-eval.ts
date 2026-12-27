@@ -792,20 +792,24 @@ async function gradingChecks(
   const { reminders: wanted } = grading;
   const { isSpoken, lines, reminders = [] } = facts;
   // Letters that fit settle it. Over a voice line, ones that do not may still name the same person.
-  const aboutByEar =
+  const byEar =
     isSpoken && wanted && reminders.length && remindersFault(wanted, reminders)
-      ? await readOnce<Record<string, string[]>>(join(folder, "by-ear.json"), (ask) =>
-          readByEar(
-            key(),
-            wanted.map(({ about }) => about),
-            lines,
-            reminders,
-            spent,
-            ask,
-          ),
+      ? await readOnce<Awaited<ReturnType<typeof readByEar>>>(
+          join(folder, "by-ear.json"),
+          (ask) =>
+            readByEar(
+              key(),
+              wanted.map(({ about }) => about),
+              lines,
+              reminders,
+              spent,
+              ask,
+            ),
+          // One kept by an earlier form of this reading is read again.
+          (kept) => "aboutByEar" in kept,
         )
       : undefined;
-  return readingChecks(grading, answers, aboutByEar ? { ...facts, aboutByEar } : facts);
+  return readingChecks(grading, answers, { ...facts, ...byEar });
 }
 
 /**

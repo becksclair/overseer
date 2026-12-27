@@ -530,7 +530,10 @@ test("a reminder is judged by ear only on a call that was spoken", async () => {
   // What the readings found is kept, so no model is asked.
   await writeFile(join(call, "answers.json"), "[]");
   await writeFile(join(call, "caller.json"), "[]");
-  await writeFile(join(call, "by-ear.json"), JSON.stringify({ Ondra: ["Call Andra"] }));
+  await writeFile(
+    join(call, "by-ear.json"),
+    JSON.stringify({ aboutByEar: { Ondra: ["Call Andra"] } }),
+  );
   await writeFile(join(shared, "brain.json"), "{}");
   await writeFile(join(shared, "daemon.log"), "");
   const asked = async (line: "live" | "rehearsal") => {
