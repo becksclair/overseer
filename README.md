@@ -312,11 +312,11 @@ Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](do
 
 On upgrade, the daemon preserves old T3 thread references for history and deletion. Settled T3 sessions start fresh Brain conversations. The daemon isolates sessions with unresolved work. Their saved messages stay in the conversation, and the apps go on in another session. Resolve the outstanding work before restarting to retry the migration. Overseer never resends it to Brain. Existing Brain bindings keep their models. The obsolete `OVERSEER_OPERATOR_DRIVER` and `OVERSEER_BACKGROUND_INSTANCE` settings have no effect.
 
-| Variable                      | Effect                                                                                                                                                                                                                |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `OVERSEER_BRAIN_CREDENTIALS`  | An owner-only Codex credential file. The Codex brain sends nothing without it; with it missing, expired or invalid, each Codex brain prompt is refused as unavailable, and interrupted brain work still ends cleanly. |
-| `OVERSEER_BRAIN_MODEL`        | Defaults to `gpt-6.1-terra`. Codex and Fireworks use the session’s reasoning effort. Fireworks falls back to high for unsupported levels.                                                                             |
-| `OVERSEER_FIREWORKS_KEY_FILE` | Absolute path to a separate, owner-only file containing one Fireworks key. Required only for the Fireworks model below.                                                                                               |
+| Variable                      | Effect                                                                                                                                                                                                                                    |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OVERSEER_BRAIN_CREDENTIALS`  | An owner-only Codex credential file. The Codex brain sends nothing without it; with it missing, expired or invalid, each Codex brain prompt is refused as unavailable, and interrupted brain work still ends cleanly.                     |
+| `OVERSEER_BRAIN_MODEL`        | Defaults to `gpt-6.1-terra`. Codex and Fireworks use the session’s reasoning effort. Fireworks falls back to high for unsupported levels.                                                                                                 |
+| `OVERSEER_FIREWORKS_KEY_FILE` | Absolute path to a separate, owner-only file containing one Fireworks key. Required for the Fireworks models below. Beside another Brain model it keeps the live camera and earlier Fireworks sessions working. It never selects a model. |
 
 To use [Fireworks DeepSeek V4.1 Flash 1214](https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214) Ultrafast for foreground Brain work, set the following in the daemon environment and restart the daemon.
 
@@ -337,7 +337,7 @@ That model is the default. **Settings → Brain model** offers it with every oth
 
 [GLM 5.3 Flash](https://app.fireworks.ai/models/fireworks/glm-5p3-flash) uses the same Fireworks key and has the same three speeds. Output costs $1.25, $0.625 or $0.50 per million tokens. Ultrafast is a preview price. Cached input costs ten times as much as on DeepSeek. GLM always thinks, so its efforts are low, high and max, with high as the default. On lookups, low can answer before it opens the page with the details. Computer Use has not been tested with GLM.
 
-GPT-6.1 Terra runs on the Codex plan and needs `OVERSEER_BRAIN_CREDENTIALS`. Terra cannot control the Mac or read attachments. The Claude models cannot control the Mac.
+GPT-6.1 Terra runs on the Codex plan and needs `OVERSEER_BRAIN_CREDENTIALS`. Terra cannot control the Mac or read attachments. To make it the default, set `OVERSEER_BRAIN_MODEL=gpt-6.1-terra` and keep `OVERSEER_FIREWORKS_KEY_FILE` set. The camera and existing Fireworks sessions still use Fireworks, and so does each choice in Settings that names a Fireworks model, such as the **everyday** worker profile. The Claude models cannot control the Mac.
 
 The first Brain task in a session generation pins its router. Existing bound threads keep that router across restarts. A new session or an unused generation picks up the new setting on its first task. Reset starts an empty generation. To switch new work back to 1017, keep the newer app, set `accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast` and restart. An unavailable router fails without trying another checkpoint. Scheduled learning and T3 coding keep their separate models.
 
