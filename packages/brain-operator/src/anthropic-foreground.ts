@@ -167,7 +167,15 @@ export function claudeRequestEffort(messages: readonly unknown[]): unknown {
   return last?.role === "system" ? last.output_config?.effort : undefined;
 }
 
-const DECLINED = "Anthropic declined to answer (refusal)";
+/**
+ * Goes into the errors that these routes write themselves. Only this process knows it, so nothing
+ * that a provider writes can pass for one of them.
+ */
+export const OWN_MARK = crypto.randomUUID();
+/** `text` as one of those errors. Pi can put more around it. */
+export const ownError = (text: string) => `${text} [${OWN_MARK}]`;
+
+const DECLINED = ownError("Anthropic declined to answer (refusal)");
 
 /**
  * Why Claude could not answer, in words that the owner can act on. These, and no words of
@@ -260,9 +268,12 @@ const STREAM_CAUSES: Record<string, string> = {
 export function claudeFailure(errorMessage: string | undefined): string | undefined {
   if (errorMessage === DECLINED) return CLAUDE_FAILURES.claudeDeclined;
   const stream = Object.entries(STREAM_CAUSES).find(
-    ([type]) => errorMessage === `Anthropic stream failed (${type})`,
+    ([type]) => errorMessage === ownError(`Anthropic stream failed (${type})`),
   );
-  return stream?.[1] ?? Object.values(CLAUDE_FAILURES).find((why) => errorMessage?.includes(why));
+  return (
+    stream?.[1] ??
+    Object.values(CLAUDE_FAILURES).find((why) => errorMessage?.includes(ownError(why)))
+  );
 }
 
 /** Every way Anthropic ends an answer that this route knows; any other fails it, unrepeated. */
@@ -410,7 +421,7 @@ function streamFailure({ errorMessage, rawStopReason }: AssistantMessage): strin
     // Not an error event: the connection dropped or the stream could not be read.
   }
   return typeof type === "string" && STREAM_ERRORS.has(type)
-    ? `Anthropic stream failed (${type})`
+    ? ownError(`Anthropic stream failed (${type})`)
     : "Anthropic stream failed";
 }
 
@@ -546,9 +557,12 @@ async function withoutErrorBody(response: Response): Promise<Response> {
   const body = await response.text().catch(() => "");
   const tooLong =
     response.status === 413 || (response.status === 400 && isContextOverflowError(body));
+  const cause = refusalCause(response.status, body);
   const message = tooLong
     ? "Anthropic context_length_exceeded"
-    : (refusalCause(response.status, body) ?? "Anthropic request failed");
+    : cause
+      ? ownError(cause)
+      : "Anthropic request failed";
   const seconds = retryAfterSeconds(response);
   return Response.json(
     { type: "error", error: { type: "api_error", message } },

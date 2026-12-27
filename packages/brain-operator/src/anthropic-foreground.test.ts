@@ -5,7 +5,7 @@ import {
   operatorModelSelectionSchema,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
-import { claudeBrainRoute } from "./anthropic-foreground.ts";
+import { claudeBrainRoute, ownError } from "./anthropic-foreground.ts";
 import {
   BRAIN_FAILURES,
   BrainOperatorManager,
@@ -342,12 +342,12 @@ test("an error inside a stream leaves only its type", async () => {
   const failures: [SseEvent, string][] = [
     [
       ["error", { error: { type: "overloaded_error", message: "private echo" } }],
-      "Anthropic stream failed (overloaded_error)",
+      ownError("Anthropic stream failed (overloaded_error)"),
     ],
     [["error", { error: { type: "private echo" } }], "Anthropic stream failed"],
     [
       ["message_delta", { delta: { stop_reason: "refusal" }, usage: { output_tokens: 1 } }],
-      "Anthropic declined to answer (refusal)",
+      ownError("Anthropic declined to answer (refusal)"),
     ],
   ];
   for (const [index, [failure, reason]] of failures.entries()) {

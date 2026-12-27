@@ -3,7 +3,12 @@
  * HTTP 429 a used-up plan, although most are over in a moment. What a refusal means is read from
  * its status, its type and code, and the limits it reports, never from its words.
  */
-import { retryAfterSeconds, waitForClaude as wait } from "./anthropic-foreground.ts";
+import {
+  OWN_MARK,
+  ownError,
+  retryAfterSeconds,
+  waitForClaude as wait,
+} from "./anthropic-foreground.ts";
 
 /** Waits before the same request is sent again. */
 const RESEND_DELAYS_MS = [250, 750, 2_000, 5_000];
@@ -28,6 +33,7 @@ const USED_UP = new Set<unknown>([
   "spend_limit_reached",
 ]);
 const LIMITED = new Set<unknown>(["rate_limit_exceeded", "usage_limit_reached"]);
+const TOO_LONG = "context_length_exceeded";
 const OVERLOADED = new Set<unknown>(["overloaded_error", "server_is_overloaded", "slow_down"]);
 const UNAVAILABLE = new Set([502, 503, 504]);
 
@@ -50,7 +56,7 @@ const inMs = (seconds: unknown) => (typeof seconds === "number" ? seconds * 1000
 
 /**
  * What a refusal means, wherever it arrives: a short one, or one that lasts, and until when. Nothing
- * for an error that no waiting and no plan explains.
+ * for an error that no waiting, no plan and no size explains.
  */
 function refusalOf(
   response: Response,
@@ -60,6 +66,7 @@ function refusalOf(
   const { status, headers } = response;
   const names = [error.type, error.code];
   const has = (known: Set<unknown>) => names.some((name) => known.has(name));
+  if (names.includes(TOO_LONG)) return { reason: TOO_LONG, isShort: false };
   if (names.includes("usage_not_included"))
     return { reason: CHATGPT_FAILURES.chatGptNotIncluded, isShort: false };
 
@@ -88,7 +95,7 @@ function refusalOf(
 }
 
 /** Why a request stays refused. */
-type ChatGptFailure = {
+export type ChatGptFailure = {
   message: string;
   until?: number;
   /** False if one more attempt is worth it. */
@@ -97,30 +104,40 @@ type ChatGptFailure = {
   claude?: string;
 };
 
-/** Only this process knows it, so nothing that a provider writes can pass for one of these errors. */
-const MARK = crypto.randomUUID();
-
 /** Pi keeps only the text of an error, so the failure is written there as data. */
-const errorText = (failure: ChatGptFailure) => JSON.stringify({ mark: MARK, ...failure });
+const errorText = (failure: ChatGptFailure) => JSON.stringify({ mark: OWN_MARK, ...failure });
 
 /** The failure in the text of an error, if this route wrote it. */
 export function chatGptFailure(error: unknown): ChatGptFailure | undefined {
   const { mark, ...failure } = typeof error === "string" ? parsed(error) : {};
-  return mark === MARK ? (failure as ChatGptFailure) : undefined;
+  return mark === OWN_MARK ? (failure as ChatGptFailure) : undefined;
 }
 
 /** The error text of a request that ChatGPT refused with `failure`, after Claude with `claude`. */
 export const bothRefused = (claude: string | undefined, failure: ChatGptFailure) =>
   errorText({ ...failure, ...(claude && { claude }) });
 
+/**
+ * The error text of a request that is too long for the model. `isContextOverflowError` knows the
+ * code in it, so the chat is condensed. After the answer began nothing is sent again.
+ */
+const EARLY_TOO_LONG = ownError(TOO_LONG);
+const LATE_TOO_LONG = ownError("ChatGPT ran out of room in its answer");
+export const wasTooLongForChatGpt = (error: unknown) =>
+  error === EARLY_TOO_LONG || error === LATE_TOO_LONG;
+
 const refused = ({ reason, isShort, until }: Refusal, hasBegun = false) =>
   new Error(
-    errorText({
-      message: reason,
-      ...(until && { until }),
-      // Nobody asked again yet if the answer had begun.
-      isFinal: !(hasBegun && isShort && !until),
-    }),
+    reason === TOO_LONG
+      ? hasBegun
+        ? LATE_TOO_LONG
+        : EARLY_TOO_LONG
+      : errorText({
+          message: reason,
+          ...(until && { until }),
+          // Nobody asked again yet if the answer had begun.
+          isFinal: !(hasBegun && isShort && !until),
+        }),
   );
 
 /** What the log has of a value that is not of the kind expected there: only that it was there. */
@@ -247,7 +264,7 @@ async function beginning(
 /**
  * `base`, sending a request again that ChatGPT refused for a moment, before any answer began. A
  * request that stays refused, or is refused after its answer began, fails with one of
- * `CHATGPT_FAILURES`. Every other response passes as it came. `onRefusal` is told of each refusal, without its words, the account or the request.
+ * `CHATGPT_FAILURES` or as too long. Every other response passes as it came. `onRefusal` is told of each refusal, without its words, the account or the request.
  */
 export function chatGptFetch(
   base: typeof fetch | undefined,
