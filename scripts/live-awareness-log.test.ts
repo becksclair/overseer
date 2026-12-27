@@ -210,7 +210,7 @@ test("what a message in the chat tells was given to her voice once its task was 
       { type: over, at: START + 8_100, taskId: "first" },
     ];
     const given = (at: number, events = ledger) =>
-      messageGiven(twoJobs, events, "this-call", START + at);
+      messageGiven(twoJobs, events, "this-call", START + at, []);
 
     expect(given(7_900)).toBe(START + 9_000);
     // A failure is its own message.
@@ -219,6 +219,51 @@ test("what a message in the chat tells was given to her voice once its task was 
     expect(given(7_900, ledger.slice(0, 3))).toBeUndefined();
     expect(given(7_950)).toBeUndefined();
   }
+});
+
+const resultSent = (at: number, status: string, delegationId = "a") =>
+  entry(at, "call.result_given", { delegationId, status });
+
+test("an answer that was given while more of the work went on counts from then", () => {
+  const KEY = "The spare key is at the kiosk.\n\nIt shuts at two.";
+  const answer = (at: number, text: string) => ({
+    type: "AssistantTurnFinal",
+    at: START + at,
+    taskId: "first",
+    payload: { text },
+  });
+  const ledger = [
+    { type: "TaskAccepted", at: START + 1_050, taskId: "first" },
+    answer(3_000, KEY),
+    // Written while the one before it was going out.
+    answer(5_490, "Nora has it now."),
+    answer(29_000, "The ferry leaves at six."),
+    { type: "TaskCompleted", at: START + 30_000, taskId: "first" },
+  ];
+  const log = [
+    request(1_000, "a"),
+    resultSent(4_000, "partial", "b"),
+    resultSent(5_500, "partial"),
+    resultSent(30_005, "completed"),
+  ];
+  const sent = (at: number, content: string) => ({ at: START + at, content });
+  const whole = [sent(5_495, `The rest is still being worked on: ${KEY}`)];
+  const inParts = [
+    sent(5_494, "The rest is still being worked on: The spare key"),
+    sent(5_494, "is at the kiosk. "),
+    sent(5_495, "This came in 3 parts. Its last part: It shuts at two."),
+  ];
+  const when = (at: number, appended: typeof whole) =>
+    messageGiven(log, ledger, "this-call", START + at, appended)! - START;
+
+  for (const appended of [whole, inParts]) {
+    expect(when(3_000, appended)).toBe(5_500);
+    expect(when(5_490, appended)).toBe(30_005);
+    expect(when(29_000, appended)).toBe(30_005);
+  }
+  // Nothing shows that it was in there, or only a part of it was.
+  for (const appended of [[], inParts.slice(1), inParts.slice(0, 2), [sent(2_000, KEY)]])
+    expect(when(3_000, appended)).toBe(30_005);
 });
 
 const word = (at: number, more: Partial<LogEntry>) =>

@@ -51,6 +51,8 @@ export type LogEntry = {
   kind?: string;
   delegationId?: string;
   sent?: boolean;
+  /** Of a result that she was given: `partial` while more of the work goes on. */
+  status?: string;
 };
 
 /** What she handed over or added to running work. Its times are those of the log. */
@@ -191,6 +193,23 @@ export function workRequests(
   });
 }
 
+/** The ID of the request that began a task of the ledger, which what came of it is given under. */
+function requestOf(
+  log: readonly LogEntry[],
+  ledger: readonly LedgerEvent[],
+  sessionId: string,
+  taskId: string | undefined,
+) {
+  const requests = spokenRequests(log, sessionId);
+  return requests.find(
+    ({ entry, refused }) =>
+      entry.name === STARTS_WORK &&
+      !refused &&
+      taskId !== undefined &&
+      taskOf(ledger, requests, entry) === taskId,
+  )?.entry.providerCallId;
+}
+
 /** When she was given the result that a task of the ledger ended with, if the log shows it. */
 export function resultGiven(
   log: readonly LogEntry[],
@@ -198,16 +217,8 @@ export function resultGiven(
   sessionId: string,
   { taskId, at }: { taskId?: string; at: number },
 ): number | undefined {
-  const requests = spokenRequests(log, sessionId);
-  const began = requests.find(
-    ({ entry, refused }) =>
-      entry.name === STARTS_WORK &&
-      !refused &&
-      taskId !== undefined &&
-      taskOf(ledger, requests, entry) === taskId,
-  );
-  if (!began) return;
-  const id = began.entry.providerCallId;
+  const id = requestOf(log, ledger, sessionId, taskId);
+  if (id === undefined) return;
   const named = log.flatMap((entry) =>
     entry.type === GIVEN && entry.delegationId === id ? timeOf(entry) : [],
   );
@@ -217,20 +228,53 @@ export function resultGiven(
     .find((given) => given >= at);
 }
 
+const withoutSpaces = (text: string) => text.replaceAll(/\s+/gu, "");
+
+/**
+ * Whether what went out holds a text word for word. A long one goes out in several parts, where the
+ * words that say so stand before each.
+ */
+function holds([part, ...later]: readonly string[], text: string): boolean {
+  if (part === undefined) return false;
+  if (part.includes(text) || holds(later, text)) return true;
+  let length = Math.min(part.length, text.length - 1);
+  while (length > 0 && !part.endsWith(text.slice(0, length))) length--;
+  return length > 0 && holds(later, text.slice(length));
+}
+
 /**
  * When the voice was given what a message in the chat tells, which stands there from `at`. The work
- * writes it first, and its task is over a little later.
+ * writes it first. If more of the work goes on, she can be given it before the end, and what went
+ * out then has it word for word. Otherwise she is given it once the task is over.
  */
 export function messageGiven(
   log: readonly LogEntry[],
   ledger: readonly LedgerEvent[],
   sessionId: string,
   at: number,
+  appended: readonly { at: number; content: string }[],
 ) {
-  const taskId = ledger.find((event) => event.at === at && event.taskId)?.taskId;
+  const message = ledger.find((event) => event.at === at && event.taskId);
+  const taskId = message?.taskId;
+  const id = requestOf(log, ledger, sessionId, taskId);
+  if (id === undefined) return;
+  const text = withoutSpaces(String(message?.payload?.text ?? ""));
+  const sentUntil = (given: number) =>
+    appended.flatMap((part) =>
+      part.at >= at && part.at <= given ? withoutSpaces(part.content) : [],
+    );
+  const early = log.find(
+    (entry) =>
+      entry.type === GIVEN &&
+      entry.status === "partial" &&
+      entry.delegationId === id &&
+      text !== "" &&
+      holds(sentUntil(timeOf(entry)), text),
+  );
+  if (early) return timeOf(early);
+
   const end = ledger.find(
     (event) =>
-      taskId !== undefined &&
       event.taskId === taskId &&
       event.at >= at &&
       (event.type === "TaskCompleted" || event.type === "TaskFailed"),

@@ -4472,6 +4472,11 @@ function localReceipt(data: unknown) {
   }
 }
 
+/** Whether a result has nothing but the owner's standing rules, or what became of one. */
+const isAboutRules = ({ toolName }: ToolResult, source: string) =>
+  source === DAEMON_SOURCE &&
+  /^(list_standing_instructions|(add|update|delete)_standing_instruction)$/.test(toolName);
+
 /**
  * Live messages have already passed FROM_ADAPTER. On replay use the same outer envelope on
  * actual tool results only. Never search assistant text, arguments, or nested data for labels.
@@ -4500,10 +4505,7 @@ function rememberSource(sources: Set<string>, message: AgentMessage, nonce?: str
     return;
   }
   const source = match[2]!;
-  if (
-    source === DAEMON_SOURCE &&
-    /^(list_standing_instructions|(add|update|delete)_standing_instruction)$/.test(message.toolName)
-  ) {
+  if (isAboutRules(message, source)) {
     sources.add("standing-instructions");
     return;
   }
@@ -4535,6 +4537,8 @@ function messageSources(message: AgentMessage): Sources {
   const source = first?.type === "text" ? FENCE_OPEN.exec(first.text)?.[2] : undefined;
   // One without a fence holds nothing but a notice of this adapter or of Pi.
   if (source === undefined) return message.details === EXCLUDE_CAPTURE ? "kept-out" : [];
+  // Earlier versions kept these out of memory, and with them all that the thread did afterwards.
+  if (isAboutRules(message, source)) return [];
   return resultSources(source, message.details);
 }
 
