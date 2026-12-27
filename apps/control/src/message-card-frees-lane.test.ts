@@ -13,6 +13,7 @@ import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { Realtime } from "./outbound-errand-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
+import { recordSources } from "./source-labels.ts";
 import { type Call, send, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 import { answerId } from "./worker-results.ts";
 
@@ -536,6 +537,46 @@ test("only what she said since the outcome was known can have told it before the
   ]);
 });
 
+test.each([
+  ["on the call, it is followed there until they have heard what came of it", true],
+  ["before the call, it is not", false],
+])("if a message from the chat is approved %s", async (_, isOnCall) => {
+  const c = await at();
+  c.work.helpWith(async (...given) => {
+    await filesOnce("See you at eight")(...given);
+    const told = { outcome: "answered", decision: "Nora has it.", reference: "Her chat" };
+    await given[0].invoke("report_result", told, { toolCallId: "told" });
+    return "Filed.";
+  });
+  c.type("nora", "Tell Nora about eight", [write("See you at eight"), { says: "It waits." }]);
+  const card = await c.desk.card();
+  await c.isOver("nora");
+  const isSent = () => until(() => c.helpers()[0]!.status === "completed");
+  if (!isOnCall) {
+    c.desk.approve(card);
+    await isSent();
+  }
+  await c.begin();
+  const tappedAt = Date.now();
+  if (isOnCall) (await c.owner()).approve(card);
+  await isSent();
+  // The card is followed by itself until they have answered it.
+  const results = () => c.followed.filter(({ waitsForUser }) => !waitsForUser);
+  if (!isOnCall) {
+    c.runtime.workerResultsChanged(MAC);
+    await Bun.sleep(300);
+    expect(results()).toEqual([]);
+    return;
+  }
+  await until(() => results().length > 0);
+  const [{ about, outcomeKnownAt, isPending, onTold }] = results() as [Followed];
+  expect(about).toContain("Nora has it.");
+  expect(outcomeKnownAt).toBeGreaterThanOrEqual(tappedAt);
+  expect(isPending!()).toBe(true);
+  onTold!();
+  expect(c.work.coordinator.results.saidOnCall(MAC, c.helpers()[0]!.id)).toBe("yes");
+});
+
 /** The owner is on a call on the phone. What she has to say goes out at once, and nobody hears it. */
 async function elsewhere() {
   const c = await at();
@@ -580,6 +621,83 @@ describe("a call on another device", () => {
     // Nobody has found it told there, so it is hers to write after the call.
     await c.hangUp();
     await until(() => toTell(c).includes(toHer));
+  });
+
+  test.each([
+    ["sent", "that means accepted for sending"],
+    ["refused", "No such chat"],
+    ["unknown", "got no answer"],
+  ])("without a pause has it at once all the same: %s", async (what, toThem) => {
+    const c = await elsewhere();
+    const nudges: Nudge[] = [];
+    Object.assign(c.realtime, { enqueueIdleNudge: (nudge: Nudge) => nudges.push(nudge) > 0 });
+    if (what === "unknown") c.work.loseAnswers();
+    c.type("nora", "Tell Nora when it closes", [
+      write(what === "refused" ? "Refused at ten" : "It closes at ten"),
+      { says: "It waits." },
+    ]);
+    const card = await c.desk.card();
+    await c.isOver("nora");
+    c.desk.approve(card);
+    c.desk.socket.close();
+    await until(() => c.ended());
+    const { id, about, onTold, isPending } = c.ended()!;
+    const note = c.notes.find(({ key }) => key.startsWith("outcome:"))!;
+    expect(note).toMatchObject({ voiceSessionId: "pocket", bare: true });
+    expect(note.toSay).toBeUndefined();
+    for (const fact of [toThem, "It has been known since ", "It replaces what you were told"])
+      expect(note.brief).toContain(fact);
+    expect(about).toContain(toThem);
+    // What she tells by herself takes the place of the one that waits for a pause.
+    const [nudge] = nudges;
+    const words = () => (typeof nudge!.content === "function" ? nudge!.content() : nudge!.content);
+    expect([nudges.length, nudge!.follows, words()]).toEqual([1, id, about]);
+    onTold!();
+    expect([isPending!(), note.isCurrent!(), words()]).toEqual([false, false, ""]);
+    await c.hangUp();
+    await Bun.sleep(300);
+    // The answer to the request itself is another matter.
+    expect([toTell(c), c.inbox()]).toEqual(["", ["Tell Nora when it closes: It waits."]]);
+  });
+
+  test("goes on being asked whether they have heard it once it is given again", async () => {
+    const c = await elsewhere();
+    const nudges: Nudge[] = [];
+    Object.assign(c.realtime, { enqueueIdleNudge: (nudge: Nudge) => nudges.push(nudge) > 0 });
+    c.type("nora", "Tell Nora when it closes", [write("At ten"), { says: "It waits." }]);
+    const card = await c.desk.card();
+    await c.isOver("nora");
+    c.desk.approve(card);
+    c.desk.socket.close();
+    await until(() => c.ended());
+    // Newer updates took its place among those that wait for a pause.
+    nudges[0]!.onDropped!();
+    const watch = await c.work.owner("watch", "phone");
+    await openCall(c.runtime, "watch", watch.socket.epoch);
+    await until(() => nudges.length > 1);
+    expect(nudges[1]!.voiceSessionId).toBe("pocket");
+    // The gateway keeps the first that it follows under an id.
+    expect(c.ended()!.isPending!()).toBe(true);
+  });
+
+  test("that may not know of it any more is given it neither now nor in a pause", async () => {
+    const c = await elsewhere();
+    const nudges: Nudge[] = [];
+    Object.assign(c.realtime, { enqueueIdleNudge: (nudge: Nudge) => nudges.push(nudge) > 0 });
+    c.type("nora", "Tell Nora when it closes", [write("At ten"), { says: "It waits." }]);
+    const card = await c.desk.card();
+    await c.isOver("nora");
+    c.desk.approve(card);
+    c.desk.socket.close();
+    await until(() => c.ended());
+    recordSources(c.ledger.database, MAC, "task-nora", "kept-out");
+    const note = c.notes.find(({ key }) => key.startsWith("outcome:"))!;
+    const { content } = nudges[0]!;
+    expect([note.isCurrent!(), c.ended()!.isPending!(), (content as () => string)()]).toEqual([
+      false,
+      false,
+      "",
+    ]);
   });
 
   test("learns no such time for work that needed no approval", async () => {

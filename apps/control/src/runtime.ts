@@ -1311,6 +1311,8 @@ export type OperatorRuntimeOptions = Omit<
       sources?: Sources;
       onSent?: () => void;
       onDropped?: () => void;
+      /** The `id` of a followed result. It is not given to her to say if she has told it. */
+      follows?: string;
     }): boolean;
     isAnalysisMode?(voiceSessionId: string): boolean;
     hasPendingAnalysisSwap?(voiceSessionId: string): boolean;
@@ -6611,8 +6613,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         mayKnowEnded(id, work),
     );
   /**
-   * Gives a call of the owner how work ended, for her to say in a pause, and follows it until they
-   * have heard it. Returns whether a call has been given it.
+   * Gives a call of the owner how work ended, at once for her to know and in a pause to say, and
+   * follows it until they have heard it. A brisk call may have no pause, and she can then still tell
+   * it by herself or as they leave. Returns whether a call was given it to say.
    */
   function tellCall(work: EndedWork, onGiven: () => void, heard: () => void): boolean {
     const { id: workId, sessionId, outcome, forCall, sources: own = "unknown" } = work;
@@ -6629,40 +6632,71 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (connection?.state !== "ready") continue;
       const known = { outcome, isGiven: false };
       const before = connection.endedWork.get(workId);
-      const isPending = () => work.isUntold() && mayKnowEnded(id, work);
+      // Also once it was given again, after others had taken its place in the queue.
+      const isPending = () => !!knownOn(id) && work.isUntold() && mayKnowEnded(id, work);
       const sources = id === sessionId ? own : lentSources(own);
+      const restsOn = request ? cardWork(request, id) : { pieces: [endPiece(sessionId, workId)] };
+      // An outcome that takes the place of another is followed anew.
+      const follows = `ended:${workId}:${Bun.hash(outcome).toString(36)}`;
+      const knownSince = outcomeKnownAt(sessionId, work.taskId);
+      const follow = () =>
+        options.openAiRealtime?.followResult?.(
+          {
+            voiceSessionId: id,
+            providerSessionId: (openAiConnections.get(id) ?? connection).providerSessionId,
+          },
+          {
+            id: follows,
+            about: forCall,
+            sources,
+            request: request && work.about,
+            outcomeKnownAt: knownSince,
+            states: [],
+            isPending,
+            onHeard: () => {},
+            onTold: heard,
+          },
+        );
       // Its words are read as it is queued, and there are none for work that the call does not have.
       connection.endedWork.set(workId, known);
       const isQueued = nudgeOwner(id, connection, {
         key: `ended:${workId}`,
         sources,
-        restsOn: request ? cardWork(request, id) : { pieces: [endPiece(sessionId, workId)] },
-        content: () => (knownOn(id) === known && isPending() ? forCall : ""),
+        restsOn,
+        follows,
+        content: () => (isPending() ? forCall : ""),
         onSent() {
           known.isGiven = true;
           onGiven();
-          const { providerSessionId } = openAiConnections.get(id) ?? connection;
-          options.openAiRealtime?.followResult?.(
-            { voiceSessionId: id, providerSessionId },
-            {
-              id: `ended:${workId}`,
-              about: forCall,
-              sources,
-              request: request && work.about,
-              outcomeKnownAt: outcomeKnownAt(sessionId, work.taskId),
-              states: [],
-              isPending,
-              onHeard: () => {},
-              onTold: heard,
-            },
-          );
+          follow();
         },
         // It waits like before, and can be given again.
         onDropped() {
           if (knownOn(id) === known) connection.endedWork.delete(workId);
         },
       });
-      if (isQueued) return false;
+      if (isQueued) {
+        const isNoted = options.openAiRealtime?.noteWatch?.({
+          voiceSessionId: id,
+          providerSessionId: connection.providerSessionId,
+          key: `outcome:${workId}`,
+          brief: controlPrompts(sessionLocale(id)).workEnded({
+            outcome: forCall,
+            knownSince:
+              knownSince === undefined
+                ? undefined
+                : clockIn(zoneOf(connection.callDevice), true).full(
+                    new Date(knownSince).toISOString(),
+                  ),
+          }),
+          sources,
+          restsOn,
+          bare: true,
+          isCurrent: isPending,
+        });
+        if (isNoted) follow();
+        return false;
+      }
       if (connection.endedWork.get(workId) !== known) continue;
       // An earlier outcome of it can still wait there.
       if (before) connection.endedWork.set(workId, before);
@@ -14250,12 +14284,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sources,
       onSent,
       onDropped,
+      follows,
       // Messages, watched things and errands of the phone line come from outside.
       restsOn = NOTHING,
     }: {
       content: string | (() => string);
       key?: string;
       sources: Sources;
+      follows?: string;
       restsOn?: Basis;
       onSent?: () => void;
       onDropped?: () => void;
@@ -14268,6 +14304,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sources,
       onSent,
       onDropped,
+      follows,
       restsOn,
       content() {
         if (closing || !ownsSessionSince(ledger.database, voiceSessionId, ownerEventId)) return;
@@ -15176,8 +15213,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const about = workerAnswer(result, locale);
         const states = known.results?.[id] ?? [];
         if (!about || states.includes("settled")) continue;
-        // One that was asked for before this call is not awaited on it.
-        if (!isHelperOfCall(ledger.database, sessionId, handle, callId)) continue;
+        const finishedAt = options.brainSubagents?.results.finishedAt(handle);
+        const asked = options.brainSubagents?.results.requestOf(handle);
+        const knownSince = outcomeKnownAt(sessionId, asked, finishedAt);
+        // One that was asked for before this call is awaited on it only if they approved it here, and
+        // from when it is known what came of that.
+        const isApprovedHere =
+          finishedAt && knownSince! >= Date.parse(connection.startedAtIso ?? "");
+        if (!isApprovedHere && !isHelperOfCall(ledger.database, sessionId, handle, callId))
+          continue;
         // A correction takes its place, and nothing is told of it once access has ended.
         const isPending = () =>
           openAiConnections.get(sessionId)?.ambient?.openResults?.has(id) ?? true;
@@ -15188,11 +15232,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (isPerhapsHeard(next)) noteSaid(sessionId, handle, id, "partly");
         };
         const onTold = () => noteSaid(sessionId, handle, id, "yes");
-        const finishedAt = options.brainSubagents?.results.finishedAt(handle);
         const changedSince = finishedAt
           ? cardsChangedSince(sessionId, Date.parse(finishedAt))
           : undefined;
-        const asked = options.brainSubagents?.results.requestOf(handle);
         // What it was to find is worded by the request that started it, like its name.
         const named = helperNameSources({ ledger, service }, sessionId, handle);
         const task = named && (result.about ?? result.taskName);
@@ -15209,7 +15251,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             isPending,
             isKnown,
             changedSince,
-            outcomeKnownAt: outcomeKnownAt(sessionId, asked, finishedAt),
+            outcomeKnownAt: knownSince,
             onHeard,
             onTold,
           },

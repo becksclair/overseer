@@ -4609,6 +4609,80 @@ describe("what came of something that they approved", () => {
     },
   );
 
+  /** She has it silently and followed, and is to say it in the first pause. */
+  async function known(hers: string, about: string, options: Parameters<typeof tapped>[1] = {}) {
+    const c = await tapped(hers, options);
+    let done = 0;
+    c.isGiven(about);
+    c.gateway.enqueueIdleNudge({
+      ...CALL,
+      // There are no words for what they have heard, as in the daemon.
+      content: () => (c.told.length ? "" : `In this pause: ${about}`),
+      sources: [],
+      follows: late().result.id,
+      onSent: () => void (done += 1),
+    });
+    const cued = () =>
+      c.contents("commentary").filter((text) => text.includes("In this pause")).length;
+    return { ...c, cued, timesDone: () => done };
+  }
+
+  describe("that she knows at once, and is to say in a pause", () => {
+    test.each(OUTCOMES)("she says it in the first one, once: %s", async (_, about, hers) => {
+      const c = await known(hers, about);
+      await exchange(c, 10, "How is the drawing?", "It has nerve.");
+      expect(c.cued()).toBe(0);
+      await Bun.sleep(1_000);
+      expect([c.cued(), c.timesDone()]).toEqual([1, 1]);
+      await c.trade("And the frame?", "Oak.");
+      expect(c.cued()).toBe(1);
+    });
+
+    test.each(OUTCOMES)(
+      "she is not given it to say if she has just told it: %s",
+      async (_, about, hers) => {
+        const c = await known(hers, about);
+        await exchange(c, 10, "Did it work?", hers);
+        // Nobody has read her last words yet, and the next to speak would be her.
+        expect(c.told).toEqual([]);
+        await longSilence();
+        expect([c.cued(), c.told]).toEqual([0, [about]]);
+      },
+    );
+
+    test("nor if she has probably told it", async () => {
+      const [, about, hers] = OUTCOMES[1];
+      const c = await known(hers, about, { stands: "likely_told" });
+      await exchange(c, 10, "Did it work?", hers);
+      await longSilence();
+      expect([c.cued(), c.timesDone(), c.told]).toEqual([0, 1, []]);
+    });
+
+    test("she is given it if the judge of her last words fails", async () => {
+      const [, about, hers] = OUTCOMES[1];
+      const c = await known(hers, about, {
+        judgeHeard: async () => Promise.reject(new Error("Broken")),
+      });
+      await exchange(c, 10, "Did it work?", hers);
+      await longSilence();
+      expect([c.cued(), c.timesDone()]).toEqual([1, 1]);
+    });
+
+    test.each(OUTCOMES)(
+      "she has it to say as they leave if there was none: %s",
+      async (_, about, hers) => {
+        const c = await known(hers, about);
+        for (const at of [10, 14]) await exchange(c, at, "And the frame?", "Oak.");
+        await exchange(c, 18, BYE);
+        expect(c.cued()).toBe(0);
+        expect(c.cues()).toEqual([expect.stringContaining(about)]);
+        // The pause after it is no reason to say it again.
+        await Bun.sleep(4_000);
+        expect([c.cued(), c.timesDone()]).toEqual([0, 1]);
+      },
+    );
+  });
+
   test("is not known from what she said before it was", async () => {
     const [, about] = OUTCOMES[1];
     const c = await tapped("Good.");

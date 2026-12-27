@@ -1697,6 +1697,11 @@ type ActiveCall = {
     onDropped?: () => void;
     /** She has this many parts of it on that connection, and the next one did not go out. */
     begun?: { on: object; words: string; sent: number } | undefined;
+    /** The result that this would have her say, by the `id` under which it is followed. */
+    follows?: string | undefined;
+    /** Her last turn of which a judge was asked whether she told it there, and if it still reads. */
+    readTo?: object;
+    isReading?: boolean;
   }>;
   idleNudgeTimer?: Timer;
   /** What the voice model was last told about the camera. `ending` still has to be said. */
@@ -11595,18 +11600,30 @@ export class OpenAiLiveGateway {
     onSent?: () => void;
     /** Newer updates took its place in the queue, so she will not say it though it still holds. */
     onDropped?: () => void;
+    /**
+     * She has it silently, and it is followed under this `id`. If she has told it by herself, or was
+     * given it to say in another way, she is not given it once more.
+     */
+    follows?: string;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
     if (input.providerSessionId && call.providerSessionId !== input.providerSessionId) return false;
-    const { content, onSent, onDropped } = input;
+    const { content, onSent, onDropped, follows } = input;
     const words = () => trimmed(typeof content === "string" ? content : content());
     if (!words()) return false;
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS) || undefined;
     if (key) this.supersedeWatch(call, key);
     // Standby and analysis mode suppress proactive nudges, while still superseding older updates.
     if (call.standby || call.analysis) return false;
-    call.idleNudges.push({ key, words, sources: input.sources ?? "unknown", onSent, onDropped });
+    call.idleNudges.push({
+      key,
+      words,
+      sources: input.sources ?? "unknown",
+      onSent,
+      onDropped,
+      follows,
+    });
     if (call.idleNudges.length > MAX_IDLE_NUDGES)
       call.idleNudges = call.idleNudges.filter((nudge) => nudge.words());
     const dropped = call.idleNudges
@@ -11678,6 +11695,16 @@ export class OpenAiLiveGateway {
       call.idleNudges.shift();
     if (!words) return;
     const nudge = call.idleNudges[0]!;
+    const followed = nudge.follows ? call.unheard.followedAs(nudge.follows) : [];
+    if (this.readBeforeNudge(call, nudge, followed)) return;
+    // She has told it, or was given it to say. A part of it that she was sent is finished first.
+    const isHers = followed.every(({ isLikelyTold, isRaised }) => isLikelyTold || isRaised);
+    if (followed.length && isHers && nudge.begun?.on !== call) {
+      call.idleNudges.shift();
+      nudge.onSent?.();
+      this.scheduleIdleNudge(call);
+      return;
+    }
     const appends = nudgeAppends(words, openAiPrompts(call.locale));
     // After a failure it goes on from there. What reads otherwise by then begins again.
     const { begun } = nudge;
@@ -11702,6 +11729,34 @@ export class OpenAiLiveGateway {
     call.unheard.gaveNewer();
     onSent?.();
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
+  }
+
+  /**
+   * She can have told by herself what this would have her say, in words that no judge has read yet.
+   * Returns whether they are being read, after which it is looked at again.
+   */
+  private readBeforeNudge(
+    call: ActiveCall,
+    nudge: ActiveCall["idleNudges"][number],
+    followed: readonly UnheardAnswer[],
+  ): boolean {
+    if (nudge.isReading) return true;
+    const said = judgedTurns(call).findLast(({ role }) => role === "assistant");
+    // Once is enough, also if the judge failed.
+    if (!said || said === nudge.readTo || !this.mayJudgeHeard(call)) return false;
+    const unread = followed.filter(
+      ({ atMs = -Infinity, readToMs = atMs }) => (said.endMs ?? Infinity) > readToMs,
+    );
+    if (!unread.length) return false;
+    nudge.readTo = said;
+    nudge.isReading = true;
+    void this.judgeUnheard(call, unread, "turn").finally(() => {
+      nudge.isReading = false;
+      // The call can go on with another connection by now.
+      const now = this.calls.get(call.voiceSessionId);
+      if (now) this.scheduleIdleNudge(now);
+    });
+    return true;
   }
 
   private endWork(call: ActiveCall, callId: string): void {
