@@ -177,7 +177,7 @@ const listActionsArgsSchema = listPluginsArgsSchema.extend({
 });
 
 const HEARD_DETAILS =
-  "An address or name heard on a call can be misspelled, so say where it came from. If the owner means the connected account's own address, say that and let the account supply it. Pass on any other address as they gave it.";
+  "An address or name heard on a call can be misspelled, so say where it came from, and the worker can look it up. In a message to somebody else, a doubt about a name reads as the owner's own. If the owner means the connected account's own address, say that and let the account supply it. Pass on any other address as they gave it.";
 
 const handOverSchema = z
   .string()
