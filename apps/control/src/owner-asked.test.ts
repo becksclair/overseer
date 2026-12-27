@@ -1341,6 +1341,41 @@ test("after an unknown outcome it is never sent again by itself", async () => {
   expect(at.shown()).toBe(0);
 });
 
+test("after a lost reply an informed request to send again still needs a fresh card", async () => {
+  const at = await onCall(request);
+  at.state.verdict = "confirm";
+  at.chat.answer = "lostReply";
+  const first = at.handOver(asked());
+  const original = await at.cardOf(first);
+  at.answer(original.approvalId, "approve");
+  await first;
+  expect(at.chat.sent).toHaveLength(1);
+  expect(at.state.replies[0].error.message).toContain("may or may not have been sent");
+
+  at.say("It may have gone through, so another copy could arrive.", "assistant");
+  at.next("another", "Send it again anyway.");
+  at.state.verdict = "aligned";
+  at.chat.answer = "sent";
+  const again = at.handOver(asked());
+  const fresh = await at.cardOf(again);
+  expect(fresh.approvalId).not.toBe(original.approvalId);
+  expect(fresh.args.message?.mayAlreadyBeSent).toBe(true);
+  at.answer(original.approvalId, "approve");
+  expect(at.chat.sent).toHaveLength(1);
+  at.answer(fresh.approvalId, "approve");
+  await again;
+  expect(
+    at.ledger.database
+      .query(
+        `SELECT envelope_json ->> '$.payload.approvalId' AS id FROM command_receipts
+         WHERE command_type = 'ApprovalRespond' AND state = 'succeeded'
+           AND envelope_json ->> '$.payload.approvalId' IN (?, ?) ORDER BY rowid`,
+      )
+      .all(original.approvalId, fresh.approvalId),
+  ).toEqual([{ id: original.approvalId }, { id: fresh.approvalId }]);
+  expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${ILSE.phone}: Tuesday works.`]);
+});
+
 test("an answer with an error, or a draft that changed, leaves another try to the owner", async () => {
   for (const fails of ["error", "change"] as const) {
     const at = await owner();
