@@ -5713,7 +5713,7 @@ describe("that a request came to nothing is open until they have heard it", () =
   test.each([
     ["an addition did not get through", { status: "steer_refused" }, "did not reach"],
     ["nobody knows whether one did", { status: "steer_unconfirmed" }, "could not confirm"],
-    ["the operator is away", { status: "unavailable" }, "could not be started"],
+    ["the operator is away", { status: "unavailable" }, "Nothing has been started for this so far"],
     ["their answer did not get through", { status: "answer_refused" }, "did not get through"],
     ["their answer was to one of two questions", { status: "answer_unclear" }, "still waits for"],
   ])("when %s", async (_what, output, words) => {
@@ -5735,12 +5735,18 @@ describe("that a request came to nothing is open until they have heard it", () =
       classify: async ({ dialogue }) =>
         dialogue.at(-1)!.text.startsWith("What") ? "delegate" : "none",
       onFunctionCall: () => Promise.reject(new Error("offline")),
+      openWork: () => [{ what: "Find the ferry", state: "running", sources: [] }],
     });
     c.owner(0, 900, "What do the tulips cost?");
     await longSilence();
-    expect(c.contents("commentary")).toEqual([expect.stringContaining("could not be started")]);
+    const { heldWords, delegateFailed } = openAiPrompts("en");
+    const failure = `${heldWords("What do the tulips cost?")} ${delegateFailed(false)}`;
+    expect(c.contents("commentary")).toEqual([expect.stringContaining(`${failure}\n`)]);
+    expect(c.contents("commentary")[0]).toContain("Find the ferry");
     await passedOver(c);
-    expect(c.notes()).toEqual([expect.stringContaining("could not be started")]);
+    expect(c.notes()).toEqual([expect.stringContaining(failure)]);
+    // By then the ferry may have been found.
+    expect(c.notes()[0]).not.toContain("Find the ferry");
   });
 
   test("but not a question that they have answered on a card since", async () => {

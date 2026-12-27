@@ -9,6 +9,7 @@ import {
 import {
   AcknowledgementFailed,
   HeldByApproval,
+  HeldByWork,
   createAnswerPicker,
   formatLiveDialogueHistory,
   createTandemPicker,
@@ -1567,7 +1568,7 @@ describe("OpenAiLiveGateway", () => {
       {
         delegation_id: "item_1",
         content:
-          "Tell her briefly that you couldn't start this right now. Ask if she'd like you to hold the request and try when you can. Wait for a clear yes.",
+          "About her words “Fix the build.”. Tell her briefly that you couldn't start this right now. Ask if she'd like you to hold the request and try when you can. Wait for a clear yes.",
       },
     ]);
     // The offer ended the work, so no "still working" nudge follows it.
@@ -3573,10 +3574,71 @@ describe("OpenAiLiveGateway", () => {
     live.delegate("item_1");
     await Bun.sleep(40);
     expect(live.appends("commentary")).toMatchObject([
-      { delegation_id: "item_1", content: "That request could not be started." },
+      {
+        delegation_id: "item_1",
+        content:
+          "About her words “Do the thing.”. This was taken for a new request, and nothing was started for it. No reason was given. It is not kept and will not be tried later.",
+      },
     ]);
     await Bun.sleep(80);
     expect(live.appends("commentary")).toHaveLength(1);
+  });
+
+  test("quotes none of the words that a Reset has cleared while the line was down", async () => {
+    const live = harness({
+      intent: "delegate",
+      timing: { reconnectMinMs: 45, reconnectMaxMs: 45 },
+    });
+    await live.start();
+    try {
+      const sent = Promise.withResolvers<void>();
+      live.state.callGate = sent.promise;
+      live.say("Look up the clinic.");
+      live.delegate("item_1");
+      await Bun.sleep(35);
+      expect(live.calls).toHaveLength(1);
+      live.socket().onclose();
+      live.state.callError = new HeldByWork("Operator is already handling task task-1");
+      sent.resolve();
+      await Bun.sleep(0);
+      live.gateway.forgetConversation("voice-1");
+      await live.gateway.waitUntilConnected(
+        { voiceSessionId: "voice-1", providerSessionId: "live_1" },
+        800,
+      );
+      const [note, ...more] = live.appends("commentary");
+      expect(more).toEqual([]);
+      expect(note).toMatchObject({ delegation_id: "item_1" });
+      expect(note.content).toContain("nothing was started for it");
+      expect(note.content).not.toContain("clinic");
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
+  test.each([
+    ["steer_refused", "did not reach the running work", "delegate"],
+    ["steer_unconfirmed", "could not confirm whether", "delegate"],
+    ["answer_unconfirmed", "could not confirm delivery", "delegate"],
+    ["cancellation_refused", "The cancellation request failed", "cancel"],
+    ["answer_refused", "did not get through", "delegate"],
+    ["unavailable", "couldn't start this right now", "delegate"],
+  ] as const)("names the words that a later %s is about", async (status, failure, intent) => {
+    const live = harness({ intent });
+    await live.start();
+    if (intent === "cancel") live.state.activeTask = "Long work";
+    live.say("Water the ferns at six.");
+    live.delegate("item_1");
+    await Bun.sleep(40);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      output: { status },
+    });
+    const { content } = live.appends("commentary").at(-1);
+    expect(content).toStartWith("About her words “Water the ferns at six.”. ");
+    expect(content).toContain(failure);
   });
 
   test.each([
@@ -3604,6 +3666,9 @@ describe("OpenAiLiveGateway", () => {
       expect(live.appends("commentary")).toMatchObject([
         { delegation_id: "item_1", content: expect.stringContaining(reason) },
       ]);
+      expect(live.appends("commentary")[0].content).toStartWith(
+        openAiPrompts(locale).heldWords("Do the thing."),
+      );
     },
   );
 
@@ -3620,7 +3685,7 @@ describe("OpenAiLiveGateway", () => {
       {
         delegation_id: "item_1",
         content:
-          "That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done.",
+          "About her words “Also check the release notes.”. That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done. What is already running or waiting for her is not meant here, and stands as it was.",
       },
     ]);
   });
@@ -4078,7 +4143,12 @@ describe("OpenAiLiveGateway", () => {
       live.delegate("stop");
       await Bun.sleep(50);
       expect(live.appends("commentary")).toMatchObject([
-        { delegation_id: "stop", content: expect.stringContaining("could not confirm") },
+        {
+          delegation_id: "stop",
+          // Whether that work goes on is what nobody knows.
+          content:
+            "About her words “Cancel it.”. You could not confirm that change. Tell her briefly.",
+        },
       ]);
     } finally {
       live.gateway.closeAll();

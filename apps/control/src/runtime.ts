@@ -210,6 +210,7 @@ import type { FinderScope } from "./finder-files.ts";
 import {
   AcknowledgementFailed,
   HeldByApproval,
+  HeldByWork,
   HIDDEN_QUESTION,
   OPENAI_LIVE_MODEL,
   type LiveGatewayOptions,
@@ -1555,8 +1556,8 @@ function decision(
   const active = slot.task;
   switch (command.type) {
     case "TaskSteer":
-      if (active) throw new Error(`Operator is already handling task ${active.taskId}`);
-      if (!slot.free) throw new Error("Operator is still settling the previous task");
+      if (active) throw new HeldByWork(`Operator is already handling task ${active.taskId}`);
+      if (!slot.free) throw new HeldByWork("Operator is still settling the previous task");
       return [taskAccepted(command)];
     case "TaskCancel":
     case "ApprovalRespond":

@@ -323,7 +323,10 @@ export type OpenAiLivePrompts = {
   readonly desktopStopUpdate: string;
   readonly acknowledgeUnknown: string;
   readonly steerFailed: string;
-  readonly delegateFailed: string;
+  /** Nothing was started, and nothing keeps the request. `isBusy`: other work was in the way. */
+  readonly delegateFailed: (isBusy: boolean) => string;
+  /** The same while an offer to hold the request may still be taken. */
+  readonly notStartedYet: string;
   readonly delegateHeldByApproval: (isElsewhere: boolean) => string;
   readonly workStarted: string;
 };
@@ -1019,7 +1022,9 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   acknowledgeUnknown: "You could not confirm that change. Tell her briefly.",
   steerFailed:
     "That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done.",
-  delegateFailed: "That request could not be started.",
+  delegateFailed: (isBusy) =>
+    `This was taken for a new request, and nothing was started for it${isBusy ? ", because other work was still going on" : ". No reason was given"}. It is not kept and will not be tried later.`,
+  notStartedYet: "Nothing has been started for this so far.",
   delegateHeldByApproval: (isElsewhere) =>
     `That request could not be started, because earlier work is waiting for her approval on a card. ${isElsewhere ? "Because of a secret, the card opens only on the device she asked from, not on this one" : "The card is in the conversation on the device she is using, too"}. Tell her so in a few words, and that she can ask again once she has answered it.`,
   workStarted:

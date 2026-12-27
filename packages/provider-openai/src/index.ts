@@ -306,6 +306,9 @@ export class HeldByApproval extends Error {
   }
 }
 
+/** The operator is at other work, and the request that came meanwhile is not kept. */
+export class HeldByWork extends Error {}
+
 const PHONE_HANDOFF =
   "Phone call handoff from live voice assistant. Inspect the call dialogue and your active call context/playbooks, execute only the tools currently authorized for this call's trust state as needed, and reply concisely with the verified result or action taken.";
 const PHONE_DIALOGUE = "\n\nCall dialogue so far:\n";
@@ -1185,6 +1188,8 @@ type HeldNote = {
   saysState?: boolean;
   /** The turn that was held. She is told which words, or she takes the note for work that runs. */
   about?: DialogueTurn;
+  /** What is open may have been changed by it, so that is not said to stand as it was. */
+  mayTouchRest?: true;
   /** Says that nothing is done for these words, which holds only until something is. */
   isUntilHandled?: true;
   /** What goes on if she hands these words over once more, after she has this note. */
@@ -1566,6 +1571,8 @@ type ActiveCall = {
   heldBack: WeakMap<DialogueTurn, string | HeldNote>;
   /** The owner's words that nothing was started for. She may say all the same that it gets done. */
   held: Map<DialogueTurn, HeldTurn>;
+  /** By handoff, the words that it was made for. */
+  handedOver?: Map<string, DialogueTurn>;
   /** What held-back delegations must still be told, once the sideband is back. */
   untold: Array<{
     delegationId: string | undefined;
@@ -9733,7 +9740,10 @@ export class OpenAiLiveGateway {
       return;
     }
     const providerCallId = delegationId ?? newProviderCallId();
-    if (source) source.isHersToAnswer = false;
+    if (source) {
+      source.isHersToAnswer = false;
+      (call.handedOver ??= new Map()).set(providerCallId, source);
+    }
     // What goes to work that takes no words from this call is a request of its own, which waits.
     const isRequest =
       name === "delegate_to_operator" ||
@@ -9811,6 +9821,7 @@ export class OpenAiLiveGateway {
       sink?.({ type: "status", status: "failed" });
       this.diagnose(call, "request.failed", { name, providerCallId, error });
       this.opts.onError?.(error);
+      const prompts = openAiPrompts(call.locale);
       // Retry the receipt only. Never dispatch the underlying work again.
       if (error instanceof AcknowledgementFailed) {
         const failed = failedAddition(error.status);
@@ -9819,7 +9830,11 @@ export class OpenAiLiveGateway {
         return this.tell(
           call,
           providerCallId,
-          openAiPrompts(call.locale).acknowledged[error.status],
+          {
+            text: prompts.acknowledged[error.status],
+            about: failed || error.status === "cancellation_refused" ? source : undefined,
+            mayTouchRest: true,
+          },
           failed || error.status === "stopped" ? "commentary" : "conclude",
           undefined,
           undefined,
@@ -9827,20 +9842,27 @@ export class OpenAiLiveGateway {
         );
       }
       if (delegationId && (name === "queue_operator_task" || name === "cancel_operator_task"))
-        return this.tell(call, delegationId, openAiPrompts(call.locale).acknowledgeUnknown);
+        return this.tell(call, delegationId, {
+          text: prompts.acknowledgeUnknown,
+          about: source,
+          mayTouchRest: true,
+        });
       if (name !== "delegate_to_operator" && name !== "steer_operator") return;
       // Nothing started or reached the work, so nothing will report back: say so instead of
       // leaving her waiting.
       if (isRequest) this.endWork(call, providerCallId);
       else if (call.work) call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
-      const failure =
-        isRequest && error instanceof HeldByApproval
-          ? openAiPrompts(call.locale).delegateHeldByApproval(error.isElsewhere)
-          : openAiPrompts(call.locale)[isRequest ? "delegateFailed" : "steerFailed"];
-      if (delegationId)
-        this.tell(call, delegationId, failure, undefined, undefined, undefined, true);
-      else if (this.append(call, "commentary", undefined, failure, []))
-        this.followNews(call, failure);
+      const { delegateFailed, delegateHeldByApproval, steerFailed } = prompts;
+      let text = steerFailed;
+      if (isRequest)
+        text =
+          error instanceof HeldByApproval
+            ? delegateHeldByApproval(error.isElsewhere)
+            : delegateFailed(error instanceof HeldByWork);
+      const kind = delegationId ? "conclude" : "commentary";
+      // With what goes on at hand, she takes none of it for what came to nothing.
+      const note: HeldNote = { text, about: source, saysState: isRequest };
+      this.tell(call, delegationId, note, kind, undefined, undefined, true);
     }
   }
 
@@ -11729,6 +11751,13 @@ export class OpenAiLiveGateway {
     }
   }
 
+  /** `text` with the words ahead that it is about. Of any that were Reset nothing is quoted. */
+  private withWordsAhead(call: ActiveCall, turn: DialogueTurn | undefined, text: string): string {
+    if (!turn || this.isForgotten(call, turn)) return text;
+    const { heldWords, cutShort } = openAiPrompts(call.locale);
+    return `${heldWords(clip(turn.text, 250, cutShort))} ${text}`;
+  }
+
   /** Close a held-back delegation with `note`, now or once the sideband is back. */
   private tell(
     call: ActiveCall,
@@ -11745,20 +11774,17 @@ export class OpenAiLiveGateway {
       if (delegationId !== undefined) this.fold(call, delegationId);
       return;
     }
-    const { heldWords, restStands, cutShort } = openAiPrompts(call.locale);
-    // Of words that were Reset meanwhile, nothing is quoted and nothing is sent on.
+    const { restStands } = openAiPrompts(call.locale);
+    // Of words that were Reset meanwhile, nothing is sent on.
     const isForgotten = held.about !== undefined && this.isForgotten(call, held.about);
     const again = isForgotten ? undefined : held.again;
-    const said =
-      held.about && !isForgotten
-        ? `${heldWords(clip(held.about.text, 250, cutShort))} ${held.text}`
-        : held.text;
+    const said = this.withWordsAhead(call, held.about, held.text);
     const state =
       held.saysState && this.openWorkNote(call, MAX_APPEND_CHARS - byteLength(said) - 1);
     // Without that list, she is told that the rest stands.
     const text = state
       ? `${said}\n${state.text}`
-      : held.about && this.isAnythingOpen(call)
+      : held.about && !held.mayTouchRest && this.isAnythingOpen(call)
         ? `${said} ${restStands}`
         : said;
     // First, as she answers to what concludes the handoff.
@@ -11777,7 +11803,8 @@ export class OpenAiLiveGateway {
     else {
       held.saysState = false;
       if (again) call.heldAgain = { request: again, noteId: call.lastAppend! };
-      if (isNews) this.followNews(call, text);
+      // How the rest stands can have changed by the time that this is told again.
+      if (isNews) this.followNews(call, state ? said : text);
     }
   }
 
@@ -12038,6 +12065,7 @@ export class OpenAiLiveGateway {
       // It is cut there, so the failure goes first.
       told([failure, before].filter(Boolean).join("\n\n"));
     };
+    const named = (text: string) => this.withWordsAhead(call, call.handedOver?.get(id), text);
     const isEnd =
       output.status === "completed" ||
       output.status === "failed" ||
@@ -12127,17 +12155,18 @@ export class OpenAiLiveGateway {
       }
     } else if (output.status === "unavailable") {
       endWork();
-      deliver("commentary", outputPrompts.unavailable);
-      // By their next words the offer to hold it can be over.
-      this.followNews(call, prompts.delegateFailed);
+      deliver("commentary", named(outputPrompts.unavailable));
+      // By their next words the offer to hold it can be over, or taken.
+      this.followNews(call, named(prompts.notStartedYet));
     } else if (output.status === "queued") deliver("commentary", prompts.acknowledged.queued);
     else if (
       output.status === "not_queued" ||
       output.status === "cancellation_requested" ||
-      output.status === "cancellation_settled" ||
-      output.status === "cancellation_refused"
+      output.status === "cancellation_settled"
     )
       deliver("conclude", prompts.acknowledged[output.status]);
+    else if (output.status === "cancellation_refused")
+      deliver("conclude", named(prompts.acknowledged.cancellation_refused));
     // Nothing else tells that it is over, as no result of it comes on this call.
     else if (output.status === "stopped") {
       const [what = ""] = requestsIn(spoken(output.what).replace(/\s+/gu, " "), REQUEST_CHARS);
@@ -12146,8 +12175,9 @@ export class OpenAiLiveGateway {
     else if (failedAddition(output.status)) {
       // Retire only the unsuccessful addition. The operator's original task can still finish.
       if (call.work) call.work.folded = call.work.folded.filter((item) => item !== id);
-      deliver("commentary", prompts.acknowledged[output.status]);
-      this.followNews(call, prompts.acknowledged[output.status]);
+      const failure = named(prompts.acknowledged[output.status]);
+      deliver("commentary", failure);
+      this.followNews(call, failure);
     } else if (output.status === "partial") {
       const added = Array.isArray(output.added)
         ? output.added.flatMap((words) => requestsIn(spoken(words), REQUEST_CHARS))
@@ -12156,8 +12186,9 @@ export class OpenAiLiveGateway {
       if (summary) told(summary);
     } else if (output.status === "answered") deliver("conclude", prompts.acknowledged.answered);
     else if (output.status === "answer_refused") {
-      deliver("commentary", outputPrompts.answerRefused);
-      this.followNews(call, outputPrompts.answerRefused, input.isPending);
+      const failure = named(outputPrompts.answerRefused);
+      deliver("commentary", failure);
+      this.followNews(call, failure, input.isPending);
     } else if (output.status === "answer_unclear") {
       deliver("commentary", outputPrompts.answerUnclear);
       this.followNews(call, outputPrompts.answerUnclear, input.isPending);
