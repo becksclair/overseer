@@ -643,6 +643,11 @@ export const DEFAULT_TIMING = {
   unheardQuietMs: 8_000,
   /** Minimum silence before speaking an unsolicited idle-beat watch nudge. */
   idleNudgeQuietMs: 2_500,
+  /**
+   * The words of someone who speaks come about a second apart. A sound without any for this long
+   * holds back no nudge.
+   */
+  wordlessSpeechMs: 10_000,
   /** Without a new word for this long, she may have paused. */
   codeEarQuietMs: 900,
   /** What is listened back to ends in a silence this long, never inside a word. */
@@ -1484,6 +1489,8 @@ type ActiveCall = {
   analysisOrder?: Promise<void>;
   /** Tracks whether provider VAD most recently reported user speech_stopped for the active utterance. */
   userSpeechStopped?: boolean;
+  /** When it last reported that they began. */
+  userSpeechAt?: number;
   /** The caller's last turn ended inside a sound note, like "[laugh". */
   insideSoundNote?: boolean;
   pendingAnalysisInstructions?: Array<{
@@ -3763,6 +3770,7 @@ export class OpenAiLiveGateway {
         basis: "voice",
       });
       call.userSpeechStopped = false;
+      call.userSpeechAt = Date.now();
       if (call.analysis && call.activeSpokenAnalysisReadout) {
         const spoken = call.activeSpokenAnalysisReadout;
         call.activeSpokenAnalysisReadout = undefined;
@@ -10120,8 +10128,12 @@ export class OpenAiLiveGateway {
   }
 
   private isSomeoneSpeaking(call: ActiveCall): boolean {
+    return this.isOwnerSpeaking(call) || this.isSheSpeaking(call);
+  }
+
+  /** Her words are still being played, or she may be about to acknowledge a request. */
+  private isSheSpeaking(call: ActiveCall): boolean {
     return (
-      this.isOwnerSpeaking(call) ||
       call.open.assistant !== undefined ||
       Date.now() < Math.max(call.ackDueUntil ?? 0, call.outputPlayoutUntil ?? 0)
     );
@@ -11575,10 +11587,13 @@ export class OpenAiLiveGateway {
   }
 
   private isIdleNudgeBlocked(call: ActiveCall): boolean {
+    // A sound that no words follow is none of theirs, or Live never said that it was over.
+    const isWordless =
+      !call.open.user && Date.now() - (call.userSpeechAt ?? 0) >= this.timing.wordlessSpeechMs;
     return Boolean(
       !call.connected ||
-      call.open.user ||
-      call.open.assistant ||
+      (this.isOwnerSpeaking(call) && !isWordless) ||
+      this.isSheSpeaking(call) ||
       call.work ||
       this.isLooking(call) ||
       this.opts.activeTask?.(call.voiceSessionId) !== undefined,
