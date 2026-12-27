@@ -117,7 +117,8 @@ const lines: Record<string, (event: LogEvent, show: Show) => string> = {
   "turn.dropped": (e, show) => `Caller, unfinished: ${show(e.text)} [dropped: ${String(e.reason)}]`,
   "turn.verdict": (e) =>
     `  judged ${e.error ? "failed: " + errorText(e.error) : String(e.intent)}` +
-    `${typeof e.confidence === "number" ? ` (${String(e.choice)} ${e.confidence.toFixed(2)})` : ""}, ${ms(e.latencyMs)}`,
+    `${typeof e.confidence === "number" ? ` (${String(e.choice)} ${e.confidence.toFixed(2)})` : ""}` +
+    `${e.reply ? `, reply to her ${(e.reply as { choice: string }).choice}` : ""}, ${ms(e.latencyMs)}`,
   "turn.route": (e) => `  route: ${String(e.reason)}`,
   "turn.route_failed": (e) => `  ROUTING FAILED: ${errorText(e.error)}`,
   told: (e, show) =>
