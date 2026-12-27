@@ -173,6 +173,7 @@ import { parseCallMotion } from "./phone-actions.ts";
 import { cameToNothing, type PluginApprovalChange } from "./plugin-approvals.ts";
 import { doneKey, type WorkDone } from "./done-so-far.ts";
 import {
+  describeRemovals,
   drawsOnOutside,
   type HeardElsewhere,
   joinLate,
@@ -4072,7 +4073,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const hasRules = (sessionId: string) =>
     sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId);
   const ownerRules = (sessionId: string) =>
-    hasRules(sessionId) ? ledger.standingInstructions.prompt() : undefined;
+    hasRules(sessionId)
+      ? [
+          ledger.standingInstructions.prompt(),
+          describeRemovals(ledger.database, sessionId, options.ownerClock?.timeZone),
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : undefined;
   const ambientGuidance = (id: string) => {
     if (options.liveContextEnabled === false || !isPrivatePersona(id)) return "";
     return (
