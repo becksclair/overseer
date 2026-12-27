@@ -1433,6 +1433,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
         missedDelegationMs: 25,
         orphanDelegationMs: 25,
         idleNudgeQuietMs: 30,
+        ackWindowMs: 20,
       },
     });
     await gateway.createCall({
@@ -1617,6 +1618,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
         delegatedTurnGapMs: 15,
         assistantTurnGapMs: 15,
         idleNudgeQuietMs: 25,
+        ackWindowMs: 20,
       },
     });
     await gateway.createCall({
@@ -1695,6 +1697,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
         userTurnGapMs: 20,
         delegatedTurnGapMs: 15,
         idleNudgeQuietMs: 25,
+        ackWindowMs: 20,
       },
     });
     await failGw.createCall({
@@ -1768,6 +1771,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
         userTurnGapMs: 20,
         delegatedTurnGapMs: 15,
         idleNudgeQuietMs: 25,
+        ackWindowMs: 20,
         reconnectMinMs: 20,
         reconnectMaxMs: 40,
       },

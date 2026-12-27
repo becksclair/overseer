@@ -16,6 +16,7 @@ import {
   createDecisionsClassifier,
   createReplyJudge,
   createWatchTriage,
+  DEFAULT_TIMING,
   LiveContextMeter,
   LiveSpeakingState,
   OpenAiLiveGateway,
@@ -2513,6 +2514,82 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary")).toMatchObject([
       { content: expect.stringContaining("Other update") },
     ]);
+  });
+
+  describe("an update that waits for a quiet moment", () => {
+    /** Two seconds and a half of quiet, and a turn that ends in one. */
+    const timing = {
+      ...DEFAULT_TIMING,
+      userTurnGapMs: 1_000,
+      assistantTurnGapMs: 1_000,
+      workingNudgeMs: [],
+    };
+    async function waiting(options: Parameters<typeof harness>[0] = {}) {
+      const live = harness({ timing, ...options });
+      await live.start();
+      await Bun.sleep(10_000);
+      return {
+        live,
+        comes: () =>
+          live.gateway.enqueueIdleNudge({
+            voiceSessionId: "voice-1",
+            content: "The parcel arrived.",
+          }),
+        isSaid: () =>
+          live.appends("commentary").some(({ content }) => String(content).includes("parcel")),
+        edge: (edge: "started" | "stopped") =>
+          live.push({ type: `session.input_audio.speech_${edge}` }),
+      };
+    }
+
+    test("is said at once if nobody speaks", async () => {
+      const { comes, isSaid } = await waiting();
+      comes();
+      await Bun.sleep(1);
+      expect(isSaid()).toBeTrue();
+    });
+
+    test("does not cut in on the owner, whose first words are still on their way", async () => {
+      const { live, comes, isSaid, edge } = await waiting();
+      edge("started");
+      comes();
+      await Bun.sleep(3_000);
+      expect(isSaid()).toBeFalse();
+      live.say("Did the parcel come?");
+      edge("stopped");
+      await Bun.sleep(6_000);
+      expect(isSaid()).toBeTrue();
+    });
+
+    test.each(["they stopped without a word", "the end of it never came"])(
+      "comes after a sound that no words follow: %s",
+      async (how) => {
+        const { comes, isSaid, edge } = await waiting();
+        edge("started");
+        comes();
+        await Bun.sleep(5_000);
+        expect(isSaid()).toBeFalse();
+        if (how === "they stopped without a word") edge("stopped");
+        await Bun.sleep(how === "the end of it never came" ? 10_000 : 3_000);
+        expect(isSaid()).toBeTrue();
+      },
+    );
+
+    test("waits until her own words have been played to their end", async () => {
+      const { live, comes, isSaid } = await waiting();
+      // Eight seconds of her voice, whose words are there at once.
+      live.push({
+        type: "session.output_transcript.delta",
+        delta: "It was a long story, and here is all of it.",
+        start_ms: 0,
+        end_ms: 8_000,
+      });
+      comes();
+      await Bun.sleep(7_900);
+      expect(isSaid()).toBeFalse();
+      await Bun.sleep(5_000);
+      expect(isSaid()).toBeTrue();
+    });
   });
 
   test("a queued spoken watch update is replaced by a newer one about the same thing", async () => {
