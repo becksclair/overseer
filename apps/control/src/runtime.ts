@@ -4812,13 +4812,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       thisConnectionOnly: true,
       isPassing: true,
     });
-  /** A reply can say that a wish is seen to when nothing has come of it, and she would pass that on. */
-  const noteWhatIsKept = (call: OnLine, id: string) => {
+  /**
+   * A reply can say that a wish is seen to when nothing has come of it, and she would pass that on.
+   * While the request waits for a card, no reply comes at all, and they can hang up before one does.
+   */
+  const noteWhatIsKept = (call: OnLine, id: string, waitsForCard?: true) => {
     const kept = keptForWishes.get(id);
     if (!kept) return;
-    const replaced = [...kept.values()].filter((done) => !done.stillHolds()).length;
+    const all = [...kept.values()];
+    const rules = all.filter(({ what }) => what.kind === "rule").length;
+    // A rule is told as it is saved.
+    if (waitsForCard && rules) return;
     const { keptForWishBrief } = controlPrompts(sessionLocale(call.voiceSessionId));
-    noteAheadOfResult(call, `kept-for-wish:${id}`, keptForWishBrief(kept.size, replaced));
+    const replaced = all.filter((done) => !done.stillHolds()).length;
+    const brief = keptForWishBrief(
+      { rules, reminders: all.length - rules, replaced },
+      waitsForCard,
+    );
+    noteAheadOfResult(call, `kept-for-wish:${id}`, brief);
   };
 
   /** What has changed about the cards since a text was written, asked anew each time. */
@@ -9533,7 +9544,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...(before?.heard && { heard: before.heard }),
       });
       service.cardToldOnCall(change, callIdForUsage(connection));
-      if (isHere && change.state === "waiting") followWaitingCard(change, connection);
+      if (isHere && change.state === "waiting") {
+        noteWhatIsKept(
+          { voiceSessionId, providerSessionId: connection.providerSessionId },
+          change.taskId,
+          true,
+        );
+        followWaitingCard(change, connection);
+      }
       if (change.message) tellCardText(change, change.message, call);
     }
   };
