@@ -431,6 +431,7 @@ async function owner(
         payload: { approvalId, decision },
       }),
     );
+    return command;
   };
   return {
     ledger,
@@ -1354,8 +1355,8 @@ test("after a lost reply an informed request to send again still needs a fresh c
   await first;
   expect(at.chat.sent).toHaveLength(1);
   expect(at.state.replies[0].error.message).toContain("may or may not have been sent");
-  expect(at.state.replies[0].error.message).toContain("no permission to retry on your own");
-  expect(at.state.replies[0].error.message).toContain("If the owner asks to send again");
+  expect(at.state.replies[0].error.message).toContain("one attempt only");
+  expect(at.state.replies[0].error.message).toContain("without waiting for proof");
 
   at.say("It may have gone through, so another copy could arrive.", "assistant");
   at.next("another", "Send it again anyway.");
@@ -1365,20 +1366,64 @@ test("after a lost reply an informed request to send again still needs a fresh c
   const fresh = await at.cardOf(again);
   expect(fresh.approvalId).not.toBe(original.approvalId);
   expect(fresh.args.message?.mayAlreadyBeSent).toBe(true);
-  at.answer(original.approvalId, "approve");
+  const stale = at.answer(original.approvalId, "approve");
+  const receipt = await until(
+    () => at.client.messages.find((reply) => reply.commandId === stale),
+    "the old approval's receipt",
+  );
+  expect(receipt.type).toBe("error");
   expect(at.chat.sent).toHaveLength(1);
   at.answer(fresh.approvalId, "approve");
   await again;
-  expect(
-    at.ledger.database
-      .query(
-        `SELECT envelope_json ->> '$.payload.approvalId' AS id FROM command_receipts
-         WHERE command_type = 'ApprovalRespond' AND state = 'succeeded'
-           AND envelope_json ->> '$.payload.approvalId' IN (?, ?) ORDER BY rowid`,
-      )
-      .all(original.approvalId, fresh.approvalId),
-  ).toEqual([{ id: original.approvalId }, { id: fresh.approvalId }]);
   expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${ILSE.phone}: Tuesday works.`]);
+});
+
+test("after a lost reply without a card a changed full stop goes back to the judge", async () => {
+  const at = await onCall(request);
+  at.chat.answer = "lostReply";
+  await at.goes(asked());
+  expect(at.state.replies[0].error.message).toContain("The owner asked for this message");
+  expect(at.state.replies[0].error.message).toContain("one attempt only");
+  expect(at.state.replies[0].error.message).not.toContain("a fresh approval card");
+  at.say("It may have gone through, so another copy could arrive.", "assistant");
+  at.next("again", "Send it again anyway.");
+  at.chat.answer = "sent";
+  at.state.script = job("Tuesday works");
+  await at.goes(asked("Ilse", "Tuesday works"));
+  expect(at.state.sentBefore).toMatchObject([{ outcome: "unclear", text: "Tuesday works." }]);
+  expect(at.shown()).toBe(0);
+  expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`, `${ILSE.phone}: Tuesday works`]);
+});
+
+test("a full access follow-up card says nothing about cards on the next request", async () => {
+  const at = await onCall(request);
+  at.ledger.plugins.upsertInstallation({
+    plugin: "chat",
+    enabled: true,
+    permissionTier: "full_access",
+  });
+  await at.goes();
+  at.say("Tell Ilse that Thursday works too.");
+  at.state.progress = { run: 2, additions: 1 };
+  at.state.script = job("Thursday works too.");
+  at.state.verdict = "confirm";
+  at.chat.answer = "lostReply";
+  const send = at.handOver();
+  const card = await at.cardOf(send);
+  at.answer(card.approvalId, "approve");
+  await send;
+  expect(at.state.replies[1].error.message).toContain("one attempt only");
+  expect(at.state.replies[1].error.message).not.toContain("approval card");
+  at.say("That last message could already have arrived.", "assistant");
+  at.next("again", "Send that last message again anyway.");
+  at.chat.answer = "sent";
+  await at.goes();
+  expect(at.shown()).toBe(1);
+  expect(at.chat.sent).toEqual([
+    `${ILSE.phone}: Tuesday works.`,
+    `${ILSE.phone}: Thursday works too.`,
+    `${ILSE.phone}: Thursday works too.`,
+  ]);
 });
 
 test("an answer with an error, or a draft that changed, leaves another try to the owner", async () => {

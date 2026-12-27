@@ -857,8 +857,9 @@ describe("a card", () => {
     expect(said).toContain("No such chat");
     expect(said).not.toContain("no answer");
     if ("error" in answer) {
-      expect(said).toContain("no permission to retry on your own");
-      expect(said).toContain("a fresh approval card");
+      expect(said).toContain("one attempt only");
+      expect(said).not.toContain("duplicate");
+      expect(said).not.toContain("approval card");
     }
     expect(await sending.cameTo).toBe("refused");
   });
@@ -874,8 +875,8 @@ describe("a card", () => {
       const said = await sending.result.then(({ text }) => text, String);
       expect(said).toContain("The plugin answered");
       expect(said).toContain("may or may not have been sent");
-      expect(said).toContain("no permission to retry on your own");
-      expect(said).toContain("even if the first outcome stays unknown");
+      expect(said).toContain("one attempt only");
+      expect(said).toContain("without waiting for proof");
       expect(await sending.cameTo).toBe("unreadable");
     }
   });
