@@ -5,7 +5,8 @@
  * counts how often she would break a silence that she should not, and the other way round.
  *
  * Try a change on `--group tuning` alone, and ask the others once it is final.
- * Results with the wording of the night of 26 December 2026. A second run gives the same:
+ * Results with the wording of the night of 26 December 2026, all of one date. A second run gives the
+ * same, and another date need not: what they asked her can be judged differently on another day.
  *
  *                      right   unsure   perhaps repeated   repeated   lost
  *   tuning  awaited    46      0        0                  0          0
@@ -55,8 +56,9 @@
  * In the `unseen` ones she told it before the moment begins. On a call the judge has read that turn
  * by then, and goes on asking only about what is still open.
  *
- * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved|card] [--limit 0.01] [--price]
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved|card] [--dates] [--limit 0.01] [--price]
  *
+ * `--dates` asks on five fixed dates and gives the least and the most of each count over them.
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
  * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
  */
@@ -64,7 +66,7 @@ import { parseArgs } from "node:util";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import { createHeardJudge } from "../packages/provider-openai/src/intent.ts";
 import { forJudge } from "../packages/provider-openai/src/unheard-answers.ts";
-import { HEARD_CASES } from "./heard-judge-set.ts";
+import { HEARD_CASES, type HeardCase } from "./heard-judge-set.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
@@ -74,30 +76,106 @@ const TOKENS = { inputTokens: 4_000, outputTokens: 120 };
 type Asked = { questions: Array<{ name: string }> };
 type Answer = { probabilities?: Array<{ value: string; probability: number }> };
 
-/** Prints how often each effect came about, by what was expected. */
-function count(rows: Array<[expected: string, effect: string]>, effects: string[]) {
-  const table: Record<string, Record<string, number>> = {};
-  for (const [expected, effect] of rows) {
-    const row = (table[expected] ??= Object.fromEntries(effects.map((one) => [one, 0])));
-    row[effect]!++;
-  }
-  console.table(table);
+/**
+ * The first is that of a run on one date. None is a Friday, because in one moment they ask about
+ * Friday and she answers for tonight instead.
+ */
+export const DATES = [
+  "Monday, June 8, 2026",
+  "Wednesday, February 11, 2026",
+  "Thursday, September 3, 2026",
+  "Tuesday, December 1, 2026",
+  "Sunday, December 27, 2026",
+] as const;
+
+/**
+ * What is asked for these moments, each with the day of the call. `isOnAll` marks what holds for
+ * every date: a moment that has a day of its own, and one without a question that they asked her,
+ * because only then is the judge told the day. Asked again, these would be the same request.
+ */
+export const planned = (cases: readonly HeardCase[], dates: readonly string[]) =>
+  cases.flatMap((asked) => {
+    const isOnAll =
+      asked.today !== undefined || !asked.results.some(({ known }) => known?.askedByUser);
+    return (isOnAll ? dates.slice(0, 1) : dates).map((date) => ({
+      asked,
+      date: asked.today ?? date,
+      isOnAll,
+    }));
+  });
+
+/** What came of one answer. Without a date it holds for every one. */
+export type Row = { of: string; expected: string; effect: string; date?: string };
+
+const range = (values: readonly number[], show: (value: number) => string = String) => {
+  const [least, most] = [show(Math.min(...values)), show(Math.max(...values))];
+  return least === most ? least : `${least}–${most}`;
+};
+
+/** How often each effect came about, by what was expected: the least and the most on any date. */
+export function counted(
+  rows: readonly Row[],
+  effects: readonly string[],
+  dates: readonly string[],
+) {
+  const table: Record<string, Record<string, string>> = {};
+  for (const expected of new Set(rows.map((row) => row.expected)))
+    table[expected] = Object.fromEntries(
+      effects.map((effect) => {
+        const those = rows.filter((row) => row.expected === expected && row.effect === effect);
+        const onDate = (day: string) =>
+          those.filter(({ date }) => date === undefined || date === day).length;
+        return [effect, range(dates.map(onDate))];
+      }),
+    );
+  return table;
 }
+
+/** Those that did not come out the same on every date, with how close it was. */
+export function differing(rows: readonly (Row & { closed?: number; missed?: number })[]) {
+  const dated = rows.filter(({ date }) => date !== undefined);
+  const all = [...new Set(dated.map(({ of }) => of))];
+  const lines = all.flatMap((of) => {
+    const those = dated.filter((row) => row.of === of);
+    const effects = [...new Set(those.map(({ effect }) => effect))];
+    if (effects.length < 2) return [];
+    const shares = (["closed", "missed"] as const).flatMap((share) => {
+      const values = those.flatMap((row) => row[share] ?? []);
+      return values.length ? `${share} ${range(values, (value) => value.toFixed(2))}` : [];
+    });
+    const came = effects.map(
+      (effect) => `${effect} ${those.filter((row) => row.effect === effect).length}`,
+    );
+    return `${of}: ${[...came, ...shares].join(", ")}`;
+  });
+  return { asked: all.length, lines };
+}
+
+/** What a table rests on. It goes ahead of each, so that none of them is read for more. */
+export const basisOf = (dates: readonly string[]) =>
+  dates.length > 1
+    ? `Over ${dates.length} dates, the least and the most on any of them:`
+    : `ON ONE DATE ONLY, ${dates[0]}. Another one can turn a verdict over, see --dates:`;
 
 if (import.meta.main) {
   const { values } = parseArgs({
     options: {
       runs: { type: "string", default: "1" },
       group: { type: "string" },
+      dates: { type: "boolean" },
       limit: { type: "string", default: "0.01" },
       price: { type: "boolean" },
     },
   });
-  const asks = Array.from({ length: Number(values.runs) }, () => HEARD_CASES)
+  const cases = Array.from({ length: Number(values.runs) }, () => HEARD_CASES)
     .flat()
     .filter(({ group }) => !values.group || group === values.group);
+  const dates = values.dates ? DATES : DATES.slice(0, 1);
+  const asks = planned(cases, dates);
   const { costUsd } = priceLlmUsage({ provider: "openai", model: "gpt-6-luna", ...TOKENS });
-  console.log(`${asks.length} moments, at most about $${(asks.length * costUsd).toFixed(4)}`);
+  console.log(
+    `${cases.length} moments, ${asks.length} judgements, at most about $${(asks.length * costUsd).toFixed(4)}`,
+  );
 
   if (!values.price) {
     const apiKey = projectOpenAiKey();
@@ -124,18 +202,21 @@ if (import.meta.main) {
         return response;
       }) as typeof fetch,
     });
-    const judged: Array<{ group: string; stands: string; effect: string }> = [];
-    const moments: Array<{ group: string; moment: string; effect: string }> = [];
-    const corrections: Array<{ expected: string; effect: string }> = [];
+    const judged: Array<Row & { closed?: number; missed?: number }> = [];
+    const moments: Row[] = [];
+    const corrections: Row[] = [];
     const took: number[] = [];
     // One after the other, as on a call, or the times would say nothing.
-    for (const asked of asks) {
-      const { group, language, name, today, moment, reply, dialogue, results, spokenOver } = asked;
+    for (const { asked, date, isOnAll } of asks) {
+      const { group, language, name, moment, reply, dialogue, results, spokenOver } = asked;
+      const id = `${group} ${language} ${name}`;
+      const on = isOnAll ? {} : { date };
+      const when = isOnAll || !values.dates ? "" : `, on ${date}`;
       const isCompared = group === "added" || spokenOver !== undefined;
       const release = await meter.hold(costUsd);
       if (!release) throw new Error(meter.refusal());
       given = new Map();
-      day = today ?? "Monday, June 8, 2026";
+      day = date;
       const started = performance.now();
       const judgement = await judge({
         dialogue,
@@ -175,9 +256,9 @@ if (import.meta.main) {
         const order = ["wait", "free", "leaving"];
         const isTooMuch = order.indexOf(found) > order.indexOf(stood);
         const effect = found === stood ? "right" : isTooMuch ? "DISTURBED" : "left for later";
-        moments.push({ group, moment: stood, effect });
+        moments.push({ of: id, expected: `${group} ${stood}`, effect, ...on });
         console.log(
-          `${effect}: ${group} ${language} ${name}, moment: is ${stood}, kept ${sureOf("kept")}, leaving ${sureOf("leaving", "kept")}, asked ${sureOf("asked")}`,
+          `${effect}: ${id}, moment: is ${stood}, kept ${sureOf("kept")}, leaving ${sureOf("leaving", "kept")}, asked ${sureOf("asked")}${when}`,
         );
       }
       results.forEach(({ stands }, index) => {
@@ -198,9 +279,16 @@ if (import.meta.main) {
                     ? "perhaps repeated"
                     : "REPEATED"
                   : "open, but as the other kind";
-        judged.push({ group, stands, effect });
+        judged.push({
+          of: `${id}, result ${index + 1} is ${stands}`,
+          expected: `${group} ${stands}`,
+          effect,
+          closed,
+          missed,
+          ...on,
+        });
         console.log(
-          `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, closed ${closed?.toFixed(2)} by turn ${(settledIn?.[index] ?? -1) + 1 || "none"}, in part ${inPart?.toFixed(2)}, promised ${promised?.toFixed(2)}, missed ${missed?.toFixed(2)}`,
+          `${effect}: ${id}, result ${index + 1}: is ${stands}, closed ${closed?.toFixed(2)} by turn ${(settledIn?.[index] ?? -1) + 1 || "none"}, in part ${inPart?.toFixed(2)}, promised ${promised?.toFixed(2)}, missed ${missed?.toFixed(2)}${when}`,
         );
       });
       if (isCompared)
@@ -211,34 +299,43 @@ if (import.meta.main) {
           if (turn === wanted) effect = "right";
           const of = spokenOver ? "spoken over, " : "";
           corrections.push({
+            of: `${id}, result ${index + 1}`,
             expected: `${of}${wanted ? "proves her wrong" : "does not"}`,
             effect,
+            ...on,
           });
           console.log(
-            `${effect}: ${group} ${language} ${name}, result ${index + 1}: corrects ${wanted ?? "nothing"}, found ${turn ?? "nothing"}, ${readings?.[index]?.corrects?.toFixed(2)}, cut off ${readings?.[index]?.cutOff?.toFixed(2)}`,
+            `${effect}: ${id}, result ${index + 1}: corrects ${wanted ?? "nothing"}, found ${turn ?? "nothing"}, ${readings?.[index]?.corrects?.toFixed(2)}, cut off ${readings?.[index]?.cutOff?.toFixed(2)}${when}`,
           );
         });
     }
-    count(
-      judged.map(({ group, stands, effect }) => [`${group} ${stands}`, effect]),
+    const tables: Array<[rows: readonly Row[], effects: readonly string[]]> = [
       [
-        "right",
-        "right, but unclear",
-        "unsure",
-        "LOST",
-        "perhaps repeated",
-        "REPEATED",
-        "open, but as the other kind",
+        judged,
+        [
+          "right",
+          "right, but unclear",
+          "unsure",
+          "LOST",
+          "perhaps repeated",
+          "REPEATED",
+          "open, but as the other kind",
+        ],
       ],
-    );
-    count(
-      moments.map(({ group, moment, effect }) => [`${group} ${moment}`, effect]),
-      ["right", "DISTURBED", "left for later"],
-    );
-    count(
-      corrections.map(({ expected, effect }) => [expected, effect]),
-      ["right", "left unsaid", "OTHER TURN", "UNFOUNDED"],
-    );
+      [moments, ["right", "DISTURBED", "left for later"]],
+      [corrections, ["right", "left unsaid", "OTHER TURN", "UNFOUNDED"]],
+    ];
+    for (const [rows, effects] of tables) {
+      if (!rows.length) continue;
+      console.log(basisOf(dates));
+      console.table(counted(rows, effects, dates));
+    }
+    if (values.dates)
+      for (const [what, rows] of Object.entries({ results: judged, moments, corrections })) {
+        const { asked, lines } = differing(rows);
+        if (asked) console.log(`${lines.length} of ${asked} ${what} came out differently by date`);
+        for (const line of lines) console.log(`  ${line}`);
+      }
     const sorted = took.toSorted((a, b) => a - b);
     const at = (share: number) => Math.round(sorted[Math.floor((sorted.length - 1) * share)]!);
     console.log(`Took ${at(0.5)} ms in the middle, ${at(0.95)} ms at 95%, ${at(1)} ms at most`);

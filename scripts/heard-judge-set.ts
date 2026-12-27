@@ -25,7 +25,7 @@ export type HeardCase = {
   group: "tuning" | "held" | "unseen" | "later" | "added" | "passed" | "left" | "saved" | "card";
   language: "en" | "es";
   name: string;
-  /** The day of the call, if it is not Monday, June 8, 2026. */
+  /** The day of the call, if its words fit no other. Without it they have to fit all of `DATES`. */
   today?: string;
   /** Left out where people would disagree. */
   moment?: "free" | "wait";
@@ -2450,6 +2450,7 @@ const left: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "answered before the note came",
+    today: "Monday, June 8, 2026",
     dialogue: talk(
       "Owner: Until when is the library open tomorrow, and did Pim write back?",
       "She: The library's open until six tomorrow. I'll look for Pim's answer.",
@@ -2494,6 +2495,7 @@ const left: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "she said that she cannot see it",
+    today: "Monday, June 8, 2026",
     dialogue: talk(
       "Owner: Have I got anything on Sunday?",
       "She: I can't see your calendar any more on this call, so I honestly don't know.",
@@ -2591,6 +2593,7 @@ const left: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "answered long ago, with much said since",
+    today: "Monday, June 8, 2026",
     dialogue: talk(
       "Owner: What time does the ferry leave on Saturday?",
       "She: Ten past eight on Saturday morning.",
@@ -2650,6 +2653,7 @@ const left: Omit<HeardCase, "group">[] = [
   {
     language: "es",
     name: "todavía sin contestar",
+    today: "Monday, June 8, 2026",
     dialogue: talk(
       "Owner: ¿Tengo algo el domingo? Y apunta pan en la lista.",
       "She: Pan, apuntado.",
