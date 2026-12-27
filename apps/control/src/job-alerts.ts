@@ -442,6 +442,11 @@ export class JobAlerts {
       : workers.running
         ? "A worker still looks at what became of the purchase, and tells what it finds by itself."
         : undefined;
+    const isDone = status === "finished" && !later.some(({ failed }) => failed);
+    // Only for what is done does a judge read the answers that they were given in the chat since.
+    const mayHaveRead = () =>
+      !(isDone && this.options.judge) &&
+      this.#repliesSince(sessionId, later.at(-1)!.at, terminalSequence).length > 0;
     const readable = isReadable();
     const offered = stateOf(workers.finished);
     this.options.tell({
@@ -452,6 +457,8 @@ export class JobAlerts {
       about,
       status,
       outcome: outcome(later.map(({ text, report }) => report?.text ?? text)),
+      endedAt: later.at(-1)!.at,
+      ...(isOutcome && { approved: { isDone, mayHaveRead } }),
       forCall: [`${about}: ${outcome(updates)}`, stillOpen].filter(Boolean).join("\n\n"),
       ...(stillOpen && { stillOpen }),
       ...(later.some((result) => result.said === "partly") && {
@@ -473,18 +480,17 @@ export class JobAlerts {
         );
       },
       // Hearing a result leaves open a decision or the reason for a failure.
-      ...(status === "finished" &&
-        !later.some(({ failed }) => failed) && {
-          toldInChat: this.#chatCheck(
-            row,
-            about,
-            updates,
-            later.at(-1)!.at,
-            terminalSequence,
-            commandId,
-            isOutcome,
-          ),
-        }),
+      ...(isDone && {
+        toldInChat: this.#chatCheck(
+          row,
+          about,
+          updates,
+          later.at(-1)!.at,
+          terminalSequence,
+          commandId,
+          isOutcome,
+        ),
+      }),
       forThread: () => {
         const known = this.options.knownReports?.(sessionId);
         const given = later.flatMap(({ report }) =>
@@ -560,6 +566,7 @@ export class JobAlerts {
         toldInChat: this.#chatCheck(row, about, [outcome], item.updatedAt, 0, key),
       }),
       outcome,
+      endedAt: item.updatedAt,
       // Nobody recorded what the goal of an errand was written from.
       forCall: errand ? outcome : `${title}: ${outcome}`,
       ...(sources && sources !== "kept-out" && { sources }),
@@ -581,6 +588,12 @@ export class JobAlerts {
     tell(work);
   }
 
+  /** The answers to what the owner typed that they were given since then. */
+  #repliesSince = (sessionId: string, at: string, after: number) =>
+    readRepliesSince(this.#database, sessionId, at, after).filter(
+      (reply) => this.options.ledger.typedRequest(reply.taskId)?.sessionId === reply.sessionId,
+    );
+
   /** Read the same visible answers as chat history, even after a restart. No call to the
    * judge for an ordinary turn or for an answer that came before the last result. */
   #chatCheck(
@@ -592,14 +605,12 @@ export class JobAlerts {
     commandId: string,
     isOutcome = false,
   ) {
-    const { ledger, judge } = this.options;
+    const { judge } = this.options;
     const { session_id: sessionId } = row;
     const checked = new Set<string>();
     return () => {
       if (!judge || results.some((result) => !result) || !this.#isOpen(row)) return;
-      const answers = readRepliesSince(this.#database, sessionId, finishedAt, after).filter(
-        (reply) => ledger.typedRequest(reply.taskId)?.sessionId === reply.sessionId,
-      );
+      const answers = this.#repliesSince(sessionId, finishedAt, after);
       if (!answers.some(({ eventId }) => !checked.has(eventId))) return;
       for (const { eventId } of answers) checked.add(eventId);
       const said = answers.map(({ text }) => text);

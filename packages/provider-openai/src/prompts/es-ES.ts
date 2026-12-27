@@ -74,6 +74,10 @@ const behindCard = (isElsewhere: boolean) =>
 const keptAfterCard = (what = "") =>
   `Lo que acaba de decir se ha tomado por una petición${what && `: «${what}»`}. Aún no ha empezado, porque el trabajo cuya tarjeta acaba de responder todavía está terminando. Justo después sigue solo, así que no tiene que repetirlo. Si pide algo o no, júzgalo tú. Si lo pide, dile en pocas palabras que es lo siguiente. Si no, no hay nada pendiente de lo que hablar: responde sin más a lo que ha dicho.`;
 
+/** Lo mismo detrás de otro trabajo. */
+const keptAfterWork = (what = "", running = "", isLasting = false) =>
+  `Lo que acaba de decir se ha guardado junto al trabajo que está en marcha ahora${running && `, sobre «${running}»`}${what && `. Ha dicho: «${what}»`}. Se pasa solo en cuanto ese trabajo termine, así que no tiene que repetirlo.${isLasting ? " Se ha tomado por un deseo que debe quedar. Aún no hay nada guardado para ello, y se te dirá qué se ha guardado." : ""} No se ha empezado ni dejado pendiente nada más por ello. Esto no dice nada de un mensaje ni de otra cosa que tenga una tarjeta: eso sigue como se te dijo por última vez. Si pide algo o no, júzgalo tú. Si lo pide, dile en pocas palabras que es lo siguiente. Si no, responde sin más a lo que ha dicho.`;
+
 const stopped = (what = "") =>
   `Algo que quería parar ya ha parado, y todavía no lo sabe. Lo que ya había hecho, hecho queda.${what && ` Era esto: «${what}»`}`;
 
@@ -315,6 +319,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     cancellation_refused: "La petición de cancelación ha fallado. Díselo brevemente.",
     stopped: stopped(),
     queued_after_card: keptAfterCard(),
+    queued_after_work: keptAfterWork(),
   },
   notWork:
     "Se ha entendido que puedes contestarlo tú, así que no se ha consultado ni iniciado nada para ello. Respóndele tú misma, en tu propia voz.",
@@ -513,6 +518,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     cancelled: "Ese trabajo se ha cancelado. No habrá más resultados.",
     stopped,
     keptAfterCard,
+    keptAfterWork,
     unavailable:
       "Dile brevemente que no has podido empezarlo ahora mismo. Pregúntale si quiere que guardes la petición y lo intentes cuando puedas. Espera un sí claro.",
     partial: (summary, added) =>

@@ -1643,6 +1643,50 @@ describe("OpenAiLiveGateway", () => {
     },
   );
 
+  test.each([
+    [
+      "en",
+      "on “Does the tide table fit?”. She said: “I am tapping send now”",
+      "holding",
+      "Nothing is saved for it yet",
+    ],
+    [
+      "es-ES",
+      "sobre «Does the tide table fit?». Ha dicho: «I am tapping send now»",
+      "guardas la",
+      "Aún no hay nada guardado",
+    ],
+  ] as const)(
+    "words kept behind other work name both, and say nothing of a message with a card (%s)",
+    async (language, words, held, unsaved) => {
+      const live = harness({ language });
+      await live.start();
+      const given = async (output: object) => {
+        await live.gateway.sendFunctionOutput({
+          voiceSessionId: "voice-1",
+          providerSessionId: "live_1",
+          providerCallId: "item_1",
+          output: { status: "queued_after_work", ...output },
+          sources: [],
+          outcomeKnownAt: undefined,
+        });
+        return String(live.appends("commentary").at(-1)!.content);
+      };
+      const said = { what: "I am tapping\n send now" };
+      const named = await given({ ...said, running: "Does the tide\n table fit?" });
+      expect(named).toContain(words);
+      expect(named).not.toContain(held);
+      // The call may not say what the work is on.
+      const unnamed = await given(said);
+      expect(unnamed).toContain("I am tapping send now");
+      expect(unnamed).not.toContain("tide");
+      // Kept words are no saved wish.
+      const lasting = await given({ ...said, isLasting: true });
+      expect(lasting).toContain(unsaved);
+      expect(unnamed).not.toContain(unsaved);
+    },
+  );
+
   test("restates work and recent results as a standing instruction after Live compacts", async () => {
     const live = harness();
     await live.start();
