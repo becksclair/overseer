@@ -5,8 +5,8 @@
  * counts how often she would break a silence that she should not, and the other way round.
  *
  * Try a change on `--group tuning` alone, and ask the others once it is final.
- * Results with the wording of the night of 26 December 2026, all of one date. A second run gives the
- * same, and another date need not: what they asked her can be judged differently on another day.
+ * Results with the wording of the night of 26 December 2026, asked with `--dates`. Where a count is not
+ * the same on all five dates, it is the least and the most. A second run on one date gives the same:
  *
  *                      right   unsure   perhaps repeated   repeated   lost
  *   tuning  awaited    46      0        0                  0          0
@@ -19,14 +19,14 @@
  *   later   awaited    4       0        0                  0          0
  *           told       3       3        0                  0          0
  *   added   awaited    41      3        0                  0          1
- *           told       15      14       0                  0          0
+ *           told       15–16   13–14    0                  0          0
  *           done       2       4        0                  0          1
  *           minor      1       1        0                  0          2
  *   passed  awaited    4       0        0                  0          0
- *           told       3       1        1                  0          0
- *           minor      0       1        0                  0          0
- *   left    awaited    7       0        0                  0          0
- *           told       10      4        0                  0          0
+ *           told       2–4     0–2      1                  0          0
+ *           minor      0–1     0–1      0                  0          0
+ *   left    awaited    7–8     0–1      0                  0          0
+ *           told       9–11    3–5      0–1                0          0
  *   saved   done       4       0        0                  0          0
  *           told       0       2        1                  0          0
  *   card    awaited    4       1        0                  0          0
@@ -35,8 +35,15 @@
  * With a card that still waits, she reads that it may be news to them although she has told them. It
  * is still open then, so to hear of it twice costs little.
  *
- * One more of `added` that was done was read as awaited, and two of `left` that are awaited as minor:
- * she reads of these once more. What was asked of her is let go or left to her if the judge is
+ * The date matters only for what they asked her or left to her, which is 31 of the 216 moments. 24 of
+ * these fit every date, and 14 of them came out differently on some date, 4 of those only in how clear
+ * it was. Of the 12 that are open, none was read as told, but one or two on each date were not read as
+ * awaited: "she gave the time of another day" on four dates, and "no question, and she has not done it
+ * yet" on all five. Of the 18 that she had dealt with, one was read as awaited, on one date: "they no
+ * longer want it".
+ *
+ * One more of `added` that was done was read as awaited, and none to two of `left` that are awaited as
+ * minor: she reads of these once more. What was asked of her is let go or left to her if the judge is
  * unsure of it. Of the four lost, three are nothing that
  * they would miss: a greeting, an offer to do more, and a reminder that she had confirmed in
  * passing. The fourth is a lone "Yes.", which comes to exactly the threshold.
