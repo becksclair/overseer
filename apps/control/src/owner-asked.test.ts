@@ -1351,6 +1351,8 @@ test("after a lost reply an informed request to send again still needs a fresh c
   await first;
   expect(at.chat.sent).toHaveLength(1);
   expect(at.state.replies[0].error.message).toContain("may or may not have been sent");
+  expect(at.state.replies[0].error.message).toContain("no permission to retry on your own");
+  expect(at.state.replies[0].error.message).toContain("If the owner asks to send again");
 
   at.say("It may have gone through, so another copy could arrive.", "assistant");
   at.next("another", "Send it again anyway.");
