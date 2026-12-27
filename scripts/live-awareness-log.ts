@@ -53,8 +53,9 @@ export type LogEntry = {
   sent?: boolean;
   /** Of a result that she was given: `partial` while more of the work goes on. */
   status?: string;
-  /** The first and the last thing that went out with it. Older logs do not have it. */
+  /** The first and the last thing that went out with it on that session. Older logs do not say. */
   appends?: { first: number; last: number };
+  providerSessionId?: string;
 };
 
 /** What she handed over or added to running work. Its times are those of the log. */
@@ -233,13 +234,15 @@ export function resultGiven(
 const withoutSpaces = (text: string) => text.replaceAll(/\s+/gu, "");
 
 /** What went out to her voice. */
-type Sent = Pick<Appended, "eventId" | "content">;
+type Sent = Pick<Appended, "providerSessionId" | "eventId" | "content">;
 
 /** What went out to her voice with a result, part by part, if the log says which that was. */
-const partsOf = ({ appends }: LogEntry, sent: readonly Sent[]) =>
-  sent.flatMap(({ eventId, content }) => {
-    const count = Number(eventId.slice(eventId.lastIndexOf("_") + 1));
-    return appends && count >= appends.first && count <= appends.last ? withoutSpaces(content) : [];
+const partsOf = ({ appends, providerSessionId }: LogEntry, sent: readonly Sent[]) =>
+  sent.flatMap((part) => {
+    // Every session counts from one.
+    if (!appends || part.providerSessionId !== providerSessionId) return [];
+    const count = Number(part.eventId.slice(part.eventId.lastIndexOf("_") + 1));
+    return count >= appends.first && count <= appends.last ? withoutSpaces(part.content) : [];
   });
 
 /** Whether a text goes on with these parts, right after each other, up to its end. */
@@ -262,7 +265,8 @@ const holds = (parts: readonly string[], text: string) =>
 /**
  * When the voice was given what a message in the chat tells, which stands there from `at`. The work
  * writes it first. If more of the work goes on, she can be given it before the end, and what went
- * out then has it word for word. Otherwise she is given it once the task is over.
+ * out then has it word for word. Otherwise she is given it once the task is over. `givenFrom` is when
+ * she can have had it already, where an older log does not say what went out with something earlier.
  */
 export function messageGiven(
   log: readonly LogEntry[],
@@ -270,22 +274,22 @@ export function messageGiven(
   sessionId: string,
   at: number,
   appended: readonly Sent[],
-) {
+): { given?: number | undefined; givenFrom?: number } {
   const message = ledger.find((event) => event.at === at && event.taskId);
   const taskId = message?.taskId;
   const id = requestOf(log, ledger, sessionId, taskId);
-  if (id === undefined) return;
+  if (id === undefined) return {};
   const text = withoutSpaces(String(message?.payload?.text ?? ""));
-  const early = log.find(
+  const earlier = log.filter(
     (entry) =>
       entry.type === GIVEN &&
       entry.status === "partial" &&
       entry.delegationId === id &&
       timeOf(entry) >= at &&
-      text !== "" &&
-      holds(partsOf(entry, appended), text),
+      text !== "",
   );
-  if (early) return timeOf(early);
+  const early = earlier.find((entry) => holds(partsOf(entry, appended), text));
+  if (early) return { given: timeOf(early) };
 
   const end = ledger.find(
     (event) =>
@@ -293,7 +297,11 @@ export function messageGiven(
       event.at >= at &&
       (event.type === "TaskCompleted" || event.type === "TaskFailed"),
   );
-  return end && resultGiven(log, ledger, sessionId, end);
+  const unclear = earlier.find(({ appends }) => !appends);
+  return {
+    given: end && resultGiven(log, ledger, sessionId, end),
+    ...(unclear && { givenFrom: timeOf(unclear) }),
+  };
 }
 
 /** When the voice was told of a card, if it was: the first thing it was told of any work since. */

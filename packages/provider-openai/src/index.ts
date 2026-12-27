@@ -11926,6 +11926,7 @@ export class OpenAiLiveGateway {
       // One that is only noted goes out without an ID, and so do all parts of a long one but the last,
       // so nothing else says whose they were.
       this.diagnose(call, "call.result_given", {
+        providerSessionId: call.providerSessionId,
         delegationId: id,
         status: output.status,
         appends: { first: appendsBefore + 1, last: call.appends },
@@ -11973,10 +11974,15 @@ export class OpenAiLiveGateway {
         return "held_back";
     }
     input.beforeTold?.();
-    // From here on nothing waits, so all that goes out until it is told belongs to it.
+    // From here on nothing waits, so all that goes out until it is told belongs to it, but for what
+    // closes other requests as its work ends.
     appendsBefore = call.appends;
+    const endWork = () => {
+      this.endWork(call, id);
+      appendsBefore = call.appends;
+    };
     if (asked && answered) {
-      if (output.status === "completed") this.endWork(call, id);
+      if (output.status === "completed") endWork();
       // Hers to add to what she said. It does not make her speak. It is followed like any other, from
       // the question on and as noted once: they can talk over what she is still saying.
       const turns = call.dialogue.length - 1 - call.dialogue.indexOf(asked);
@@ -11999,25 +12005,25 @@ export class OpenAiLiveGateway {
       told(summary);
       if (answered === "heard") call.unheard.saidBefore(answer);
     } else if (output.status === "completed" && output.earlierPartsTold) {
-      this.endWork(call, id);
+      endWork();
       if (summary) {
         deliverResult(outputPrompts.completedRest(spoken(summary)));
         told(summary);
       } else deliver("conclude", outputPrompts.completedAlreadyHeard);
     } else if (output.status === "completed") {
-      this.endWork(call, id);
+      endWork();
       if (summary) deliver("thinking", outputPrompts.completedWrapUpThinking);
       deliverResult(spoken(summary) || outputPrompts.completedDefault);
       if (summary) told(summary);
     } else if (output.status === "failed") {
-      this.endWork(call, id);
+      endWork();
       deliverFailure(
         trimmed(output.message)
           ? outputPrompts.failedWithReason(trimmed(output.message))
           : outputPrompts.failedNoReason,
       );
     } else if (output.status === "cancelled") {
-      this.endWork(call, id);
+      endWork();
       // Only work that its owner did not cancel gives a reason.
       const reason = trimmed(output.reason);
       if (reason) deliverFailure(outputPrompts.failedWithReason(reason));
@@ -12026,7 +12032,7 @@ export class OpenAiLiveGateway {
         call.unheard.gaveNewer();
       }
     } else if (output.status === "unavailable") {
-      this.endWork(call, id);
+      endWork();
       deliver("commentary", outputPrompts.unavailable);
       // By their next words the offer to hold it can be over.
       this.followNews(call, prompts.delegateFailed);

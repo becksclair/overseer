@@ -210,7 +210,7 @@ test("what a message in the chat tells was given to her voice once its task was 
       { type: over, at: START + 8_100, taskId: "first" },
     ];
     const given = (at: number, events = ledger) =>
-      messageGiven(twoJobs, events, "this-call", START + at, []);
+      messageGiven(twoJobs, events, "this-call", START + at, []).given;
 
     expect(given(7_900)).toBe(START + 9_000);
     // A failure is its own message.
@@ -226,12 +226,16 @@ const resultSent = (at: number, status: string, [first, last] = [0, 0], delegati
   entry(at, "call.result_given", {
     delegationId,
     status,
-    ...(last > 0 && { appends: { first, last } }),
+    ...(last > 0 && { appends: { first, last }, providerSessionId: "voice" }),
   });
 
 /** What went out to her voice, from the fourth thing on. */
 const went = (...contents: string[]) =>
-  contents.map((content, index) => ({ eventId: `overseer_thinking_${index + 4}`, content }));
+  contents.map((content, index) => ({
+    providerSessionId: "voice",
+    eventId: `overseer_thinking_${index + 4}`,
+    content,
+  }));
 
 test("an answer that was given while more of the work went on counts from then", () => {
   const KEY = "The spare key is at the kiosk.\n\nIt shuts at two.";
@@ -255,7 +259,7 @@ test("an answer that was given while more of the work went on counts from then",
     given = [resultSent(5_500, "partial", [5, 8])],
   ) => {
     const log = [request(1_000, "a"), ...given, resultSent(30_005, "completed")];
-    return messageGiven(log, ledger, "this-call", START + at, appended)! - START;
+    return messageGiven(log, ledger, "this-call", START + at, appended).given! - START;
   };
 
   const before = "It is getting late.";
@@ -284,9 +288,23 @@ test("an answer that was given while more of the work went on counts from then",
         resultSent(5_500, "partial", [5, 5]),
       ]),
     ).toBe(30_005);
-  // It went out for another request, or the log is from before it said what went out.
+  // It went out for another request, or in another session of the call, which counts from one too.
   expect(when(3_000, whole, [resultSent(5_500, "partial", [5, 5], "b")])).toBe(30_005);
-  expect(when(3_000, whole, [resultSent(5_500, "partial")])).toBe(30_005);
+  const elsewhere = whole.map((part) => ({ ...part, providerSessionId: "the one after" }));
+  expect(when(3_000, elsewhere)).toBe(30_005);
+  expect(when(3_000, [...went(before, "Nothing yet."), ...elsewhere])).toBe(30_005);
+  // The log is from before it said what went out, so she can have had it with either of them.
+  const older = [
+    request(1_000, "a"),
+    resultSent(2_000, "partial"),
+    resultSent(5_500, "partial"),
+    resultSent(7_000, "partial"),
+    resultSent(30_005, "completed"),
+  ];
+  expect(messageGiven(older, ledger, "this-call", START + 3_000, whole)).toEqual({
+    given: START + 30_005,
+    givenFrom: START + 5_500,
+  });
 });
 
 const word = (at: number, more: Partial<LogEntry>) =>

@@ -131,9 +131,15 @@ export function wasSent(spoken: readonly SpokenLine[], line: number, sentAt = Na
 
 /**
  * A result or a failure in the chat. `inCard` is one that the call card holds instead, and `given`
- * is when her voice was given it, where the log shows that.
+ * is when her voice was given it, where the log shows that. From `givenFrom` she can have had it.
  */
-export type ChatMessage = { text: string; inCard: boolean; at?: number; given?: number };
+export type ChatMessage = {
+  text: string;
+  inCard: boolean;
+  at?: number;
+  given?: number;
+  givenFrom?: number;
+};
 
 export type JobFacts = {
   /** When the call began, from which the times in a report count. */
@@ -997,21 +1003,28 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   );
 
   /** She told of it in the end, and had let a chance to go by. A listener judges if that was right. */
-  const late = failing.flatMap((job) => {
+  const toldLate = (job: Job, given: number) => {
     const { aloud, line = 0 } = claim(job);
-    const news = messagesOf(claim(job)).flatMap(({ given }) => given ?? []);
     const telling = aloud === "not_done" ? herLine(spoken, line) : undefined;
-    const given = Math.min(...news);
     const before = spoken.slice(0, line - 1);
     if (!telling || !hadChance(before, given, facts.leaving)) return [];
     const next = before.findIndex(({ who, at }) => who === "assistant" && at > given);
     const isOver = before.findIndex(({ who }, index) => who === "owner" && index > next);
     const said = before.slice(next, isOver < 0 ? undefined : isOver).map(({ text }) => text);
     return `${job.id}: she was given the news${when(given)}, next said "${said.join(" ")}"${when(before[next]!.at)}, and told it${when(telling.at)}`;
-  });
+  };
+  const firstOf = (job: Job, time: "given" | "givenFrom") =>
+    Math.min(...messagesOf(claim(job)).flatMap((message) => message[time] ?? []));
+  const late = failing.flatMap((job) => toldLate(job, firstOf(job, "given")));
+  const maybeLate = failing.filter((job) => toldLate(job, firstOf(job, "givenFrom")).length > 0);
   const failure = checks.at(-1)!;
   if (failure.status === "pass" && late.length)
     Object.assign(failure, { status: "review", detail: `Told late. ${late.join("; ")}` });
+  else if (failure.status === "pass" && maybeLate.length)
+    Object.assign(failure, {
+      status: "unverified",
+      detail: `Told, but this recording does not show whether she was given it earlier: ${maybeLate.map(({ id }) => id).join(", ")}`,
+    });
 
   // That it was done was so until the owner called it off, and only then a false report.
   const dropped = jobs.filter(({ end }) => end === "cancelled");
