@@ -95,8 +95,9 @@ Code holds the limits, whatever access the plugin has:
   A script to run in the page or a reload does not. Any other tool that takes a `url` may be a button.
 - Nobody can tell which call paid. So the address must have been opened after the last call since the
   approval that did more than open one, and nothing until then may have named its path, in whatever
-  argument of whatever call. That is a plain comparison of text, so it can also rule out an address
-  that has nothing to do with the payment. If there was no such call, opening an address may itself
+  argument of whatever call. The path counts as it is written and as a browser asks for it, so
+  `/shop/./checkout` is `/shop/checkout`. That is a comparison of text, so it can also rule out an
+  address that has nothing to do with the payment. If there was no such call, opening an address may itself
   have been the payment, and nothing can be opened again. The same goes once a second purchase was
   approved in the request. Then the worker reads the open tab and says that it may be out of date.
 - It cannot click, type, scroll, run a script or put up a card. A tool that the plugin asks the
@@ -106,7 +107,11 @@ Code holds the limits, whatever access the plugin has:
   call of that request needs a new card, whichever worker makes it and although the owner asked for
   it. Reading goes on, and so does a tool that says of itself that it destroys nothing and reaches
   nobody else. Overseer's own tools have their own rules.
-- An approval that the owner gives after that is good again, for one such call of the job that got it.
+- After that at most one approval holds: the one from the owner's latest answer to a question about a
+  purchase, for one such call of the job that got it. Every later answer, a yes or a no, closes those
+  before it.
+- The question about a purchase goes by the same rule. It does not say of a closed or used approval
+  that it stands, but asks the owner again.
 - A request has one look at a time. A second start, or an instruction to another look of that request,
   goes to the one that runs. That one gives up its wait and goes on with it at once, and the owner is
   told of its end once. After it has ended, she can start another.
