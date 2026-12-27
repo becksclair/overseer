@@ -722,7 +722,7 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
-  test("running work learns that words since a private question were followed by hidden ones", () => {
+  test("running work learns that words said on the call were followed by hidden ones", () => {
     const ledger = t3Ledger(databasePath());
     const epoch = startBoundSession(
       ledger,
@@ -745,8 +745,8 @@ describe("SQLite ledger", () => {
       });
     say(100, "Yes, the blue one.", true);
     say(900, "No, wait, the red one.", false);
-    for (const isOutside of [false, true])
-      expect(ledger.saidOnCall("session-1", "rtc-1", { isOutside }).items).toEqual([
+    for (const sinceHidden of [undefined, { isOutside: false }, { isOutside: true }])
+      expect(ledger.saidOnCall("session-1", "rtc-1", sinceHidden).items).toEqual([
         { role: "assistant", text: HIDDEN_QUESTION },
         { role: "user", text: "Yes, the blue one.", laterWordsNotShown: true },
       ]);

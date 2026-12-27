@@ -8345,8 +8345,7 @@ export class Ledger {
     /** Only what is spoken on the call also gets what was said in it since a Reset. */
     isSpoken = false,
     afterHiddenQuestion?: AfterHiddenQuestion,
-    since?: { isOutside: boolean },
-  ): StoredTail {
+  ): StoredTail & { from: TailPick } {
     const binding = this.database
       .query<{ context_start_sequence: number | null }, [string]>(`
         SELECT context_start_sequence
@@ -8388,10 +8387,9 @@ export class Ledger {
         hiddenBefore: afterHiddenQuestion.hiddenBefore ?? null,
       }),
     };
-    // Only this one is not stored. An older version could not read the marks.
-    const marked =
-      since && ownerTurnsBeforeHidden(this.database, sessionId, from.turns, { cleared });
-    return { ...this.readTailInside(sessionId, candidates, from, marked, since), from };
+    // It is stored without the marks of words that are not shown, which an older version could not
+    // read. Whoever sends it reads the picked turns again.
+    return { ...this.readTailInside(sessionId, candidates, from), from };
   }
 
   /**
@@ -8408,9 +8406,13 @@ export class Ledger {
     return this.transaction(() => {
       const { last_event_sequence } = this.session(sessionId);
       const callId = this.askingCallId(sessionId, { providerSessionId });
-      const pick = [sessionId, last_event_sequence, callId, true, undefined] as const;
-      const { from: _, ...tail } = this.pickTaskSteerTranscriptTailInside(...pick, sinceHidden);
-      return tail;
+      const { from } = this.pickTaskSteerTranscriptTailInside(
+        sessionId,
+        last_event_sequence,
+        callId,
+        true,
+      );
+      return this.readPicked(sessionId, from, sinceHidden);
     });
   }
 
@@ -8500,7 +8502,7 @@ export class Ledger {
         ),
         sources: tail.sources,
       });
-    return this.readPicked(task.sessionId, from, isOutside);
+    return this.readPicked(task.sessionId, from, isOutside ? { isOutside } : undefined);
   }
 
   /**
@@ -8698,7 +8700,7 @@ export class Ledger {
   }
 
   /** Reads the turns that were picked, as they are now. */
-  private readPicked(sessionId: string, from: TailPick, isOutside = false) {
+  private readPicked(sessionId: string, from: TailPick, since?: { isOutside: boolean }) {
     const cleared = readCleared(this.database, sessionId, from.isSpoken ? from.callId : undefined);
     const turns = this.database
       .query<{ envelope_json: string }, [string, string]>(`
@@ -8712,7 +8714,6 @@ export class Ledger {
       .filter(isTurn)
       .filter((event) => !cleared.hides(event));
     const marked = ownerTurnsBeforeHidden(this.database, sessionId, from.turns, { cleared });
-    const since = isOutside ? { isOutside } : undefined;
     return this.readTailInside(sessionId, turns, from, marked, since);
   }
 
