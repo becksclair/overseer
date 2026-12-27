@@ -221,7 +221,9 @@ const spawnAgentArgsSchema = z.strictObject({
     .trim()
     .min(1)
     .max(16_000)
-    .describe(`The job, for a worker that has not seen the conversation. ${HEARD_DETAILS}`),
+    .describe(
+      `The job, for a worker that has seen neither the conversation nor long-term memory and can look in neither. It knows only what you write here. What neither of you knows does not hold up a message: the one who gets it can be asked in it. ${HEARD_DETAILS}`,
+    ),
   agent_type: z.enum(["plugin", "general"]).optional(),
   plugins: z.array(z.string().trim().min(1).max(128)).max(6).optional(),
   skills: z.array(z.string().trim().min(1).max(256)).max(8).optional(),
