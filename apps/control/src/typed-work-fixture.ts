@@ -239,8 +239,17 @@ export async function startTypedWork(
     ledger.close();
   });
 
-  /** Every request the model got, and the tools it was offered, by name and as they were sent. */
-  const requests: { text: string; tools: string[]; sentTools: string; toolChoice: unknown }[] = [];
+  /**
+   * Every request the model got, the tools it was offered, by name and as they were sent, and what
+   * the script made of it.
+   */
+  const requests: {
+    text: string;
+    tools: string[];
+    sentTools: string;
+    toolChoice: unknown;
+    got: string;
+  }[] = [];
   let script: Step[] = [];
   /** What the thread of the chat does while another works beside it. */
   let chatScript: Step[] = [];
@@ -253,6 +262,7 @@ export async function startTypedWork(
       tools: tools.map((t) => t.function.name),
       sentTools: JSON.stringify(tools),
       toolChoice,
+      got: "a failed request",
     };
     requests.push(asked);
     const { text } = asked;
@@ -264,6 +274,8 @@ export async function startTypedWork(
     const next =
       typeof step === "function" ? step(text) : Array.isArray(step) ? (step as Call) : spoken?.call;
     const [toolCall, toolArguments = {}] = next ?? [];
+    const call = toolCall && `${toolCall} ${JSON.stringify(toolArguments)}`;
+    asked.got = [spoken?.says, call].filter(Boolean).join(" ") || "Done";
     model.end({
       ...(toolCall && { toolCall, toolArguments: JSON.stringify(toolArguments) }),
       toolCallId: `call_${requests.length}`,
@@ -397,6 +409,15 @@ export async function startTypedWork(
     helpWith: (does: typeof helper) => void (helper = does),
     stored,
     requests,
+    /** Who asked the model, what was new to them, and what the script made of it, in that order. */
+    exchange: () =>
+      requests.map(({ text, tools, got }) => {
+        const messages = JSON.parse(text) as { role: string }[];
+        const news = messages
+          .slice(messages.findLastIndex(({ role }) => role === "assistant") + 1)
+          .filter(({ role }) => role !== "system");
+        return `${isOfWorker(tools) ? "A worker" : "She"} had ${JSON.stringify(news)} and got ${got}`;
+      }),
     /** Scripts what the model does next. */
     follow: (steps: Step[]) => void (script = steps),
     /** The same for the thread of the chat alone, whatever another thread asks the model meanwhile. */

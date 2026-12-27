@@ -23,16 +23,21 @@ const spawn = (name: string, more: object = {}): Call => [
   "spawn_agent",
   { task_name: name, message: name, plugins: ["messenger", "browser"], ...more },
 ];
-/** One call after the other. What a call was refused does not keep the script from the next one. */
+/**
+ * One call after the other. What a call was refused does not keep the script from the next one, and
+ * the worker is told of it.
+ */
 const script = (...calls: [tool: string, text: string][]): Call => [
   "codemode",
   {
-    code: calls
-      .map(([tool, text]) => {
+    code: [
+      "const refused = [];",
+      ...calls.map(([tool, text]) => {
         const args = tool.endsWith("send_message") ? { text, proof: "v1" } : { text };
-        return `try { await tools.${tool}(${JSON.stringify(args)}); } catch {}`;
-      })
-      .join("\n"),
+        return `try { await tools.${tool}(${JSON.stringify(args)}); } catch (error) { refused.push(String(error)); }`;
+      }),
+      "return refused;",
+    ].join("\n"),
   },
 ];
 /** Harmless, for oneself, for others, for a person, and whatever a click on a page can do. */
@@ -329,8 +334,15 @@ async function goesOnAfterStopped(isKilled: boolean, change?: string) {
 describe("a job that still waits for the stopped one", () => {
   test("begins after a restart with what a job keeps that outlives its call", async () => {
     const all = await goesOnAfterStopped(true);
-    expect(all.jobs()[1]!.state).toBe("completed");
-    expect(all.notes).toEqual(["send_message See you at eight", "post Open"]);
+    // A failure has to name what kept the job from it, which its end does not.
+    const workers = all.ledger.subagents
+      .listForSession("mac")
+      .map((worker) => ({ worker, events: all.ledger.subagents.listEvents(worker.agentId) }));
+    const happened = [...all.exchange(), JSON.stringify(workers), JSON.stringify(all.jobs())];
+    expect({ state: all.jobs()[1]!.state, notes: all.notes }, happened.join("\n")).toEqual({
+      state: "completed",
+      notes: ["send_message See you at eight", "post Open"],
+    });
   });
 
   test.each([
