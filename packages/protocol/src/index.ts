@@ -946,6 +946,10 @@ const taskSteerTranscriptTailItemSchema = z
     role: z.enum(["user", "assistant"]),
     text: z.string(),
     laterWordsNotShown,
+    /** How many rules saved from this were removed later. Added when it is read, like the above. */
+    rulesRemoved: z.number().int().positive().optional(),
+    /** Those that were changed later. */
+    rulesChanged: z.number().int().positive().optional(),
   })
   .strict();
 

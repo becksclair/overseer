@@ -753,6 +753,43 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test("only who has the rules is told that one from these words was removed", () => {
+    const ledger = t3Ledger(databasePath());
+    const epoch = startBoundSession(
+      ledger,
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-removed-rule"),
+    );
+    const eventId = "voice:rtc-1:user:100";
+    const text = "Always the blue one.";
+    ledger.appendEvent("session-1", epoch, {
+      eventId,
+      source: "openai",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: eventId, text, afterHiddenQuestion: true },
+    });
+    const { standingInstructions } = ledger;
+    const [rule] = standingInstructions.change(
+      { action: "add", text: "Blue." },
+      "assistant",
+      [],
+      [{ sessionId: "session-1", eventId }],
+    ).instructions;
+    standingInstructions.change({ ...rule!, action: "delete" }, "owner");
+
+    const said = (isOutside?: boolean) =>
+      ledger.saidOnCall("session-1", "rtc-1", isOutside === undefined ? undefined : { isOutside })
+        .items;
+    const hidden = { role: "assistant" as const, text: HIDDEN_QUESTION };
+    for (const reader of [undefined, false])
+      expect(said(reader)).toEqual([hidden, { role: "user", text, rulesRemoved: 1 }]);
+    expect(said(true)).toEqual([hidden, { role: "user", text }]);
+    ledger.close();
+  });
+
   test("a transcript tail names a question that stays with the voice, once and in its place", () => {
     const path = databasePath();
     let ledger = t3Ledger(path);

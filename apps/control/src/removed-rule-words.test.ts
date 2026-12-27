@@ -334,3 +334,49 @@ test("a call has every time by the clock of its own device, also if another was 
   expect(updates[0]).toContain(`{"text":"Get rye bread.","saved":"${full(bread.updatedAt)}"}`);
   expect(updates[0]).not.toContain("Europe/Madrid");
 });
+
+test("the Brain is told beside what was said on the call that a rule from it was removed or changed", async () => {
+  const work = await startTypedWork({
+    openAiRealtime: new FakePhoneLines(),
+    judgeRuleChange: async () => true,
+  });
+  const { ledger, runtime, requests } = work;
+  const mac = await work.owner(MAC);
+  await openCall(runtime, MAC, mac.socket.epoch);
+  const line = { voiceSessionId: MAC, providerSessionId: "line-1" };
+  let asked = 0;
+  /** Hands over what the owner says, and returns the first request that the Brain is sent for it. */
+  const asks = async (text: string, steps: Step[]) => {
+    const turn = { ...line, role: "user" as const, startMs: ++asked * 1_000 };
+    runtime.recordVoiceTurn({ ...turn, text, sources: [] });
+    work.follow(steps);
+    const sent = requests.length;
+    await runtime.handleOpenAiFunctionCall({
+      ...line,
+      providerCallId: `request-${asked}`,
+      instruction: text,
+      said: [turn],
+      name: "delegate_to_operator",
+    });
+    await until(() => outcomes(ledger, MAC).length === asked);
+    return requests[sent]!.text.replaceAll('\\"', '"');
+  };
+  const store = ledger.standingInstructions;
+  const spoken = `"role":"user","text":${JSON.stringify(ORDER)}`;
+  const none: Step[] = [{ says: "Fine." }];
+  await asks(ORDER, saves());
+  const before = await asks("Is the shop open?", none);
+  expect(before).toContain(`${spoken}}`);
+  expect(before).not.toContain("rulesRemoved");
+
+  const { id, revision } = store.list()[0]!;
+  store.change({ action: "update", id, revision, text: "Sign with the pier." }, "owner");
+  const changed = await asks("Is it open tomorrow?", none);
+  expect(changed).toContain(`${spoken},"rulesChanged":1}`);
+  expect(changed).toContain("With `rulesChanged` they were changed later");
+
+  store.change({ ...store.list()[0]!, action: "delete" }, "owner");
+  const removed = await asks("Ask them, please.", none);
+  expect(removed).toContain(`${spoken},"rulesRemoved":1}`);
+  expect(removed).toContain("`rulesRemoved` marks words from which that many standing rules");
+});
