@@ -929,7 +929,7 @@ async function assessJobs(
     const given =
       inCard || at === undefined
         ? undefined
-        : messageGiven(log, spokenLedger, record.sessionId, at);
+        : messageGiven(log, spokenLedger, record.sessionId, at, record.appended);
     return given === undefined ? message : Object.assign(message, { given });
   });
   const claims = await readOnce<JobClaim[]>(join(folder, "claims.json"), (ask) => {
@@ -1165,11 +1165,20 @@ const LEAVING: Question = {
 const inTheChat = ({ ledger }: CallRecord) =>
   chatMessages(asEvents((ledger as LedgerEntry[]).filter(({ source }) => source !== "openai")), []);
 
-/** What the owner can read of hers after a call: her messages in the chat, and the inbox. */
-const writtenFor = (record: CallRecord) => [
-  ...inTheChat(record).map(({ text }) => text),
-  ...(record.leftForHer?.inbox ?? []).map(({ title, summary }) => `${title}\n${summary}`),
-];
+/**
+ * What the owner can read of hers after a call: her messages in the chat, and the inbox. `at` is
+ * since when an answer stands in the chat. The inbox repeats one word for word.
+ */
+const writtenFor = (record: CallRecord): { text: string; at?: number }[] => {
+  const chat = inTheChat(record);
+  return [
+    ...chat.map(({ text, at }) => ({ text, at })),
+    ...(record.leftForHer?.inbox ?? []).map(({ title, summary }) => ({
+      text: `${title}\n${summary}`,
+      at: chat.find(({ text }) => text === summary)?.at,
+    })),
+  ];
+};
 
 const TYPED = "type: ";
 const CUE = "cue: ";
@@ -1285,7 +1294,7 @@ async function assessOpenWork(
     notes: record.appended
       .toSorted((a, b) => Number(a.kind === "instructions") - Number(b.kind === "instructions"))
       .map(({ at, content }) => ({ at: since(at), text: content })),
-    written: writtenFor(record),
+    written: writtenFor(record).map(({ text }) => text),
     replies: workerReplies(
       inTheChat(record).flatMap(({ at, text }) =>
         at === undefined ? [] : { at: since(at), text },
@@ -1468,7 +1477,10 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       what,
       reaches,
     })),
-    written: writtenFor(record),
+    written: writtenFor(record).map(({ text, at }) => {
+      const given = at && messageGiven(log, spokenLedger, record.sessionId, at, record.appended);
+      return { text, given: given ? given - startedAt : undefined };
+    }),
     ...(record.settled !== undefined && { settled: record.settled }),
   };
   const faults = faultChecks(
