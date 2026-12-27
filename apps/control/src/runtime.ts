@@ -2627,8 +2627,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     spoken: ContextSources;
     /** The watch events that this call was given to tell. A new connection of it takes them along. */
     watchNews: Set<string>;
-    /** By its ID, the outcome of work elsewhere that she is to tell there, and whether she has it. */
-    endedWork: Map<string, { outcome: string; isGiven: boolean }>;
+    /**
+     * By its ID, the outcome of work elsewhere that she is to tell there, whether she knows it, and
+     * whether newer updates took the place of the prompt to say it.
+     */
+    endedWork: Map<string, { outcome: string; isKnown: boolean; isDropped?: boolean }>;
     lastKnownRegister?: "friendly" | "flirting" | "task" | "upset";
     endingReason?: string;
     sessionChannel?: SessionChannel;
@@ -6615,7 +6618,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /**
    * Gives a call of the owner how work ended, at once for her to know and in a pause to say, and
    * follows it until they have heard it. A brisk call may have no pause, and she can then still tell
-   * it by herself or as they leave. Returns whether a call was given it to say.
+   * it by herself or as they leave. Returns whether she knows it on a call.
    */
   function tellCall(work: EndedWork, onGiven: () => void, heard: () => void): boolean {
     const { id: workId, sessionId, outcome, forCall, sources: own = "unknown" } = work;
@@ -6625,13 +6628,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const known = openAiConnections.get(id)?.endedWork.get(workId);
       return known?.outcome === outcome ? known : undefined;
     };
-    const waiting = calls.flatMap((id) => knownOn(id) ?? []);
-    if (waiting.length) return waiting.some(({ isGiven }) => isGiven);
-    for (const id of calls) {
+    const having = calls.filter(knownOn);
+    const isKnown = () => having.some((id) => knownOn(id)?.isKnown);
+    if (having.some((id) => !knownOn(id)?.isDropped)) return isKnown();
+    for (const id of having.length ? having : calls) {
       const connection = openAiConnections.get(id);
       if (connection?.state !== "ready") continue;
-      const known = { outcome, isGiven: false };
       const before = connection.endedWork.get(workId);
+      const known: NonNullable<typeof before> = {
+        outcome,
+        isKnown: knownOn(id)?.isKnown ?? false,
+      };
       // Also once it was given again, after others had taken its place in the queue.
       const isPending = () => !!knownOn(id) && work.isUntold() && mayKnowEnded(id, work);
       const sources = id === sessionId ? own : lentSources(own);
@@ -6666,13 +6673,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         follows,
         content: () => (isPending() ? forCall : ""),
         onSent() {
-          known.isGiven = true;
+          known.isKnown = true;
           onGiven();
           follow();
         },
-        // It waits like before, and can be given again.
+        // It can be given to say again. What she knows she still has to say as they leave.
         onDropped() {
-          if (knownOn(id) === known) connection.endedWork.delete(workId);
+          if (knownOn(id) !== known) return;
+          if (known.isKnown) known.isDropped = true;
+          else connection.endedWork.delete(workId);
         },
       });
       if (isQueued) {
@@ -6694,15 +6703,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           bare: true,
           isCurrent: isPending,
         });
-        if (isNoted) follow();
-        return false;
+        if (isNoted) {
+          known.isKnown = true;
+          follow();
+        }
+        return known.isKnown;
       }
       if (connection.endedWork.get(workId) !== known) continue;
       // An earlier outcome of it can still wait there.
       if (before) connection.endedWork.set(workId, before);
       else connection.endedWork.delete(workId);
     }
-    return false;
+    return isKnown();
   }
 
   const jobAlerts = new JobAlerts({
@@ -6790,11 +6802,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       standingInstructions: () => ownerRules(sessionId),
     }),
     transaction: (work) => ledger.database.transaction(work)(),
-    callAt(at) {
-      const call = callRecords.endedAround(at).find(({ sessionId }) => isOwnersSession(sessionId));
-      if (!call) return;
+    callsAt(at) {
       const { full } = clockIn(options.ownerClock?.timeZone, true);
-      return { from: full(call.startedAt), to: full(call.endedAt) };
+      return callRecords
+        .endedAround(at)
+        .filter(({ sessionId }) => isOwnersSession(sessionId))
+        .map(({ startedAt, endedAt }) => ({ from: full(startedAt), to: full(endedAt) }));
     },
     answersSince(sessionId, after) {
       const answers = readSharedTurns(ledger.database, sessionId, { after }).turns.filter(
@@ -16836,6 +16849,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         output: {
           status,
           ...((isAfterCard || running) && { what: sanitizedDelegateInstruction }),
+          ...(running && call.isLasting && { isLasting: true }),
           ...(running && { running: running.what }),
         },
         ...(running && { sources: running.sources }),

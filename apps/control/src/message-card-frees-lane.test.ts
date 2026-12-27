@@ -672,6 +672,8 @@ describe("a call on another device", () => {
     await until(() => c.ended());
     // Newer updates took its place among those that wait for a pause.
     nudges[0]!.onDropped!();
+    // She knows it all the same, and has it to say if they leave now.
+    expect(c.ended()!.isPending!()).toBe(true);
     const watch = await c.work.owner("watch", "phone");
     await openCall(c.runtime, "watch", watch.socket.epoch);
     await until(() => nudges.length > 1);

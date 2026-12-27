@@ -338,11 +338,18 @@ describe("a wish that should stay, heard on a call", () => {
     await until(() => requests.length === 1);
     // Beside work of another device, the voice has none on this one to add it to.
     await hands(device === "mac" ? "steer_operator" : "delegate_to_operator", WORDS, true);
-    expect(voice.outputs.at(-1)?.output).toEqual({ status: "queued" });
+    // That her words are kept is not that the wish is.
+    expect(voice.outputs.at(-1)?.output).toEqual({
+      status: "queued_after_work",
+      what: WORDS,
+      running: "Look up the opening hours of the library",
+      isLasting: true,
+    });
     expect(rules()).toEqual([HERON]);
     goOn();
     await until(() => voice.given.some((given) => given.startsWith("completed: ")));
     expect(rules()).toEqual([MARLIN]);
+    expect(voice.given.at(-2)).toBe(keptForWishBrief(ONE_RULE));
     expect(requests.at(-1)!.text).toContain(HEARD_LASTING);
     expect(ledger.delegationSteers()).toEqual([]);
   });

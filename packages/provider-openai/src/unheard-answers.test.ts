@@ -4610,8 +4610,14 @@ describe("what came of something that they approved", () => {
   );
 
   /** She has it silently and followed, and is to say it in the first pause. */
-  async function known(hers: string, about: string, options: Parameters<typeof tapped>[1] = {}) {
+  async function known(
+    hers: string,
+    about: string,
+    options: Parameters<typeof tapped>[1] = {},
+    before?: (c: Awaited<ReturnType<typeof tapped>>) => Promise<void>,
+  ) {
     const c = await tapped(hers, options);
+    await before?.(c);
     let done = 0;
     c.isGiven(about);
     c.gateway.enqueueIdleNudge({
@@ -4645,6 +4651,18 @@ describe("what came of something that they approved", () => {
         await exchange(c, 10, "Did it work?", hers);
         // Nobody has read her last words yet, and the next to speak would be her.
         expect(c.told).toEqual([]);
+        await longSilence();
+        expect([c.cued(), c.told]).toEqual([0, [about]]);
+      },
+    );
+
+    test.each(OUTCOMES)(
+      "nor if she told it from the card, before the work was done: %s",
+      async (_, about, hers) => {
+        const c = await known(hers, about, {}, async ({ trade }) => {
+          await trade("Did it work?", hers);
+          await trade("And the frame?", "Oak.");
+        });
         await longSilence();
         expect([c.cued(), c.told]).toEqual([0, [about]]);
       },

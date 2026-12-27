@@ -77,8 +77,8 @@ type OwnPostsOptions = {
   answersSince: (sessionId: string, after: number) => { texts: string[]; sources: Sources };
   /** Runs all of it or nothing. */
   transaction: (work: () => void) => void;
-  /** From when to when they were on a call that was up at this time and is over, if they were. */
-  callAt?: (at: string) => { from: string; to: string } | undefined;
+  /** From when to when the calls went on that were up at this time and are over. */
+  callsAt?: (at: string) => { from: string; to: string }[];
   /** Puts it in the chat. The returned function sees to the alert, once all of it is recorded. */
   post: (
     sessionId: string,
@@ -89,9 +89,9 @@ type OwnPostsOptions = {
   /** Work of this session that is not settled may be ready again, or no longer untold. */
   recheck: (sessionId: string) => void;
   /**
-   * Has a call that the owner is on told of it, once. Returns whether she has it there to say, which
-   * is not yet that they heard it. `given` is called once she gets it, and `heard` once they have
-   * heard it, also after the call.
+   * Has a call that the owner is on told of it, once. Returns whether she knows it there, which is not
+   * yet that they heard it. `given` is called once she gets it to say, and `heard` once they have heard
+   * it, also after the call.
    */
   tellCall?: (work: EndedWork, given: () => void, heard: () => void) => boolean;
   /** Tries again once the operator is free. */
@@ -137,8 +137,9 @@ const GIVEN_ON_CALL =
   "You were given this to say on a call. Whether they heard it there is not known.";
 const APPROVED =
   "The owner approved something for this. That does not show that they know what came of it.";
-const endedOnCall = ({ from, to }: { from: string; to: string }, isPerhapsHeard: boolean) =>
-  `It ended while the owner was on a call with you, from ${from} to ${to}.${isPerhapsHeard ? "" : " Nothing shows that they heard of it there."}`;
+/** With two calls at once nothing says which of them had it. */
+const endedOnCall = (calls: readonly { from: string; to: string }[], isPerhapsHeard: boolean) =>
+  `It ended while the owner was on a call with you${calls.length === 1 ? `, from ${calls[0]!.from} to ${calls[0]!.to}` : ""}.${isPerhapsHeard ? "" : " Nothing shows that they heard of it there."}`;
 const stillUnknown = (ids: readonly string[]) =>
   `The owner approved something for ${JSON.stringify(ids)}. No record of what they were told on calls or in the chat clearly shows that they know what came of it. Nothing is settled yet. What you leave without a message again reaches them as it is, with an alert.`;
 
@@ -266,7 +267,7 @@ export class OwnPosts {
     for (const work of this.#ready.values()) {
       if (this.#isHers(work)) continue;
       const may = this.options.mayWrite(work.sessionId);
-      // While she has it to say there, and for as long after it as if it had just ended.
+      // While she can tell them there, and for as long after it as if it had just ended.
       const isOnCall = may === "wait" && this.#tellCall(work);
       if (isOnCall) this.#since.set(work.id, now);
       const left = (this.#since.get(work.id) ?? now) + this.#patienceMs - now;
@@ -458,7 +459,7 @@ export class OwnPosts {
     const lines = works.map((work) => {
       const { id, about, status, outcome, stillOpen, heardBefore, forThread } = work;
       const heardOnCall = this.#given.get(id) === outcome ? GIVEN_ON_CALL : heardBefore;
-      const call = this.options.callAt?.(work.endedAt);
+      const calls = this.options.callsAt?.(work.endedAt);
       const report = forThread?.();
       if (report) given.push(report.given);
       const interruption = this.#interrupted.get(id);
@@ -474,7 +475,7 @@ export class OwnPosts {
         outcome,
         stillOpen,
         approved: work.approved && APPROVED,
-        ended: call && endedOnCall(call, heardOnCall !== undefined),
+        ended: calls?.length ? endedOnCall(calls, heardOnCall !== undefined) : undefined,
         heardBefore:
           [
             heardOnCall,
@@ -544,13 +545,15 @@ export class OwnPosts {
     // A card shows them that they approved it, and not how it ended. So she is asked once more, and
     // then they get it as it is. That it was done, as they wanted, she may leave to the inbox.
     const unknownStill = [...known, ...quiet].filter((id) => {
-      const { approved } = open.get(id)!;
-      return approved?.mayHaveRead() === false && !(approved.isDone && quiet.includes(id));
+      const { approved, isUntold } = open.get(id)!;
+      if (approved?.mayHaveRead() !== false || !isUntold()) return false;
+      return !(approved.isDone && quiet.includes(id));
     });
     const reminds = unknownStill.filter((id) => !turn.reminded.has(id));
     if (reminds.length) {
+      // News to her and no slip, so it leaves her as many attempts as she had.
       for (const id of reminds) turn.reminded.add(id);
-      return this.#refuse(turn, stillUnknown(reminds));
+      return { written: false, reason: stillUnknown(reminds), open: openIn(turn) };
     }
 
     let refusal: object | undefined;

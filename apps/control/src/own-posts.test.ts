@@ -1159,7 +1159,7 @@ describe("during a call on another device", () => {
     expect(items()).toHaveLength(1);
   });
 
-  test("it alerts them as it is if there is no pause, and is not said after that", async () => {
+  test("it alerts them as it is if she cannot know it silently and there is no pause", async () => {
     const { line, ends, isGiven, items, open } = await calling(100);
     ends();
     await isGiven();
@@ -2163,6 +2163,16 @@ describe("one turn, without a daemon", () => {
     ends("mac", "Refused.", { approved: { isDone: false, mayHaveRead: () => false } });
     await until(() => turn() !== undefined);
     await calls({ already_known: ["job"] });
+    expect(await calls()).toMatchObject({ written: true, open: [] });
+    expect([settled, posted]).toEqual([["told"], ["It opens at nine."]]);
+  });
+
+  test("being told that they may not know it takes none of her attempts", async () => {
+    const { ends, turn, writes: calls, settled, posted } = alone();
+    ends("mac", "Refused.", { approved: { isDone: false, mayHaveRead: () => false } });
+    await until(() => turn() !== undefined);
+    for (let slip = 0; slip < 2; slip++) await calls({ already_known: ["other"] });
+    expect(await calls({ already_known: ["job"] })).toMatchObject({ open: ["job"] });
     expect(await calls()).toMatchObject({ written: true, open: [] });
     expect([settled, posted]).toEqual([["told"], ["It opens at nine."]]);
   });

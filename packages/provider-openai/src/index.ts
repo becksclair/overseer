@@ -11741,12 +11741,17 @@ export class OpenAiLiveGateway {
     followed: readonly UnheardAnswer[],
   ): boolean {
     if (nudge.isReading) return true;
-    const said = judgedTurns(call).findLast(({ role }) => role === "assistant");
+    const hers = judgedTurns(call).filter(({ role }) => role === "assistant");
+    const said = hers.at(-1);
     // Once is enough, also if the judge failed.
     if (!said || said === nudge.readTo || !this.mayJudgeHeard(call)) return false;
-    const unread = followed.filter(
-      ({ atMs = -Infinity, readToMs = atMs }) => (said.endMs ?? Infinity) > readToMs,
-    );
+    const unread = followed.filter((answer) => {
+      // A card tells how it ended before its worker is done, and with that she can have told it.
+      const { atMs = -Infinity, readToMs = isOutcome(answer) ? -Infinity : atMs } = answer;
+      return hers.some(
+        (turn) => (turn.endMs ?? Infinity) > readToMs && this.canTell(call, turn, answer),
+      );
+    });
     if (!unread.length) return false;
     nudge.readTo = said;
     nudge.isReading = true;
@@ -12286,7 +12291,8 @@ export class OpenAiLiveGateway {
       const [what = "", running = ""] = [output.what, output.running].map(
         (words) => requestsIn(spoken(words).replace(/\s+/gu, " "), REQUEST_CHARS)[0],
       );
-      send("commentary", id, outputPrompts.keptAfterWork(what, running), running ? sources : []);
+      const kept = outputPrompts.keptAfterWork(what, running, output.isLasting === true);
+      send("commentary", id, kept, running ? sources : []);
     } else if (
       output.status === "not_queued" ||
       output.status === "cancellation_requested" ||

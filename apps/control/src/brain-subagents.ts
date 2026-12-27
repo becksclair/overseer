@@ -31,7 +31,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onLegReadsWithdrawn, type WithdrawnRead } from "./leg-reads.ts";
-import { callAsks, type OwnerCardNews } from "./plugin-approvals.ts";
+import { callAsks, cameToNothing, type OwnerCardNews } from "./plugin-approvals.ts";
 import type { PluginPermissionTier, PluginStateStore } from "./plugin-state-store.ts";
 import {
   createPluginSubagentRuntime,
@@ -1106,13 +1106,16 @@ export class BrainSubagentCoordinator {
           if (isReplaced) return [];
           const { updatedAt, summary } = record;
           const filedAt = this.results.finishedAt(result.handle) ?? updatedAt;
+          const cards = result.isHidden ? [] : this.results.messagesOfTurn(result.handle);
           // The card's own record tells it. What the worker filed before does not have it, and one
           // that broke off files nothing any more.
-          const messages = result.isHidden
-            ? []
-            : this.results
-                .messagesOfTurn(result.handle)
-                .filter(({ settledAt }) => result.outcome === "failed" || settledAt > filedAt);
+          const messages = cards.filter(
+            ({ settledAt }) => result.outcome === "failed" || settledAt > filedAt,
+          );
+          // An answer that it filed after that does not say that the message went out.
+          const recorded = cards.filter(
+            (card) => messages.includes(card) || cameToNothing(card.state),
+          );
           const said = this.results.saidOnCall(voiceSessionId, result.handle);
           const text = [
             ...(result.drafts ?? []).map(draftText),
@@ -1121,7 +1124,7 @@ export class BrainSubagentCoordinator {
             purchases
               ? result.error
               : result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
-            ...messages.map((card) => messageOutcome(card, locale)),
+            ...recorded.map((card) => messageOutcome(card, locale)),
           ];
           const report = workerResultItem(result);
           // When it filed nothing, the worker's own last words are all we have besides its status.
@@ -1129,7 +1132,7 @@ export class BrainSubagentCoordinator {
           return {
             // Closing a worker changes its record, but not what it had found.
             at: [filedAt, ...messages.map(({ settledAt }) => settledAt)].toSorted().at(-1)!,
-            failed: result.outcome === "failed" || messages.some(({ state }) => state !== "done"),
+            failed: result.outcome === "failed" || recorded.some(({ state }) => state !== "done"),
             isOwed: purchases !== undefined,
             toldAt: this.results.toldAt(result),
             said: messages.length && said === "yes" ? "partly" : said,

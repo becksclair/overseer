@@ -1644,11 +1644,21 @@ describe("OpenAiLiveGateway", () => {
   );
 
   test.each([
-    ["en", "on “Does the tide table fit?”. She said: “I am tapping send now”", "holding"],
-    ["es-ES", "sobre «Does the tide table fit?». Ha dicho: «I am tapping send now»", "guardas la"],
+    [
+      "en",
+      "on “Does the tide table fit?”. She said: “I am tapping send now”",
+      "holding",
+      "Nothing is saved for it yet",
+    ],
+    [
+      "es-ES",
+      "sobre «Does the tide table fit?». Ha dicho: «I am tapping send now»",
+      "guardas la",
+      "Aún no hay nada guardado",
+    ],
   ] as const)(
     "words kept behind other work name both, and say nothing of a message with a card (%s)",
-    async (language, words, held) => {
+    async (language, words, held, unsaved) => {
       const live = harness({ language });
       await live.start();
       const given = async (output: object) => {
@@ -1670,6 +1680,10 @@ describe("OpenAiLiveGateway", () => {
       const unnamed = await given(said);
       expect(unnamed).toContain("I am tapping send now");
       expect(unnamed).not.toContain("tide");
+      // Kept words are no saved wish.
+      const lasting = await given({ ...said, isLasting: true });
+      expect(lasting).toContain(unsaved);
+      expect(unnamed).not.toContain(unsaved);
     },
   );
 

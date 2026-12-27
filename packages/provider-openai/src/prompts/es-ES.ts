@@ -75,8 +75,8 @@ const keptAfterCard = (what = "") =>
   `Lo que acaba de decir se ha tomado por una petición${what && `: «${what}»`}. Aún no ha empezado, porque el trabajo cuya tarjeta acaba de responder todavía está terminando. Justo después sigue solo, así que no tiene que repetirlo. Si pide algo o no, júzgalo tú. Si lo pide, dile en pocas palabras que es lo siguiente. Si no, no hay nada pendiente de lo que hablar: responde sin más a lo que ha dicho.`;
 
 /** Lo mismo detrás de otro trabajo. */
-const keptAfterWork = (what = "", running = "") =>
-  `Lo que acaba de decir se ha guardado junto al trabajo que está en marcha ahora${running && `, sobre «${running}»`}${what && `. Ha dicho: «${what}»`}. Se pasa solo en cuanto ese trabajo termine, así que no tiene que repetirlo. No se ha empezado ni dejado pendiente nada más por ello. Esto no dice nada de un mensaje ni de otra cosa que tenga una tarjeta: eso sigue como se te dijo por última vez. Si pide algo o no, júzgalo tú. Si lo pide, dile en pocas palabras que es lo siguiente. Si no, responde sin más a lo que ha dicho.`;
+const keptAfterWork = (what = "", running = "", isLasting = false) =>
+  `Lo que acaba de decir se ha guardado junto al trabajo que está en marcha ahora${running && `, sobre «${running}»`}${what && `. Ha dicho: «${what}»`}. Se pasa solo en cuanto ese trabajo termine, así que no tiene que repetirlo.${isLasting ? " Se ha tomado por un deseo que debe quedar. Aún no hay nada guardado para ello, y se te dirá qué se ha guardado." : ""} No se ha empezado ni dejado pendiente nada más por ello. Esto no dice nada de un mensaje ni de otra cosa que tenga una tarjeta: eso sigue como se te dijo por última vez. Si pide algo o no, júzgalo tú. Si lo pide, dile en pocas palabras que es lo siguiente. Si no, responde sin más a lo que ha dicho.`;
 
 const stopped = (what = "") =>
   `Algo que quería parar ya ha parado, y todavía no lo sabe. Lo que ya había hecho, hecho queda.${what && ` Era esto: «${what}»`}`;

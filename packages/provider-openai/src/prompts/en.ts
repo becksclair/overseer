@@ -146,8 +146,11 @@ export type FunctionOutputPrompts = {
   readonly stopped: (what: string) => string;
   /** What she said is kept until work whose card she has just answered is done. */
   readonly keptAfterCard: (what: string) => string;
-  /** The same behind work that runs. `running` is what that is on, if the call may say it. */
-  readonly keptAfterWork: (what: string, running: string) => string;
+  /**
+   * The same behind work that runs. `running` is what that is on, if the call may say it. A judge
+   * heard a wish in it that should stay if it `isLasting`, and she could take kept words for that.
+   */
+  readonly keptAfterWork: (what: string, running: string, isLasting: boolean) => string;
   readonly unavailable: string;
   /**
    * `added` is what the owner has said since, which it does not answer. It can be a mere goodbye, so
@@ -474,8 +477,8 @@ const keptAfterCard = (what = "") =>
  * The same behind other work. She took "holding the request" for word of a message whose card was
  * open, so this says what it is about and what it is not.
  */
-const keptAfterWork = (what = "", running = "") =>
-  `What she just said was kept with the work that is running now${running && `, on “${running}”`}${what && `. She said: “${what}”`}. It is passed on by itself as soon as that work is done, so she need not say it again. Nothing else was started or put on hold by it. This says nothing of a message or anything else that has a card: that stands as you were last told of it. Whether what she said asks for anything is yours to judge. If it does, tell her in a few words that it comes next. If not, just answer what she said.`;
+const keptAfterWork = (what = "", running = "", isLasting = false) =>
+  `What she just said was kept with the work that is running now${running && `, on “${running}”`}${what && `. She said: “${what}”`}. It is passed on by itself as soon as that work is done, so she need not say it again.${isLasting ? " It was taken for a wish that should stay. Nothing is saved for it yet, and you will be told what was." : ""} Nothing else was started or put on hold by it. This says nothing of a message or anything else that has a card: that stands as you were last told of it. Whether what she said asks for anything is yours to judge. If it does, tell her in a few words that it comes next. If not, just answer what she said.`;
 
 const stopped = (what = "") =>
   `Something she wanted stopped has now stopped, and she has not been told. What it had already done stays done.${what && ` It was this: “${what}”`}`;
