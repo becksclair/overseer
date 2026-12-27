@@ -97,7 +97,7 @@ import { Database } from "bun:sqlite";
 import { seedCallback, callbackEvidence } from "./phone-callback-fixture.ts";
 import { constants, readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, join, resolve } from "node:path";
 import {
   SUPPORTED_VOICE_LOCALES,
@@ -817,6 +817,43 @@ export function paidExtras() {
   return { spent, add, addUsd, addLedger };
 }
 
+/**
+ * Which models answered for her daemon, with their tokens, and why any of their answers failed. A
+ * plan's tokens cost no dollars, and they are counted all the same.
+ */
+export function brainRecord(ledger: Database, since = 0) {
+  const from = new Date(since).toISOString();
+  const models = ledger
+    .query<
+      {
+        provider: string;
+        model: string;
+        requests: number;
+        inputTokens: number;
+        cachedInputTokens: number;
+        cacheWriteTokens: number;
+        outputTokens: number;
+      },
+      [string]
+    >(
+      `SELECT provider, model, count(*) AS requests, sum(input_tokens) AS inputTokens,
+          sum(cached_input_tokens) AS cachedInputTokens,
+          sum(cache_write_tokens) AS cacheWriteTokens, sum(output_tokens) AS outputTokens
+        FROM usage_events WHERE created_at >= ? GROUP BY provider, model ORDER BY provider, model`,
+    )
+    .all(from);
+  // ChatGPT's route gives no HTTP status, so what it said is the only reason there is.
+  const failures = ledger
+    .query<{ why: string }, [string]>(
+      `SELECT payload ->> '$.message.errorMessage' AS why FROM brain_transcript_entries
+        WHERE kind = 'message' AND committed_at >= ? AND payload ->> '$.message.stopReason' = 'error'
+        ORDER BY committed_at`,
+    )
+    .all(from)
+    .map(({ why }) => why);
+  return { models, ...(failures.length && { failures }) };
+}
+
 /** About the longest a call should take, to reserve its cost before it is placed. */
 export function plannedCallSeconds(
   selected: Pick<VoiceSelftestOptions, "partner" | "says" | "conversePort">,
@@ -842,6 +879,8 @@ export async function loadSelftestBrainEnv(
     currentEnv?: NodeJS.ProcessEnv;
     /** Loads nothing where there is no such file, for a run that the environment can serve. */
     optional?: boolean;
+    /** Where a ChatGPT sign-in is stored when nothing names one. */
+    signIn?: string | undefined;
   } = {},
 ): Promise<Record<string, string>> {
   // The installed daemon's file holds its keys.
@@ -871,8 +910,15 @@ export async function loadSelftestBrainEnv(
     if (typeof existing === "string" && existing.length > 0) continue;
     if (parsed.value.length > 0) loaded[parsed.key] = parsed.value;
   }
-  if (isCodexBrainModel(currentEnv.OVERSEER_BRAIN_MODEL || loaded.OVERSEER_BRAIN_MODEL))
+  const model = currentEnv.OVERSEER_BRAIN_MODEL || loaded.OVERSEER_BRAIN_MODEL;
+  if (isCodexBrainModel(model)) {
     delete loaded.OVERSEER_FIREWORKS_KEY_FILE;
+    // The account's own, whatever `HOME` says, and only for a run that says what it is for.
+    const stored = join(userInfo().homedir, ".overseer", "brain-credentials.json");
+    const { signIn = opensKeys() ? stored : undefined } = options;
+    const named = currentEnv.OVERSEER_BRAIN_CREDENTIALS || loaded.OVERSEER_BRAIN_CREDENTIALS;
+    if (model && !named && signIn) loaded.OVERSEER_BRAIN_CREDENTIALS = signIn;
+  }
   return loaded;
 }
 
@@ -3684,6 +3730,7 @@ export async function placeCall(
     extras.addLedger(ledger);
     note?.settle({ usd, seconds, ...extras.spent });
     Object.assign(report.voices as object, extras.spent);
+    report.brain = brainRecord(ledger);
     if (selected.apparitionLab) report.labUsage = labUsage(ledger);
     if (callbackPhone) report.callbackOutcome = callbackEvidence(ledger);
     report.events = ledger
