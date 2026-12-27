@@ -11804,7 +11804,7 @@ export class OpenAiLiveGateway {
       held.saysState = false;
       if (again) call.heldAgain = { request: again, noteId: call.lastAppend! };
       // How the rest stands can have changed by the time that this is told again.
-      if (isNews) this.followNews(call, state ? said : text);
+      if (isNews) this.followNews(call, said);
     }
   }
 
