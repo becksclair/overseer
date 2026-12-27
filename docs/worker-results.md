@@ -175,6 +175,13 @@ the same plugin then needs a card, whichever job makes it, before any look and w
   another plugin that the click can have been made with, or another purchase with an open outcome has a
   card of its own. If each step has a card for another reason, such as the plugin's access or a check
   after the last reply, a yes covers that step alone and the card promises no more.
+- That warning is on every kind of card, next to anything else the card has to say, and in Spanish on the
+  card of a message to an owner who speaks it. A yes allows the rest only if the card said so where the
+  owner could read it. A device that shows no reasons on the card of a message allows that message alone.
+- The plugins are those that the job used before that turn ended. What it does with others later was not
+  the click.
+- Whoever asks about the same order again, or wants to hand the approval over, hears the same thing that
+  the cards go by: it still stands, or it is used up and the order may have gone through.
 - These never need that card: reading, tools that say that they destroy nothing and reach nobody else,
   opening an address and scrolling with the tools that are known to do only that. None of them is taken
   for the click either.

@@ -657,6 +657,63 @@ describe("once the job with the approval has ended its turn after a possible cli
     expect(await step(at, "other", "browser")).toEqual(["went", 0]);
   });
 
+  test("another plugin that the buyer uses in a later turn goes on as well", async () => {
+    const at = await request("full_access");
+    await at.installBrowser();
+    await buys(at, "buyer", false);
+    expect(await step(at, "buyer", "browser")).toEqual(["went", 0]);
+    at.turnEnds("buyer", false);
+    at.declines();
+    expect(await step(at, "other", "browser")).toEqual(["went", 0]);
+    expect(await step(at, "other")).toEqual(["stayed", 1]);
+  });
+
+  /** What each job is told of the approval, and whether it can be handed over, are one answer. */
+  const STANDS = /still stands|can hand the approval over|you get that approval/u;
+  test("the question about the purchase says what became of the approval", async () => {
+    for (const isClear of [true, false]) {
+      const at = await request("full_access");
+      const approvalId = await buys(at, "buyer", isClear);
+      const hands = at.handOver({ approvalId, from: "buyer", to: "other" });
+      if (isClear) expect(hands).toBeFunction();
+      else expect(hands).toContain("is used up");
+      for (const worker of ["buyer", "other", undefined])
+        for (const changed of [undefined, "Nothing, I think."]) {
+          const answer = await at.asksToBuy(23.4, { worker, ...(changed && { changed }) });
+          expect(answer.kind).toBe("denied");
+          expect(JSON.stringify(answer)).toMatch(/may have gone through/u);
+          if (isClear) expect(JSON.stringify(answer)).toMatch(STANDS);
+          else {
+            expect(JSON.stringify(answer)).toContain("is used up");
+            expect(JSON.stringify(answer)).not.toMatch(STANDS);
+          }
+        }
+      expect(at.cards()).toBe(1);
+    }
+  });
+
+  test("whoever got the click and used it without asking first does not get it again", async () => {
+    const at = await request("full_access");
+    const approvalId = idOf(await at.asksToBuy());
+    (at.handOver({ approvalId, to: "buyer" }) as () => void)();
+    expect(await step(at, "buyer")).toEqual(["went", 0]);
+    at.turnEnds("buyer", false);
+    for (const worker of ["buyer", undefined]) {
+      const answer = await at.asksToBuy(23.4, { worker });
+      expect(answer).toMatchObject({
+        kind: "denied",
+        reason: expect.stringContaining("is used up"),
+      });
+      expect(at.handOver({ approvalId, to: "third", ...(worker && { from: worker }) })).toContain(
+        "is used up",
+      );
+    }
+    at.declines();
+    expect(await step(at, "buyer")).toEqual(["stayed", 1]);
+    // There is something to look after, although it never asked.
+    expect(at.mayLook(approvalId)).toBeTrue();
+  });
+
   test.each([
     ["look", NOTE],
     ["remember", NOTE],
@@ -717,6 +774,15 @@ describe("once the job with the approval has ended its turn after a possible cli
     await buys(at, "second buyer", undefined, { shop: "Pens & Co" });
     at.declines();
     expect(await step(at, "third")).toEqual(["stayed", 1]);
+  });
+
+  test("a purchase that is settled lets its job click for no other", async () => {
+    const at = await request("full_access");
+    await buys(at, "buyer", true);
+    await buys(at, "second buyer", false, { shop: "Pens & Co" });
+    at.declines();
+    expect(await step(at, "buyer")).toEqual(["stayed", 1]);
+    expect(at.reason()).toContain("EUR 23.40 at Pens & Co");
   });
 
   test("a no to a later question does not take the open one off the record", async () => {

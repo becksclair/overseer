@@ -7,7 +7,12 @@
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { z } from "zod";
 import { aboutCall } from "./action-review.ts";
-import { BOUGHT_BEFORE, COMPARE_FIRST, NOT_YOUR_CLICK, ONE_CLICK } from "./plugin-approvals.ts";
+import {
+  APPROVED_BEFORE,
+  BOUGHT_BEFORE,
+  COMPARE_FIRST,
+  NOT_YOUR_CLICK,
+} from "./plugin-approvals.ts";
 import type { OwnerAnswer, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import { HAND_OVER_FIELD, LOOK_FIELD } from "./purchase-order.ts";
 import { decodeHtmlEntities } from "./public-web-verify.ts";
@@ -281,7 +286,7 @@ export async function askToBuy(
   if (reason.startsWith(COMPARE_FIRST))
     return { kind: "denied", reason: `${reason} Do not make that click before that.` };
   // In these an order may already be on its way.
-  if (reason.startsWith(ONE_CLICK)) return { kind: "denied", reason: `${reason} ${UNSURE}` };
+  if (reason.startsWith(APPROVED_BEFORE)) return { kind: "denied", reason: `${reason} ${UNSURE}` };
   if (reason.startsWith(NOT_YOUR_CLICK)) return { kind: "denied", reason: `${reason} ${LEAVE_IT}` };
   if (reason.includes(BOUGHT_BEFORE))
     return {

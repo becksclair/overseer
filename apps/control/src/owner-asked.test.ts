@@ -441,6 +441,7 @@ async function owner(
     state,
     handOver,
     card,
+    waiting,
     answer,
     bind,
     as: (from: From) => (tools = bind(from)),
@@ -1888,6 +1889,108 @@ test("the owner sees the name and effect of approval in Spanish", async () => {
   at.state.script = sends(ILSE);
   const card = await at.refusedOnCard(asked("Mamá"));
   expect(card.reason).toContain('Al enviar, se recordará esta dirección para "Mamá".');
+});
+
+describe("a card for an unconfirmed person, after a purchase that may have gone through", () => {
+  const ORDER = {
+    shop: "Paper & Twine",
+    items: [{ name: "Blue notebook, A5", quantity: 2 }],
+    total: 23.4,
+    currency: "EUR",
+  };
+  const PAY = `await tools.chat.tag_event({ id: "pay" });`;
+  const CARD = {
+    English: {
+      person: 'Sending saves this address for "Mum".',
+      open: "This step could pay for it again.",
+      goesOn: 'the same job goes on with "chat"',
+      looked: "nobody can tell whether this would pay again",
+    },
+    Spanish: {
+      person: 'No se ha podido confirmar que sea "Mum".',
+      open: "Este paso podría volver a pagarla.",
+      goesOn: 'la misma tarea sigue con "chat"',
+      looked: "nadie puede saber si con esto se volvería a pagar",
+    },
+  };
+  type Language = keyof typeof CARD;
+
+  /** One worker buys. Another then writes to Mum and pays, and the owner allows only the message. */
+  async function buysThenWrites(language: Language, showsReasons: boolean, isLookedAfter = false) {
+    const at = await owner("Tell Mum that Tuesday works.", "desktop", showsReasons);
+    at.ledger.plugins.setPermissionTier("chat", "full_access");
+    if (language === "Spanish")
+      at.ledger.database.run(
+        "UPDATE session_persona_snapshots SET snapshot_json=json_set(snapshot_json,'$.language','es-ES')",
+      );
+    at.as({});
+    let said = "";
+    at.state.first = async (tools) => {
+      const call = (name: string, args: object) =>
+        tools.invoke(name, args, { toolCallId: crypto.randomUUID() });
+      said = JSON.stringify(await call(PURCHASE_CARD_TOOL, ORDER));
+      if (isLookedAfter)
+        await call("report_result", {
+          outcome: "answered",
+          decision: "Listed",
+          reference: "The list of orders",
+        });
+    };
+    at.state.script = PAY;
+    const buying = at.handOver();
+    at.answer((await at.cardOf(buying)).approvalId, "approve");
+    await buying;
+    at.state.first = undefined;
+    if (isLookedAfter) {
+      at.state.script = "return 1;";
+      await at.goes(undefined, "spawn_agent", {
+        look_after_purchase: /daemon:plugin:[\w-]+/u.exec(said)![0],
+      });
+    }
+
+    at.state.script = `${sends(ILSE)} ${PAY}`;
+    let isDone = false;
+    const writing = at.handOver(asked("Mum")).finally(() => (isDone = true));
+    const { approvalId, reason } = await at.cardOf(writing);
+    at.answer(approvalId, "approve");
+    let later = 0;
+    for (;;) {
+      const next = await until(() => at.waiting() ?? isDone, "a card or the end of the job");
+      if (next === true) break;
+      later++;
+      at.answer(next.approvalId, "deny");
+    }
+    expect(at.chat.sent).toHaveLength(1);
+    return { reason: reason as string, later, orders: at.chat.calendar.length };
+  }
+
+  test.each(["English", "Spanish"] as const)(
+    "says both in %s, and what a yes allows",
+    async (as) => {
+      const { reason, ...counted } = await buysThenWrites(as, true);
+      for (const part of [CARD[as].person, CARD[as].open, CARD[as].goesOn, "Blue notebook, A5"])
+        expect(reason).toContain(part);
+      // They read that the job goes on, so it does.
+      expect(counted).toEqual({ later: 0, orders: 2 });
+    },
+  );
+
+  test.each(["English", "Spanish"] as const)(
+    "lets nothing more happen in %s if the device cannot show that",
+    async (language) => {
+      expect(await buysThenWrites(language, false)).toMatchObject({ later: 1, orders: 1 });
+    },
+  );
+
+  test.each(["English", "Spanish"] as const)(
+    "says in %s what a look leaves open, and allows one step",
+    async (as) => {
+      const { reason, ...counted } = await buysThenWrites(as, true, true);
+      for (const part of [CARD[as].person, CARD[as].looked]) expect(reason).toContain(part);
+      expect(reason).not.toContain(CARD[as].goesOn);
+      expect(counted).toEqual({ later: 1, orders: 1 });
+    },
+  );
 });
 
 test("speech already in progress when the verdict arrives is included before sending", async () => {
