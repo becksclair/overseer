@@ -973,7 +973,8 @@ function withRemovals(
  */
 function removedSinceWords(database: Database, sessionId: string): ChangeByHand[] {
   const all = rulesRemoved(database);
-  if (all.length === 0) return all;
+  // A ledger that could not be moved to the one conversation yet does not say what a Reset cleared.
+  if (all.length === 0 || !hasLegs(database)) return all;
   const { first } = database
     .query<{ first: string | null }, [string]>(`
       SELECT min((
@@ -1156,9 +1157,11 @@ export function readSaidElsewhere(
   // where that is news, and has all of them beside its rules.
   const known = new Set(told.flatMap((one) => markSchema.safeParse(one).data?.removed ?? []));
   const untold = new Set(
-    removedSinceWords(database, readerId).flatMap(({ sequence }) =>
-      known.has(sequence) ? [] : sequence,
-    ),
+    conversationId === undefined
+      ? []
+      : removedSinceWords(database, readerId).flatMap(({ sequence }) =>
+          known.has(sequence) ? [] : sequence,
+        ),
   );
   if (entries.length === 0 && untold.size === 0) {
     if (isIdle) return;
