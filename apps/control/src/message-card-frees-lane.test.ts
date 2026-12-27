@@ -3,7 +3,8 @@
  * and what comes of the card reaches the owner by itself. On the real daemon with scripted models.
  */
 import { describe, expect, onTestFinished, setSystemTime, test } from "bun:test";
-import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
+import { type PluginMcpApproval, PURCHASE_CARD_TOOL } from "@overseer/protocol";
+import { HeldByWork } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
@@ -11,7 +12,8 @@ import { MAC, session } from "./chat-lane-fixture.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { Realtime } from "./outbound-errand-fixture.ts";
 import { FakePhoneRealtime } from "./phone-runtime-fixture.ts";
-import { send, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
+import { type Call, send, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
+import { answerId } from "./worker-results.ts";
 
 useBrainDaemon();
 
@@ -120,6 +122,65 @@ test("what follows the message is done once, after the tap", async () => {
   c.desk.approve(card);
   await c.isOver("both");
   expect(c.work.notes.map((note) => note.split(" ")[0])).toEqual(["send_message", "remember"]);
+});
+
+const finds = (what: string): Step => [
+  "spawn_agent",
+  { task_name: what, message: `Find the ${what}`, plugins: ["messenger"], wait: false },
+];
+/** Waits for the message, and for these of the others. */
+const waitsWith =
+  (...others: number[]) =>
+  (request: string): Call => {
+    const ids = [...request.matchAll(/agentId[\\": ]+(ag_\w+)/gu)].map(([, id]) => id);
+    const [ferry, tide, nora] = new Set(ids);
+    return ["wait_agent", { targets: [nora, ...others.map((other) => [ferry, tide][other])] }];
+  };
+
+test("a wait that ends with another worker says again that the message has no answer", async () => {
+  const c = await at();
+  const found = { ferry: Promise.withResolvers<void>(), tide: Promise.withResolvers<void>() };
+  c.work.helpWith(async (tools, given) => {
+    const what = given.startsWith("Find the ferry") ? "ferry" : "tide";
+    if (given.startsWith("Find")) {
+      await found[what].promise;
+      return `The ${what} is at nine.`;
+    }
+    const message = JSON.stringify({ text: "See you at eight", proof: "v1" });
+    const code = `return await tools.messenger.send_message(${message});`;
+    await tools.invoke("codemode", { code }, { toolCallId: "send" });
+    return "Reported.";
+  });
+  onTestFinished(() => Object.values(found).forEach(({ resolve }) => resolve()));
+  c.type("all", "Tell Nora about eight and find ferry and tide, then note the ferns", [
+    finds("ferry"),
+    finds("tide"),
+    write("See you at eight"),
+    waitsWith(0),
+    waitsWith(1),
+    waitsWith(),
+    { says: "All done." },
+  ]);
+  const card = await c.desk.card();
+  await until(() => c.work.requests.length === 4);
+  // What the last tool call returned, and nothing from before it.
+  const last = () => {
+    const { text } = c.work.requests.at(-1)!;
+    return text.slice(text.lastIndexOf('"role":"tool'));
+  };
+  for (const [index, what] of (["ferry", "tide"] as const).entries()) {
+    found[what].resolve();
+    await until(() => c.work.requests.length === 5 + index);
+    expect(last()).toContain(`The ${what} is at nine.`);
+    expect(last()).toContain(STAYS);
+    expect(last()).toContain("your answer ends this request");
+  }
+  await Bun.sleep(500);
+  expect([c.work.requests.length, c.work.state("all"), c.sent()]).toEqual([6, "active", []]);
+  c.desk.approve(card);
+  await c.isOver("all");
+  expect(last()).not.toContain(STAYS);
+  expect(c.sent()).toHaveLength(1);
 });
 
 /** What she is given to write to the owner about by herself. */
@@ -316,6 +377,183 @@ test("after a restart they hear of the message, also when they were told what th
   expect(c.sent()).toEqual([]);
 });
 
+/** A worker that files what it found, sends its message, and says no more of it. */
+const filesOnce =
+  (text: string): NonNullable<Parameters<Awaited<ReturnType<typeof at>>["work"]["helpWith"]>[0]> =>
+  async (tools) => {
+    const found = { outcome: "answered", decision: "It closes at ten.", reference: "Menu, page 2" };
+    await tools.invoke("report_result", found, { toolCallId: "found" });
+    const message = JSON.stringify({ text, proof: "v1" });
+    const code = `return await tools.messenger.send_message(${message});`;
+    await tools.invoke("codemode", { code }, { toolCallId: "send" });
+    return "Done.";
+  };
+
+describe.each(["her own words", "the plain result"])(
+  "what became of a message is told in %s although its worker files nothing more",
+  (how) => {
+    test.each([
+      ["sent", "that means accepted for sending", "was accepted for sending"],
+      ["declined", "and declined it", "because you declined it"],
+      ["expired", "before the owner had answered it", "because you had not approved it"],
+      ["refused", "answered the call with an error", "came back with an error"],
+      ["unknown", "nobody knows whether it went", "Nobody knows whether the message"],
+    ])("%s", async (what, toHer, toThem) => {
+      const c = await at();
+      if (how === "the plain result")
+        c.work.ledger.setOwnWriting(c.work.ledger.ownWriting().revision, false);
+      if (what === "unknown") c.work.loseAnswers();
+      c.work.helpWith(filesOnce(what === "refused" ? "Refused at ten" : "It closes at ten"));
+      c.type("kitchen", "Find out when the kitchen closes and tell Nora", [
+        write("It closes at ten"),
+        { says: "At ten. The message to Nora waits for you." },
+      ]);
+      const card = await c.desk.card();
+      await c.isOver("kitchen");
+      // They have heard on a call what it had found.
+      const { results } = c.work.coordinator;
+      const [found] = results.list(MAC, c.ledger.currentGenerations(MAC));
+      expect(results.noteSaid(MAC, found!.handle, answerId(found!), "yes")).toBe(true);
+      c.desk.socket.close();
+      if (what === "expired") {
+        onTestFinished(() => void setSystemTime());
+        setSystemTime(new Date(Date.now() + 25 * 60 * 60_000));
+      } else (await c.owner()).approve(card, what === "declined" ? "deny" : "approve");
+      if (how === "her own words") await until(() => toTell(c).includes(toHer));
+      else await until(() => c.inbox().some((item) => item.includes(toThem)));
+    });
+  },
+);
+
+test("only what a restart cut off is told as not sent, and not what was replaced before", async () => {
+  const c = await at();
+  c.work.helpWith(async (tools, given, signal) => {
+    const text = given.includes("nine") ? "See you at nine" : "See you at eight";
+    const code = `return await tools.messenger.send_message(${JSON.stringify({ text, proof: "v1" })});`;
+    await tools.invoke("codemode", { code }, { toolCallId: text });
+    // It is not done yet when the daemon ends.
+    await new Promise((resolve) => signal.addEventListener("abort", resolve));
+    return "Stopped.";
+  });
+  c.type("eight", "Tell Nora about eight", [write("See you at eight"), { says: "It waits." }]);
+  const first = await c.desk.card();
+  await c.isOver("eight");
+  c.type("nine", "Make it nine", [
+    [
+      "send_input",
+      { target: c.helpers()[0]!.id, message: "Write See you at nine", interrupt: true },
+    ],
+    { says: "It waits." },
+  ]);
+  const second = await c.desk.card(first);
+  await c.isOver("nine");
+  c.desk.approve(second);
+  await until(() => c.sent().length === 1);
+  await c.work.restart();
+  await until(() => c.inbox().some((item) => item.includes("The message to Nora")));
+  expect(c.inbox().join("\n")).toContain("was accepted for sending");
+  expect(c.inbox().join("\n")).not.toContain("was not sent");
+  expect(c.sent()).toEqual(["send_message See you at nine"]);
+});
+
+test("a card that waited its turn says that the same message went out meanwhile", async () => {
+  const c = await twoCards();
+  c.type("again", "Tell Nora about eight", [write("See you at eight"), { says: "It waits too." }]);
+  await c.isOver("again");
+  await until(() => c.queued() === 2);
+  c.desk.approve(c.card);
+  await until(() => c.sent().length === 1);
+  const second = await c.desk.card(c.card);
+  c.desk.approve(second, "deny");
+  const third = (await c.desk.card(second)) as PluginMcpApproval;
+  expect(third.args.message).toMatchObject({ text: "See you at eight" });
+  expect(third.reason).toContain("This message has already been sent to this person.");
+});
+
+test("a request holds if the worker has another action to ask for besides the message", async () => {
+  const c = await cardIsUp();
+  c.work.helpWith(async (tools) => {
+    const message = JSON.stringify({ text: "The tulips bloom", proof: "v1" });
+    const media = { mime_type: "text/plain", data_base64: "TWVudQ==" };
+    const file = JSON.stringify({ media, caption: "Here" });
+    const code = `return await Promise.allSettled([tools.messenger.attach(${file}), tools.messenger.send_message(${message})]);`;
+    await tools.invoke("codemode", { code }, { toolCallId: "both" });
+    return "Done.";
+  });
+  c.type("tulips", "Send Ana the menu, and tell Nora about the tulips", [
+    write("The tulips bloom"),
+  ]);
+  await until(() => c.queued() === 2);
+  await Bun.sleep(700);
+  expect(c.work.state("tulips")).toBe("active");
+});
+
+/** The worker that a request names last. */
+const lastWorker = (request: string) => request.match(/.*agentId[\\": ]+(ag_\w+)/su)![1]!;
+
+test("a card that waits its turn is not taken away in passing", async () => {
+  const c = await cardIsUp();
+  c.type("tulips", "Tell Nora about the tulips", [
+    write("The tulips bloom"),
+    (request) => ["close_agent", { target: lastWorker(request) }],
+    (request) => ["send_input", { target: lastWorker(request), message: "Add the ferns" }],
+    { says: "It waits too." },
+  ]);
+  await c.isOver("tulips");
+  const { text } = c.work.requests.at(-1)!;
+  expect(text).toContain("Not closed.");
+  expect(text).toContain("Not delivered.");
+  c.desk.approve(c.card, "deny");
+  c.desk.approve(await c.desk.card(c.card));
+  await until(() => c.sent().length === 1);
+  expect(c.sent()).toEqual(["send_message The tulips bloom"]);
+});
+
+test("what she can say of a message that failed does not point to a request that is over", async () => {
+  const text = "Refused at ten";
+  const c = await at({ judgeAskedMessage: async () => "aligned" });
+  let started = 0;
+  c.work.helpWith(async (...given) => {
+    if (started++ === 0) return filesOnce(text)(...given);
+    await until(() => c.sent().length === 1);
+    return "The ferry leaves at nine.";
+  });
+  const answer = c.work.holdAnswers();
+  onTestFinished(answer);
+  const { socket } = await c.begin();
+  const words = `Look up the ferry, and text Nora, +12025550101: ${text}`;
+  const eventId = `voice:rtc_${MAC}:user:words`;
+  c.ledger.appendEvent(MAC, socket.epoch, {
+    eventId,
+    source: "openai",
+    ingestionPolicy: "eligible",
+    type: "UserTurnFinal",
+    payload: { turnId: eventId, text: words },
+  });
+  // They asked for exactly this, so it goes out without a card.
+  await c.say("nora", words, [
+    [
+      "spawn_agent",
+      {
+        task_name: "Write to Nora",
+        message: `Write ${text}`,
+        plugins: ["messenger"],
+        owner_asked: { messages: [{ to: "+12025550101", text }] },
+        wait: false,
+      },
+    ],
+    ["spawn_agent", { task_name: "Ferry", message: "Look up the ferry", plugins: [] }],
+    { says: "The ferry leaves at nine, and the message is on its way." },
+  ]);
+  await until(() => c.ends() === 1);
+  answer();
+  await until(() => c.notes.some(({ brief }) => brief.includes("answered with an error")));
+  const { brief, toSay } = c.notes.at(-1)!;
+  for (const given of [brief, toSay!()]) {
+    expect(given).toContain("What the plugin said comes by itself");
+  }
+});
+
 // Coding work and a draft of her own: "work whose card waits" in cards-anywhere.test.ts.
 test.each(["a file", "a purchase"])("the card of %s still holds its request", async (what) => {
   const c = await at();
@@ -370,4 +608,51 @@ test("what is said while the approved message goes out is kept, and starts by it
   await until(() => c.ends() === 2);
   expect(c.work.requests.at(-1)!.text).toContain(said);
   expect(c.sent()).toHaveLength(1);
+});
+
+test.each([
+  ["a no", "deny"],
+  ["what they approved is done", "approve"],
+] as const)("after %s, new words meet the rest of the work as ever", async (_, answer) => {
+  const c = await at();
+  await c.begin();
+  await c.say("nora", "Tell Nora about eight, then look up the ferry", [
+    write("See you at eight"),
+    waitsAgain,
+    () => {
+      c.work.keepBusy();
+      return undefined;
+    },
+  ]);
+  const desk = await c.owner();
+  desk.approve(await desk.card(), answer);
+  // She has heard what came of the card, and goes on with the rest.
+  await until(() => c.work.requests.length === 3);
+  expect(c.sent()).toHaveLength(answer === "approve" ? 1 : 0);
+  await expect(c.say("ferns", "Do the ferns need water?")).rejects.toBeInstanceOf(HeldByWork);
+  expect(c.outputs()).toEqual([]);
+});
+
+test("new words after a stop are not told to wait for the card that was answered", async () => {
+  const c = await at({ helperStopMs: 1 });
+  await c.begin();
+  await c.say("nora", "Tell Nora about eight, then look up the ferry", [
+    write("See you at eight"),
+    waitsAgain,
+  ]);
+  const answer = c.work.holdAnswers();
+  onTestFinished(answer);
+  const desk = await c.owner();
+  desk.approve(await desk.card());
+  await until(() => c.sent().length === 1);
+  const stop = c.runtime.handleOpenAiFunctionCall({
+    voiceSessionId: MAC,
+    providerSessionId: `rtc_${MAC}`,
+    providerCallId: "stop",
+    name: "cancel_operator_task",
+  });
+  // The message still goes out, and what they stopped is just ending.
+  await Promise.all([stop, c.say("ferns", "Do the ferns need water?", [{ says: "They do." }])]);
+  await until(() => c.outputs().some((given) => JSON.stringify(given).includes("They do.")));
+  expect(c.outputs().map(({ status }) => status)).not.toContain("queued_after_card");
 });

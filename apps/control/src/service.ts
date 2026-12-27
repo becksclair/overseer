@@ -804,8 +804,6 @@ export type ControlServiceOptions = {
   onVoiceCallToolEvent?: (event: VoiceCallToolEvent) => void;
   /** Hears when a plugin approval card appears on the owner's screen and what became of it. */
   onPluginApproval?: (change: PluginApprovalChange) => void;
-  /** The owner has just answered a card of this request, of whatever kind. */
-  onCardAnswered?: (sessionId: string, taskId: string) => void;
   /** Hears what a tool has verifiably saved, changed or removed, while its request goes on. */
   onWorkDone?: (done: WorkDone) => void;
   /** Such cards wait, and another device may show them or no longer show them by now. */
@@ -2577,7 +2575,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ...options.cardAlertTiming,
   });
 
-  const settleCard = createCardAnswers({
+  const answerCard = createCardAnswers({
     drafts,
     pauses: reminderPauses,
     createReceipt: (command, owner) => reminderCreateReceipt(ledger, command, owner),
@@ -2587,12 +2585,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     watchReceipt: (command, owner) => watchRemovalReceipt(ledger, command, owner),
     onReminder: () => reminders.changed(),
   });
-  const answerCard: typeof settleCard = async (answer, owner, scope, lookup, ...shown) => {
-    const receipt = await settleCard(answer, owner, scope, lookup, ...shown);
-    const { sessionId, taskId } = answer.command;
-    if (!lookup && !receipt.duplicate && taskId) options.onCardAnswered?.(sessionId, taskId);
-    return receipt;
-  };
   function answerOperator(command: CommandEnvelope, data: SocketData) {
     const isElsewhere = command.sessionId !== data.sessionId;
     const result = ledger.commitCommand(command, decide, publish, undefined, data.clientId, {
@@ -9345,6 +9337,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       )?.card;
     },
     awaitsCardTurn,
+    isActingOnCard: (sessionId: string, taskId: string) =>
+      pluginApprovals.isActingOnCard(sessionId, taskId),
     /** The tasks of the cards and questions that wait for the owner in a session. */
     waitingCards: (sessionId: string) =>
       openCards(sessionId).map(({ taskId, kind }) => ({

@@ -82,7 +82,7 @@ import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
   draftText,
   forLaterReader,
-  messagesLeftOpen,
+  messageOutcome,
   WORKER_REPORT_RULE,
   WorkerResultFeed,
   WorkerResultStore,
@@ -635,10 +635,16 @@ const callsOnCards = ({ awaitingApproval, awaitingTurn }: LiveSubagent) => [
   ...awaitingTurn,
 ];
 
+/** Whether all that a worker asks the owner is about messages. Any other card holds its request. */
+const asksOnlyForMessages = (live: LiveSubagent) => {
+  const calls = callsOnCards(live);
+  return calls.length > 0 && calls.every(({ message }) => message !== undefined);
+};
+
 /** What a worker's unanswered cards ask, for the model that would take them away. */
 function openCards(live: LiveSubagent | undefined) {
-  if (!live?.awaitingApproval.size) return undefined;
-  const cards = [...live.awaitingApproval];
+  const cards = live ? callsOnCards(live) : [];
+  if (!cards.length) return undefined;
   const asks = (isNamed: boolean) => cards.map((card) => callAsks(card, isNamed)).join(" and ");
   // The worker chose the names. They go only where the result also says what it had read.
   return { named: asks(true), unnamed: asks(false) };
@@ -1098,12 +1104,15 @@ export class BrainSubagentCoordinator {
             return covered && purchases?.every((one) => one !== null && covered.includes(one));
           });
           if (isReplaced) return [];
-          const { updatedAt, summary, status } = record;
-          // Cut off after it had filed what it found, so the answer to them still spoke of a card.
-          const leftOpen =
-            result.outcome === "failed" || status === "interrupted"
-              ? messagesLeftOpen(result, locale)
-              : [];
+          const { updatedAt, summary } = record;
+          const filedAt = this.results.finishedAt(result.handle) ?? updatedAt;
+          // The card's own record tells it. What the worker filed before does not have it, and one
+          // that broke off files nothing any more.
+          const messages = result.isHidden
+            ? []
+            : this.results
+                .messagesOfTurn(result.handle)
+                .filter(({ settledAt }) => result.outcome === "failed" || settledAt > filedAt);
           const said = this.results.saidOnCall(voiceSessionId, result.handle);
           const text = [
             ...(result.drafts ?? []).map(draftText),
@@ -1112,18 +1121,18 @@ export class BrainSubagentCoordinator {
             purchases
               ? result.error
               : result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
-            ...leftOpen,
+            ...messages.map((card) => messageOutcome(card, locale)),
           ];
           const report = workerResultItem(result);
           // When it filed nothing, the worker's own last words are all we have besides its status.
           if (result.outcome === "unfiled" && summary) report.text += "\n" + summary;
           return {
             // Closing a worker changes its record, but not what it had found.
-            at: (!leftOpen.length && this.results.finishedAt(result.handle)) || updatedAt,
-            failed: result.outcome === "failed" || leftOpen.length > 0,
+            at: [filedAt, ...messages.map(({ settledAt }) => settledAt)].toSorted().at(-1)!,
+            failed: result.outcome === "failed" || messages.some(({ state }) => state !== "done"),
             isOwed: purchases !== undefined,
             toldAt: this.results.toldAt(result),
-            said: leftOpen.length && said === "yes" ? "partly" : said,
+            said: messages.length && said === "yes" ? "partly" : said,
             text: text.filter(Boolean).join("\n"),
             report,
             // A filed report keeps its original sources. Its helper may have been withheld since.
@@ -1199,7 +1208,7 @@ export class BrainSubagentCoordinator {
     const live = this.#live.get(record.agentId);
     const awaited = live ? callsOnCards(live) : [];
     if (!unheard && !isOthers) for (const call of awaited) this.#toldOfCard.add(call);
-    const outlives = awaited.some(({ message }) => message) ? ` ${MESSAGE_CARD_STAYS}` : "";
+    const outlives = live && asksOnlyForMessages(live) ? ` ${MESSAGE_CARD_STAYS}` : "";
     return {
       ...summarizeAgent(record, result),
       ...(this.#readsOnly(record.agentId) && { readsOnly: true }),
@@ -2690,7 +2699,9 @@ export class BrainSubagentCoordinator {
             kind: "denied" as const,
             reason: live.awaitingApproval.size
               ? `Not delivered. Subagent "${input.target}" is waiting for the owner to answer the card on their screen, and waiting for it lasts until they do. To change what the card shows, send this again with interrupt: true. That takes the card away.`
-              : `Subagent "${input.target}" is currently running. Wait for it with wait_agent or pass interrupt: true.`,
+              : live.awaitingTurn.size
+                ? `Not delivered. Subagent "${input.target}" is to ask the owner on a card, which comes up once they have answered the one that is up now. To change what it is to show, send this again with interrupt: true. That card then does not come up.`
+                : `Subagent "${input.target}" is currently running. Wait for it with wait_agent or pass interrupt: true.`,
           };
         }
         // Dispatch operator abort WITHOUT closing the event stream first, so the prior turn's
@@ -3033,7 +3044,12 @@ export class BrainSubagentCoordinator {
       .filter((entry): entry is LiveSubagent => !!entry?.activeRun);
 
     if (running.length > 0) {
-      const deadline = this.#waitLimit(running, timeoutMs, ownerAdded);
+      const hasUntold = validIds.some((id) => {
+        const record = this.#live.get(id)?.activeRun ? undefined : this.#options.store.get(id);
+        const result = record && this.results.get(record);
+        return !!result && !this.results.toldAt(result);
+      });
+      const deadline = this.#waitLimit(running, timeoutMs, ownerAdded, hasUntold);
       const aborted = new Promise<void>((resolve) => {
         if (!parentSignal) return;
         if (parentSignal.aborted) return resolve();
@@ -3293,22 +3309,28 @@ export class BrainSubagentCoordinator {
    * The card of a message outlasts the request. So once nothing but such cards is left to wait for,
    * the wait ends if that is news to who waits: they can then answer with what is known, and other
    * requests can start. Whoever waits again, because a further step depends on the owner's answer,
-   * waits until that is there.
+   * waits until that is there. `hasUntold`: another worker they wait for is done, and they have not
+   * been told its result.
    * If the owner adds to the request meanwhile, the wait ends so the Brain can read it: it may call
    * the work off. The workers carry on, and a card stays up, since it may not concern them.
    */
-  #waitLimit(live: readonly LiveSubagent[], timeoutMs: number, ownerAdded = () => false) {
+  #waitLimit(
+    live: readonly LiveSubagent[],
+    timeoutMs: number,
+    ownerAdded = () => false,
+    hasUntold = false,
+  ) {
     const { promise, resolve } = Promise.withResolvers<void>();
     let left = timeoutMs;
     let last = performance.now();
     const isDone = (entry: LiveSubagent) => !entry.activeRun;
     const wereDone = live.filter(isDone).length;
     const isNews = () =>
+      hasUntold ||
       live.filter(isDone).length > wereDone ||
       live.some((entry) => callsOnCards(entry).some((call) => !this.#toldOfCard.has(call)));
     const onlyCardsLeft = () =>
-      live.every((entry) => isDone(entry) || callsOnCards(entry).some(({ message }) => message)) &&
-      isNews();
+      live.every((entry) => isDone(entry) || asksOnlyForMessages(entry)) && isNews();
     const timer = setInterval(
       () => {
         const now = performance.now();

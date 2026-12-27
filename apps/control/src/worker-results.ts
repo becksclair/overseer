@@ -296,18 +296,13 @@ function threadParts(thread: string): [string, number] {
   return [thread.slice(0, at), Number(thread.slice(at + 1))];
 }
 
-/** Whether a message was not sent, or perhaps not, because the work was cut off. */
-const isLeftOpen = ({ sendsMessage, state }: WorkerCard) =>
-  sendsMessage && (state === "withdrawn" || state === "over" || state === "unknown");
-
 /** A run whose worker stopped without settling it, as after a restart. */
 function settledState(
   { state, status }: RunRow,
-  cards: ReadonlyMap<string, WorkerCard> = new Map(),
+  hasMessage = () => false,
 ): WorkerOutcome | undefined {
   // The daemon ended and nobody called it off, so the owner still counts on that message.
-  if (state === "cancelled" && status === "interrupted" && [...cards.values()].some(isLeftOpen))
-    return "failed";
+  if (state === "cancelled" && status === "interrupted" && hasMessage()) return "failed";
   if (state !== "running") return state;
   if (status === "interrupted" || status === "failed") return "failed";
   if (status === "cancelled" || status === "closed") return "cancelled";
@@ -876,6 +871,30 @@ export class WorkerResultStore {
     return cards;
   }
 
+  /**
+   * What became of each message that a worker was to send since its last instruction, and since when
+   * that is known. A card that an earlier instruction had left behind is not among them.
+   */
+  messagesOfTurn(agentId: string): (WorkerCard & { settledAt: string })[] {
+    const cards = new Map<string, (WorkerCard | UnansweredCard) & { settledAt: string }>();
+    const rows = this.#db()
+      .query<{ detail_json: string; created_at: string }, [string]>(
+        `SELECT detail_json, created_at FROM brain_subagent_events
+         WHERE agent_id = ?1 AND event_type = 'owner_card'
+           AND seq > coalesce((SELECT max(seq) FROM brain_subagent_events
+             WHERE agent_id = ?1 AND event_type = 'input'), 0)
+         ORDER BY seq`,
+      )
+      .all(agentId);
+    for (const { detail_json, created_at } of rows) {
+      const card = JSON.parse(detail_json) as WorkerCard | UnansweredCard;
+      cards.set(card.id, { ...card, settledAt: created_at });
+    }
+    return [...cards.values()].flatMap((card) =>
+      !card.sendsMessage || isUnanswered(card) || card.state === "approved" ? [] : [card],
+    );
+  }
+
   /** What a worker had begun since its last instruction, if it was stopped before the answer. */
   #cutOff(agentId: string, isCancelled: boolean): WorkerAction[] {
     return this.#db()
@@ -920,8 +939,9 @@ export class WorkerResultStore {
       const run = results.at(-1) ?? settled.at(-1);
       if (!run) return [];
       const asked = cards.get(run.agent_id);
-      const outcome = settledState(run, asked)!;
-      const last = settledState(settled.at(-1)!, asked)!;
+      const hasMessage = () => this.messagesOfTurn(run.agent_id).length > 0;
+      const outcome = settledState(run, hasMessage)!;
+      const last = settledState(settled.at(-1)!, hasMessage)!;
       const later = settled.filter(({ seq }) => seq > run.seq).length;
       const error =
         run.error ?? (run.state === "running" || outcome === "failed" ? STOPPED : undefined);
@@ -1244,9 +1264,18 @@ const forOwner = {
     uncertain: "Still open: ",
     superseded: (revision: string) =>
       `The project has moved on to ${revision} since, so this may no longer be right.`,
-    unsent: (to = "") =>
-      `The message${to && ` to ${to}`} was not sent, because you had not approved it yet.`,
-    maybeSent: (to = "") => `Nobody knows whether the message${to && ` to ${to}`} was sent.`,
+    message: (to = "", isAsked = false) => {
+      const allowed = isAsked ? "asked for" : "approved";
+      const message = `message${to && ` to ${to}`}`;
+      return {
+        sent: `The ${message} was accepted for sending.`,
+        declined: `The ${message} was not sent, because you declined it.`,
+        refused: `The ${message} came back with an error, although you had ${allowed} it.`,
+        unreached: `The ${message} was not sent, although you had ${allowed} it.`,
+        unknown: `Nobody knows whether the ${message} was sent.`,
+        unapproved: `The ${message} was not sent, because you had not approved it yet.`,
+      };
+    },
   },
   "es-ES": {
     answered: "",
@@ -1256,20 +1285,41 @@ const forOwner = {
     uncertain: "Queda abierto: ",
     superseded: (revision: string) =>
       `El proyecto va ya por ${revision}, así que puede que esto haya cambiado.`,
-    unsent: (to = "") =>
-      `El mensaje${to && ` para ${to}`} no se ha enviado, porque todavía no lo habías aprobado.`,
-    maybeSent: (to = "") => `No se sabe si el mensaje${to && ` para ${to}`} se ha enviado.`,
+    message: (to = "", isAsked = false) => {
+      const allowed = isAsked ? "pedido" : "aprobado";
+      const message = `mensaje${to && ` para ${to}`}`;
+      return {
+        sent: `El ${message} se ha aceptado para su envío.`,
+        declined: `El ${message} no se ha enviado, porque lo rechazaste.`,
+        refused: `El ${message} ha dado un error, aunque lo habías ${allowed}.`,
+        unreached: `El ${message} no se ha enviado, aunque lo habías ${allowed}.`,
+        unknown: `No se sabe si el ${message} se ha enviado.`,
+        unapproved: `El ${message} no se ha enviado, porque todavía no lo habías aprobado.`,
+      };
+    },
   },
 } satisfies Record<VoiceLocale, unknown>;
 
-/** What a worker that was cut off leaves open about its messages, for the owner. */
-export const messagesLeftOpen = (
-  { cards = [], isHidden }: WorkerResult,
-  locale: VoiceLocale = "en",
-) =>
-  (isHidden ? [] : cards.filter(isLeftOpen)).map(({ state, to }) =>
-    forOwner[locale][state === "unknown" ? "maybeSent" : "unsent"](to),
-  );
+/** What became of a message, by the record of its card, for the owner. */
+export function messageOutcome(card: WorkerCard, locale: VoiceLocale = "en"): string {
+  const { state, to, isAsked } = card;
+  const w = forOwner[locale].message(to, isAsked);
+  switch (state) {
+    case "done":
+      return w.sent;
+    case "declined":
+      return w.declined;
+    case "refused":
+      return w.refused;
+    case "not_run":
+      return w.unreached;
+    case "unknown":
+    case "unreadable":
+      return w.unknown;
+    default:
+      return w.unapproved;
+  }
+}
 
 /** What a result says to the owner, without how it came about. Nothing if it has no answer. */
 export function workerAnswer(result: WorkerResult, locale: VoiceLocale = "en"): string | undefined {

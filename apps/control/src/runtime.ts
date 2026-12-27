@@ -606,8 +606,6 @@ type ActiveTask = TaskDispatch & {
   hasLastWord?: boolean;
   /** It was sent back like that, so what the reply asked the owner is still open. */
   isOwnerSilent?: boolean;
-  /** The owner has answered a card of it, and it goes on with what they decided. */
-  hasAnsweredCard?: boolean;
   /** The tool calls that Overseer's own check of its reply has made, and whether each has ended. */
   checkCalls?: { name: string; hasEnded: boolean }[];
   /** What its workers were doing when it was sent back for the rest. */
@@ -9538,6 +9536,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // A Reset leaves the card behind, with what it was about. Another call still takes it to wait.
     const isCleared = !ledger.isCurrentGeneration(change.sessionId, change.threadGeneration);
     const isWithheld = service.isWithheldTask(change.sessionId, change.taskId);
+    const told = { ...change, hasEnded: isRequestAnswered(change) };
     for (const call of callsForCard(change, isCleared)) {
       const { voiceSessionId, connection } = call;
       const noteKey = cardNoteKey(connection, change.approvalId);
@@ -9556,8 +9555,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // A card each, so that what became of one outlasts the next.
         key: approvalCardKey(change.approvalId),
         brief: approvalCardBrief({
-          ...change,
-          hasEnded: isRequestAnswered(change),
+          ...told,
           ...(isWithheld && { keptTo: isSameDevice ? "this device" : "another device" }),
         }),
         sources: cardSources(change, voiceSessionId),
@@ -9579,9 +9577,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...(cameToNothing(change.state) && {
           toSay: () => {
             const since = service.cardSince(change);
-            if (!since) return approvalCardBrief(change, "no card");
+            if (!since) return approvalCardBrief(told, "no card");
             // What becomes of a newer one is told with that one.
-            if (since.state === "waiting") return approvalCardBrief(change, "new card");
+            if (since.state === "waiting") return approvalCardBrief(told, "new card");
           },
         }),
       });
@@ -9920,10 +9918,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onPluginApproval: (change) => {
         if (change.state === "waiting") jobAlerts.changed(change.sessionId, change.taskId);
         noteApprovalCard(change);
-      },
-      onCardAnswered(...of) {
-        const task = runningTask(...of);
-        if (task) task.hasAnsweredCard = true;
       },
       onWorkDone: (done) => noteWorkDone(done),
       onCardsMoved(waiting) {
@@ -16599,9 +16593,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isEndingStopped =
       !externalPhoneSession && (!workSlot.task || workSlot.task.cancelledBy !== undefined);
     const holder = externalPhoneSession ? undefined : heldByApproval(lineOf.work);
-    // They have just answered its card, so it is as good as done. Nobody has to ask again for that.
+    // What they approved on its card is just being done. Nobody has to ask again for that.
     const isAfterCard =
-      !externalPhoneSession && !holder && workSlot.task?.hasAnsweredCard === true && !comesAfter;
+      !externalPhoneSession &&
+      !holder &&
+      !comesAfter &&
+      !isEndingStopped &&
+      service.isActingOnCard(workSlot.task!.sessionId, workSlot.task!.taskId);
     const isHeld = !workSlot.free && (comesAfter || isEndingStopped || isAfterCard);
     const isCardElsewhere =
       holder !== undefined &&

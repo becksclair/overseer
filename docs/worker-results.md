@@ -259,10 +259,13 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   it. The Brain's wait for a worker ends once nothing but such cards is left to wait for and it has not
   heard of them yet. It can then answer with all that is known, and the next request can start. What a
   worker found is filed before it sends, so that comes too. What becomes of the message is told apart
-  from the answer, on the call or in the chat. If a step is to follow the message, the Brain waits for
-  the same worker again, and that wait lasts until the card is answered. The cards of files, purchases,
-  coding and Overseer's own tools hold their request as before. Cards of several requests come up one
-  after the other, and the time of one that waits its turn does not run yet.
+  from the answer, on the call or in the chat. It comes from the record of its card, so it is also told
+  if the worker files nothing after that: sent, declined, not approved in time, turned down by the
+  messenger, or unknown. If a step is to follow the message, the Brain waits for the same worker again,
+  and that wait lasts until the card is answered. The cards of files, purchases, coding and Overseer's
+  own tools hold their request as before, also when their worker has a message to ask for as well.
+  Cards of several requests come up one after the other, and the time of one that waits its turn does
+  not run yet.
 - **Interrupted before an answer.** No card survives a restart, neither the one that was up nor one that
   waited its turn. Nothing is sent, and the owner is told of each such message that it was not sent, or
   that nobody knows if they had approved it already. The worker's events hold which cards it was

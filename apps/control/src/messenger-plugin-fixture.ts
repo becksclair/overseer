@@ -174,6 +174,7 @@ function startMessenger() {
         async ({ text }) => {
           const answer = done("send_message", text);
           await mayAnswer;
+          if (text.startsWith("Refused")) throw new Error("No such chat");
           return answer;
         },
       );

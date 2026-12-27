@@ -33,7 +33,7 @@ import {
 import { toolDefinition } from "./phone-runtime-fixture.ts";
 import { ambientSources, helperSource, recordSources } from "./source-labels.ts";
 import {
-  messagesLeftOpen,
+  messageOutcome,
   REPORT_RESULT_TOOL_NAME,
   workerReportSchema,
   workerResultState,
@@ -2996,31 +2996,26 @@ describe("a result that the call is about to be given to say", () => {
 });
 
 test.each([
-  ["en", "was not sent, because you had not approved it yet", "Nobody knows whether"],
-  ["es-ES", "no se ha enviado, porque todavía no lo habías aprobado", "No se sabe si"],
+  ["en", "was not sent, because you had not approved it yet", "Nobody knows whether", "asked for"],
+  ["es-ES", "no se ha enviado, porque todavía no lo habías aprobado", "No se sabe si", "pedido"],
 ] as const)(
   "a worker that was cut off says what became of its messages (%s)",
-  (locale, unsent, maybe) => {
+  (locale, unsent, maybe, askedFor) => {
     const card = { id: "card", plugin: "messenger", tool: "send", at: "2026-01-03T18:00:00Z" };
-    const left = (state: WorkerCard["state"], more: Partial<WorkerCard> = {}) =>
-      messagesLeftOpen(
-        {
-          handle: "ag_1",
-          taskName: "Write to Nora",
-          plugins: ["messenger"],
-          number: 0,
-          outcome: "failed",
-          sources: [],
-          cards: [{ ...card, sendsMessage: true, to: "Nora", state, ...more }],
-        },
-        locale,
-      );
-    for (const state of ["withdrawn", "over"] as const) {
-      expect(left(state)).toEqual([expect.stringContaining(unsent)]);
-      expect(left(state)[0]).toContain("Nora");
+    const told = (state: WorkerCard["state"]) =>
+      messageOutcome({ ...card, sendsMessage: true, to: "Nora", state }, locale);
+    for (const state of ["withdrawn", "over", "unanswered", "away"] as const) {
+      expect(told(state)).toContain(unsent);
+      expect(told(state)).toContain("Nora");
     }
-    expect(left("unknown")).toEqual([expect.stringContaining(maybe)]);
-    // What the plugin answered is told elsewhere, and other actions are no messages.
-    expect([left("done"), left("withdrawn", { sendsMessage: false })]).toEqual([[], []]);
+    for (const state of ["unknown", "unreadable"] as const) expect(told(state)).toContain(maybe);
+    // Each of the others is told in words of its own.
+    const others = (["done", "declined", "refused", "not_run", "unknown", "over"] as const).map(
+      told,
+    );
+    expect(new Set(others).size).toBe(others.length);
+    // It went without a card, so they had not approved it.
+    const asked = { ...card, sendsMessage: true, isAsked: true, state: "refused" } as const;
+    expect(messageOutcome(asked, locale)).toContain(askedFor);
   },
 );
