@@ -192,6 +192,11 @@ export type UnheardAnswer = {
   wanted?: "surely" | "perhaps" | undefined;
   /** On the last reading it only confirmed that something small that they asked for was done. */
   isDone?: boolean;
+  /**
+   * Whether she has read by itself that something was saved on this request while she was speaking.
+   * One that only confirms it is hers to say or not.
+   */
+  isNotedAsSaved?: (() => boolean) | undefined;
   /** What she had told them that it proves wrong. */
   corrects?: Correction;
   /** She has read all of it in a note that says so. */

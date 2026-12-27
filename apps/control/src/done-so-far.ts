@@ -18,6 +18,10 @@ export type DoneThing =
   | { kind: "rule"; did: "refused"; id: string; text?: string }
   | { kind: "thread"; did: "watched" | "unwatched"; id: string; title?: string | undefined };
 
+/** It is kept for the owner from then on, and not taken away or refused. */
+export const isSaved = (done: DoneThing): done is Exclude<DoneThing, { did: "refused" }> =>
+  done.kind !== "thread" && (done.did === "saved" || done.did === "changed");
+
 /** What a request has done so far. It may go on, as while a card of it waits for an answer. */
 export type WorkDone = {
   sessionId: string;
