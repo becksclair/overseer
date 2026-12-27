@@ -1081,6 +1081,20 @@ describe("what a tool has done", () => {
     expect(stillHolds(now, { ...refused, text: "Stop" })).toBe(false);
   });
 
+  test.each([
+    ["en", "ordered and sent nothing"],
+    ["es-ES", "no ha pedido ni enviado nada"],
+  ] as const)("says in %s that a rule for later has set nothing going", (locale, words) => {
+    const { workDoneBrief } = controlPrompts(locale);
+    const { id, text } = RULE;
+    const about = (did: "saved" | "changed" | "deleted") =>
+      workDoneBrief({ kind: "rule", did, id, text });
+    expect(about("saved")).toContain(words);
+    expect(about("changed")).toContain(words);
+    expect(about("deleted")).not.toContain(words);
+    expect(workDoneBrief({ kind: "reminder", did: "saved", reminder })).not.toContain(words);
+  });
+
   test("names a thread without a title by its ID", () => {
     const { workDoneBrief } = controlPrompts("en");
     expect(workDoneBrief({ kind: "thread", did: "unwatched", id: "thread-1" })).toContain(
