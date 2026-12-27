@@ -1682,7 +1682,9 @@ export class PortableMcpPool {
         );
       }
       const stop = onFailure && !reason.endsWith(".") ? "." : "";
-      throw new PortableMcpError(`Plugin MCP call "${toolName}" failed: ${reason}${stop}${onFailure}`);
+      throw new PortableMcpError(
+        `Plugin MCP call "${toolName}" failed: ${reason}${stop}${onFailure}`,
+      );
     }
   }
 
