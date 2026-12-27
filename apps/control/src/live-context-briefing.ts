@@ -1686,7 +1686,11 @@ export class LiveContextBriefingBuilder {
     const age = formatRelativeAge(latestEpisode.endedAt, this.#now(), locale);
     const [openLoop] = latestEpisode.openLoops;
     const endedSince = this.sources.endedSince?.(latestEpisode, locale) ?? [];
-    const ended = endedSentence(endedSince, locale);
+    // A rule is no part of what was open. The recap tells of it.
+    const ended = endedSentence(
+      endedSince.filter(({ isRule }) => !isRule),
+      locale,
+    );
     // The greeting is an instruction, so nothing that someone else may have written belongs in it.
     const isOwn = this.#recapPointer(latestEpisode)?.trust === "owner_memory";
     const isBriefed = included.get("episodes")?.some(({ key }) => key === latestEpisode.episodeId);

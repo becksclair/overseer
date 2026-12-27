@@ -5,8 +5,11 @@
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
+import { append, reset } from "./main-conversation-fixture.ts";
 import { clockIn, OwnerClock } from "./owner-clock.ts";
 import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
+import { openAiCall } from "./runtime-fixture.ts";
 import { startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -333,4 +336,165 @@ test("a call has every time by the clock of its own device, also if another was 
   expect(updates).toHaveLength(1);
   expect(updates[0]).toContain(`{"text":"Get rye bread.","saved":"${full(bread.updatedAt)}"}`);
   expect(updates[0]).not.toContain("Europe/Madrid");
+});
+
+test("the Brain is told beside what was said on the call that a rule from it was removed or changed", async () => {
+  const work = await startTypedWork({
+    openAiRealtime: new FakePhoneLines(),
+    judgeRuleChange: async () => true,
+  });
+  const { ledger, runtime, requests } = work;
+  const mac = await work.owner(MAC);
+  await openCall(runtime, MAC, mac.socket.epoch);
+  const line = { voiceSessionId: MAC, providerSessionId: "line-1" };
+  let asked = 0;
+  /** Hands over what the owner says, and returns the first request that the Brain is sent for it. */
+  const asks = async (text: string, steps: Step[]) => {
+    const turn = { ...line, role: "user" as const, startMs: ++asked * 1_000 };
+    runtime.recordVoiceTurn({ ...turn, text, sources: [] });
+    work.follow(steps);
+    const sent = requests.length;
+    await runtime.handleOpenAiFunctionCall({
+      ...line,
+      providerCallId: `request-${asked}`,
+      instruction: text,
+      said: [turn],
+      name: "delegate_to_operator",
+    });
+    await until(() => outcomes(ledger, MAC).length === asked);
+    return requests[sent]!.text.replaceAll('\\"', '"');
+  };
+  const store = ledger.standingInstructions;
+  const spoken = `"role":"user","text":${JSON.stringify(ORDER)}`;
+  const none: Step[] = [{ says: "Fine." }];
+  await asks(ORDER, saves());
+  const before = await asks("Is the shop open?", none);
+  expect(before).toContain(`${spoken}}`);
+  expect(before).not.toContain("rulesRemoved");
+
+  const { id, revision } = store.list()[0]!;
+  store.change({ action: "update", id, revision, text: "Sign with the pier." }, "owner");
+  const changed = await asks("Is it open tomorrow?", none);
+  expect(changed).toContain(`${spoken},"rulesChanged":1}`);
+  expect(changed).toContain("With `rulesChanged` they were changed later");
+
+  store.change({ ...store.list()[0]!, action: "delete" }, "owner");
+  const removed = await asks("Ask them, please.", none);
+  expect(removed).toContain(`${spoken},"rulesRemoved":1}`);
+  expect(removed).toContain("`rulesRemoved` marks words from which that many standing rules");
+});
+
+/** A call on which the owner asks for rules. Each `asks` returns the words that a rule is saved from. */
+type OnCall = {
+  ledger: Awaited<ReturnType<typeof startTypedWork>>["ledger"];
+  says: (text: string) => string;
+  /** Says it as the line closes, so it is recorded after the call has ended. */
+  saysLast: (text: string) => string;
+  types: (taskId: string, reply?: string) => string;
+};
+
+test.each<[string, number, (call: OnCall) => string]>([
+  ["said on it", 1, ({ says }) => says(ORDER)],
+  ["said as the line closed", 1, ({ saysLast }) => saysLast(ORDER)],
+  ["typed and answered during it", 1, ({ types }) => types("order", "Saved.")],
+  ["typed during it and still open", 0, ({ types }) => types("order")],
+  [
+    "typed during it, with an answer that is kept out",
+    0,
+    ({ ledger, types }) => {
+      const words = types("order", "Saved.");
+      recordTaskSources(ledger.database, MAC, "order", "kept-out");
+      return words;
+    },
+  ],
+  [
+    "said on it and kept out",
+    0,
+    ({ ledger, says }) => {
+      const words = says(ORDER);
+      ledger.setEventIngestionPolicy(words, "exclude");
+      return words;
+    },
+  ],
+  [
+    "said on it before a Reset",
+    0,
+    ({ ledger, says }) => {
+      const words = says(ORDER);
+      reset(ledger, MAC);
+      return words;
+    },
+  ],
+])("the recap of a call counts a removed rule that was %s: %i", async (_, count, asks) => {
+  const last: (() => void)[] = [];
+  const work = await startTypedWork({
+    openAiRealtime: Object.assign(new FakePhoneLines(), {
+      closeCall: async () => {
+        const closedAt = Date.now();
+        await until(() => Date.now() > closedAt);
+        for (const say of last) say();
+      },
+    }),
+  });
+  const { ledger, runtime } = work;
+  const store = ledger.standingInstructions;
+  const { socket } = await work.owner(MAC);
+  await openCall(runtime, MAC, socket.epoch);
+  let spoken = 0;
+  const turn = (text: string) => {
+    const startMs = ++spoken * 1_000;
+    const line = { voiceSessionId: MAC, providerSessionId: "line-1", role: "user" as const };
+    return {
+      eventId: `voice:line-1:user:${startMs}`,
+      record: () => void runtime.recordVoiceTurn({ ...line, startMs, text, sources: [] }),
+    };
+  };
+  const says = (text: string) => {
+    const { eventId, record } = turn(text);
+    record();
+    return eventId;
+  };
+  const saveFrom = (text: string, eventId: string) =>
+    store
+      .change({ action: "add", text }, "assistant", undefined, [{ sessionId: MAC, eventId }])
+      .instructions.find((rule) => rule.text === text)!;
+
+  const saysLast = (text: string) => {
+    const { eventId, record } = turn(text);
+    last.push(record);
+    return eventId;
+  };
+  const types = (taskId: string, reply?: string) => {
+    const { eventId } = append(ledger, MAC, {
+      type: "TaskAccepted",
+      payload: { title: taskId },
+      taskId,
+    });
+    if (reply) append(ledger, MAC, { type: "TaskCompleted", payload: { summary: reply }, taskId });
+    return eventId;
+  };
+
+  const words = asks({ ledger, says, saysLast, types });
+  const removed = saveFrom(RULE, words);
+  // This one holds, and the recap has its words. After a Reset it has only those of typed requests.
+  saveFrom("Get rye bread.", types("bread", "Rye bread from now on."));
+  says("Thanks.");
+  await openAiCall(runtime, "DELETE", { sessionId: MAC, connectionEpoch: socket.epoch });
+  const recap = () => ledger.contextPointers.getLatestCompletedEpisode(MAC);
+  await until(() => !!recap());
+  expect(recap()!.summary).toContain("Rye bread");
+  await until(() => new Date().toISOString() > recap()!.completedAt!);
+  store.change({ ...removed, action: "delete" }, "owner");
+  const rules = ledger.contextPointers.endedSince(recap()!).filter(({ isRule }) => isRule);
+  expect(rules).toEqual(
+    count > 0
+      ? [
+          {
+            title: "1 standing rule that was saved on it",
+            end: "removed, no longer holds",
+            isRule: true,
+          },
+        ]
+      : [],
+  );
 });

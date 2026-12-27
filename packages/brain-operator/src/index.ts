@@ -2422,6 +2422,9 @@ class BrainOperator implements OperatorContract {
               (action.transcriptTail.items.some(({ laterWordsNotShown }) => laterWordsNotShown)
                 ? LATER_WORDS_MARK
                 : "") +
+              (action.transcriptTail.items.some((item) => item.rulesRemoved || item.rulesChanged)
+                ? RULES_MARK
+                : "") +
               fence(this.#nonce, "transcript", action.transcriptTail.items)
             : undefined;
         const untrusted = new Set<string>(late ? (late.untrusted ?? ["background"]) : []);
@@ -4302,6 +4305,9 @@ type Batch = {
 /** What the mark of a transcript means, for whoever reads one. */
 export const LATER_WORDS_MARK =
   "`laterWordsNotShown` marks words after which something was said that no tool can show, because it is kept out of memory. It may correct them.\n";
+/** The same for words of the owner that read as if a rule still held. */
+const RULES_MARK =
+  "`rulesRemoved` marks words from which that many standing rules were saved that no longer hold, as they were removed later. With `rulesChanged` they were changed later, and the current list has them as they stand now. Words right before or after can be part of the same request.\n";
 
 export const FENCE_NONCE_PATTERN = /^[0-9a-f]{32}$/;
 export const PHONE_CALLER_SOURCE = "phone_caller" as const;

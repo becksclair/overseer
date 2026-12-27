@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import {
   CallEpisodeStore,
   endedSentence,
@@ -35,8 +35,8 @@ const accept = (taskId: string, title: string) =>
 const complete = (taskId: string, summary: string) =>
   append(ledger, MAC, { type: "TaskCompleted", payload: { summary }, taskId });
 
-/** The recap of a call that ends now, written from these tasks. */
-function recap(openLoops: string[], tasks: readonly string[]) {
+/** The recap of a call that ends now, written from these tasks and turns. */
+function recap(openLoops: string[], sources: readonly string[]) {
   const now = new Date().toISOString();
   const episode: CallEpisodeSummary = {
     episodeId: "ep_kayak",
@@ -52,7 +52,7 @@ function recap(openLoops: string[], tasks: readonly string[]) {
     source: "deterministic",
   };
   new CallEpisodeStore(ledger.database).save(episode);
-  linkWork(ledger.database, { sessionId: MAC, kind: "episode", refId: episode.episodeId }, tasks);
+  linkWork(ledger.database, { sessionId: MAC, kind: "episode", refId: episode.episodeId }, sources);
   const pointer = ledger.contextPointers.upsertPointer({
     parentSessionId: MAC,
     kind: "episode",
@@ -257,4 +257,84 @@ test("a short list names the last three, and an opened recap all of them", async
 
   const opened = JSON.stringify(await pointerTools(ledger, MAC).peek(pointer.pointerId));
   for (const name of names) expect(opened).toContain(`${name} (completed)`);
+});
+
+const store = () => ledger.standingInstructions;
+const says = (text: string) =>
+  append(ledger, MAC, {
+    type: "UserTurnFinal",
+    payload: { turnId: text, text },
+    source: "openai",
+  }).eventId;
+/** She saves a rule from these words. */
+const saves = (text: string, ...words: string[]) =>
+  store()
+    .change(
+      { action: "add", text },
+      "assistant",
+      undefined,
+      words.map((eventId) => ({ sessionId: MAC, eventId })),
+    )
+    .instructions.find((rule) => rule.text === text)!;
+const byHand = (change: Parameters<ReturnType<typeof store>["change"]>[0]) =>
+  store().change(change, "owner");
+
+describe("rules that were saved on a call", () => {
+  test.each([
+    [
+      "en",
+      " Ended after that call: 1 standing rule that was saved on it (changed, the current list has it as it stands now); 2 standing rules that were saved on it (removed, no longer hold).",
+    ],
+    [
+      "es-ES",
+      " Terminado después de esa llamada: 1 instrucción permanente que se guardó en ella (cambiada, la lista actual la recoge tal como está ahora); 2 instrucciones permanentes que se guardaron en ella (quitadas, ya no están vigentes).",
+    ],
+  ] as const)("and removed or changed after it are told with its recap, in %s", (locale, told) => {
+    const order = says("Three things from now on.");
+    const [boathouse, slices, matte] = ["Boathouse.", "Slices.", "Matte."].map((text) =>
+      saves(text, order),
+    );
+    const { episode } = recap([], [order]);
+    minutes(5);
+    // Only the recap of the next call has this one.
+    const next = says("And one more thing.");
+    const later = saves("Later.", next);
+    linkWork(ledger.database, { sessionId: MAC, kind: "episode", refId: "ep_next" }, [next]);
+    expect(since(episode)).toEqual([]);
+
+    byHand({ ...boathouse!, action: "delete" });
+    // At their words, and not in Settings.
+    store().change({ ...slices!, action: "delete" }, "assistant", undefined, [
+      { sessionId: MAC, eventId: says("Forget the slices.") },
+    ]);
+    byHand({ ...matte!, action: "update", text: "Glossy." });
+    byHand({ ...later, action: "delete" });
+    const sentence = endedSentence(since(episode, locale), locale);
+    expect(sentence).toBe(told);
+    expect(sentence).not.toMatch(/boathouse|slices|matte|glossy/iu);
+  });
+
+  test("and removed while it was still up are left to its recap", () => {
+    const order = says("Sign with the boathouse.");
+    byHand({ ...saves("Boathouse.", order), action: "delete" });
+    minutes(5);
+    expect(since(recap([], [order]).episode)).toEqual([]);
+  });
+
+  test("are no part of what was open when it ended", async () => {
+    const order = says("Sign with the boathouse.");
+    const rule = saves("Boathouse.", order);
+    accept("kayak", "Book the kayak");
+    const { episode, pointer } = recap(["Book the kayak (accepted)"], ["kayak", order]);
+    minutes(5);
+    byHand({ ...rule, action: "delete" });
+    const { greetingHint, instructionsBlock } = await new LiveContextBriefingBuilder({
+      listRecentEpisodes: () => [episode],
+      recapPointer: () => pointer,
+      endedSince: () => since(episode),
+    }).prepareOwnerBriefing({ sessionId: MAC });
+    expect(greetingHint).toContain("Unfinished thread from then: Book the kayak (accepted).");
+    expect(greetingHint).not.toContain("standing rule");
+    expect(instructionsBlock).toContain("1 standing rule that was saved on it (removed,");
+  });
 });

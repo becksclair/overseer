@@ -7,7 +7,11 @@ import {
   ownerTurnsBeforeHidden,
   turnsAfterHidden,
 } from "./spoken-order.ts";
-import { savesOutdated, StandingInstructionStore } from "./standing-instructions.ts";
+import {
+  type SaveOutdated,
+  savesOutdated,
+  StandingInstructionStore,
+} from "./standing-instructions.ts";
 import {
   operatorTargetSchema,
   type OperatorLane,
@@ -639,6 +643,16 @@ function parseStoredTail(json: string): StoredTail {
   const { from, ...tail } = JSON.parse(json) as { from?: TailPick };
   return { ...taskSteerTranscriptTailSchema.parse(tail), ...(from && { from }) };
 }
+
+/** Those of the rules, saved in the session of this turn, that its words are among. */
+const savedFrom = (
+  { sequence }: { sequence: number },
+  saves: readonly SaveOutdated[],
+  became: SaveOutdated["became"],
+) =>
+  saves.filter(
+    (save) => save.became === became && save.words.some((word) => word.sequence === sequence),
+  );
 
 /** The newest of these turns that fit a transcript tail. `older` turns were not even read. */
 function fitTranscriptTail(
@@ -8515,11 +8529,13 @@ export class Ledger {
     sessionId: string,
     turns: readonly Turn[],
     { older, callId: askingId, hiddenBefore: beforeRequest }: TailPick,
-    /** Turns of the owner with later words that are not shown. */
+    /** Turns of the owner with later words that are not shown. Without it, no turn gets a mark. */
     marked?: ReadonlySet<string>,
     since?: { isOutside: boolean },
   ): TaskSteerTranscriptTail {
     const callId = since?.isOutside ? undefined : askingId;
+    // Whoever is outside is not given the rules.
+    const outdated = marked && !since?.isOutside ? this.savesOutdatedIn(sessionId, turns) : [];
     const hidden = new Set(
       turns.filter(({ eventId }) => isHiddenReply(this.database, sessionId, eventId, callId)),
     );
@@ -8541,6 +8557,8 @@ export class Ledger {
           role: isUser ? ("user" as const) : ("assistant" as const),
           text: hidden.has(event) ? REPLY_NOT_SHOWN : event.payload.text,
           ...(marked?.has(event.eventId) && { laterWordsNotShown: true as const }),
+          rulesRemoved: savedFrom(event, outdated, "removed").length || undefined,
+          rulesChanged: savedFrom(event, outdated, "changed").length || undefined,
         },
       };
       return event === nextToRequest || isAfterHidden.has(event) ? [line, hiddenLine] : [line];
@@ -9043,11 +9061,7 @@ export class Ledger {
       dialogue: snapshot.dialogue.map((turn) => {
         const { eventId, isTyped, isSpokenOver } = events.get(turn.sequence)!;
         const rules = (became: "removed" | "changed") => {
-          const saves = outdated.filter(
-            (save) =>
-              save.became === became &&
-              save.words.some(({ sequence }) => sequence === turn.sequence),
-          );
+          const saves = savedFrom(turn, outdated, became);
           return (
             saves.length > 0 &&
             Object.assign(
