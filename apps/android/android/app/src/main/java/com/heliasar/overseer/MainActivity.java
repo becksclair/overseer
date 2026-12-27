@@ -6,9 +6,7 @@ import android.app.KeyguardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
-import android.graphics.Color;
 import android.graphics.drawable.Drawable;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.os.SystemClock;
@@ -56,11 +54,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     void requestActivityRecognition() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            activityRecognitionGrant.launch(Manifest.permission.ACTIVITY_RECOGNITION);
-        } else {
-            phoneActions.motionPermissionResult();
-        }
+        activityRecognitionGrant.launch(Manifest.permission.ACTIVITY_RECOGNITION);
     }
 
     void openUpdateInstaller(Intent intent) { updateInstaller.launch(intent); }
@@ -93,11 +87,8 @@ public class MainActivity extends BridgeActivity {
             creatingFromSavedState = false;
         }
         splash.setOnExitAnimationListener(provider -> {
-            boolean animatorsEnabled =
-                Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ValueAnimator.areAnimatorsEnabled();
-            if (pageReady || isFinishing() || isDestroyed() || !animatorsEnabled) {
+            if (pageReady || isFinishing() || isDestroyed() || !ValueAnimator.areAnimatorsEnabled()) {
                 provider.remove();
-                // Android 12 reapplies the activity theme immediately before/during remove().
                 applySystemAppearance();
                 return;
             }
@@ -251,7 +242,7 @@ public class MainActivity extends BridgeActivity {
         view.postVisualStateCallback(0, new WebView.VisualStateCallback() {
             @Override
             public void onComplete(long requestId) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && view.isHardwareAccelerated()) {
+                if (view.isHardwareAccelerated()) {
                     view.getViewTreeObserver().registerFrameCommitCallback(() -> finishLaunch(true));
                     view.invalidate();
                 } else {
@@ -285,7 +276,7 @@ public class MainActivity extends BridgeActivity {
             Drawable cover = view.getForeground();
             view.setForeground(null);
             if (animate && cover != null && !isFinishing() && !isDestroyed()
-                    && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ValueAnimator.areAnimatorsEnabled())
+                    && ValueAnimator.areAnimatorsEnabled()
                     && view.getParent() instanceof ViewGroup parent) {
                 View fadeCover = new View(this);
                 fadeCover.setBackground(cover);
@@ -324,14 +315,7 @@ public class MainActivity extends BridgeActivity {
         if (bridge != null) bridge.getWebView().setBackgroundColor(canvas);
         Window window = getWindow();
         int splashBg = getColor(R.color.overseer_splash_bg);
-        int header = getColor(R.color.overseer_header);
         window.getDecorView().setBackgroundColor(pageReady ? canvas : splashBg);
-        // Android 15+ draws the WebView behind the transparent system bars.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            int appNavigation = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? canvas : Color.BLACK;
-            window.setStatusBarColor(pageReady ? header : splashBg);
-            window.setNavigationBarColor(pageReady ? appNavigation : splashBg);
-        }
         // The launch screen and the call field are dark in both system modes. The page switches the
         // icons when it shows a light surface behind them.
         WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(window, window.getDecorView());
@@ -339,7 +323,7 @@ public class MainActivity extends BridgeActivity {
         bars.setAppearanceLightNavigationBars(false);
         // Launch and configuration changes reset icon contrast.
         // The WebView owns the background on edge-to-edge devices.
-        if (pageReady && bridge != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+        if (pageReady && bridge != null) {
             bridge.triggerWindowJSEvent("overseer-system-bars-reset");
         }
     }

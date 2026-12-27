@@ -1,14 +1,12 @@
 package com.heliasar.overseer;
 
-import android.os.Build;
 import android.telephony.PreciseCallState;
 import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
-import androidx.annotation.RequiresApi;
 import java.util.concurrent.Executor;
 
 /**
- * Isolated API 31+ helper registering {@code TelephonyCallback.PreciseCallStateListener} for
+ * Isolated helper registering {@code TelephonyCallback.PreciseCallStateListener} for
  * privileged {@code priv-app} or Shizuku execution without exposing {@code @SystemApi} class
  * references inside {@link PhoneLineCallController}'s bytecode.
  */
@@ -19,7 +17,6 @@ final class PhoneLinePreciseCallListener {
 
     private PhoneLinePreciseCallListener() {}
 
-    @RequiresApi(api = Build.VERSION_CODES.S)
     static TelephonyCallback register(
         TelephonyManager telephonyManager,
         Executor executor,
@@ -30,14 +27,12 @@ final class PhoneLinePreciseCallListener {
         return impl;
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.S)
     static void unregister(TelephonyManager telephonyManager, Object registered) {
         if (telephonyManager != null && registered instanceof TelephonyCallback cb) {
             telephonyManager.unregisterTelephonyCallback(cb);
         }
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.S)
     private static final class Impl extends TelephonyCallback
             implements TelephonyCallback.PreciseCallStateListener {
         private final Callback callback;

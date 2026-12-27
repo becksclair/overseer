@@ -3122,7 +3122,6 @@ let callField: "dark" | "compact" | undefined;
 let lastBarStyles: string | undefined;
 function syncSystemBars(field: typeof callField) {
   callField = field;
-  // Before Android 15 the system paints its own bars and the page does not reach behind them.
   if (!Capacitor.isNativePlatform()) return;
   const base = currentAppearance() === "dark" ? SystemBarsStyle.Dark : SystemBarsStyle.Light;
   // Settings and Sessions cover the field with the chosen appearance.
@@ -3130,6 +3129,7 @@ function syncSystemBars(field: typeof callField) {
   const navigation = visible === "dark" ? SystemBarsStyle.Dark : base;
   const status = visible ? SystemBarsStyle.Dark : base;
   const styles = navigation + ":" + status;
+  // Android can report a zero top inset, for example when the status bar is hidden.
   if (
     styles === lastBarStyles ||
     (!isIPad && !parseFloat(getComputedStyle($(".page-header")).paddingTop))

@@ -6,7 +6,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.os.Build;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
@@ -54,8 +53,7 @@ final class CallMotion {
     }
 
     static boolean hasPermission(Context c) {
-        return Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
-            || c.checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED;
+        return c.checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED;
     }
 
     static JSObject preferences(Context c) {
@@ -94,8 +92,7 @@ final class CallMotion {
         Intent intent = new Intent(app, CallMotionReceiver.class)
             .setAction(ACTION_TRANSITION)
             .setPackage(app.getPackageName());
-        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) flags |= PendingIntent.FLAG_MUTABLE;
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE;
         return PendingIntent.getBroadcast(app, TRANSITION_REQUEST_CODE, intent, flags);
     }
 

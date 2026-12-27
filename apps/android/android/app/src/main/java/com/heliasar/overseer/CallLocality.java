@@ -5,18 +5,14 @@ import android.location.Address;
 import android.location.Geocoder;
 import android.location.Location;
 import android.location.LocationManager;
-import android.os.Build;
 import android.os.Handler;
 import android.os.SystemClock;
 import com.getcapacitor.JSObject;
-import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 /** Activity-scoped locality cache. A startup warm-up and a concurrent call share one lookup. */
@@ -51,7 +47,6 @@ final class CallLocality {
 
     private final Context context;
     private final Handler main;
-    private final ExecutorService legacyGeocoder = Executors.newSingleThreadExecutor();
     private final ArrayList<Consumer<JSObject>> listeners = new ArrayList<>();
     private Lookup pending;
     private JSObject cached;
@@ -94,11 +89,6 @@ final class CallLocality {
         if (pending != null) pending.finish(PhoneActions.unavailable("Foreground call location is unavailable."));
     }
 
-    void destroy() {
-        clear();
-        legacyGeocoder.shutdownNow();
-    }
-
     private final class Lookup {
         private final PhoneLocationFix fix = new PhoneLocationFix(main, this::received);
         private JSObject weatherCenter;
@@ -113,7 +103,6 @@ final class CallLocality {
             fix.start(context.getSystemService(LocationManager.class), 15_000);
         }
 
-        @SuppressWarnings("deprecation")
         private void received(Location value, String error) {
             if (value == null) {
                 finish(PhoneActions.unavailable(error));
@@ -123,28 +112,17 @@ final class CallLocality {
             double latitude = value.getLatitude(), longitude = value.getLongitude();
             weatherCenter = weatherCenter(latitude, longitude);
             long observedAt = value.getTime();
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                try {
-                    geocoder.getFromLocation(latitude, longitude, 1, new Geocoder.GeocodeListener() {
-                        @Override public void onGeocode(List<Address> addresses) {
-                            main.post(() -> resolved(addresses, observedAt));
-                        }
-                        @Override public void onError(String ignored) {
-                            main.post(() -> resolved(null, observedAt));
-                        }
-                    });
-                } catch (RuntimeException unavailable) {
-                    resolved(null, observedAt);
-                }
-            } else {
-                legacyGeocoder.execute(() -> {
-                    try {
-                        List<Address> addresses = geocoder.getFromLocation(latitude, longitude, 1);
+            try {
+                geocoder.getFromLocation(latitude, longitude, 1, new Geocoder.GeocodeListener() {
+                    @Override public void onGeocode(List<Address> addresses) {
                         main.post(() -> resolved(addresses, observedAt));
-                    } catch (IOException | RuntimeException unavailable) {
+                    }
+                    @Override public void onError(String ignored) {
                         main.post(() -> resolved(null, observedAt));
                     }
                 });
+            } catch (RuntimeException unavailable) {
+                resolved(null, observedAt);
             }
         }
 

@@ -9,7 +9,6 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
-import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
 import androidx.core.app.NotificationCompat;
@@ -109,11 +108,7 @@ public final class PhoneLineCompanionService extends Service {
             .putExtra(EXTRA_MODE, normalizedMode)
             .putExtra(EXTRA_FALLBACK_REASON, fallbackReason);
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                appCtx.startForegroundService(intent);
-            } else {
-                appCtx.startService(intent);
-            }
+            appCtx.startForegroundService(intent);
         } catch (RuntimeException err) {
             Log.w(TAG, "Unable to start companion foreground service; falling back to notification: " + err.getMessage());
             postFallbackNotification(appCtx, callId, phoneNumber, normalizedMode, fallbackReason);
@@ -152,7 +147,7 @@ public final class PhoneLineCompanionService extends Service {
         String fallbackReason
     ) {
         NotificationManager nm = context.getSystemService(NotificationManager.class);
-        if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (nm != null) {
             NotificationChannel channel = new NotificationChannel(
                 CHANNEL_ID,
                 "Overseer Assistant Call",
@@ -234,15 +229,11 @@ public final class PhoneLineCompanionService extends Service {
         String fallbackReason = intent != null ? intent.getStringExtra(EXTRA_FALLBACK_REASON) : null;
         Notification notification = buildNotification(this, callId, phoneNumber, resolvedMode, fallbackReason);
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-                );
-            } else {
-                startForeground(NOTIFICATION_ID, notification);
-            }
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+            );
         } catch (RuntimeException err) {
             Log.w(TAG, "startForeground failed for companion service: " + err.getMessage());
             postFallbackNotification(this, callId, phoneNumber, resolvedMode, fallbackReason);
@@ -254,13 +245,7 @@ public final class PhoneLineCompanionService extends Service {
     @Override
     public void onDestroy() {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE);
-            } else {
-                @SuppressWarnings("deprecation")
-                boolean ignored = true;
-                stopForeground(true);
-            }
+            stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (RuntimeException ignored) {
             // Best-effort cleanup.
         }

@@ -81,8 +81,7 @@ final class AssistantVoice {
     }
 
     private static void startOnMain(Context app, String ticket, Consumer<String> status) {
-        if (android.os.Build.VERSION.SDK_INT < 31 ||
-                !AssistantScreenPlugin.state.claimLaunch(ticket, SystemClock.elapsedRealtime())) {
+        if (!AssistantScreenPlugin.state.claimLaunch(ticket, SystemClock.elapsedRealtime())) {
             status.accept("Invoke Overseer again to start voice.");
             return;
         }
@@ -531,7 +530,7 @@ final class AssistantVoice {
         live = null;
         MAIN.removeCallbacks(deadline);
         clearScreenOffer();
-        locality.destroy();
+        locality.clear();
         if (calendar != null) calendar.stop();
         if (placeFix != null) placeFix.cancel();
         if (peer != null) {

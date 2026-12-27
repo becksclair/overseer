@@ -192,10 +192,11 @@ async function emulatorWith(details: string) {
   const path = join(directories.make(), "pid_1.ini");
   await writeFile(path, details);
   const calls: string[] = [];
-  const state = { console: path, unanswered: 0, refused: "", packages: "" };
+  const state = { console: path, unanswered: 0, refused: "", packages: "", sdk: "36" };
   const exec: Run = async (command) => {
     const call = command.slice(3).join(" ");
     calls.push(call);
+    if (call === "shell getprop ro.build.version.sdk") return state.sdk;
     if (call === state.refused) throw new CommandFailed("adb exited 1: not allowed");
     if (call.startsWith("shell pm list packages")) return state.packages;
     if (state.unanswered-- > 0)
@@ -220,6 +221,13 @@ test("uses only a read-only emulator and notices when another takes its place", 
   throwaway.state.console = "/another/pid_2.ini";
   await expect(emulator.adb(["install", "app.apk"])).rejects.toThrow("different emulator");
   expect(throwaway.calls).not.toContain("install app.apk");
+});
+
+test("skips a pre-Android 16 emulator before changing it", async () => {
+  const older = await emulatorWith(`cmdline="emulator" "-read-only"\nport.serial=5554\n`);
+  older.state.sdk = "35";
+  await expect(older.open()).rejects.toThrow("Android 16");
+  expect(older.calls.at(-1)).toBe("shell getprop ro.build.version.sdk");
 });
 
 test("waits for an emulator that is still starting", async () => {

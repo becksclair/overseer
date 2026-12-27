@@ -106,6 +106,8 @@ def update(device, version, timeout):
         raise RuntimeError(f"Already on {installed}, refusing to downgrade")
     if installed == version:
         return f"Overseer {version} already installed"
+    if int(device.shell("getprop", "ro.build.version.sdk")) < 36:
+        raise RuntimeError("Phones below Android 16 no longer receive Overseer updates")
     require_idle(device)
 
     interactive = (

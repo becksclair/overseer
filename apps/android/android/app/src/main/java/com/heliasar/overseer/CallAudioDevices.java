@@ -1,9 +1,6 @@
 package com.heliasar.overseer;
 
-import android.content.BroadcastReceiver;
 import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -17,18 +14,16 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
 /** Audio focus and communication routes for one call. All operations run on the main looper. */
 final class CallAudioDevices implements SensorEventListener {
-    private final Context context;
     private final AudioManager audio;
     private final SensorManager sensors;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AudioManager.OnAudioFocusChangeListener focusListener;
-    private final CallAudioRouting routing = new CallAudioRouting(Build.VERSION.SDK_INT >= 31);
+    private final CallAudioRouting routing = new CallAudioRouting();
     private final Runnable stateChanged;
     private Map<String, String> routes = Map.of();
     private String selection = "";
@@ -41,13 +36,8 @@ final class CallAudioDevices implements SensorEventListener {
     private boolean ownsFocus;
     private boolean configured;
     private int requestedId = -1;
-    private boolean speakerRequested;
-    private boolean scoRequested;
-    private boolean scoConnected;
-    private BroadcastReceiver scoState;
 
     CallAudioDevices(Context context, AudioManager.OnAudioFocusChangeListener focus, Runnable stateChanged) {
-        this.context = context;
         audio = context.getSystemService(AudioManager.class);
         sensors = context.getSystemService(SensorManager.class);
         focusListener = focus;
@@ -55,41 +45,21 @@ final class CallAudioDevices implements SensorEventListener {
     }
 
     void start() {
-        int focus;
-        if (Build.VERSION.SDK_INT >= 26) {
-            focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                .setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                .setWillPauseWhenDucked(true)
-                .setOnAudioFocusChangeListener(focusListener, main).build();
-            focus = audio.requestAudioFocus(focusRequest);
-        } else {
-            focus = audio.requestAudioFocus(focusListener, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT);
-        }
+        focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener(focusListener, main).build();
+        int focus = audio.requestAudioFocus(focusRequest);
         if (focus != AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
             throw new IllegalStateException("Another app is using call audio");
         ownsFocus = true;
         audio.setMode(AudioManager.MODE_IN_COMMUNICATION);
         configured = true;
         audio.registerAudioDeviceCallback(devices, main);
-        if (Build.VERSION.SDK_INT >= 31) {
-            routeListener = device -> refresh(null);
-            audio.addOnCommunicationDeviceChangedListener(main::post, routeListener);
-        } else {
-            scoState = new BroadcastReceiver() {
-                @Override public void onReceive(Context context, Intent intent) {
-                    if (!configured) return;
-                    int state = intent.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, AudioManager.SCO_AUDIO_STATE_ERROR);
-                    scoConnected = state == AudioManager.SCO_AUDIO_STATE_CONNECTED;
-                    if (scoRequested && !isInitialStickyBroadcast() && state == AudioManager.SCO_AUDIO_STATE_DISCONNECTED) {
-                        routing.legacyScoFailed();
-                    }
-                    refresh(null);
-                }
-            };
-            context.registerReceiver(scoState, new IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED));
-        }
+        routeListener = device -> refresh(null);
+        audio.addOnCommunicationDeviceChangedListener(main::post, routeListener);
         Sensor proximity = sensors == null ? null : sensors.getDefaultSensor(Sensor.TYPE_PROXIMITY);
         if (proximity != null) sensors.registerListener(this, proximity, SensorManager.SENSOR_DELAY_NORMAL, main);
         setFocused(true);
@@ -118,24 +88,19 @@ final class CallAudioDevices implements SensorEventListener {
 
     private void refresh(String choice) {
         if (!configured) return;
-        List<AudioDeviceInfo> ports = Build.VERSION.SDK_INT >= 31
-            ? audio.getAvailableCommunicationDevices() : Arrays.asList(audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS));
+        List<AudioDeviceInfo> ports = audio.getAvailableCommunicationDevices();
         List<CallAudioRouting.Output> available = new ArrayList<>();
         for (AudioDeviceInfo port : ports) {
-            if (Build.VERSION.SDK_INT < 31 && port.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-                && !audio.isBluetoothScoAvailableOffCall()) continue;
             available.add(describe(port));
         }
         routing.update(available);
-        AudioDeviceInfo current = Build.VERSION.SDK_INT >= 31 ? audio.getCommunicationDevice() : null;
+        AudioDeviceInfo current = audio.getCommunicationDevice();
         int currentId = current == null ? -1 : current.getId();
         CallAudioRouting.Output target = routing.target(currentId, choice);
         boolean accepted = true;
         if (routing.focused()) {
             if (target == null) clear();
-            else if (Build.VERSION.SDK_INT < 31) selectLegacy(target.type());
             else if (target.id() != requestedId || (choice != null && target.id() != currentId)) {
-                // On API 31+ 'available' contains every communication port in the same order.
                 AudioDeviceInfo port = ports.get(available.indexOf(target));
                 try { accepted = audio.setCommunicationDevice(port); }
                 catch (IllegalArgumentException disconnected) { accepted = false; }
@@ -146,11 +111,9 @@ final class CallAudioDevices implements SensorEventListener {
         // A Bluetooth request can be accepted before hardware switches. Publish the actual
         // selection and update it again from the communication-device listener.
         String next = "";
-        if (Build.VERSION.SDK_INT >= 31 && routing.focused()) {
+        if (routing.focused()) {
             AudioDeviceInfo active = audio.getCommunicationDevice();
             if (active != null) next = routing.key(describe(active));
-        } else if (Build.VERSION.SDK_INT < 31) {
-            next = routing.legacySelection(audio.isSpeakerphoneOn(), scoConnected);
         }
         if (!routing.routes().containsKey(next)) next = "";
         if (!routes.equals(routing.routes()) || !selection.equals(next)) {
@@ -166,30 +129,9 @@ final class CallAudioDevices implements SensorEventListener {
         return new CallAudioRouting.Output(port.getId(), port.getType(), Build.MODEL.equals(name) ? "" : name);
     }
 
-    private void selectLegacy(int type) {
-        boolean sco = type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO;
-        boolean speaker = type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE;
-        if (sco != scoRequested) {
-            if (sco) audio.startBluetoothSco();
-            else audio.stopBluetoothSco();
-            scoRequested = sco;
-        }
-        if (speaker != audio.isSpeakerphoneOn()) {
-            audio.setSpeakerphoneOn(speaker);
-            speakerRequested = speaker;
-        }
-    }
-
     private void clear() {
-        if (Build.VERSION.SDK_INT >= 31) {
-            if (requestedId != -1) audio.clearCommunicationDevice();
-            requestedId = -1;
-        } else {
-            if (scoRequested) audio.stopBluetoothSco();
-            if (speakerRequested) audio.setSpeakerphoneOn(false);
-            scoRequested = false;
-            speakerRequested = false;
-        }
+        if (requestedId != -1) audio.clearCommunicationDevice();
+        requestedId = -1;
     }
 
     void close() {
@@ -199,14 +141,12 @@ final class CallAudioDevices implements SensorEventListener {
             clear();
             if (sensors != null) sensors.unregisterListener(this);
             audio.unregisterAudioDeviceCallback(devices);
-            if (scoState != null) context.unregisterReceiver(scoState);
-            if (Build.VERSION.SDK_INT >= 31 && routeListener != null)
+            if (routeListener != null)
                 audio.removeOnCommunicationDeviceChangedListener(routeListener);
             audio.setMode(AudioManager.MODE_NORMAL);
         }
         if (ownsFocus) {
-            if (Build.VERSION.SDK_INT >= 26) audio.abandonAudioFocusRequest(focusRequest);
-            else audio.abandonAudioFocus(focusListener);
+            audio.abandonAudioFocusRequest(focusRequest);
             ownsFocus = false;
         }
     }

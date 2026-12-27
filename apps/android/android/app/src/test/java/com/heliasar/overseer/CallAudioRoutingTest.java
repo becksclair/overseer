@@ -12,7 +12,7 @@ public class CallAudioRoutingTest {
     private final Output ear = new Output(2, TYPE_BUILTIN_EARPIECE, "Pixel");
     private final Output buds = new Output(3, TYPE_BLUETOOTH_SCO, "Pixel Buds");
     private final Output usb = new Output(4, TYPE_USB_HEADSET, "USB-C headset");
-    private final CallAudioRouting routing = new CallAudioRouting(true);
+    private final CallAudioRouting routing = new CallAudioRouting();
 
     @Test public void phoneIsOneChoiceAndFollowsProximityOnlyDuringCallFocus() {
         routing.update(List.of(ear, speaker));
@@ -64,36 +64,5 @@ public class CallAudioRoutingTest {
         routing.update(List.of(ear, speaker, buds, usb));
         routing.proximity(5, 5);
         assertEquals(speaker, routing.target(usb.id(), null));
-    }
-
-    @Test public void legacyOffersOnlyRoutableClassesAndKeepsPhoneOffWiredHeadphones() {
-        CallAudioRouting legacy = new CallAudioRouting(false);
-        Output mediaOnly = new Output(5, TYPE_BLUETOOTH_A2DP, "Living room");
-        legacy.update(List.of(ear, speaker, usb, buds, mediaOnly));
-        assertEquals(Map.of("phone", "Speaker", "bluetooth", "Pixel Buds", "wired", "USB-C headset"), legacy.routes());
-        legacy.setFocused(true);
-        legacy.proximity(0, 5);
-        assertEquals(usb, legacy.target(-1, null));
-        assertEquals(buds, legacy.target(-1, "bluetooth"));
-        assertEquals(speaker, legacy.target(-1, "phone"));
-        legacy.update(List.of(ear, speaker, buds, new Output(6, TYPE_BLUETOOTH_SCO, "Second headset")));
-        assertEquals(Map.of("phone", "Speaker", "bluetooth", "Bluetooth headset"), legacy.routes());
-        assertEquals(ear, legacy.target(-1, "phone"));
-    }
-
-    @Test public void legacyBluetoothPublishesConfirmedConnectionsAndAllowsRetryAfterFailure() {
-        CallAudioRouting legacy = new CallAudioRouting(false);
-        legacy.update(List.of(ear, speaker, buds));
-        legacy.setFocused(true);
-        assertEquals(buds, legacy.target(-1, null));
-        assertEquals("phone", legacy.legacySelection(false, false));
-        assertEquals("bluetooth", legacy.legacySelection(false, true));
-        legacy.legacyScoFailed();
-        assertEquals(speaker, legacy.target(-1, null));
-        assertEquals(buds, legacy.target(-1, "bluetooth"));
-        legacy.prefer("bluetooth");
-        assertEquals(buds, legacy.target(-1, null));
-        legacy.setFocused(false);
-        assertEquals("", legacy.legacySelection(false, true));
     }
 }

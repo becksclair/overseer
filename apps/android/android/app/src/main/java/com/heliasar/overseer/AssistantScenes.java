@@ -234,8 +234,7 @@ final class AssistantScenes {
 
     private void prepare() {
         prepared = true;
-        if (android.os.Build.VERSION.SDK_INT < 31 ||
-                app.getPackageManager().checkSignatures(app.getPackageName(), HOST) != PackageManager.SIGNATURE_MATCH)
+        if (app.getPackageManager().checkSignatures(app.getPackageName(), HOST) != PackageManager.SIGNATURE_MATCH)
             return;
         attaching = true;
         ResultReceiver reply = new ResultReceiver(MAIN) {
@@ -331,7 +330,7 @@ final class AssistantScenes {
         command("leave");
         delivery = null;
         panel.interactive(!selecting);
-        if (needsPermission && android.os.Build.VERSION.SDK_INT >= 31) {
+        if (needsPermission) {
             panel.label.setText("Enable floating view");
             panel.label.setOnClickListener(v -> {
                 if (closing || session == null || !active()) return;
