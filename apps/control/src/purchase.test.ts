@@ -281,7 +281,7 @@ describe("a helper with full access at the last page of a shop", () => {
     expect(card.args).toMatchObject({ plugin: "Overseer", mcpTool: PURCHASE_CARD_TOOL });
     for (const part of ["Paper & Twine", "2 × Blue notebook, A5", "EUR 23.40", "the saved card"])
       expect(card.args.summary).toContain(part);
-    expect(card.reason).toContain("An order is about to be placed: EUR 23.40 at Paper & Twine.");
+    expect(card.reason).toContain("An order is ready: EUR 23.40 at Paper & Twine.");
     expect(shop.orders).toBe(0);
 
     pocket.elsewhere(pocket.approval(await pocket.sees(card.approvalId)));

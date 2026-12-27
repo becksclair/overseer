@@ -8,6 +8,13 @@ import {
   type DaemonApprovalCommand,
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
+import {
+  cardLanguage,
+  declinedBefore,
+  ownerSilent,
+  readOutside,
+  together,
+} from "./card-reasons.ts";
 import type { Ledger, TaskDispatch } from "./ledger.ts";
 
 export const codingApprovalPrefix = "daemon:coding:";
@@ -80,6 +87,8 @@ type Pending = {
   scopeKey: string;
   threadGeneration: number;
   card: CodingApproval;
+  /** The exact reason, which the owner's own words for it on the card leave out. */
+  exact: string;
   current(): boolean;
   finish(answer: "approved" | "declined" | "unanswered"): void;
 };
@@ -105,6 +114,11 @@ export class CodingApprovals {
     const pending = this.#pending.get(scope.sessionId);
     if (pending && pending.scopeKey === daemonToolScopeKey(scope) && pending.current())
       return pending.card;
+  }
+
+  /** Why a card waits, in the exact words that Kate gets. */
+  exactReason({ approvalId }: Pick<CodingApproval, "approvalId">): string | undefined {
+    return [...this.#pending.values()].find(({ card }) => card.approvalId === approvalId)?.exact;
   }
 
   async #aligned(
@@ -175,6 +189,11 @@ export class CodingApprovals {
       if (turn) await turn(scope, signal);
       if (!valid() || !canShow() || this.#pending.has(session)) return;
 
+      const says = together([
+        ...(sources.length > 0 ? [readOutside] : []),
+        ...(wasDeclined ? [declinedBefore] : []),
+        ...(isOwnerSilent ? [ownerSilent] : []),
+      ]);
       const card: CodingApproval = {
         ...action,
         state: "pending",
@@ -182,15 +201,7 @@ export class CodingApprovals {
         approvalId: codingApprovalPrefix + crypto.randomUUID(),
         expiresAt: Date.now() + cardLifetime(scope, APPROVAL_LIFETIME_MS),
         target: { projectId, instanceId, model, reasoningEffort },
-        reason: [
-          sources.length > 0 &&
-            "Kate saw outside content. Confirm this exact action before it goes to T3.",
-          wasDeclined && "You declined exactly this before, in the same request.",
-          isOwnerSilent &&
-            "This comes from a check after the last reply. You have not said anything since.",
-        ]
-          .filter(Boolean)
-          .join(" "),
+        reason: says[cardLanguage(this.ledger, session)],
       };
       return new Promise((resolve) => {
         const currentCard = () => valid() && Date.now() < card.expiresAt && canShow();
@@ -209,6 +220,7 @@ export class CodingApprovals {
           scopeKey: daemonToolScopeKey(scope),
           threadGeneration: scope.threadGeneration,
           card,
+          exact: says.exact,
           current: currentCard,
           finish,
         });

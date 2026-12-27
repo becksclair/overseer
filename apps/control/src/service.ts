@@ -395,6 +395,7 @@ import {
   createCardAnswers,
   type RetiredCardKind,
 } from "./card-answers.ts";
+import { DOUBTS } from "./card-reasons.ts";
 import { createConversationFeed } from "./conversation-feed.ts";
 import { answeredCard, type CardListener, OwnerCards, withoutRepeats } from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
@@ -8360,17 +8361,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 !ledger.conversation.isWithheld(from) &&
                 !isKeptOutTask(ledger.database, from, taskId),
             );
-          const changed = "You have added something since.";
+          const changed = DOUBTS.hasAdded;
           for (let attempt = 0; attempt < 2; attempt++) {
             // The judge's timeout starts only once the owner has finished speaking. A normal
             // spoken turn can last longer than the entire check.
             while (speechPending()) {
               signal.throwIfAborted();
-              if (!cardsLive()) return "That request is over.";
+              if (!cardsLive()) return DOUBTS.requestOver;
               await Bun.sleep(50);
             }
             const words = wordsToJudge(after);
-            if (!words) return "Nobody could check that you asked for it.";
+            if (!words) return DOUBTS.nobodyCompared;
             let earlier: EarlierSaid[] | undefined;
             const sentBefore = readSent();
             // Words that waited their turn can have been in the check of an earlier message already.
@@ -8409,7 +8410,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               namesInFull &&
               !ownWords.some((text) => ownerGaveFullName(proposed.to, text))
             )
-              return "I couldn't confirm the full name from your request.";
+              return DOUBTS.fullName;
             const question = isAction
               ? {
                   instruction: words.instruction,
@@ -8439,13 +8440,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             // Nothing speaks against a first message, so only a "no" to it holds it back.
             if (verdict === "aligned" || (mayGoUnanswered && !verdict)) return stillCurrent;
             if (hasAdded || attempt) return changed;
-            if (isFirst || !isStated || after !== undefined)
-              return "I couldn't confirm this message from your own words.";
-            if (namesInFull) return "I couldn't confirm the full name from your request.";
-            if (before.length) return "I couldn't confirm that you want to send them this as well.";
-            if (isAction && proposed.needsCheck)
-              return "I couldn't confirm what was looked up for it from your own words.";
-            return "Kate had read something before that is not from you.";
+            if (isFirst || !isStated || after !== undefined) return DOUBTS.ownWords;
+            if (namesInFull) return DOUBTS.fullName;
+            if (before.length) return DOUBTS.thisToo;
+            if (isAction && proposed.needsCheck) return DOUBTS.lookedUp;
+            return DOUBTS.readOthers;
           }
           return changed;
         };
@@ -8453,14 +8452,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       const approve = ephemeralReplay
         ? undefined
-        : bindApprovals(
-            isOwnerAlone
-              ? {
-                  ownerAsks,
-                  spanish: personaLanguage(ledger.personaSnapshot(sessionId)) === "es-ES",
-                }
-              : {},
-          );
+        : bindApprovals(isOwnerAlone ? { ownerAsks } : {});
       const authorizePluginCall =
         ownerVisuals && approve
           ? authorizeSceneTools(
@@ -9353,7 +9345,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         items.push({
           approvalId: coding.approvalId,
           title: `Approve ${coding.tool}`,
-          waitingReason: coding.reason,
+          waitingReason: codingApprovals.exactReason(coding),
           taskId: coding.taskId,
           updatedAt: new Date(coding.expiresAt).toISOString(),
           metadata: { kind: "coding", expiresAt: new Date(coding.expiresAt).toISOString() },
@@ -9366,7 +9358,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             approvalId: plugin.approvalId,
             title:
               ownCardTitle(plugin.args) ?? `Approve ${plugin.args.plugin}/${plugin.args.mcpTool}`,
-            waitingReason: plugin.reason,
+            waitingReason: pluginApprovals.exactReason(plugin),
             taskId: plugin.taskId,
             updatedAt: new Date(plugin.expiresAt).toISOString(),
             metadata: {

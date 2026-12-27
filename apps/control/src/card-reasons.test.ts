@@ -1,0 +1,257 @@
+/** What a card and its note say to the owner, beside the exact reason that everybody else gets. */
+import { expect, test } from "bun:test";
+import type { OutgoingChat, OutgoingEmail } from "@overseer/protocol";
+import {
+  approvedRepeat,
+  askedBut,
+  boughtBefore,
+  CODING_WAITS,
+  declinedBefore,
+  doneBefore,
+  DOUBTS,
+  earlierMessage,
+  mayBeBought,
+  mayPayAgain,
+  messageWaits,
+  missingDetail,
+  namesakes,
+  notOnePerson,
+  orderWaits,
+  otherDetail,
+  otherServer,
+  ownerSilent,
+  ownTitle,
+  ownToolWaits,
+  pluginWaits,
+  reachedElsewhere,
+  readOutside,
+  type Reason,
+  remembersRecipient,
+  reminderWaits,
+  renamed,
+  reviewMessage,
+  RISKS,
+  statedRepeat,
+  unknownRecipient,
+} from "./card-reasons.ts";
+
+const NOTEBOOKS = { items: "2 × Blue notebook", price: "EUR 23.40 at Paper & Twine" };
+const PENS = { items: "1 × Pen", price: "EUR 4.00 at Pens & Co" };
+
+const chat = (recipient: OutgoingChat["recipient"]): OutgoingChat => ({
+  kind: "chat",
+  service: "WhatsApp",
+  recipient,
+  text: "Noon works.",
+  attachments: [],
+  hiddenCharacters: false,
+});
+const mail = (more: Partial<OutgoingEmail> = {}): OutgoingEmail => ({
+  from: [{ email: "robin@example.com" }],
+  replyTo: [],
+  to: [{ email: "ilse@example.com" }],
+  cc: [],
+  bcc: [],
+  subject: "Noon",
+  text: "Noon works.",
+  attachments: [],
+  hiddenCharacters: false,
+  mayAlreadyBeSent: false,
+  ...more,
+});
+
+const plugin = {
+  plugin: "calendar",
+  tool: "add_event",
+  tier: "ask",
+  destructive: false,
+  reachesOut: false,
+  doubt: undefined,
+} as const;
+
+const NOT_ONE = "It does not go to one person alone with an address that can be checked.";
+
+/** Each reason, with the exact words that the worker, the log and Kate have had for it. */
+const REASONS: [Reason, string][] = [
+  [reviewMessage, "Review this message before sending."],
+  [
+    orderWaits("EUR 23.40 at Paper & Twine"),
+    "An order is about to be placed: EUR 23.40 at Paper & Twine. If you approve, the last button is clicked once. If you do not, nothing is bought.",
+  ],
+  [ownToolWaits(false), "This needs your approval."],
+  [ownToolWaits(true), "This needs your approval. It can change or remove something for good."],
+  [pluginWaits(plugin), 'Plugin "calendar" wants to run "add_event" (permission tier: ask).'],
+  [
+    pluginWaits({ ...plugin, tier: "allow_low_risk", reachesOut: true }),
+    'Plugin "calendar" wants to run "add_event" (permission tier: allow_low_risk).',
+  ],
+  [
+    pluginWaits({ ...plugin, tier: "full_access" }),
+    'Plugin "calendar" wants to run "add_event" (permission tier: full_access).',
+  ],
+  [
+    pluginWaits({ ...plugin, destructive: true }),
+    'Plugin "calendar" wants to run destructive action "add_event" (permission tier: ask).',
+  ],
+  [askedBut(RISKS.pays), "You asked for this, but it needs your look: It can cost money."],
+  [declinedBefore, "You declined exactly this before, in the same request."],
+  [doneBefore, "The same request already did exactly this once."],
+  [
+    boughtBefore([NOTEBOOKS.price, PENS.price]),
+    "You already approved EUR 23.40 at Paper & Twine and EUR 4.00 at Pens & Co in the same request. If that went through, this is another order.",
+  ],
+  [ownerSilent, "This comes from a check after the last reply. You have not said anything since."],
+  [remembersRecipient("Mum"), 'Sending saves this address for "Mum".'],
+  [statedRepeat(true, true), "This message has already been sent to this person."],
+  [statedRepeat(true, false), "This message may already have been sent to this person."],
+  [statedRepeat(false, true), "The same has been done before."],
+  [statedRepeat(false, false), "The same may have been done before."],
+  [approvedRepeat(true), "You approved the same before, and it has been done."],
+  [approvedRepeat(false), "You approved the same before, and it may have worked."],
+  [earlierMessage("Mum"), 'An earlier message to "Mum" may have gone out.'],
+  [earlierMessage(undefined), "An earlier message to one of these recipients may have gone out."],
+  [
+    mayPayAgain,
+    "You approved a purchase in the same request, and nobody can tell whether this would pay again.",
+  ],
+  [
+    mayBeBought([NOTEBOOKS], undefined),
+    "An earlier purchase in this request may have gone through, and its outcome is not known: 2 × Blue notebook for EUR 23.40 at Paper & Twine. This step could pay for it again.",
+  ],
+  [
+    mayBeBought([NOTEBOOKS, PENS], "browser"),
+    'Earlier purchases in this request may have gone through, and their outcome is not known: 2 × Blue notebook for EUR 23.40 at Paper & Twine; 1 × Pen for EUR 4.00 at Pens & Co. This step could pay for one of them again. If you approve, the same job goes on with "browser" for the rest of this request without asking at each step.',
+  ],
+  [RISKS.destroys, "It can take something away for good."],
+  [RISKS.pays, "It can cost money."],
+  [RISKS.reachesOthers, "It can reach other people."],
+  [DOUBTS.pluginDestroys, "The plugin says that it can take something away for good."],
+  [DOUBTS.hasAdded, "You have added something since."],
+  [DOUBTS.isPrivate, "This draft may contain private material."],
+  [DOUBTS.nobodyCompared, "Nobody could check that you asked for it."],
+  [DOUBTS.anotherWent, "Another message went to them meanwhile."],
+  [DOUBTS.requestOver, "That request is over."],
+  [DOUBTS.doAgain, "Check whether you want this done again."],
+  [DOUBTS.sendAgain, "Check whether you want to send this again."],
+  [DOUBTS.saidNo, "You said no to this before, in the same request."],
+  [DOUBTS.triedOnce, "What you asked for was done or tried once already in this request."],
+  [DOUBTS.unusualRecipient, "The recipient's address cannot be checked."],
+  [DOUBTS.otherWords, "The text is not word for word what you said."],
+  [DOUBTS.unclearWhich, "It is not clear which of the things that you asked for this is."],
+  [DOUBTS.hasFile, "It has a file attached."],
+  [DOUBTS.hasHidden, "It has characters in it that cannot be seen."],
+  [DOUBTS.answersOne, "It answers one particular message."],
+  [DOUBTS.otherSubject, "The subject is not one that you agreed."],
+  [DOUBTS.otherPlainText, "Its plain version says something else."],
+  [DOUBTS.mayBeSent, "It may have been sent already."],
+  [DOUBTS.otherAddress, "This is a different address from the one you gave."],
+  [DOUBTS.fullName, "I couldn't confirm the full name from your request."],
+  [DOUBTS.ownWords, "I couldn't confirm this message from your own words."],
+  [DOUBTS.thisToo, "I couldn't confirm that you want to send them this as well."],
+  [DOUBTS.lookedUp, "I couldn't confirm what was looked up for it from your own words."],
+  [DOUBTS.readOthers, "Kate had read something before that is not from you."],
+  [
+    DOUBTS.unrecorded,
+    "Overseer needs a record of this before it is done, and could not write one just now.",
+  ],
+  [DOUBTS.conversationGone, "That conversation is gone."],
+  [DOUBTS.sentOrRefused, "This request has already sent it, tried to, or had your no."],
+  [DOUBTS.triedToWrite, "This request already tried to send them a message."],
+  [DOUBTS.earlierUnclear, "It is not certain that an earlier message to them came through."],
+  [notOnePerson(chat({ kind: "group", name: "Choir" })), NOT_ONE],
+  [notOnePerson(chat({ kind: "self" })), NOT_ONE],
+  [notOnePerson(chat({ kind: "person", name: "Ilse" })), NOT_ONE],
+  [notOnePerson(mail({ cc: [{ email: "oskar@example.com" }] })), NOT_ONE],
+  [notOnePerson(mail({ to: [], bcc: [{ email: "oskar@example.com" }] })), NOT_ONE],
+  [notOnePerson(mail({ replyTo: [{ email: "oskar@example.com" }] })), NOT_ONE],
+  [namesakes("Mum"), 'More than one person matches "Mum".'],
+  [
+    reachedElsewhere("Mum", ["+49 30 5550101", "+49 30 5550102"]),
+    'Until now, "Mum" was +49 30 5550101 or +49 30 5550102.',
+  ],
+  [renamed("Mum"), 'The name of "Mum" has changed there.'],
+  [unknownRecipient("Mum"), 'Nothing shows that this is "Mum".'],
+  [otherServer("team"), 'It was not said that "team" should do it.'],
+  [otherDetail("guests"), '"guests" is not what you asked for.'],
+  [missingDetail("guests"), '"guests" is missing.'],
+  [readOutside, "Kate saw outside content. Confirm this exact action before it goes to T3."],
+];
+
+test("the exact reasons are the ones that the worker, the log and Kate had before", () => {
+  for (const [{ exact }, before] of REASONS) expect(exact).toBe(before);
+  // A doubt that is new here needs its line above.
+  const covered = new Set(REASONS.map(([one]) => one));
+  for (const one of Object.values({ ...DOUBTS, ...RISKS })) expect(covered).toContain(one);
+});
+
+test("no text for the owner has a term that only the makers of Overseer know", () => {
+  const internal = {
+    en: /\b(address|checked|dispatch|operator|plugin|tier|worker|server|draft|destructive|MCP|T3)\b/iu,
+    "es-ES":
+      /\b(dirección|dirigid\w*|operador|plugin|nivel|servidor|borrador|destructiv\w*|MCP|T3)\b/iu,
+  };
+  const notes = [
+    ...Object.values(CODING_WAITS),
+    messageWaits("Ilse"),
+    messageWaits(""),
+    reminderWaits("Call Ilse"),
+  ];
+  for (const one of [...REASONS.map(([says]) => says), ...notes])
+    for (const language of ["en", "es-ES"] as const) {
+      expect(one[language]).not.toMatch(internal[language]);
+      expect(one.en).not.toBe(one["es-ES"]);
+    }
+});
+
+test("each doubt fits a phone, and is whole sentences", () => {
+  for (const { en, "es-ES": es } of Object.values({ ...DOUBTS, ...RISKS }))
+    for (const text of [en, es]) {
+      expect(text.length).toBeLessThanOrEqual(130);
+      expect(text).toMatch(/^\p{Lu}.*\.$/u);
+    }
+});
+
+const whoGets = (message: OutgoingChat | OutgoingEmail) => notOnePerson(message).en;
+
+test("who gets a message is said as it is", () => {
+  expect(whoGets(chat({ kind: "group", name: "Choir" }))).toContain("goes to a group");
+  expect(whoGets(chat({ kind: "self" }))).toContain("your own chat");
+  expect(whoGets(chat({ kind: "person", name: "Ilse" }))).toContain("no number");
+  expect(whoGets(mail({ cc: [{ email: "oskar@example.com" }] }))).toContain("more than one person");
+  expect(whoGets(mail({ to: [], bcc: [{ email: "oskar@example.com" }] }))).toContain(
+    "main recipient",
+  );
+  expect(whoGets(mail({ replyTo: [{ email: "oskar@example.com" }] }))).toContain("someone else");
+});
+
+const saysOf = (more: Partial<Parameters<typeof pluginWaits>[0]>) =>
+  pluginWaits({ ...plugin, ...more }).en;
+
+test("a plugin's call says why it asks, and says a danger once", () => {
+  const ready = 'Kate is ready to use "add_event" in "calendar".';
+  expect(saysOf({})).toBe(`${ready} You chose to be asked before each change in "calendar".`);
+  expect(saysOf({ tier: "allow_low_risk", reachesOut: true })).toContain("may reach beyond");
+  // A follow-up of Overseer's own is limited further, whatever the call can do.
+  expect(saysOf({ tier: "allow_low_risk" })).toBe(`${ready} It needs your OK this time.`);
+  expect(saysOf({ destructive: true })).toContain("may change or delete something for good");
+  expect(saysOf({ destructive: true, doubt: DOUBTS.hasAdded })).toContain("for good");
+  for (const doubt of [RISKS.destroys, DOUBTS.pluginDestroys])
+    expect(saysOf({ destructive: true, doubt })).toBe(ready);
+});
+
+test("the note names each of Overseer's own cards in the owner's language", () => {
+  for (const mcpTool of [
+    "ask_to_buy",
+    "place_outbound_phone_errand",
+    "js",
+    "delete_reminder",
+    "update_standing_instruction",
+    "delete_standing_instruction",
+    "something_new",
+  ]) {
+    const args = { plugin: "Overseer", mcpTool };
+    expect(ownTitle(args, "en")).toEndWith("?");
+    expect(ownTitle(args, "es-ES")).toStartWith("¿");
+  }
+  expect(ownTitle({ plugin: "calendar", mcpTool: "js" }, "es-ES")).toBeUndefined();
+});

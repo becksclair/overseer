@@ -62,7 +62,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
         if (!card) return;
         cards += 1;
         const decision = answer;
-        ({ reason } = card);
+        reason = approvals.exactReason(card) ?? "";
         approve = (given) =>
           approvals.respond(
             {

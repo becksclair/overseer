@@ -502,7 +502,7 @@ describe("a second click while the request still runs, before any look", () => {
     at.desk.approve(first);
     const next = await at.desk.card(first);
     expect(next.reason).toContain("2 × Blue notebook, A5 for EUR 23.40 at Paper & Twine");
-    expect(next.reason).toContain("its outcome is not known");
+    expect(next.reason).toContain("Nobody knows for sure");
     at.desk.approve(next, "deny");
     await said;
     expect(second).toContain("did not run");
@@ -578,8 +578,8 @@ describe("a second click while the request still runs, before any look", () => {
     await at.order([spawn("Buy"), spawn("Look", { wait: false }), "answers"]);
     mayStart.resolve();
     const second = await at.desk.card(await first);
-    expect(second.reason).toContain("This step could pay for it again.");
-    expect(second.reason).not.toContain("without asking at each step");
+    expect(second.reason).toContain("this step could pay for it again.");
+    expect(second.reason).not.toContain("without asking you at each step");
     at.desk.approve(second);
     at.desk.approve(await at.desk.card(second), "deny");
     await until(() => did.length === 2);

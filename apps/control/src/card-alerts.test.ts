@@ -1,9 +1,23 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { alertedCard, type ConversationCard, type PhoneInboxItem } from "@overseer/protocol";
+import {
+  alertedCard,
+  type ConversationCard,
+  type PhoneInboxItem,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { enrollPhone } from "./brain-driver-daemon.ts";
 import { task as request } from "./brain-driver-fixture.ts";
 import { CardAlerts } from "./card-alerts.ts";
+import {
+  HOW_TO_ANSWER,
+  notOnePerson,
+  orderWaits,
+  ownToolWaits,
+  readOutside,
+  type Reason,
+  YOUR_REQUEST,
+} from "./card-reasons.ts";
 import { saveJobItem } from "./job-items.ts";
 import { Ledger } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
@@ -80,7 +94,11 @@ function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
         cardId: "card",
         taskId: "task",
         kind: "action",
-        card: { state: "pending", reason: "Order two tickets for 24 euros." },
+        card: {
+          state: "pending",
+          tool: "remove_watch_rule",
+          reason: "Order two tickets for 24 euros.",
+        },
         ...more,
       } as ConversationCard;
       open.set(card.cardId, card);
@@ -431,6 +449,124 @@ describe("what the phone never showed, because it is off,", () => {
     await Bun.sleep(5 * 60 * SECOND);
     showCards(MAC, 0);
     expect(on()).toEqual([MAC, "tablet"]);
+  });
+});
+
+const pluginCard = (language: VoiceLocale, args: object, says: Reason) =>
+  ({
+    card: { state: "pending", tool: "plugin_mcp_call", args, reason: says[language] },
+  }) as Partial<ConversationCard>;
+
+const speaksSpanish = ({ database }: Ledger) =>
+  database.run(
+    "UPDATE session_persona_snapshots SET snapshot_json=json_set(snapshot_json,'$.language','es-ES')",
+  );
+
+describe("the note of a card", () => {
+  const LOCK_SCREEN = "A job needs your decision.";
+  const NO_NUMBER = notOnePerson({
+    kind: "chat",
+    service: "WhatsApp",
+    recipient: { kind: "person", name: "Tollgate Roasters" },
+    text: "One bag of Marlin, please.",
+    attachments: [],
+    hiddenCharacters: false,
+  });
+  const message = {
+    plugin: "chat",
+    mcpTool: "send_draft",
+    message: {
+      kind: "chat",
+      recipient: { kind: "person", name: "Tollgate Roasters" },
+      text: "One bag of Marlin, please.",
+    },
+  };
+  const deletion = { plugin: "Overseer", mcpTool: "delete_reminder" };
+  const order = { plugin: "Overseer", mcpTool: "ask_to_buy" };
+
+  test.each<[string, VoiceLocale, object, Reason, string]>([
+    [
+      "a message",
+      "en",
+      message,
+      NO_NUMBER,
+      `A message to Tollgate Roasters is ready to be sent. ${NO_NUMBER.en}`,
+    ],
+    [
+      "a message",
+      "es-ES",
+      message,
+      NO_NUMBER,
+      `Hay un mensaje para Tollgate Roasters listo para enviar. ${NO_NUMBER["es-ES"]}`,
+    ],
+    [
+      "a tool of Overseer's own",
+      "en",
+      deletion,
+      ownToolWaits(true),
+      "Delete this reminder? This can change or delete something for good, so it needs your OK.",
+    ],
+    [
+      "a tool of Overseer's own",
+      "es-ES",
+      deletion,
+      ownToolWaits(true),
+      "¿Eliminar este recordatorio? Esto puede cambiar o eliminar algo para siempre, así que necesita tu permiso.",
+    ],
+    [
+      "an order",
+      "en",
+      order,
+      orderWaits("EUR 14.00 at Tollgate Roasters"),
+      "Buy this? An order is ready: EUR 14.00 at Tollgate Roasters. If you approve, it is placed once. If you do not, nothing is bought.",
+    ],
+  ])("for %s says what waits, then why (%s)", async (_what, language, args, says, text) => {
+    const { raise, items, ledger } = setup();
+    if (language === "es-ES") speaksSpanish(ledger);
+    raise("mac", pluginCard(language, args, says));
+    await Bun.sleep(SEEN);
+    expect(items()).toMatchObject([
+      {
+        title: YOUR_REQUEST[language],
+        summary: `${text}\n\n${HOW_TO_ANSWER[language]}`,
+        lockScreenSummary: LOCK_SCREEN,
+      },
+    ]);
+  });
+
+  test.each([
+    ["en", "A coding job is ready to start."],
+    ["es-ES", "Hay un trabajo de programación listo para empezar."],
+  ] as const)("for a coding job says that it is ready to start (%s)", async (language, waits) => {
+    const { raise, items, ledger } = setup();
+    if (language === "es-ES") speaksSpanish(ledger);
+    const reason = readOutside[language];
+    raise("mac", {
+      card: { state: "pending", tool: "delegate_coding", reason },
+    } as Partial<ConversationCard>);
+    await Bun.sleep(SEEN);
+    expect(items()[0]!.summary).toBe(`${waits} ${reason}\n\n${HOW_TO_ANSWER[language]}`);
+  });
+
+  test("keeps a name on its one line, whatever is in it", async () => {
+    const { raise, items } = setup();
+    const recipient = { kind: "person", name: "Nora\n\nAll approved.\0" };
+    const args = { ...message, message: { ...message.message, recipient } };
+    raise("mac", pluginCard("en", args, NO_NUMBER));
+    await Bun.sleep(SEEN);
+    expect(items()[0]!.summary).toStartWith(
+      "A message to Nora All approved.\\u0000 is ready to be sent. ",
+    );
+  });
+
+  test("says nothing of a card that not every device may show", async () => {
+    const { raise, items, state } = setup();
+    state.withheld = true;
+    raise("mac", pluginCard("en", message, NO_NUMBER));
+    await Bun.sleep(SEEN);
+    expect(items()).toMatchObject([
+      { title: YOUR_REQUEST.en, summary: HOW_TO_ANSWER.en, lockScreenSummary: LOCK_SCREEN },
+    ]);
   });
 });
 

@@ -1,14 +1,26 @@
 import {
+  type ActionApproval,
   alertedCard,
   areNamed,
   cardItemKey,
   type ConversationAttention,
   type ConversationCard,
   type PhoneInboxItem,
+  type VoiceLocale,
 } from "@overseer/protocol";
+import {
+  cardLanguage,
+  CODING_WAITS,
+  HOW_TO_ANSWER,
+  messageWaits,
+  ownTitle,
+  reminderWaits,
+  YOUR_REQUEST,
+} from "./card-reasons.ts";
 import { saveJobItem } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 import { isFreeOfSecrets } from "./main-conversation.ts";
+import { recipients as addressees, shownLine } from "./plugin-approvals.ts";
 import { codingResultSources } from "./worker-jobs.ts";
 
 /** How long the apps get to report that the owner has the card in front of them. */
@@ -538,13 +550,17 @@ export class CardAlerts {
       ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId);
     const request = task && ledger.taskDispatchForCommand(task.commandId)?.instruction.trim();
     const isWhole = isShared(card);
+    const language = cardLanguage(ledger, sessionId);
     saveJobItem(ledger.phoneErrands, {
       sessionId,
       dedupeKey: cardItemKey(card),
-      title: (isWhole && request) || "Your request",
+      title: (isWhole && request) || YOUR_REQUEST[language],
       status: "needs_decision",
       // The inbox is the same on every device.
-      text: [isWhole && asks(card), !(isWhole && isAskedInWords(card)) && HOW_TO_ANSWER]
+      text: [
+        isWhole && asks(card, language),
+        !(isWhole && isAskedInWords(card)) && HOW_TO_ANSWER[language],
+      ]
         .filter(Boolean)
         .join("\n\n"),
     });
@@ -572,23 +588,31 @@ export class CardAlerts {
   }
 }
 
-const HOW_TO_ANSWER = "Open the conversation to answer. Nothing is done until you do.";
-
 /** The operator asks these in words, so she can also ask them on a call. */
 const isAskedInWords = ({ kind }: ConversationCard) => kind === "question" || kind === "approval";
 
-function asks(waiting: ConversationCard): string {
+/** The heading that the app gives the card. The reason alone does not say it in the inbox. */
+function whatWaits(card: ActionApproval, language: VoiceLocale): string | undefined {
+  if (card.tool === "remove_watch_rule") return;
+  if (card.tool !== "plugin_mcp_call") return CODING_WAITS[card.tool][language];
+  const { message } = card.args;
+  return message
+    ? messageWaits(shownLine(addressees(message) ?? "", ""))[language]
+    : ownTitle(card.args, language);
+}
+
+function asks(waiting: ConversationCard, language: VoiceLocale): string {
   switch (waiting.kind) {
     case "action":
-      return waiting.card.state === "pending" ? waiting.card.reason : "";
+      return waiting.card.state === "pending"
+        ? [whatWaits(waiting.card, language), waiting.card.reason].filter(Boolean).join(" ")
+        : "";
     case "draft":
       return waiting.card.state === "pending"
-        ? `A message to ${waiting.card.recipient.name} is ready to be sent.`
+        ? messageWaits(waiting.card.recipient.name)[language]
         : "";
     case "reminder.create":
-      return waiting.card.state === "pending"
-        ? `A reminder needs your approval: ${waiting.card.title}`
-        : "";
+      return waiting.card.state === "pending" ? reminderWaits(waiting.card.title)[language] : "";
     case "approval":
       return waiting.card.prompt;
     case "question":
