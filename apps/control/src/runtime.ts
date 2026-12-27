@@ -5249,9 +5249,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           : { ...outcome, request: task.instruction, leftToHer }),
         ...(!isHere && { askedOn: { ...askedOn, isSpoken: !isTyped } }),
         ...(isAwaitingWordOf(voiceSessionId, connection, task.taskId) && { wasApproved: true }),
+        // Its note can still wait, as in Analysis Mode, and then this one waits with it.
         isCardOpen: service
           .cardsWaitingFor(sessionId, task.taskId)
-          .some(({ approvalId }) => hasWordOf(voiceSessionId, connection, approvalId)),
+          .some(({ approvalId }) => cardsNoted.has(cardNoteKey(connection, approvalId))),
       });
     };
     options.openAiRealtime?.noteWatch?.({

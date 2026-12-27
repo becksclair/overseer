@@ -1057,11 +1057,21 @@ describe("a request from another device that ends during a call", () => {
 
   const ONLY_YOU = "If it left something open that you know, only you can tell them.";
 
-  test.each(["is open", "has been answered"] as const)(
+  /** The note of a card waits here, as in Analysis Mode. */
+  class HeldCards extends Voice {
+    override noteWatch(input: Voice["noted"][number]) {
+      if (input.key.startsWith("approval-card:")) this.waiting.add(input.key);
+      return super.noteWatch(input);
+    }
+  }
+
+  test.each(["is open", "is open and not told of yet", "has been answered"] as const)(
     "leaves what is open to her unless it is a card of its own that %s",
     async (card) => {
-      const { work, voice, pocket, typesThere, over, endings } = await withPhone();
-      const isOpen = card === "is open";
+      const { work, voice, pocket, typesThere, over, endings } = await withPhone(
+        card === "is open and not told of yet" ? new HeldCards() : new Voice(),
+      );
+      const isOpen = card !== "has been answered";
       // The answer comes while the card waits, or once its worker has read the tap.
       work.follow([MESSAGE, ...(isOpen ? [] : [waitsAgain]), { says: "It waits on a card." }]);
       typesThere();
