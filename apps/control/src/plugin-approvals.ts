@@ -440,6 +440,32 @@ const isKnown = ({ state }: OwnerCard) =>
 const isUnclear = ({ state }: OwnerCard) => state === "unknown" || state === "unreadable";
 
 /**
+ * A worker can correct a refused send before reporting back. Giving the operator only the error
+ * then contradicts the result beside it. Match the whole message, never just a reused draft ID.
+ * Even when the operator already knows about the first attempt, it needs the later outcome.
+ */
+function retriedMessages(cards: readonly OwnerCard[]) {
+  const earlier = new Map<string, OwnerCard[]>();
+  const attempts = new Map<OwnerCard, "earlier" | "answered" | "both_possible">();
+  for (const card of cards) {
+    if (!card.sendsMessage) continue;
+    const content = card.matches.at(-1);
+    if (!content) continue;
+    const key = `${card.plugin}:${content}`;
+    const tries = earlier.get(key);
+    if (card.state === "refused" || isUnclear(card)) {
+      if (tries) tries.push(card);
+      else earlier.set(key, [card]);
+    } else if (card.state === "done" && tries) {
+      for (const previous of tries) attempts.set(previous, "earlier");
+      attempts.set(card, tries.some(isUnclear) ? "both_possible" : "answered");
+      earlier.delete(key);
+    }
+  }
+  return attempts;
+}
+
+/**
  * It no longer matters what came of a try once a later one was done that says the same, or that has
  * the same of its fingerprints.
  */
@@ -798,16 +824,20 @@ export class PluginApprovals {
 
   /**
    * What the operator has not heard about these cards. One that was done is left to the worker's
-   * result, which says with what, unless the work was cut off. What became of the approvals in
-   * `toldBeside` is told beside this.
+   * result unless the work was cut off or a previous attempt failed or is in doubt. What became
+   * of the approvals in `toldBeside` is told beside this.
    */
   news(
     sessionId: string,
     threadGeneration: number,
     toldBeside?: ReadonlySet<string>,
   ): OwnerCardNews | undefined {
-    const cards = this.#checked(sessionId, threadGeneration).filter(
-      (card) => (card.state !== "done" || card.cutOff) && card.state !== card.told?.state,
+    const all = this.#checked(sessionId, threadGeneration);
+    const updates = retriedMessages(all);
+    const cards = all.filter(
+      (card) =>
+        (card.state !== "done" || card.cutOff || updates.has(card)) &&
+        card.state !== card.told?.state,
     );
     if (!cards.length) return;
     const states = cards.map(({ state }) => state);
@@ -815,10 +845,18 @@ export class PluginApprovals {
       text: cards
         .map((card) => {
           const onCall = onCallBrief(this.onCall?.(card), card);
-          if (card.state === "waiting" || !toldBeside?.has(card.approvalId))
-            return `${ownerCardBrief(card)}${onCall}`;
           // The text beside this does not know the call.
-          return onCall && `About ${askedOn(card)}, which is told beside this:${onCall}`;
+          if (card.state !== "waiting" && toldBeside?.has(card.approvalId))
+            return onCall && `About ${askedOn(card)}, which is told beside this:${onCall}`;
+          const attempt = updates.get(card);
+          const brief = ownerCardBrief(card);
+          if (!attempt) return brief + onCall;
+          if (attempt === "earlier") return `This was an earlier attempt. ${brief}${onCall}`;
+          const unknown =
+            attempt === "both_possible"
+              ? " The earlier outcome is still unknown, so both copies may have arrived."
+              : "";
+          return `${brief} The later attempt with the same recipient and text was answered without an error.${unknown}${onCall}`;
         })
         .filter(Boolean)
         .join("\n"),

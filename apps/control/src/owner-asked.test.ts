@@ -1330,6 +1330,35 @@ test("a check that breaks off leaves it to the owner", async () => {
   expect((await at.refusedOnCard(asked())).reason).toContain("Nobody could check");
 });
 
+test.each(["card", "direct"] as const)(
+  "card news follows a refused send through its correction (%s first)",
+  async (first) => {
+    const at = await owner();
+    at.chat.answer = "error";
+    if (first === "card") {
+      at.state.verdict = "confirm";
+      const attempt = at.handOver(asked());
+      at.answer((await at.cardOf(attempt)).approvalId, "approve");
+      await attempt;
+      at.state.verdict = "aligned";
+    } else await at.goes(asked());
+    expect(at.chat.sent).toEqual([]);
+
+    at.chat.answer = "sent";
+    const corrected = at.handOver(asked());
+    at.answer((await at.cardOf(corrected)).approvalId, "approve");
+    await corrected;
+    expect(at.chat.sent).toEqual([`${ILSE.phone}: Tuesday works.`]);
+    const generation = at.service.scope("owner").threadGeneration;
+    const news = at.service.service.ownerCardNews("owner", generation)!;
+    expect(news.text).toContain("earlier attempt");
+    expect(news.text).toContain("without an error");
+    expect(news.text).not.toContain("both copies");
+    news.accepted("read");
+    expect(at.service.service.ownerCardNews("owner", generation)).toBeUndefined();
+  },
+);
+
 test("after an unknown outcome it is never sent again by itself", async () => {
   const at = await owner();
   at.chat.answer = "none";

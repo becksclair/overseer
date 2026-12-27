@@ -196,6 +196,46 @@ test.each(["card", "claim", "session"] as const)(
   },
 );
 
+test.each(["unknown", "unreadable"] as const)(
+  "a later answer does not say whether the first message arrived (%s)",
+  async (state) => {
+    const at = conversation();
+    const before = at.start();
+    await before.send(Promise.resolve(state));
+    await until(() => before.approvals.cards(SESSION, 1)[0]?.state === state);
+    before.news()!.accepted("first");
+    at.record("first");
+    const next = at.start();
+    await next.send(Promise.resolve("done"));
+    await until(() => next.approvals.cards(SESSION, 1)[1]?.state === "done");
+    const news = next.news()?.text;
+    expect(news).toContain("without an error");
+    expect(news).toContain("both copies");
+  },
+);
+
+test.each(["recipient", "text", "plugin", "another refusal"] as const)(
+  "a refused send is still reported after another attempt (%s)",
+  async (change) => {
+    const { send, approve, approvals, news } = conversation().start();
+    await send(Promise.resolve("refused"), TEXT, "draft");
+    await until(() => approvals.cards(SESSION, 1)[0]?.state === "refused");
+    const state = change === "another refusal" ? "refused" : "done";
+    const next = message(
+      Promise.resolve(state),
+      change === "text" ? "Friday works." : TEXT,
+      "draft",
+    );
+    if (change === "recipient") next.message.recipient.number = "+1 202 555 0146";
+    await approve({ ...next, ...(change === "plugin" && { plugin: "another" }) });
+    await until(() => approvals.cards(SESSION, 1)[1]?.state === state);
+    const text = news()!.text;
+    expect(text).toContain("answered it with an error");
+    expect(text).not.toContain("without an error");
+    expect(text.split("\n")).toHaveLength(state === "refused" ? 2 : 1);
+  },
+);
+
 test("a message under way when the daemon ends has an unknown outcome", async () => {
   const at = conversation();
   const { approvalId: id } = await at.start().send(never);
