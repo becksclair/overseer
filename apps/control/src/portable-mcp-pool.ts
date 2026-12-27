@@ -497,8 +497,10 @@ export type PortableMcpCallAuthorization = ((invocation: {
   handOver?:
     | ((purchase: { approvalId: string; from?: string; to?: string }) => string | (() => void))
     | undefined;
-  /** What a later look at an approved purchase may do, or why there is none. */
-  lookAfter?: ((approvalId: string) => string | PurchaseLook) | undefined;
+  /** What a later look at an approved purchase may do with these plugins, or why there is none. */
+  lookAfter?:
+    | ((approvalId: string, plugins: readonly string[]) => string | PurchaseLook)
+    | undefined;
 };
 
 /** Allows only reading, and opening again what was opened after the payment. */

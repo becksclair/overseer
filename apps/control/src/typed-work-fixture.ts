@@ -24,7 +24,8 @@ import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operat
 import { codingTask } from "./purchase.ts";
 import { createCodingWorkerLane } from "./worker-lane.ts";
 
-export type Call = [name: string, args?: Record<string, unknown>];
+/** A tool call, or several of the same in one answer. */
+export type Call = [name: string, args?: Record<string, unknown>, times?: number];
 /**
  * What the model does with one request: a tool call, which can depend on the request, an answer that
  * ends its run, or an error. `says` is the answer, or what comes with the call.
@@ -252,9 +253,12 @@ export async function startTypedWork(
     const spoken = typeof step === "object" && "says" in step ? step : undefined;
     const next =
       typeof step === "function" ? step(text) : Array.isArray(step) ? (step as Call) : spoken?.call;
-    const [toolCall, toolArguments = {}] = next ?? [];
+    const [toolCall, toolArguments = {}, times = 1] = next ?? [];
     model.end({
-      ...(toolCall && { toolCall, toolArguments: JSON.stringify(toolArguments) }),
+      ...(toolCall && {
+        toolCall: Array<string>(times).fill(toolCall),
+        toolArguments: JSON.stringify(toolArguments),
+      }),
       toolCallId: `call_${requests.length}`,
     });
     model.answer(() => spoken?.says ?? (next ? "" : "Done"));
@@ -380,6 +384,8 @@ export async function startTypedWork(
     loseAnswers: messenger.loseAnswers,
     installBrowser: messenger.installBrowser,
     workers,
+    /** The threads of the workers that were cleared away. */
+    discarded: brain.discarded,
     /** Scripts what the workers that start from now on do with their tools. */
     helpWith: (does: typeof helper) => void (helper = does),
     stored,

@@ -1832,14 +1832,15 @@ export class PluginApprovals {
           click.handed = "waits";
         };
       },
-      lookAfter: (approvalId: string) => {
+      lookAfter: (approvalId: string, plugins: readonly string[]) => {
         const purchase = approvedPurchase(approvalId)?.what;
         if (!purchase?.purchase) return NO_SUCH_PURCHASE;
         if (purchase.purchase.handed === "waits")
           return "Whoever was handed the click of that purchase has not taken it up yet, so there is nothing to look after.";
         // What a worker does is on record. What the operator does on the screen itself is not.
         if (purchase.purchase.worker && !mayHavePaid(callsSoFar(), purchase)) return NOT_USED;
-        const mayOpen = () => reopenable(callsSoFar());
+        const mayOpen = () =>
+          reopenable(callsSoFar()).filter(({ plugin }) => plugins.includes(plugin));
         const look: PortableMcpCallAuthorization = (call) => {
           const { plugin, server, tool, decision, refuse } = call;
           const isStopped = [this.#shutdown.signal, options.signal, call.signal].some(

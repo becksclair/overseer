@@ -53,7 +53,7 @@ import {
 } from "./portable-plugins.ts";
 import { CLICK_HANDED } from "./purchase.ts";
 import { AlsoToCheck, LOOK_BROKE_OFF, LOOK_FILED, LOOK_STOPPED } from "./purchase-look.ts";
-import { HAND_OVER_FIELD, LOOK_FIELD, OPEN_PAGE_FIELD } from "./purchase-order.ts";
+import { HAND_OVER_FIELD, LOOK_FIELD } from "./purchase-order.ts";
 import {
   isPhoneCallSession,
   type SessionChannel,
@@ -211,7 +211,7 @@ const noLook = (reason: string) => ({
 const NOTHING_TO_OPEN = {
   kind: "not_started" as const,
   can_open_again: [],
-  note: `No look was started yet, and every approval is as it was. This look could open no address again. It could only read the page as it is open now, and that may never show an order that is listed later. A look can open an address again that was opened as an address after the payment, if nothing had named it before and only reading followed. A page that was reached with a click does not count. So a plugin worker can first open the list of orders by its address, in another tab than the payment, and then the look can start. To start it as it is, for example because that is enough or changed nothing, add ${OPEN_PAGE_FIELD}: true.`,
+  note: `No look was started yet, and every approval is as it was. This look could open no address again. It could only read the page as it is open now, and that may never show an order that is listed later. A look can open an address again that was opened as an address after the payment, if nothing had named it before and only reading followed. A page that was reached with a click does not count. So a plugin worker can first open the list of orders by its address, in another tab than the payment. It is there to open and read that list and nothing else, because the click of this purchase was made or may have been made. Only a worker that is started with ${LOOK_FIELD} is held to reading. You are told this once: the next start with ${LOOK_FIELD} for this purchase goes ahead as it is, whatever it can open.`,
 };
 
 const spawnAgentArgsSchema = z.strictObject({
@@ -252,12 +252,6 @@ const spawnAgentArgsSchema = z.strictObject({
     ),
   [HAND_OVER_FIELD]: handOverSchema,
   [LOOK_FIELD]: lookSchema,
-  [OPEN_PAGE_FIELD]: z
-    .literal(true)
-    .optional()
-    .describe(
-      `Only with ${LOOK_FIELD}, once you were told that this look could open no address again: starts it all the same. It then only reads the page as it is open now.`,
-    ),
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
@@ -694,6 +688,8 @@ export class BrainSubagentCoordinator {
   readonly #reservedSpawnsBySession = new Map<string, number>();
   /** By request, the start of a look that is under way. */
   readonly #startingLooks = new Map<string, Promise<unknown>>();
+  /** The approvals whose look was put off once because it could open nothing. */
+  readonly #toldOfLook = new Set<string>();
   readonly #sessionCloseEpoch = new Map<string, number>();
   readonly #pluginCloseEpoch = new Map<string, number>();
   #allPluginsCloseEpoch = 0;
@@ -2014,6 +2010,10 @@ export class BrainSubagentCoordinator {
           );
           if (!parsed.success) return { kind: "denied", reason: "Invalid spawn_agent arguments." };
           const { input, authorize } = asWorkerInput(parsed.data, params.authorizePluginCall);
+          const purchase = input[LOOK_FIELD];
+          // Calls of one answer all arrive before the first of them is done, so a parallel start is
+          // told the same.
+          const isToldOfLook = purchase !== undefined && this.#toldOfLook.has(purchase);
           if (
             !(await this.#whenReplaced(sessionId, parsed.data.plugins ?? [], call.signal)) ||
             !isCurrent()
@@ -2030,12 +2030,12 @@ export class BrainSubagentCoordinator {
               sessionContext,
               params.taskId,
               call.ownerAdded,
+              isToldOfLook,
             );
-          const purchase = input[LOOK_FIELD];
           if (!purchase) return spawn();
           return this.#oneLook(sessionId, params.taskId, async (running) => {
             if (!running) return spawn();
-            const allowed = authorize?.lookAfter?.(purchase);
+            const allowed = authorize?.lookAfter?.(purchase, input.plugins ?? []);
             if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
             const joined = await this.#alsoCheck(
               running,
@@ -2167,6 +2167,14 @@ export class BrainSubagentCoordinator {
     };
   }
 
+  /** The workers that take a place. A look has given up its own once it is over, whatever it still says. */
+  #activeCount(sessionId: string): number {
+    return [...this.#live.values()].filter(
+      ({ voiceSessionId, closing, look }) =>
+        voiceSessionId === sessionId && !closing && !look?.also.isOver,
+    ).length;
+  }
+
   async #handleSpawn(
     sessionId: string,
     threadGeneration: number,
@@ -2177,10 +2185,9 @@ export class BrainSubagentCoordinator {
     sessionContext: SessionChannelContext,
     taskId: string | undefined,
     ownerAdded?: () => boolean,
+    isToldOfLook = false,
   ) {
-    const activeCount = [...this.#live.values()].filter(
-      (entry) => entry.voiceSessionId === sessionId && !entry.closing,
-    ).length;
+    const activeCount = this.#activeCount(sessionId);
     const reservedCount = this.#reservedSpawnsBySession.get(sessionId) ?? 0;
     if (activeCount + reservedCount >= MAX_ACTIVE_AGENTS_PER_SESSION) {
       return {
@@ -2233,17 +2240,26 @@ export class BrainSubagentCoordinator {
         return noLook("It needs a plugin that can read the page, named in `plugins`.");
       if (input[HAND_OVER_FIELD]) return noLook("A worker either makes the click or looks later.");
       if (!mayRead) return noLook("Its report could not reach the owner from this session.");
-      const allowed = authorizePluginCall?.lookAfter?.(purchase);
+      const allowed = authorizePluginCall?.lookAfter?.(purchase, requestedPlugins);
       if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
-      const opensWithoutCard = (name: string) =>
-        this.#options.stateStore.getInstallation(name)?.permissionTier === "full_access";
+      const installed = requestedPlugins.map((name) =>
+        this.#options.stateStore.getInstallation(name),
+      );
+      // Any other plugin asks the owner before it opens an address, and a look puts up no card.
+      const opens = installed.flatMap((one) =>
+        one?.permissionTier === "full_access" ? one.plugin : [],
+      );
       if (
-        !input[OPEN_PAGE_FIELD] &&
-        !allowed.mayOpen().length &&
-        allowed.canOpenMore() &&
-        requestedPlugins.some(opensWithoutCard)
-      )
+        !isToldOfLook &&
+        // One that is not there is refused below.
+        installed.every((one) => one?.enabled) &&
+        opens.length &&
+        !allowed.mayOpen().some(({ plugin }) => opens.includes(plugin)) &&
+        allowed.canOpenMore()
+      ) {
+        this.#toldOfLook.add(purchase);
         return NOTHING_TO_OPEN;
+      }
       look = Object.assign(allowed, { also: new AlsoToCheck() });
     }
     const authorizeCalls = look ?? authorizePluginCall;
@@ -2762,9 +2778,7 @@ export class BrainSubagentCoordinator {
     }
     if (this.#closed) return { denied: `Subagent "${agentId}" is no longer active.` };
 
-    const activeCount = [...this.#live.values()].filter(
-      (entry) => entry.voiceSessionId === sessionId && !entry.closing,
-    ).length;
+    const activeCount = this.#activeCount(sessionId);
     const reservedCount = this.#reservedSpawnsBySession.get(sessionId) ?? 0;
     if (activeCount + reservedCount >= MAX_ACTIVE_AGENTS_PER_SESSION) {
       return {

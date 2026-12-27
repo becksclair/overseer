@@ -110,11 +110,12 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     handOver: authorize.handOver!,
     /** A look begins, or why it does not. Gives back how it is undone. */
     lookAfter(approvalId: string) {
-      const look = authorize.lookAfter!(approvalId);
+      const look = authorize.lookAfter!(approvalId, ["browser"]);
       return typeof look === "string" ? look : look.begin();
     },
     /** What the start of a look asks first, and all that one asks that joins another. */
-    mayLook: (approvalId: string) => typeof authorize.lookAfter!(approvalId) === "function",
+    mayLook: (approvalId: string) =>
+      typeof authorize.lookAfter!(approvalId, ["browser"]) === "function",
     asksToBuy,
     /** The same from a request in another conversation. */
     asksElsewhere() {

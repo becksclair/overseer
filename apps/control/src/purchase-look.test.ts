@@ -320,9 +320,11 @@ const spawn = (message: string, more: object = {}): Call => [
 const agentsIn = (text: string) => text.match(/\bag_\w+/gu)!;
 const approvalIn = (text: string) => text.match(/daemon:plugin:[\w-]+/gu)!.at(-1)!;
 const later = (request: string) => spawn("Look", { look_after_purchase: approvalIn(request) });
-/** She starts it although it can open no address again. */
-const asItIs = (request: string) =>
-  spawn("Look", { look_after_purchase: approvalIn(request), look_at_open_page_only: true });
+/** She is told once that it can open no address again, and starts it all the same. */
+const asItIs = [later, later];
+/** How often she was told so in the last of these requests to the model. */
+const putOff = (requests: { text: string }[]) =>
+  requests.at(-1)!.text.split("No look was started yet").length - 1;
 
 type Does = (tools: ReturnType<typeof handsOf>) => Promise<string>;
 /** What a scripted worker does with its tools. */
@@ -370,6 +372,13 @@ const BUYS: Does = async ({ opens, asks, click }) => {
   const answer = await asks();
   await click();
   return `${answer} ${await opens("/orders")}`;
+};
+
+/** The same, but it gets to no list, or only with a click. */
+const BUYS_BY_LINK: Does = async ({ asks, click }) => {
+  const answer = await asks();
+  await click();
+  return answer;
 };
 
 async function shopping(looks: Does, buys: Does = BUYS, writesAfterMs = 0) {
@@ -425,6 +434,10 @@ async function shopping(looks: Does, buys: Does = BUYS, writesAfterMs = 0) {
         )
         .all()
         .map(({ id }) => work.ledger.subagents.get(id)!),
+    /** What the looks have filed, oldest first. */
+    found() {
+      return this.looks().flatMap((look) => work.coordinator.results.get(look)?.decision ?? []);
+    },
     /** Ends the look that runs. */
     async ends(how: "stopped" | "closed" | "restarted") {
       const { coordinator } = work;
@@ -546,7 +559,7 @@ describe("a later look", () => {
         return answer;
       },
     );
-    await at.order([spawn("Buy"), asItIs, "answers"]);
+    await at.order([spawn("Buy"), ...asItIs, "answers"]);
     await until(() => tried.length === 1);
     expect(tried[0]).toContain("may be out of date");
     expect(at.shop.opened).toBe(1);
@@ -615,9 +628,8 @@ describe("a later look", () => {
       later,
       "answers",
     ]);
-    const { text } = requests.at(-1)!;
-    expect(text.split("This look could open no address again")).toHaveLength(2);
-    expect(text).toMatch(/can_open_again\W+\[\]/u);
+    expect(putOff(requests)).toBe(1);
+    expect(requests.at(-1)!.text).toMatch(/can_open_again\W+\[\]/u);
     expect(startedBefore).toBe(0);
     await until(() => seen.length === 1, "the look to open the list");
     expect(seen[0]).toContain("No orders");
@@ -627,33 +639,106 @@ describe("a later look", () => {
     expect(at.looks()).toHaveLength(1);
   });
 
-  test.each([
-    ["the plugin needs a card for every address", "allow_low_risk", 1],
-    ["an earlier look has begun in the request", "full_access", 2],
-  ] as const)(
-    "starts at once if %s, as opening one first would not help",
-    async (_, tier, looks) => {
-      const at = await shopping(
-        async () => "Looked",
-        async (tools) => {
-          const approved = await tools.asks();
-          await tools.click();
-          return approved;
-        },
-      );
-      const requests = await at.order([
-        spawn("Buy"),
-        ...(looks > 1 ? [asItIs] : []),
-        (request) => {
-          at.work.ledger.plugins.setPermissionTier("messenger", tier);
-          return later(request);
-        },
-        "answers",
-      ]);
-      expect(requests.at(-1)!.text).not.toContain("No look was started");
-      expect(at.looks()).toHaveLength(looks);
-    },
-  );
+  test("goes ahead at the next start, but not at one of the same answer", async () => {
+    const at = await shopping(async () => "Looked", BUYS_BY_LINK);
+    let startedBefore = -1;
+    const requests = await at.order([
+      spawn("Buy"),
+      (request) => ["spawn_agent", later(request)[1], 2],
+      (request) => {
+        startedBefore = at.looks().length;
+        return later(request);
+      },
+      "answers",
+    ]);
+    expect(startedBefore).toBe(0);
+    expect(putOff(requests)).toBe(2);
+    expect(at.looks()).toHaveLength(1);
+  });
+
+  test("goes by the plugins it asked for, whatever another one has opened", async () => {
+    let isBought = false;
+    const at = await shopping(
+      async () => "Looked",
+      async (tools) => {
+        if (isBought) {
+          const list = JSON.stringify({ url: `${at.shop.url}/orders`, tab_id: "tab-1" });
+          return tools.runs(`return await tools.browser.browser_navigate(${list});`);
+        }
+        isBought = true;
+        return BUYS_BY_LINK(tools);
+      },
+    );
+    await at.work.installBrowser();
+    const requests = await at.order([
+      spawn("Buy"),
+      spawn("Open the list", { plugins: ["browser"] }),
+      later,
+      later,
+      "answers",
+    ]);
+    expect(at.shop.opened).toBe(1);
+    expect(putOff(requests)).toBe(1);
+    expect(at.work.workers.at(-1)!.prompt).toContain("There is no address that you can open again");
+  });
+
+  test("is refused for a plugin that is off, before anything else is said of it", async () => {
+    const at = await shopping(async () => "Looked", BUYS_BY_LINK);
+    await at.work.installBrowser();
+    at.work.ledger.plugins.setEnabled("browser", false);
+    const requests = await at.order([
+      spawn("Buy"),
+      (request) =>
+        spawn("Look", {
+          look_after_purchase: approvalIn(request),
+          plugins: ["messenger", "browser"],
+        }),
+      "answers",
+    ]);
+    expect(requests.at(-1)!.text).toContain("currently disabled");
+    expect(putOff(requests)).toBe(0);
+    expect(at.looks()).toHaveLength(0);
+  });
+
+  test("starts at once if the plugin needs a card for every address", async () => {
+    const at = await shopping(async () => "Looked", BUYS_BY_LINK);
+    const requests = await at.order([
+      spawn("Buy"),
+      (request) => {
+        at.work.ledger.plugins.setPermissionTier("messenger", "allow_low_risk");
+        return later(request);
+      },
+      "answers",
+    ]);
+    expect(putOff(requests)).toBe(0);
+    expect(at.looks()).toHaveLength(1);
+  });
+
+  test("starts at once after an earlier look, as an address needs a card by then", async () => {
+    let isBought = false;
+    const at = await shopping(
+      async () => "Looked",
+      async (tools) => {
+        // After this the list cannot be opened again.
+        if (isBought) return tools.uses("remember", { text: "A note" });
+        isBought = true;
+        return BUYS(tools);
+      },
+    );
+    const waits = (): Call => ["wait_agent", { targets: [at.looks()[0]!.agentId] }];
+    const requests = await at.order([
+      spawn("Buy"),
+      later,
+      waits,
+      spawn("Take a note"),
+      later,
+      "answers",
+    ]);
+    expect(at.work.notes).toContain("remember A note");
+    expect(putOff(requests)).toBe(0);
+    expect(at.looks()).toHaveLength(2);
+    expect(at.work.workers.at(-1)!.prompt).toContain("There is no address that you can open again");
+  });
 
   test("hears that the tab is gone, and is offered no other", async () => {
     let answer = "";
@@ -717,7 +802,7 @@ describe("a later look", () => {
         return approved;
       },
     );
-    await at.order([spawn("Buy"), asItIs, "answers"]);
+    await at.order([spawn("Buy"), ...asItIs, "answers"]);
     await until(() => answer !== "");
     expect(answer).toContain("did not run");
     expect(at.shop.orders).toBe(1);
@@ -804,7 +889,7 @@ describe("a later look", () => {
           return approved;
         },
       );
-      await at.order([spawn("Buy"), asItIs, "answers"]);
+      await at.order([spawn("Buy"), ...asItIs, "answers"]);
       await until(() => answer !== "");
       expect(answer).toContain("did not run");
       expect(at.shop.checkouts).toBe(2);
@@ -1262,18 +1347,27 @@ describe("a later look", () => {
     expect(coordinator.results.get(at.looks()[0]!)).toMatchObject({ number: 1, decision: FOUND });
   });
 
-  test("gives up its place among the workers once it has ended, but not its finding", async () => {
-    let runs = 0;
-    const at = await shopping(async ({ reports }) => reports(`Look ${++runs} saw nothing.`));
-    const waits = (): Call => ["wait_agent", { targets: [at.looks().at(-1)!.agentId] }];
-    const looks = Array.from({ length: 8 }, () => [later, waits]).flat();
-    const requests = await at.order([spawn("Buy"), ...looks, "answers"]);
-    expect(requests.at(-1)!.text).not.toContain("Active subagent limit");
-    expect(at.looks().map(({ status }) => status)).toEqual(Array(8).fill("completed"));
-    const { coordinator } = at.work;
-    const found = at.looks().map((look) => coordinator.results.get(look)?.decision);
-    expect(found).toEqual(Array.from({ length: 8 }, (_, run) => `Look ${run + 1} saw nothing.`));
-  });
+  test.each(["has ended", "has filed, although it goes on talking"])(
+    "gives up its place among the workers once it %s, but not its finding",
+    async (when) => {
+      let runs = 0;
+      const at = await shopping(async ({ reports, isStopped }) => {
+        const answer = await reports(`Look ${++runs} saw nothing.`);
+        if (when !== "has ended") await isStopped;
+        return answer;
+      });
+      const looks = Array.from({ length: 8 }, () => later);
+      const requests = await at.order([spawn("Buy"), ...looks, "answers"]);
+      expect(requests.at(-1)!.text).not.toContain("Active subagent limit");
+      await until(() => at.found().length === 8, "every look to file its result");
+      expect(at.found()).toEqual(
+        Array.from({ length: 8 }, (_, run) => `Look ${run + 1} saw nothing.`),
+      );
+      if (when !== "has ended") return;
+      await until(() => at.work.discarded.length === 8, "every look to be cleared away");
+      expect(at.looks().map(({ status }) => status)).toEqual(Array(8).fill("completed"));
+    },
+  );
 
   test("is left alone by a request that is cancelled while its message waits", async () => {
     using passing = whenPassing();
