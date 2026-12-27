@@ -438,7 +438,11 @@ export function forJudge({
   const isPart = Boolean(whole || task);
   const isAfterHer = isFresh ? { cameAfterHerLastWords: true as const } : {};
   const inPart = [...new Set(toldInPart.flatMap((words) => words() ?? []))];
-  const known = { ...isAfterHer, ...(inPart.length && { toldInPart: inPart }) };
+  const known = {
+    ...isAfterHer,
+    ...(inPart.length && { toldInPart: inPart }),
+    ...(waitsForUser && { waitsForUser }),
+  };
   if (sources === "kept-out")
     return request ? { request: shortened(request), text: "(private)", ...known } : undefined;
   // They want an answer from her. She can have given it before anybody left it to her.
@@ -452,7 +456,6 @@ export function forJudge({
     ...(task && { helperTask: shortened(task) }),
     ...known,
     ...(change && { changedSince: change }),
-    ...(waitsForUser && { waitsForUser }),
   };
 }
 

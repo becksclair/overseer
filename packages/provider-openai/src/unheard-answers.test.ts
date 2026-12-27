@@ -5029,6 +5029,25 @@ test("the judge is asked once about all results, and one it is unsure of stays o
 const CARD = "Not sent yet: the message to Nora. It waits for their tap.";
 const OPEN_CARD = { text: CARD, waitsForUser: true } as const;
 
+test("a card that waits is known as one to the judge, also if its words are kept out", async () => {
+  const c = await call(() => "awaited");
+  c.gateway.followResult(
+    { voiceSessionId: "session", providerSessionId: "provider" },
+    {
+      ...late().result,
+      about: CARD,
+      waitsForUser: true,
+      sources: "kept-out",
+      request: "Tell Nora",
+    },
+  );
+  c.owner(2_000, 3_000, "So.");
+  await turnEnds();
+  expect(c.asked[0]!.results).toEqual([
+    { request: "Tell Nora", text: "(private)", waitsForUser: true },
+  ]);
+});
+
 test("a card that waits is judged besides as many results as without it", async () => {
   const c = await call(() => "awaited");
   const results = Array.from({ length: 8 }, (_, index) => `${TULIPS} At stall ${index}.`);
