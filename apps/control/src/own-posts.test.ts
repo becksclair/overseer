@@ -880,11 +880,8 @@ describe("an errand that ends while the owner is away", () => {
     work.follow([writes("Too late.")]);
     await ends();
     await until(() => work.requests.length === 1);
-    const goOn = work.keepBusy();
-    await work.kill();
+    await work.kill(undefined, () => work.follow([writes("The optician never called back.")]));
     stuck();
-    work.follow([writes("The optician never called back.")]);
-    goOn();
     await until(() => open().length === 0);
     expect([posts(), raw()]).toEqual([["The optician never called back."], []]);
   });
@@ -1837,8 +1834,7 @@ test("a daemon that is killed while she writes posts it once after the restart",
   finish();
   await until(() => turns().length === 1);
   const goOn = work.keepBusy();
-  await work.kill();
-  work.follow([writes("The bakery opens at nine.")]);
+  await work.kill(undefined, () => work.follow([writes("The bakery opens at nine.")]));
   goOn();
   await until(() => open().length === 0);
   expect(posts()).toEqual(["The bakery opens at nine."]);

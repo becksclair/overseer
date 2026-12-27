@@ -43,6 +43,9 @@ export const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageAp
 /** The client name of an enrolled phone or tablet, which its connections share. */
 const phoneClient = (deviceId: string) => `android:${deviceId}`;
 
+/** Only a worker is offered this. */
+const isOfWorker = (tools: string[]) => tools.includes("report_result");
+
 /**
  * The real daemon runtime, attachment store, Brain operator, worker coordinator and plugin pool,
  * with scripted models and a made-up messaging plugin. The owner is on the desktop, or on the
@@ -236,27 +239,43 @@ export async function startTypedWork(
     ledger.close();
   });
 
-  /** Every request the model got, and the tools it was offered, by name and as they were sent. */
-  const requests: { text: string; tools: string[]; sentTools: string; toolChoice: unknown }[] = [];
+  /**
+   * Every request the model got, the tools it was offered, by name and as they were sent, and what
+   * the script made of it.
+   */
+  const requests: {
+    text: string;
+    tools: string[];
+    sentTools: string;
+    toolChoice: unknown;
+    got: string;
+  }[] = [];
   let script: Step[] = [];
   /** What the thread of the chat does while another works beside it. */
   let chatScript: Step[] = [];
+  /** What the workers do, whatever her own thread asks the model meanwhile. */
+  let workerScript: Step[] = [];
   model.answer(() => "");
   model.inspect((messages, tools, toolChoice) => {
-    const text = JSON.stringify(messages);
-    requests.push({
-      text,
+    const asked = {
+      text: JSON.stringify(messages),
       tools: tools.map((t) => t.function.name),
       sentTools: JSON.stringify(tools),
       toolChoice,
-    });
-    const isChat = tools.some((tool) => tool.function.name === addToOtherWorkTool.name);
-    const step = isChat && chatScript.length > 0 ? chatScript.shift() : script.shift();
+      got: "a failed request",
+    };
+    requests.push(asked);
+    const { text } = asked;
+    const isChat = asked.tools.includes(addToOtherWorkTool.name);
+    const own = isChat ? chatScript : isOfWorker(asked.tools) ? workerScript : script;
+    const step = (own.length > 0 ? own : script).shift();
     if (step === "fails") return new Response("Broken", { status: 400 });
     const spoken = typeof step === "object" && "says" in step ? step : undefined;
     const next =
       typeof step === "function" ? step(text) : Array.isArray(step) ? (step as Call) : spoken?.call;
     const [toolCall, toolArguments = {}] = next ?? [];
+    const call = toolCall && `${toolCall} ${JSON.stringify(toolArguments)}`;
+    asked.got = [spoken?.says, call].filter(Boolean).join(" ") || "Done";
     model.end({
       ...(toolCall && { toolCall, toolArguments: JSON.stringify(toolArguments) }),
       toolCallId: `call_${requests.length}`,
@@ -390,10 +409,21 @@ export async function startTypedWork(
     helpWith: (does: typeof helper) => void (helper = does),
     stored,
     requests,
+    /** Who asked the model, what was new to them, and what the script made of it, in that order. */
+    exchange: () =>
+      requests.map(({ text, tools, got }) => {
+        const messages = JSON.parse(text) as { role: string }[];
+        const news = messages
+          .slice(messages.findLastIndex(({ role }) => role === "assistant") + 1)
+          .filter(({ role }) => role !== "system");
+        return `${isOfWorker(tools) ? "A worker" : "She"} had ${JSON.stringify(news)} and got ${got}`;
+      }),
     /** Scripts what the model does next. */
     follow: (steps: Step[]) => void (script = steps),
     /** The same for the thread of the chat alone, whatever another thread asks the model meanwhile. */
     followInChat: (steps: Step[]) => void (chatScript = steps),
+    /** The same for the workers alone. */
+    followInWorkers: (steps: Step[]) => void (workerScript = steps),
     loseReceipts: () => void (losesReceipts = true),
     /** Keeps requests from reaching their threads until the returned function runs. */
     holdRequests() {
@@ -423,8 +453,11 @@ export async function startTypedWork(
       whileDown?.();
       await startDaemon();
     },
-    /** Goes on as after a kill: a new daemon has the ledger only as it stood then. */
-    async kill(copy: Uint8Array = ledger.database.serialize()) {
+    /**
+     * Goes on as after a kill: a new daemon has the ledger only as it stood then. What `whileDown`
+     * scripts is there before it asks for anything.
+     */
+    async kill(copy: Uint8Array = ledger.database.serialize(), whileDown?: () => void) {
       const path = join(directory, `killed-${crypto.randomUUID()}.sqlite`);
       writeFileSync(path, copy);
       await runtime!.close();
@@ -432,6 +465,7 @@ export async function startTypedWork(
       ledger = openLedger("brain", path);
       workersOf = messenger.workersOn(ledger);
       ledger.subagents.abandonUnsettled();
+      whileDown?.();
       await startDaemon();
     },
   };
