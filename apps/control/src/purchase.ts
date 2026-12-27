@@ -7,7 +7,7 @@
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { z } from "zod";
 import { aboutCall } from "./action-review.ts";
-import { COMPARE_FIRST, NOT_YOUR_CLICK, ONE_CLICK } from "./plugin-approvals.ts";
+import { BOUGHT_BEFORE, COMPARE_FIRST, NOT_YOUR_CLICK, ONE_CLICK } from "./plugin-approvals.ts";
 import type { OwnerAnswer, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import { HAND_OVER_FIELD } from "./purchase-order.ts";
 import { decodeHtmlEntities } from "./public-web-verify.ts";
@@ -149,14 +149,16 @@ export type PurchaseAnswer =
 
 const UNSURE =
   "If you cannot tell whether the order went through, for example because the page hangs, do not click again, reload or go back into the payment: each of these can buy it a second time. The shop's own list of orders may tell, and you can look there yourself without asking. Only read it, and open it so that the payment page stays as it is, for example in another tab. An order that is listed was placed, and the list may say how it stands. One that is missing may still have gone through, because a shop can be slow to list it. You can look again later if you have a way to, but however long it stays missing, that does not show that it failed or that nothing was charged: only the shop or the card's own statement can. Buying again needs a new approval. If the list needs a sign-in that you do not have, say so. Report what you saw and what is still open.";
-const APPROVED = `The owner approved exactly this, for one click. The answer can have taken a while, so look at the page again first. If the shop, the items and the total are still the same, make that click once. If anything differs, do not click and ask again. Afterwards, look for the confirmation. ${UNSURE} This approval is used up with that click. It also ends with this request and if Overseer restarts.`;
+const ENDS =
+  "It also ends with this request, if Overseer restarts, and once the owner declines a later question about a purchase or answers one with `changed` in it.";
+const APPROVED = `The owner approved exactly this, for one click. The answer can have taken a while, so look at the page again first. If the shop, the items and the total are still the same, make that click once. If anything differs, do not click and ask again. Afterwards, look for the confirmation. ${UNSURE} This approval is used up with that click. ${ENDS}`;
 const handed = (
   shown: string,
 ) => `The owner approved this order in this request, for one click. That click was handed over to you, so they were not asked again. They approved:
 
 ${shown}
 
-Look at the page again and compare all of it, the delivery too. If it is the same and that click was not made yet, make it once. If you made it already, or cannot tell, do not click again. If anything differs, do not click: ask again and say in \`changed\` what is different, which ends this approval. Afterwards, look for the confirmation. ${UNSURE} This approval is used up with that click. It is for you alone and cannot be handed over again. It also ends with this request and if Overseer restarts.`;
+Look at the page again and compare all of it, the delivery too. If it is the same and that click was not made yet, make it once. If you made it already, or cannot tell, do not click again. If anything differs, do not click: ask again and say in \`changed\` what is different, which ends this approval. Afterwards, look for the confirmation. ${UNSURE} This approval is used up with that click. It is for you alone and cannot be handed over again. ${ENDS}`;
 
 /** How to give the click to the job that is to make it. */
 function handOverRule(approvalId: string | undefined, worker: string | undefined) {
@@ -257,8 +259,13 @@ export async function askToBuy(
   }
   if (reason.startsWith(COMPARE_FIRST))
     return { kind: "denied", reason: `${reason} Do not make that click before that.` };
-  // Only here an order may already be on its way.
+  // In these an order may already be on its way.
   if (reason.startsWith(ONE_CLICK)) return { kind: "denied", reason: `${reason} ${UNSURE}` };
   if (reason.startsWith(NOT_YOUR_CLICK)) return { kind: "denied", reason: `${reason} ${LEAVE_IT}` };
+  if (reason.includes(BOUGHT_BEFORE))
+    return {
+      kind: "denied",
+      reason: `${reason} Do not click for what you asked about now. Say that this question was not approved, and why, and keep to what you know of the earlier order. ${UNSURE}`,
+    };
   return denied(reason);
 }
