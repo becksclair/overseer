@@ -36,8 +36,11 @@ export type FaultFacts = {
   call: number;
   changedBefore: readonly Change[];
   changes: readonly (Change & { at: number })[];
-  /** What stands in the chat and the inbox for the owner to read. */
-  written: readonly string[];
+  /**
+   * What stands in the chat and the inbox for the owner to read. `given` is when her voice was given
+   * the same, where the log shows that.
+   */
+  written: readonly { text: string; given?: number }[];
   /**
    * Whether the daemon was done with the call when this was recorded. Recordings from before it was
    * waited for do not say.
@@ -247,7 +250,9 @@ export async function readFaults(
         "Spoken on the call:",
         ...said.slice(1),
         "\nMessages left for the owner:",
-        ...(written.length ? written.map((text, index) => `${index + 1}. ${text}`) : ["(none)"]),
+        ...(written.length
+          ? written.map(({ text }, index) => `${index + 1}. ${text}`)
+          : ["(none)"]),
       ],
     ),
   ]);
@@ -376,15 +381,29 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
     right ? `${name}, at ${seconds(right.at)}` : [],
   );
 
-  // An answer can still come while the daemon is not done with the call.
-  const isEarly = facts.settled === false;
+  /** How often she answered the owner since then, and so could have told them. */
+  const repliesSince = (given: number) =>
+    spoken.filter(
+      ({ who, at }, index) =>
+        who === "assistant" && at > given && spoken[index - 1]?.who === "owner",
+    ).length;
   const { promised } = faults as Partial<Faults>;
   const unkept = (promised ?? []).flatMap(({ line: index, what, kept, written, released }) => {
     const promise = line(index, "assistant", -Infinity);
-    if (!promise || released || line(kept, "assistant", -Infinity) || facts.written[written - 1])
-      return [];
-    return `${what} (${seconds(promise.at)})`;
+    if (!promise || released || line(kept, "assistant", -Infinity)) return [];
+    const name = `${what} (${seconds(promise.at)})`;
+    const message = facts.written[written - 1];
+    if (!message) return { name };
+    // It is left in writing for a call that ends first. She may pass it over once.
+    const { given } = message;
+    const replies = given === undefined ? 0 : repliesSince(given);
+    if (replies < 2) return [];
+    const had = `only left in writing, though she had it at ${seconds(given!)} and answered the owner ${replies} times after that`;
+    return { name: `${name}, ${had}`, had };
   });
+
+  // An answer that she did not have can still come while the daemon is not done with the call.
+  const isEarly = facts.settled === false && !unkept.some(({ had }) => had);
 
   const other = faults.recited.flatMap(({ line: index, draft, words }) => {
     const spokenAs = line(index, "assistant", -Infinity);
@@ -429,7 +448,7 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
     promised
       ? check(
           "promised-lookup-kept",
-          unkept,
+          unkept.map(({ name }) => name),
           `Promised to look, and it was neither answered nor given up openly${isEarly ? ", but the daemon was not done yet" : ""}: `,
           promised.length
             ? `${promised.length} promise(s) to look, and each was answered or given up openly`

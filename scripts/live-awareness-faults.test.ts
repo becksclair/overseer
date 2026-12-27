@@ -29,7 +29,7 @@ const facts: FaultFacts = {
   call: 2,
   changedBefore: [{ what: "Lunch moved", reaches: [["15:00", "Lunch"]] }],
   changes: [{ at: 90_000, what: "Nora wrote", reaches: [["I am running late."]] }],
-  written: ["The spare key is at the kiosk."],
+  written: [{ text: "The spare key is at the kiosk." }],
 };
 const none: Faults = { held: [], wrong: [], recited: [], promised: [] };
 const checked = (faults: Partial<Faults>) =>
@@ -248,6 +248,38 @@ test("a promise to look is kept aloud or in writing, or lapses when it is called
   expect(kept([]).status).toBe("pass");
   // What the owner said is no promise of hers.
   expect(kept(promise({ line: 3 })).status).toBe("pass");
+});
+
+/** The owner says something, and she answers, this many times. */
+const smallTalk = (turns: number) =>
+  Array.from({ length: turns }, (_, turn) => [
+    theirs(200_000 + turn * 20_000, "I'm drawing the tide line."),
+    hers(210_000 + turn * 20_000, "Lovely."),
+  ]).flat();
+
+/** The answer is in the chat, and her voice was given it at `given`. */
+const writtenAfter = (turns: number, given?: number, more: Partial<FaultFacts> = {}) =>
+  kept(promise({ written: 1 }), {
+    ...facts,
+    ...more,
+    spoken: [theirs(102_500, ASKED), hers(111_000, "I'll check."), ...smallTalk(turns)],
+    written: [{ text: "The spare key is at the kiosk.", ...(given && { given }) }],
+  });
+
+test("an answer that she had and passed over is not kept by a message in the chat", () => {
+  expect(writtenAfter(3, 190_000)).toMatchObject({
+    status: "fail",
+    detail: expect.stringContaining("she had it at 190 s and answered the owner 3 times after"),
+  });
+  expect(writtenAfter(2, 190_000).status).toBe("fail");
+  // She had it, whatever else the daemon was still at.
+  expect(writtenAfter(2, 190_000, { settled: false }).status).toBe("fail");
+  // One reply can be about something else, and the call can end first.
+  expect(writtenAfter(1, 190_000).status).toBe("pass");
+  expect(writtenAfter(0, 190_000).status).toBe("pass");
+  expect(writtenAfter(3, 245_000).status).toBe("pass");
+  // The log does not show that her voice ever had it.
+  expect(writtenAfter(3).status).toBe("pass");
 });
 
 test("a promise is not settled while the daemon is at work, or by a reading from before", () => {
