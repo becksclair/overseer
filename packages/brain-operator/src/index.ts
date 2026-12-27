@@ -4843,8 +4843,12 @@ function agentTools(
           observed = requestedModel(body, model.id);
         }
       : undefined;
+  // Where a tool can start a helper that only reads, the refusal of a held call says so.
+  const held = binding.tools.some((tool) => tool.readsOnly)
+    ? `${HELD_FOR_OWNER} ${HELD_MAY_STILL_READ}`
+    : HELD_FOR_OWNER;
   const buildDefinition = (tool: OperatorToolBinding["tools"][number]): AgentTool => {
-    const { name, description, inputSchema, validateRawArguments } = tool;
+    const { name, description, inputSchema, validateRawArguments, readsOnly } = tool;
     // What the model sends is parsed as input, so defaulted fields stay optional.
     const parameters: Record<string, unknown> = inputSchema.toJSONSchema({ io: "input" });
     delete parameters.$schema;
@@ -4904,7 +4908,8 @@ function agentTools(
       replay: "never",
       execute: async (toolCallId, raw, signal) => {
         // What the owner added may call this off or change it. Code cannot tell, so it is read first.
-        if (ownerAdded()) return toolText(HELD_FOR_OWNER, true);
+        // What only reads has nothing to call off.
+        if (ownerAdded() && !readsOnly?.(raw)) return toolText(held, true);
         // Pi's tool_execution_start also fires for invalid and truncated calls.
         const { args, activity, review } = captions ? splitActivity(raw) : { args: raw };
         let reviewing: string | undefined;
@@ -5083,6 +5088,8 @@ const denied = (reason: string) => ({ kind: "denied", reason });
 
 const HELD_FOR_OWNER =
   "Not started: something was added to this request that you have not read yet. What was asked before still stands unless the addition changes it. Read the addition first, then make this call again if it is still wanted. The calls of one response are taken up together, and more may be added before your next one, so put in one response every call that does not need another's result.";
+const HELD_MAY_STILL_READ =
+  "A helper that only reads, spawn_agent with reads_only set to true, can start although an addition is unread.";
 
 const isRecording = (mime: string) => /^(?:audio|video)\//.test(mime);
 

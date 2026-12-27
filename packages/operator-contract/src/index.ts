@@ -429,6 +429,11 @@ export type OperatorToolBinding = {
     withoutSecrets?: (args: unknown) => unknown;
     /** A public lookup may repeat this named subject from the owner's current request. */
     publicSubjectField?: string;
+    /**
+     * Whether a call with these arguments can only read: it changes and sends nothing, so it does
+     * not wait for something that was added to the request and that the model has not read.
+     */
+    readsOnly?: (args: unknown) => boolean;
   }[];
   invoke(
     name: string,

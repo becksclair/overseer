@@ -1548,3 +1548,159 @@ test("a wait for a worker ends when the owner adds something, so that it gets re
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a worker that only reads starts past an unread addition, and closing it on that addition ends it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-reads-"));
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  const stateDirectory = join(dir, "plugin-state");
+  const work = Promise.withResolvers<string>();
+  const coordinator = new BrainSubagentCoordinator({
+    brain: makeFakeBrainFactory(() => work.promise),
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool: new PortableMcpPool({
+      grants: new PortableMcpGrants(ledger.database),
+      stateStore: ledger.plugins,
+      stateDirectory,
+    }),
+    stateDirectory,
+    resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+  });
+  try {
+    ledger.startSessionConnection("voice-1", "openai", "desktop");
+    using timers = stoppedClock();
+    const binding = coordinator.bind({
+      sessionId: "voice-1",
+      threadGeneration: 1,
+      isCurrent: () => true,
+    });
+    const spawnTool = binding.tools.find((tool) => tool.name === "spawn_agent")!;
+    expect(spawnTool.readsOnly!({ reads_only: true })).toBe(true);
+    for (const args of [{}, { reads_only: false }, { reads_only: "true" }, undefined])
+      expect(spawnTool.readsOnly!(args)).toBe(false);
+    expect(binding.tools.filter((tool) => tool.readsOnly)).toEqual([spawnTool]);
+
+    const job = { task_name: "Look", message: "Find the note", reads_only: true };
+    expect(
+      await binding.invoke(
+        "spawn_agent",
+        { ...job, purchase_approval: "approval-1" },
+        { toolCallId: "click" },
+      ),
+    ).toMatchObject({ kind: "denied", reason: expect.stringContaining("makes no click") });
+
+    const spawning = Promise.resolve(
+      binding.invoke("spawn_agent", job, { toolCallId: "spawn", ownerAdded: () => true }),
+    );
+    await timers.pass(400);
+    const spawned = (await spawning) as { data: { agentId: string } };
+    expect(spawned).toMatchObject({ data: { status: "running", readsOnly: true } });
+    const { agentId } = spawned.data;
+    expect(
+      await binding.invoke(
+        "send_input",
+        { target: agentId, message: "Click it", interrupt: true, purchase_approval: "approval-1" },
+        { toolCallId: "click-later" },
+      ),
+    ).toMatchObject({ kind: "denied", reason: expect.stringContaining("makes no click") });
+
+    // The addition took the lookup back.
+    expect(
+      await binding.invoke("close_agent", { target: agentId }, { toolCallId: "close" }),
+    ).toMatchObject({ data: { status: "closed" } });
+    work.resolve("found it");
+    await timers.pass(1_000);
+    expect(ledger.subagents.get(agentId)?.status).toBe("closed");
+    expect(ledger.subagents.listEvents(agentId).map((e) => e.eventType)).not.toContain("completed");
+  } finally {
+    work.resolve("done");
+    await coordinator.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a worker that only reads stays one for later instructions, also after a restart", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-reads-restart-"));
+  const pluginsRoot = join(dir, "plugins");
+  const stateDirectory = join(dir, "plugin-state");
+  const pluginDir = join(pluginsRoot, "notes-plugin");
+  mkdirSync(pluginDir, { recursive: true });
+  writeFileSync(
+    join(pluginDir, "plugin.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name: "notes-plugin",
+      description: "Notes fixture",
+    }),
+  );
+  const ledgers: Ledger[] = [];
+  const coordinators: BrainSubagentCoordinator[] = [];
+  const start = () => {
+    const ledger = new Ledger(join(dir, "ledger.sqlite"));
+    const coordinator = new BrainSubagentCoordinator({
+      // Answers with the tools it was given.
+      brain: makeFakeBrainFactory(
+        (_id, _prompt, _turn, tools) => tools?.tools.map(({ name }) => name).join(" ") ?? "",
+      ),
+      store: ledger.subagents,
+      stateStore: ledger.plugins,
+      pool: new PortableMcpPool({
+        grants: new PortableMcpGrants(ledger.database),
+        stateStore: ledger.plugins,
+        stateDirectory,
+        roots: [pluginsRoot],
+      }),
+      stateDirectory,
+      pluginsRoots: [pluginsRoot],
+      resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+    });
+    ledgers.push(ledger);
+    coordinators.push(coordinator);
+    const binding = coordinator.bind({
+      sessionId: "voice-1",
+      threadGeneration: 1,
+      isCurrent: () => true,
+      authorizePluginCall: async () => true,
+    });
+    let calls = 0;
+    const call = (name: string, args: Record<string, unknown>) =>
+      binding.invoke(name, args, { toolCallId: `call-${++calls}` }) as Promise<{
+        data: { agentId: string; summary: string; readsOnly?: boolean };
+      }>;
+    return { ledger, call };
+  };
+  try {
+    const first = start();
+    first.ledger.startSessionConnection("voice-1", "openai", "desktop");
+    first.ledger.plugins.upsertInstallation({ plugin: "notes-plugin", enabled: true });
+    const spawn = (more: Record<string, unknown>) =>
+      first.call("spawn_agent", {
+        task_name: "Look",
+        message: "Find the note",
+        plugins: ["notes-plugin"],
+        ...more,
+      });
+    const reader = (await spawn({ reads_only: true })).data;
+    const writer = (await spawn({})).data;
+    expect(reader.summary).not.toContain("ask_to_buy");
+    expect(writer.summary).toContain("ask_to_buy");
+
+    const second = start();
+    for (const [worker, readsOnly] of [
+      [reader, true],
+      [writer, undefined],
+    ] as const) {
+      const { data } = await second.call("send_input", {
+        target: worker.agentId,
+        message: "And the next one",
+      });
+      expect(data.readsOnly).toBe(readsOnly);
+      expect(data.summary.includes("ask_to_buy")).toBe(!readsOnly);
+    }
+  } finally {
+    for (const coordinator of coordinators) await coordinator.close();
+    for (const ledger of ledgers) ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

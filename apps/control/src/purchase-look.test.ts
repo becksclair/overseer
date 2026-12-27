@@ -718,6 +718,19 @@ describe("a later look", () => {
     expect(at.shop.orders).toBe(1);
   });
 
+  test("opens the list again also if its start says that it only reads", async () => {
+    let seen = "";
+    const at = await shopping(async ({ opens }) => (seen = await opens("/orders")));
+    await at.order([
+      spawn("Buy"),
+      (request) => spawn("Look", { look_after_purchase: approvalIn(request), reads_only: true }),
+      "answers",
+    ]);
+    await until(() => seen !== "", "the look to read the list");
+    // Opening an address is not marked as reading, and the look may all the same.
+    expect(seen).toContain("No orders");
+  });
+
   test("cannot click, type, ask or open anything else, whatever the plugin may do", async () => {
     const tried: string[] = [];
     let names: string[] = [];

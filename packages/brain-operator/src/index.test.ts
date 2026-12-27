@@ -2871,6 +2871,49 @@ describe("brain tools", () => {
     expect(fixture.requests[1]!.toolOutputs.join()).toContain("Not started");
     // Work for a phone caller can be added to as well, so it does not say who added it.
     expect(fixture.requests[1]!.toolOutputs.join()).not.toContain("owner");
+    // Nothing here can start a helper that only reads.
+    expect(fixture.requests[1]!.toolOutputs.join()).not.toContain("reads_only");
+    expect(fixture.requests[1]!.lastUserText).toContain("leave it");
+  });
+
+  test("a call that only reads starts although an addition is unread, and the others are held", async () => {
+    const { fixture, operator } = await setup();
+    const started: unknown[] = [];
+    const tools: OperatorToolBinding = {
+      tools: [
+        {
+          name: "spawn_agent",
+          description: "Starts a helper.",
+          inputSchema: z.strictObject({ reads_only: z.boolean().optional() }),
+          readsOnly: (args) => (args as { reads_only?: unknown }).reads_only === true,
+        },
+      ],
+      async invoke(_name, args) {
+        started.push(args);
+        return { kind: "denied", reason: "Unavailable" };
+      },
+    };
+    fixture.callToolsFor("start", [
+      { name: "spawn_agent", args: { reads_only: true } },
+      { name: "spawn_agent", args: {} },
+      { name: "spawn_agent", args: { reads_only: false } },
+    ]);
+    fixture.pause();
+    const events = await subscribe(operator);
+    const asked = fixture.nextRequest();
+    await operator.dispatch(modelPrompt("start", "start"), { tools });
+    await asked;
+    await operator.dispatch({ ...modelPrompt("steer", "leave it"), delivery: "steer" });
+    fixture.resume();
+    await untilTerminal(events);
+    expect(started).toEqual([{ reads_only: true }]);
+    const [read, unmarked, writes] = fixture.requests[1]!.toolOutputs;
+    expect(read).toContain("Unavailable");
+    for (const held of [unmarked, writes]) {
+      expect(held).toContain("Not started");
+      expect(held).toContain("reads_only");
+    }
+    // The addition reaches the model right after the call that was let through.
     expect(fixture.requests[1]!.lastUserText).toContain("leave it");
   });
 
