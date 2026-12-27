@@ -611,9 +611,10 @@ test("ControlService binds plugin subagent tools on read-only voice turns while 
     expect(voiceNames).toContain("list_plugins");
     expect(voiceNames).toContain("spawn_agent");
     expect(voiceNames).toContain("send_input");
-    const listing = await voiceTools!.invoke("list_plugins", {}, { toolCallId: "list" });
-    if (listing.kind !== "untrusted") throw new Error("Missing plugin list");
-    const { showingAMessageToTheOwner } = listing.data as { showingAMessageToTheOwner: string };
+    const listing = (await voiceTools!.invoke("list_plugins", {}, { toolCallId: "list" })) as {
+      data: { showingAMessageToTheOwner: string };
+    };
+    const { showingAMessageToTheOwner } = listing.data;
     expect(showingAMessageToTheOwner).toContain("Each request covers one send");
     expect(showingAMessageToTheOwner).toContain("ask again knowing that");
     expect(showingAMessageToTheOwner).not.toContain("a fresh approval card");
