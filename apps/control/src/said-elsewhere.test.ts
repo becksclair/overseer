@@ -22,6 +22,7 @@ import {
   tick,
 } from "./main-conversation-fixture.ts";
 import {
+  describeRemovals,
   describeSaid,
   joinLate,
   listApprovals,
@@ -220,6 +221,12 @@ const removeOne = () => {
   byHand({ action: "delete", id, revision });
 };
 
+/** What stands beside the list of rules about those that were removed. */
+const besideRules = (sessionId = MAC) =>
+  describeRemovals(ledger.database, sessionId, "Europe/Madrid");
+const removedAt = (time: string) =>
+  `The owner removed a standing rule in Settings: Fri, 20 Nov 2026, ${time} (Europe/Madrid). The words that it was made from can still stand in what was said before.`;
+
 describe("a rule that the owner removed in Settings", () => {
   const REMOVED =
     "The owner removed a standing rule here. Those that still hold are in the current list.";
@@ -242,19 +249,6 @@ describe("a rule that the owner removed in Settings", () => {
     expect(mac.lines()).toEqual([]);
   });
 
-  test("is told to a thread that has the words itself, also while a call is up", () => {
-    exchange(MAC, "Always sign with the boathouse.", "Saved.");
-    record(MAC, "message", {});
-    record(MAC, "message", {});
-    const mac = threadOf(MAC, { onlyOtherLane: true });
-    mac.ask();
-    minutes(1);
-    removeOne();
-    expect(mac.lines()).toEqual(["[Settings, Fri, 20 Nov 2026]", `15:01 ${REMOVED}`]);
-    expect(mac.lines()).toEqual([]);
-    expect(reads()).toEqual([]);
-  });
-
   test("comes with the old words, also if the thread first worked for a call", () => {
     exchange(PHONE, "Always sign with the boathouse.", "Saved.");
     minutes(1);
@@ -274,40 +268,16 @@ describe("a rule that the owner removed in Settings", () => {
     expect(lines).toContain(`15:01 ${REMOVED}`);
   });
 
-  test("is told again if the prompt with it never arrived", () => {
-    exchange(MAC, "Always sign with the boathouse.", "Saved.");
-    const mac = threadOf(MAC);
-    minutes(1);
-    removeOne();
-    expect(mac.read()!.text).toContain(REMOVED);
-    expect(mac.lines()).toContain(`15:01 ${REMOVED}`);
-  });
-
-  test("is no news for words that a Reset cleared", () => {
-    exchange(MAC, "Always sign with the boathouse.", "Saved.");
-    minutes(1);
-    removeOne();
-    minutes(1);
-    reset(ledger, MAC);
-    minutes(1);
-    exchange(MAC, "How is the weather?", "Dry.");
-    expect(threadOf(MAC).lines()).toEqual([]);
-  });
-
   test("is told whatever a session is called", () => {
     startSession(ledger, "settings");
     exchange("settings", "Always sign with the boathouse.", "Saved.");
-    const mac = threadOf(MAC);
-    expect(mac.lines().join()).toContain("Always sign with the boathouse.");
-    exchange(MAC, "Fine.", "Good.");
     minutes(1);
     removeOne();
     minutes(1);
     exchange("settings", "Write to the roaster.", "Sent.");
-    const lines = mac.lines();
+    const lines = threadOf(MAC).lines();
     expect(lines).toContain(`15:01 ${REMOVED}`);
     expect(lines.join()).toContain("Write to the roaster.");
-    expect(mac.lines()).toEqual([]);
   });
 
   test("is one line for several with nothing said in between", () => {
@@ -323,7 +293,7 @@ describe("a rule that the owner removed in Settings", () => {
     ]);
   });
 
-  test("stands beside a summary and among the words that its handle opens", () => {
+  test("stands among the words that the handle beside a summary opens", () => {
     const mac = threadOf(MAC);
     exchange(MAC, "Always sign with the boathouse.", "Saved.");
     exchange(PHONE, "And with the pier.", "Saved.");
@@ -331,9 +301,6 @@ describe("a rule that the owner removed in Settings", () => {
     removeOne();
     mac.ask();
     const beside = describeSaid(mac.marks, "Europe/Madrid")!;
-    expect(beside).toContain(
-      "The owner removed a standing rule in Settings, last on Fri, 20 Nov 2026, 15:01 (Europe/Madrid).",
-    );
     const [handle] = beside.match(/said_\w+/u)!;
     const opened = openSaid(
       ledger.database,
@@ -368,8 +335,44 @@ describe("a rule that the owner removed in Settings", () => {
     minutes(1);
     removeOne();
     expect(start(MAC)).toContain(`15:01 ${line}`);
-    // A call on the phone itself starts with these words, and nothing was typed elsewhere.
-    expect(start(PHONE)).toContain(`15:01 ${line}`);
+    // A call on the phone itself starts with these words, and has the removal beside its rules.
+    expect(start(PHONE)).toBeUndefined();
+  });
+
+  test("is told beside the rules in every session, however much was said since", () => {
+    exchange(PHONE, "Always sign with the boathouse.", "Saved.");
+    expect(besideRules()).toBeUndefined();
+    minutes(1);
+    removeOne();
+    for (let more = 0; more < 20; more++) exchange(PHONE, "How is the weather?", "Dry.");
+    ledger.conversation.withhold(PHONE);
+    expect([besideRules(MAC), besideRules(PHONE)]).toEqual([
+      removedAt("15:01"),
+      removedAt("15:01"),
+    ]);
+    minutes(24 * 60);
+    removeOne();
+    expect(besideRules()).toBe(
+      "The owner removed 2 standing rules in Settings: Fri, 20 Nov 2026, 15:01; Sat, 21 Nov 2026, 15:01 (Europe/Madrid). The words that they were made from can still stand in what was said before.",
+    );
+  });
+
+  test("is told beside the rules until a Reset has cleared the words from before it everywhere", () => {
+    exchange(MAC, "Always sign with the boathouse.", "Saved.");
+    exchange(PHONE, "And with the pier.", "Saved.");
+    minutes(1);
+    removeOne();
+    minutes(1);
+    reset(ledger, MAC);
+    minutes(1);
+    exchange(MAC, "How is the weather?", "Dry.");
+    // The phone still has words from before.
+    expect(besideRules()).toBe(removedAt("15:01"));
+    reset(ledger, PHONE);
+    expect(besideRules()).toBeUndefined();
+    expect(threadOf(PHONE).lines().join()).not.toContain(REMOVED);
+    removeOne();
+    expect(besideRules()).toBe(removedAt("15:03"));
   });
 
   test("is no news to a thread that begins after it and is told of nothing older", () => {

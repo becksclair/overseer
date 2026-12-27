@@ -1,13 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { LateBackground, OperatorLane } from "@overseer/operator-contract";
-import {
-  areNamed,
-  asCarried,
-  CONTEXT_SNAPSHOT_LIMITS,
-  joinSources,
-  voiceTurnLeg,
-  type Sources,
-} from "@overseer/protocol";
+import { areNamed, asCarried, joinSources, voiceTurnLeg, type Sources } from "@overseer/protocol";
 import type { KeptPromise, RuleChangeLine } from "@overseer/provider-openai";
 import { z } from "zod";
 import { endedSentence } from "./call-episodes.ts";
@@ -104,8 +97,6 @@ const markSchema = z.object({
   said: z.record(z.string(), heardSchema),
   /** The times of the first and the last message that the text is about, if it is about any. */
   times: z.object({ from: z.string(), to: z.string() }).optional(),
-  /** The rules removed in Settings that it told of, for words that the thread had before. */
-  removed: z.array(z.object({ sequence: sequenceSchema, at: z.string() })).optional(),
 });
 export type SaidMark = z.infer<typeof markSchema>;
 
@@ -132,12 +123,6 @@ function readMarks(marks: readonly unknown[]) {
     for (const sequence of sequences) heard.get(sessionId)!.open.delete(sequence);
   return heard;
 }
-
-/** The rules removed in Settings that a thread was told of for the words that it had, by time. */
-const removalsTold = (marks: readonly unknown[]) =>
-  marks
-    .flatMap((mark) => markSchema.safeParse(mark).data?.removed ?? [])
-    .toSorted((a, b) => compare(a.at, b.at));
 
 /** The parts of a leg that no span covers. */
 function gapsBetween(spans: readonly Span[], { archived, last }: Leg): Span[] {
@@ -195,9 +180,6 @@ const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 type Said = Pick<Entry, "sessionId" | "sequence" | "at">;
 const byTime = (a: Said, b: Said) =>
   compare(a.at, b.at) || compare(a.sessionId, b.sessionId) || a.sequence - b.sequence;
-
-/** Comes after the ID of every session, and after every time. */
-const LAST_ID = "\u{10FFFF}";
 
 const bytes = (text: string) => Buffer.byteLength(text);
 export const drawsOnOutside = (sources: Sources) => !areNamed(sources) || sources.length > 0;
@@ -949,30 +931,28 @@ const rulesRemoved = (database: Database) =>
 /**
  * What was said, with every rule in its place that the owner removed in Settings after the first of
  * it. An order that a rule was made from would otherwise read as if it still held. It is asked of the
- * ledger each time that old words are shown, so nobody has to note who was shown what. `besides` are
- * removals that are told whatever is shown.
+ * ledger each time that old words are shown, so nobody has to note who was shown what.
  */
 function withRemovals(
   database: Database,
   words: readonly Entry[],
   tell: (count: number) => string,
-  besides: readonly ChangeByHand[] = [],
 ): Entry[] {
-  const first = words.toSorted(byTime)[0]?.at ?? LAST_ID;
-  const removed = rulesRemoved(database).filter(
-    ({ sequence, at }) => at >= first || besides.some((change) => change.sequence === sequence),
-  );
-  const lines = removed.map(({ at }): Entry => ({
-    sessionId: NO_SESSION,
-    sequence: 0,
-    at,
-    place: "Settings",
-    text: "",
-    note: "",
-    isGiven: false,
-    isSpoken: false,
-    sources: [],
-  }));
+  const [first] = words.toSorted(byTime);
+  if (!first) return [];
+  const lines = rulesRemoved(database)
+    .filter(({ at }) => at >= first.at)
+    .map(({ at }): Entry => ({
+      sessionId: NO_SESSION,
+      sequence: 0,
+      at,
+      place: "Settings",
+      text: "",
+      note: "",
+      isGiven: false,
+      isSpoken: false,
+      sources: [],
+    }));
   const all: Entry[] = [];
   let count = 0;
   for (const entry of [...words, ...lines].toSorted(byTime)) {
@@ -985,22 +965,39 @@ function withRemovals(
 }
 
 /**
- * The rules removed since the first words of a session that its thread, or a call in it, can still
- * have. A call starts with the `newest` messages alone.
+ * The same beside the list of rules, for whoever has words from before that nobody shows them now:
+ * the thread's own, a summary, or the dialogue that a call starts with. It is told whether or not the
+ * old words are in view, as nothing knows that for sure. Only a Reset ends it, once no session has
+ * words from before the removal.
  */
-function removedSinceOwnWords(database: Database, sessionId: string, newest?: number) {
-  const { at } = database
-    .query<{ at: string | null }, [string, number]>(`
-      SELECT min(at) AS at FROM (
-        SELECT e.created_at AS at FROM session_events e
-        JOIN conversation_legs leg ON leg.session_id = e.session_id
-        WHERE e.session_id = ? AND leg.kind <> 'objective'
-          AND e.sequence > leg.cleared_through_sequence AND e.event_type IN (${HISTORY_EVENT_TYPES})
-        ORDER BY e.sequence ${newest === undefined ? "" : "DESC"} LIMIT ?
-      )
+export function describeRemovals(
+  database: Database,
+  sessionId: string,
+  timeZone: string | undefined,
+): string | undefined {
+  const all = rulesRemoved(database);
+  if (all.length === 0) return;
+  const { first } = database
+    .query<{ first: string | null }, [string]>(`
+      SELECT min((
+        SELECT e.created_at FROM session_events e
+        WHERE e.session_id = leg.session_id AND e.sequence > leg.cleared_through_sequence
+          AND e.event_type IN (${HISTORY_EVENT_TYPES})
+        ORDER BY e.sequence LIMIT 1
+      )) AS first
+      FROM ${LEGS_FOR({ lane: "work" })} leg
+      WHERE leg.session_id = ? OR leg.session_id IN (SELECT session_id FROM conversation_legs)
     `)
-    .get(sessionId, newest ?? 1)!;
-  return at === null ? [] : rulesRemoved(database).filter((change) => change.at >= at);
+    .get(sessionId)!;
+  const removed = all.filter(({ at }) => first !== null && at >= first);
+  if (removed.length === 0) return;
+  const clock = clockIn(timeZone);
+  const times = removed.map(({ at }) => `${clock.day(at)}, ${clock.time(at)}`).join("; ");
+  const [what, words] =
+    removed.length === 1
+      ? ["a standing rule", "it was"]
+      : [`${removed.length} standing rules`, "they were"];
+  return `The owner removed ${what} in Settings: ${times} (${clock.zone}). The words that ${words} made from can still stand in what was said before.`;
 }
 
 /**
@@ -1144,27 +1141,16 @@ export function readSaidElsewhere(
 
   const { omitted } = newest;
   const limit = Math.min(MESSAGE_BYTES, Math.floor(SAID_BYTES / (late.length || 1)));
-  const words = [...newest.entries, ...late.map((entry) => shorten(entry, limit, more))].toSorted(
+  const entries = [...newest.entries, ...late.map((entry) => shorten(entry, limit, more))].toSorted(
     byTime,
   );
-  // The thread has the words of its own session from before, so it is told once of what came after.
-  const known = new Set(removalsTold(told).map(({ sequence }) => sequence));
-  const removed = removedSinceOwnWords(database, readerId).filter(
-    ({ sequence }) => !known.has(sequence),
-  );
-  const entries = withRemovals(database, words, RULES_REMOVED.brain, removed);
   if (entries.length === 0) {
     if (isIdle) return;
     return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [], stated: [] };
   }
 
-  // Only what was said has a time that a handle can open.
-  const times = words.length > 0 ? { from: words[0]!.at, to: words.at(-1)!.at } : omitted;
-  const mark: SaidMark = {
-    said,
-    ...(times && { times: omitted ? spanning(times, omitted) : times }),
-    ...(removed.length > 0 && { removed: removed.map(({ sequence, at }) => ({ sequence, at })) }),
-  };
+  const times = { from: entries[0]!.at, to: entries.at(-1)!.at };
+  const mark: SaidMark = { said, times: omitted ? spanning(times, omitted) : times };
   const clock = clockIn(timeZone, withSeconds);
   const recaps = omitted ? recapsIn(database, readerId, omitted) : [];
   const given = recaps.slice(0, MAX_RECAPS).filter(({ isGiven }) => isGiven);
@@ -1188,14 +1174,14 @@ export function readSaidElsewhere(
         ]
       : []),
     ...(entries.some(({ isNamed }) => isNamed) ? [NOT_REPEATED_COST] : []),
-    render(entries, clock).text,
+    render(withRemovals(database, entries, RULES_REMOVED.brain), clock).text,
     "--- END WHAT WAS SAID ELSEWHERE ---",
   ].join("\n");
 
   recordGiven(
     database,
     { sessionId: readerId, threadId, lane: lane ?? "work" },
-    words,
+    entries,
     given.map(({ pointer }) => pointer),
   );
   const drawn = joinSources([
@@ -1206,7 +1192,7 @@ export function readSaidElsewhere(
   ]);
   return {
     text,
-    sources: asCarried(joinSources([drawn, sourcesFor(words, readerId)])),
+    sources: asCarried(joinSources([drawn, sourcesFor(entries, readerId)])),
     told: mark,
     // The owner's own words and what came from nowhere else count as they do in the thread itself.
     untrusted: [
@@ -1228,21 +1214,11 @@ export function describeSaid(
   timeZone: string | undefined,
 ): string | undefined {
   const all = told.flatMap((mark) => markSchema.safeParse(mark).data?.times ?? []);
-  const removed = removalsTold(told).at(-1);
+  if (all.length === 0) return;
+  const { from, to } = all.reduce(spanning);
   const clock = clockIn(timeZone);
-  return (
-    [
-      all.length > 0 && describeLeftOut(all.reduce(spanning), clock),
-      removed &&
-        `The owner removed a standing rule in Settings, last on ${clock.day(removed.at)}, ${clock.time(removed.at)} (${clock.zone}). Those that still hold are in the current list.`,
-    ]
-      .filter(Boolean)
-      .join(" ") || undefined
-  );
+  return `The summary may leave out some of what you were told earlier of what was said elsewhere, from ${clock.day(from)}, ${clock.time(from)}, to ${clock.day(to)}, ${clock.time(to)} (${clock.zone}). With ${handleOf(from, to)}, peek_context opens all of it.`;
 }
-
-const describeLeftOut = ({ from, to }: Stretch, clock: Clock) =>
-  `The summary may leave out some of what you were told earlier of what was said elsewhere, from ${clock.day(from)}, ${clock.time(from)}, to ${clock.day(to)}, ${clock.time(to)} (${clock.zone}). With ${handleOf(from, to)}, peek_context opens all of it.`;
 
 /**
  * How much a call starts with of what was typed. The instructions of a call are short, and its Brain
@@ -1361,14 +1337,10 @@ export function readTypedElsewhere(
     );
   }
   const { entries, omitted } = newest;
-  // The last messages of its own session come with the call, without a time.
-  const { maxItems } = CONTEXT_SNAPSHOT_LIMITS.dialogue;
-  const removed = removedSinceOwnWords(database, callerId, maxItems);
-  const all = withRemovals(database, entries, RULES_REMOVED[locale], removed);
-  if (all.length === 0) return;
+  if (entries.length === 0) return;
   const lines = [
     ...(omitted ? [texts.omitted(handleOf(new Date(0).toISOString(), newestAt(database)))] : []),
-    render(all, clockIn(timeZone)).text,
+    render(withRemovals(database, entries, RULES_REMOVED[locale]), clockIn(timeZone)).text,
   ].map((line) => line.replaceAll(/>{3,}/gu, ">").replaceAll(/<{3,}/gu, "<"));
   return {
     text: [texts.header, "<<<typed", ...lines, "typed>>>"].join("\n"),
@@ -1747,6 +1719,9 @@ export function joinLate(...parts: (LateBackground | undefined)[]): LateBackgrou
     untrusted: [...new Set(found.flatMap(({ untrusted = ["background"] }) => untrusted))],
   };
 }
+
+/** Comes after the ID of every session. */
+const LAST_ID = "\u{10FFFF}";
 
 type Cut = {
   excerpt: string;
