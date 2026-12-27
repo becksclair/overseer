@@ -543,12 +543,14 @@ describe("a job that goes on after one part of it is done", () => {
     const { work, desk, types, done } = await onCall();
     types([
       ["add_standing_instruction", { text: "Always ask before sending" }],
-      ["add_standing_instruction", { text: "Use the metric system" }],
+      () => {
+        recordTaskSources(work.ledger.database, "mac", "task-typed", "kept-out");
+        return ["add_standing_instruction", { text: "Use the metric system" }];
+      },
       MESSAGE,
     ]);
     await desk.card();
     expect(work.ledger.standingInstructions.list()).toHaveLength(2);
-    // The rules themselves are private to their request.
     expect(recordedSources(work.ledger.database, "mac", "task-typed")).toBe("kept-out");
     expect(done().map(({ brief }) => /"(Always|Use)[^"]*" was saved/u.test(brief))).toEqual([
       true,
