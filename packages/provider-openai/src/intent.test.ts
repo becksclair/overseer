@@ -1648,6 +1648,102 @@ test("what a turn answers is told only once the jobs are judged too", async () =
   expect(told).toEqual(["jobs", "no state", "itself"]);
 });
 
+/** The judge of the intent, and the second look at the reply to what she just said. */
+const lookedTwice = async (
+  intent: string,
+  reply: { choice: string; confidence: number } | "fails",
+  request: Partial<TurnIntentRequest> = {},
+) => {
+  const looks: { input: unknown[] }[] = [];
+  let answer: TurnAnswer | undefined;
+  const classify = createDecisionsClassifier({
+    apiKey: "dummy-key",
+    fetch: (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.questions[0].name !== "reply")
+        return Response.json({ answers: [{ choice: intent, confidence: 0.7 }] });
+      looks.push(body);
+      return reply === "fails"
+        ? Response.json({}, { status: 500 })
+        : Response.json({ answers: [reply] });
+    }) as unknown as typeof fetch,
+  });
+  const verdict = await classify({
+    dialogue: [
+      user("Which beans do I like?"),
+      { role: "assistant", text: "The Heron." },
+      { role: "assistant", text: "Shall I order one bag?" },
+      user("One bag, please."),
+    ],
+    askIfAsked: true,
+    kept: ["Order the Heron."],
+    onAnswer: (given) => (answer = given),
+    ...request,
+  });
+  return { verdict, looks, reply: answer?.reply };
+};
+
+test("an answer that goes ahead with what she just offered is work, though taken for talk", async () => {
+  const goesAhead = { choice: "goes_ahead", confidence: 0.8 };
+  for (const intent of ["none", "offer"])
+    expect(await lookedTwice(intent, goesAhead)).toMatchObject({
+      verdict: "delegate",
+      reply: goesAhead,
+    });
+  const busy = await lookedTwice("none", goesAhead, { activeTask: "Plan the week" });
+  expect(busy.verdict).toBe("steer");
+  // Nothing but what she said last and the reply, so nothing saved can tip it.
+  expect(busy.looks.map(({ input }) => input)).toEqual([
+    [
+      expect.objectContaining({ role: "developer" }),
+      expect.objectContaining({
+        role: "assistant",
+        content: [{ type: "output_text", text: "The Heron." }],
+      }),
+      expect.objectContaining({
+        role: "assistant",
+        content: [{ type: "output_text", text: "Shall I order one bag?" }],
+      }),
+      expect.objectContaining({
+        role: "user",
+        content: [{ type: "input_text", text: "One bag, please." }],
+      }),
+    ],
+  ]);
+});
+
+test("the second look only makes work of a clear go-ahead", async () => {
+  for (const reply of [
+    { choice: "declines", confidence: 0.99 },
+    { choice: "other", confidence: 0.99 },
+    { choice: "goes_ahead", confidence: 0.5 },
+    "fails",
+  ] as const)
+    expect((await lookedTwice("none", reply)).verdict).toBe("none");
+  const work = await lookedTwice("delegate", { choice: "declines", confidence: 0.99 });
+  expect(work).toMatchObject({ verdict: "delegate", reply: undefined });
+});
+
+test("there is no second look beyond the owner's direct reply to her", async () => {
+  const goesAhead = { choice: "goes_ahead", confidence: 0.99 };
+  for (const request of [
+    { askIfAsked: false },
+    { desktopMode: "on" },
+    { hiddenReply: { onAnswersTo: () => {} } },
+    { waitingTask: { offerId: "offer", instruction: "Order beans", state: "offered" } },
+    { dialogue: [user("One bag, please.")] },
+    // Something of theirs came in between, which was judged on its own.
+    {
+      dialogue: [
+        { role: "assistant", text: "Shall I order one bag?" },
+        user("Yes."),
+        user("Thanks."),
+      ],
+    },
+  ] as const satisfies readonly Partial<TurnIntentRequest>[])
+    expect((await lookedTwice("none", goesAhead, request)).looks).toEqual([]);
+});
+
 const judgePromise = (answers: { choice: string; confidence: number }[]) =>
   createPromiseJudge({ apiKey: "dummy-key", fetch: answering(answers).fetcher })({
     said: "The Marlin, I meant.",
