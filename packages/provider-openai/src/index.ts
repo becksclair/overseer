@@ -11860,6 +11860,7 @@ export class OpenAiLiveGateway {
     const finishedParts = trimmed(output.finishedParts);
     const about = wordsOf(output, call.locale);
     let answer: UnheardAnswer | undefined;
+    let appendsBefore = call.appends;
     /** `ending` is what she must be given to say, also if there is much before it. */
     const deliverResult = (summary: string, ending?: string) => {
       // Live rejects appends over 500 tokens. A byte is a conservative token bound.
@@ -11922,8 +11923,13 @@ export class OpenAiLiveGateway {
       }
       call.results.push(kept);
       if (call.results.length > MAX_RESULTS_KEPT) call.results.shift();
-      // One that is only noted goes out without an ID, so nothing else says whose it was.
-      this.diagnose(call, "call.result_given", { delegationId: id, status: output.status });
+      // One that is only noted goes out without an ID, and so do all parts of a long one but the last,
+      // so nothing else says whose they were.
+      this.diagnose(call, "call.result_given", {
+        delegationId: id,
+        status: output.status,
+        appends: { first: appendsBefore + 1, last: call.appends },
+      });
     };
     const deliverFailure = (failure: string) => {
       const before = finishedParts && outputPrompts.finishedBefore(finishedParts);
@@ -11967,6 +11973,8 @@ export class OpenAiLiveGateway {
         return "held_back";
     }
     input.beforeTold?.();
+    // From here on nothing waits, so all that goes out until it is told belongs to it.
+    appendsBefore = call.appends;
     if (asked && answered) {
       if (output.status === "completed") this.endWork(call, id);
       // Hers to add to what she said. It does not make her speak. It is followed like any other, from

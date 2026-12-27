@@ -162,6 +162,34 @@ test("the log names the request of every result that is with her, spoken or only
   }
 });
 
+test("the log says which of all that was sent to her belongs to a result", async () => {
+  const events: Record<string, unknown>[] = [];
+  const c = await asked({ heard: () => "awaited" }, HERS, {
+    onDiagnostic: (event) => void events.push(event),
+  });
+  await handedOver();
+  const long = `${"The courier stops at every kiosk. ".repeat(40)}${RESULT}`;
+  await c.answer({ status: "partial", summary: long });
+  await c.answer({ summary: "It leaves again at nine." });
+
+  const given = events.flatMap(({ type, appends }) => {
+    if (type !== "call.result_given") return [];
+    const { first, last } = appends as { first: number; last: number };
+    return [
+      c.socket.sent.flatMap(({ event_id, content }) => {
+        const count = Number(String(event_id).split("_").at(-1));
+        return count >= first && count <= last ? [String(content)] : [];
+      }),
+    ];
+  });
+  expect(given).toHaveLength(2);
+  expect(given[0]!.length).toBeGreaterThan(1);
+  expect(given[0]!.join(" ")).toContain(RESULT);
+  expect(given[0]!.join(" ")).not.toContain("It leaves again at nine.");
+  expect(given[1]!.join(" ")).toContain("It leaves again at nine.");
+  expect(given[1]!.join(" ")).not.toContain("kiosk");
+});
+
 test("what she is still saying when the result comes counts as well", async () => {
   const c = await asked({}, "Let me think.");
   await handedOver();

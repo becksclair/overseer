@@ -53,6 +53,8 @@ export type LogEntry = {
   sent?: boolean;
   /** Of a result that she was given: `partial` while more of the work goes on. */
   status?: string;
+  /** The first and the last thing that went out with it. Older logs do not have it. */
+  appends?: { first: number; last: number };
 };
 
 /** What she handed over or added to running work. Its times are those of the log. */
@@ -231,19 +233,14 @@ export function resultGiven(
 const withoutSpaces = (text: string) => text.replaceAll(/\s+/gu, "");
 
 /** What went out to her voice. */
-type Sent = Pick<Appended, "at" | "kind" | "content" | "delegationId">;
+type Sent = Pick<Appended, "eventId" | "content">;
 
-/** What can have gone out in one go for a request: silent parts, then one that ends them. */
-function deliveriesFor(id: string, sent: readonly Sent[]): string[][] {
-  const deliveries: string[][] = [[]];
-  for (const { kind, content, delegationId } of sent) {
-    // One for her to say does not always name its request.
-    if (kind === "thinking" || (kind === "commentary" && (delegationId ?? id) === id))
-      deliveries.at(-1)!.push(withoutSpaces(content));
-    if (kind !== "thinking") deliveries.push([]);
-  }
-  return deliveries;
-}
+/** What went out to her voice with a result, part by part, if the log says which that was. */
+const partsOf = ({ appends }: LogEntry, sent: readonly Sent[]) =>
+  sent.flatMap(({ eventId, content }) => {
+    const count = Number(eventId.slice(eventId.lastIndexOf("_") + 1));
+    return appends && count >= appends.first && count <= appends.last ? withoutSpaces(content) : [];
+  });
 
 /** Whether a text goes on with these parts, right after each other, up to its end. */
 const goesOnWith = ([part, ...later]: readonly string[], text: string): boolean =>
@@ -279,18 +276,14 @@ export function messageGiven(
   const id = requestOf(log, ledger, sessionId, taskId);
   if (id === undefined) return;
   const text = withoutSpaces(String(message?.payload?.text ?? ""));
-  const sentUntil = (given: number) =>
-    deliveriesFor(
-      id,
-      appended.filter((part) => part.at >= at && part.at <= given),
-    );
   const early = log.find(
     (entry) =>
       entry.type === GIVEN &&
       entry.status === "partial" &&
       entry.delegationId === id &&
+      timeOf(entry) >= at &&
       text !== "" &&
-      sentUntil(timeOf(entry)).some((parts) => holds(parts, text)),
+      holds(partsOf(entry, appended), text),
   );
   if (early) return timeOf(early);
 
@@ -496,19 +489,25 @@ export function mayBringCard(
   /** What they were already saying as they were given the motive is not it, unless it began work. */
   const saidRegardless = (word: (typeof words)[number]) => {
     const turn = turnOf(word)?.startMs;
-    if (turn === undefined || routed(turn).some(({ acted }) => acted)) return false;
+    if (turn === undefined || routed(turn).some(({ acted, heldBack }) => acted && !heldBack))
+      return false;
     const first = words.find(({ startMs = -Infinity }) => startMs + SLACK_MS >= turn);
     return first !== undefined && first.at < told;
   };
-  const asks = words.filter((word) => word.at >= told && !saidRegardless(word));
+  // It sleeps only once it has heard them out and holds no handoff any more.
+  const sleptSince = (word: (typeof words)[number]) =>
+    trace.some(({ type, at }) => type === "session.paused" && at > word.at);
+  const heard = words.filter((word) => word.at >= told);
+  const asks = heard.filter((word) => !saidRegardless(word));
   const last = asks.findLast(({ at }) => at <= since) ?? asks[0];
-  // They have not asked yet.
-  if (!last) return true;
+  if (!last) {
+    // They have not asked yet, or they did at the end of what they were already saying.
+    const end = heard.at(-1);
+    return !end || !sleptSince(end);
+  }
   // The word can be heard before the log has its turn. What was decided before it was another.
   const isDecided = routed(turnOf(last)?.startMs).some(({ at }) => Date.parse(at) >= last.at);
-  // It sleeps only once it has heard them out and holds no handoff any more.
-  const slept = trace.some(({ type, at }) => type === "session.paused" && at > last.at);
-  return !isDecided && !slept;
+  return !isDecided && !sleptSince(last);
 }
 
 /** What the log can miss the beginning of a judgment by, as its times are whole milliseconds. */
