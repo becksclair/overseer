@@ -537,7 +537,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     }),
   typedBrief: ({ askedOn, request }) => {
     return withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
-      return `This is only for you to know, for when they come to it. The owner has just typed a request ${whereAsked(askedOn, device)}${request === undefined ? ", about something private" : `: ${quoted}`}. It is answered there in writing, and what comes of it is told to you here.`;
+      return `This is only for you to know, for when they come to it. The owner has just typed a request ${whereAsked(askedOn, device)}${request === undefined ? ", about something private" : `: ${quoted}`}. It was not said to you on this call. The chat answers it there in writing, so an answer from you would be a second one. What comes of it is told to you here.`;
     });
   },
   endingBrief: ({

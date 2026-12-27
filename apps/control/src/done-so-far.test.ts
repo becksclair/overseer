@@ -809,7 +809,7 @@ describe("a request from another device that ends during a call", () => {
     await over();
     expect(told().map(({ key }) => key)).toEqual(["typed:far", "typed:far"]);
     expect(told()[0]!.brief).toBe(
-      `This is only for you to know, for when they come to it. The owner has just typed a request on "Fixture": "${FERRY}". It is answered there in writing, and what comes of it is told to you here.`,
+      `This is only for you to know, for when they come to it. The owner has just typed a request on "Fixture": "${FERRY}". It was not said to you on this call. The chat answers it there in writing, so an answer from you would be a second one. What comes of it is told to you here.`,
     );
     expect(endings()).toMatchObject([
       { voiceSessionId: "mac", providerSessionId: "rtc_mac", bare: true, isMinor: true },

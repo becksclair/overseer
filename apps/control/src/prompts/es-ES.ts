@@ -266,7 +266,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     }),
   typedBrief: ({ askedOn, request }) => {
     return withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
-      return `Esto es solo para que lo sepas, por si sale el tema. La usuaria acaba de pedir algo por escrito ${whereAsked(askedOn, device)}${request === undefined ? ", sobre algo privado" : `: ${quoted}`}. Se le responde allí por escrito, y aquí se te cuenta en qué queda.`;
+      return `Esto es solo para que lo sepas, por si sale el tema. La usuaria acaba de pedir algo por escrito ${whereAsked(askedOn, device)}${request === undefined ? ", sobre algo privado" : `: ${quoted}`}. No te lo ha dicho en esta llamada. El chat le responde allí por escrito, así que una respuesta tuya sería la segunda. Aquí se te cuenta en qué queda.`;
     });
   },
   endingBrief: ({
