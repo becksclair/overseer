@@ -1078,6 +1078,25 @@ async function calling(patience = 60_000) {
   };
 }
 
+/** A coding job of the Mac ends while the owner is on a call on the phone. */
+async function codingEnds() {
+  const line = new Speaking();
+  const at = await codingJob({ openAiRealtime: line });
+  const pocket = await at.work.owner("pocket", "phone");
+  await openCall(at.work.runtime, "pocket", pocket.socket.epoch);
+  // What the call started with is from the Mac as well.
+  at.work.ledger.database.run("DELETE FROM call_told");
+  await at.ends();
+  await until(() => line.nudges.length > 0);
+  return { ...at, line };
+}
+
+/** What a call on the phone was told of the Mac's conversation, as it is kept to be taken back. */
+const toldOfMac = ({ ledger }: Awaited<ReturnType<typeof asked>>["work"]) =>
+  ledger.database
+    .query("SELECT 1 FROM call_told WHERE session_id = 'pocket' AND source_session_id = 'mac'")
+    .all().length;
+
 describe("during a call on another device", () => {
   test.each(["filed", "unfiled"])(
     "checks the %s worker's sources again at the pause",
@@ -1171,6 +1190,52 @@ describe("during a call on another device", () => {
     await isGiven();
     recordSources(work.ledger.database, "mac", "task-ask-0", "kept-out");
     expect(line.pause()).toBe("");
+  });
+
+  test("what a worker's result drew on is known there by its kind alone", async () => {
+    const { work, line, ends, isGiven } = await calling();
+    const [worker] = work.ledger.subagents.listForSession("mac");
+    recordSources(work.ledger.database, "mac", helperSource(worker!.agentId), [
+      { kind: "connector", ref: "messenger" },
+    ]);
+    ends();
+    await isGiven();
+    line.pause();
+    for (const { sources } of [line.nudges[0]!, line.followed[0]!]) {
+      expect(sources).toContainEqual({ kind: "connector" });
+      expect(JSON.stringify(sources)).not.toContain("ref");
+    }
+    expect(toldOfMac(work)).toBeGreaterThan(0);
+  });
+
+  test("how a coding job ended is taken back from the call with the conversation it is of", async () => {
+    const { work, line } = await codingEnds();
+    line.pause();
+    expect(toldOfMac(work)).toBeGreaterThan(0);
+    const limits = () =>
+      work.ledger.database
+        .query("SELECT 1 FROM hindsight_call_limits WHERE session_id = 'pocket'")
+        .all().length;
+    expect(limits()).toBe(0);
+    work.ledger.conversation.withhold("mac");
+    expect(limits()).toBeGreaterThan(0);
+  });
+
+  test("a later outcome that the call refuses leaves the one that waits there as it was", async () => {
+    const { work, line, item } = await codingEnds();
+    const { enqueueIdleNudge } = line;
+    let refused = 0;
+    line.enqueueIdleNudge = () => {
+      refused++;
+      return false;
+    };
+    work.ledger.phoneErrands.upsertInboxItem({ ...item()!, openItems: ["One test is slow."] });
+    // What waits is looked at again as another call starts.
+    const watch = await work.owner("watch", "phone");
+    await openCall(work.runtime, "watch", watch.socket.epoch);
+    await until(() => refused > 0);
+    line.enqueueIdleNudge = enqueueIdleNudge;
+    expect(line.pause()).toContain("Two tests were wrong.");
   });
 
   test("one of two calls is told, and the other if the first ends before she says it", async () => {

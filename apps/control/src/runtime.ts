@@ -1715,6 +1715,14 @@ const helperPiece = (sessionId: string, id: string): Opened => ({
   refId: id,
 });
 
+/** How a job of this session ended that no request names, such as a coding job or an errand. */
+const endPiece = (sessionId: string, id: string): Opened => ({
+  pointerId: `end:${id}`,
+  parentSessionId: sessionId,
+  kind: "end",
+  refId: id,
+});
+
 const surroundingSources = (surroundings: CallSurroundings | undefined): Sources[] => [
   surroundings?.location ? from("location") : [],
   surroundings?.weather ? from("location", "web") : [],
@@ -6585,8 +6593,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * have heard it. Returns whether a call has been given it.
    */
   function tellCall(work: EndedWork, onGiven: () => void, heard: () => void): boolean {
-    const { id: workId, outcome, forCall, sources = "unknown" } = work;
-    const request = work.taskId && { sessionId: work.sessionId, taskId: work.taskId };
+    const { id: workId, sessionId, outcome, forCall, sources: own = "unknown" } = work;
+    const request = work.taskId && { sessionId, taskId: work.taskId };
     const calls = callsFor(work);
     const knownOn = (id: string) => {
       const known = openAiConnections.get(id)?.endedWork.get(workId);
@@ -6598,13 +6606,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const connection = openAiConnections.get(id);
       if (connection?.state !== "ready") continue;
       const known = { outcome, isGiven: false };
+      const before = connection.endedWork.get(workId);
       const isPending = () => work.isUntold() && mayKnowEnded(id, work);
+      const sources = id === sessionId ? own : lentSources(own);
       // Its words are read as it is queued, and there are none for work that the call does not have.
       connection.endedWork.set(workId, known);
       const isQueued = nudgeOwner(id, connection, {
         key: `ended:${workId}`,
         sources,
-        restsOn: request ? cardWork(request, id) : NOTHING,
+        restsOn: request ? cardWork(request, id) : { pieces: [endPiece(sessionId, workId)] },
         content: () => (knownOn(id) === known && isPending() ? forCall : ""),
         onSent() {
           known.isGiven = true;
@@ -6630,7 +6640,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         },
       });
       if (isQueued) return false;
-      connection.endedWork.delete(workId);
+      if (connection.endedWork.get(workId) !== known) continue;
+      // An earlier outcome of it can still wait there.
+      if (before) connection.endedWork.set(workId, before);
+      else connection.endedWork.delete(workId);
     }
     return false;
   }
