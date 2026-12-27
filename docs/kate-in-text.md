@@ -105,6 +105,8 @@ All of it is saved in one transaction with the new binding (`continued-thread.ts
 
 The `chat` thread of an existing session begins in the same way, from its present thread, which goes on beside it. So what is open stays where it is, and the session keeps its **one plan**, which either lane can change, the owner sees and a call is told of. A copy for each would drift apart.
 
+**What only makes sense on a call does not come along.** Work that a call asked for is told how to leave a question about the calendar for the voice to answer. No voice reads what the chat answers, so its first thread begins without that paragraph (`withoutVoiceNotes`). A note that the work left for the voice is no part of its reply there, and the daemon says in its place what was left. The thread for work keeps both. A chat that began before this was built keeps its copy until a Reset or a summary.
+
 ## Order, each step shipping alone
 
 1. **Lanes in the data, one slot in use.** Built. Nothing visible changes. _Tests:_ migration with a row in every state, `verify:task-dispatch` with two lanes, all present tests unchanged.

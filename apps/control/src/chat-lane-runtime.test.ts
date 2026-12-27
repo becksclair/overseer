@@ -9,10 +9,12 @@ import { task } from "./brain-driver-fixture.ts";
 import type { Ledger } from "./ledger.ts";
 import { count, laneOf, MAC, note, session } from "./chat-lane-fixture.ts";
 import { reset } from "./main-conversation-fixture.ts";
+import { calendarCoverage } from "./personal-read-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { everyCommit } from "./test-support.ts";
-import { write } from "./typed-work-fixture.ts";
+import { type Step, write } from "./typed-work-fixture.ts";
+import { voiceNoteTag } from "./voice-note.ts";
 
 useBrainDaemon();
 
@@ -310,3 +312,70 @@ test("a stop after any commit of the first typed request neither repeats nor los
   // The daemon was stopped before and after it had the request.
   expect(seen.size).toBe(2);
 }, 120_000);
+
+describe("the first thread of the chat", () => {
+  /** Reads a calendar for calls, so the work is told to leave questions about it to the voice. */
+  const googleCalendarRead = {
+    bind: () => ({
+      tools: [],
+      invoke: async () => ({
+        kind: "untrusted" as const,
+        source: "google-calendar" as const,
+        data: {
+          observedAt: "2030-01-01T08:00:00.000Z",
+          timeZone: "Europe/Madrid",
+          ...calendarCoverage,
+          coverage: "unknown" as const,
+          hasMore: false,
+          truncated: false,
+          events: [],
+        },
+      }),
+    }),
+  };
+  const tag = voiceNoteTag(MAC);
+  const question = "Whether 10:15 on Sunday works for the roofer";
+  const left = `<${tag}>${question}</${tag}>`;
+  const lookups: Step[] = [
+    ["list_plugins"],
+    { says: `Let me see.\n${left}`, call: ["list_plugins"] },
+  ];
+
+  test.each([
+    ["beside a reply", `Teo said Corvid.\n${left}`, [], ["Teo said Corvid."]],
+    ["as the whole reply", left, [], []],
+    ["beside a second tool call", "Teo said Corvid.", lookups, ["Let me see.", "Teo said Corvid."]],
+  ] as const)(
+    "does not learn from the work to leave notes for a voice (%s)",
+    async (_, says, steps, replies) => {
+      const { work, chatLane, typed, onCall } = await session({ isOn: false, googleCalendarRead });
+      const asked = "Which paper did Teo name, and can the roofer come on Sunday at 10:15?";
+      const spoken = await onCall(asked, says, [...steps]);
+      expect(spoken).toContain("leave that question to the voice assistant");
+      expect(spoken).toContain(`<${tag}>`);
+
+      await work.restart(() => (chatLane.isOn = true));
+      const first = await typed("Any news?", "None.");
+      expect(first).not.toContain("for-voice");
+      expect(first).not.toContain("leave that question to the voice assistant");
+      // All else that the request came with is still there, and what was left is told as a fact.
+      expect(count(first, asked)).toBe(1);
+      expect(count(first, "The owner said this on a call and speech recognition wrote")).toBe(1);
+      const messages = JSON.parse(first) as { role: string; content: unknown }[];
+      const said = (by: string) =>
+        messages.flatMap(({ role, content }) => (role === by ? [content] : []));
+      expect(said("assistant")).toEqual([...replies]);
+      const facts = said("user").map((content) => (content as { text: string }[])[0]!.text);
+      expect(facts.filter((text) => text.includes(question))).toEqual([
+        expect.stringContaining("left to the voice assistant of the call, and was no part"),
+      ]);
+      // The tools that one request called are named together.
+      expect(count(first, "list_plugins (finished) x2")).toBe(steps.length ? 1 : 0);
+      expect(count(first, "Tools you called")).toBe(steps.length ? 1 : 0);
+
+      // The work goes on with calls, so it keeps what it was told.
+      const next = await onCall("Is that all?", "It is.");
+      expect(count(next, left)).toBe(1);
+    },
+  );
+});

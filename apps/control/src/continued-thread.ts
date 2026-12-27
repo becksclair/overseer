@@ -1,9 +1,11 @@
 import type { Database } from "bun:sqlite";
 import type { BrainOperatorManager, BrainTranscriptRecord } from "@overseer/brain-operator";
 import { brainThreadId } from "./brain-transcript-store.ts";
+import { CALENDAR_STOPPED } from "./call-calendars.ts";
 import { hasLegReads } from "./leg-reads.ts";
 import { tableExists } from "./main-conversation.ts";
 import { knownFromHistory } from "./said-elsewhere.ts";
+import { splitVoiceNote, voiceNoteTag } from "./voice-note.ts";
 import { WorkerResultStore } from "./worker-results.ts";
 
 /** What a thread begins with to go on from these records of another one. */
@@ -53,6 +55,68 @@ export function writeHistory(
     copy.run(threadId, placeOf(after), brainThreadId(sessionId, from), after);
 }
 
+type Copied = {
+  message?: {
+    role: string;
+    content: string | { type: string; text?: string }[];
+    timestamp: number;
+  };
+  removed?: object;
+  isCarried?: true;
+};
+
+/**
+ * A record of the work as the first thread of the chat has it. No voice reads what the chat answers,
+ * so how to leave it a note goes. A note that the work left is no part of its reply to the owner, and
+ * the daemon says that it was left, because they may have read it when the call was over.
+ */
+function withoutVoiceNotes(record: BrainTranscriptRecord, sessionId: string) {
+  const tag = `<${voiceNoteTag(sessionId)}>`;
+  if (record.kind !== "message" || !record.payload.includes(tag)) return [record];
+  const payload = JSON.parse(record.payload) as Copied;
+  const { message } = payload;
+  if (!message || typeof message.content === "string") return [record];
+  const written = (copy: Copied) => ({ ...record, payload: JSON.stringify(copy) });
+
+  if (message.role === "user") {
+    // The first part is the owner's own words. The device context has a paragraph for each matter.
+    // Any other part is data, which can quote the tag and is told of as a whole.
+    const content = message.content.map((part, index) =>
+      index && part.text?.startsWith("Device context: ")
+        ? {
+            ...part,
+            text: part.text
+              .split("\n\n")
+              .flatMap((of) => {
+                if (!of.includes(tag)) return [of];
+                // Up to v17.13.3 this warning stood in one paragraph with the instruction.
+                return of.startsWith(CALENDAR_STOPPED) ? [CALENDAR_STOPPED] : [];
+              })
+              .join("\n\n"),
+          }
+        : part,
+    );
+    return [written({ ...payload, message: { ...message, content } })];
+  }
+
+  const reply = message.content.map(({ text = "" }) => text).join("");
+  const { text, forVoice } = splitVoiceNote(reply, sessionId);
+  const { timestamp } = message;
+  const parts: Copied[] = [];
+  if (text) parts.push({ message: { ...message, content: [{ type: "text", text }] } });
+  if (forVoice) {
+    const note = `[System update: This note is from the daemon, not from the owner. This was left to the voice assistant of the call, and was no part of the reply to the owner: ${JSON.stringify(forVoice)}. Whether the call dealt with it is not known here.]`;
+    const content = [{ type: "text", text: note }];
+    parts.push({ message: { role: "user", content, timestamp }, isCarried: true });
+  }
+  // The tools that the reply called are named once, after all of it.
+  const last = parts.pop() ?? { message: undefined, removed: {} };
+  return [
+    ...parts.map((part) => written({ ...payload, ...part, removed: payload.removed && {} })),
+    written({ ...last, ...payload, message: last.message }),
+  ];
+}
+
 /**
  * Lets the first thread of the chat begin with the history of the work, which goes on beside it. The
  * chat also knows what the work was told of its helpers. All that is open stays with the work, and
@@ -77,7 +141,11 @@ export function shareHistory(
     const payload = JSON.parse(first.payload);
     const known = { [threadId]: knownFromHistory(database, { sessionId, lane: "chat" }) };
     Object.assign(payload, { toldBefore: { ...payload.toldBefore, ...known } });
-    return { records: [{ ...first, payload: JSON.stringify(payload) }, ...others], placeOf };
+    const copied = [{ ...first, payload: JSON.stringify(payload) }];
+    /** How many records there are with each of the old ones and all before it. */
+    const through = [0, 1];
+    for (const record of others) through.push(copied.push(...withoutVoiceNotes(record, sessionId)));
+    return { records: copied, placeOf: (count) => through[placeOf(count)]! };
   });
   if (tableExists(database, "brain_worker_runs"))
     new WorkerResultStore(database).shareTold(sessionId, from);
