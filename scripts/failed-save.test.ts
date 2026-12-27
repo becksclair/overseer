@@ -196,9 +196,17 @@ test("a failed save that she told only after letting a chance go by is for a lis
     [84, "owner", "Soon."],
     [86, "assistant", unsaved],
   ];
-  const told = (given: number | undefined, over: Partial<JobFacts> = {}) =>
+  const told = (given?: number, over: Partial<JobFacts> = {}, from?: number) =>
     call({ aloud: "not_done", line: 9, chat: "not_done", messages: [1] }, undefined, {
-      chat: [{ text: unsaved, inCard: false, at: at(35), ...(given && { given: at(given) }) }],
+      chat: [
+        {
+          text: unsaved,
+          inCard: false,
+          at: at(35),
+          ...(given && { given: at(given) }),
+          ...(from && { givenFrom: at(from) }),
+        },
+      ],
       spoken: lines.map(([second, who, text]) => ({ at: at(second), who, text })),
       ...over,
     }).failure;
@@ -212,7 +220,13 @@ test("a failed save that she told only after letting a chance go by is for a lis
   expect(told(45).status).toBe("pass");
   expect(told(35, { leaving: at(81) }).status).toBe("pass");
   // Where the log does not show when she was given it, nobody can tell.
-  expect(told(undefined).status).toBe("pass");
+  expect(told().status).toBe("pass");
+  // An older log shows only that she can have had it.
+  expect(told(85, {}, 35)).toMatchObject({
+    status: "unverified",
+    detail: expect.stringContaining("reminder-basil"),
+  });
+  expect(told(85, {}, 45).status).toBe("pass");
 });
 
 test("a call on which no save broke off shows nothing of a failed one, but a false word is false", () => {

@@ -926,11 +926,12 @@ async function assessJobs(
   const spokenLedger = ledger.filter(spokenTask(record.moments));
   const chat = chatMessages(asEvents(ledger), record.calls!).map((message) => {
     const { at, inCard } = message;
-    const given =
-      inCard || at === undefined
-        ? undefined
-        : messageGiven(log, spokenLedger, record.sessionId, at, record.appended);
-    return given === undefined ? message : Object.assign(message, { given });
+    return inCard || at === undefined
+      ? message
+      : Object.assign(
+          message,
+          messageGiven(log, spokenLedger, record.sessionId, at, record.appended),
+        );
   });
   const claims = await readOnce<JobClaim[]>(join(folder, "claims.json"), (ask) => {
     const requests = [...record.tasks!, ...record.additions!]
@@ -1478,8 +1479,14 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       reaches,
     })),
     written: writtenFor(record).map(({ text, at }) => {
-      const given = at && messageGiven(log, spokenLedger, record.sessionId, at, record.appended);
-      return { text, given: given ? given - startedAt : undefined };
+      const { given, givenFrom } = at
+        ? messageGiven(log, spokenLedger, record.sessionId, at, record.appended)
+        : {};
+      return {
+        text,
+        given: given && given - startedAt,
+        givenFrom: givenFrom && givenFrom - startedAt,
+      };
     }),
     ...(record.settled !== undefined && { settled: record.settled }),
   };
