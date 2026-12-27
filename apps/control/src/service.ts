@@ -440,7 +440,7 @@ import {
   UnjudgedToolError,
 } from "./silent-owner-cards.ts";
 import { withoutCredentials } from "./context-pointers.ts";
-import { readConversation } from "./said-elsewhere.ts";
+import { readConversation, type RequestWords } from "./said-elsewhere.ts";
 import { type SavedReminder, saveReminder, saveReminderTool } from "./voice-reminders.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
@@ -7513,8 +7513,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         givenSources?: () => Sources;
         /** When the owner said the oldest words in it that the voice had promised to see to. */
         promisedAt?: () => number | undefined;
-        /** The owner's turns on a call that it hands over, by their events. */
-        said?: () => readonly string[] | undefined;
+        /** Where the owner's words for it are. */
+        said?: () => RequestWords;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
         previousTask?: PreviousTask | undefined;
         /**
@@ -7807,7 +7807,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (setByHand && !dialogue.some(({ role }) => role === "settings"))
           dialogue.unshift({ role: "settings", action: setByHand.action });
         const byOwner = dialogue.filter(({ role }) => role !== "assistant");
-        const isShown = shows({ taskId: expected.taskId, said: bindOptions?.said?.() });
+        const isShown = shows(expected.taskId, bindOptions?.said?.());
         const state = JSON.stringify([rules, byOwner, isShown]);
         return { rule, setByHand, dialogue, byOwner, isShown, state };
       };

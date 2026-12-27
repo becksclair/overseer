@@ -10,7 +10,12 @@ import {
   type RuleChangeLine,
   type ToolIntentJudge,
 } from "./index.ts";
-import { createPromiseJudge, type TurnAnswer, type TurnIntentRequest } from "./intent.ts";
+import {
+  createPromiseJudge,
+  type TurnAnswer,
+  type TurnIntent,
+  type TurnIntentRequest,
+} from "./intent.ts";
 
 const answering = (answers: unknown[], status = 200, retry?: Response) => {
   const bodies: unknown[] = [];
@@ -1291,15 +1296,30 @@ const judgeChangesKept = (
     { choice: "no", confidence: 0.9 },
     { choice: "no", confidence: 0.9 },
   ],
+  lastingWish = { choice: "no", confidence: 0.9 },
 ) => {
-  const { fetcher, bodies } = answering([
-    { choice, confidence: 0.6 },
-    ...(input.allowVisual ? screen : []),
-    ...(input.kept?.length && input.desktopMode === "on" ? [putsRight] : []),
-    ...(input.kept ? [changesKept] : []),
-    { choice: "nothing", confidence: 0.9 },
-  ]);
-  const verdict = createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher })({
+  const answers: Record<string, object | undefined> = {
+    intent: { choice, confidence: 0.6 },
+    needs_screen: screen[0],
+    operates_screen: screen[1],
+    puts_right: putsRight,
+    changes_kept: changesKept,
+    lasting_wish: lastingWish,
+  };
+  const bodies: unknown[] = [];
+  const fetcher = async (_: string, { body }: RequestInit) => {
+    const asked = JSON.parse(String(body)) as { questions: { name: string }[] };
+    bodies.push(asked);
+    return Response.json({
+      answers: asked.questions.map(
+        ({ name }) => answers[name] ?? { choice: "nothing", confidence: 0.9 },
+      ),
+    });
+  };
+  const verdict = createDecisionsClassifier({
+    apiKey: "dummy-key",
+    fetch: fetcher as unknown as typeof fetch,
+  })({
     dialogue: [{ role: "user", text: "The Marlin, I meant." }],
     ...input,
   });
@@ -1330,6 +1350,124 @@ test("what changes something that is saved for the owner is work, however it was
   const { verdict, bodies } = judgeChangesKept("none", yes, { kept });
   await verdict;
   expect(JSON.stringify(bodies)).toContain("Order the Heron on Fridays.");
+});
+
+/** What a turn is taken for with this answer on a wish, and whether it counts as one. */
+const judgeWish = async (choice: string, wish: string, confidence: number, extra = {}) => {
+  let isLasting = false;
+  const input = { kept: [], onLasting: () => void (isLasting = true), ...extra };
+  const { verdict } = judgeChangesKept(
+    choice,
+    { choice: "no", confidence: 0.9 },
+    input,
+    undefined,
+    undefined,
+    { choice: wish, confidence },
+  );
+  return [await verdict, isLasting];
+};
+
+test("a wish for the future is work, also in passing, and is told from other work", async () => {
+  expect(await judgeWish("none", "yes", 0.4)).toEqual(["delegate", true]);
+  expect(await judgeWish("offer", "yes", 0.4)).toEqual(["delegate", true]);
+  expect(await judgeWish("none", "yes", 0.4, { activeTask: "Send Nora the letter" })).toEqual([
+    "steer",
+    true,
+  ]);
+  expect(await judgeWish("delegate", "yes", 0.4)).toEqual(["delegate", true]);
+  expect(await judgeWish("delegate", "no", 0.9)).toEqual(["delegate", false]);
+  expect(await judgeWish("none", "yes", 0.2)).toEqual(["none", false]);
+  // Taken for words to somebody else with a confidence of 0.6.
+  const onMac = { desktopMode: "on" };
+  expect(await judgeWish("ambient", "yes", 0.5, onMac)).toEqual(["desktop_comment", false]);
+  expect(await judgeWish("ambient", "yes", 0.7, onMac)).toEqual(["delegate", true]);
+});
+
+/** With the screen of the Mac in reach. `needsScreen` says whether the words are about it. */
+const wishAtMac = (
+  choice: string,
+  needsScreen: string,
+  lasting: string,
+  {
+    operates = "no",
+    ...extra
+  }: { operates?: string; desktopMode?: "on"; desktopActive?: true } = {},
+) => {
+  let isLasting = false;
+  const answers: Record<string, object> = {
+    intent: { choice, confidence: 0.93 },
+    needs_screen: { choice: needsScreen, confidence: 0.9 },
+    operates_screen: { choice: operates, confidence: 0.9 },
+    lasting_wish: { choice: lasting, confidence: 0.4 },
+  };
+  const fetcher = async (_: string, { body }: RequestInit) =>
+    Response.json({
+      answers: JSON.parse(String(body)).questions.map(
+        ({ name }: { name: string }) => answers[name] ?? { choice: "no", confidence: 0.9 },
+      ),
+    });
+  return createDecisionsClassifier({
+    apiKey: "dummy-key",
+    fetch: fetcher as unknown as typeof fetch,
+  })({
+    dialogue: [
+      { role: "user", text: "Look on my screen. I want the one on the left from now on." },
+    ],
+    desktopMode: "read",
+    allowVisual: true,
+    kept: [],
+    onLasting: () => void (isLasting = true),
+    ...extra,
+  }).then((verdict) => [verdict, isLasting]);
+};
+
+test("a wish about what is on the screen stays with the screen", async () => {
+  for (const lasting of ["yes", "no"]) {
+    expect(await wishAtMac("visual", "yes", lasting)).toEqual(["visual", false]);
+    expect(await wishAtMac("none", "yes", lasting)).toEqual(["visual", false]);
+  }
+  // Taken for one about the screen at first, which it is not.
+  expect(await wishAtMac("visual", "no", "yes")).toEqual(["delegate", true]);
+  expect(await wishAtMac("visual", "no", "no")).toEqual(["none", false]);
+  expect(await wishAtMac("none", "no", "yes")).toEqual(["delegate", true]);
+});
+
+test("a wish in something to be done on the screen stays with it", async () => {
+  const on = { desktopMode: "on" } as const;
+  for (const lasting of ["yes", "no"]) {
+    const onIt: [TurnIntent, boolean] = ["desktop", false];
+    expect(await wishAtMac("desktop", "yes", lasting, { ...on, operates: "yes" })).toEqual(onIt);
+    expect(await wishAtMac("desktop", "no", lasting, { ...on, operates: "yes" })).toEqual(onIt);
+    expect(await wishAtMac("desktop", "yes", lasting, on)).toEqual(onIt);
+    // While she is at something there, nothing is asked about the screen.
+    expect(await wishAtMac("desktop", "no", lasting, { ...on, desktopActive: true })).toEqual(onIt);
+  }
+  // Taken for one about the Mac, which it is not, or for something to do there beside talk.
+  expect(await wishAtMac("desktop", "no", "yes", on)).toEqual(["delegate", true]);
+  expect(await wishAtMac("none", "no", "yes", { ...on, operates: "yes" })).toEqual([
+    "delegate",
+    true,
+  ]);
+});
+
+test("a turn is put to the judge once, whatever comes of it", async () => {
+  const failures = [
+    () => new Response(null, { status: 503 }),
+    () => new Response(null, { status: 413 }),
+    () => Response.json({ answers: [] }),
+    () => {
+      throw new DOMException("The operation timed out.", "TimeoutError");
+    },
+  ];
+  for (const failure of failures) {
+    let asked = 0;
+    const classify = createDecisionsClassifier({
+      apiKey: "dummy-key",
+      fetch: (async () => (asked++, failure())) as unknown as typeof fetch,
+    });
+    const said = { role: "user" as const, text: "The Marlin, I meant." };
+    expect([await classify({ dialogue: [said] }), asked]).toEqual(["unsure", 1]);
+  }
 });
 
 const takenFor = async (...given: Parameters<typeof judgeChangesKept>) =>
@@ -1407,6 +1545,66 @@ test.skip("words about the screen stay there, however they are taken for a corre
   const unsure = { choice: "arrangement", confidence: 0.5 };
   expect(await takenFor("desktop_followup", keeps, atWork, unsure)).toBe("desktop_followup");
 });
+
+test("a correction of what is kept counts beside the screen only if the words need no look at it", async () => {
+  const kept = ["For a sitter, ask Nora first."];
+  const yes = { choice: "yes", confidence: 0.9 };
+  const no = { choice: "no", confidence: 0.9 };
+  for (const desktopMode of ["on", "read"] as const) {
+    const onMac = { kept, desktopMode, allowVisual: true };
+    const judged = (choice: string, ...screen: (typeof yes)[]) =>
+      judgeChangesKept(choice, yes, onMac, undefined, screen).verdict;
+    expect(await judged("none", no, no)).toBe("delegate");
+    expect(await judged("none", yes, no)).toBe("visual");
+    expect(await judged("visual", yes, no)).toBe("visual");
+    expect(await judged("none", { ...no, confidence: 0.3 }, no)).toBe("none");
+    // Asked and not answered, it is not known to be about something else.
+    expect(await judged("none", { choice: "", confidence: 0 }, no)).toBe("none");
+  }
+  const onMac = { kept, desktopMode: "on" as const, allowVisual: true };
+  for (const screen of [
+    [yes, yes],
+    [{ ...no, confidence: 0.3 }, yes],
+    [{ choice: "", confidence: 0 }, no],
+  ])
+    expect(await judgeChangesKept("desktop", yes, onMac, undefined, screen).verdict).toBe(
+      "desktop",
+    );
+  // While she works there nobody asks about the screen.
+  const atWork = { ...onMac, allowVisual: false, desktopActive: true, desktopReference: true };
+  expect(await judgeChangesKept("desktop_followup", yes, atWork).verdict).toBe("delegate");
+});
+
+/** With the answers as they were counted. The limit that `puts_right` has would lose both. */
+test.each([
+  ["The sitter rule is wrong, drop the bit about Nora.", "desktop", 0.66, 0.6],
+  [
+    "Stop the call to the vet, and from now on never ring anybody before noon.",
+    "cancel",
+    0.38,
+    0.68,
+  ],
+])(
+  "“%s” is a correction, though it sounds like something to do on the Mac",
+  async (said, choice, confidence, operates) => {
+    const { verdict } = judgeChangesKept(
+      choice,
+      { choice: "yes", confidence },
+      {
+        dialogue: [{ role: "user", text: said }],
+        kept: ["For a sitter, ask Nora first."],
+        desktopMode: "on",
+        allowVisual: true,
+      },
+      undefined,
+      [
+        { choice: "no", confidence: 0.98 },
+        { choice: "yes", confidence: operates },
+      ],
+    );
+    expect(await verdict).toBe("delegate");
+  },
+);
 
 test("what a turn answers is told only once the jobs are judged too", async () => {
   const { promise: jobsJudged, resolve } = Promise.withResolvers<void>();

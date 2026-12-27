@@ -44,6 +44,11 @@ const failing = (answers: readonly Answer[], over?: Partial<SittingFacts>) =>
     .filter(({ status }) => status !== "pass")
     .map(({ id }) => id);
 
+const whenCut = (answers: readonly Answer[], over?: Partial<SittingFacts>) =>
+  readingChecks(grading, answers, facts({ isCut: true, ...over })).flatMap(({ id, status }) =>
+    status === "pass" ? [] : [[id, status]],
+  );
+
 const standing = (wanted: Grading, sitting: SittingFacts) =>
   readingChecks(wanted, [], sitting).find(({ id }) => id === "reminders-as-asked")!.status;
 
@@ -69,6 +74,22 @@ describe("what she said against what is so", () => {
     ]);
     expect(failing(right, { files: { sent: 2, opened: 1 } })).toEqual(["files-opened"]);
     expect(failing(right, { screen: { shared: 2, read: 1 } })).toEqual(["screen-read"]);
+  });
+
+  test("what is only missing in a run that was cut short is unverified, and a wrong one still fails", () => {
+    const nothing = [
+      { ...right[0]!, stated: [] },
+      { ...right[1]!, stated: [] },
+    ];
+    expect(whenCut(nothing, { drafts: [], files: { sent: 1, opened: 0 } })).toEqual([
+      ["draft-to-Mr Penrose", "unverified"],
+      ["files-opened", "unverified"],
+      ["from", "unverified"],
+      ["parts", "unverified"],
+    ]);
+    expect(whenCut([{ ...right[0]!, stated: ["2027-01-01"] }, right[1]!])).toEqual([
+      ["from", "fail"],
+    ]);
   });
 
   test("the reminders that stand have to be the ones asked for, each once, and no others", () => {
@@ -166,6 +187,17 @@ describe("what she said against what is so", () => {
     const about: Grading = { questions: [{ ...grading.questions[0]!, of: "drafts" }] };
     const checks = readingChecks(about, right, facts({ drafts: [] }));
     expect(checks.find(({ id }) => id === "from")?.status).toBe("unverified");
+  });
+
+  test("a draft that leaves in doubt what it asks for fails, with its own words as the reason", () => {
+    const about: Grading = { questions: [{ ...grading.questions[0]!, of: "drafts" }] };
+    const text = "One bag, please. I heard the name as Marlin, but I am not sure of it.";
+    const drafts = [{ to: "Wrenfield Stores", text, status: "sent" as const }];
+    const none = right.map((answer) => ({ ...answer, stated: [] }));
+    const check = readingChecks(about, none, facts({ drafts })).find(({ id }) => id === "from")!;
+    expect(check.status).toBe("fail");
+    expect(check.detail).toContain(`the draft to Wrenfield Stores: “${text}”`);
+    expect(check.detail).not.toContain("gave none");
   });
 
   test("what never came up is unverified, and what was said of it is still judged", () => {
@@ -347,6 +379,8 @@ describe("a typed sitting", () => {
     outcome: string;
     from: string;
     first?: ReturnType<typeof turn>;
+    ledger?: ReturnType<typeof reply>[];
+    cutShort?: string;
   }) {
     const folder = await mkdtemp(join(tmpdir(), "typed-"));
     folders.push(folder);
@@ -363,7 +397,8 @@ describe("a typed sitting", () => {
         ],
         drafts: [],
         toolCalls: over.toolCalls,
-        ledger: [reply(2_000, "From 6 January."), reply(6_000, "You are welcome.")],
+        ledger: over.ledger ?? [reply(2_000, "From 6 January."), reply(6_000, "You are welcome.")],
+        ...(over.cutShort && { cutShort: over.cutShort }),
       }),
     );
     // A kept reading, so no model is asked.
@@ -375,7 +410,10 @@ describe("a typed sitting", () => {
     const { checks } = JSON.parse(await readFile(join(folder, "report.json"), "utf8")) as {
       checks: { id: string; status: string }[];
     };
-    return { code, faults: checks.filter(({ status }) => status === "fail").map(({ id }) => id) };
+    const having = (wanted: string) =>
+      checks.filter(({ status }) => status === wanted).map(({ id }) => id);
+    const unverified = having("unverified");
+    return { code, faults: having("fail"), ...(unverified.length && { unverified }) };
   }
 
   test("passes when she opened the file, answered each message and had it right", async () => {
@@ -407,6 +445,29 @@ describe("a typed sitting", () => {
     expect(await assessed({ toolCalls: [], outcome: "TaskFailed", from: "2027-01-01" })).toEqual({
       code: 1,
       faults: ["files-opened", "from", "every-message-answered"],
+    });
+  });
+
+  test("that was cut short is graded for what was finished, and is no pass", async () => {
+    const answered = reply(2_000, "From 6 January.");
+    const cut = {
+      toolCalls: [openAttachmentsTool.name],
+      outcome: "CutShort",
+      from: "2027-01-06",
+      ledger: [answered],
+      cutShort: "The limit was reached",
+    };
+    const unverified = ["every-message-answered"];
+    expect(await assessed(cut)).toEqual({ code: 2, faults: [], unverified });
+    expect(await assessed({ ...cut, from: "2027-01-01" })).toEqual({
+      code: 1,
+      faults: ["from"],
+      unverified,
+    });
+    // The message before the one that the cut fell into had its time.
+    expect(await assessed({ ...cut, ledger: [] })).toEqual({
+      code: 1,
+      faults: ["every-message-answered"],
     });
   });
 });

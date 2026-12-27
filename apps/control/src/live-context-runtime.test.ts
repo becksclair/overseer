@@ -33,11 +33,13 @@ describe("GPT-Live owner context integration", () => {
     let callCounter = 0;
 
     const updates: string[] = [];
+    const updateSources: (Sources | undefined)[] = [];
     let analysis = false;
     const fakeRealtime = {
       isAnalysisMode: () => analysis,
-      updateSessionInstructions(id: string, text: string) {
+      updateSessionInstructions(id: string, text: string, options?: { sources?: Sources }) {
         updates.push(id + " " + text);
+        updateSources.push(options?.sources);
         return true;
       },
       async createCall(input: {
@@ -174,6 +176,8 @@ describe("GPT-Live owner context integration", () => {
       });
       expect(saved.ok).toBe(true);
       expect(updates.at(-1)).toContain(rule);
+      // Else nothing that she says from then on is kept, or read for what she promises.
+      expect(updateSources.at(-1)).toEqual([]);
       // Simulate finalized spoken turns on call 1 + mid-call prepare_context recall (even with T3 offline!).
       runtime.recordVoiceTurn({
         voiceSessionId: "sess-1",

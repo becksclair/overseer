@@ -965,23 +965,24 @@ test.skip("a rule put right while the Mac is at work goes to the work, and the M
   expect(f.actions).toHaveLength(2);
 });
 
-test("words about the screen stay out of the conversation, though they sound like a correction", async () => {
-  const f = await fixture();
-  const classify = answeredWith({
-    intent: "desktop",
-    needs_screen: "no",
-    operates_screen: "yes",
-    puts_right: "arrangement",
-    changes_kept: "no",
-  });
-  const kept = ["When you book a table, ask for the terrace."];
-  f.state.classify = (request) => classify({ ...request, kept });
-  f.speak("No, not that booking, open the other tab.", "tab");
-  await Bun.sleep(30);
-  expect(f.actions).toHaveLength(1);
-  expect(f.work).toEqual([]);
-  expect(f.turns).toEqual([]);
-});
+const TERRACE = "When you book a table, ask for the terrace.";
+test.each([
+  ["puts_right", { needs_screen: "no", puts_right: "arrangement" }, [TERRACE]],
+  ["changes_kept", { needs_screen: "yes", changes_kept: "yes" }, [TERRACE]],
+  ["changes_kept, with nothing saved", { needs_screen: "yes", changes_kept: "yes" }, []],
+])(
+  "words about the screen stay out of the conversation, though they sound like a correction to %s",
+  async (_, answers, kept) => {
+    const f = await fixture();
+    const classify = answeredWith({ intent: "desktop", operates_screen: "yes", ...answers });
+    f.state.classify = (request) => classify({ ...request, kept });
+    f.speak("No, not that booking, open the other tab.", "tab");
+    await Bun.sleep(30);
+    expect(f.actions).toHaveLength(1);
+    expect(f.work).toEqual([]);
+    expect(f.turns).toEqual([]);
+  },
+);
 
 test("ordinary work and unrelated providers keep their existing routes", async () => {
   const f = await fixture();

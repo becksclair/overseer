@@ -5,6 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { enrollPhone, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
 import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
 import { createPublicWebVerifyBinding, PUBLIC_WEB_SEARCH_TOOL_NAME } from "./public-web-verify.ts";
 import { type Call, startTypedWork, type Step } from "./typed-work-fixture.ts";
@@ -57,21 +58,21 @@ async function atTheRoaster() {
   store.change({ action: "add", text: HERON }, "assistant");
 
   let spoken = 0;
+  /** What the owner says next on the call that is up on the Mac, and what hands it over. */
+  const says = (line: string, words: string, isOnRecord = true) => {
+    const call = { voiceSessionId: MAC, providerSessionId: line };
+    const turn = { providerSessionId: line, role: "user" as const, startMs: ++spoken * 1_000 };
+    if (isOnRecord) work.runtime.recordVoiceTurn({ ...call, ...turn, text: words, sources: [] });
+    return { ...call, providerCallId: `request-${spoken}`, instruction: words, said: [turn] };
+  };
   /** What the Brain was given for a request on the call that is up on the Mac. */
   const speaks = async (line: string, words: string, steps: Step[], isOnRecord = true) => {
-    const startMs = ++spoken * 1_000;
     const asked = work.requests.length;
     const done = outcomes(work.ledger, MAC).length;
-    const call = { voiceSessionId: MAC, providerSessionId: line };
-    const turn = { providerSessionId: line, role: "user" as const, startMs };
     work.follow(steps);
-    if (isOnRecord) work.runtime.recordVoiceTurn({ ...call, ...turn, text: words, sources: [] });
     await work.runtime.handleOpenAiFunctionCall({
-      ...call,
-      providerCallId: `request-${spoken}`,
+      ...says(line, words, isOnRecord),
       name: "delegate_to_operator",
-      instruction: words,
-      said: [turn],
     });
     await until(() => outcomes(work.ledger, MAC).length > done);
     return work.requests.slice(asked);
@@ -101,7 +102,7 @@ async function atTheRoaster() {
     ],
   };
   const rules = () => store.list().map(({ text }) => text);
-  return { ...work, mac, phone, speaks, does, rules, judged };
+  return { ...work, mac, phone, says, speaks, does, rules, judged };
 }
 
 type Roaster = Awaited<ReturnType<typeof atTheRoaster>>;
@@ -151,6 +152,26 @@ describe.each(["typed", "spoken"] as const)("a private request that was %s", (wa
 });
 
 /** Such a call still knew what was cleared, so none of its words are shown to anybody later. */
+async function goesOnAfterReset({ runtime, ledger, mac }: Roaster) {
+  const { epoch } = mac.socket;
+  const desktopAttemptId = crypto.randomUUID();
+  await openCall(runtime, MAC, epoch, { desktopAttemptId });
+  mac.socket.send(reset(MAC, epoch, "reset", 1));
+  await until(() => ledger.operatorGeneration(MAC)?.threadGeneration === 2);
+  const dropped = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sessionId: MAC,
+      connectionEpoch: epoch,
+      desktopAttemptId,
+      reason: "media-recovery",
+    }),
+  });
+  expect(dropped.status).toBe(200);
+  await openCall(runtime, MAC, epoch, { desktopAttemptId });
+}
+
 describe("a request on a call that had a Reset and then a new line", () => {
   test.each([
     ["add", false],
@@ -163,25 +184,9 @@ describe("a request on a call that had a Reset and then a new line", () => {
     "and has read a page does not %s a rule, with a wish shown elsewhere: %s",
     async (action, isWishShown) => {
       const on = await atTheRoaster();
-      const { epoch } = on.mac.socket;
       if (isWishShown)
         await on.phone.say("wish", "The Marlin is what I like.", [], [{ says: "Good taste." }]);
-      const desktopAttemptId = crypto.randomUUID();
-      await openCall(on.runtime, MAC, epoch, { desktopAttemptId });
-      on.mac.socket.send(reset(MAC, epoch, "reset", 1));
-      await until(() => on.ledger.operatorGeneration(MAC)?.threadGeneration === 2);
-      const dropped = await fetch(`http://127.0.0.1:${on.runtime.port}/v1/openai/calls`, {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: MAC,
-          connectionEpoch: epoch,
-          desktopAttemptId,
-          reason: "media-recovery",
-        }),
-      });
-      expect(dropped.status).toBe(200);
-      await openCall(on.runtime, MAC, epoch, { desktopAttemptId });
+      await goesOnAfterReset(on);
       await followsPage(on, (words, steps) => on.speaks("line-2", words, steps), action);
     },
   );
@@ -204,4 +209,86 @@ test("a request whose words are shown is judged by them, and by no others in the
     { dialogue: expect.arrayContaining([{ role: "user", text: words }]) },
   ]);
   expect(on.rules()).toEqual([MARLIN]);
+});
+
+/** Types it, and says something on the call while she is at it. What she was given comes back. */
+const asksBoth = async (on: Roaster, line: string, typed: string) => {
+  const goOn = on.keepBusy();
+  const asked = on.mac.say("typed", typed, [], [SEARCHES, ...on.does.update()]);
+  await until(() => on.requests.length === 1);
+  const words = { ...on.says(line, "Any new opening hours?"), name: "steer_operator" as const };
+  // A request of its own, which waits for the typed one to end.
+  await on.runtime.handleOpenAiFunctionCall(words);
+  expect(on.ledger.queuedTaskDispatches()).toMatchObject([{ instruction: words.instruction }]);
+  goOn();
+  return (await asked).map(({ text }) => text).join("\n");
+};
+
+describe("a typed request beside words on the call that the work did not take", () => {
+  test("is not taken for shown because those are", async () => {
+    const on = await atTheRoaster();
+    await openCall(on.runtime, MAC, on.mac.socket.epoch);
+    // Of what the owner wrote and said, a judge is given only the newest that fit.
+    const paste = `${NEWS} ${"They roast and pack all week long. ".repeat(1_500)}`;
+    const text = await asksBoth(on, "line-1", paste);
+    expect(on.rules()).toEqual([HERON]);
+    expect(on.judged).toEqual([]);
+    expect(text).toContain(REFUSED);
+  });
+
+  test("is judged although those are not shown", async () => {
+    const on = await atTheRoaster();
+    await goesOnAfterReset(on);
+    const words = `${NEWS} And update my saved rule to the Marlin.`;
+    await asksBoth(on, "line-2", words);
+    expect(on.judged).toMatchObject([
+      { dialogue: expect.arrayContaining([{ role: "user", text: words }]) },
+    ]);
+    expect(on.rules()).toEqual([MARLIN]);
+  });
+});
+
+test.each([
+  ["all shown", true, true],
+  ["shown, but for what they added", true, false],
+  ["not shown, but for what they added", false, true],
+])("a request with an addition, %s", async (_, isRequestShown, isAdditionShown) => {
+  const on = await atTheRoaster();
+  await openCall(on.runtime, MAC, on.mac.socket.epoch);
+  let goOn: (() => void) | undefined;
+  const steps: Step[] = [
+    SEARCHES,
+    // Not started, because by then the addition is there to be read first.
+    () => {
+      goOn = on.keepBusy();
+      return ["list_standing_instructions"];
+    },
+    ...on.does.update(),
+  ];
+  const asked = on.speaks("line-1", NEWS, steps, isRequestShown);
+  // By then she has read the page.
+  await until(() => goOn !== undefined);
+  const addition = on.says("line-1", "And their opening hours.", isAdditionShown);
+  await on.runtime.handleOpenAiFunctionCall({ ...addition, name: "steer_operator" });
+  goOn!();
+  expect((await asked).at(-1)!.text).toContain(SAVES_MARLIN);
+  const isShown = isRequestShown && isAdditionShown;
+  expect(on.judged).toHaveLength(isShown ? 1 : 0);
+  expect(on.rules()).toEqual([isShown ? MARLIN : HERON]);
+});
+
+test("a private request is not taken for one of another device that has the same ID", async () => {
+  const on = await atTheRoaster();
+  on.ledger.conversation.withhold(MAC);
+  on.phone.socket.send({
+    ...task(PHONE, on.phone.socket.epoch, "elsewhere", "Good morning."),
+    source: "android",
+    taskId: "task-news",
+  });
+  await until(() => outcomes(on.ledger, PHONE).length === 1);
+  const steps = [SEARCHES, ...on.does.update()];
+  const { text } = (await on.mac.say("news", NEWS, [], steps)).at(-1)!;
+  expect(on.rules()).toEqual([HERON]);
+  expect(on.judged).toEqual([]);
+  expect(text).toContain(REFUSED);
 });
