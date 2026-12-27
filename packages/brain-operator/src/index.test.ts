@@ -2649,6 +2649,43 @@ describe("brain tools", () => {
     expect(sent.match(/something was said that no tool can show/gu)).toHaveLength(1);
   });
 
+  // Her private question travels as a line of the talk, with a note on how to read it.
+  test.each([undefined, "The line that stands for her private question says so."])(
+    "a steer its run never reached keeps the talk that came with it (note: %s)",
+    async (hostNote) => {
+      const { fixture, operator } = await effortSetup();
+      const reached = Promise.withResolvers<void>();
+      const fail = Promise.withResolvers<void>();
+      const realFetch = globalThis.fetch;
+      let first = true;
+      // The run's only request fails once the steer is waiting, so the run ends without taking it.
+      const spy = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (!first || !url.endsWith("/codex/responses")) return realFetch(input, init);
+        first = false;
+        reached.resolve();
+        await fail.promise;
+        throw new TypeError("fetch failed");
+      }) as typeof fetch);
+      cleanup.push(() => spy.mockRestore());
+      const events = await subscribe(operator);
+      await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
+      await reached.promise;
+      await operator.dispatch({
+        ...modelPrompt("c2", "One, please."),
+        delivery: "steer",
+        transcriptTail: voiceTail,
+        ...(hostNote && { hostNote }),
+      });
+      fail.resolve();
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
+      expect(texts(await untilTerminal(events))).toHaveLength(1);
+      const sentText = fixture.requests.at(-1)!.userBlocks.join("\n");
+      expect(sentText).toContain("tail-only");
+      if (hostNote) expect(sentText).toContain(hostNote);
+    },
+  );
+
   test("background reaches a live steer and restored history, transcript tails stay local to the run", async () => {
     const transcripts = memoryTranscripts();
     const { operator, manager } = await setup({ transcripts: transcripts.store });

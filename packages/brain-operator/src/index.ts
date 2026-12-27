@@ -1564,7 +1564,7 @@ class BrainOperator implements OperatorContract {
   /** Work waiting for the current run, FIFO. Each batch becomes its own run. */
   #queued: Batch[] = [];
   /** Steers handed to Pi during the current run. Any that missed its last turn run next. */
-  readonly #steered = new Map<AgentMessage, Pick<Batch, "tools" | "reading">>();
+  readonly #steered = new Map<AgentMessage, Pick<Batch, "tools" | "reading" | "transcript">>();
   /** The command of the request that each prompt belongs to. */
   readonly #requests = new WeakMap<AgentMessage, string>();
   /** Eligible prompts whose text is the owner's own. */
@@ -2501,7 +2501,7 @@ class BrainOperator implements OperatorContract {
           this.#answering.add(request);
           this.#outsideText.join(request);
           this.#agent.steer(message);
-          this.#steered.set(message, { tools: runTools, reading });
+          this.#steered.set(message, { tools: runTools, reading, transcript: batch.transcript });
         } else this.#queued.push(batch);
         return { kind: "accepted", commandId };
       }
@@ -2845,6 +2845,10 @@ class BrainOperator implements OperatorContract {
         this.#queued.unshift({
           messages: missed,
           ...this.#steered.get(missed.at(-1)!)!,
+          // The talk that came with them, the latest of which holds the rest.
+          transcript: missed
+            .map((message) => this.#steered.get(message)!.transcript)
+            .findLast(Boolean),
           effort,
           standingInstructions,
           isChat,
