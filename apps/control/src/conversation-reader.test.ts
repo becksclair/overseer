@@ -1108,21 +1108,19 @@ test("reading changes nothing in the ledger", () => {
   expect(changes()).toEqual(made);
 });
 
+const newestPage = (legs: number) => {
+  const own = new Ledger(":memory:");
+  for (let leg = 0; leg < legs; leg++) {
+    startSession(own, `leg-${leg}`);
+    for (let turn = 0; turn < 8; turn++)
+      exchange(own, `leg-${leg}`, "Question", "Answer", { at: at(leg * 10 + turn) });
+  }
+  const conversation = conversationReader(own);
+  conversation.page(DESKTOP);
+  return () => conversation.page(DESKTOP);
+};
+
 test("the cost of the newest page does not follow the length of the history", async () => {
   enrollPhone(ledger, PHONE);
-  let legs = 0;
-  const readers = new Map<number, () => unknown>();
-  for (const size of [60, 240]) {
-    const own = new Ledger(":memory:");
-    for (; legs < size; legs++) {
-      startSession(own, `leg-${legs}`);
-      for (let turn = 0; turn < 8; turn++)
-        exchange(own, `leg-${legs}`, "Question", "Answer", { at: at(legs * 10 + turn) });
-    }
-    legs = 0;
-    const conversation = conversationReader(own);
-    conversation.page(DESKTOP);
-    readers.set(size, () => conversation.page(DESKTOP));
-  }
-  expect(await growth((size) => readers.get(size)!(), 60)).toBeLessThan(3);
+  expect(await growth(60, newestPage, (read) => read())).toBeLessThan(3);
 });

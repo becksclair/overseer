@@ -6,8 +6,8 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import type { OperatorLane } from "@overseer/operator-contract";
-import type { OutgoingMessage, Sources } from "@overseer/protocol";
+import type { OperatorLane, OperatorToolBinding } from "@overseer/operator-contract";
+import { PURCHASE_CARD_TOOL, type OutgoingMessage, type Sources } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -256,6 +256,7 @@ async function owner(
   let workers!: BrainSubagentCoordinator;
   const brain = makeFakeBrainFactory(async (_id, prompt, _turn, tools) => {
     state.jobs.push(prompt);
+    await state.first?.(tools as OperatorToolBinding);
     const reply = await tools!.invoke(
       "codemode",
       { code: state.script },
@@ -267,6 +268,8 @@ async function owner(
   const state = {
     /** What the next worker runs, and what it was told. */
     script: job(),
+    /** What a worker does before that. */
+    first: undefined as undefined | ((tools: OperatorToolBinding) => Promise<unknown>),
     jobs: [] as string[],
     replies: [] as any[],
     verdict: "aligned" as "aligned" | "confirm" | undefined,
@@ -2666,6 +2669,39 @@ test("an entry in the owner's own calendar needs no card, but the same one again
     "Check whether you want this done again. The same has been done before.",
   );
   expect(at.chat.calendar).toHaveLength(2);
+});
+
+test("an entry that they asked for gets a card once somebody looks after a purchase", async () => {
+  const at = await owner("Order two blue notebooks, and put the dentist into my calendar");
+  let approvalId = "";
+  at.state.first = async (tools) => {
+    const order = { shop: "Paper & Twine", items: [{ name: "Blue notebook", quantity: 2 }] };
+    const answer = await tools.invoke(
+      PURCHASE_CARD_TOOL,
+      { ...order, total: 23.4, currency: "EUR" },
+      { toolCallId: "buy" },
+    );
+    approvalId = JSON.stringify(answer).match(/daemon:plugin:[\w-]+/u)![0];
+  };
+  at.state.script = calls("create_draft", { phone: ILSE.phone, text: "Something that is done" });
+  const buying = at.handOver();
+  at.answer((await at.card()).approvalId, "approve");
+  await buying;
+  at.state.first = undefined;
+
+  // Before any look the statement is enough.
+  at.state.script = adds();
+  await at.goes(event());
+  expect(at.chat.calendar).toEqual([ADDED]);
+
+  at.state.script = looksUp();
+  await at.goes(undefined, "spawn_agent", { look_after_purchase: approvalId });
+  at.state.script = adds({ title: "Optician" });
+  const optician = event({ arguments: { ...EVENT, title: "Optician" } });
+  expect((await at.refusedOnCard(optician)).reason).toContain(
+    "You approved a purchase in the same request",
+  );
+  expect(at.chat.calendar).toEqual([ADDED]);
 });
 
 test("without the statement it asks each time, as before", async () => {

@@ -545,6 +545,7 @@ function withWorkers(
   const workers: { -readonly [K in keyof JobWorkers]: JobWorkers[K] } = {
     running: true,
     onCard: false,
+    onlyLooks: false,
     finished: [],
   };
   const said: string[][] = [];

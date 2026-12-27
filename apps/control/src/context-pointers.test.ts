@@ -1129,15 +1129,13 @@ describe("Salience, decay ladder, UTF-8 byte packing, and delta cues", () => {
     const fadedHits = searchFaded(store);
     expect(fadedHits[0]?.pointer.pointerId).toBe(oldestFaded.pointerId);
     expect(fadedHits[0]?.tier).toBe("faded");
-    const stores = new Map(
-      [150, 600].map((count) => {
-        const filled = new ContextPointerStore(new Database(":memory:"));
-        addFaded(filled);
-        addFillers(filled, count);
-        return [count, filled];
-      }),
-    );
-    expect(await growth((count) => searchFaded(stores.get(count)!), 150)).toBeLessThan(8);
+    const filled = (count: number) => {
+      const own = new ContextPointerStore(new Database(":memory:"));
+      addFaded(own);
+      addFillers(own, count);
+      return own;
+    };
+    expect(await growth(150, filled, searchFaded)).toBeLessThan(8);
 
     // 2. Pinned waiting work survives 600+ newer completed pointers.
     const listed = store.listPointers("sess-600", { limit: 50 });

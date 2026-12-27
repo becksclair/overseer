@@ -240,9 +240,11 @@ import {
   whatHoldsThread,
   writeHistory,
 } from "./continued-thread.ts";
+import { asOfThread } from "./delivery-thread.ts";
 import {
   addOperatorLanes,
   hasOperatorLanes,
+  generationsSinceReset,
   type NextThread,
   type ThreadOrigin,
   IS_IN_LANE,
@@ -332,6 +334,10 @@ export type EventDraft = Event & {
   taskId?: string;
   createdAt?: string;
 };
+
+export type HeardOnCall = NonNullable<
+  Extract<EventEnvelope, { type: "TaskAccepted" }>["payload"]["heard"]
+>;
 
 export type CommandOutcome = {
   status: "accepted" | "succeeded" | "failed" | "indeterminate";
@@ -4889,6 +4895,7 @@ export class Ledger {
       afterHiddenQuestion,
       lane = "work",
       copies,
+      heard,
     }: {
       queued?: boolean;
       /** The command whose transcript this one takes along. */
@@ -4902,6 +4909,8 @@ export class Ledger {
       lane?: OperatorLane;
       /** For a message sent again, the copies of its files that were made for this command. */
       copies?: readonly string[];
+      /** Kept with the request itself, so that a restart loses neither without the other. */
+      heard?: HeardOnCall;
     } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
@@ -5001,7 +5010,8 @@ export class Ledger {
       ].map((draft) => {
         if (command.type !== "TaskSteer" || draft.type !== "TaskAccepted") return draft;
         // A request spoken in an OpenAI call is already in the session as her turn.
-        if (command.source === "openai") return draft;
+        if (command.source === "openai")
+          return Object.assign({}, draft, { payload: { ...draft.payload, heard } });
         return Object.assign({}, draft, {
           payload: Object.assign({}, draft.payload, {
             submission: {
@@ -5520,6 +5530,13 @@ export class Ledger {
         )
         .get(`accepted:${commandId}`) !== null
     );
+  }
+
+  /** What the call that handed over this request knew of the owner's words for it. */
+  heardOnCall(commandId: string): HeardOnCall | undefined {
+    const accepted = this.findSessionEventById(`accepted:${commandId}`);
+    const event = accepted && this.eventAt(accepted.sessionId, accepted.sequence);
+    return event?.type === "TaskAccepted" ? event.payload.heard : undefined;
   }
 
   /**
@@ -9340,9 +9357,20 @@ export class Ledger {
     });
   }
 
+  /**
+   * What the app has not confirmed yet. It counts as of the present thread if that goes on from the
+   * one that it was sent in, but nothing from before a Reset does.
+   */
   clientDeliveries(input: unknown): ClientDeliveryBatch {
     const request = clientDeliveryReadSchema.parse(input);
     const binding = this.assertClientDeliveryFence(request);
+    const { from } = generationsSinceReset(
+      this.database,
+      request.voiceSessionId,
+      binding.threadGeneration,
+    );
+    const isEarlier = (generation: number) =>
+      generation >= from && generation < binding.threadGeneration;
     const receipt = this.database
       .query<ClientDeliveryReceiptRow, [string, string, number]>(`
         SELECT * FROM client_delivery_receipts
@@ -9353,8 +9381,9 @@ export class Ledger {
       receipt &&
       receipt.owner === request.owner &&
       receipt.connection_epoch === request.connectionEpoch &&
-      receipt.thread_generation === binding.threadGeneration &&
-      receipt.context_epoch === binding.contextEpoch
+      (isEarlier(receipt.thread_generation) ||
+        (receipt.thread_generation === binding.threadGeneration &&
+          receipt.context_epoch === binding.contextEpoch))
         ? receipt.through_cursor
         : 0;
     const deliveries = this.database
@@ -9372,7 +9401,10 @@ export class Ledger {
         request.afterCursor,
         CLIENT_DELIVERY_LIMITS.maxBatch,
       )
-      .map((row) => this.mapClientDelivery(row));
+      .map((row) => {
+        const delivery = this.mapClientDelivery(row);
+        return isEarlier(row.thread_generation) ? asOfThread(delivery, binding) : delivery;
+      });
     return clientDeliveryBatchSchema.parse({
       schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
       voiceSessionId: request.voiceSessionId,

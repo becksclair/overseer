@@ -325,38 +325,65 @@ describe("once a call is over, a result for it", () => {
   });
 });
 
-test("an app that stays connected still gets results after its thread has moved", async () => {
-  const { work, phone } = await begun();
-  const { socket } = phone;
+/** An app that reads its results as both apps do: whatever names another thread is refused. */
+function appOn({ socket }: Owner) {
   const identity = owningClientSessionSchema.parse(
     socket.messages.find(({ type }) => type === "session"),
   );
   const heard: string[] = [];
-  /** As both apps read their results: whatever names another thread is refused. */
+  let status: string | undefined;
   const reader = createOwningClientDeliveryController({
     identity: () => identity,
     send: async (message) => socket.send(message),
-    onStatus: () => {},
+    onStatus: (now) => (status = now?.kind),
     onLateOutcome({ payload }) {
       heard.push(payload.outcome.information);
       return {};
     },
   });
+  const sent = () =>
+    socket.messages.filter(({ type }) => String(type).startsWith("client.")) as Record<
+      string,
+      any
+    >[];
+  const batches = () => sent().filter(({ type }) => type === "client.delivery.batch");
   let read = 0;
-  /** Reads what comes until there is an answer to what the app asked for. */
-  const answerTo = async (asked: Promise<boolean>) => {
-    let answer: boolean | undefined;
-    void asked.then((value) => (answer = value));
+  /** Reads what comes until that is so. */
+  const readUntil = async (isDone: () => boolean) => {
     await until(async () => {
-      for (; read < socket.messages.length; read++) {
-        const message = socket.messages[read]!;
-        if (String(message.type).startsWith("client.")) await reader.handle(message);
-      }
-      return answer !== undefined || socket.errors.length > 0;
+      for (; read < sent().length; read++) await reader.handle(sent()[read]);
+      return isDone() || socket.errors.length > 0;
     });
     expect(socket.errors).toEqual([]);
-    return answer;
   };
+  return {
+    identity,
+    heard,
+    reader,
+    sent,
+    status: () => status,
+    readUntil,
+    /** Loses what was sent until now, as a connection that breaks for a moment does. */
+    lose: () => (read = sent().length),
+    /** What the daemon has for the app, once it is asked. */
+    async batch() {
+      const before = batches().length;
+      await reader.read();
+      await readUntil(() => batches().length > before);
+      return batches().at(-1)!.batch;
+    },
+    async askForLateResult() {
+      let answer: boolean | undefined;
+      void reader.requestLateOutcome().then((value) => (answer = value));
+      await readUntil(() => answer !== undefined);
+      return answer;
+    },
+  };
+}
+
+test("an app that stays connected still gets results after its thread has moved", async () => {
+  const { work, phone } = await begun();
+  const app = appOn(phone);
 
   // The call ends before she is done, so the result is kept for later.
   const release = work.keepBusy();
@@ -369,15 +396,88 @@ test("an app that stays connected still gets results after its thread has moved"
   await pick(work, NEW);
   expect(modelOf(work)).toBe(NEW);
 
-  expect(await answerTo(reader.requestLateOutcome())).toBe(true);
-  expect(heard).toEqual(["Done"]);
+  expect(await app.askForLateResult()).toBe(true);
+  expect(app.heard).toEqual(["Done"]);
   // The daemon has the receipt, so there is no more to tell.
-  expect(await answerTo(reader.requestLateOutcome())).toBe(false);
+  expect(await app.askForLateResult()).toBe(false);
 
   // A Reset ends the conversation that the app knows, and it gets nothing of the next one.
   reset(work.ledger, PHONE);
-  void reader.requestLateOutcome();
-  await until(() => socket.errors.length > 0);
+  void app.reader.requestLateOutcome();
+  await until(() => phone.socket.errors.length > 0);
+});
+
+test("an app can still read what it had not confirmed before its thread moved", async () => {
+  const { work, phone, hangUp } = await called();
+  await until(hasCallback(work, "sent"));
+  await hangUp();
+  const app = appOn(phone);
+  const updates = app.sent().length;
+  expect(updates).toBeGreaterThan(1);
+  app.lose();
+  await pick(work, NEW);
+  await pick(work, OLD);
+  expect(work.ledger.operatorGeneration(PHONE)?.threadGeneration).toBe(3);
+
+  // An app that names only a part of the thread that it was told of is refused as before.
+  const { sessionId, recipientId, owner, connectionEpoch, threadGeneration } = app.identity;
+  phone.socket.send({
+    type: "client.delivery.read",
+    request: {
+      voiceSessionId: sessionId,
+      recipientId,
+      owner,
+      connectionEpoch,
+      expectedThreadGeneration: threadGeneration,
+      expectedContextEpoch: 7,
+      afterCursor: 0,
+    },
+  });
+  await until(() => phone.socket.errors.length > 0);
+  expect(String(phone.socket.errors.splice(0))).toContain("Stale client delivery");
+
+  expect((await app.batch()).deliveries).toHaveLength(updates);
+  expect(app.reader.cursor()).toBe(updates);
+  expect(app.status()).toBe("completed");
+  const isReceived = () => app.sent().some(({ type }) => type === "client.delivery.receipt");
+  await app.readUntil(isReceived);
+  await pick(work, NEW);
+  expect(await app.batch()).toMatchObject({ acknowledgedThroughCursor: updates, deliveries: [] });
+});
+
+test("an app that comes back can read its work status if its thread moves right then", async () => {
+  const { work, phone, hangUp } = await called();
+  await until(hasCallback(work, "sent"));
+  await hangUp();
+  const app = appOn(await whileAway(work, phone, async () => {}));
+  await until(() => app.sent().length > 0);
+  app.lose();
+  await pick(work, NEW);
+  expect((await app.batch()).deliveries).toHaveLength(1);
+  expect(app.status()).toBe("completed");
+});
+
+test("nothing from before a Reset is read as part of what came after it", async () => {
+  const { work, phone, hangUp } = await called();
+  await until(hasCallback(work, "sent"));
+  await hangUp();
+  const { sessionId, recipientId, owner, connectionEpoch } = appOn(phone).identity;
+  reset(work.ledger, PHONE);
+  await phone.say("anew", "Hello", [], ["answers"]);
+  await pick(work, NEW);
+  const now = work.ledger.operatorGeneration(PHONE)!;
+  expect(now.threadGeneration).toBe(3);
+  const read = () =>
+    work.ledger.clientDeliveries({
+      voiceSessionId: sessionId,
+      recipientId,
+      owner,
+      connectionEpoch,
+      expectedThreadGeneration: now.threadGeneration,
+      expectedContextEpoch: now.contextEpoch,
+      afterCursor: 0,
+    });
+  expect(read).toThrow("does not match its batch");
 });
 
 test("a session that a caller was on once stays as it is, also for work of the owner", async () => {

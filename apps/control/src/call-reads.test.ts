@@ -914,12 +914,10 @@ test("what a call was told is kept while it can go on, and goes once it hangs up
 });
 
 test("reading what a Reset cleared costs no more than the calls there were", async () => {
-  const ledgers = new Map<number, Ledger>();
+  const ledgers: Ledger[] = [];
   const filled = (count: number) => {
-    let other = ledgers.get(count);
-    if (other) return other;
-    other = new Ledger(":memory:");
-    ledgers.set(count, other);
+    const other = new Ledger(":memory:");
+    ledgers.push(other);
     startSession(other, CALLER);
     const { usage } = other;
     other.database.transaction(() => {
@@ -932,13 +930,13 @@ test("reading what a Reset cleared costs no more than the calls there were", asy
         });
     })();
     reset(other, CALLER);
-    return other;
+    return other.database;
   };
   try {
-    const read = (count: number) => readCleared(filled(count).database, CALLER).legs.size;
-    expect(read(1_000)).toBe(1_000);
-    expect(await growth(read, 250)).toBeLessThan(8);
+    const read = (database: Ledger["database"]) => readCleared(database, CALLER).legs.size;
+    expect(read(filled(1_000))).toBe(1_000);
+    expect(await growth(250, filled, read)).toBeLessThan(8);
   } finally {
-    for (const other of ledgers.values()) other.close();
+    for (const other of ledgers) other.close();
   }
 });

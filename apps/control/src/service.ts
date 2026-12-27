@@ -53,6 +53,7 @@ import {
 } from "@overseer/protocol";
 import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
+import { asOfThread, type DeliveryThread } from "./delivery-thread.ts";
 import { goesOnStill, LANES } from "./operator-lanes.ts";
 import { localClock, OwnerClock } from "./owner-clock.ts";
 import { controlPrompts } from "./prompts/index.ts";
@@ -439,7 +440,7 @@ import {
   UnjudgedToolError,
 } from "./silent-owner-cards.ts";
 import { withoutCredentials } from "./context-pointers.ts";
-import { readConversation } from "./said-elsewhere.ts";
+import { readConversation, type RequestWords } from "./said-elsewhere.ts";
 import { type SavedReminder, saveReminder, saveReminderTool } from "./voice-reminders.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
@@ -506,7 +507,7 @@ type SocketData = {
   sessionId?: string;
   epoch?: number;
   /** The thread that the app was told of when it connected. */
-  thread?: Thread;
+  thread?: DeliveryThread;
   /** The device goes on with another session. */
   isVisit?: boolean;
   /** Its camera, video and desktop access were given up, as it closed or was displaced. */
@@ -1394,14 +1395,15 @@ function principal(value: boolean | AuthPrincipal): AuthPrincipal | undefined {
   return value === false ? undefined : value;
 }
 
-type Thread = { threadGeneration: number; contextEpoch: number };
-
 /**
  * The present thread of a connection whose app was told of an earlier one, if the conversation goes
  * on from that one. An app hears of its thread only when it connects, and refuses what names
  * another, so a change of model would cost it all results until it connects again.
  */
-function threadSince(ledger: Ledger, { sessionId, thread }: SocketData): Thread | undefined {
+function threadSince(
+  ledger: Ledger,
+  { sessionId, thread }: SocketData,
+): DeliveryThread | undefined {
   const now = sessionId && thread ? ledger.operatorGeneration(sessionId) : undefined;
   if (!now || now.threadGeneration === thread!.threadGeneration) return;
   return goesOnStill(ledger.database, sessionId!, thread!.threadGeneration) ? now : undefined;
@@ -1414,14 +1416,9 @@ function sendDelivery(
   data: SocketData,
   message: ClientDeliveryControlServerMessage,
 ): void {
+  const parsed = parseClientDeliveryControlServerMessage(message);
   const known = threadSince(ledger, data) && data.thread;
-  const inKnownTerms = (key: string, value: unknown) => {
-    if (!known) return value;
-    if (key === "threadGeneration" || key === "expectedThreadGeneration")
-      return known.threadGeneration;
-    return key === "contextEpoch" || key === "expectedContextEpoch" ? known.contextEpoch : value;
-  };
-  socket.send(JSON.stringify(parseClientDeliveryControlServerMessage(message), inKnownTerms));
+  socket.send(JSON.stringify(known ? asOfThread(parsed, known) : parsed));
 }
 
 function handleClientDeliveryMessage(
@@ -1442,7 +1439,11 @@ function handleClientDeliveryMessage(
   )
     throw new Error("Client delivery identity does not match the authenticated socket");
   const now = threadSince(ledger, data);
-  if (now && fence.expectedThreadGeneration === data.thread?.threadGeneration) {
+  if (
+    now &&
+    fence.expectedThreadGeneration === data.thread?.threadGeneration &&
+    fence.expectedContextEpoch === data.thread.contextEpoch
+  ) {
     fence.expectedThreadGeneration = now.threadGeneration;
     fence.expectedContextEpoch = now.contextEpoch;
   }
@@ -7512,8 +7513,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         givenSources?: () => Sources;
         /** When the owner said the oldest words in it that the voice had promised to see to. */
         promisedAt?: () => number | undefined;
-        /** The owner's turns on a call that it hands over, by their events. */
-        said?: () => readonly string[] | undefined;
+        /** Where the owner's words for it are. */
+        said?: () => RequestWords;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
         previousTask?: PreviousTask | undefined;
         /**
@@ -7806,7 +7807,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (setByHand && !dialogue.some(({ role }) => role === "settings"))
           dialogue.unshift({ role: "settings", action: setByHand.action });
         const byOwner = dialogue.filter(({ role }) => role !== "assistant");
-        const isShown = shows({ taskId: expected.taskId, said: bindOptions?.said?.() });
+        const isShown = shows(expected.taskId, bindOptions?.said?.());
         const state = JSON.stringify([rules, byOwner, isShown]);
         return { rule, setByHand, dialogue, byOwner, isShown, state };
       };
