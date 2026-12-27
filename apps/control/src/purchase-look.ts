@@ -47,13 +47,35 @@ export function openingOf(tool: string, args: Record<string, unknown>): Opening 
   return { address: url, arguments: args };
 }
 
+/** The path of an address as a browser asks for it, also of one that names no host. */
+const pathOf = (address: string) => URL.parse(address, "http://host")?.pathname ?? "";
+const spellings = (path: string) => [path, unescape(path)];
+/** A script can have a backslash before each slash, and a shop can take two slashes for one. */
+const plain = (text: string) => text.replaceAll("\\", "").replaceAll(/\/+/gu, "/").toLowerCase();
+
+/** The paths that a text names, as far as they stand on their own in it, in a script for example. */
+const pathsIn = (text: string) =>
+  (text.replaceAll("\\/", "/").match(/[^\s"'`<>?#&=]*\/[^\s"'`<>?#&=]*/gu) ?? []).map(pathOf);
+
+/** All that calls were given, as it is written and with each path in it as a browser asks for it. */
+const textOf = (calls: readonly RequestCall[]) =>
+  plain(
+    JSON.stringify(
+      calls.map(({ args }) => args),
+      (_, value: unknown) =>
+        typeof value === "string" ? [value, ...pathsIn(value).flatMap(spellings)].join(" ") : value,
+    ),
+  );
+
 /**
- * Whether the path of an address occurs in what calls were given. Its host can be left out there or
- * be spelled in another way.
+ * Whether the path of an address, as it is written or as a browser asks for it, occurs in a text.
+ * Its host can be left out there or be spelled in another way.
  */
 function isNamedIn(text: string, address: string) {
-  const path = new URL(address).pathname.replace(/\/+$/u, "");
-  return [path, unescape(path)].some((form) => text.includes(form.toLowerCase()));
+  const written = address.replace(/^[^:]*:[\\/]*[^\\/?#]*/u, "").replace(/[?#].*$/su, "");
+  return [written, pathOf(address)]
+    .flatMap(spellings)
+    .some((path) => text.includes(plain(path).replace(/\/$/u, "")));
 }
 
 const toRun = (calls: readonly RequestCall[]) =>
@@ -79,9 +101,7 @@ export function reopenable(calls: readonly RequestCall[]): Reopening[] {
   );
   const approvals = ran.filter(({ purchase }) => purchase);
   if (approvals.length !== 1 || lastAct < ran.indexOf(approvals[0]!)) return [];
-  const before = JSON.stringify(ran.slice(0, lastAct + 1).map(({ args }) => args));
-  // A script can have a backslash before each slash.
-  const given = before.replaceAll("\\", "").toLowerCase();
+  const given = textOf(ran.slice(0, lastAct + 1));
   const found = new Map<string, Reopening>();
   for (const call of ran.slice(lastAct + 1)) {
     const { opens, state } = call;

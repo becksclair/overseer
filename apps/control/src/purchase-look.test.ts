@@ -126,8 +126,37 @@ describe("what a look may open again", () => {
       // Every other address holds the path of the first page as well.
       [CHECKOUT, SITE],
       [`${SITE}/50%zz`, `${SITE}/50%zz`],
-    ] as const)
+      // A browser takes these for one page.
+      ...[
+        "/shop/./pay",
+        "/shop/final/../pay",
+        "/shop/%2e/pay",
+        "/shop//pay",
+        "/shop/p%61y",
+      ].flatMap((path) => [
+        [SITE + path, SITE + path] as const,
+        [SITE + path, `${SITE}/shop/pay`] as const,
+        [`${SITE}/shop/pay`, SITE + path] as const,
+      ]),
+    ] as const) {
       expect(again(opens(before), approval, call(), opens(since))).toEqual([]);
+      const path = before.replace(SITE, "");
+      for (const args of [
+        { path },
+        { code: `const to = done ? "" : "${path}"` },
+        { code: `open("${path.replaceAll("/", "\\/")}")` },
+        { url: `${SITE}/login?next=${path}` },
+      ])
+        expect(again(navigates(args), approval, call(), opens(since))).toEqual([]);
+    }
+    // In a script, nobody can tell for sure where such a path begins or ends.
+    for (const path of ["/shop/o'neill/./pay", "/shop/last step/../pay now"]) {
+      const code = `location.href = "${path}"`;
+      expect(again(navigates({ code }), approval, call(), opens(SITE + path))).toEqual([]);
+    }
+    // A word is no path.
+    for (const text of ["orders", "Show my orders"])
+      expect(again(navigates({ text }), approval, call(), opens(ORDERS))).toEqual([ORDERS]);
     const script = navigates({ code: `location.href = "${plain.replaceAll("/", "\\/")}"` });
     expect(again(script, approval, call(), opens(plain))).toEqual([]);
   });
@@ -522,25 +551,31 @@ describe("a later look", () => {
     expect(at.shop.orders).toBe(1);
   });
 
-  test("does not open the checkout again, however that was opened before", async () => {
-    let answer = "";
-    const at = await shopping(
-      async ({ opens }) => (answer = await opens("/checkout")),
-      async ({ uses, asks, click, opens }) => {
-        const url = `${at.shop.url}/checkout`;
-        await uses("browser_navigate", { url, tab_id: "tab-1", timeout: 5_000 });
-        const approved = await asks();
-        await click();
-        await opens("/checkout");
-        return approved;
-      },
-    );
-    await at.order();
-    await until(() => answer !== "");
-    expect(answer).toContain("did not run");
-    expect(at.shop.checkouts).toBe(2);
-    expect(at.shop.orders).toBe(1);
-  });
+  test.each([
+    ["/checkout", { timeout: 5_000 }],
+    ["/shop/./checkout", {}],
+    ["/shop/final/../checkout", {}],
+  ])(
+    "does not open the checkout at %s again, however that was opened before",
+    async (path, more) => {
+      let answer = "";
+      const at = await shopping(
+        async ({ opens }) => (answer = await opens(path)),
+        async ({ uses, asks, click, opens }) => {
+          await uses("browser_navigate", { url: at.shop.url + path, tab_id: "tab-1", ...more });
+          const approved = await asks();
+          await click();
+          await opens(path);
+          return approved;
+        },
+      );
+      await at.order();
+      await until(() => answer !== "");
+      expect(answer).toContain("did not run");
+      expect(at.shop.checkouts).toBe(2);
+      expect(at.shop.orders).toBe(1);
+    },
+  );
 
   test("runs once for a request, also for two purchases, and is told what else to check", async () => {
     let bought = 0;
@@ -843,7 +878,7 @@ describe("a later look", () => {
       (request) => spawn("Click", { purchase_approval: approvalIn(request) }),
       "answers",
     ]);
-    expect(requests.at(-1)!.text).toContain("its click counts as made");
+    expect(requests.at(-1)!.text).toContain("That approval no longer holds");
   });
 
   test.each(["restart", "kill"] as const)(
