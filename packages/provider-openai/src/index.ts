@@ -2025,10 +2025,10 @@ type LooksObserver = (
 ) => void;
 
 /** What a result says, as she is given it to say. */
-const wordsOf = (output: Record<string, unknown>, locale: VoiceLocale) =>
+const wordsOf = (output: Record<string, unknown>, locale: VoiceLocale, request?: string) =>
   withSpokenCodes(
     [
-      output.summary ?? output.message ?? output.prompt ?? output.reason,
+      failureOf(output, locale, request) ?? output.summary ?? output.prompt,
       trimmed(output.finishedParts),
     ]
       .filter(Boolean)
@@ -2036,6 +2036,18 @@ const wordsOf = (output: Record<string, unknown>, locale: VoiceLocale) =>
       .trim(),
     locale,
   );
+
+/** What to say of work that failed or that its owner did not cancel. Undefined for any other. */
+function failureOf(output: Record<string, unknown>, locale: VoiceLocale, request?: string) {
+  const reason = trimmed(output.message ?? output.reason);
+  if (output.status !== "failed" && (output.status !== "cancelled" || !reason)) return;
+  return openAiPrompts(locale).functionOutput.failed({
+    reason,
+    requests: requestsIn(request, REQUEST_CHARS),
+    isUntouched: output.isUntouched === true,
+    isLasting: output.isLasting === true,
+  });
+}
 
 /** How many results one judgement takes. Each adds two questions to it. */
 const MAX_JUDGED = 8;
@@ -4927,9 +4939,12 @@ export class OpenAiLiveGateway {
       const { task, about: text } = answer;
       const isShort = !cued.includes(answer) && hasRead(answer) && text.length > REMINDER_CHARS;
       const asked = requestsIn(requestOf(answer), REQUEST_CHARS);
+      // As a failure does.
+      const namesThem =
+        !isShort && asked.every((words) => text.includes(withSpokenCodes(words, call.locale)));
       let of = "";
       if (task) of = forTask(clip(task, 150, ""), asked);
-      else if (isRestOfIt || isShort || answer.wanted) of = forRequest(asked);
+      else if ((isRestOfIt || isShort || answer.wanted) && !namesThem) of = forRequest(asked);
       return `${of}${isShort ? shortened(inShort(text, REMINDER_CHARS, { more: prompts.andMore })) : text}`;
     };
     const notes = results.flatMap((parts) =>
@@ -9973,7 +9988,7 @@ export class OpenAiLiveGateway {
   }
 
   private withWords(call: ActiveCall, { output, ...answer }: StillUnheard["answers"][number]) {
-    const about = wordsOf(output, call.locale);
+    const about = wordsOf(output, call.locale, answer.request);
     return about ? [{ ...answer, about }] : [];
   }
 
@@ -11879,7 +11894,8 @@ export class OpenAiLiveGateway {
     const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
     const { sources = "unknown", request, notesToHer } = input;
     const finishedParts = trimmed(output.finishedParts);
-    const about = wordsOf(output, call.locale);
+    const about = wordsOf(output, call.locale, request);
+    const failed = failureOf(output, call.locale, request);
     let answer: UnheardAnswer | undefined;
     let appendsBefore = call.appends;
     /** `ending` is what she must be given to say, also if there is much before it. */
@@ -12038,16 +12054,11 @@ export class OpenAiLiveGateway {
       if (summary) told(summary);
     } else if (output.status === "failed") {
       endWork();
-      deliverFailure(
-        trimmed(output.message)
-          ? outputPrompts.failedWithReason(trimmed(output.message))
-          : outputPrompts.failedNoReason,
-      );
+      deliverFailure(failed!);
     } else if (output.status === "cancelled") {
       endWork();
       // Only work that its owner did not cancel gives a reason.
-      const reason = trimmed(output.reason);
-      if (reason) deliverFailure(outputPrompts.failedWithReason(reason));
+      if (failed) deliverFailure(failed);
       else {
         deliver("conclude", outputPrompts.cancelled);
         call.unheard.gaveNewer();

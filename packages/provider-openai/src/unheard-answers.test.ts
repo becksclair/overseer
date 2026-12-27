@@ -2205,21 +2205,70 @@ test("she is given the failure to say, however much had come in before it", asyn
   expect(c.compact()).toMatch(/: It failed[^\n]*The shop is closed\./u);
 });
 
+const FAILED = "It failed. It will not be tried again. The reason given: The shop is closed.";
+
 test("parts that had come in before a failure are followed with it until they are told", async () => {
   const c = await call(() => "awaited");
   await c.result("The shop is closed.", 1_000, {
     output: { status: "failed", message: "The shop is closed.", finishedParts: TULIPS },
   });
   expect(c.contents("commentary")).toEqual([
-    `Before it failed, this much had come in: ${TULIPS}\n\nIt failed, and it will not be tried again. The reason given: The shop is closed.`,
+    `Before it failed, this much had come in: ${TULIPS}\n\n${FAILED}`,
   ]);
   c.owner(2_000, 3_000, "So.");
   await turnEnds();
-  expect(c.asked[0]!.results).toMatchObject([{ text: "The shop is closed." }, { text: TULIPS }]);
-  expect(c.notes()).toEqual(
-    ["The shop is closed.", TULIPS].map((each) => expect.stringContaining(`“${each}”`)),
-  );
+  expect(c.asked[0]!.results).toMatchObject([{ text: FAILED }, { text: TULIPS }]);
+  expect(c.notes()).toEqual([FAILED, TULIPS].map((each) => expect.stringContaining(`“${each}”`)));
 });
+
+test.each([
+  [
+    "en",
+    [
+      "The work on something they said failed. Their words were: “Order tulips.”; “And red ones.”. It",
+      "Nothing has come of something they said, because the work on it failed. What there was in it to keep has not been saved. Their words were: “Order tulips.”; “And red ones.”. It",
+      "Something that they seem to want kept for the future has not been saved, because the work on it failed. Their words were: “Order tulips.”; “And red ones.”. If they asked for more than that, nothing has come of it either. It",
+    ],
+    " will not be tried again. The reason given: The shop is closed.",
+  ],
+  [
+    "es-ES",
+    [
+      "El trabajo sobre algo que ha dicho ha fallado. Sus palabras fueron: «Order tulips.»; «And red ones.». No",
+      "Algo que ha dicho se ha quedado sin hacer, porque el trabajo sobre ello ha fallado. Lo que hubiera en ello para guardar no se ha guardado. Sus palabras fueron: «Order tulips.»; «And red ones.». No",
+      "Algo que parece querer que quede guardado para el futuro no se ha guardado, porque el trabajo sobre ello ha fallado. Sus palabras fueron: «Order tulips.»; «And red ones.». Si ha pedido algo más, eso también se ha quedado sin hacer. No",
+    ],
+    " se volverá a intentar. Motivo indicado: The shop is closed.",
+  ],
+] as const)(
+  "a failure names what it was on and what came of it, in %s",
+  async (language, all, end) => {
+    const c = await call(() => "awaited", { language });
+    const known = [{}, { isUntouched: true }, { isUntouched: true, isLasting: true }];
+    for (const [index, what] of known.entries()) {
+      await c.result("The shop is closed.", 1_000 + index, {
+        request: "Order tulips.\nAnd red ones.",
+        output: { status: "failed", message: "The shop is closed.", ...what },
+      });
+      expect(c.contents("commentary").at(-1)).toBe(`${all[index]}${end}`);
+    }
+  },
+);
+
+test.each(["Order tulips.", "Order tulips, item B4471."])(
+  "a failure that is told once more names what it was on only once: %s",
+  async (request) => {
+    const c = await call(() => "awaited");
+    await c.result("The shop is closed.", 1_000, {
+      request,
+      output: { status: "failed", message: "The shop is closed." },
+    });
+    c.owner(2_000, 3_000, "So.");
+    await turnEnds();
+    expect(c.notes()).toEqual([expect.stringContaining("they still want to know")]);
+    expect(c.notes()[0]!.split("Order tulips")).toHaveLength(2);
+  },
+);
 
 test("a silence without a verdict leaves it to the next one", async () => {
   let verdictNow: HeardVerdict | undefined;

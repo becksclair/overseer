@@ -130,8 +130,7 @@ export type FunctionOutputPrompts = {
   readonly completedAlreadyHeard: string;
   readonly completedWrapUpThinking: string;
   readonly completedDefault: string;
-  readonly failedWithReason: (reason: string) => string;
-  readonly failedNoReason: string;
+  readonly failed: (failure: FailedWork) => string;
   /** Goes ahead of a failure: parts of the result that had come in by then. */
   readonly finishedBefore: (parts: string) => string;
   readonly cancelled: string;
@@ -436,6 +435,17 @@ export const stillRuns = (
 };
 
 const each = (texts: readonly string[]) => texts.map((text) => `“${text}”`).join("; ");
+
+/** What she has to know of work that ended without a result. */
+export type FailedWork = {
+  reason: string;
+  /** What it was asked for with, as far as that may be named. */
+  requests: readonly string[];
+  /** It is on record that nothing had come of it. */
+  isUntouched?: boolean;
+  /** The judge heard a wish in the words that should stay. That can be wrong. */
+  isLasting?: boolean;
+};
 
 const stopped = (what = "") =>
   `Something she wanted stopped has now stopped, and she has not been told. What it had already done stays done.${what && ` It was this: “${what}”`}`;
@@ -848,9 +858,25 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     completedWrapUpThinking:
       "If the result ends with a wrap-up question for the caller, give the result, including when it takes effect, and ask that one question. End your turn on the question and wait silently. If the caller declines, say only a brief goodbye. If they ask for something else, help with that.",
     completedDefault: "It is done.",
-    failedWithReason: (reason) =>
-      `It failed, and it will not be tried again. The reason given: ${reason}`,
-    failedNoReason: "It failed, and it will not be tried again. No reason was given.",
+    failed: ({ reason, requests, isUntouched, isLasting }) =>
+      [
+        !isUntouched
+          ? requests.length
+            ? "The work on something they said failed."
+            : "It failed."
+          : isLasting
+            ? "Something that they seem to want kept for the future has not been saved, because the work on it failed."
+            : "Nothing has come of something they said, because the work on it failed. What there was in it to keep has not been saved.",
+        requests.length && `Their words were: ${each(requests)}.`,
+        isUntouched &&
+          isLasting &&
+          "If they asked for more than that, nothing has come of it either.",
+        "It will not be tried again.",
+        // Notes for her can follow it, each in a paragraph of its own.
+        reason ? `The reason given: ${reason}` : "No reason was given.",
+      ]
+        .filter(Boolean)
+        .join(" "),
     finishedBefore: (parts) => `Before it failed, this much had come in: ${parts}`,
     cancelled: "That work was cancelled. Nothing more will come of it.",
     stopped,

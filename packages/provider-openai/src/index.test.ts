@@ -1331,7 +1331,7 @@ describe("OpenAiLiveGateway", () => {
     });
     expect(live.appends("commentary").at(-1)).toMatchObject({
       delegation_id: null,
-      content: "It failed, and it will not be tried again. The reason given: no such repo",
+      content: "It failed. It will not be tried again. The reason given: no such repo",
     });
   });
 

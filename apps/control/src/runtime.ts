@@ -187,6 +187,7 @@ import {
   wasSent,
 } from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
+import { isUntouched } from "./work-on-record.ts";
 import {
   type CallerNews,
   type CallerWork,
@@ -948,15 +949,22 @@ const SEND_BACK = {
 } as const;
 type TerminalOutput =
   | { status: "completed"; summary?: string }
-  | {
+  | ({
       status: "failed";
       code: string;
       message: string;
       retryable: boolean;
-      /** What had come in before that and was not told yet. */
-      finishedParts?: string;
-    }
-  | { status: "cancelled"; reason?: string; finishedParts?: string };
+    } & EndedEarly)
+  | ({ status: "cancelled"; reason?: string } & EndedEarly);
+/** Of work that ended without a result. */
+type EndedEarly = {
+  /** What had come in before that and was not told yet. */
+  finishedParts?: string;
+  /** It is on record that nothing had come of it. */
+  isUntouched?: true;
+  /** The judge of the call heard a wish in the request that should stay. */
+  isLasting?: true;
+};
 
 export type OperatorRuntimeOptions = Omit<
   ControlServiceOptions,
@@ -1919,6 +1927,15 @@ function voiceSummary(ledger: Ledger, sessionId: string, text: string): string {
   }
 }
 
+function whatCameOf(ledger: Ledger, event: EventEnvelope): EndedEarly {
+  const isLasting = event.commandId && ledger.heardOnCall(event.commandId)?.isLasting;
+  return {
+    ...(event.taskId &&
+      isUntouched(ledger.database, event.sessionId, event.taskId) && { isUntouched: true }),
+    ...(isLasting && { isLasting }),
+  };
+}
+
 function normalizedTerminalOutput(
   ledger: Ledger,
   event: EventEnvelope,
@@ -1938,13 +1955,17 @@ function normalizedTerminalOutput(
         code: event.payload.code,
         message: replyForVoice(event.payload.message, event.payload.forVoice, lead),
         retryable: event.payload.retryable,
+        ...whatCameOf(ledger, event),
       };
     case "TaskCancelled": {
       // Only work that stopped by itself gives a reason, and only it carries a note.
       const { reason, forVoice } = event.payload;
       return {
         status: "cancelled",
-        ...(reason ? { reason: replyForVoice(reason, forVoice, lead) } : {}),
+        ...(reason && {
+          reason: replyForVoice(reason, forVoice, lead),
+          ...whatCameOf(ledger, event),
+        }),
       };
     }
     default:
@@ -2349,10 +2370,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         notes,
         lead,
       );
-    if (event.type === "TaskFailed")
-      return { ...output, message: why(event.payload.message), finishedParts: finished };
+    const ended = {
+      ...output,
+      finishedParts: finished,
+      // It can have been heard in what was added later.
+      ...(keptForWishes.has(task.taskId) && { isLasting: true as const }),
+    };
+    if (event.type === "TaskFailed") return { ...ended, message: why(event.payload.message) };
     if (event.type === "TaskCancelled" && event.payload.reason)
-      return { ...output, reason: why(event.payload.reason), finishedParts: finished };
+      return { ...ended, reason: why(event.payload.reason) };
     return output;
   };
   // Android announces its logical call before the SDP POST. One intent per session
@@ -5206,9 +5232,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
     // What she is given to say would otherwise count for more than what she knows.
     const noteBeforeResult = () => {
-      if (event.type !== "TaskCompleted") return;
-      noteWhatIsKept(recipient, claimed.taskId);
+      if (event.type === "TaskCancelled" && !event.payload.reason) return;
+      // A failure without any trace of the work says itself that nothing was kept.
+      if (!("isUntouched" in output)) noteWhatIsKept(recipient, claimed.taskId);
       if (
+        event.type === "TaskCompleted" &&
         generation &&
         service.ownerCardsUnknownAt(claimed.sessionId, generation, Date.parse(event.createdAt))
       )
@@ -13173,7 +13201,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   reason: withNotices(
                     task,
                     event.reason === "source-withdrawn"
-                      ? controlPrompts(sessionLocale(task.sessionId)).sourceWithdrawn
+                      ? controlPrompts(sessionLocale(task.sessionId))[
+                          isUntouched(ledger.database, task.sessionId, task.taskId)
+                            ? "sourceWithdrawnUntouched"
+                            : "sourceWithdrawn"
+                        ]
                       : STOPPED_BY_ITSELF,
                   ),
                 },

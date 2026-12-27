@@ -482,9 +482,22 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     completedWrapUpThinking:
       "Si el resultado termina con una pregunta de cierre para quien llama, da el resultado, incluido cuándo surte efecto, y haz esa única pregunta. Termina tu turno en la pregunta y espera en silencio. Si rechaza, di solo una despedida breve. Si pide otra cosa, ayúdala con eso.",
     completedDefault: "Ya está.",
-    failedWithReason: (reason) =>
-      `Ha fallado y no se volverá a intentar. Motivo indicado: ${reason}`,
-    failedNoReason: "Ha fallado y no se volverá a intentar. No se ha dado ningún motivo.",
+    failed: ({ reason, requests, isUntouched, isLasting }) =>
+      [
+        !isUntouched
+          ? requests.length
+            ? "El trabajo sobre algo que ha dicho ha fallado."
+            : "Ha fallado."
+          : isLasting
+            ? "Algo que parece querer que quede guardado para el futuro no se ha guardado, porque el trabajo sobre ello ha fallado."
+            : "Algo que ha dicho se ha quedado sin hacer, porque el trabajo sobre ello ha fallado. Lo que hubiera en ello para guardar no se ha guardado.",
+        requests.length && `Sus palabras fueron: ${each(requests)}.`,
+        isUntouched && isLasting && "Si ha pedido algo más, eso también se ha quedado sin hacer.",
+        "No se volverá a intentar.",
+        reason ? `Motivo indicado: ${reason}` : "No se ha dado ningún motivo.",
+      ]
+        .filter(Boolean)
+        .join(" "),
     finishedBefore: (parts) => `Antes de que fallara ya había llegado esto: ${parts}`,
     cancelled: "Ese trabajo se ha cancelado. No habrá más resultados.",
     stopped,

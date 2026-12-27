@@ -52,8 +52,8 @@ function doneByWorkers(
      * may have gone out unrecorded. A filed result does not end a turn.
      */
     mayHaveUnrecorded: false,
-    /** How many turns of workers are on record. A session that keeps no results records none. */
-    turns: 0,
+    /** How many workers have a turn on record. A session that keeps no results records none. */
+    workers: 0,
     /** How each card stands, also one that nobody has answered. */
     states: [] as WorkerCard["state"][],
   };
@@ -68,7 +68,7 @@ function doneByWorkers(
       WHERE r.voice_session_id = ? AND r.task_id = ? ORDER BY r.seq
     `)
     .all(sessionId, taskId);
-  found.turns = runs.length;
+  found.workers = new Set(runs.map(({ agentId }) => agentId)).size;
   for (const { agentId, startedAt, until, isRunning } of runs) {
     let isCompleted = false;
     if (isRunning) found.atWork.push(helperWorkSources(database, sessionId, agentId));
@@ -213,7 +213,17 @@ const BECAME: Readonly<Record<string, string>> = {
   indeterminate: MAYBE,
 };
 
-/** The operator's own tool calls in a request, and how each one ended. */
+/** How a call that was taken out of its thread had ended. An unknown end is none. */
+const REMOVED_ENDS: Readonly<Record<string, "done" | "failed" | undefined>> = {
+  finished: "done",
+  failed: "failed",
+};
+
+/**
+ * The operator's own tool calls in a request, and how each one ended if that is known. Once a source
+ * was taken back, the names of the calls since then stand under `removed`. Undefined if its thread
+ * has no record of the request.
+ */
 function ownCalls(database: Database, sessionId: string, taskId: string) {
   const request = database
     .query<{ generation: number; first: number; end: number | null }, [string, string]>(`
@@ -230,42 +240,47 @@ function ownCalls(database: Database, sessionId: string, taskId: string) {
       ORDER BY first.thread_generation DESC, first.sequence LIMIT 1
     `)
     .get(sessionId, taskId);
-  if (!request) return [];
+  if (!request) return;
   const { generation, first, end } = request;
   const calls = new Map<string, { name: string; ended?: "done" | "failed" }>();
   for (const { payload } of database
     .query<{ payload: string }, [string, number, number, number]>(`
       SELECT payload FROM brain_transcript_entries
       WHERE voice_session_id = ? AND thread_generation = ? AND sequence > ? AND sequence < ?
-        AND kind = 'message' AND payload ->> '$.message.role' IN ('assistant', 'toolResult')
+        AND kind = 'message' AND (payload ->> '$.message.role' IN ('assistant', 'toolResult')
+          OR payload -> '$.removed' IS NOT NULL)
       ORDER BY sequence
     `)
     .all(sessionId, generation, first, end ?? Number.MAX_SAFE_INTEGER)) {
-    const { message } = JSON.parse(payload) as {
-      message:
+    const { message, removed } = JSON.parse(payload) as {
+      message?:
         | { role: "assistant"; content: { type: string; id: string; name: string }[] }
         | { role: "toolResult"; toolCallId: string; isError?: boolean };
+      removed?: {
+        calls?: { id: string; name: string; outcome?: string }[];
+        result?: { id: string; outcome: string };
+      };
     };
-    if (message.role === "assistant") {
+    for (const { id, name, outcome = "" } of removed?.calls ?? [])
+      calls.set(id, { name, ended: REMOVED_ENDS[outcome] });
+    const cut = removed?.result;
+    const cutCall = cut && calls.get(cut.id);
+    if (cutCall) cutCall.ended = REMOVED_ENDS[cut.outcome];
+    if (message?.role === "assistant") {
       for (const { type, id, name } of message.content)
         if (type === "toolCall") calls.set(id, { name });
-      continue;
+    } else if (message?.role === "toolResult") {
+      const call = calls.get(message.toolCallId);
+      if (call) call.ended = message.isError ? "failed" : "done";
     }
-    const call = calls.get(message.toolCallId);
-    if (call) call.ended = message.isError ? "failed" : "done";
   }
   return [...calls.values()];
 }
 
 const HOW_ENDED = { done: "ended", failed: "ended with an error" };
 
-/**
- * Calls that change nothing that a second run of the request would do twice: they only look, they
- * set what is already so, or a card asks the owner first and is counted as a card. What a worker does
- * is on its own record. Any tool that is not here may have acted.
- */
-const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
-  // They look.
+/** Calls that only look something up. */
+const LOOKS = [
   "calendar_list_upcoming",
   "coding_status",
   "contacts_find_name",
@@ -306,6 +321,15 @@ const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
   "search_pointers",
   "session_plan_read",
   "tool_search",
+];
+
+/**
+ * Calls that change nothing that a second run of the request would do twice: they only look, they
+ * set what is already so, or a card asks the owner first and is counted as a card. What a worker does
+ * is on its own record. Any tool that is not here may have acted.
+ */
+const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
+  ...LOOKS,
   // Workers.
   "close_agent",
   "list_agents",
@@ -371,13 +395,15 @@ export function mayHaveActed(database: Database, sessionId: string, taskId: stri
     ...cardsOfOverseer(database, sessionId, taskId),
     ...ownCardsOf(database, sessionId, taskId),
   ];
-  const calls = ownCalls(database, sessionId, taskId);
+  const calls = ownCalls(database, sessionId, taskId) ?? [];
+  const begun = calls.filter(({ name, ended }) => name === "spawn_agent" && ended !== "failed");
   return (
     wentToT3(database, sessionId, taskId) ||
     // A call is written down only once it has answered.
     workers.mayHaveUnrecorded ||
-    // Without a record of any turn, what a worker did cannot be told.
-    (workers.turns === 0 &&
+    // What a worker did cannot be told without a record of it, which goes with what it was given.
+    workers.workers < begun.length ||
+    (workers.workers === 0 &&
       calls.some(({ name }) => name === "spawn_agent" || name === "send_input")) ||
     workers.calls.length > 0 ||
     workers.states.some((state) => !NEVER_CAME.has(state)) ||
@@ -388,6 +414,20 @@ export function mayHaveActed(database: Database, sessionId: string, taskId: stri
     )
   );
 }
+
+/**
+ * Whether it is certain that nothing came of a request: its thread has it on record with no call but
+ * those that look something up, and it brought no reply.
+ */
+export const isUntouched = (database: Database, sessionId: string, taskId: string): boolean =>
+  !mayHaveActed(database, sessionId, taskId) &&
+  ownCalls(database, sessionId, taskId)?.every(({ name }) => LOOKS.includes(name)) === true &&
+  database
+    .query(`
+      SELECT 1 FROM session_events e INDEXED BY session_events_task_projection
+      WHERE e.session_id = ? AND e.event_type = 'AssistantTurnFinal' AND ${EVENT_TASK("e")} = ?
+    `)
+    .get(sessionId, taskId) === null;
 
 function countSame(calls: readonly string[]): string {
   const times = new Map<string, number>();
@@ -440,7 +480,7 @@ export function workOnRecord(
     ownerCardBrief(isWaitingNamed ? card : { ...card, to: undefined }, clock),
   );
   const own = isElsewhere
-    ? ownCalls(database, sessionId, taskId).map(
+    ? (ownCalls(database, sessionId, taskId) ?? []).map(
         ({ name, ended }) => `${name} (${ended ? HOW_ENDED[ended] : "was cut off"})`,
       )
     : [];
