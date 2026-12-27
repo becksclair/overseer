@@ -240,9 +240,11 @@ import {
   whatHoldsThread,
   writeHistory,
 } from "./continued-thread.ts";
+import { asOfThread } from "./delivery-thread.ts";
 import {
   addOperatorLanes,
   hasOperatorLanes,
+  generationsSinceReset,
   type NextThread,
   type ThreadOrigin,
   IS_IN_LANE,
@@ -9340,9 +9342,20 @@ export class Ledger {
     });
   }
 
+  /**
+   * What the app has not confirmed yet. It counts as of the present thread if that goes on from the
+   * one that it was sent in, but nothing from before a Reset does.
+   */
   clientDeliveries(input: unknown): ClientDeliveryBatch {
     const request = clientDeliveryReadSchema.parse(input);
     const binding = this.assertClientDeliveryFence(request);
+    const { from } = generationsSinceReset(
+      this.database,
+      request.voiceSessionId,
+      binding.threadGeneration,
+    );
+    const isEarlier = (generation: number) =>
+      generation >= from && generation < binding.threadGeneration;
     const receipt = this.database
       .query<ClientDeliveryReceiptRow, [string, string, number]>(`
         SELECT * FROM client_delivery_receipts
@@ -9353,8 +9366,9 @@ export class Ledger {
       receipt &&
       receipt.owner === request.owner &&
       receipt.connection_epoch === request.connectionEpoch &&
-      receipt.thread_generation === binding.threadGeneration &&
-      receipt.context_epoch === binding.contextEpoch
+      (isEarlier(receipt.thread_generation) ||
+        (receipt.thread_generation === binding.threadGeneration &&
+          receipt.context_epoch === binding.contextEpoch))
         ? receipt.through_cursor
         : 0;
     const deliveries = this.database
@@ -9372,7 +9386,10 @@ export class Ledger {
         request.afterCursor,
         CLIENT_DELIVERY_LIMITS.maxBatch,
       )
-      .map((row) => this.mapClientDelivery(row));
+      .map((row) => {
+        const delivery = this.mapClientDelivery(row);
+        return isEarlier(row.thread_generation) ? asOfThread(delivery, binding) : delivery;
+      });
     return clientDeliveryBatchSchema.parse({
       schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
       voiceSessionId: request.voiceSessionId,
