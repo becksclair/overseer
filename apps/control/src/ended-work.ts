@@ -16,11 +16,11 @@ export const STOPPED_BY_ITSELF =
 const OWN_REASONS = new Set<string | null>([STOPPED_BY_ITSELF]);
 /** The sentences that these and the reasons with how long to wait are made of. */
 const OWN_SENTENCES = new Set<string>();
-for (const { brainFailures, passingFailures, sourceWithdrawn } of Object.values(
-  CONTROL_PROMPTS_BY_LOCALE,
-)) {
-  for (const reason of [sourceWithdrawn, ...Object.values(brainFailures)]) OWN_REASONS.add(reason);
-  for (const reason of [...Object.values(brainFailures), ...Object.values(passingFailures)])
+for (const prompts of Object.values(CONTROL_PROMPTS_BY_LOCALE)) {
+  const failures = Object.values(prompts.brainFailures);
+  for (const reason of [prompts.sourceWithdrawn, prompts.sourceWithdrawnUntouched, ...failures])
+    OWN_REASONS.add(reason);
+  for (const reason of [...failures, ...Object.values(prompts.passingFailures)])
     for (const sentence of reason.split(". ")) OWN_SENTENCES.add(sentence);
 }
 

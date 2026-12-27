@@ -416,6 +416,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   ].join("\n"),
   sourceWithdrawn:
     "Esto se ha detenido porque se ha eliminado algo que estaba usando. Puede que una parte ya esté hecha. Puedes volver a pedirlo.",
+  sourceWithdrawnUntouched:
+    "Esto se ha detenido porque se ha eliminado algo que estaba usando. Puedes volver a pedirlo.",
   firstPartWithdrawn:
     "La parte anterior a lo que has añadido se ha detenido porque se ha eliminado algo que estaba usando. Puede que algo ya esté hecho. Puedes volver a pedirla.",
   leftForCall: (note) => `Esto era para tu llamada y puede que no lo hayas oído:\n\n${note}`,

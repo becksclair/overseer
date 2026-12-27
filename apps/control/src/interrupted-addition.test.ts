@@ -28,7 +28,7 @@ import { AFTER_HIDDEN_QUESTION } from "./source-facts.ts";
 import { recordedSources } from "./source-labels.ts";
 import { everyCommit } from "./test-support.ts";
 
-const { additionUnconfirmed, firstPartWithdrawn, sourceWithdrawn } = controlPrompts("en");
+const { additionUnconfirmed, firstPartWithdrawn, sourceWithdrawnUntouched } = controlPrompts("en");
 const SECOND = "And feed the cat";
 const NEXT = "What is the capital of Peru";
 type Running = Awaited<ReturnType<typeof runningTask>>;
@@ -170,7 +170,8 @@ describe("a daemon that ends before the Brain has taken up", () => {
     try {
       const { type, text } = await next.ending();
       expect(text!.split(additionUnconfirmed)).toHaveLength(2);
-      if (isStopped) expect(text).toBe(`${sourceWithdrawn}\n\n${additionUnconfirmed}`);
+      // The part had only been thought about.
+      if (isStopped) expect(text).toBe(`${sourceWithdrawnUntouched}\n\n${additionUnconfirmed}`);
       expect(type).toBe(isStopped ? "TaskCancelled" : "TaskCompleted");
       await next.goesOn();
       for (const lost of [FIRST, ...texts]) expect(next.asked()).not.toContain(lost);

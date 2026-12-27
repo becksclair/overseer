@@ -43,7 +43,8 @@ class Voice extends FakePhoneRealtime {
 async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
   const voice = new Voice();
   const work = await startTypedWork({ openAiRealtime: voice, ...options });
-  const { socket } = await work.owner("mac");
+  const mac = await work.owner("mac");
+  const { socket } = mac;
   const startsAnother = () =>
     openCall(work.runtime, "mac", socket.epoch, { sessionChannel: "standard" });
   await startsAnother();
@@ -83,8 +84,14 @@ async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
         body: JSON.stringify({ sessionId: "mac", connectionEpoch: socket.epoch }),
       }),
     async types(device: string, words: string) {
-      const { socket: typed } = device === "mac" ? { socket } : await work.owner(device);
+      const { socket: typed } = device === "mac" ? mac : await work.owner(device);
       typed.send({ ...task(device, typed.epoch, "typed", words), source: "desktop" });
+    },
+    /** The owner types on a device and waits for the answer. Returns what the Brain was given. */
+    async says(device: string, words: string) {
+      const owner = device === "mac" ? mac : await work.owner(device);
+      const [request] = await owner.say(crypto.randomUUID(), words, [], []);
+      return request!.text;
     },
     changes,
     rules: () =>
@@ -198,6 +205,38 @@ describe("a wish that should stay, heard on a call", () => {
       expect(voice.given.slice(-1)).toEqual(
         isUntouched ? [] : [keptForWishBrief(before.length - 1)],
       );
+    },
+  );
+
+  test.each([
+    ["had saved it", [LISTS, "changes"], false],
+    ["had only looked at the rules", [LISTS], true],
+  ] as const)(
+    "whose work stops because a device it had read was withheld is told to her as what it was, if it %s",
+    async (_, before, isUntouched) => {
+      const { hands, follow, says, voice, ledger, rules, changes } = await onCall();
+      const { sourceWithdrawn, sourceWithdrawnUntouched } = controlPrompts("en");
+      await says("phone", "Remember to check the boathouse.");
+      expect(await says("mac", "Hi there.")).toContain("boathouse");
+      follow([
+        ...before.map((step) => (step === "changes" ? changes : step)),
+        () => void ledger.conversation.withhold("phone"),
+        SAYS_SO,
+      ]);
+      await hands("delegate_to_operator", WORDS, true);
+      const stopped = () =>
+        voice.outputs.find(({ output }) => (output as { status: string }).status === "cancelled");
+      await until(() => stopped() !== undefined);
+      expect(rules()).toEqual([isUntouched ? HERON : MARLIN]);
+      expect({ isUntouched: false, ...(stopped()!.output as object) }).toMatchObject({
+        isUntouched,
+        isLasting: true,
+        reason: isUntouched ? sourceWithdrawnUntouched : sourceWithdrawn,
+      });
+      expect(voice.given.filter((given) => given === keptForWishBrief(1))).toHaveLength(
+        isUntouched ? 0 : 1,
+      );
+      expect(voice.given).not.toContain(keptForWishBrief(0));
     },
   );
 

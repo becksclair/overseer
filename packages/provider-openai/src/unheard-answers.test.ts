@@ -2255,17 +2255,20 @@ test.each([
   },
 );
 
-test("a failure that is told once more names what it was on only once", async () => {
-  const c = await call(() => "awaited");
-  await c.result("The shop is closed.", 1_000, {
-    request: "Order tulips.",
-    output: { status: "failed", message: "The shop is closed." },
-  });
-  c.owner(2_000, 3_000, "So.");
-  await turnEnds();
-  expect(c.notes()).toEqual([expect.stringContaining("they still want to know")]);
-  expect(c.notes()[0]!.split("Order tulips.")).toHaveLength(2);
-});
+test.each(["Order tulips.", "Order tulips, item B4471."])(
+  "a failure that is told once more names what it was on only once: %s",
+  async (request) => {
+    const c = await call(() => "awaited");
+    await c.result("The shop is closed.", 1_000, {
+      request,
+      output: { status: "failed", message: "The shop is closed." },
+    });
+    c.owner(2_000, 3_000, "So.");
+    await turnEnds();
+    expect(c.notes()).toEqual([expect.stringContaining("they still want to know")]);
+    expect(c.notes()[0]!.split("Order tulips")).toHaveLength(2);
+  },
+);
 
 test("a silence without a verdict leaves it to the next one", async () => {
   let verdictNow: HeardVerdict | undefined;

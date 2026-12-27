@@ -4940,7 +4940,8 @@ export class OpenAiLiveGateway {
       const isShort = !cued.includes(answer) && hasRead(answer) && text.length > REMINDER_CHARS;
       const asked = requestsIn(requestOf(answer), REQUEST_CHARS);
       // As a failure does.
-      const namesThem = !isShort && asked.every((words) => text.includes(words));
+      const namesThem =
+        !isShort && asked.every((words) => text.includes(withSpokenCodes(words, call.locale)));
       let of = "";
       if (task) of = forTask(clip(task, 150, ""), asked);
       else if ((isRestOfIt || isShort || answer.wanted) && !namesThem) of = forRequest(asked);

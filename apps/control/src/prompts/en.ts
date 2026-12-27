@@ -140,6 +140,8 @@ export interface ControlPrompts {
   readonly usableFrom: (time: string) => string;
   /** A request stopped by itself, because it had read something that its session then took back. */
   readonly sourceWithdrawn: string;
+  /** The same, when it is certain that nothing came of the request. */
+  readonly sourceWithdrawnUntouched: string;
   /** The same, when what the owner added to that request still goes on. */
   readonly firstPartWithdrawn: string;
   /** Shows the owner what an operator left for the voice, once no call is there to be told. */
@@ -706,6 +708,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   ].join("\n"),
   sourceWithdrawn:
     "This stopped because something it was using was removed. Part of it may already be done. You can ask again.",
+  sourceWithdrawnUntouched:
+    "This stopped because something it was using was removed. You can ask again.",
   firstPartWithdrawn:
     "The part before your addition stopped because something it was using was removed. Some of it may already be done. You can ask for it again.",
   leftForCall: (note) => `This was left for your call, and you may not have heard it:\n\n${note}`,

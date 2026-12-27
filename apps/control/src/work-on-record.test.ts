@@ -1,15 +1,16 @@
 /** What the daemon has on record as done in a request that ended without an answer. */
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { cutRecords } from "@overseer/brain-operator";
 import { PURCHASE_CARD_TOOL, type Sources } from "@overseer/protocol";
 import { ApprovedCardStore } from "./approved-cards.ts";
 import type { WorkerCard } from "./brain-subagent-store.ts";
 import { Ledger } from "./ledger.ts";
-import { startSession } from "./main-conversation-fixture.ts";
+import { recordInThread, sendRequest, startSession } from "./main-conversation-fixture.ts";
 import { clockIn } from "./owner-clock.ts";
 import { type OwnerCard, ownerCardBrief } from "./plugin-approvals.ts";
 import { helperSource, recordSources } from "./source-labels.ts";
 import { WorkerResultStore } from "./worker-results.ts";
-import { haveWorkersWritten, workOnRecord } from "./work-on-record.ts";
+import { haveWorkersWritten, isUntouched, mayHaveActed, workOnRecord } from "./work-on-record.ts";
 
 const MAC = "mac";
 const TASK = "task-send";
@@ -277,4 +278,88 @@ test("a coding job may have written something", () => {
   );
   expect(haveWritten()).toBe(true);
   expect(haveWritten(2)).toBe(false);
+});
+
+/** The operator calls a tool for the request. Without `isError`, its answer never came. */
+function callsItself(name: string, isError?: boolean, text = "Done") {
+  const id = `call-${name}`;
+  recordInThread(ledger, MAC, "message", {
+    message: { role: "assistant", content: [{ type: "toolCall", id, name, arguments: {} }] },
+  });
+  if (isError === undefined) return;
+  recordInThread(ledger, MAC, "message", {
+    message: {
+      role: "toolResult",
+      toolCallId: id,
+      toolName: name,
+      content: [{ type: "text", text }],
+      isError,
+    },
+  });
+}
+/** Something that the thread read before the request is taken back. */
+function takesBack() {
+  const records = ledger.database
+    .query<{ sequence: number; kind: string; payload: string }, []>(
+      "SELECT sequence, kind, payload FROM brain_transcript_entries ORDER BY sequence",
+    )
+    .all();
+  for (const [index, payload] of cutRecords(records, 0).changed)
+    ledger.database.run("UPDATE brain_transcript_entries SET payload = ? WHERE sequence = ?", [
+      payload,
+      records[index]!.sequence,
+    ]);
+}
+const stands = () => ({
+  acted: mayHaveActed(ledger.database, MAC, TASK),
+  untouched: isUntouched(ledger.database, MAC, TASK),
+  text: read(true).text,
+});
+
+test.each([
+  ["ended", "update_standing_instruction", false, { acted: true, untouched: false }],
+  ["ended with an error", "update_standing_instruction", true, { acted: true, untouched: false }],
+  ["was cut off", "update_standing_instruction", undefined, { acted: true, untouched: false }],
+  ["ended", "list_standing_instructions", false, { acted: false, untouched: true }],
+  // To look and learn nothing leaves nothing done.
+  ["was cut off", "list_standing_instructions", undefined, { acted: false, untouched: true }],
+  ["ended", "spawn_agent", false, { acted: true, untouched: false }],
+  ["was cut off", "spawn_agent", undefined, { acted: true, untouched: false }],
+] as const)(
+  "a call that %s, of %s, counts for the same once it was cut out of the thread",
+  (how, name, isError, counts) => {
+    sendRequest(ledger, MAC, TASK, "It's the Marlin I want");
+    callsItself(name, isError);
+    const text = `Your tool calls in it, whose results are not shown here: ${name} (${how}).`;
+    expect(stands()).toEqual({ ...counts, text });
+    takesBack();
+    expect(stands()).toEqual({ ...counts, text });
+  },
+);
+
+test("a call that may have broken off is not said to have ended once it was cut out", () => {
+  sendRequest(ledger, MAC, TASK, "It's the Marlin I want");
+  callsItself("update_standing_instruction", true, "The tool failed");
+  takesBack();
+  expect(stands()).toEqual({
+    acted: true,
+    untouched: false,
+    text: expect.stringContaining("update_standing_instruction (was cut off)"),
+  });
+});
+
+test("a worker that was removed may have acted, also beside one that is on record", () => {
+  sendRequest(ledger, MAC, TASK, "Note it in both");
+  const run = works();
+  expect(run).toBeDefined();
+  ledger.subagents.appendEvent(AGENT, MAC, "completed", {});
+  callsItself("spawn_agent", false);
+  expect(stands().acted).toBe(false);
+  recordInThread(ledger, MAC, "message", {
+    message: {
+      role: "assistant",
+      content: [{ type: "toolCall", id: "other", name: "spawn_agent", arguments: {} }],
+    },
+  });
+  expect(stands().acted).toBe(true);
 });
