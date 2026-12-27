@@ -12,6 +12,7 @@ import {
 } from "./index.ts";
 import {
   createPromiseJudge,
+  createWishJudge,
   type TurnAnswer,
   type TurnIntent,
   type TurnIntentRequest,
@@ -1350,6 +1351,30 @@ test("what changes something that is saved for the owner is work, however it was
   const { verdict, bodies } = judgeChangesKept("none", yes, { kept });
   await verdict;
   expect(JSON.stringify(bodies)).toContain("Order the Heron on Fridays.");
+});
+
+/** All that the judge is sent with a turn. */
+const sentWith = async (input: Partial<TurnIntentRequest>) => {
+  const { verdict, bodies } = judgeChangesKept("none", { choice: "no", confidence: 0.9 }, input);
+  await verdict;
+  return JSON.stringify(bodies);
+};
+
+test("a wish that was never saved is told beside what is kept, and nowhere else", async () => {
+  const unsaved = ["When you order coffee, take the Heron."];
+  expect(await sentWith({ kept: [], unsaved })).toContain("take the Heron.");
+  expect(await sentWith({ kept: [], unsaved: [] })).not.toContain("before this call");
+  expect(await sentWith({ unsaved })).not.toContain("take the Heron.");
+});
+
+const isWrittenWish = (...answers: unknown[]) =>
+  createWishJudge({ apiKey: "dummy-key", fetch: answering(answers).fetcher })("Take the Heron.");
+
+test("a written wish counts if the judge is as sure of it as of a spoken one", async () => {
+  expect(await isWrittenWish({ choice: "yes", confidence: 0.3 })).toBe(true);
+  expect(await isWrittenWish({ choice: "yes", confidence: 0.2 })).toBe(false);
+  expect(await isWrittenWish({ choice: "no", confidence: 0.9 })).toBe(false);
+  await expect(isWrittenWish()).rejects.toThrow();
 });
 
 /** What a turn is taken for with this answer on a wish, and whether it counts as one. */

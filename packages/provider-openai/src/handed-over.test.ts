@@ -70,6 +70,7 @@ async function call(
     aboutScreen = {},
     judges,
     isReconnected = false,
+    untouchedRequests,
     ...options
   }: Partial<LiveGatewayOptions> & {
     asked?: Verdict;
@@ -88,6 +89,8 @@ async function call(
     judges?: (questions: string[]) => Promise<Record<string, Verdict>>;
     /** It goes on from a connection of which nobody knows what she said last. */
     isReconnected?: boolean;
+    /** What the owner wrote before the call and nothing came of. */
+    untouchedRequests?: string[];
   } = {},
 ) {
   const calls: FunctionCall[] = [];
@@ -149,6 +152,7 @@ async function call(
       sdp: "v=0\r\n",
       ...(isMediaReconnect && { isMediaReconnect }),
       ...(channel && { sessionChannel: channel }),
+      untouchedRequests,
       persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
     });
   await connect(isReconnected);
@@ -892,6 +896,84 @@ describe("a wish for the future said in passing", () => {
     await Bun.sleep(6_000);
     expect(c.calls).toHaveLength(1);
     expect(c.calls[0]).not.toHaveProperty("isLasting");
+  });
+});
+
+describe("a written wish that failed before the call", () => {
+  const WISH = "When you order my coffee, I want the Heron.";
+  const ORDER = "Order one bag of the Heron.";
+  const NOW = "I've gone off the Heron, what I want is the Marlin.";
+
+  /** What the judge is told of it with each turn, where the words in `lasting` hold a wish. */
+  async function heard({
+    lasting = [NOW],
+    ...options
+  }: Parameters<typeof call>[1] & { lasting?: string[] }) {
+    const told: [string, readonly string[] | undefined][] = [];
+    const c = await call(TALK, {
+      kept: () => [],
+      untouchedRequests: [ORDER, WISH],
+      judgeWish: async (request) => request === WISH,
+      classify: async ({ dialogue, unsaved, onLasting }) => {
+        const { text } = dialogue.at(-1)!;
+        told.push([text, unsaved]);
+        if (!lasting.includes(text)) return "none";
+        onLasting?.();
+        return "delegate";
+      },
+      ...options,
+    });
+    const say = async (text: string) => {
+      c.says(text);
+      await Bun.sleep(6_000);
+      c.sheSays("Mm.");
+      await Bun.sleep(1_000);
+    };
+    return { ...c, told, say };
+  }
+
+  test("is told to the judge until the owner says what they want now", async () => {
+    const c = await heard({});
+    await c.say("The blue is lovely.");
+    await c.say(NOW);
+    await c.say("Thanks, you're a lifesaver.");
+    expect(new Map(c.told)).toEqual(
+      new Map([
+        ["The blue is lovely.", [WISH]],
+        [NOW, [WISH]],
+        ["Thanks, you're a lifesaver.", undefined],
+      ]),
+    );
+    expect(c.calls).toMatchObject([{ instruction: NOW, isLasting: true }]);
+    expect(c.errors).toEqual([]);
+  });
+
+  test("is not told after a Reset", async () => {
+    const c = await heard({});
+    c.resets();
+    await c.say("The blue is lovely.");
+    expect(c.told.map(([, unsaved]) => unsaved)).toEqual([undefined]);
+  });
+
+  test("is not asked about on a caller's line", async () => {
+    const asked: string[] = [];
+    await heard({
+      channel: "phone_call",
+      isExternalPhoneSession: () => true,
+      judgeWish: async (request) => asked.push(request) > 0,
+    });
+    expect(asked).toEqual([]);
+  });
+
+  test("leaves the call as it is if nobody can tell whether it was one", async () => {
+    const c = await heard({
+      judgeWish: async () => {
+        throw new Error("The judge is out of reach");
+      },
+    });
+    await c.say("The blue is lovely.");
+    expect(c.told).toEqual([["The blue is lovely.", []]]);
+    expect(c.errors).toHaveLength(2);
   });
 });
 

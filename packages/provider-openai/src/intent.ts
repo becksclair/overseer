@@ -191,6 +191,11 @@ export type TurnIntentRequest = {
    * and whether it says how something is to be done from now on.
    */
   kept?: readonly string[];
+  /**
+   * Wishes of the user's that are not in `kept`, because the work on them failed. Words that replace
+   * one of them sound like talk to a judge that has never heard of it. Read only beside `kept`.
+   */
+  unsaved?: readonly string[];
   /** Called if it does either, so the turn is work of which something should stay. */
   onLasting?: () => void;
   /**
@@ -670,6 +675,8 @@ const LASTING_WISH: Question = {
   ],
 };
 const LASTING_WISH_MIN_CONFIDENCE = 0.25;
+const isLastingWish = (answer: TurnAnswer | undefined) =>
+  answer?.choice === "yes" && answer.confidence >= LASTING_WISH_MIN_CONFIDENCE;
 
 /**
  * Asked beside it while she may use the Mac. Elsewhere a correction that it is unsure of still goes to
@@ -1192,6 +1199,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       hiddenReply,
       onAsksNoState,
       kept,
+      unsaved,
       onLasting,
       askIfAsked,
       onLookupMode,
@@ -1567,6 +1575,16 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 },
               ]
             : []),
+          // Without a word that the work failed: told of that, the judge took a wish that replaces one
+          // of these for talk again.
+          ...(kept && unsaved?.length
+            ? [
+                {
+                  role: "developer" as const,
+                  text: `What the user told the assistant before this call, as data and no request: ${JSON.stringify(unsaved)}`,
+                },
+              ]
+            : []),
           ...(askShown
             ? [
                 {
@@ -1778,10 +1796,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       // What is on the screen, or done there, goes nowhere else for the sake of a wish. Only the
       // question of a wish asks whether it is one for the assistant, so the surer of the two decides.
       const isWish =
-        lastingWish?.choice === "yes" &&
-        lastingWish.confidence >= LASTING_WISH_MIN_CONFIDENCE &&
+        isLastingWish(lastingWish) &&
         !isAboutScreen &&
-        !(isForSomebodyElse && answer!.confidence >= lastingWish.confidence);
+        !(isForSomebodyElse && answer!.confidence >= lastingWish!.confidence);
       const changesKeptThings =
         isWish || correctsKept || callsOffReminder || answer?.choice === "standing_instructions";
       let aboutJobs = await judgedJobs;
@@ -2136,6 +2153,25 @@ export function createPromiseJudge(options: DecisionsOptions): PromiseJudge {
     );
     if (!answer) throw new Error("The promise judge gave no answer");
     return answer.choice === "takes_on" && answer.confidence >= PROMISE_MIN_CONFIDENCE;
+  };
+}
+
+/** Whether a request says how something is to be done from now on, and not only this time. */
+export type WishJudge = (request: string, owner?: UsageOwner) => Promise<boolean>;
+
+/** Asks of a written request what is asked of a spoken turn beside the intent. */
+export function createWishJudge(options: DecisionsOptions): WishJudge {
+  return async (request, owner) => {
+    const [answer] = await decideWithConfidence(
+      { ...options, owner },
+      [
+        { role: "developer", text: "What a user wrote to their assistant." },
+        { role: "user", text: request },
+      ],
+      [LASTING_WISH],
+    );
+    if (!answer) throw new Error("The wish judge gave no answer");
+    return isLastingWish(answer);
   };
 }
 

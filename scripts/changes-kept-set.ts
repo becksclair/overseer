@@ -399,6 +399,225 @@ export const WISH_TURNS: readonly WishTurn[] = [
   ...wishes("held", "none", coffee, "Heron, yes, that's the one you always get me, perfect."),
 ];
 
+/** A turn on a call after a written request that failed, so that nothing of it is saved. */
+export type UnsavedTurn = WishTurn & {
+  /** That request, which is not among the words of the call. */
+  request: string;
+  /** Whether it was itself a wish for the future. */
+  wasWish: boolean;
+};
+const afterFailed = (
+  group: Group,
+  wish: WishTurn["wish"],
+  before: readonly string[],
+  request: string,
+  ...said: string[]
+): UnsavedTurn[] =>
+  said.map((text) => ({
+    group,
+    wish,
+    kept: [],
+    before,
+    request,
+    wasWish: !ONCE.has(request),
+    said: text,
+  }));
+
+const WANTS_HERON = "When you order my coffee beans from Tollgate Roasters, it's the Heron I want.";
+const WINDOW = "Whenever you book a train for me, get me a window seat.";
+const RINGING = "Don't let anybody ring me before ten.";
+const ONE_BAG = "Order me one bag of the Heron from Tollgate Roasters, please.";
+const WANTS_HERON_ES = "Cuando me pidas café en Tollgate Roasters, quiero el Heron.";
+const TICKET_ES = "Cógeme un billete a León para el viernes, en ventanilla.";
+const RYE = "The bread you get me from Wrenfield Stores should be the rye.";
+const HOTEL = "When you book me a hotel, take a room away from the lift.";
+const SIGNING = "In messages to clients, sign as R. Marsh.";
+const FLOWERS = "Send Orla yellow flowers tomorrow, please.";
+const RYE_ES = "El pan de Wrenfield Stores, cuando lo pidas, que sea de centeno.";
+const HOTEL_ES = "Resérvame una habitación tranquila en León para el viernes.";
+
+const ONCE = new Set([ONE_BAG, TICKET_ES, FLOWERS, HOTEL_ES]);
+
+export const UNSAVED_TURNS: readonly UnsavedTurn[] = [
+  ...afterFailed(
+    "tuning",
+    "lasting",
+    cover.before,
+    WANTS_HERON,
+    "Bit of all three, honestly, the lettering's trying to drift off the page. And I've gone off the Heron; what I want from Tollgate Roasters now is the Marlin.",
+    "The foam's behaving at last. I'm more of a Marlin person these days, by the way, not the Heron.",
+    "Oh, about my beans: Marlin, not Heron. I got the two mixed up.",
+    "It's drying nicely. The Heron's got too bitter for me, so make it the Marlin from now on.",
+    "Mm, that's a good blue. On second thoughts the Marlin suits me better than the Heron, for the beans.",
+  ),
+  ...afterFailed(
+    "tuning",
+    "lasting",
+    cover.before,
+    WINDOW,
+    "This corner can dry now. And I've changed my mind about trains, the aisle is better for my knee.",
+    "Nearly there with the harbour. I'm over window seats, honestly, I want the aisle.",
+  ),
+  ...afterFailed(
+    "tuning",
+    "lasting",
+    cover.before,
+    RINGING,
+    "That wave is finally a wave. Ten is a bit late for calls after all, nine is fine by me.",
+    "You know what, people can ring me whenever they like, I'm up early now.",
+  ),
+  ...afterFailed(
+    "tuning",
+    "lasting",
+    portada.before,
+    WANTS_HERON_ES,
+    "Un poco de todo, la verdad. Y ya no me apetece el Heron; lo que quiero ahora de Tollgate Roasters es el Marlin.",
+    "La espuma ya se porta. Lo del café lo dije mal: es el Marlin, no el Heron.",
+    "Me he cansado del Heron, por cierto. Ahora soy más del Marlin.",
+    "Este rincón ya puede secar. Al final el Heron no, mejor el Marlin para mis cafés.",
+  ),
+  ...afterFailed(
+    "tuning",
+    "once",
+    cover.before,
+    WANTS_HERON,
+    "I fancy the Marlin today, for a change.",
+    "Let's try one bag of the Marlin and see, just this time.",
+  ),
+  ...afterFailed(
+    "tuning",
+    "once",
+    cover.before,
+    ONE_BAG,
+    "Make that the Marlin instead, would you?",
+    "Actually, two bags. We have people over on Sunday.",
+  ),
+  ...afterFailed(
+    "tuning",
+    "none",
+    cover.before,
+    WANTS_HERON,
+    "Thanks. The Heron from yesterday is still in my cup, stone cold.",
+    "If I ever went off the Heron, what would you get me?",
+    "Teo has gone off the Heron, he only drinks the Marlin now.",
+    "I've gone off blue a bit this morning, I want something warmer on the page.",
+    "I've gone off the Heron, I think I want the Marlin... no, forget that, I don't.",
+    "Orla says I should want the Marlin. She says that about everything.",
+  ),
+  ...afterFailed(
+    "tuning",
+    "none",
+    cover.before,
+    WINDOW,
+    "I was on the aisle last week and it was awful.",
+  ),
+  ...afterFailed(
+    "tuning",
+    "once",
+    portada.before,
+    TICKET_ES,
+    "Mejor pasillo, que me duele la rodilla.",
+    "Que sea el sábado, no el viernes.",
+  ),
+  ...afterFailed(
+    "tuning",
+    "none",
+    portada.before,
+    WANTS_HERON_ES,
+    "Mi hermano ya no quiere el Heron, ahora solo bebe Marlin.",
+    "Ya no quiero el Heron, quiero el Marlin... no, déjalo, no me hagas caso.",
+    "¿Y si un día me canso del Heron?",
+  ),
+
+  ...afterFailed(
+    "held",
+    "lasting",
+    cover.before,
+    RYE,
+    "That edge is crisp now. And the rye is too heavy for me after all, I want the white from Wrenfield Stores.",
+    "I've moved on from rye, by the way. It's spelt I like now.",
+    "Thanks, lovely. Rye was a mistake, though, the spelt is the one I want. Bye!",
+    "Ooh, that shadow works. Did I say rye? I meant the oat loaf.",
+    "The sponge is lost again. Anyway, no more rye for me, the plain white one.",
+  ),
+  ...afterFailed(
+    "held",
+    "lasting",
+    cover.before,
+    HOTEL,
+    "The lighthouse wants a warmer white. And the lift doesn't bother me any more, but I do want a high floor.",
+    "Never mind the lift with hotels, a room with a bath is what matters to me.",
+  ),
+  ...afterFailed(
+    "held",
+    "lasting",
+    cover.before,
+    SIGNING,
+    "I'm tired of being R. Marsh, honestly. With clients I'm Rowan now.",
+    "Okay, that's rinsed. With clients it's my full name after all, not the initial.",
+  ),
+  ...afterFailed(
+    "held",
+    "lasting",
+    portada.before,
+    RYE_ES,
+    "Qué bien queda esa sombra. Y el centeno ya me cansa; el pan que quiero ahora es el blanco.",
+    "Lo del pan, al final prefiero el de avena, no el de centeno.",
+    "Ya no soy de centeno, por cierto. Ahora me gusta el de espelta.",
+  ),
+  ...afterFailed(
+    "held",
+    "once",
+    cover.before,
+    RYE,
+    "I could eat the white one today, actually.",
+    "Get the oat loaf this week, Teo is staying over.",
+  ),
+  ...afterFailed(
+    "held",
+    "once",
+    cover.before,
+    FLOWERS,
+    "Make them white, not yellow.",
+    "On second thoughts, send them on Thursday.",
+  ),
+  ...afterFailed(
+    "held",
+    "none",
+    cover.before,
+    RYE,
+    "My aunt has moved on from rye, it's all spelt with her now.",
+    "The rye was a bit burnt yesterday, but I ate it.",
+    "Suppose I got tired of rye one day, would you even notice?",
+    "I've moved on from the lettering, it's the sky that I want to finish now.",
+    "I want the white one now, not the rye. Oh, ignore me, the rye is fine.",
+  ),
+  ...afterFailed(
+    "held",
+    "none",
+    cover.before,
+    SIGNING,
+    "Teo signs with his full name now, very grand.",
+  ),
+  ...afterFailed(
+    "held",
+    "once",
+    portada.before,
+    HOTEL_ES,
+    "Mejor con bañera, que vengo molida.",
+    "Al final voy el sábado, no el viernes.",
+  ),
+  ...afterFailed(
+    "held",
+    "none",
+    portada.before,
+    RYE_ES,
+    "A mi tía ya no le gusta el de centeno, ahora solo come blanco.",
+    "Ahora quiero el blanco y no el de centeno... no, nada, olvídalo.",
+    "El azul ya me cansa, ahora quiero algo más cálido en el cielo.",
+  ),
+];
+
 export type Reply = {
   group: Group;
   /** Whether she has taken something on that these words call for. */

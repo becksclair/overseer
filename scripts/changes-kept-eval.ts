@@ -1,25 +1,29 @@
 /**
  * Counts, with the real judges and no call, whether a correction of something that is kept for the
  * owner is taken up while talk about it stays talk, whether a wish for the future said in passing is
- * told from one for this time, whether a promise with nothing behind it is noticed, and whether a
- * change to a standing rule is traced to the owner's own words. Costs a few cents a run.
+ * told from one for this time, also where it replaces one that was never saved, whether a promise with
+ * nothing behind it is noticed, and whether a change to a standing rule is traced to the owner's own
+ * words. Costs a few cents a run.
  *
  * Usage: bun scripts/changes-kept-eval.ts [--group tuning|held]
- *   [--only corrections|wishes|promises|rules] [--verbose]
+ *   [--only corrections|wishes|unsaved|promises|rules] [--verbose]
  */
 import { parseArgs } from "node:util";
 import {
   createDecisionsClassifier,
   createPromiseJudge,
   createRuleChangeJudge,
+  createWishJudge,
   type TurnAnswer,
 } from "../packages/provider-openai/src/intent.ts";
 import {
   KEPT_TURNS,
   REPLIES,
   RULE_CHANGES,
+  UNSAVED_TURNS,
   WISH_TURNS,
   type KeptTurn,
+  type WishTurn,
 } from "./changes-kept-set.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { asRequest, CALLS } from "./screen-look-eval.ts";
@@ -65,6 +69,7 @@ async function judgeTurns<Turn extends Pick<KeptTurn, "group" | "kept" | "before
   name: string,
   turns: readonly Turn[],
   read: (turn: Turn, judged: Judged) => Verdict,
+  unsavedOf?: (turn: Turn) => readonly string[],
 ) {
   for (const kind of ["plain", "briefed", "Mac", "Computer Use, briefed"])
     for (const activeTask of [undefined, "Look up the opening hours of the library"]) {
@@ -75,6 +80,7 @@ async function judgeTurns<Turn extends Pick<KeptTurn, "group" | "kept" | "before
           const intent = await classify({
             ...asRequest({ ...turn, activeTask }, CALLS[kind]!),
             kept: turn.kept,
+            unsaved: unsavedOf?.(turn),
             onAnswer: (given) => (answer = given),
             onLasting: () => (isLasting = true),
           });
@@ -95,12 +101,32 @@ if (isWanted("corrections"))
     line: `"${said}" ${intent} (${shown(answer)}), changes what is kept: ${shown(answer?.changesKept)}, lasting: ${shown(answer?.lastingWish)}`,
   }));
 
-if (isWanted("wishes"))
-  await judgeTurns("Lasting wishes", WISH_TURNS, ({ wish, said }, judged) => ({
-    wanted: wish === "lasting",
-    got: judged.isLasting,
-    line: `${wish}: "${said}" ${judged.intent} (${shown(judged.answer)}), lasting: ${shown(judged.answer?.lastingWish)}, changes what is kept: ${shown(judged.answer?.changesKept)}`,
-  }));
+const readWish = ({ wish, said }: WishTurn, judged: Judged): Verdict => ({
+  wanted: wish === "lasting",
+  got: judged.isLasting,
+  line: `${wish}: "${said}" ${judged.intent} (${shown(judged.answer)}), lasting: ${shown(judged.answer?.lastingWish)}, changes what is kept: ${shown(judged.answer?.changesKept)}`,
+});
+if (isWanted("wishes")) await judgeTurns("Lasting wishes", WISH_TURNS, readWish);
+
+if (isWanted("unsaved")) {
+  const judgeWish = createWishJudge(options);
+  const requests = new Map(UNSAVED_TURNS.filter(inGroup).map((turn) => [turn.request, turn]));
+  // As on a call, only what the judge finds to be a wish is told with the turns.
+  const wishes = new Set<string>();
+  report(
+    "Written requests that were wishes",
+    await Promise.all(
+      [...requests].map(async ([request, { wasWish }]) => {
+        const got = await judgeWish(request);
+        if (got) wishes.add(request);
+        return { wanted: wasWish, got, line: `"${request}"` };
+      }),
+    ),
+  );
+  await judgeTurns("Wishes after a request that failed", UNSAVED_TURNS, readWish, ({ request }) =>
+    wishes.has(request) ? [request] : [],
+  );
+}
 
 if (isWanted("promises")) {
   const isPromised = createPromiseJudge(options);

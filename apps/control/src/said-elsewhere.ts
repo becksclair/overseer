@@ -44,6 +44,7 @@ import {
 import {
   type ChangeByHand,
   changesByHand,
+  lastRuleChange,
   type RuleWord,
   type SaveOutdated,
   removalTimes,
@@ -62,7 +63,7 @@ import {
   SAID_IN_PRIVATE,
 } from "./source-labels.ts";
 import { shownTurns } from "./spoken-order.ts";
-import { IS_WORKED_ON, workOnRecord } from "./work-on-record.ts";
+import { IS_WORKED_ON, isUntouched, workOnRecord } from "./work-on-record.ts";
 
 /*
  * The owner has one conversation, in several sessions and on calls. The Brain thread of a session
@@ -184,6 +185,8 @@ type Entry = {
   sources: Sources;
   /** The approvals that the note tells of. */
   stated?: readonly string[];
+  /** Of a request that failed: nothing came of it for certain. */
+  isUntouched?: boolean;
 };
 
 const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -370,10 +373,10 @@ function withEnd(
       ORDER BY sequence DESC LIMIT 1
     `)
     .get(entry.sessionId, taskId!)!;
-  const { text, sources, stated } = tell(database, entry, failure);
+  const { text, sources, ...rest } = tell(database, entry, failure);
   return {
     ...entry,
-    ...(stated && { stated }),
+    ...rest,
     note: ` (${text})${entry.note.slice(state.length)}`,
     sources: lentSources(sources),
   };
@@ -383,7 +386,7 @@ type TellEnd = (
   database: Database,
   entry: Entry,
   failure: Failure,
-) => { text: string; sources: Sources; stated?: readonly string[] };
+) => { text: string; sources: Sources } & Pick<Entry, "stated" | "isUntouched">;
 
 /** The cards that wait for the owner now, for the workers of a task. */
 export type WaitingCards = (sessionId: string, taskId: string) => readonly OwnerCard[];
@@ -526,6 +529,8 @@ function toldBeforeHidden(
   return found;
 }
 
+const OWNER = "Owner: ";
+
 /**
  * The words of these messages as a reader may have them now. Nothing here waits. `unrecorded` is what
  * stands for a reply whose sources nobody recorded. Without it the reader gets the reply.
@@ -562,7 +567,7 @@ function toEntries(
           ? STATE_NOTES[requestState(database, sessionId, taskId)]
           : "";
       const later = message.laterWordsNotShown ? ` ${LATER_WORDS_NOT_SHOWN}` : "";
-      return { ...entry, text: `Owner: ${words}`, note: state + later };
+      return { ...entry, text: `${OWNER}${words}`, note: state + later };
     }
     if (message.isHidden) return { ...entry, text: `You: ${REPLY_NOT_SHOWN}`, isGiven: false };
     const drawn = eventSources(database, sessionId, [{ eventId, taskId }]);
@@ -1365,7 +1370,7 @@ const shortEnd =
   ): TellEnd =>
   (database, { sessionId, at }, failure) => {
     const texts = TYPED_TEXTS[locale];
-    if (!wasSent(failure)) return { text: texts.neverSent, sources: [] };
+    if (!wasSent(failure)) return { text: texts.neverSent, sources: [], isUntouched: true };
     const done = workOnRecord(database, sessionId, failure.taskId, {
       timeZone,
       allowOutside,
@@ -1373,7 +1378,11 @@ const shortEnd =
     });
     const { text, more } = beginning(done.text, TYPED_MESSAGE_BYTES, at, texts.more);
     const rest = more ? `(${more})` : texts.details(handleOf(at, at));
-    return { text: [texts.ended, text, rest].filter(Boolean).join(" "), sources: done.sources };
+    return {
+      text: [texts.ended, text, rest].filter(Boolean).join(" "),
+      sources: done.sources,
+      isUntouched: isUntouched(database, sessionId, failure.taskId),
+    };
   };
 
 /** The latest time of any message. The clock may have gone back since. */
@@ -1390,6 +1399,11 @@ export type TypedElsewhere = {
   sources: Sources;
   /** The words in it, by session. */
   given: ReturnType<typeof givenIn>;
+  /**
+   * The owner's requests in it that failed and that nothing came of for certain. Not those from
+   * before a rule was last changed: what they wished for may have been said again and saved since.
+   */
+  untouched: string[];
   /** Whether a request or its answer is in it, which then says how it stands. */
   tellsOf: (sessionId: string, taskId: string) => boolean;
 };
@@ -1450,6 +1464,7 @@ export function readTypedElsewhere(
   const entries = fitWithRuleLines(newest, [], place, clock);
   const { omitted } = newest;
   if (entries.length === 0) return;
+  const rulesSince = lastRuleChange(database);
   const lines = [
     ...(omitted ? [texts.omitted(handleOf(new Date(0).toISOString(), newestAt(database)))] : []),
     render(place(entries), clock).text,
@@ -1458,6 +1473,9 @@ export function readTypedElsewhere(
     text: [texts.header, "<<<typed", ...lines, "typed>>>"].join("\n"),
     sources: asCarried(joinSources(entries.map(({ sources }) => sources))),
     given: givenIn(entries),
+    untouched: entries.flatMap((entry) =>
+      entry.isUntouched && entry.at > rulesSince ? entry.text.slice(OWNER.length) : [],
+    ),
     tellsOf: (sessionId, taskId) =>
       entries.some((entry) => entry.sessionId === sessionId && entry.taskId === taskId),
   };

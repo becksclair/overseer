@@ -1127,6 +1127,7 @@ export type OperatorRuntimeOptions = Omit<
       contextSnapshot?: ContextSnapshot;
       greetingHint?: string;
       ownerBriefingCovers?: readonly OwnerBriefingArea[];
+      untouchedRequests?: readonly string[] | undefined;
       startup?: { sources: Sources };
       priorDialogueAgeMs?: number;
     }): Promise<{
@@ -10838,6 +10839,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               const startContext = () => ({
                 greetingHint: analysisSwap ? undefined : ownerBriefing?.greetingHint,
                 ownerBriefingCovers: ownerBriefing?.coveredAreas,
+                untouchedRequests: typed?.untouched,
                 startup: { sources: startSources() },
                 contextSnapshot: captured.snapshot,
                 ...priorDialogueAge(),
