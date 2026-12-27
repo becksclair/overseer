@@ -225,7 +225,7 @@ const removeOne = () => {
 const besideRules = (sessionId = MAC) =>
   describeRemovals(ledger.database, sessionId, "Europe/Madrid");
 const removedAt = (time: string) =>
-  `The owner removed a standing rule in Settings: Fri, 20 Nov 2026, ${time} (Europe/Madrid). The words that it was made from can still stand in what was said before.`;
+  `The owner removed 1 standing rule in Settings: Fri, 20 Nov 2026, ${time} (Europe/Madrid). The words that it was made from can still stand in what was said before.`;
 
 describe("a rule that the owner removed in Settings", () => {
   const REMOVED =

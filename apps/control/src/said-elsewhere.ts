@@ -993,11 +993,9 @@ export function describeRemovals(
   if (removed.length === 0) return;
   const clock = clockIn(timeZone);
   const times = removed.map(({ at }) => `${clock.day(at)}, ${clock.time(at)}`).join("; ");
-  const [what, words] =
-    removed.length === 1
-      ? ["a standing rule", "it was"]
-      : [`${removed.length} standing rules`, "they were"];
-  return `The owner removed ${what} in Settings: ${times} (${clock.zone}). The words that ${words} made from can still stand in what was said before.`;
+  const isOne = removed.length === 1;
+  // As a figure, also for one: a voice that has the old order in view overlooked "a standing rule".
+  return `The owner removed ${removed.length} standing ${isOne ? "rule" : "rules"} in Settings: ${times} (${clock.zone}). The words that ${isOne ? "it was" : "they were"} made from can still stand in what was said before.`;
 }
 
 /**

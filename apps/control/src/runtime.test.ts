@@ -2312,7 +2312,7 @@ describe("operator runtime", () => {
         const { connectionEpoch } = session;
         await openAiCall(runtime, "POST", { connectionEpoch });
         expect(openAiRealtime.created[0]!.persona.effectiveLiveInstructions).toContain(
-          `${rules.prompt()}\nThe owner removed a standing rule in Settings: `,
+          `${rules.prompt()}\nThe owner removed 1 standing rule in Settings: `,
         );
         inbox.socket.close();
       } finally {
