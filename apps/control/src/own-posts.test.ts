@@ -1038,7 +1038,9 @@ class Speaking extends FakePhoneRealtime {
   readonly nudges: Parameters<NonNullable<Line["enqueueIdleNudge"]>>[0][] = [];
   readonly followed: Parameters<NonNullable<Line["followResult"]>>[1][] = [];
   isStandby = false;
+  /** Like the gateway, it takes only what already has words. */
   enqueueIdleNudge(input: Speaking["nudges"][number]) {
+    if (!(typeof input.content === "function" ? input.content() : input.content)) return false;
     this.nudges.push(input);
     return true;
   }

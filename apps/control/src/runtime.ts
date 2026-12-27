@@ -6599,6 +6599,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (connection?.state !== "ready") continue;
       const known = { outcome, isGiven: false };
       const isPending = () => work.isUntold() && mayKnowEnded(id, work);
+      // Its words are read as it is queued, and there are none for work that the call does not have.
+      connection.endedWork.set(workId, known);
       const isQueued = nudgeOwner(id, connection, {
         key: `ended:${workId}`,
         sources,
@@ -6627,9 +6629,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (knownOn(id) === known) connection.endedWork.delete(workId);
         },
       });
-      if (!isQueued) continue;
-      connection.endedWork.set(workId, known);
-      return false;
+      if (isQueued) return false;
+      connection.endedWork.delete(workId);
     }
     return false;
   }
