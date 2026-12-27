@@ -119,6 +119,7 @@ import type {
 } from "@overseer/protocol";
 import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
+import { bindOtherWorkTools, type OtherWork } from "./other-work.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
 import { AndroidHandoffs, type HandoffPush, type PhoneLineWakePush } from "./android-handoffs.ts";
 import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -7515,6 +7516,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         promisedAt?: () => number | undefined;
         /** Where the owner's words for it are. */
         said?: () => RequestWords;
+        /** For what the owner typed in the chat, which work outside its thread can be about. */
+        otherWork?: OtherWork | undefined;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
         previousTask?: PreviousTask | undefined;
         /**
@@ -8614,6 +8617,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         isOwnerAlone && options.t3Watcher
           ? bindT3WatchTools(options.t3Watcher, jobContinues)
           : undefined;
+      const otherWork =
+        ownerToolsAllowed && bindOptions?.otherWork
+          ? bindOtherWorkTools(bindOptions.otherWork, cardsLive)
+          : undefined;
       const callReminders =
         ownCall && trigger === "read-only" ? daemonTools.bindReminderRead() : undefined;
       const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
@@ -8658,6 +8665,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...changeTools,
           ...(callReminders?.tools ?? []),
           ...(threadWatches?.tools ?? []),
+          ...(otherWork?.tools ?? []),
           ...(weather ? [getCallWeather] : []),
           ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
           ...actions.tools,
@@ -8725,6 +8733,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
+          if (otherWork?.tools.some((tool) => tool.name === name))
+            return otherWork.invoke(name, args, call);
           if (actions.tools.some((tool) => tool.name === name))
             return actions.invoke(name, args, call);
           if (standingTools.some((tool) => tool.name === name))

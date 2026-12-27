@@ -109,6 +109,16 @@ function withdrawEvents(
 /** All that a call was told of a task of its session, under one name whatever its words were. */
 export const taskPiece = (sessionId: string, taskId: string) => `task:${sessionId}:${taskId}`;
 
+/**
+ * What a request asks for, as a piece that a reader is told without anything that came of it. It
+ * stays where the reader has it if the task is kept out later, as a task keeps its request then too.
+ * A Reset, a deletion or a withheld leg takes it back.
+ */
+export function requestPiece(sessionId: string, taskId: string): Opened {
+  const pointerId = `request:${sessionId}:${taskId}`;
+  return { pointerId, parentSessionId: sessionId, kind: "request", refId: pointerId };
+}
+
 /** Takes back the words of a task or turn that another leg may not be told any more. */
 export function withdrawSaid(database: Database, sessionId: string, source: string): void {
   withdrawEvents(

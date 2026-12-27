@@ -75,10 +75,12 @@ async function preparing(from: "work" | "chat" | "call", confirm = true) {
 }
 
 test.each(["work", "chat", "call"] as const)(
-  "a queued correction counts before sending from %s",
+  "a typed correction counts before sending from %s",
   async (from) => {
     const { work, owner, judged, finish } = await preparing(from);
-    await owner.leave("correction", stop, []);
+    // What is typed during a call does not wait for the work of the call.
+    if (from === "call") await owner.say("correction", stop, [], []);
+    else await owner.leave("correction", stop, []);
     const asked = await finish();
     expect(work.notes).toEqual([]);
     expect(asked).toBe(true);

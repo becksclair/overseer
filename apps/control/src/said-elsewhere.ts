@@ -848,7 +848,7 @@ export type SaidReader = {
   onlyOtherLane?: boolean;
   /** What was said here is withheld from memory and other sessions, and `peek_context` is off. */
   isWithheld?: boolean;
-  /** Leaves out the calls of the session itself, as while one is up and says what is in it. */
+  /** Leaves out the calls of the session itself, as for work of one that is up and says what is in it. */
   withoutOwnCalls?: boolean;
   /** Words that are not shown, of which the request already says that they followed it. */
   signed?: readonly number[] | undefined;

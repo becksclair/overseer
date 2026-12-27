@@ -18,6 +18,7 @@ import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import type { Ledger } from "./ledger.ts";
 import { installMessenger } from "./messenger-plugin-fixture.ts";
+import { addToOtherWorkTool } from "./other-work.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
@@ -238,6 +239,8 @@ export async function startTypedWork(
   /** Every request the model got, and the tools it was offered, by name and as they were sent. */
   const requests: { text: string; tools: string[]; sentTools: string; toolChoice: unknown }[] = [];
   let script: Step[] = [];
+  /** What the thread of the chat does while another works beside it. */
+  let chatScript: Step[] = [];
   model.answer(() => "");
   model.inspect((messages, tools, toolChoice) => {
     const text = JSON.stringify(messages);
@@ -247,7 +250,8 @@ export async function startTypedWork(
       sentTools: JSON.stringify(tools),
       toolChoice,
     });
-    const step = script.shift();
+    const isChat = tools.some((tool) => tool.function.name === addToOtherWorkTool.name);
+    const step = isChat && chatScript.length > 0 ? chatScript.shift() : script.shift();
     if (step === "fails") return new Response("Broken", { status: 400 });
     const spoken = typeof step === "object" && "says" in step ? step : undefined;
     const next =
@@ -388,6 +392,8 @@ export async function startTypedWork(
     requests,
     /** Scripts what the model does next. */
     follow: (steps: Step[]) => void (script = steps),
+    /** The same for the thread of the chat alone, whatever another thread asks the model meanwhile. */
+    followInChat: (steps: Step[]) => void (chatScript = steps),
     loseReceipts: () => void (losesReceipts = true),
     /** Keeps requests from reaching their threads until the returned function runs. */
     holdRequests() {

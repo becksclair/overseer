@@ -180,7 +180,10 @@ export type TurnIntentRequest = {
   hiddenReply?: { before?: string; onAnswersTo: (what: AnswersTo, isSure: boolean) => void };
   /** Called if this turn is known not to ask how things stand with what was asked for before. */
   onAsksNoState?: () => void;
-  /** Also judge whether the turn asks for anything at all, which the answer then says. */
+  /**
+   * Also judge whether the turn asks for anything at all, which the answer then says. Given for the
+   * owner's own spoken turns, which are then also read beside what the assistant said right before.
+   */
   askIfAsked?: boolean;
   /**
    * What is saved for the user now, such as their standing rules and reminders, in their words. Given,
@@ -220,6 +223,8 @@ export type TurnAnswer = {
   asksState?: { choice: string; confidence: number };
   /** Whether the turn asks for anything at all, where it was asked. */
   asked?: { choice: string; confidence: number };
+  /** What the turn does with what she said right before, where it was taken for no work. */
+  reply?: { choice: string; confidence: number };
   /** What the turn calls off, if anything. */
   calledOff?: { choice: string; confidence: number };
   /** Whether the turn stops any of several jobs, which, and what else it asks for, where asked. */
@@ -335,6 +340,36 @@ const ASKED: Question = {
     },
   ],
 };
+
+/**
+ * Asked on its own, about nothing but what she said last and the reply to it. Among saved rules and
+ * the other questions, an answer to her own question has been taken for talk: she said that she
+ * would order it, and nothing was ordered. So it only makes work of what was taken for none.
+ */
+const REPLY_CONTEXT =
+  "A voice call between a user and her assistant, who can do work on the user's computer on request. Only what the assistant said last and the user's reply to it are shown.";
+const REPLY: Question = {
+  name: "reply",
+  instructions: "What does the user's reply do with what the assistant just said?",
+  choices: [
+    {
+      value: "goes_ahead",
+      description:
+        "The assistant offered to do a task for the user, such as looking something up, ordering, sending, saving or changing something, or asked which one, how much or how to do it, and the reply wants it done: it agrees, or gives what was asked for",
+    },
+    {
+      value: "declines",
+      description:
+        "The assistant offered or asked that, and the reply turns it down, puts it off, leaves it open or says the user will see to it",
+    },
+    {
+      value: "other",
+      description:
+        "Anything else: the assistant only offered to talk, tell, explain, repeat or keep company, offered and asked nothing about a task, or the reply is only about something else",
+    },
+  ],
+};
+const GOES_AHEAD_MIN_CONFIDENCE = 0.6;
 
 /**
  * Asked beside the intent. Calling off a reminder sounds like calling off the work that runs, so as
@@ -1099,6 +1134,31 @@ export async function decide(
   );
 }
 
+/**
+ * What the last turn does with what she said right before it. Not asked when anything of the
+ * caller's came in between, so that one answer is not taken up twice.
+ */
+async function judgeReply(
+  options: DecisionsOptions,
+  dialogue: TurnIntentRequest["dialogue"],
+  signal?: AbortSignal,
+): Promise<TurnAnswer | undefined> {
+  const before = dialogue.slice(0, -1);
+  const hers = before.slice(before.findLastIndex(({ role }) => role !== "assistant") + 1);
+  if (!hers.length) return;
+  try {
+    const [answer] = await decideWithConfidence(
+      options,
+      [{ role: "developer", text: REPLY_CONTEXT }, ...hers, ...dialogue.slice(-1)],
+      [REPLY],
+      signal,
+    );
+    return answer;
+  } catch (error) {
+    if (!signal?.aborted) options.onError?.(error);
+  }
+}
+
 /** A classifier backed by the Decisions API. Any failure resolves to "unsure". */
 export function createDecisionsClassifier(options: DecisionsOptions): TurnClassifier {
   return async (
@@ -1466,9 +1526,16 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       giveVerdict(verdict && { ...verdict, ...changed?.(verdict) });
     };
     const judgedJobs = listed ? judgeJobs() : undefined;
+    const turnOptions = { ...options, owner, timeoutMs: options.timeoutMs ?? TURN_TIMEOUT_MS };
+    // Not on the Mac's screen, after private words, or while her offer to try later is open, where
+    // each has a reading of its own.
+    const judgedReply =
+      askIfAsked && !desktopMode && !hiddenReply && !waitingTask
+        ? judgeReply(turnOptions, dialogue, signal)
+        : undefined;
     try {
       const [answer, ...additional] = await decideWithConfidence(
-        { ...options, owner, timeoutMs: options.timeoutMs ?? TURN_TIMEOUT_MS },
+        turnOptions,
         [
           {
             role: "developer",
@@ -1776,9 +1843,13 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       )
         onLookupMode?.(lookup.choice);
       const verdictOf = ({ choice, confidence }: TurnAnswer) => ({ choice, confidence });
+      // Only what was taken for no work waits for the second look.
+      const reply =
+        answer?.choice === "none" || answer?.choice === "offer" ? await judgedReply : undefined;
       onAnswer?.(
         answer && {
           ...answer,
+          ...(reply && { reply: verdictOf(reply) }),
           ...(settledBy && { settledBy: verdictOf(settledBy) }),
           ...(needsScreen && { needsScreen: verdictOf(needsScreen) }),
           ...(operatesScreen && { operatesScreen: verdictOf(operatesScreen) }),
@@ -1875,6 +1946,10 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         instant.confidence >= DESKTOP_PHRASE_MIN_CONFIDENCE
       )
         onDesktopPhrase?.(DESKTOP_PHRASES[instant.choice].phrase);
+      if (reply?.choice === "goes_ahead") {
+        onThreshold?.("GOES_AHEAD_MIN_CONFIDENCE", GOES_AHEAD_MIN_CONFIDENCE);
+        if (reply.confidence >= GOES_AHEAD_MIN_CONFIDENCE) return activeTask ? "steer" : "delegate";
+      }
       // What sounds like a stop may only be for her to be quiet, or be said to somebody else. A
       // verdict that was given came from somebody who knows what is saved, even if it is open.
       if (choice === "cancel" && stoppable && !hasVerdict) tellVerdict(await judgeJobs());

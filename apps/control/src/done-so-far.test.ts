@@ -793,27 +793,37 @@ describe("a request from another device that ends during a call", () => {
         at.work.ledger.replay("pocket", 0).events.some(({ type }) => type === "TaskAccepted"),
       over: () => until(() => outcomes(at.work.ledger, "pocket").length > 0),
       told: () => at.voice.noted.filter(({ key }) => /^(typed|ended):/u.test(key)),
+      /** The same without what she was given as something came in. */
+      endings: () =>
+        at.voice.noted.filter(
+          ({ key, brief }) =>
+            /^(typed|ended):/u.test(key) && !brief.includes("has just typed a request"),
+        ),
     };
   }
 
-  test("is known to her silently, once and with its answer", async () => {
-    const { work, voice, typesThere, over, told } = await withPhone();
+  test("is known to her silently, as it comes in and with its answer", async () => {
+    const { work, voice, typesThere, over, told, endings } = await withPhone();
     work.follow([{ says: ANSWER }]);
     typesThere();
     await over();
-    expect(told()).toMatchObject([
+    expect(told().map(({ key }) => key)).toEqual(["typed:far", "typed:far"]);
+    expect(told()[0]!.brief).toBe(
+      `This is only for you to know, for when they come to it. The owner has just typed a request on "Fixture": "${FERRY}". It was not said to you on this call. The chat answers it there in writing, so an answer from you would be a second one. What comes of it is told to you here.`,
+    );
+    expect(endings()).toMatchObject([
       { voiceSessionId: "mac", providerSessionId: "rtc_mac", bare: true, isMinor: true },
     ]);
-    const [{ brief, toSay }] = told() as [Voice["noted"][number]];
+    const [{ brief, toSay }] = endings() as [Voice["noted"][number]];
     expect(brief).toBe(
       `This is only for you to know, for when they come to it. The request "${FERRY}", typed by the owner on "Fixture", has been answered there, where they can read it. The answer: ${ANSWER}`,
     );
     expect(toSay).toBeUndefined();
     expect(voice.outputs).toEqual([]);
     // The chat can be withheld while the note waits to go out.
-    expect(told()[0]!.isCurrent!()).toBe(true);
+    expect(endings()[0]!.isCurrent!()).toBe(true);
     recordTaskSources(work.ledger.database, "pocket", "task-far", "kept-out");
-    expect(told()[0]!.isCurrent!()).toBe(false);
+    expect(endings()[0]!.isCurrent!()).toBe(false);
   });
 
   /** It is asked for on a call there, which is over when it ends. */
@@ -846,7 +856,7 @@ describe("a request from another device that ends during a call", () => {
   });
 
   test("is told without its words if it is private", async () => {
-    const { work, typesThere, over, told } = await withPhone();
+    const { work, typesThere, over, endings } = await withPhone();
     work.follow([
       () => {
         recordTaskSources(work.ledger.database, "pocket", "task-far", "kept-out");
@@ -856,9 +866,9 @@ describe("a request from another device that ends during a call", () => {
     ]);
     typesThere();
     await over();
-    expect(told()).toMatchObject([{ sources: [] }]);
-    expect(told()[0]!.isCurrent!()).toBe(true);
-    expect(told()[0]!.brief).toEndWith(
+    expect(endings()).toMatchObject([{ sources: [] }]);
+    expect(endings()[0]!.isCurrent!()).toBe(true);
+    expect(endings()[0]!.brief).toEndWith(
       'A request, typed by the owner on "Fixture", about something private, has been answered there, where they can read it.',
     );
   });
@@ -901,6 +911,8 @@ describe("a request from another device that ends during a call", () => {
     const release = work.holdRequests();
     work.follow([{ says: ANSWER }]);
     typesThere();
+    // The call begins with the request already open.
+    await until(() => work.state("far"));
     const started = starts();
     await until(() => isStarting);
     release();

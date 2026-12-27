@@ -265,6 +265,9 @@ async function everything(from: From) {
       {
         progress: () => progress,
         previousTask: { learn: noted("learn"), isCorrectable: noted("correct", true) },
+        ...(from === "computer" && {
+          otherWork: { add: noted("add_to_other_work"), stop: noted("stop_other_work") },
+        }),
       },
     )!;
   return { ...service, client, progress, bind, reached };

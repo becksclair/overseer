@@ -74,6 +74,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "list_t3_threads",
   // They act.
   "add_standing_instruction",
+  "add_to_other_work",
   "apparition_host",
   "ask_to_buy",
   "cancel_after_call_playback",
@@ -99,6 +100,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "send_dtmf",
   "send_walking_directions_to_phone",
   "session_plan_update",
+  "stop_other_work",
   "stop_watching_t3_thread",
   "show_in_conversation",
   "subscribe_connector_event",
@@ -131,6 +133,15 @@ export const HEARD =
   "The owner said this on a call and speech recognition wrote it down, so a name in it is spelled by its sound. A spelling that they typed, or that a contact, a chat, a note or a place's own page has, is how it is written. Only the letters are in doubt: what the owner wants is as sure as they said it, also in what you save. There, a word beside a name that it was heard tells whoever reads it later to look it up. Without one, it passes for written. Other people know nothing of speech recognition, so in a message to them a doubt about a name reads as the owner's own doubt about what they want.";
 /** For what is added to a request that already said the rest. */
 export const HEARD_TOO = "This was said on the call too.";
+/** For what the owner typed in the chat and the thread there passed on. */
+export const TYPED_TOO =
+  "The owner typed this in the chat while you were at work, and it is passed on to you word for word. The thread of the chat answers there what in it is not about this work.";
+/** The prompt of such words from another device, which then come beside it. */
+export const TYPED_ELSEWHERE =
+  "The owner has typed something for this work on another device. It comes with this message, unless it was taken back in the meantime.";
+/** For what the owner typed about a request before its work began. */
+export const TYPED_BEFORE =
+  "After the request above and before you began, the owner typed this in the chat, and it is passed on to you word for word. It is the newer word on this work. The thread of the chat answers there what in it is not about this work.";
 /** Goes with words in which the judge of a turn heard something that should stay. */
 export const HEARD_LASTING =
   "A check of these words heard a wish for the future in them, or a correction of something that is kept for the owner. For it, no standing rule and no reminder has been saved, changed or removed yet. Only the tools for these do that, and nothing in a reply does. The check can be wrong.";

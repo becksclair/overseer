@@ -738,6 +738,9 @@ export type TaskDispatchState =
   | "completed"
   | "failed"
   | "cancelled";
+/** Whether a request is accepted and its thread does not have it yet. */
+export const isBeforeStart = (state: TaskDispatchState) =>
+  state === "queued" || state === "pending" || state === "dispatching";
 
 export type TaskDispatch = {
   commandId: string;
@@ -797,6 +800,20 @@ export type DelegationSteerInput = {
   /** The voice had asked the owner something private right before. */
   afterHiddenQuestion?: boolean;
 };
+/**
+ * Stands in for the ID of a provider's call where the owner typed the addition. One message can go
+ * to more than one work, and to each only once.
+ */
+export const typedAdditionId = (commandId: string, taskId: string) =>
+  `typed:${commandId}:${taskId}`;
+export const isTypedAddition = ({ providerCallId }: Pick<DelegationSteerInput, "providerCallId">) =>
+  providerCallId.startsWith("typed:");
+/** The command of the message that a typed addition is. */
+export const typedCommandOf = ({
+  providerCallId,
+  taskId,
+}: Pick<DelegationSteerInput, "providerCallId" | "taskId">) =>
+  providerCallId.slice("typed:".length, -`:${taskId}`.length);
 export type DelegationSteerState =
   | "pending"
   | "dispatching"
@@ -1237,7 +1254,10 @@ export class Ledger {
     this.configure();
     // An upgrade can take something back too.
     onWithdrawn(this.database, {
-      leg: (sessionId) => forgetInObjectives(this.database, sessionId),
+      leg: (sessionId) => {
+        forgetInObjectives(this.database, sessionId);
+        this.forgetPassedOn(sessionId);
+      },
       calls: (...withdrawal) => withdrawFromCalls(this.database, ...withdrawal),
     });
     this.migrate(path);
@@ -5724,6 +5744,12 @@ export class Ledger {
         this.database
           .query("DELETE FROM operator_followup_sends WHERE task_command_id = ?")
           .run(commandId);
+      if (current.state === "dispatching")
+        this.settleGivenInside(
+          current.sessionId,
+          current.taskId,
+          state === "active" ? "completed" : state === "indeterminate" ? state : "failed",
+        );
       return this.taskDispatch(commandId)!;
     });
   }
@@ -5792,6 +5818,8 @@ export class Ledger {
               AND state IN ('pending','dispatching','indeterminate')
           `)
           .run(now, now, dispatch.sessionId, dispatch.taskId);
+        if (dispatch.state === "dispatching")
+          this.settleGivenInside(dispatch.sessionId, dispatch.taskId, "failed");
         this.settleOpenSteersInside();
         // The call that asked is told how it ended.
         if (state === "completed")
@@ -7203,7 +7231,8 @@ export class Ledger {
   }
 
   /**
-   * Atomically accepts one additional prompt for an already-running delegation.
+   * Atomically accepts one additional prompt for an already-running delegation. What the owner typed
+   * is also kept for one that has not begun, which gets it with its first prompt.
    * This deliberately does not create a command receipt, task dispatch, event,
    * or delegation: the existing task remains the sole lifecycle owner.
    */
@@ -7231,7 +7260,8 @@ export class Ledger {
 
       this.assertSessionNotFrozenInside(input.sessionId);
       const session = this.session(input.sessionId);
-      if (session.connection_epoch !== input.connectionEpoch)
+      // What was typed came with a request of its own, whose connection was checked.
+      if (!isTypedAddition(input) && session.connection_epoch !== input.connectionEpoch)
         throw new Error(
           `Stale connection epoch ${input.connectionEpoch}; current epoch is ${session.connection_epoch}`,
         );
@@ -7254,7 +7284,8 @@ export class Ledger {
         .get(input.sessionId, input.taskId);
       if (!task || task.connection_epoch !== input.connectionEpoch)
         throw new Error("Steering task identity mismatch");
-      if (task.state !== "active") throw new Error(`Task ${input.taskId} is not active`);
+      if (task.state !== "active" && !(isTypedAddition(input) && isBeforeStart(task.state)))
+        throw new Error(`Task ${input.taskId} is not active`);
 
       const now = new Date().toISOString();
       try {
@@ -7317,6 +7348,62 @@ export class Ledger {
           )
       `)
       .run(now, now);
+  }
+
+  /**
+   * Takes what was typed for a request before it began, to go with its first prompt. From here on it
+   * shares the fate of that prompt.
+   */
+  giveHeldAdditions(commandId: string): DurableDelegationSteer[] {
+    return this.database
+      .query<DelegationSteerRow & { rowid: number }, [string, string]>(`
+        UPDATE delegation_steers SET state = 'dispatching', updated_at = ?
+        WHERE state = 'pending' AND EXISTS (
+          SELECT 1 FROM task_dispatches t
+          WHERE t.command_id = ? AND t.state = 'dispatching'
+            AND t.session_id = delegation_steers.session_id
+            AND t.task_id = delegation_steers.task_id
+        ) RETURNING *, rowid
+      `)
+      .all(new Date().toISOString(), commandId)
+      .toSorted((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.rowid - b.rowid)
+      .map((row) => this.mapDelegationSteer(row));
+  }
+
+  /** What a request was given with its first prompt went where that prompt did. */
+  private settleGivenInside(
+    sessionId: string,
+    taskId: string,
+    state: Extract<DelegationSteerState, "completed" | "failed" | "indeterminate">,
+  ): void {
+    const now = new Date().toISOString();
+    this.database
+      .query(`
+        UPDATE delegation_steers SET state = ?, updated_at = ?, completed_at = ?
+        WHERE session_id = ? AND task_id = ? AND state = 'dispatching'
+      `)
+      .run(state, now, state === "completed" || state === "failed" ? now : null, sessionId, taskId);
+  }
+
+  /**
+   * Work on another device keeps no copy of what was typed in a session that is Reset, withheld or
+   * deleted. What it has not been given yet, it never gets.
+   */
+  private forgetPassedOn(sessionId: string): void {
+    if (!tableExists(this.database, "delegation_steers")) return;
+    const now = new Date().toISOString();
+    this.database
+      .query(`
+        UPDATE delegation_steers
+        SET instruction = '', updated_at = ?2,
+          completed_at = CASE state WHEN 'pending' THEN ?2 ELSE completed_at END,
+          state = CASE state WHEN 'pending' THEN 'failed' ELSE state END
+        WHERE session_id <> ?1 AND provider_call_id IN (
+          SELECT 'typed:' || t.command_id || ':' || delegation_steers.task_id
+          FROM task_dispatches t WHERE t.session_id = ?1
+        )
+      `)
+      .run(sessionId, now);
   }
 
   claimDelegationSteer(steerId: string): DurableDelegationSteer | null {
@@ -8346,8 +8433,7 @@ export class Ledger {
     /** Only what is spoken on the call also gets what was said in it since a Reset. */
     isSpoken = false,
     afterHiddenQuestion?: AfterHiddenQuestion,
-    since?: { isOutside: boolean },
-  ): StoredTail {
+  ): StoredTail & { from: TailPick } {
     const binding = this.database
       .query<{ context_start_sequence: number | null }, [string]>(`
         SELECT context_start_sequence
@@ -8389,28 +8475,32 @@ export class Ledger {
         hiddenBefore: afterHiddenQuestion.hiddenBefore ?? null,
       }),
     };
-    // Only this one is not stored. An older version could not read the marks.
-    const marked =
-      since && ownerTurnsBeforeHidden(this.database, sessionId, from.turns, { cleared });
-    return { ...this.readTailInside(sessionId, candidates, from, marked, since), from };
+    // It is stored without the marks of words that are not shown, which an older version could not
+    // read. Whoever sends it reads the picked turns again.
+    return { ...this.readTailInside(sessionId, candidates, from), from };
   }
 
   /**
-   * What was said on a call since the voice last said something private, for running work that is
-   * sent words which may be the answer to either. `isOutside` is for a reader that is no part of the
-   * call, as in `transcriptTailNow`.
+   * What was said on a call up to now, for running work that is sent more words, which may only make
+   * sense beside it, such as an answer to what she just asked. With `sinceHidden` only what was said
+   * since the voice last said something private, for words which may be the answer to either; its
+   * `isOutside` is for a reader that is no part of the call, as in `transcriptTailNow`.
    */
-  saidSinceHidden(
+  saidOnCall(
     sessionId: string,
     providerSessionId: string,
-    isOutside: boolean,
+    sinceHidden?: { isOutside: boolean },
   ): TaskSteerTranscriptTail {
     return this.transaction(() => {
       const { last_event_sequence } = this.session(sessionId);
       const callId = this.askingCallId(sessionId, { providerSessionId });
-      const pick = [sessionId, last_event_sequence, callId, true, undefined] as const;
-      const { from: _, ...tail } = this.pickTaskSteerTranscriptTailInside(...pick, { isOutside });
-      return tail;
+      const { from } = this.pickTaskSteerTranscriptTailInside(
+        sessionId,
+        last_event_sequence,
+        callId,
+        true,
+      );
+      return this.readPicked(sessionId, from, sinceHidden);
     });
   }
 
@@ -8500,7 +8590,7 @@ export class Ledger {
         ),
         sources: tail.sources,
       });
-    return this.readPicked(task.sessionId, from, isOutside);
+    return this.readPicked(task.sessionId, from, isOutside ? { isOutside } : undefined);
   }
 
   /**
@@ -8698,7 +8788,7 @@ export class Ledger {
   }
 
   /** Reads the turns that were picked, as they are now. */
-  private readPicked(sessionId: string, from: TailPick, isOutside = false) {
+  private readPicked(sessionId: string, from: TailPick, since?: { isOutside: boolean }) {
     const cleared = readCleared(this.database, sessionId, from.isSpoken ? from.callId : undefined);
     const turns = this.database
       .query<{ envelope_json: string }, [string, string]>(`
@@ -8712,7 +8802,6 @@ export class Ledger {
       .filter(isTurn)
       .filter((event) => !cleared.hides(event));
     const marked = ownerTurnsBeforeHidden(this.database, sessionId, from.turns, { cleared });
-    const since = isOutside ? { isOutside } : undefined;
     return this.readTailInside(sessionId, turns, from, marked, since);
   }
 

@@ -3037,11 +3037,11 @@ describe("OpenAiLiveGateway", () => {
   test.each([
     [
       "en",
-      "An answer is in: Four files.\nWhat she has said since is still with the work: “Also count the tests”; “And name the branch”.",
+      "An answer is in: Four files.\nWhat she has added since is still with the work: “Also count the tests”; “And name the branch”.",
     ],
     [
       "es-ES",
-      "Ya hay una respuesta: Four files.\nDespués ha dicho esto, que ya se ha pasado al trabajo en curso: «Also count the tests»; «And name the branch».",
+      "Ya hay una respuesta: Four files.\nDespués ha añadido esto, que ya se ha pasado al trabajo en curso: «Also count the tests»; «And name the branch».",
     ],
   ] as const)(
     "a part says in %s what was added since, in the caller's words",
