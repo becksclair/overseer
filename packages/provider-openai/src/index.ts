@@ -949,6 +949,8 @@ type DialogueTurn = {
   typed?: true | undefined;
   /** They spoke over it on an earlier connection, whose times mean nothing on this one. */
   spokenOver?: true | undefined;
+  /** When they removed the rules in Settings that were saved from this, or from what was said before. */
+  rulesRemoved?: string[] | undefined;
   /** It stands for a reply that is kept back, and has none of its words. */
   isNotShown?: true;
   /** All she said, when this is the part after the caller began to speak again. */
@@ -1687,6 +1689,7 @@ const cloneDialogueTurn = (entry: DialogueTurn, isSpokenOver: boolean): Dialogue
   if (entry.laterWordsNotShown) copy.laterWordsNotShown = true;
   if (entry.hiddenReplyBefore) copy.hiddenReplyBefore = true;
   if (entry.typed) copy.typed = true;
+  if (entry.rulesRemoved) copy.rulesRemoved = entry.rulesRemoved;
   if (isSpokenOver) copy.spokenOver = true;
   return copy;
 };
@@ -1715,6 +1718,7 @@ export function formatLiveDialogueHistory(
     | "laterWordsNotShown"
     | "hiddenReplyBefore"
     | "typed"
+    | "rulesRemoved"
   >[],
   locale: VoiceLocale,
   /** The last thing she said was private, and nothing on record came after it. */
@@ -1722,24 +1726,29 @@ export function formatLiveDialogueHistory(
 ): string | undefined {
   const prompts = openAiPrompts(locale);
   const turns: { role: DialogueTurn["role"]; text: string; typed?: true; note?: string }[] = [];
-  let lastOfOwner: (typeof turns)[number] | undefined;
+  let lastOfOwner: { turn: (typeof turns)[number]; note: string | undefined } | undefined;
   // Without the line, words that answer her private question read like the answer to the one before.
   let isLineDue = false;
   const hiddenLine = { role: "assistant", text: prompts.hiddenReply } as const;
-  for (const { role, text, laterWordsNotShown, hiddenReplyBefore, typed, ...turn } of dialogue) {
+  for (const entry of dialogue) {
+    const { role, text, laterWordsNotShown, hiddenReplyBefore, typed, rulesRemoved, ...turn } =
+      entry;
     isLineDue ||= hiddenReplyBefore === true;
     if (turn.analysis || text === "[REDACTED_PASSPHRASE]") continue;
     const isShown = isKept(turn);
+    const note = rulesRemoved && prompts.rulesRemoved(rulesRemoved);
     if (isShown) {
       if (isLineDue) turns.push(hiddenLine);
       isLineDue = false;
-      turns.push({ role, text, ...(typed && { typed }) });
+      turns.push({ role, text, ...(typed && { typed }), ...(note && { note }) });
     }
     if (role !== "user") continue;
-    if (isShown) lastOfOwner = turns.at(-1);
+    if (isShown) lastOfOwner = { turn: turns.at(-1)!, note };
     // What is missing can correct what came before it.
     if (lastOfOwner && (laterWordsNotShown || !isShown))
-      lastOfOwner.note = prompts.laterWordsNotShown;
+      lastOfOwner.turn.note = [lastOfOwner.note, prompts.laterWordsNotShown]
+        .filter(Boolean)
+        .join(" ");
   }
   if (!turns.length) return;
   if (isLineDue || isHiddenLast) turns.push(hiddenLine);
@@ -2766,16 +2775,15 @@ export class OpenAiLiveGateway {
         ? (preSnapshot?.dialogue ?? this.dialogueLeft(swapFrom!)).map((entry) =>
             Object.assign({}, entry),
           )
-        : (snapshot?.dialogue ?? [])
-            .toReversed()
-            .map(({ role, text, laterWordsNotShown, hiddenReplyBefore, typed, spokenOver }) => ({
-              role,
-              text,
-              laterWordsNotShown,
-              hiddenReplyBefore,
-              typed,
-              spokenOver,
-            }));
+        : (snapshot?.dialogue ?? []).toReversed().map((turn) => ({
+            role: turn.role,
+            text: turn.text,
+            laterWordsNotShown: turn.laterWordsNotShown,
+            hiddenReplyBefore: turn.hiddenReplyBefore,
+            typed: turn.typed,
+            spokenOver: turn.spokenOver,
+            rulesRemoved: turn.rulesRemoved,
+          }));
       // Use elapsed time only for clients that cannot distinguish a new call from media recovery.
       const reconnected =
         !swapMode &&

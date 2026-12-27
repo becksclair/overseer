@@ -41,7 +41,12 @@ import {
   type ThreadOf,
   threadKey,
 } from "./operator-lanes.ts";
-import { type ChangeByHand, changesByHand } from "./standing-instructions.ts";
+import {
+  type ChangeByHand,
+  changesByHand,
+  type RemovedRuleWords,
+  removedRuleWords,
+} from "./standing-instructions.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { saidPiece } from "./said-reads.ts";
 import {
@@ -228,6 +233,7 @@ export function clockIn(timeZone: string | undefined, withSeconds = false) {
     zone: day.resolvedOptions().timeZone,
     day: (at: string) => day.format(new Date(at)),
     time: (at: string) => time.format(new Date(at)),
+    dayAndTime: (at: string) => `${day.format(new Date(at))}, ${time.format(new Date(at))}`,
   };
 }
 type Clock = ReturnType<typeof clockIn>;
@@ -913,56 +919,95 @@ function legsFor(
 
 /** Stands where an entry is about Settings, which is in no session. */
 const NO_SESSION = "";
+const settingsLine = (at: string, text = ""): Entry => ({
+  sessionId: NO_SESSION,
+  sequence: 0,
+  at,
+  place: "Settings",
+  text,
+  note: "",
+  isGiven: false,
+  isSpoken: false,
+  sources: [],
+});
 
 /**
- * What each reader is told where the owner removed rules in Settings. It never says which. All of
- * them have the list of those that hold, also if it is empty.
+ * What each reader is told where the owner removed rules in Settings, and where one of those had been
+ * saved. It never says which. All of them have the list of those that hold, also if it is empty.
  */
 const RULES_REMOVED = {
-  brain: (count: number) =>
-    `The owner removed ${count === 1 ? "a standing rule" : `${count} standing rules`} here. Those that still hold are in the current list.`,
-  en: (count: number) =>
-    `Bex removed ${count === 1 ? "a standing rule" : `${count} standing rules`} here. Those that still hold are in the current list.`,
-  "es-ES": (count: number) =>
-    `Bex quitó aquí ${count === 1 ? "una instrucción permanente" : `${count} instrucciones permanentes`}. Las que siguen vigentes están en la lista actual.`,
+  brain: {
+    removed: (count: number) =>
+      `The owner removed ${count === 1 ? "a standing rule" : `${count} standing rules`} here. Those that still hold are in the current list.`,
+    saved: (removedAt: string) =>
+      `A standing rule was saved here from what was said. The owner removed it in Settings: ${removedAt}.`,
+  },
+  en: {
+    removed: (count: number) =>
+      `Bex removed ${count === 1 ? "a standing rule" : `${count} standing rules`} here. Those that still hold are in the current list.`,
+    saved: (removedAt: string) =>
+      `A standing rule was saved here from what was said. Bex removed it in Settings: ${removedAt}.`,
+  },
+  "es-ES": {
+    removed: (count: number) =>
+      `Bex quitó aquí ${count === 1 ? "una instrucción permanente" : `${count} instrucciones permanentes`}. Las que siguen vigentes están en la lista actual.`,
+    saved: (removedAt: string) =>
+      `Aquí se guardó una instrucción permanente a partir de lo que se dijo. Bex la quitó en los ajustes: ${removedAt}.`,
+  },
 } as const;
 
 const rulesRemoved = (database: Database) =>
   changesByHand(database).filter(({ action }) => action === "delete");
 
 /**
+ * Where rules had been saved that the owner has since removed in Settings: each save once, at the
+ * last of its words among those that are shown. Without any of them it is not told, so nothing shows
+ * that something was said which is kept out.
+ */
+export function savesUndone(
+  database: Database,
+  isShown: (words: RemovedRuleWords) => boolean,
+): RemovedRuleWords[] {
+  const saves = new Map<string, RemovedRuleWords>();
+  for (const words of removedRuleWords(database)) {
+    const save = `${words.ruleId} ${words.savedAt}`;
+    if (!saves.has(save) && isShown(words)) saves.set(save, words);
+  }
+  return [...saves.values()];
+}
+
+/**
  * What was said, with every rule in its place that the owner removed in Settings after the first of
- * it. An order that a rule was made from would otherwise read as if it still held. It is asked of the
- * ledger each time that old words are shown, so nobody has to note who was shown what. `untold` are
- * removals that are news whatever is shown.
+ * it. An order that a rule was made from would otherwise read as if it still held, so a line also
+ * stands where such a rule was saved. It is asked of the ledger each time that old words are shown,
+ * so nobody has to note who was shown what. `untold` are removals that are news whatever is shown.
  */
 function withRemovals(
   database: Database,
   words: readonly Entry[],
-  tell: (count: number) => string,
+  tell: (typeof RULES_REMOVED)[keyof typeof RULES_REMOVED],
+  clock: Clock,
   untold?: ReadonlySet<number>,
 ): Entry[] {
   const [first] = words.toSorted(byTime);
-  const lines = rulesRemoved(database)
-    .filter(({ sequence, at }) => (first && at >= first.at) || untold?.has(sequence))
-    .map(({ at }): Entry => ({
-      sessionId: NO_SESSION,
-      sequence: 0,
-      at,
-      place: "Settings",
-      text: "",
-      note: "",
-      isGiven: false,
-      isSpoken: false,
-      sources: [],
-    }));
+  const shown = new Set(words.map(({ sessionId, sequence }) => `${sessionId}:${sequence}`));
+  const lines = [
+    ...rulesRemoved(database)
+      .filter(({ sequence, at }) => (first && at >= first.at) || untold?.has(sequence))
+      .map(({ at }) => settingsLine(at)),
+    ...savesUndone(database, ({ sessionId, sequence }) =>
+      shown.has(`${sessionId}:${sequence}`),
+    ).map(({ savedAt, removedAt }) =>
+      settingsLine(savedAt, tell.saved(clock.dayAndTime(removedAt))),
+    ),
+  ];
   const all: Entry[] = [];
   let count = 0;
   for (const entry of [...words, ...lines].toSorted(byTime)) {
-    count = entry.sessionId === NO_SESSION ? count + 1 : 0;
+    count = entry.sessionId === NO_SESSION && !entry.text ? count + 1 : 0;
     // Several with nothing said in between are one line, at the time of the last.
     if (count > 1) all.pop();
-    all.push(count > 0 ? { ...entry, text: tell(count) } : entry);
+    all.push(count > 0 ? { ...entry, text: tell.removed(count) } : entry);
   }
   return all;
 }
@@ -1003,7 +1048,7 @@ export function describeRemovals(
   const removed = removedSinceWords(database, sessionId);
   if (removed.length === 0) return;
   const clock = clockIn(timeZone);
-  const times = removed.map(({ at }) => `${clock.day(at)}, ${clock.time(at)}`).join("; ");
+  const times = removed.map(({ at }) => clock.dayAndTime(at)).join("; ");
   const isOne = removed.length === 1;
   // As a figure, also for one: a voice that has the old order in view overlooked "a standing rule".
   return `The owner removed ${removed.length} standing ${isOne ? "rule" : "rules"} in Settings: ${times} (${clock.zone}). The words that ${isOne ? "it was" : "they were"} made from can still stand in what was said before.`;
@@ -1198,7 +1243,7 @@ export function readSaidElsewhere(
         ]
       : []),
     ...(entries.some(({ isNamed }) => isNamed) ? [NOT_REPEATED_COST] : []),
-    render(withRemovals(database, entries, RULES_REMOVED.brain, untold), clock).text,
+    render(withRemovals(database, entries, RULES_REMOVED.brain, clock, untold), clock).text,
     "--- END WHAT WAS SAID ELSEWHERE ---",
   ].join("\n");
 
@@ -1362,9 +1407,10 @@ export function readTypedElsewhere(
   }
   const { entries, omitted } = newest;
   if (entries.length === 0) return;
+  const clock = clockIn(timeZone);
   const lines = [
     ...(omitted ? [texts.omitted(handleOf(new Date(0).toISOString(), newestAt(database)))] : []),
-    render(withRemovals(database, entries, RULES_REMOVED[locale]), clockIn(timeZone)).text,
+    render(withRemovals(database, entries, RULES_REMOVED[locale], clock), clock).text,
   ].map((line) => line.replaceAll(/>{3,}/gu, ">").replaceAll(/<{3,}/gu, "<"));
   return {
     text: [texts.header, "<<<typed", ...lines, "typed>>>"].join("\n"),
@@ -1882,9 +1928,10 @@ export function openSaid(
   const earlier = isMore
     ? `Earlier messages are in ${handleOf(from, at, { sessionId, sequence: oldest })}\n`
     : "";
+  const clock = clockIn(timeZone);
   const { text, spans } = render(
-    withRemovals(database, entries, RULES_REMOVED.brain),
-    clockIn(timeZone),
+    withRemovals(database, entries, RULES_REMOVED.brain, clock),
+    clock,
   );
   const page = cut(earlier + text);
   const shown = spans

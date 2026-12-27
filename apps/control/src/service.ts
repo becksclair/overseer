@@ -7863,7 +7863,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return hasReadOutside ? RULE_NOT_CHECKED : undefined;
         }
       };
-      const runStandingTool = bindStandingTools(ledger.standingInstructions, standingChanged);
+      const runStandingTool = bindStandingTools(
+        ledger.standingInstructions,
+        standingChanged,
+        () => {
+          const { isTyped, turns } = bindOptions?.said?.() ?? { isTyped: true, turns: [] };
+          return {
+            sessionId,
+            events: [isTyped ? `accepted:${dispatchId}` : "", ...turns].filter(Boolean),
+          };
+        },
+      );
       const standing: OperatorToolBinding = {
         tools: ownerToolsAllowed ? standingTools : [],
         async invoke(name, args, call) {

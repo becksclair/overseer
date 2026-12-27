@@ -25,6 +25,32 @@ export const changesByHand = (db: Database): ChangeByHand[] =>
     )
     .all();
 
+/** The owner's words that a change is made from, by their events. */
+export type RuleWords = { sessionId: string; events: readonly string[] };
+
+/** Words that a rule was saved from which the owner has since removed in Settings. */
+export type RemovedRuleWords = {
+  ruleId: string;
+  savedAt: string;
+  removedAt: string;
+  sessionId: string;
+  sequence: number;
+};
+
+/** All of them, those of one save together and the last of them first. */
+export const removedRuleWords = (db: Database): RemovedRuleWords[] =>
+  db
+    .query<RemovedRuleWords, []>(`
+      SELECT words.rule_id AS ruleId, words.at AS savedAt, removal.at AS removedAt,
+        event.session_id AS sessionId, event.sequence
+      FROM standing_instruction_changes removal
+      JOIN standing_instruction_words words ON words.rule_id = removal.rule_id
+      JOIN session_events event ON event.event_id = words.event_id
+      WHERE removal.action = 'delete'
+      ORDER BY words.at, words.rule_id, event.sequence DESC
+    `)
+    .all();
+
 export class StandingInstructionStore {
   constructor(private readonly db: Database) {}
 
@@ -37,6 +63,13 @@ export class StandingInstructionStore {
     CREATE TABLE IF NOT EXISTS standing_instruction_changes (
       sequence INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL,
       action TEXT NOT NULL CHECK (action IN ('add', 'update', 'delete')), rule_id TEXT NOT NULL
+    ) STRICT;
+    -- Where the owner said what a rule was saved from, and when that was. A turn of a call can be
+    -- recorded after the rule. What was said stays in its event.
+    CREATE TABLE IF NOT EXISTS standing_instruction_words (
+      rule_id TEXT NOT NULL, at TEXT NOT NULL,
+      session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      event_id TEXT NOT NULL, PRIMARY KEY (rule_id, at, event_id)
     ) STRICT`);
   }
 
@@ -56,6 +89,7 @@ export class StandingInstructionStore {
     change: StandingInstructionChange,
     author: StandingInstruction["createdBy"],
     reviewed?: readonly StandingInstruction[],
+    words?: RuleWords,
   ): StandingInstructions & { alreadySaved?: true } {
     return inOneTransaction(this.db, () => {
       const current = this.list();
@@ -110,6 +144,16 @@ export class StandingInstructionStore {
         this.db
           .query("INSERT INTO standing_instruction_changes (at, action, rule_id) VALUES (?, ?, ?)")
           .run(now, change.action, id);
+      // They asked for this one to go, so what they said last about it holds.
+      else if (change.action === "delete")
+        this.db.query("DELETE FROM standing_instruction_words WHERE rule_id = ?").run(id);
+      else
+        for (const event of words?.events ?? [])
+          this.db
+            .query(
+              "INSERT OR IGNORE INTO standing_instruction_words (rule_id, at, session_id, event_id) VALUES (?, ?, ?, ?)",
+            )
+            .run(id, now, words!.sessionId, event);
       return { instructions: this.list() };
     });
   }
@@ -157,7 +201,11 @@ export const standingTools = [
   },
 ] satisfies OperatorToolBinding["tools"];
 
-export function bindStandingTools(store: StandingInstructionStore, changed: () => void) {
+export function bindStandingTools(
+  store: StandingInstructionStore,
+  changed: () => void,
+  words?: () => RuleWords,
+) {
   let reviewed: StandingInstruction[] = [];
   return (name: string, args: unknown) => {
     const tool = standingTools.find((t) => t.name === name);
@@ -172,7 +220,7 @@ export function bindStandingTools(store: StandingInstructionStore, changed: () =
       action: name.split("_")[0],
       ...input.data,
     });
-    const result = store.change(change, "assistant", reviewed);
+    const result = store.change(change, "assistant", reviewed, words?.());
     if (result.alreadySaved || (change.action === "add" && result.conflict === "duplicate"))
       return { alreadySaved: true };
     if (result.conflict === "duplicate")

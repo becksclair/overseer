@@ -4331,6 +4331,40 @@ describe("OpenAiLiveGateway", () => {
   );
 
   test.each([
+    [
+      "en",
+      "Something was said after this that is not shown here.",
+      "A standing rule was saved from this, or from what was said before it. That rule no longer holds, as it was removed in Settings: Sun, 27 Dec 2026, 11:47.",
+      "2 standing rules were saved from this, or from what was said before it. Those rules no longer hold, as they were removed in Settings: 11:47; 11:48.",
+    ],
+    [
+      "es-ES",
+      "Después de esto se dijo algo que no se muestra aquí.",
+      "De esto, o de algo dicho antes, se guardó una instrucción permanente. Esa instrucción ya no está vigente, porque se quitó en los ajustes: Sun, 27 Dec 2026, 11:47.",
+      "De esto, o de algo dicho antes, se guardaron 2 instrucciones permanentes. Esas instrucciones ya no están vigentes, porque se quitaron en los ajustes: 11:47; 11:48.",
+    ],
+  ] as const)(
+    "restored history says in %s with an order that its rule was removed",
+    (locale, later, one, two) => {
+      const parse = (dialogue: Parameters<typeof formatLiveDialogueHistory>[0]) =>
+        JSON.parse(formatLiveDialogueHistory(dialogue, locale)!.split("\n").at(-1)!);
+      const order = { role: "user" as const, text: "Always sign with the boathouse." };
+      const saved = { role: "assistant" as const, text: "Saved." };
+      const removed = { ...order, rulesRemoved: ["Sun, 27 Dec 2026, 11:47"] };
+      expect(parse([removed, saved])).toEqual([{ ...order, note: one }, saved]);
+      expect(parse([{ ...order, rulesRemoved: ["11:47", "11:48"] }])).toEqual([
+        { ...order, note: two },
+      ]);
+      // Words that are missing after it are told once, and take nothing away.
+      const seen = { role: "user" as const, text: "Look at this.", visual: true };
+      expect(parse([{ ...removed, laterWordsNotShown: true }, seen, seen])).toEqual([
+        { ...order, note: `${one} ${later}` },
+      ]);
+      expect(parse([{ ...removed, visual: true }, saved])).toEqual([saved]);
+    },
+  );
+
+  test.each([
     ["en", "[You said something private here. It is not shown, and it may have been a question.]"],
     ["es-ES", "[Aquí dijiste algo privado. No se muestra, y puede que fuera una pregunta.]"],
   ] as const)("restored history says in %s where she said something private", (locale, text) => {
@@ -4371,6 +4405,27 @@ describe("OpenAiLiveGateway", () => {
       expect(lines).toHaveLength(2);
       expect(JSON.parse(lines[1])).toEqual([{ role: "user", text }]);
       expect(input.at(-1).content[0].text).not.toContain("delegate now");
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
+  test("a call starts with an order that says when its rule was removed", async () => {
+    const live = harness();
+    const text = "Always sign with the boathouse.";
+    try {
+      await live.start({
+        ...earlierSnapshot,
+        dialogue: [{ sequence: 3, role: "user", text, rulesRemoved: ["Sun, 27 Dec 2026, 11:47"] }],
+        metrics: {
+          ...earlierSnapshot.metrics,
+          dialogue: budget(12, 12_000, 1, Buffer.byteLength(text)),
+        },
+      });
+      const history = live.requests[0]!.body.session.input.at(-2).content[0].text;
+      expect(JSON.parse(history.split("\n")[1])).toEqual([
+        { role: "user", text, note: expect.stringContaining("Sun, 27 Dec 2026, 11:47") },
+      ]);
     } finally {
       live.gateway.closeAll();
     }

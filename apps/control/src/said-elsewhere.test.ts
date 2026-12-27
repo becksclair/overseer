@@ -439,6 +439,142 @@ describe("a rule that the owner removed in Settings", () => {
   });
 });
 
+const eventOf = (sessionId: string, taskId: string) =>
+  ledger.database
+    .query<{ id: string }, [string, string]>(
+      "SELECT event_id AS id FROM session_events WHERE session_id = ? AND event_type = 'TaskAccepted' AND envelope_json ->> '$.taskId' = ?",
+    )
+    .get(sessionId, taskId)!.id;
+const asked = (sessionId: string, text: string) =>
+  eventOf(sessionId, exchange(sessionId, text, "Saved."));
+/** She saves a rule a minute after the last of these words. */
+const saves = (sessionId: string, text: string, ...events: string[]) => {
+  minutes(1);
+  const words = { sessionId, events };
+  return ledger.standingInstructions
+    .change({ action: "add", text }, "assistant", undefined, words)
+    .instructions.at(-1)!;
+};
+const removes = ({ id, revision }: { id: string; revision: number }) => {
+  minutes(1);
+  ledger.standingInstructions.change({ action: "delete", id, revision }, "owner");
+};
+const typedBefore = (locale: "en" | "es-ES" = "en") =>
+  readTypedElsewhere(ledger.database, {
+    sessionId: MAC,
+    locale,
+    allowOutside: true,
+    timeZone: "Europe/Madrid",
+  })!.text.split("\n");
+
+describe("a rule that she saved from what was said, and the owner removed in Settings", () => {
+  const SAVED =
+    "A standing rule was saved here from what was said. The owner removed it in Settings:";
+  const saved = (time: string, removed: string) => `${time} ${SAVED} Fri, 20 Nov 2026, ${removed}.`;
+  const savesIn = (lines: readonly string[]) => lines.filter((line) => line.includes(SAVED));
+
+  test("has a line where it was saved, before whatever was said next", () => {
+    const rule = saves(PHONE, "The boathouse.", asked(PHONE, "Always sign with the boathouse."));
+    minutes(1);
+    exchange(PHONE, "Write to the roaster.", "Sent.");
+    removes(rule);
+    const lines = threadOf(MAC).lines();
+    const at = lines.indexOf(saved("15:01", "15:03"));
+    expect(lines.findIndex((line) => line.includes("Always sign"))).toBeLessThan(at);
+    expect(at).toBeLessThan(lines.findIndex((line) => line.includes("Write to the roaster")));
+    expect(lines.join()).not.toContain("The boathouse.");
+    expect(lines.at(-1)).toBe(
+      "15:03 The owner removed a standing rule here. Those that still hold are in the current list.",
+    );
+  });
+
+  test.each([
+    [
+      "en",
+      "A standing rule was saved here from what was said. Bex removed it in Settings: Fri, 20 Nov 2026, 15:02.",
+    ],
+    [
+      "es-ES",
+      "Aquí se guardó una instrucción permanente a partir de lo que se dijo. Bex la quitó en los ajustes: Fri, 20 Nov 2026, 15:02.",
+    ],
+  ] as const)("is told to a call in %s", (locale, line) => {
+    const rule = saves(PHONE, "The boathouse.", asked(PHONE, "Always sign with the boathouse."));
+    expect(typedBefore(locale)).not.toContain(`15:01 ${line}`);
+    removes(rule);
+    expect(typedBefore(locale)).toContain(`15:01 ${line}`);
+  });
+
+  test("has no line if it was only changed there, or removed at the owner's words", () => {
+    const change = (...args: Parameters<typeof ledger.standingInstructions.change>) =>
+      ledger.standingInstructions.change(...args).instructions[0]!;
+    const rule = saves(PHONE, "The boathouse.", asked(PHONE, "Always sign with the boathouse."));
+    minutes(1);
+    const { id, revision } = change({ ...rule, action: "update", text: "The pier." }, "owner");
+    expect(savesIn(threadOf(MAC).lines())).toEqual([]);
+    change({ action: "delete", id, revision }, "assistant");
+    expect(savesIn(threadOf(MAC).lines())).toEqual([]);
+    expect(ledger.database.query("SELECT * FROM standing_instruction_words").all()).toEqual([]);
+  });
+
+  test("has no line if it was only ever in Settings", () => {
+    exchange(PHONE, "Always sign with the boathouse.", "I will.");
+    minutes(1);
+    removeOne();
+    expect(savesIn(threadOf(MAC).lines())).toEqual([]);
+  });
+
+  test("has a line at the first save alone once it is saved again", () => {
+    removes(saves(PHONE, "The boathouse.", asked(PHONE, "Always sign with the boathouse.")));
+    minutes(1);
+    saves(PHONE, "The boathouse.", asked(PHONE, "Do sign with the boathouse."));
+    expect(savesIn(threadOf(MAC).lines())).toEqual([saved("15:01", "15:02")]);
+  });
+
+  test("has a line at its own save among others that hold", () => {
+    const [, second] = ["boathouse", "pier", "buoy"].map((name) =>
+      saves(PHONE, name, asked(PHONE, `Remember the ${name} from now on.`)),
+    );
+    removes(second!);
+    const lines = threadOf(MAC).lines();
+    expect(savesIn(lines)).toEqual([saved("15:02", "15:04")]);
+    const at = (name: string) => lines.findIndex((line) => line.includes(`Remember the ${name}`));
+    const line = lines.indexOf(saved("15:02", "15:04"));
+    expect(at("pier")).toBeLessThan(line);
+    expect(line).toBeLessThan(at("buoy"));
+  });
+
+  test("has one line for a request in parts, as long as any of them is shown", () => {
+    const parts = ["From now on, my letters.", "Sign them with the boathouse."].map((text) =>
+      say(PHONE, "first", "user", text),
+    );
+    removes(saves(PHONE, "The boathouse.", ...parts));
+    expect(savesIn(threadOf(MAC).lines())).toEqual([saved("15:01", "15:02")]);
+    ledger.setEventIngestionPolicy(parts[1]!, "exclude");
+    expect(savesIn(threadOf(MAC).lines())).toEqual([saved("15:01", "15:02")]);
+    ledger.setEventIngestionPolicy(parts[0]!, "exclude");
+    say(PHONE, "first", "user", "How is the weather?");
+    expect(threadOf(MAC).lines().join()).toContain("weather");
+    expect(savesIn(threadOf(MAC).lines())).toEqual([]);
+  });
+
+  test("has no line where its words are kept out, on a withheld device or by a Reset", () => {
+    const taskId = exchange(PHONE, "Always sign with the boathouse.", "Saved.");
+    removes(saves(PHONE, "The boathouse.", eventOf(PHONE, taskId)));
+    removes(saves(MAC, "The pier.", asked(MAC, "Always sign with the pier.")));
+    exchange(PHONE, "How is the weather?", "Dry.");
+    expect(savesIn(threadOf(MAC).lines())).toEqual([saved("15:01", "15:02")]);
+    expect(savesIn(threadOf(PHONE).lines())).toEqual([saved("15:03", "15:04")]);
+    excludeTask(ledger, PHONE, taskId);
+    expect(savesIn(threadOf(MAC).lines())).toEqual([]);
+    ledger.conversation.withhold(MAC);
+    expect(savesIn(threadOf(PHONE).lines())).toEqual([]);
+    removes(saves(PHONE, "The buoy.", asked(PHONE, "Always sign with the buoy.")));
+    expect(savesIn(threadOf(MAC).lines())).toHaveLength(1);
+    reset(ledger, PHONE);
+    expect(savesIn(threadOf(MAC).lines())).toEqual([]);
+  });
+});
+
 test("a mark whose text is gone has that text told again, and nothing else", () => {
   const mac = threadOf(MAC);
   for (const topic of ["kayak", "lantern", "harpsichord"]) {

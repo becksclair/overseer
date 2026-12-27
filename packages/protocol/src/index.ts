@@ -819,6 +819,11 @@ const dialogueSnapshotItemSchema = z
     typed: z.literal(true).optional(),
     /** The owner spoke over it, so they may not have heard it. Added when it is read as well. */
     spokenOver: z.literal(true).optional(),
+    /**
+     * When the owner removed the rules in Settings that were saved from this or from what was said
+     * before it, by their own clock. Added when it is read as well.
+     */
+    rulesRemoved: z.array(z.string()).optional(),
   })
   .strict();
 
