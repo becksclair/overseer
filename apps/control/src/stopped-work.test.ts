@@ -5,7 +5,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
-import { useBrainDaemon } from "./brain-driver-daemon.ts";
+import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
@@ -338,7 +338,21 @@ describe("a job that still waits for the stopped one", () => {
     const workers = all.ledger.subagents
       .listForSession("mac")
       .map((worker) => ({ worker, events: all.ledger.subagents.listEvents(worker.agentId) }));
-    const happened = [...all.exchange(), JSON.stringify(workers), JSON.stringify(all.jobs())];
+    const happened = [
+      ...all.exchange(),
+      JSON.stringify(workers),
+      JSON.stringify(all.jobs()),
+      // Says why, for a request that did not end as completed.
+      JSON.stringify(outcomes(all.ledger, "mac")),
+      // And why an attempt failed that was then tried again, which only the thread's record says.
+      JSON.stringify(
+        all.ledger.database
+          .query(
+            "SELECT payload ->> '$.message.errorMessage' AS error FROM brain_transcript_entries WHERE error IS NOT NULL",
+          )
+          .all(),
+      ),
+    ];
     expect({ state: all.jobs()[1]!.state, notes: all.notes }, happened.join("\n")).toEqual({
       state: "completed",
       notes: ["send_message See you at eight", "post Open"],
