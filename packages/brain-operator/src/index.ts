@@ -148,7 +148,7 @@ import {
   retryAfterSeconds,
   waitForClaude,
 } from "./anthropic-foreground.ts";
-import { CHATGPT_FAILURES, chatGptFailure, chatGptFetch } from "./chatgpt.ts";
+import { bothRefused, CHATGPT_FAILURES, chatGptFailure, chatGptFetch } from "./chatgpt.ts";
 import { EXCLUDE_CAPTURE, resultDetails, resultSources } from "./source-labels.ts";
 export {
   claudeBrainCatalog,
@@ -1419,10 +1419,6 @@ type ClaudeStandIn = {
   refused(reason: string): boolean;
   answered(): void;
 };
-
-/** The error of a request that ChatGPT refused in Claude's place. Either reason can be read from it. */
-const bothRefused = (claude: string | undefined, chatGpt: unknown) =>
-  claude ? `${claude}; ${chatGpt}` : `${chatGpt}`;
 
 /** Why another model is taking a run over, and what Claude answered. */
 type Takeover = {
@@ -3126,8 +3122,9 @@ class BrainOperator implements OperatorContract {
           this.#terminal = { kind: "failed", ...this.#ids(), message: this.#deps.budget.failure };
         } else if (last?.role === "assistant" && last.stopReason === "error") {
           // The provider's own error text can echo the request, so it stays in the transcript.
-          const claude = this.#isClaude ? claudeFailure(last.errorMessage) : undefined;
           const chatGpt = chatGptFailure(last.errorMessage);
+          const claude =
+            chatGpt?.claude ?? (this.#isClaude ? claudeFailure(last.errorMessage) : undefined);
           const tryAgainInSeconds =
             claude && (this.#tryAgainInSeconds ?? this.#takeover?.tryAgainInSeconds);
           this.#terminal = {
@@ -3436,7 +3433,8 @@ class BrainOperator implements OperatorContract {
       if (route) answer = await this.#summaryBy(route, system, turns, summary, signal);
     }
     if (answer.text) return answer;
-    if (isOut && chatGptFailure(answer.error)) return { error: bothRefused(out, answer.error) };
+    const chatGpt = chatGptFailure(answer.error);
+    if (isOut && chatGpt) return { error: bothRefused(out, chatGpt) };
     return { ...answer, isPutOff: true };
   }
 
@@ -3834,7 +3832,8 @@ class BrainOperator implements OperatorContract {
    */
   #refusalStands(error?: string) {
     const { reason, refusal, tryAgainInSeconds } = this.#takeover!;
-    if (chatGptFailure(error)) refusal.error.errorMessage = bothRefused(reason, error);
+    const chatGpt = chatGptFailure(error);
+    if (chatGpt) refusal.error.errorMessage = bothRefused(reason, chatGpt);
     this.#standingIn = this.#takeover = undefined;
     this.#tryAgainInSeconds = tryAgainInSeconds;
     return refusal;

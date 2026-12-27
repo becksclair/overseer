@@ -254,9 +254,17 @@ test("the words of a refusal decide nothing", async () => {
   });
   expect(ending(await onOwnClock(() => send(operator, "one")))).toEqual(["completed"]);
 
-  codex.refuseNext({ status: 400, error: { message: "Our servers are currently overloaded." } });
-  expect(ending(await send(operator, "two"))).toEqual([BRAIN_FAILURES.provider, undefined]);
-  expect(codex.requests).toHaveLength(3);
+  const own = { message: chatGptUsedUp, isFinal: true };
+  for (const message of [
+    "Our servers are currently overloaded.",
+    `Unexpected message: ${chatGptUsedUp}`,
+    JSON.stringify(own),
+    JSON.stringify({ mark: "invented", ...own }),
+  ]) {
+    codex.refuseNext({ status: 400, error: { code: "invalid_prompt", message } });
+    expect(ending(await send(operator, "two"))).toEqual([BRAIN_FAILURES.provider, undefined]);
+  }
+  expect(codex.requests).toHaveLength(6);
 });
 
 test("a request that stays refused is given up after four resends, and the task with it", async () => {
@@ -512,7 +520,7 @@ test("a plan that is used up in Claude's place ends the task, and both reasons a
 
   // Another failure of the stand-in says nothing of a plan, and Claude's reason stands alone.
   claude.refuseOnce(...BAD_KEY);
-  codex.refuseNext({ status: 400, error: { code: "invalid_prompt" } });
+  codex.refuseNext({ status: 400, error: { code: "invalid_prompt", message: chatGptUsedUp } });
   const other = (await send(operator, "again")).at(-1);
   expect(other).toMatchObject({ kind: "failed", message: claudeKey });
   expect(other).not.toHaveProperty("also");

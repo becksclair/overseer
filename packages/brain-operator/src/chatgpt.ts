@@ -87,27 +87,41 @@ function refusalOf(
   };
 }
 
-const BEGUN = ", after its answer began";
-const UNTIL = ", until ";
+/** Why a request stays refused. */
+type ChatGptFailure = {
+  message: string;
+  until?: number;
+  /** False if one more attempt is worth it. */
+  isFinal: boolean;
+  /** Why Claude did not answer, if ChatGPT was asked in its place. */
+  claude?: string;
+};
 
-/** The error of a request that stays refused. It says all through Pi, which keeps only its text. */
-const refused = ({ reason, until }: Refusal, begun = "") =>
-  new Error(`${reason}${begun}${until ? `${UNTIL}${new Date(until).toISOString()}` : ""}`);
+/** Only this process knows it, so nothing that a provider writes can pass for one of these errors. */
+const MARK = crypto.randomUUID();
 
-/**
- * Why ChatGPT did not answer, from the text of an error that left this route. `isFinal` unless one
- * more attempt is worth it, which nobody made yet if the answer had begun.
- */
-export function chatGptFailure(
-  error: unknown,
-): { message: string; until?: number; isFinal: boolean } | undefined {
-  if (typeof error !== "string") return;
-  const message = Object.values(CHATGPT_FAILURES).find((why) => error.includes(why));
-  if (!message) return;
-  const until = Date.parse(error.split(UNTIL)[1] ?? "");
-  const isShort = message === CHATGPT_FAILURES.chatGptBusy && error.includes(BEGUN) && !until;
-  return { message, ...(until && { until }), isFinal: !isShort };
+/** Pi keeps only the text of an error, so the failure is written there as data. */
+const errorText = (failure: ChatGptFailure) => JSON.stringify({ mark: MARK, ...failure });
+
+/** The failure in the text of an error, if this route wrote it. */
+export function chatGptFailure(error: unknown): ChatGptFailure | undefined {
+  const { mark, ...failure } = typeof error === "string" ? parsed(error) : {};
+  return mark === MARK ? (failure as ChatGptFailure) : undefined;
 }
+
+/** The error text of a request that ChatGPT refused with `failure`, after Claude with `claude`. */
+export const bothRefused = (claude: string | undefined, failure: ChatGptFailure) =>
+  errorText({ ...failure, ...(claude && { claude }) });
+
+const refused = ({ reason, isShort, until }: Refusal, hasBegun = false) =>
+  new Error(
+    errorText({
+      message: reason,
+      ...(until && { until }),
+      // Nobody asked again yet if the answer had begun.
+      isFinal: !(hasBegun && isShort && !until),
+    }),
+  );
 
 /** What the log has of a value that is not of the kind expected there: only that it was there. */
 const OTHER = "other";
@@ -250,7 +264,7 @@ export function chatGptFetch(
           const refusal = refusalOf(response, late);
           if (!refusal) return;
           tell(late, refusal, { refusedIn: "answer" });
-          return refused(refusal, BEGUN);
+          return refused(refusal, true);
         });
         if ("answer" in begun) return begun.answer;
         ({ error } = begun);
