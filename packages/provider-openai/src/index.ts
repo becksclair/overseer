@@ -5523,8 +5523,11 @@ export class OpenAiLiveGateway {
     const waiting = byResult(readable.map(({ answer }) => answer))
       .toReversed()
       .toSorted(([one], [other]) => (one!.judgedIn ?? 0) - (other!.judgedIn ?? 0));
-    for (const parts of waiting)
-      if (chosen.size + parts.length <= MAX_JUDGED) for (const part of parts) chosen.add(part);
+    // A card is judged by itself, so it takes no result's place.
+    for (const parts of waiting) {
+      const besides = [...chosen].filter((one) => one.waitsForUser === parts[0]!.waitsForUser);
+      if (besides.length + parts.length <= MAX_JUDGED) for (const part of parts) chosen.add(part);
+    }
     const asked = readable
       .filter(({ answer }) => chosen.has(answer))
       .map((each) => Object.assign(each, { turns: each.answer.turns ?? 0 }));

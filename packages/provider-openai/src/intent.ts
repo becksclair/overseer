@@ -2859,8 +2859,11 @@ export type HeardResult = {
   changedSince?: string;
   /** It is no result, but asked of her, by the user or for them, and she has to answer it herself. */
   askedByUser?: true;
+  /** It says that something is not done yet, because it waits for their tap on a card. */
+  waitsForUser?: true;
 };
 
+type Judgement = Awaited<ReturnType<HeardJudge>>;
 export type HeardJudge = (
   input: {
     dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
@@ -2897,9 +2900,9 @@ export type HeardJudge = (
   /** By result, the turns that may have settled it. What is left of the unread ones has not. */
   doubtful?: ReadonlyArray<readonly number[]>;
   /** By result, whether the user would miss it if they never heard it. */
-  isMissed?: readonly boolean[];
+  isMissed?: ReadonlyArray<boolean | undefined>;
   /** By result, whether she gave a part of it in one of the unread turns. */
-  isInPart?: readonly boolean[];
+  isInPart?: ReadonlyArray<boolean | undefined>;
   /** By result, which of the requests it answers. In doubt it is left out. */
   answersRequest?: ReadonlyArray<number | undefined>;
   /** By result, which turn of the dialogue it proves wrong or outdated. In doubt it is left out. */
@@ -2908,9 +2911,10 @@ export type HeardJudge = (
   mayCorrect?: ReadonlyArray<readonly number[] | undefined>;
   /** By result, what the judge gave for each question, for the log. */
   readings?: ReadonlyArray<
-    Partial<
-      Record<"closed" | "inPart" | "promised" | "missed" | "done" | "corrects" | "cutOff", number>
-    >
+    | Partial<
+        Record<"closed" | "inPart" | "promised" | "missed" | "done" | "corrects" | "cutOff", number>
+      >
+    | undefined
   >;
   /** In a silence, whether the user would not mind if she did. */
   mayBegin: boolean;
@@ -2943,6 +2947,13 @@ const SETTLED = [
 ].join("\n");
 const SETTLED_BY_CHANGE =
   "- What `changedSince` says of it, if what the result says no longer holds and it says nothing else that the user still has to hear.";
+/** Of a card they have to know that it waits. What comes of it later is told by itself. */
+const SETTLED_BY_KNOWING = [
+  "One that `waitsForUser` marks is not done yet, because it waits for the user to approve it on a card. What they have to know is only that it still waits for them, and not what comes of it later. So what is said above of something that is still to come does not go for it. What settles it:",
+  "- A turn of the assistant in which she has said that it waits for them, that it needs their tap or their yes, or that it has not gone out yet.",
+  "- A turn of the user which shows that they know it already: they have yet to approve it or let it go, want to read or change it first, or will see to it later. Nobody has to tell them then, also if the assistant only takes note of it.",
+  "What does not settle it: the user says that they have approved, tapped or sent it, or takes it for done. They are mistaken then, because it still waits. They only ask her to write it, or ask whether it was done. The assistant only says that she will do it or has written it, or believes them that it is done.",
+].join("\n");
 /**
  * Asked beside the question for the turn. That one has many turns to choose from, and gives some of
  * them a good share also if she has told nothing. This one alone closes more with every turn that
@@ -2960,6 +2971,29 @@ const HEARD_CHOICES = [
       "Yes. Nothing of the above has settled it: she has not said it, or only a part of it, or only that she will",
   },
 ];
+/** The same of a card. Who believes that they tapped it knows of it and still has to hear this. */
+const KNOWN_CHOICES = [
+  {
+    value: "closed",
+    description:
+      "Yes. The assistant has said aloud that it waits for them, needs their tap or has not gone out yet, whatever they answered. Or they spoke of it themselves as something that they have yet to approve, read, change or see to",
+  },
+  {
+    value: "mistaken",
+    description:
+      "No. They take it for approved, sent or done, and after that the assistant has not said that it still waits",
+  },
+  {
+    value: "open",
+    description:
+      "No. Nobody has spoken of it, or they only asked for it or whether it was done, or the assistant only said that she will do it or has written it",
+  },
+];
+/**
+ * This question tells them further apart than the general one: what they did not know came to 0.26 at
+ * most, and what they knew to 0.59 at least, except where she had only hinted at it.
+ */
+const KNOWN_THRESHOLD = 0.5;
 const NONE_SETTLES = {
   value: "none",
   description: "None of these turns. The user still has to hear it from the assistant",
@@ -3020,6 +3054,25 @@ const ASKED_CHOICES = [
       "No. It asks for nothing: it is unfinished or breaks off, or it is only talk, a remark or a rhetorical question. Or they have let it go or no longer need an answer",
   },
 ];
+const stillOpenQuestion = (
+  number: number,
+  { askedByUser, waitsForUser }: Pick<HeardResult, "askedByUser" | "waitsForUser">,
+) => {
+  if (askedByUser)
+    return {
+      instructions: `Does the user still have to get an answer to number ${number} of the list?`,
+      choices: ANSWERED_CHOICES,
+    };
+  if (waitsForUser)
+    return {
+      instructions: `Has it come up on the call that what result ${number} is about still waits for the user?`,
+      choices: KNOWN_CHOICES,
+    };
+  return {
+    instructions: `Does the user still have to hear result ${number} from the assistant?`,
+    choices: HEARD_CHOICES,
+  };
+};
 const CORRECTED = "a result further down the list corrects this one";
 const OVERTAKEN =
   "`changedSince` shows that what it says no longer holds, and it says nothing else that the user still has to hear";
@@ -3170,10 +3223,72 @@ const shareOf = (those: readonly { share: number }[]) =>
   those.reduce((sum, { share }) => sum + share, 0);
 
 /**
+ * How long the verdicts on results wait for that on a card, which came 26 ms after them in the middle
+ * and more than this in one of 28. Without one it stays open.
+ */
+const CARD_GRACE_MS = 300;
+
+/**
  * A judge backed by the Decisions API. After any failure nothing is known of any result. `today`
  * names the day where the user is: she says "tomorrow" where a question has the date.
+ *
+ * What waits for the user on a card is asked about in a request of its own, at the same time. Next to
+ * results it moved the verdicts on these, and one that is wrongly told is lost.
  */
 export function createHeardJudge({
+  graceMs = CARD_GRACE_MS,
+  ...options
+}: DecisionsOptions & { today: () => string; graceMs?: number }): HeardJudge {
+  const judge = heardJudgeOf(options);
+  return async (input, owner) => {
+    const places = [...input.results.keys()];
+    const isCard = (place: number) => input.results[place]!.waitsForUser === true;
+    const cards = places.filter(isCard);
+    const others = places.filter((place) => !isCard(place));
+    if (!cards.length || !others.length) return judge(input, owner);
+    const askOf = (those: readonly number[]) => {
+      const ofThose = <T>(each: readonly T[]) => those.map((place) => each[place]!);
+      const { results, unread, requests, compare } = input;
+      return judge(
+        {
+          ...input,
+          results: ofThose(results),
+          ...(unread && { unread: ofThose(unread) }),
+          ...(requests && { requests: ofThose(requests) }),
+          ...(compare && { compare: ofThose(compare) }),
+        },
+        owner,
+      );
+    };
+    const [asked, askedOfCards] = [askOf(others), askOf(cards)];
+    const ofOthers = await asked;
+    const late = Promise.withResolvers<undefined>();
+    const grace = setTimeout(() => late.resolve(undefined), graceMs);
+    const ofCards = await Promise.race([askedOfCards, late.promise]);
+    clearTimeout(grace);
+    const inPlace = <T>(of: (judged: Judgement) => readonly T[] | undefined) =>
+      places.map((place) =>
+        isCard(place)
+          ? ofCards && of(ofCards)?.[cards.indexOf(place)]
+          : of(ofOthers)?.[others.indexOf(place)],
+      );
+    return {
+      // What they are about to do is the same in both. Either may have failed.
+      ...(ofOthers.verdicts.length ? ofOthers : (ofCards ?? ofOthers)),
+      verdicts: inPlace(({ verdicts }) => verdicts),
+      settledIn: inPlace(({ settledIn }) => settledIn),
+      doubtful: inPlace(({ doubtful }) => doubtful).map((turns) => turns ?? []),
+      isMissed: inPlace(({ isMissed }) => isMissed),
+      isInPart: inPlace(({ isInPart }) => isInPart),
+      answersRequest: inPlace(({ answersRequest }) => answersRequest),
+      corrects: inPlace(({ corrects }) => corrects),
+      mayCorrect: inPlace(({ mayCorrect }) => mayCorrect),
+      readings: inPlace(({ readings }) => readings),
+    };
+  };
+}
+
+function heardJudgeOf({
   today,
   ...options
 }: DecisionsOptions & { today: () => string }): HeardJudge {
@@ -3201,7 +3316,7 @@ export function createHeardJudge({
     const herLast = dialogue.findLastIndex(({ role }) => role === "assistant");
     const requests = results.map((_, index) => input.requests?.[index] ?? []);
     const questions = [
-      ...results.flatMap(({ changedSince, askedByUser }, index) => [
+      ...results.flatMap(({ changedSince, askedByUser, waitsForUser }, index) => [
         ...(unread[index]!.length || changedSince
           ? [
               {
@@ -3229,10 +3344,7 @@ export function createHeardJudge({
               },
               {
                 name: `heard_${index + 1}`,
-                instructions: askedByUser
-                  ? `Does the user still have to get an answer to number ${index + 1} of the list?`
-                  : `Does the user still have to hear result ${index + 1} from the assistant?`,
-                choices: askedByUser ? ANSWERED_CHOICES : HEARD_CHOICES,
+                ...stillOpenQuestion(index + 1, { askedByUser, waitsForUser }),
               },
             ]
           : []),
@@ -3309,6 +3421,9 @@ export function createHeardJudge({
           ...(results.some(({ changedSince }) => changedSince)
             ? [{ role: "developer" as const, text: SETTLED_BY_CHANGE }]
             : []),
+          ...(results.some(({ waitsForUser }) => waitsForUser)
+            ? [{ role: "developer" as const, text: SETTLED_BY_KNOWING }]
+            : []),
           ...(results.some(({ askedByUser }) => askedByUser)
             ? [{ role: "developer" as const, text: SETTLED_ASKED }]
             : []),
@@ -3373,7 +3488,8 @@ export function createHeardJudge({
         const heard = named.filter(isHeard);
         const isTold =
           (heard.length > 0 || replaced > UNTOLD_THRESHOLD) &&
-          closed - shareOf(inTurns.filter((one) => !isHeard(one))) >= CLOSED_THRESHOLD;
+          closed - shareOf(inTurns.filter((one) => !isHeard(one))) >=
+            (result.waitsForUser ? KNOWN_THRESHOLD : CLOSED_THRESHOLD);
         // Thanks and a goodbye sound as if they needed no word of anything more. So unless it is
         // settled, these words say nothing of a result that they may not even know of.
         const isGoodbye = ({ turn }: { turn: number }) =>

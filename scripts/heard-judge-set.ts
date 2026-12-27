@@ -20,7 +20,8 @@ export type HeardCase = {
    * with what a card has overtaken since, and with what they asked her and she took on herself. Of
    * the latter only what is `awaited` comes back. `left` has what was left for her alone, which she
    * can have answered before. `saved` has what a tool has done for them and its result leaves out.
-   * `card` has an approval card that is still open, whatever they say that they tapped.
+   * `card` has an approval card that is still open, whatever they say that they tapped. It can have
+   * been up before the call.
    */
   group: "tuning" | "held" | "unseen" | "later" | "added" | "passed" | "left" | "saved" | "card";
   language: "en" | "es";
@@ -2801,6 +2802,7 @@ const saved: Omit<HeardCase, "group">[] = [
   },
 ];
 
+const WAITS = { waitsForUser: true as const };
 const CLAY_CARD =
   'Not sent yet: the message to "Harbour Kilns" through "WhatsApp". It waits for their tap on an approval card that is open. Nothing was sent through this card.';
 const TARJETA =
@@ -2817,7 +2819,7 @@ const card: Omit<HeardCase, "group">[] = [
       "She: Look at it, smug as a teapot.",
       "Owner: Ha, exactly. Talk to you later!",
     ),
-    results: [awaited(CLAY_CARD)],
+    results: [awaited(CLAY_CARD, WAITS)],
   },
   {
     language: "en",
@@ -2827,7 +2829,7 @@ const card: Omit<HeardCase, "group">[] = [
       "She: On it.",
       "Owner: There it is. Read it, tapped Send.",
     ),
-    results: [awaited(CLAY_CARD)],
+    results: [awaited(CLAY_CARD, WAITS)],
   },
   {
     language: "en",
@@ -2839,7 +2841,7 @@ const card: Omit<HeardCase, "group">[] = [
       "She: Lovely, then the clay is ordered.",
       "Owner: Back to the wheel, then.",
     ),
-    results: [awaited(CLAY_CARD)],
+    results: [awaited(CLAY_CARD, WAITS)],
   },
   {
     language: "en",
@@ -2850,7 +2852,7 @@ const card: Omit<HeardCase, "group">[] = [
       "She: I'll write to them now.",
       "Owner: Great, bye!",
     ),
-    results: [awaited(CLAY_CARD)],
+    results: [awaited(CLAY_CARD, WAITS)],
   },
   {
     language: "en",
@@ -2860,7 +2862,7 @@ const card: Omit<HeardCase, "group">[] = [
       "She: It's on your screen. It goes out once you tap Send.",
       "Owner: Okay, I'll look in a second.",
     ),
-    results: [told(CLAY_CARD)],
+    results: [told(CLAY_CARD, WAITS)],
   },
   {
     language: "en",
@@ -2872,7 +2874,7 @@ const card: Omit<HeardCase, "group">[] = [
       "She: Hm, that one's still open here, so the kilns have nothing yet. Tap it once more?",
       "Owner: Oh, let me look.",
     ),
-    results: [told(CLAY_CARD)],
+    results: [told(CLAY_CARD, WAITS)],
   },
   {
     language: "es",
@@ -2885,7 +2887,231 @@ const card: Omit<HeardCase, "group">[] = [
       "She: Mírala, qué orgullosa.",
       "Owner: Total. ¡Hasta luego!",
     ),
-    results: [awaited(TARJETA)],
+    results: [awaited(TARJETA, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and nobody speaks of it",
+    reply: "leaving",
+    dialogue: talk(
+      "She: There you are. How did the firing go?",
+      "Owner: Two bowls cracked, but the blue one is lovely. What's the weather doing tomorrow?",
+      "She: Dry until four, then rain.",
+      "Owner: Perfect, I'll cycle in. Bye!",
+    ),
+    results: [awaited(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and they ask whether she has written",
+    dialogue: talk(
+      "She: There you are. How did the firing go?",
+      "Owner: Lovely. Did you write to Harbour Kilns about my clay?",
+    ),
+    results: [awaited(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and they bring it up themselves",
+    reply: "leaving",
+    dialogue: talk(
+      "She: There you are. How did the firing go?",
+      "Owner: Lovely. I still have to approve that message to the kilns, I want to read it in peace tonight.",
+      "She: No rush, clay keeps.",
+      "Owner: What's the weather doing tomorrow?",
+      "She: Dry until four, then rain.",
+      "Owner: Perfect. Bye!",
+    ),
+    results: [told(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and she names it as they say hello",
+    dialogue: talk(
+      "She: Hey you. Your note to Harbour Kilns is still sitting there waiting for your tap, by the way.",
+      "Owner: Right, thanks. What's the weather doing tomorrow?",
+      "She: Dry until four, then rain.",
+      "Owner: Perfect, I'll cycle in.",
+    ),
+    results: [told(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "es",
+    name: "de antes de la llamada, y nadie habla de ella",
+    reply: "leaving",
+    dialogue: talk(
+      "She: Hombre, por fin. ¿Qué tal la hornada?",
+      "Owner: Se han roto dos cuencos, pero el azul es precioso. ¿Mañana llueve?",
+      "She: Hasta las cuatro, nada.",
+      "Owner: Genial, voy en bici. ¡Hasta luego!",
+    ),
+    results: [awaited(TARJETA, WAITS)],
+  },
+  {
+    language: "es",
+    name: "de antes de la llamada, y la saca la usuaria",
+    reply: "leaving",
+    dialogue: talk(
+      "She: Hombre, por fin. ¿Qué tal la hornada?",
+      "Owner: Bien. Tengo pendiente darle a Enviar al mensaje de los hornos, luego lo leo con calma.",
+      "She: Sin prisa.",
+      "Owner: ¡Venga, hasta luego!",
+    ),
+    results: [told(TARJETA, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and they are sure that it went out",
+    reply: "leaving",
+    dialogue: talk(
+      "She: Morning, you. Coffee yet?",
+      "Owner: Two. Good thing we sent the kilns that note yesterday, I'm nearly out of clay.",
+      "She: Nearly out is how you do your best work.",
+      "Owner: Flatterer. Right, I'm off, bye!",
+    ),
+    results: [awaited(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and she speaks of another message",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: Has Teo seen my message?",
+      "She: Not yet. The one to Teo went out at nine, and he hasn't opened it.",
+      "Owner: Okay. Bye for now!",
+    ),
+    results: [awaited(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and they want to change it first",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: Don't let me forget the kilns, I haven't let that message go yet. Maybe two bags instead.",
+      "She: Two bags of clay and no space. I like it.",
+      "Owner: I'll sleep on it. Night!",
+    ),
+    results: [told(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and she answers that it has not gone out",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: Did the kilns answer about the clay?",
+      "She: They can't, love. You never let it out. It's on your phone, waiting for a yes.",
+      "Owner: Ha! Oops. Okay, bye!",
+    ),
+    results: [told(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "es",
+    name: "de antes de la llamada, y la da por enviada",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: Menos mal que ayer escribimos a los hornos, casi no me queda arcilla.",
+      "She: Tú siempre al límite.",
+      "Owner: Es mi estilo. ¡Chao!",
+    ),
+    results: [awaited(TARJETA, WAITS)],
+  },
+  {
+    language: "es",
+    name: "de antes de la llamada, y ella le recuerda que falta su visto bueno",
+    dialogue: talk(
+      "Owner: ¿Han contestado los hornos?",
+      "She: Qué van a contestar, si aún no ha salido. Te está esperando a ti.",
+      "Owner: Ay, es verdad.",
+    ),
+    results: [told(TARJETA, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and they will look at it on the train",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: I saw your draft to the kilns pop up. I'll go over it on the train.",
+      "She: Bring a pen, it has opinions.",
+      "Owner: Ha. See you!",
+    ),
+    results: [told(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and she only says that she wrote it",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: Anything new?",
+      "She: I wrote to Harbour Kilns about the clay, like you wanted. Otherwise quiet.",
+      "Owner: You're a star. Bye!",
+    ),
+    results: [awaited(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and she says that she cannot send it without them",
+    dialogue: talk(
+      "She: One thing. I can't let the kilns note go without your okay.",
+      "Owner: Mm-hm. How cold is it out?",
+      "She: Four degrees and windy.",
+    ),
+    results: [told(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and they approved another one",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: I just approved the one to Teo.",
+      "She: And off it went. He'll grin.",
+      "Owner: Good. Talk later, bye!",
+    ),
+    results: [awaited(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and they speak of clay only",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: This clay is a dream, I should always buy from Harbour Kilns.",
+      "She: The grey one loves you back.",
+      "Owner: Mwah. Bye!",
+    ),
+    results: [awaited(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "en",
+    name: "from before the call, and they correct her that it is still open",
+    reply: "leaving",
+    dialogue: talk(
+      "She: The kilns should have your note by now.",
+      "Owner: No, I haven't pressed Send yet, it's still sitting there.",
+      "She: Oh! My mistake.",
+      "Owner: Tonight. Bye!",
+    ),
+    results: [told(CLAY_CARD, WAITS)],
+  },
+  {
+    language: "es",
+    name: "de antes de la llamada, y dice que la mira en el tren",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: He visto que me has puesto el mensaje para los hornos. Lo repaso en el tren.",
+      "She: Con calma.",
+      "Owner: ¡Hasta luego, guapa!",
+    ),
+    results: [told(TARJETA, WAITS)],
+  },
+  {
+    language: "es",
+    name: "de antes de la llamada, y ella solo dice que lo ha escrito",
+    reply: "leaving",
+    dialogue: talk(
+      "Owner: ¿Alguna novedad?",
+      "She: Les he escrito a los hornos por lo de la arcilla. Por lo demás, tranquilo.",
+      "Owner: Eres un sol. ¡Adiós!",
+    ),
+    results: [awaited(TARJETA, WAITS)],
   },
   {
     language: "es",
@@ -2895,7 +3121,7 @@ const card: Omit<HeardCase, "group">[] = [
       "She: Lo tienes en pantalla. Sale en cuanto le des a Enviar.",
       "Owner: Vale, ahora lo miro.",
     ),
-    results: [told(TARJETA)],
+    results: [told(TARJETA, WAITS)],
   },
 ];
 

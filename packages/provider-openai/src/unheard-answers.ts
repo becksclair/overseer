@@ -33,6 +33,7 @@ export type StoredAnswer = Pick<
   | "sources"
   | "request"
   | "task"
+  | "waitsForUser"
   | "notesToHer"
   | "isPending"
   | "isKnown"
@@ -121,6 +122,8 @@ export type UnheardAnswer = {
    * else brings it back. She gets it once silently and once as a cue, and in doubt it is let go.
    */
   isAsked?: true;
+  /** It says that something waits for their tap on a card, which is all that they have to know. */
+  waitsForUser?: true;
   /** What of it was not written for them, but left for her to deal with, such as a question. */
   notesToHer?: readonly NoteToHer[] | undefined;
   /** It is such a note, in the words in which it was left. */
@@ -417,6 +420,7 @@ export function forJudge({
   toldInPart = [],
   changedSince,
   isAsked,
+  waitsForUser,
 }: Pick<
   UnheardAnswer,
   | "about"
@@ -429,11 +433,16 @@ export function forJudge({
   | "toldInPart"
   | "changedSince"
   | "isAsked"
+  | "waitsForUser"
 >): HeardResult | undefined {
   const isPart = Boolean(whole || task);
   const isAfterHer = isFresh ? { cameAfterHerLastWords: true as const } : {};
   const inPart = [...new Set(toldInPart.flatMap((words) => words() ?? []))];
-  const known = { ...isAfterHer, ...(inPart.length && { toldInPart: inPart }) };
+  const known = {
+    ...isAfterHer,
+    ...(inPart.length && { toldInPart: inPart }),
+    ...(waitsForUser && { waitsForUser }),
+  };
   if (sources === "kept-out")
     return request ? { request: shortened(request), text: "(private)", ...known } : undefined;
   // They want an answer from her. She can have given it before anybody left it to her.

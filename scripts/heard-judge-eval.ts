@@ -29,11 +29,14 @@
  *           told       9–11    3–5      0–1                0          0
  *   saved   done       4       0        0                  0          0
  *           told       0       2        1                  0          0
- *   card    awaited    4       1        0                  0          0
- *           told       0       1        2                  0          0
+ *   card    awaited    15      0        0                  0          0
+ *           told       12      0        1                  0          0
  *
- * With a card that still waits, she reads that it may be news to them although she has told them. It
- * is still open then, so to hear of it twice costs little.
+ * The question about a card is one of its own (`waitsForUser`). With the general one, a card that she
+ * or they had already spoken of was open in all of these moments, and she was given it once more as
+ * they left. The last eight moments were written after its wording was final, and seven are right.
+ * The other one only hints that the card waits for them. These numbers are of 27 December 2026.
+ * A card is asked about in a request of its own, so it changes nothing for any other result.
  *
  * The date matters only for what they asked her or left to her, which is 31 of the 216 moments. 22 of
  * these fit every date, and 13 of them came out differently on some date, 4 of those only in how clear
