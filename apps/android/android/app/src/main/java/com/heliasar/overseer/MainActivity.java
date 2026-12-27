@@ -35,8 +35,6 @@ public class MainActivity extends BridgeActivity {
     private boolean creatingFromSavedState;
     private boolean deferredBackground;
     private final AssistantLaunchState assistantLaunch = new AssistantLaunchState();
-    private String assistantTicket;
-    private long acceptedScreenLaunchId;
     private volatile Intent pendingPhoneInboxAction;
     private final ActivityResultLauncher<Intent> screenAccess = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), result -> AssistantScreenPlugin.changed());
@@ -114,14 +112,10 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onNewIntent(Intent intent) {
         String action = intent == null ? null : intent.getAction();
-        boolean handoff = OverseerVoiceInteractionSession.HANDOFF.equals(action);
         boolean phoneInboxAction = PhoneInboxNotifications.ACTION_PHONE_INBOX.equals(action);
         boolean fromHistory = intent != null
             && (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
         long now = SystemClock.elapsedRealtime();
-        if (assistantTicket != null) AssistantScreenPlugin.clearCapture(assistantTicket);
-        assistantTicket = null;
-        acceptedScreenLaunchId = 0;
         if (phoneInboxAction) {
             // Never let the bridge, assistant launch state, or history retain an inbox token.
             Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
@@ -133,13 +127,6 @@ public class MainActivity extends BridgeActivity {
                 SecureCredentialPlugin.phoneInboxActionPending();
             }
             return;
-        }
-        if (handoff && !fromHistory && !creatingFromSavedState) {
-            String candidate = intent.getStringExtra(OverseerVoiceInteractionSession.TICKET);
-            if (AssistantScreenPlugin.state.claimLaunch(candidate, now)) {
-                assistantTicket = candidate;
-                action = AssistantLaunchState.ACTION_ASSIST;
-            }
         }
         if (Intent.ACTION_DIAL.equals(action) && !fromHistory && !creatingFromSavedState) {
             // Preserve the tel: dial target when holding ROLE_DIALER by routing to the native
@@ -169,8 +156,8 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         assistantLaunch.recordIntent(action, fromHistory, creatingFromSavedState, now);
-        if (handoff || AssistantLaunchState.isAssistantAction(action)) {
-            // Neither the bridge nor getIntent() should retain an assistant ticket or app extras.
+        if (AssistantLaunchState.isAssistantAction(action)) {
+            // Keep assistant intent extras out of the bridge and getIntent().
             Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
             super.onNewIntent(launcher);
             setIntent(launcher);
@@ -204,21 +191,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     AssistantLaunchState.Outcome consumeAssistantLaunch(Long expectedId) {
-        long now = SystemClock.elapsedRealtime();
-        var outcome = assistantLaunch.consume(expectedId, () -> assistantPreconditions(true), now);
-        if (outcome.invoked() && assistantTicket != null) {
-            if (outcome.autoStart() && AssistantScreenPlugin.state.accept(assistantTicket, now)) {
-                acceptedScreenLaunchId = outcome.id();
-                AssistantScreenPlugin.changed();
-            } else {
-                AssistantScreenPlugin.clearCapture(assistantTicket);
-            }
-        }
-        return outcome;
-    }
-
-    String screenCaptureForLaunch(long outcomeId) {
-        return outcomeId > 0 && outcomeId == acceptedScreenLaunchId ? assistantTicket : null;
+        return assistantLaunch.consume(expectedId, () -> assistantPreconditions(true), SystemClock.elapsedRealtime());
     }
 
     JSObject consumePhoneInboxAction() {
@@ -350,9 +323,6 @@ public class MainActivity extends BridgeActivity {
         if (!BuildConfig.DEBUG) ReleaseUpdates.pause(this);
         phoneActions.resumed = false;
         assistantLaunch.clear();
-        if (assistantTicket != null && (acceptedScreenLaunchId == 0 || !isUnlockedAndInteractive())) {
-            AssistantScreenPlugin.clearCapture(assistantTicket);
-        }
         // Transient pauses (permission dialogs, warm assistant re-delivery) stay visible and never reach onStop.
         // Drop foreground immediately only when the screen turns off or locks; real backgrounding reaches onStop.
         if (isUnlockedAndInteractive()) {
@@ -381,7 +351,6 @@ public class MainActivity extends BridgeActivity {
     public void onDestroy() {
         LiveCameraPlugin.stopFromSystem("destroyed");
         pendingPhoneInboxAction = null;
-        if (assistantTicket != null) AssistantScreenPlugin.clearCapture(assistantTicket);
         cancelSystemSplashExit();
         if (launchFadeCover != null) {
             launchFadeCover.animate().cancel();

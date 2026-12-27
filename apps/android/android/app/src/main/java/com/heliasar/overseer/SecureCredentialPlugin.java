@@ -828,18 +828,12 @@ public class SecureCredentialPlugin extends Plugin {
                     scheduleResume(true);
                 }
             }
-            JSObject result = new JSObject().put("invoked", outcome.invoked()).put("launch", outcome.autoStart());
             if (outcome.invoked()) {
-                String captureId = outcome.autoStart() && getActivity() instanceof MainActivity activity
-                    ? activity.screenCaptureForLaunch(outcome.id()) : null;
                 synchronized (this) {
                     withdrawScreen();
-                    if (resume != null && resume.voiceCallId != null && "openai".equals(resume.provider))
-                        screenCaptureId = captureId;
                 }
-                if (captureId != null) result.put("captureId", captureId);
             }
-            call.resolve(result);
+            call.resolve(new JSObject().put("invoked", outcome.invoked()).put("launch", outcome.autoStart()));
         });
     }
 
