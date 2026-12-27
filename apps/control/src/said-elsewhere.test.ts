@@ -26,6 +26,7 @@ import {
   joinLate,
   listApprovals,
   MESSAGE_BYTES,
+  openSaid,
   readSaidElsewhere,
   readTypedElsewhere,
   SAID_BYTES,
@@ -252,6 +253,123 @@ describe("a rule that the owner removed in Settings", () => {
     expect(mac.lines()).toEqual(["[Settings, Fri, 20 Nov 2026]", `15:01 ${REMOVED}`]);
     expect(mac.lines()).toEqual([]);
     expect(reads()).toEqual([]);
+  });
+
+  test("comes with the old words, also if the thread first worked for a call", () => {
+    exchange(PHONE, "Always sign with the boathouse.", "Saved.");
+    minutes(1);
+    removeOne();
+    minutes(1);
+    const mac = threadOf(MAC);
+    // What a call hands over is not told of the other sessions.
+    exchange(MAC, "How is the weather?", "Dry.");
+    const call = readSaidElsewhere(
+      ledger.database,
+      { sessionId: MAC, threadId: `${MAC}/1`, onlyOtherLane: true },
+      [],
+    );
+    if (call?.told !== undefined) mac.marks.push(call.told);
+    const lines = mac.lines();
+    expect(lines.join()).toContain("Always sign with the boathouse.");
+    expect(lines).toContain(`15:01 ${REMOVED}`);
+  });
+
+  test("is told again if the prompt with it never arrived", () => {
+    exchange(MAC, "Always sign with the boathouse.", "Saved.");
+    const mac = threadOf(MAC);
+    minutes(1);
+    removeOne();
+    expect(mac.read()!.text).toContain(REMOVED);
+    expect(mac.lines()).toContain(`15:01 ${REMOVED}`);
+  });
+
+  test("is no news for words that a Reset cleared", () => {
+    exchange(MAC, "Always sign with the boathouse.", "Saved.");
+    minutes(1);
+    removeOne();
+    minutes(1);
+    reset(ledger, MAC);
+    minutes(1);
+    exchange(MAC, "How is the weather?", "Dry.");
+    expect(threadOf(MAC).lines()).toEqual([]);
+  });
+
+  test("is told whatever a session is called", () => {
+    startSession(ledger, "settings");
+    exchange("settings", "Always sign with the boathouse.", "Saved.");
+    const mac = threadOf(MAC);
+    expect(mac.lines().join()).toContain("Always sign with the boathouse.");
+    exchange(MAC, "Fine.", "Good.");
+    minutes(1);
+    removeOne();
+    minutes(1);
+    exchange("settings", "Write to the roaster.", "Sent.");
+    const lines = mac.lines();
+    expect(lines).toContain(`15:01 ${REMOVED}`);
+    expect(lines.join()).toContain("Write to the roaster.");
+    expect(mac.lines()).toEqual([]);
+  });
+
+  test("is one line for several with nothing said in between", () => {
+    const mac = threadOf(MAC);
+    exchange(PHONE, "Always sign with the boathouse.", "Saved.");
+    minutes(1);
+    removeOne();
+    minutes(1);
+    removeOne();
+    expect(mac.lines().slice(-2)).toEqual([
+      "[Settings, Fri, 20 Nov 2026]",
+      "15:02 The owner removed 2 standing rules here. Those that still hold are in the current list.",
+    ]);
+  });
+
+  test("stands beside a summary and among the words that its handle opens", () => {
+    const mac = threadOf(MAC);
+    exchange(MAC, "Always sign with the boathouse.", "Saved.");
+    exchange(PHONE, "And with the pier.", "Saved.");
+    minutes(1);
+    removeOne();
+    mac.ask();
+    const beside = describeSaid(mac.marks, "Europe/Madrid")!;
+    expect(beside).toContain(
+      "The owner removed a standing rule in Settings, last on Fri, 20 Nov 2026, 15:01 (Europe/Madrid).",
+    );
+    const [handle] = beside.match(/said_\w+/u)!;
+    const opened = openSaid(
+      ledger.database,
+      { sessionId: MAC, threadId: `${MAC}/1`, timeZone: "Europe/Madrid" },
+      handle,
+      (excerpt) => ({
+        excerpt,
+        truncated: false,
+        range: { from: 0, to: excerpt.length, total: excerpt.length },
+      }),
+    )!;
+    expect(opened.excerpt).toContain("And with the pier.");
+    expect(opened.excerpt).toContain(REMOVED);
+  });
+
+  test.each([
+    ["en", "Bex removed a standing rule here. Whoever does the work has those that still hold."],
+    [
+      "es-ES",
+      "Bex quitó aquí una instrucción permanente. Quien hace el trabajo tiene las que siguen vigentes.",
+    ],
+  ] as const)("is told to a call in %s with what was typed before it", (locale, line) => {
+    const start = (sessionId: string) =>
+      readTypedElsewhere(ledger.database, {
+        sessionId,
+        locale,
+        allowOutside: true,
+        timeZone: "Europe/Madrid",
+      })?.text;
+    exchange(PHONE, "Always sign with the boathouse.", "Saved.");
+    expect(start(MAC)).not.toContain(line);
+    minutes(1);
+    removeOne();
+    expect(start(MAC)).toContain(`15:01 ${line}`);
+    // A call on the phone itself starts with these words, and nothing was typed elsewhere.
+    expect(start(PHONE)).toContain(`15:01 ${line}`);
   });
 
   test("is no news to a thread that begins after it and is told of nothing older", () => {
