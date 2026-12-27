@@ -478,28 +478,34 @@ export function mayBringCard(
     );
   });
   if (isUndecided) return true;
-  const asks = trace.filter(
-    ({ type, at }) => type === "session.input_transcript.delta" && at >= told,
-  );
+  const words = trace.filter(({ type }) => type === "session.input_transcript.delta");
+  // They can take two turns in a row, and the first is decided on while they still speak.
+  const turnOf = (word: (typeof words)[number]) =>
+    log.findLast(
+      ({ type, session, role, startMs = Infinity }) =>
+        type === "turn.start" &&
+        session === sessionId &&
+        role === "user" &&
+        startMs <= (word.startMs ?? -Infinity) + SLACK_MS,
+    );
+  const routed = (startMs: number | undefined) =>
+    log.filter(
+      (entry) =>
+        entry.type === "turn.routed" && entry.session === sessionId && entry.startMs === startMs,
+    );
+  /** What they were already saying as they were given the motive is not it, unless it began work. */
+  const saidRegardless = (word: (typeof words)[number]) => {
+    const turn = turnOf(word)?.startMs;
+    if (turn === undefined || routed(turn).some(({ acted }) => acted)) return false;
+    const first = words.find(({ startMs = -Infinity }) => startMs + SLACK_MS >= turn);
+    return first !== undefined && first.at < told;
+  };
+  const asks = words.filter((word) => word.at >= told && !saidRegardless(word));
   const last = asks.findLast(({ at }) => at <= since) ?? asks[0];
   // They have not asked yet.
   if (!last) return true;
-  // They can take two turns in a row, and the first is decided on while they still speak.
-  const turn = log.findLast(
-    ({ type, session, role, startMs = Infinity }) =>
-      type === "turn.start" &&
-      session === sessionId &&
-      role === "user" &&
-      startMs <= (last.startMs ?? -Infinity) + SLACK_MS,
-  );
   // The word can be heard before the log has its turn. What was decided before it was another.
-  const isDecided = log.some(
-    ({ type, session, startMs, at }) =>
-      type === "turn.routed" &&
-      session === sessionId &&
-      startMs === turn?.startMs &&
-      Date.parse(at) >= last.at,
-  );
+  const isDecided = routed(turnOf(last)?.startMs).some(({ at }) => Date.parse(at) >= last.at);
   // It sleeps only once it has heard them out and holds no handoff any more.
   const slept = trace.some(({ type, at }) => type === "session.paused" && at > last.at);
   return !isDecided && !slept;

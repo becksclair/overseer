@@ -506,6 +506,19 @@ test("a card can come while the second of two turns in a row is still to be deci
   expect(cardMayCome(asked, [turns[0]!, routed(12_000)])).toBe(true);
 });
 
+test("what they were already saying as they were given the motive is not what they ask", () => {
+  // It goes on past the motive and was answered, and only then do they ask.
+  const before = heard([9_950, "input"], [14_000, "input"], [16_000, "output"]);
+  expect(cardMayCome(before, [routed(9_950)])).toBe(true);
+  const asked = [...before, ...heard([22_000, "input"])];
+  expect(cardMayCome(asked, [routed(9_950)])).toBe(true);
+  expect(cardMayCome(asked, [routed(9_950), routed(22_000)])).toBe(false);
+
+  // They took the motive up as they spoke, and it began work that has ended.
+  const begun = entry(17_000, "turn.routed", { session: "this-call", startMs: 9_950, acted: true });
+  expect(cardMayCome(before, [begun])).toBe(false);
+});
+
 const handoff = (at: number) => [
   { at: START + at, event: { type: "session.delegation.created", delegation: { id: "own" } } },
 ];
