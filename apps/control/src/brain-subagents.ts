@@ -1076,35 +1076,32 @@ export class BrainSubagentCoordinator {
    * owner is told of each, by its own outcome: one that was stopped or broke off leaves open what
    * became of the purchase, whatever an earlier one had found. Any other worker is told of by the
    * last result it filed. Left out is what a later turn took the place of: a finding that was filed
-   * again, and an end without an answer that the look went on after.
+   * again for the same job, and an end without an answer that the look went on after.
    */
   #endsOfLook(
-    { agentId, plugins, voiceSessionId, summary, updatedAt }: BrainSubagentRecord,
+    { agentId, plugins, voiceSessionId, updatedAt }: BrainSubagentRecord,
     taskId: string,
     result: WorkerResult | undefined,
   ): JobWorkers["finished"] {
     const turns = this.results.turns(agentId);
-    const lastFiled = turns.findLast(({ outcome }) => filed(outcome));
-    const lastAnswer = turns.findLast(({ outcome }) => filed(outcome) || outcome === "unfiled");
     const last = turns.findLast(({ outcome }) => outcome);
-    const sources = joinSources([
-      result?.sources ?? [],
-      helperWorkSources(this.#options.store.database, voiceSessionId, agentId),
+    const lastFiled = turns.findLast(({ outcome }) => filed(outcome));
+    const ofJob = turns.filter((turn) => turn.taskId === taskId);
+    const findings = new Set([
+      ofJob.findLast(({ outcome }) => filed(outcome)),
+      ofJob.findLast(({ outcome }) => filed(outcome) || outcome === "unfiled"),
     ]);
-    return turns.flatMap((turn) => {
-      const { outcome, error, at = updatedAt } = turn;
-      const isFinding = turn === lastFiled || turn === lastAnswer;
+    const work = helperWorkSources(this.#options.store.database, voiceSessionId, agentId);
+    return ofJob.flatMap((turn) => {
+      const { outcome, said, text = LOOK_STOPPED, at = updatedAt } = turn;
+      const isFinding = findings.has(turn);
       const isEnd = !isFinding && turn === turns.at(-1) && outcome;
-      if (turn.taskId !== taskId || !(isFinding || isEnd)) return [];
+      if (!(isFinding || isEnd)) return [];
       // How it ended is Overseer's own sentence, so it is told although the plugin is closed.
       if (!this.#mayTellOf(agentId, isFinding ? plugins : [])) return [];
-      const isFiled = turn === lastFiled;
-      const text = isFiled
-        ? [result?.decision, result?.uncertain].filter(Boolean).join("\n")
-        : ((isFinding ? summary : (error ?? LOOK_STOPPED)) ?? "");
       // What the job is given of a worker is its last filed result, or else how its last turn ended.
       const report = turn === (lastFiled ?? last) && result ? workerResultItem(result) : undefined;
-      if (report && isFinding && !isFiled) report.text += `\n${text}`;
+      if (report && outcome === "unfiled") report.text += `\n${text}`;
       return {
         at,
         failed: outcome === "failed",
@@ -1113,10 +1110,10 @@ export class BrainSubagentCoordinator {
           turn === last
             ? result && this.results.toldAt(result)
             : this.results.toldSince(agentId, at),
-        said: report ? this.results.saidOnCall(voiceSessionId, agentId) : "no",
+        said: said ?? "no",
         text,
         report,
-        sources,
+        sources: joinSources([turn.sources, work]),
       };
     });
   }
@@ -2238,6 +2235,7 @@ export class BrainSubagentCoordinator {
       look = allowed;
     }
     const authorizeCalls = look ?? authorizePluginCall;
+    let undoLook = look?.begin();
 
     // Reserve slot synchronously before any async work to bound parallel spawn_agent calls.
     this.#reservedSpawnsBySession.set(sessionId, reservedCount + 1);
@@ -2448,6 +2446,7 @@ export class BrainSubagentCoordinator {
         taskId,
         about: input.about,
       });
+      undoLook = undefined;
       const photoCopies = handed
         .filter(({ photo, noPhoto }) => photo ?? noPhoto)
         .map(({ name, photo, noPhoto }) =>
@@ -2509,6 +2508,7 @@ export class BrainSubagentCoordinator {
         reason: `Could not start subagent "${input.task_name}": ${safeErr}`,
       };
     } finally {
+      undoLook?.();
       releaseReservation();
     }
   }
@@ -3006,7 +3006,8 @@ export class BrainSubagentCoordinator {
     const ofLook = {
       failed: LOOK_BROKE_OFF,
       cancelled: goesOn ? undefined : LOOK_STOPPED,
-      unfiled: undefined,
+      // Its last words. The worker's own record only has those of its latest turn.
+      unfiled: record.summary,
     };
     const error = look ? ofLook[state] : state === "failed" ? lastError : undefined;
     const settled = this.results.settle(run, state, error ?? undefined);

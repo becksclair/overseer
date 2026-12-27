@@ -464,15 +464,15 @@ type Acted = {
     handed?: "waits" | "given";
     /**
      * It no longer holds. The owner declined a later question about a purchase, or answered one that
-     * says what has changed. Or whoever it was handed to has gone on to ask about another order. A
-     * look closes all from before it, and after that every answer closes those before.
+     * says what has changed. Or whoever it was handed to has gone on to ask about another order. Once
+     * a look has begun, every answer closes those before it.
      */
     isClosed?: true;
     /** Who knows what the owner was asked, and so can say that another question is not the same. */
     knownTo: Set<string | undefined>;
     /** How often who got the click was told to show in the fields what has changed. */
     compared: number;
-    /** A later look at it has begun, and with that every approval of the request was closed. */
+    /** A look has begun since, at this or another purchase of the request, so it no longer holds. */
     isLookedAfter?: true;
   };
   /** The purchase that it can have been the click of. Known only once a look has begun. */
@@ -1066,6 +1066,7 @@ export class PluginApprovals {
       state === "approved" &&
       purchase !== undefined &&
       !purchase.isClosed &&
+      !purchase.isLookedAfter &&
       !acted.some((call) => call.spends === purchase && call.state !== "not_run");
     const closeAll = () => {
       for (const { purchase } of callsSoFar()) if (purchase) purchase.isClosed = true;
@@ -1831,8 +1832,6 @@ export class PluginApprovals {
           return "Whoever was handed the click of that purchase has not taken it up yet, so there is nothing to look after.";
         // What a worker does is on record. What the operator does on the screen itself is not.
         if (purchase.purchase.worker && !mayHavePaid(callsSoFar(), purchase)) return NOT_USED;
-        purchase.purchase.isLookedAfter = true;
-        closeAll();
         const mayOpen = () => reopenable(callsSoFar());
         const look: PortableMcpCallAuthorization = (call) => {
           const { plugin, server, tool, decision, refuse } = call;
@@ -1857,7 +1856,16 @@ export class PluginApprovals {
           );
           return false;
         };
-        return Object.assign(look, { mayOpen, taskId: scope.taskId });
+        const begin = () => {
+          const open = callsSoFar().flatMap(({ purchase: one }) =>
+            one && !one.isLookedAfter ? one : [],
+          );
+          for (const one of open) one.isLookedAfter = true;
+          return () => {
+            for (const one of open) delete one.isLookedAfter;
+          };
+        };
+        return Object.assign(look, { mayOpen, begin, taskId: scope.taskId });
       },
       followUpLimit(call: ToolOfServer & { arguments: Record<string, unknown>; by?: string }) {
         const calls = madeEarlier(call);

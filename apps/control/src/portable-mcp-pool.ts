@@ -497,10 +497,7 @@ export type PortableMcpCallAuthorization = ((invocation: {
   handOver?:
     | ((purchase: { approvalId: string; from?: string; to?: string }) => string | (() => void))
     | undefined;
-  /**
-   * What a later look at an approved purchase may do, or why there is none. From then on the click of
-   * every purchase that was approved in this request counts as made.
-   */
+  /** What a later look at an approved purchase may do, or why there is none. */
   lookAfter?: ((approvalId: string) => string | PurchaseLook) | undefined;
 };
 
@@ -509,6 +506,12 @@ export type PurchaseLook = PortableMcpCallAuthorization & {
   /** The request, which has one look at a time. */
   taskId: string;
   mayOpen: () => readonly Reopening[];
+  /**
+   * From now on the click of every purchase that was approved in this request counts as made. It is
+   * called before anything of the look is prepared, so that no click comes in between. Gives back how
+   * to undo that if the look could not start.
+   */
+  begin: () => () => void;
 };
 
 export type PortableMcpCallOutcome = {

@@ -109,7 +109,8 @@ Code holds the limits, whatever access the plugin has:
   and whether its click was made or not. None can be handed over any more. From then on every other
   call of that request needs a new card, whichever worker makes it and although the owner asked for
   it. Reading goes on, and so does a tool that says of itself that it destroys nothing and reaches
-  nobody else. Overseer's own tools have their own rules.
+  nobody else. Overseer's own tools have their own rules. They are closed before the look is prepared,
+  so that no click comes in between, and hold as before if it could not start.
 - After that at most one approval holds: the one from the owner's latest answer to a question about a
   purchase, for one such call of the job that got it. Every later answer, a yes or a no, closes those
   before it.
@@ -117,7 +118,8 @@ Code holds the limits, whatever access the plugin has:
   that it stands, but asks the owner again.
 - A request has one look at a time. A second start, or an instruction to another look of that request,
   goes to the one that runs. That one gives up its wait and goes on with it at once, and the owner is
-  told of its end once. After it has ended, she can start another.
+  told of its end once. An approval that the owner gave since that look began stays as it was. After
+  the look has ended, she can start another.
 - If a worker holds the approval and nothing but reading followed it, its click was not made. Then no
   look starts, and she is told so. For an approval that she holds herself nobody can tell, because the
   record does not show what she does on the screen.

@@ -21,7 +21,7 @@ import {
 } from "./purchase-look.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { type Call, CARDS, startTypedWork } from "./typed-work-fixture.ts";
-import { REPORT_RESULT_TOOL_NAME } from "./worker-results.ts";
+import { answerId, REPORT_RESULT_TOOL_NAME } from "./worker-results.ts";
 
 useBrainDaemon();
 
@@ -875,6 +875,93 @@ describe("a later look", () => {
     const isSettled = () => !ledger.database.query("SELECT 1 FROM job_alerts").get();
     await until(isSettled, "the owner to have the outcome of both requests");
     expect(ends()).toBe(1);
+  });
+
+  test.each([
+    ["filed", "nothing could be told in between", 1],
+    ["said", "nothing could be told in between", 1],
+    ["filed", "the owner heard it on the call", 0],
+    ["filed", "she had it before she answered", 0],
+  ])("tells a request what it %s for that one: %s", async (how, meanwhile, times) => {
+    const found = ["The order is not listed yet.", "The order is listed as PT-1001."];
+    let looks = 0;
+    const at = await shopping(async (tools) => {
+      const text = found[looks++]!;
+      if (how === "filed") await tools.reports(text);
+      return text;
+    });
+    const { coordinator, ledger, runtime } = at.work;
+    ledger.setOwnWriting(ledger.ownWriting().revision, false);
+    const lookOf = () =>
+      ledger.subagents.listForSession("mac").find(({ taskName }) => taskName === "Look")!;
+    const hasEnded = () => until(() => lookOf().status === "completed", "the look to end");
+    // While the owner is on a call, nothing is told beside it.
+    const onCall = { sessionId: "mac", connectionEpoch: at.desk.socket.epoch };
+    await openCall(runtime, "mac", onCall.connectionEpoch, { sessionChannel: "standard" });
+    const waits = (): Call => ["wait_agent", { targets: [lookOf().agentId] }];
+    const isGiven = meanwhile.startsWith("she had it");
+    await at.order([spawn("Buy"), later, ...(isGiven ? [waits] : []), "answers"]);
+    await hasEnded();
+    const hears = () => {
+      if (!meanwhile.includes("heard it")) return;
+      const { results } = coordinator;
+      const answer = answerId(results.get(lookOf())!);
+      expect(results.noteSaid("mac", lookOf().agentId, answer, "yes")).toBe(true);
+    };
+    hears();
+    const lookAgain = (): Call => [
+      "send_input",
+      { target: lookOf().agentId, message: "Look again" },
+    ];
+    // The same goes for what it finds then, which must not take the place of that.
+    await at.desk.say("more", "Look again", [], [lookAgain, waits, "answers"]);
+    hears();
+    expect(looks).toBe(2);
+    expect(at.told()).toEqual([]);
+    await openAiCall(runtime, "DELETE", onCall);
+    const isSettled = () => !ledger.database.query("SELECT 1 FROM job_alerts").get();
+    await until(isSettled, "the owner to have the outcome of both requests");
+    const told = at.told().filter((text) => text.includes(found[0]!));
+    expect(told).toHaveLength(times);
+    expect(told.join()).not.toContain(found[1]!);
+  });
+
+  test.each([
+    ["could not start", ["nowhere"]],
+    ["joined the one that runs", ["messenger"]],
+  ])("that %s leaves the last approval as it was", async (how, plugins) => {
+    let bought = 0;
+    let told = "";
+    const at = await shopping(waiting().looks, async (tools) => {
+      if (!bought++) return BUYS(tools);
+      return bought === 2 ? tools.asks(12) : tools.click();
+    });
+    const joins = how.startsWith("joined");
+    // At the first purchase. The click of the second one is still to come.
+    const lookAgain = (request: string) =>
+      spawn("Look again", {
+        look_after_purchase: /daemon:plugin:[\w-]+/u.exec(request)![0],
+        plugins,
+      });
+    const goOn = (request: string): Call => {
+      told = request;
+      const pens = at.work.ledger.subagents
+        .listForSession("mac")
+        .find(({ taskName }) => taskName === "Buy pens")!;
+      return ["send_input", { target: pens.agentId, message: "Go on" }];
+    };
+    const said = at.desk.say(
+      "buy",
+      "Order notebooks, and then pens",
+      [],
+      [spawn("Buy"), ...(joins ? [later] : []), spawn("Buy pens"), lookAgain, goOn, "answers"],
+    );
+    const first = await at.desk.card();
+    at.desk.approve(first);
+    at.desk.approve(await at.desk.card(first));
+    await said;
+    expect(told).toContain(joins ? "it was told to check this too" : "is not installed");
+    expect(at.shop.orders).toBe(2);
   });
 
   test("leaves another purchase of the same request the click of its own approval", async () => {

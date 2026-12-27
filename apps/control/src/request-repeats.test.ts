@@ -108,7 +108,13 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     ownerAdds: () => void (progress.additions += 1),
     /** Asks before the last click of a purchase. */
     handOver: authorize.handOver!,
-    lookAfter: authorize.lookAfter!,
+    /** A look begins, or why it does not. Gives back how it is undone. */
+    lookAfter(approvalId: string) {
+      const look = authorize.lookAfter!(approvalId);
+      return typeof look === "string" ? look : look.begin();
+    },
+    /** What the start of a look asks first, and all that one asks that joins another. */
+    mayLook: (approvalId: string) => typeof authorize.lookAfter!(approvalId) === "function",
     asksToBuy,
     /** The same from a request in another conversation. */
     asksElsewhere() {
@@ -495,6 +501,34 @@ describe("once a look has begun, no approval from before lets anybody click", ()
       expect(await clicks(at)).toBe(true);
       expect(await clicks(at)).toBe(false);
     }
+  });
+
+  test("unless its start came to nothing, which leaves everything as it was", async () => {
+    const at = await request("full_access");
+    const first = await asks(at, 23.4, { worker: "worker-1" });
+    await asks(at, 12, { worker: "worker-2", shop: "Pens & Co" });
+    expect(await clicks(at, "worker-1")).toBe(true);
+    const undo = at.lookAfter(first) as () => void;
+    // It may still begin, so nothing goes out until that is known.
+    expect(await clicks(at, "worker-2")).toBe(false);
+    undo();
+    expect(await clicks(at, "worker-2")).toBe(true);
+    // What an earlier look closed stays closed.
+    expect(at.lookAfter(first)).toBeFunction();
+    (at.lookAfter(first) as () => void)();
+    for (const by of ["worker-1", "worker-2"]) expect(await clicks(at, by)).toBe(false);
+  });
+
+  test("while an approval given since then outlives a start that only joins that look", async () => {
+    const at = await request("full_access");
+    const first = await asks(at, 23.4, { worker: "worker-1" });
+    expect(await clicks(at, "worker-1")).toBe(true);
+    expect(at.lookAfter(first)).toBeFunction();
+    await asks(at, 12, { worker: "worker-2", shop: "Pens & Co" });
+    expect(at.mayLook(first)).toBe(true);
+    expect(await clicks(at, "worker-1")).toBe(false);
+    expect(await clicks(at, "worker-2")).toBe(true);
+    expect(await clicks(at, "worker-2")).toBe(false);
   });
 
   test("until the owner approves it anew", async () => {
