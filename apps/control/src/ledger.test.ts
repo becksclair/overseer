@@ -3956,6 +3956,8 @@ describe("SQLite ledger", () => {
     expect(() =>
       resetBoundSession(ledger, reset, operatorBinding("voice-1", "opencode-2", 2, 2)),
     ).toThrow("outstanding delegation callback");
+    // The result is on record for the session, so another model can go on meanwhile.
+    expect(ledger.whatHoldsModel("voice-1", 1)).toBeUndefined();
     expect(
       ledger.claimDelegationCallback(
         "delegation-1",
@@ -3971,6 +3973,7 @@ describe("SQLite ledger", () => {
       "provider-call",
     );
     ledger.setOperatorSettling("voice-1");
+    expect(ledger.whatHoldsModel("voice-1", 1)).toContain("operator is settling");
     expect(() =>
       resetBoundSession(ledger, reset, operatorBinding("voice-1", "opencode-2", 2, 2)),
     ).toThrow("operator is settling");
