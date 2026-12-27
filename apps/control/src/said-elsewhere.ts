@@ -97,6 +97,8 @@ const markSchema = z.object({
   said: z.record(z.string(), heardSchema),
   /** The times of the first and the last message that the text is about, if it is about any. */
   times: z.object({ from: z.string(), to: z.string() }).optional(),
+  /** The rules removed in Settings that it told of for the first time. */
+  removed: z.array(sequenceSchema).optional(),
 });
 export type SaidMark = z.infer<typeof markSchema>;
 
@@ -931,17 +933,18 @@ const rulesRemoved = (database: Database) =>
 /**
  * What was said, with every rule in its place that the owner removed in Settings after the first of
  * it. An order that a rule was made from would otherwise read as if it still held. It is asked of the
- * ledger each time that old words are shown, so nobody has to note who was shown what.
+ * ledger each time that old words are shown, so nobody has to note who was shown what. `untold` are
+ * removals that are news whatever is shown.
  */
 function withRemovals(
   database: Database,
   words: readonly Entry[],
   tell: (count: number) => string,
+  untold?: ReadonlySet<number>,
 ): Entry[] {
   const [first] = words.toSorted(byTime);
-  if (!first) return [];
   const lines = rulesRemoved(database)
-    .filter(({ at }) => at >= first.at)
+    .filter(({ sequence, at }) => (first && at >= first.at) || untold?.has(sequence))
     .map(({ at }): Entry => ({
       sessionId: NO_SESSION,
       sequence: 0,
@@ -965,18 +968,12 @@ function withRemovals(
 }
 
 /**
- * The same beside the list of rules, for whoever has words from before that nobody shows them now:
- * the thread's own, a summary, or the dialogue that a call starts with. It is told whether or not the
- * old words are in view, as nothing knows that for sure. Only a Reset ends it, once no session has
- * words from before the removal.
+ * The rules removed since the first words that this session or one of the conversation still has.
+ * Only a Reset ends that, once none of them has words from before the removal.
  */
-export function describeRemovals(
-  database: Database,
-  sessionId: string,
-  timeZone: string | undefined,
-): string | undefined {
+function removedSinceWords(database: Database, sessionId: string): ChangeByHand[] {
   const all = rulesRemoved(database);
-  if (all.length === 0) return;
+  if (all.length === 0) return all;
   const { first } = database
     .query<{ first: string | null }, [string]>(`
       SELECT min((
@@ -989,7 +986,20 @@ export function describeRemovals(
       WHERE leg.session_id = ? OR leg.session_id IN (SELECT session_id FROM conversation_legs)
     `)
     .get(sessionId)!;
-  const removed = all.filter(({ at }) => first !== null && at >= first);
+  return all.filter(({ at }) => first !== null && at >= first);
+}
+
+/**
+ * The same beside the list of rules, for whoever has words from before that nobody shows them now:
+ * the thread's own, a summary, or the dialogue that a call starts with. It is told whether or not the
+ * old words are in view, as nothing knows that for sure.
+ */
+export function describeRemovals(
+  database: Database,
+  sessionId: string,
+  timeZone: string | undefined,
+): string | undefined {
+  const removed = removedSinceWords(database, sessionId);
   if (removed.length === 0) return;
   const clock = clockIn(timeZone);
   const times = removed.map(({ at }) => `${clock.day(at)}, ${clock.time(at)}`).join("; ");
@@ -1142,13 +1152,26 @@ export function readSaidElsewhere(
   const entries = [...newest.entries, ...late.map((entry) => shorten(entry, limit, more))].toSorted(
     byTime,
   );
-  if (entries.length === 0) {
+  // The thread can have old words without a line in their place. So it is told once of each removal,
+  // where that is news, and has all of them beside its rules.
+  const known = new Set(told.flatMap((one) => markSchema.safeParse(one).data?.removed ?? []));
+  const untold = new Set(
+    removedSinceWords(database, readerId).flatMap(({ sequence }) =>
+      known.has(sequence) ? [] : sequence,
+    ),
+  );
+  if (entries.length === 0 && untold.size === 0) {
     if (isIdle) return;
     return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [], stated: [] };
   }
 
-  const times = { from: entries[0]!.at, to: entries.at(-1)!.at };
-  const mark: SaidMark = { said, times: omitted ? spanning(times, omitted) : times };
+  // Only what was said has a time that a handle can open.
+  const times = entries.length > 0 ? { from: entries[0]!.at, to: entries.at(-1)!.at } : omitted;
+  const mark: SaidMark = {
+    said,
+    ...(times && { times: omitted ? spanning(times, omitted) : times }),
+    ...(untold.size > 0 && { removed: [...untold] }),
+  };
   const clock = clockIn(timeZone, withSeconds);
   const recaps = omitted ? recapsIn(database, readerId, omitted) : [];
   const given = recaps.slice(0, MAX_RECAPS).filter(({ isGiven }) => isGiven);
@@ -1172,7 +1195,7 @@ export function readSaidElsewhere(
         ]
       : []),
     ...(entries.some(({ isNamed }) => isNamed) ? [NOT_REPEATED_COST] : []),
-    render(withRemovals(database, entries, RULES_REMOVED.brain), clock).text,
+    render(withRemovals(database, entries, RULES_REMOVED.brain, untold), clock).text,
     "--- END WHAT WAS SAID ELSEWHERE ---",
   ].join("\n");
 

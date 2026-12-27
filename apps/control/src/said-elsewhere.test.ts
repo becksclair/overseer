@@ -249,6 +249,26 @@ describe("a rule that the owner removed in Settings", () => {
     expect(mac.lines()).toEqual([]);
   });
 
+  test("is told once to a thread that has the words already, also while a call is up", () => {
+    exchange(MAC, "Always sign with the boathouse.", "Saved.");
+    exchange(PHONE, "And with the pier.", "Saved.");
+    const mac = threadOf(MAC);
+    mac.ask();
+    minutes(1);
+    removeOne();
+    const line = ["[Settings, Fri, 20 Nov 2026]", `15:01 ${REMOVED}`];
+    // A prompt that never arrived leaves no mark.
+    expect(mac.read()!.text.split("\n").slice(2, -1)).toEqual(line);
+    minutes(1);
+    exchange(PHONE, "Write to the roaster.", "Sent.");
+    const during = threadOf(MAC, { onlyOtherLane: true });
+    during.marks.push(...mac.marks);
+    expect(during.lines()).toEqual(line);
+    expect(during.lines()).toEqual([]);
+    expect(mac.lines().slice(0, 2)).toEqual(line);
+    expect(mac.lines()).toEqual([]);
+  });
+
   test("comes with the old words, also if the thread first worked for a call", () => {
     exchange(PHONE, "Always sign with the boathouse.", "Saved.");
     minutes(1);

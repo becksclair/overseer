@@ -11,6 +11,7 @@ import { inOneTransaction } from "./leg-reads.ts";
 
 /** A change that the owner made to a rule in Settings. Not what the rule said. */
 export type ChangeByHand = {
+  sequence: number;
   at: string;
   action: StandingInstructionChange["action"];
   id: string;
@@ -20,7 +21,7 @@ export type ChangeByHand = {
 export const changesByHand = (db: Database): ChangeByHand[] =>
   db
     .query<ChangeByHand, []>(
-      "SELECT at, action, rule_id AS id FROM standing_instruction_changes ORDER BY sequence",
+      "SELECT sequence, at, action, rule_id AS id FROM standing_instruction_changes ORDER BY sequence",
     )
     .all();
 
