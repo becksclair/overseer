@@ -102,6 +102,8 @@ function fixture() {
   const state = {
     binding: workerBinding as CodingWorkerBinding | undefined,
     running: true,
+    /** The thread that a launch makes. */
+    launched: "worker-thread",
     /** How many runs its thread has had. Without one, reads do not name it. */
     run: 0,
     endedAs: "interrupted",
@@ -130,7 +132,7 @@ function fixture() {
       event?.();
       return state.binding;
     },
-    launch: record("launch", () => "worker-thread"),
+    launch: record("launch", () => state.launched),
     async send(threadId: string, message: string, requestId: string, commit?: () => void) {
       during.preflight?.();
       commit?.();
@@ -2536,6 +2538,56 @@ describe("an instruction that waits for consent", () => {
       expect(isSent(local)).toBe(true);
     },
   );
+
+  test.each([undefined, "ambiguous"] as const)(
+    "takes the job up again if it was written after a stop that came during an earlier send (%s)",
+    async (failure) => {
+      using local = fixture();
+      const first = runningRequest(local);
+      const { lane, tools, jobId } = await startedFor(local);
+      let stopped: Promise<void> | undefined;
+      let resumed: Promise<unknown> | undefined;
+      if (failure) local.fail.send = failure;
+      local.during.send = () => {
+        first.stop();
+        stopped = lane.afterStop();
+        runningRequest(local, 2);
+        resumed = tools(otherRequest(local)).invoke("coding_steer", goOn(jobId), call("waiting"));
+      };
+      await tools(local.scope()).invoke("coding_steer", goOn(jobId), call("earlier"));
+      delete local.fail.send;
+      await stopped;
+      expect(await resumed).toMatchObject({ status: "sent" });
+      expect(isSent(local)).toBe(true);
+    },
+  );
+
+  test("still takes the job up again after another stopped job has gone on", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const { lane, tools, jobId } = await startedFor(local);
+    const { invoke } = tools(local.scope());
+    local.state.launched = "other-thread";
+    const other = await invoke("delegate_coding", { task: "Lint it" }, call("other"));
+    request.stop();
+    await lane.afterStop();
+    const later = otherRequest(local);
+    const steer = lane
+      .bind(
+        later,
+        () => true,
+        async () => {
+          await tools(later).invoke(
+            "coding_steer",
+            goOn((other as Started).jobId),
+            call("other-goes-on"),
+          );
+          return "asked";
+        },
+      )!
+      .invoke("coding_steer", goOn(jobId), { ...call("waiting"), untrustedSources: ["gmail"] });
+    expect(await steer).toMatchObject({ status: "sent" });
+  });
 
   test("is not given up at a stop of another job", async () => {
     using local = fixture();

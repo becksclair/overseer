@@ -243,10 +243,6 @@ export function createCodingWorkerLane(options: {
     for (const steer of waitingSteers)
       if (steer.jobId === jobId && !(isStopOfRequest && steer.isAfterStop)) steer.stopped.abort();
   }
-  /** The job has something to do again, so the next stop is a new one for what still waits, too. */
-  function worksAgain(jobId: string) {
-    for (const steer of waitingSteers) if (steer.jobId === jobId) steer.isAfterStop = false;
-  }
 
   /** A rejected project needs manual resolution. An unavailable T3 can recover. */
   async function binding(): Promise<CodingWorkerBinding | "rejected" | undefined> {
@@ -339,12 +335,19 @@ export function createCodingWorkerLane(options: {
     let outcome: Delivery = "sent";
     let earlier = job.delivery_unknown;
     const wasAwaited = awaitsCodingEnd(database, job.job_id);
+    let waiting: WaitingSteer[] = [];
+    /** The job has something to do again, so the next stop is a new one for what waited then, too. */
+    const worksAgain = () => {
+      for (const steer of waiting) steer.isAfterStop = false;
+    };
     const thread = threadOf(job);
     try {
       await settle(
         host.send(job.thread_id!, fresh?.text ?? job.send_text!, fresh?.id ?? job.send_id!, () => {
           if (!authorized()) throw new StaleInstruction();
           earlier = row(job.job_id)!.delivery_unknown;
+          // Another stop can come before the answer does, and what is written then is after that one.
+          waiting = [...waitingSteers].filter(({ jobId }) => jobId === job.job_id);
           // From here on the thread may know what the task asked, and show it in all it says later.
           if (fresh)
             inOneTransaction(database, () => {
@@ -372,7 +375,7 @@ export function createCodingWorkerLane(options: {
         return fresh ? "stale" : "unknown";
       }
       if (isAmbiguousWorkerFailure(error)) {
-        worksAgain(job.job_id);
+        worksAgain();
         return "unconfirmed";
       }
       onError?.(error);
@@ -395,7 +398,7 @@ export function createCodingWorkerLane(options: {
       if (outcome === "sent") awaitCodingEnd(database, job);
       else if (!wasAwaited) forgetCodingEnd(database, job.job_id);
     });
-    if (outcome === "sent") worksAgain(job.job_id);
+    if (outcome === "sent") worksAgain();
     return outcome;
   }
 
