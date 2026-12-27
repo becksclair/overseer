@@ -581,6 +581,14 @@ test("a condensed chat that is still too long ends the task, and the next reques
   expect(replies(await send(operator, "next"))).toEqual(["Echo: next"]);
 });
 
+test("a short summary that is too long is not asked for again as it was", async () => {
+  const { codex, operator } = await setup();
+  await send(operator, "before");
+  codex.refuseNext(TOO_LONG, TOO_LONG);
+  expect(replies(await send(operator, "after"))).toEqual(["Echo: after"]);
+  expect(asked(codex)).toEqual(["before", "after", "summary", "after"]);
+});
+
 test("a step that is too long is condensed in the middle of the work, and none is repeated", async () => {
   const { codex, operator } = await setup();
   await send(operator, "before");
