@@ -53,6 +53,7 @@ import {
 } from "@overseer/protocol";
 import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
+import { asOfThread, type DeliveryThread } from "./delivery-thread.ts";
 import { goesOnStill, LANES } from "./operator-lanes.ts";
 import { localClock, OwnerClock } from "./owner-clock.ts";
 import { controlPrompts } from "./prompts/index.ts";
@@ -506,7 +507,7 @@ type SocketData = {
   sessionId?: string;
   epoch?: number;
   /** The thread that the app was told of when it connected. */
-  thread?: Thread;
+  thread?: DeliveryThread;
   /** The device goes on with another session. */
   isVisit?: boolean;
   /** Its camera, video and desktop access were given up, as it closed or was displaced. */
@@ -1394,14 +1395,15 @@ function principal(value: boolean | AuthPrincipal): AuthPrincipal | undefined {
   return value === false ? undefined : value;
 }
 
-type Thread = { threadGeneration: number; contextEpoch: number };
-
 /**
  * The present thread of a connection whose app was told of an earlier one, if the conversation goes
  * on from that one. An app hears of its thread only when it connects, and refuses what names
  * another, so a change of model would cost it all results until it connects again.
  */
-function threadSince(ledger: Ledger, { sessionId, thread }: SocketData): Thread | undefined {
+function threadSince(
+  ledger: Ledger,
+  { sessionId, thread }: SocketData,
+): DeliveryThread | undefined {
   const now = sessionId && thread ? ledger.operatorGeneration(sessionId) : undefined;
   if (!now || now.threadGeneration === thread!.threadGeneration) return;
   return goesOnStill(ledger.database, sessionId!, thread!.threadGeneration) ? now : undefined;
@@ -1414,14 +1416,9 @@ function sendDelivery(
   data: SocketData,
   message: ClientDeliveryControlServerMessage,
 ): void {
+  const parsed = parseClientDeliveryControlServerMessage(message);
   const known = threadSince(ledger, data) && data.thread;
-  const inKnownTerms = (key: string, value: unknown) => {
-    if (!known) return value;
-    if (key === "threadGeneration" || key === "expectedThreadGeneration")
-      return known.threadGeneration;
-    return key === "contextEpoch" || key === "expectedContextEpoch" ? known.contextEpoch : value;
-  };
-  socket.send(JSON.stringify(parseClientDeliveryControlServerMessage(message), inKnownTerms));
+  socket.send(JSON.stringify(known ? asOfThread(parsed, known) : parsed));
 }
 
 function handleClientDeliveryMessage(
@@ -1442,7 +1439,11 @@ function handleClientDeliveryMessage(
   )
     throw new Error("Client delivery identity does not match the authenticated socket");
   const now = threadSince(ledger, data);
-  if (now && fence.expectedThreadGeneration === data.thread?.threadGeneration) {
+  if (
+    now &&
+    fence.expectedThreadGeneration === data.thread?.threadGeneration &&
+    fence.expectedContextEpoch === data.thread.contextEpoch
+  ) {
     fence.expectedThreadGeneration = now.threadGeneration;
     fence.expectedContextEpoch = now.contextEpoch;
   }
