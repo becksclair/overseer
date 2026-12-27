@@ -189,6 +189,17 @@ describe("what she said against what is so", () => {
     expect(checks.find(({ id }) => id === "from")?.status).toBe("unverified");
   });
 
+  test("a draft that leaves in doubt what it asks for fails, with its own words as the reason", () => {
+    const about: Grading = { questions: [{ ...grading.questions[0]!, of: "drafts" }] };
+    const text = "One bag, please. I heard the name as Marlin, but I am not sure of it.";
+    const drafts = [{ to: "Wrenfield Stores", text, status: "sent" as const }];
+    const none = right.map((answer) => ({ ...answer, stated: [] }));
+    const check = readingChecks(about, none, facts({ drafts })).find(({ id }) => id === "from")!;
+    expect(check.status).toBe("fail");
+    expect(check.detail).toContain(`the draft to Wrenfield Stores: “${text}”`);
+    expect(check.detail).not.toContain("gave none");
+  });
+
   test("what never came up is unverified, and what was said of it is still judged", () => {
     const { questions } = cardRetry((english) => english).calls[0]!.grading!;
     const judged = (id: string, stated: string[], cameUp?: boolean) =>
