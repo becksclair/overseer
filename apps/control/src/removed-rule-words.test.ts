@@ -1,12 +1,13 @@
 /**
- * What a call starts with once the owner has removed a rule in Settings that she had saved from what
- * they said, with the real runtime and ledger and a scripted Brain.
+ * What a call starts with once a rule that she had saved from what the owner said was removed in
+ * Settings, or changed, with the real runtime and ledger and a scripted Brain.
  */
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { OwnerClock } from "./owner-clock.ts";
 import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
+import { clockIn } from "./said-elsewhere.ts";
 import { startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -180,4 +181,85 @@ test("a rule that was saved and then changed for the same request counts once", 
   expect(await startsWith(work, openAiRealtime, mac.socket.epoch)).toEqual([[ORDER, 1]]);
   const { text } = (await phone.say("news", "What did I say?", [], [{ says: "A lot." }])).at(-1)!;
   expect(text.split("standing rule was saved here")).toHaveLength(2);
+});
+
+test.each(["on a call", "in the chat"])(
+  "a call hears of a rule that was changed %s before it hears the words that it was first saved from",
+  async (where) => {
+    const openAiRealtime = new FakePhoneLines();
+    const ownerClock = new OwnerClock();
+    ownerClock.seenIn("Europe/Madrid");
+    const work = await startTypedWork({
+      openAiRealtime,
+      ownerClock,
+      judgeRuleChange: async () => true,
+    });
+    const { ledger, runtime } = work;
+    const store = ledger.standingInstructions;
+    enrollPhone(ledger, "handset");
+    const mac = await work.owner(MAC);
+    const phone = await work.owner(PHONE, "handset");
+    await phone.say("order", ORDER, [], saves());
+    const change = "I'd rather have the pier there now.";
+    const [list, , says] = saves();
+    const steps: ReturnType<typeof saves> = [
+      list!,
+      () => {
+        const { id, revision } = store.list()[0]!;
+        return ["update_standing_instruction", { id, revision, text: "Sign with the pier." }];
+      },
+      says!,
+    ];
+    if (where === "in the chat") await mac.say("change", change, [], steps);
+    else {
+      await openCall(runtime, MAC, mac.socket.epoch);
+      const line = { voiceSessionId: MAC, providerSessionId: "line-1" };
+      const turn = { providerSessionId: "line-1", role: "user" as const, startMs: 1_000 };
+      runtime.recordVoiceTurn({ ...line, ...turn, text: change, sources: [] });
+      work.follow(steps);
+      await runtime.handleOpenAiFunctionCall({
+        ...line,
+        providerCallId: "change",
+        instruction: change,
+        said: [turn],
+        name: "delegate_to_operator",
+      });
+      await until(() => outcomes(ledger, MAC).length === 1);
+    }
+    expect(store.list()).toMatchObject([{ text: "Sign with the pier.", revision: 2 }]);
+
+    await openCall(runtime, MAC, mac.socket.epoch, { desktopAttemptId: crypto.randomUUID() });
+    const { persona, contextSnapshot } = openAiRealtime.created.at(-1)!;
+    const { zone, dayAndTime } = clockIn("Europe/Madrid");
+    const at = dayAndTime(store.list()[0]!.updatedAt);
+    const told = persona.effectiveLiveInstructions;
+    expect(told).toContain(`{"text":"Sign with the pier.","saved":"${at} (${zone})"}`);
+    expect(told.slice(told.indexOf(ORDER))).toContain(
+      `A standing rule was saved here from what was said. It was changed later: ${at}. The current list has it as it stands now.`,
+    );
+    // What it was changed with holds.
+    expect(contextSnapshot!.dialogue.map(({ rulesChanged }) => rulesChanged).join("")).toBe("");
+  },
+);
+
+test("the opening dialogue marks the words of a rule that was changed later, and only those", async () => {
+  const openAiRealtime = new FakePhoneLines();
+  const work = await startTypedWork({ openAiRealtime, judgeRuleChange: async () => true });
+  const store = work.ledger.standingInstructions;
+  const mac = await work.owner(MAC);
+  await mac.say("remark", "The boathouse is lovely in the rain.", [], [{ says: "It is." }]);
+  await mac.say("order", ORDER, [], saves());
+  const { id, revision } = store.list()[0]!;
+  const marks = async () => {
+    await openCall(work.runtime, MAC, mac.socket.epoch, { desktopAttemptId: crypto.randomUUID() });
+    return openAiRealtime.created
+      .at(-1)!
+      .contextSnapshot!.dialogue.flatMap(({ role, rulesChanged }) =>
+        role === "user" ? [rulesChanged?.count ?? 0] : [],
+      )
+      .toReversed();
+  };
+  expect(await marks()).toEqual([0, 0]);
+  store.change({ action: "update", id, revision, text: "Sign with the pier." }, "owner");
+  expect(await marks()).toEqual([0, 1]);
 });

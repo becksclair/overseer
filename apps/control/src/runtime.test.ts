@@ -1,4 +1,5 @@
 import { AmbientSlots } from "./ambient-context.ts";
+import { clockIn } from "./said-elsewhere.ts";
 import { liveStandingGuidance } from "./standing-instructions.ts";
 import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
@@ -2265,7 +2266,7 @@ describe("operator runtime", () => {
           language: "en",
           // An OpenAI call gets the persona's own text with the Live call rules, not its tool contract.
           effectiveLiveInstructions: expect.stringContaining(
-            `${sky.raw.live}\n\n${liveStandingGuidance}\n${runtime.ledger.standingInstructions.prompt()}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\nOverseer conversation device: ${isMac ? "Mac (macOS)" : "desktop computer"}.`,
+            `${sky.raw.live}\n\n${liveStandingGuidance}\n${runtime.ledger.standingInstructions.prompt(clockIn(undefined))}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\nOverseer conversation device: ${isMac ? "Mac (macOS)" : "desktop computer"}.`,
           ),
           voice: "voice_6b268b111f54819186c1060a73ff5165",
         });
@@ -2312,7 +2313,7 @@ describe("operator runtime", () => {
         const { connectionEpoch } = session;
         await openAiCall(runtime, "POST", { connectionEpoch });
         expect(openAiRealtime.created[0]!.persona.effectiveLiveInstructions).toContain(
-          `${rules.prompt()}\nThe owner removed 1 standing rule in Settings: `,
+          `${rules.prompt(clockIn(undefined))}\nThe owner removed 1 standing rule in Settings: `,
         );
         inbox.socket.close();
       } finally {
@@ -2358,7 +2359,7 @@ describe("operator runtime", () => {
       const spanish = personaContracts("es-ES");
       const marta = loadBundledPersonas().get("marta");
       expect(created.persona.effectiveLiveInstructions).toContain(
-        `${marta.raw.live}\n\n${liveStandingGuidance}\n${ledger.standingInstructions.prompt()}\n\n${spanish.openAiLiveCallRules}\n\n${spanish.spokenFarewellRule}`,
+        `${marta.raw.live}\n\n${liveStandingGuidance}\n${ledger.standingInstructions.prompt(clockIn(undefined))}\n\n${spanish.openAiLiveCallRules}\n\n${spanish.spokenFarewellRule}`,
       );
       expect(created.persona.effectiveLiveInstructions).toContain("Delegation policy:");
       expect(created.persona.effectiveLiveInstructions).not.toContain(OPENAI_LIVE_CALL_RULES);

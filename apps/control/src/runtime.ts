@@ -174,6 +174,7 @@ import { parseCallMotion } from "./phone-actions.ts";
 import { cameToNothing, type PluginApprovalChange } from "./plugin-approvals.ts";
 import { doneKey, type WorkDone } from "./done-so-far.ts";
 import {
+  clockIn,
   describeRemovals,
   drawsOnOutside,
   type HeardElsewhere,
@@ -4112,7 +4113,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const ownerRules = (sessionId: string) =>
     hasRules(sessionId)
       ? [
-          ledger.standingInstructions.prompt(),
+          ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
           describeRemovals(ledger.database, sessionId, options.ownerClock?.timeZone),
         ]
           .filter(Boolean)

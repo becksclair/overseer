@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { standingInstructionsSchema } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
-import { savesUndone } from "./standing-instructions.ts";
+import { savesOutdated } from "./standing-instructions.ts";
 import { createControlService } from "./service.ts";
 
 test("standing instructions survive a daemon restart and reject stale edits across clients", async () => {
@@ -114,7 +114,7 @@ test("a rule from before its words were kept stays, and so does what was done to
     const now = ledger.standingInstructions;
     expect({ rules: now.list(), byHand: now.byHand }).toEqual(before);
     now.change({ action: "delete", id, revision: 2 }, "owner");
-    expect(savesUndone(ledger.database, () => true)).toEqual([]);
+    expect(savesOutdated(ledger.database, () => true)).toEqual([]);
   } finally {
     ledger.close();
     rmSync(dir, { recursive: true, force: true });

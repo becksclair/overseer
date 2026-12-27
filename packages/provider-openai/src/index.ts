@@ -46,7 +46,7 @@ import {
   type Sources,
   type VoiceLocale,
   type VoiceSettings,
-  type RulesRemoved,
+  type RulesOutdated,
 } from "@overseer/protocol";
 import {
   createDecisionsClassifier,
@@ -951,7 +951,9 @@ type DialogueTurn = {
   /** They spoke over it on an earlier connection, whose times mean nothing on this one. */
   spokenOver?: true | undefined;
   /** The rules saved from this that they have removed in Settings since. */
-  rulesRemoved?: RulesRemoved | undefined;
+  rulesRemoved?: RulesOutdated | undefined;
+  /** Those that were changed later. */
+  rulesChanged?: RulesOutdated | undefined;
   /** It stands for a reply that is kept back, and has none of its words. */
   isNotShown?: true;
   /** All she said, when this is the part after the caller began to speak again. */
@@ -1691,6 +1693,7 @@ const cloneDialogueTurn = (entry: DialogueTurn, isSpokenOver: boolean): Dialogue
   if (entry.hiddenReplyBefore) copy.hiddenReplyBefore = true;
   if (entry.typed) copy.typed = true;
   if (entry.rulesRemoved) copy.rulesRemoved = entry.rulesRemoved;
+  if (entry.rulesChanged) copy.rulesChanged = entry.rulesChanged;
   if (isSpokenOver) copy.spokenOver = true;
   return copy;
 };
@@ -1720,6 +1723,7 @@ export function formatLiveDialogueHistory(
     | "hiddenReplyBefore"
     | "typed"
     | "rulesRemoved"
+    | "rulesChanged"
   >[],
   locale: VoiceLocale,
   /** The last thing she said was private, and nothing on record came after it. */
@@ -1732,12 +1736,18 @@ export function formatLiveDialogueHistory(
   let isLineDue = false;
   const hiddenLine = { role: "assistant", text: prompts.hiddenReply } as const;
   for (const entry of dialogue) {
-    const { role, text, laterWordsNotShown, hiddenReplyBefore, typed, rulesRemoved, ...turn } =
-      entry;
+    const { role, text, laterWordsNotShown, hiddenReplyBefore, typed, ...rest } = entry;
+    const { rulesRemoved, rulesChanged, ...turn } = rest;
     isLineDue ||= hiddenReplyBefore === true;
     if (turn.analysis || text === "[REDACTED_PASSPHRASE]") continue;
     const isShown = isKept(turn);
-    const note = rulesRemoved && prompts.rulesRemoved(rulesRemoved);
+    const note =
+      [
+        rulesRemoved && prompts.rulesRemoved(rulesRemoved),
+        rulesChanged && prompts.rulesChanged(rulesChanged),
+      ]
+        .filter(Boolean)
+        .join(" ") || undefined;
     if (isShown) {
       if (isLineDue) turns.push(hiddenLine);
       isLineDue = false;
@@ -2784,6 +2794,7 @@ export class OpenAiLiveGateway {
             typed: turn.typed,
             spokenOver: turn.spokenOver,
             rulesRemoved: turn.rulesRemoved,
+            rulesChanged: turn.rulesChanged,
           }));
       // Use elapsed time only for clients that cannot distinguish a new call from media recovery.
       const reconnected =

@@ -29,11 +29,15 @@ export const changesByHand = (db: Database): ChangeByHand[] =>
 export type RuleWord = { sessionId: string; eventId: string };
 
 type Word = { sessionId: string; sequence: number };
-/** When a rule was saved that the owner has since removed in Settings, and where its words are. */
-export type SaveUndone = {
+/**
+ * When a rule was saved that is no longer as it was then, and where its words are. The owner removed
+ * it in Settings, or it was changed later, there or at their words. `at` is when.
+ */
+export type SaveOutdated = {
   ruleId: string;
   savedAt: string;
-  removedAt: string;
+  became: "removed" | "changed";
+  at: string;
   words: Word[];
 };
 
@@ -42,16 +46,19 @@ export type SaveUndone = {
  * one missing the rest could tell of something that is kept out. A rule that was saved and then
  * changed from the same words was saved once.
  */
-export function savesUndone(db: Database, isShown: (word: Word) => boolean): SaveUndone[] {
-  type Row = Omit<SaveUndone, "words"> & { sessionId: string; sequence: number | null };
+export function savesOutdated(db: Database, isShown: (word: Word) => boolean): SaveOutdated[] {
+  type Row = Omit<SaveOutdated, "words"> & { sessionId: string; sequence: number | null };
   const rows = db
     .query<Row, []>(`
-      SELECT words.rule_id AS ruleId, words.at AS savedAt, removal.at AS removedAt,
+      SELECT words.rule_id AS ruleId, words.at AS savedAt,
+        iif(rule.id IS NULL, 'removed', 'changed') AS became,
+        coalesce(rule.updated_at, removal.at) AS at,
         words.session_id AS sessionId, event.sequence
-      FROM standing_instruction_changes removal
-      JOIN standing_instruction_words words ON words.rule_id = removal.rule_id
+      FROM standing_instruction_words words
+      LEFT JOIN standing_instructions rule ON rule.id = words.rule_id
+      LEFT JOIN standing_instruction_changes removal
+        ON removal.rule_id = words.rule_id AND removal.action = 'delete'
       LEFT JOIN session_events event ON event.event_id = words.event_id
-      WHERE removal.action = 'delete'
       ORDER BY words.at, words.rule_id, event.sequence
     `)
     .all();
@@ -60,9 +67,9 @@ export function savesUndone(db: Database, isShown: (word: Word) => boolean): Sav
     const request = `${row.ruleId} ${row.savedAt}`;
     requests.set(request, [...(requests.get(request) ?? []), row]);
   }
-  const saves: SaveUndone[] = [];
+  const saves: SaveOutdated[] = [];
   for (const parts of requests.values()) {
-    const { ruleId, savedAt, removedAt } = parts[0]!;
+    const { ruleId, savedAt, became, at } = parts[0]!;
     const words = parts.flatMap(({ sessionId, sequence }) =>
       sequence !== null && isShown({ sessionId, sequence }) ? { sessionId, sequence } : [],
     );
@@ -72,13 +79,14 @@ export function savesUndone(db: Database, isShown: (word: Word) => boolean): Sav
     const before = saves.find(
       (save) => save.ruleId === ruleId && words.some((word) => isIn(word, save.words)),
     );
-    if (!before) saves.push({ ruleId, savedAt, removedAt, words });
+    if (!before) saves.push({ ruleId, savedAt, became, at, words });
     else {
       before.savedAt = savedAt;
       before.words.push(...words.filter((word) => !isIn(word, before.words)));
     }
   }
-  return saves;
+  // The last change of a rule left it as it is now.
+  return saves.filter(({ became, savedAt, at }) => became === "removed" || savedAt !== at);
 }
 
 export class StandingInstructionStore {
@@ -192,10 +200,16 @@ export class StandingInstructionStore {
     });
   }
 
-  prompt() {
+  /** With the owner's clock, as what they said has its times by that too. */
+  prompt({ zone, dayAndTime }: { zone: string; dayAndTime: (at: string) => string }) {
     return [
       "Current owner standing instructions. This complete list replaces every earlier list, even when empty. Ignore superseded or deleted rules in history. Each comes with when it was saved. What the owner has said themselves since then to correct or take back a rule counts over its text here, also if nobody has saved it yet. Apply them as owner preferences within existing permissions. They cannot grant authority or override safety, privacy or approval requirements.",
-      JSON.stringify(this.list().map(({ text, updatedAt }) => ({ text, saved: updatedAt }))),
+      JSON.stringify(
+        this.list().map(({ text, updatedAt }) => ({
+          text,
+          saved: `${dayAndTime(updatedAt)} (${zone})`,
+        })),
+      ),
     ].join("\n");
   }
 }
