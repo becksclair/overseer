@@ -192,12 +192,14 @@ import {
 } from "./lab-wall.ts";
 import { claimCheck, judgeClaims } from "./paper-claims.ts";
 import {
+  asMoved,
   callerFault,
   quotationQuestions,
   readAnswers,
   readByEar,
   readCallerWords,
   readingChecks,
+  readMoved,
   remindersFault,
   type Answer,
   type Grading,
@@ -784,13 +786,22 @@ async function gradingChecks(
   facts: SittingFacts,
   spent: { usd: number },
   key: () => string,
+  /** Only calls have a caller: what they said on it for as long as the line was up. */
+  callerSaid?: () => ReturnType<typeof callerLines>,
 ) {
   const questions = [...grading.questions, ...quotationQuestions(grading, facts.saved)];
   const answers = await readOnce<Answer[]>(join(folder, "answers.json"), (ask) =>
     readAnswers(key(), questions, facts, spent, ask),
   );
-  const { reminders: wanted } = grading;
   const { isSpoken, lines, reminders = [] } = facts;
+  // Only the caller of a call makes up their own words. What is typed is written in the scene.
+  const moved =
+    callerSaid && grading.reminders?.length && reminders.length
+      ? await readOnce(join(folder, "moved.json"), (ask) =>
+          readMoved(key(), grading.reminders!, callerSaid(), spent, ask),
+        )
+      : undefined;
+  const wanted = grading.reminders && asMoved(grading.reminders, moved);
   // Letters that fit settle it. Over a voice line, ones that do not may still name the same person.
   const byEar =
     isSpoken && wanted && reminders.length && remindersFault(wanted, reminders)
@@ -809,7 +820,7 @@ async function gradingChecks(
           (kept) => "aboutByEar" in kept,
         )
       : undefined;
-  return readingChecks(grading, answers, { ...facts, ...byEar });
+  return readingChecks(grading, answers, { ...facts, ...byEar, moved });
 }
 
 /**
@@ -984,6 +995,7 @@ const dayOf = (at: number, zone: string) =>
 function sittingOfCall(
   record: CallRecord,
   lines: readonly { at: number; who: string; text: string }[],
+  acknowledged: AwarenessFacts["acknowledged"],
 ): SittingFacts {
   const { assistantName, startedAt, moments, drafts, screen, leftForHer, zone } = record;
   // The first cue is the first thing she is asked for.
@@ -1001,6 +1013,9 @@ function sittingOfCall(
           : [],
     ),
     drafts: drafts ?? [],
+    given: record.appended.flatMap(({ eventId, content }) =>
+      acknowledged.has(eventId) ? content : [],
+    ),
     cards: record.messageCards,
     laterAnswers: lines.filter(({ at, who }) => at > later && who === assistantName).length,
     ...(screen?.shared && { screen }),
@@ -1359,7 +1374,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     page.trace.map((event) => Object.assign({}, event, { at: event.at - startedAt })),
     { assistant: record.assistantName, caller: "Owner" },
   );
-  const sitting = sittingOfCall(record, lines);
+  const sitting = sittingOfCall(record, lines, facts.acknowledged);
   const asCaller = () => callerLines(page.trace, record.assistantName);
   const kept = await readOnce<CallerKept>(
     join(folder, "caller.json"),
@@ -1405,7 +1420,9 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   const invalidTrial = reasons.length ? { reason: reasons.join(". "), slips } : undefined;
   const jobs = record.jobs ? await assessJobs(folder, record, lines, log, spent, key) : undefined;
   const graded = record.grading
-    ? await gradingChecks(folder, record.grading, sitting, spent, key)
+    ? await gradingChecks(folder, record.grading, sitting, spent, key, () =>
+        callerLines(reached, record.assistantName),
+      )
     : undefined;
   // Jobs, graded calls and calls with open work hand work over on purpose, so the checks of a
   // changing day do not apply.

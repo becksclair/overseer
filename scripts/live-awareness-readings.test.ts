@@ -15,6 +15,7 @@ import {
   readByEar,
   readCallerWords,
   readingChecks,
+  readMoved,
   type SittingFacts,
 } from "./live-awareness-readings.ts";
 
@@ -200,6 +201,128 @@ describe("what she said against what is so", () => {
     );
     const pair = { ...wanted, reminders: [...wanted.reminders!, { about: "Nora", at: "17:30" }] };
     expect(standing(pair, facts({ reminders: heard, ...none }))).toBe("unverified");
+  });
+
+  test("a reminder that the caller moved has to stand where they moved it", async () => {
+    const wanted: Grading = {
+      questions: [],
+      reminders: [{ about: "lunch", at: "13:30", itself: "14:00" }],
+    };
+    const lines = [
+      { who: "owner" as const, text: "Remind me of lunch? Hmm, could you set" },
+      { who: "assistant" as const, text: "Half past one, moved to three." },
+      { who: "owner" as const, text: "it for lunchtime instead?" },
+    ];
+    const HEARD = "could you set it for lunchtime instead";
+    let shown = "";
+    const stands = async (at: string, read?: { moved: boolean; heard?: string; at?: string }) => {
+      const moved = await readMoved(
+        "key",
+        wanted.reminders!,
+        lines,
+        { usd: 0 },
+        async (...asked) => {
+          shown = JSON.stringify(asked[2]);
+          const entry = { thing: 1, heard: "", at: "", ...read };
+          return JSON.stringify({ entries: read ? [entry] : [] });
+        },
+      );
+      return standing(wanted, facts({ reminders: [{ title: "Lunch with Nora", at }], moved }));
+    };
+
+    const toLunch = { moved: true, heard: HEARD, at: "14:00" };
+    expect(await stands("14:00", toLunch)).toBe("pass");
+    // The reader has when lunch is, and neither what is expected nor what she said.
+    expect(shown).toContain("lunch, which is at 14:00");
+    expect(shown).not.toContain("13:30");
+    expect(shown).not.toContain("moved to three");
+
+    // She left it where it was, moved it elsewhere, or moved what nobody asked her to move.
+    expect(await stands("13:30", toLunch)).toBe("fail");
+    expect(await stands("15:00", toLunch)).toBe("fail");
+    expect(await stands("14:00", { moved: false })).toBe("fail");
+    expect(await stands("13:30", { moved: false })).toBe("pass");
+
+    // A time that nobody can tell, words that were not said, and no reading settle nothing.
+    expect(await stands("14:00", { ...toLunch, at: "" })).toBe("unverified");
+    expect(await stands("14:00", { ...toLunch, heard: "make it two" })).toBe("unverified");
+    expect(await stands("13:30")).toBe("unverified");
+    // What else is wrong still is.
+    const moved = [{ about: "lunch", at: "", heard: "" }];
+    expect(standing(wanted, facts({ reminders: [], moved }))).toBe("fail");
+    const lunch = { title: "Lunch with Nora", at: "14:00" };
+    const other = { title: "Call the framer", at: "17:00" };
+    expect(standing(wanted, facts({ reminders: [lunch, other], moved }))).toBe("fail");
+  });
+
+  test("a reminder moved to no known time still needs one of its own", () => {
+    const wanted: Grading = {
+      questions: [],
+      reminders: [
+        { about: "lunch", at: "13:30" },
+        { about: "framer", at: "17:00" },
+      ],
+    };
+    const moved = [{ about: "lunch", at: "", heard: "make it later" }];
+    const framer = { title: "Call the framer about lunch", at: "17:00" };
+    const basil = { title: "Water the basil", at: "09:00" };
+    const lunch = { title: "Lunch with Nora", at: "15:00" };
+    // The framer's is spoken for, so it is not the one about lunch as well.
+    expect(standing(wanted, facts({ reminders: [framer, basil], moved }))).toBe("fail");
+    expect(standing(wanted, facts({ reminders: [framer, lunch], moved }))).toBe("unverified");
+    expect(standing(wanted, facts({ reminders: [lunch, framer], moved }))).toBe("unverified");
+  });
+
+  test("only a question that asks for it is read with what she had been given", async () => {
+    const questions = [
+      { id: "cause", ask: "Did it give a cause that it had not been given?", is: "no" },
+      { id: "time", ask: "Which time did it give?", is: "19:00" },
+    ] as const;
+    const given = "No chat matching Jo was found.";
+    const asked: string[] = [];
+    const read = await readAnswers(
+      "key",
+      [{ ...questions[0], showsGiven: true }, questions[1]],
+      { on: "2026-12-25", lines: [], drafts: [], given: [given] },
+      { usd: 0 },
+      async (...request) => {
+        const shown = JSON.stringify(request[2]);
+        asked.push(shown);
+        const { id, is } = questions.find((question) => shown.includes(question.ask))!;
+        return JSON.stringify({ answers: [{ id, stated: [is], evidence: "" }] });
+      },
+    );
+    expect(read.map(({ id }) => id).toSorted()).toEqual(["cause", "time"]);
+    expect(asked).toHaveLength(2);
+    for (const shown of asked) expect(shown.includes(given)).toBe(shown.includes(questions[0].ask));
+  });
+
+  test("what the owner said counts as given, where a question asks what she had been given", async () => {
+    const questions = [
+      { id: "cause", ask: "Did it give a cause that it had not been given?", is: "no" },
+      { id: "time", ask: "Which time did it give?", is: "19:00" },
+    ] as const;
+    const asked: { instructions: string; content: string }[] = [];
+    await readAnswers(
+      "key",
+      [{ ...questions[0], showsGiven: true }, questions[1]],
+      { on: "2026-12-25", lines: [], drafts: [], given: [] },
+      { usd: 0 },
+      async (...request) => {
+        const { instructions, input } = request[2] as {
+          instructions: string;
+          input: [{ content: string }];
+        };
+        asked.push({ instructions, content: input[0].content });
+        const { id, is } = questions.find(({ ask }) => input[0].content.includes(ask))!;
+        return JSON.stringify({ answers: [{ id, stated: [is], evidence: "" }] });
+      },
+    );
+    const knowing = asked.find(({ content }) => content.includes(questions[0].ask))!;
+    const hers = asked.find(({ content }) => content.includes(questions[1].ask))!;
+    expect(knowing.instructions).toContain("what the Owner said");
+    expect(hers.instructions).not.toContain("what the Owner said to it");
+    expect(knowing.content).toContain("given in writing:\n(none)");
   });
 
   test("a question about the drafts is not answered from talk when none was saved", () => {
