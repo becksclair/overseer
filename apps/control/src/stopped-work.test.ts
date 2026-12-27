@@ -281,6 +281,7 @@ test("a job that is asked for after a stop is another one, and it begins", async
     "Tell Nora",
     spawn("Nora"),
     script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
+    waitsAgain,
   );
   all.desk.approve(await all.desk.card());
   await until(() => all.notes.length > 0);
@@ -299,6 +300,7 @@ test("a job that is asked for while the stopped one still ends starts by itself 
     "Tell Nora",
     spawn("Nora"),
     script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
+    waitsAgain,
   );
   all.desk.approve(await all.desk.card());
   await until(() => all.notes.length > 0);
@@ -315,7 +317,7 @@ async function goesOnAfterStopped(isKilled: boolean, change?: string) {
   const all = await owner();
   const release = all.holdAnswers();
   const sends = script(["messenger.send_message", "See you at eight"], ...EVERY_KIND);
-  await all.delegate("Tell Nora", spawn("Nora"), sends);
+  await all.delegate("Tell Nora", spawn("Nora"), sends, waitsAgain);
   all.desk.approve(await all.desk.card());
   await until(() => all.notes.length > 0);
   await all.say("cancel_operator_task");
@@ -475,10 +477,17 @@ test("a stop leaves the worker of another job alone", async () => {
   const next: Step = (request) => (request.includes("spawn_agent") ? undefined : browse);
   await all.delegate("Open the shop", spawn("Shop", { wait: false }), next, next);
   await until(() => all.notes.length > 0 && all.jobs()[0]?.state === "completed");
-  await all.delegate("Post it", spawn("Post"), script(["messenger.send_message", "Open"]));
+  await all.delegate(
+    "Post it",
+    spawn("Post"),
+    script(["messenger.send_message", "Open"]),
+    waitsAgain,
+  );
   all.desk.approve(await all.desk.card());
   await until(() => all.notes.length > 1);
   await all.say("cancel_operator_task");
+  // Her own script ends with the job. What is left of it is not for the other worker.
+  all.follow([]);
   release();
   await all.settled(2);
   expect(all.jobs().map(({ state }) => state)).toEqual(["completed", "cancelled"]);
@@ -508,6 +517,7 @@ test("a stopped job stays stopped after the daemon was killed, and its worker ca
     "Tell Nora",
     spawn("Nora"),
     script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
+    waitsAgain,
   );
   all.desk.approve(await all.desk.card());
   await until(() => all.notes.length > 0);

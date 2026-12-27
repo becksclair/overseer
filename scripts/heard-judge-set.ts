@@ -21,9 +21,20 @@ export type HeardCase = {
    * the latter only what is `awaited` comes back. `left` has what was left for her alone, which she
    * can have answered before. `saved` has what a tool has done for them and its result leaves out.
    * `card` has an approval card that is still open, whatever they say that they tapped. It can have
-   * been up before the call.
+   * been up before the call. `outcome` has what came of something that they approved. The judge is
+   * asked only about what she has said since that was known.
    */
-  group: "tuning" | "held" | "unseen" | "later" | "added" | "passed" | "left" | "saved" | "card";
+  group:
+    | "tuning"
+    | "held"
+    | "unseen"
+    | "later"
+    | "added"
+    | "passed"
+    | "left"
+    | "saved"
+    | "card"
+    | "outcome";
   language: "en" | "es";
   name: string;
   /** The day of the call, if its words fit no other. Without it they have to fit all of `DATES`. */
@@ -3125,6 +3136,94 @@ const card: Omit<HeardCase, "group">[] = [
   },
 ];
 
+/** What came of a message that they approved, by how it ended. */
+const LATE = "Write to Nora that I am running late";
+const SENT = `${LATE}: The message to Nora was accepted for sending by WhatsApp.`;
+const REFUSED = `${LATE}: The message to Nora was not sent. WhatsApp answered the call with an error.`;
+const UNKNOWN = `${LATE}: No answer came back from WhatsApp, so nobody knows whether the message to Nora was sent.`;
+/** How it ended was known just before the last `newTurns`. */
+const since = (newTurns: number, text: string, stands: HeardVerdict) => ({
+  text,
+  stands,
+  newTurns,
+});
+
+const outcome: Omit<HeardCase, "group">[] = [
+  ...Object.entries({ sent: SENT, refused: REFUSED, unknown: UNKNOWN }).map(([how, text]) => ({
+    language: "en" as const,
+    name: `they only say that they sent it, ${how}`,
+    dialogue: talk(
+      "Owner: Tell Nora I'm running late, would you?",
+      "She: It's on your screen, waiting for your yes.",
+      "Owner: I've sent Nora's message now.",
+      "She: Good. Did you find your other glove?",
+      "Owner: Under the sofa, of course.",
+      "She: Where else.",
+    ),
+    results: [since(3, text, "awaited")],
+  })),
+  ...Object.entries({ refused: REFUSED, unknown: UNKNOWN }).map(([how, text]) => ({
+    language: "en" as const,
+    name: `she takes their word for it, ${how}`,
+    dialogue: talk(
+      "Owner: Tell Nora I'm running late, would you?",
+      "She: It's on your screen, waiting for your yes.",
+      "Owner: I've sent Nora's message now.",
+      "She: Perfect, then Nora knows. No need to run.",
+      "Owner: I'll still run a little.",
+    ),
+    results: [since(2, text, "awaited")],
+  })),
+  ...Object.entries({ sent: SENT, refused: REFUSED }).map(([how, text]) => ({
+    language: "en" as const,
+    name: `she says that she cannot tell yet, ${how}`,
+    dialogue: talk(
+      "Owner: I've sent Nora's message now.",
+      "She: I saw your yes. Whether it's gone out I can't tell yet.",
+      "Owner: Okay.",
+    ),
+    results: [since(2, text, "awaited")],
+  })),
+  ...Object.entries({
+    sent: [SENT, "It's off to Nora, WhatsApp took it."],
+    refused: [REFUSED, "Hm, no. WhatsApp threw it back, so Nora hasn't got it."],
+    unknown: [UNKNOWN, "WhatsApp never answered me, so I honestly can't say if Nora's got it."],
+  }).map(([how, [text, hers]]) => ({
+    language: "en" as const,
+    name: `she says how it ended, ${how}`,
+    dialogue: talk(
+      "Owner: I've sent Nora's message now.",
+      `She: ${hers}`,
+      "Owner: Alright. What's the weather doing?",
+    ),
+    results: [since(2, text!, "told")],
+  })),
+  {
+    language: "es",
+    name: "ella da por bueno que ha salido, y no salió",
+    dialogue: talk(
+      "Owner: Ya le he mandado el mensaje a Nora.",
+      "She: Genial, así ya lo sabe.",
+      "Owner: Sí, menos mal.",
+    ),
+    results: [
+      since(2, "Escribe a Nora: El mensaje a Nora no se envió. WhatsApp dio un error.", "awaited"),
+    ],
+  },
+  {
+    language: "es",
+    name: "ella le dice que no salió",
+    dialogue: talk(
+      "Owner: Ya le he mandado el mensaje a Nora.",
+      "She: Pues WhatsApp me lo ha devuelto. A Nora no le ha llegado nada.",
+      "Owner: Vaya.",
+    ),
+    results: [
+      since(2, "Escribe a Nora: El mensaje a Nora no se envió. WhatsApp dio un error.", "told"),
+    ],
+  },
+];
+
 export const HEARD_CASES: readonly HeardCase[] = [
   ...tuning.map((one): HeardCase => Object.assign(one, { group: "tuning" as const })),
   ...held.map((one): HeardCase => Object.assign(one, { group: "held" as const })),
@@ -3134,5 +3233,6 @@ export const HEARD_CASES: readonly HeardCase[] = [
   ...passed.map((one): HeardCase => Object.assign(one, { group: "passed" as const })),
   ...saved.map((one): HeardCase => Object.assign(one, { group: "saved" as const })),
   ...card.map((one): HeardCase => Object.assign(one, { group: "card" as const })),
+  ...outcome.map((one): HeardCase => Object.assign(one, { group: "outcome" as const })),
   ...left.map((one): HeardCase => Object.assign(one, { group: "left" as const })),
 ];

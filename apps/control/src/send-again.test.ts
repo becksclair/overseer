@@ -4,7 +4,7 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import { daemonParts, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { startBoundSession } from "./test-support.ts";
-import { CARDS, deleteHistory, startTypedWork, write } from "./typed-work-fixture.ts";
+import { CARDS, deleteHistory, startTypedWork, waitsAgain, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -145,7 +145,7 @@ test.each([
 
 test("a request that sent a message before it failed asks the owner to check first", async () => {
   const { work, mac, type, end } = await onTheMac();
-  work.follow([write("The kettle is here"), "fails", "fails"]);
+  work.follow([write("The kettle is here"), waitsAgain, "fails", "fails"]);
   type("tell", "Tell Nora that the kettle is here");
   mac.approve(await mac.card());
   expect(await end(1)).toMatchObject({

@@ -776,6 +776,21 @@ export class PluginApprovals {
   }
 
   /**
+   * Since when it was known what came of all that the owner had approved for this task `by` then.
+   * What is still being done counts as it stood then. Undefined if they had approved nothing.
+   */
+  outcomeKnownAt(
+    sessionId: string,
+    taskId: string | undefined,
+    by = Date.now(),
+  ): number | undefined {
+    const known = (this.#cards.get(sessionId) ?? [])
+      .filter((card) => card.taskId === taskId && card.state !== "waiting" && card.at <= by)
+      .map(({ state, since }) => (state === "approved" ? by : Math.min(since, by)));
+    return known.length ? Math.max(...known) : undefined;
+  }
+
+  /**
    * The cards, after forgetting what a cut took from the thread. A delivery that the thread has not
    * recorded yet stays in doubt: a waiting prompt keeps what it says of a card. One of an earlier
    * process that is not recorded never will be.

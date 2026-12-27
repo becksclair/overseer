@@ -972,6 +972,9 @@ type EndedEarly = {
   isLasting?: true;
 };
 
+/** What a call is given to say has to have this, also where nothing was approved. */
+type Known = { outcomeKnownAt: number | undefined };
+
 export type OperatorRuntimeOptions = Omit<
   ControlServiceOptions,
   | "afterCommit"
@@ -1158,22 +1161,23 @@ export type OperatorRuntimeOptions = Omit<
     isCallActive?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     ownerSpeechPending?(voiceSessionId: string): boolean;
     hasUnsettledTurns?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
-    sendFunctionOutput(input: {
-      voiceSessionId: string;
-      providerSessionId: string;
-      providerCallId: string;
-      output: unknown;
-      createResponse?: boolean;
-      responseInstructions?: string;
-      sources?: Sources;
-      request?: string | undefined;
-      notesToHer?: readonly NoteToHer[];
-      isPending?: () => boolean;
-      changedSince?: (() => string | undefined) | undefined;
-      beforeTold?: () => void;
-      onHeard?: (states: readonly HeardState[]) => void;
-      onTold?: () => void;
-    }): Promise<"held_back" | "dropped" | void>;
+    sendFunctionOutput(
+      input: {
+        voiceSessionId: string;
+        providerSessionId: string;
+        providerCallId: string;
+        output: unknown;
+        createResponse?: boolean;
+        responseInstructions?: string;
+        request?: string | undefined;
+        notesToHer?: readonly NoteToHer[];
+        isPending?: () => boolean;
+        changedSince?: (() => string | undefined) | undefined;
+        beforeTold?: () => void;
+        onHeard?: (states: readonly HeardState[]) => void;
+        onTold?: () => void;
+      } & ({ sources?: undefined; outcomeKnownAt?: undefined } | ({ sources?: Sources } & Known)),
+    ): Promise<"held_back" | "dropped" | void>;
     /** A result that the device of the call gives her itself. */
     followLateResult?(
       call: { voiceSessionId: string; providerSessionId: string },
@@ -1210,7 +1214,7 @@ export type OperatorRuntimeOptions = Omit<
     setOwnerBriefingCoverage?(call: CallIdentity, areas: readonly OwnerBriefingArea[]): void;
     followResult?(
       call: CallIdentity,
-      result: Omit<StoredAnswer, "turns">,
+      result: Omit<StoredAnswer, "turns"> & Known,
       givenAtMs?: number,
     ): void;
     /** What the voice said last in private on the call, with the turn that came first after it. */
@@ -1239,21 +1243,25 @@ export type OperatorRuntimeOptions = Omit<
      * rule Overseer enforces, not outside data. `toSay` is asked for once they
      * are not speaking, for her to say. One that waits is dropped if it is not `isCurrent` by then.
      */
-    noteWatch?(input: {
-      voiceSessionId: string;
-      providerSessionId: string;
-      key: string;
-      brief: string;
-      sources?: Sources;
-      standing?: { whenSending?: string };
-      bare?: boolean;
-      isMinor?: boolean;
-      toSay?: () => string | undefined;
-      thisConnectionOnly?: boolean;
-      isPassing?: boolean;
-      isCurrent?: () => boolean;
-      onDropped?: () => void;
-    }): boolean;
+    noteWatch?(
+      input: {
+        voiceSessionId: string;
+        providerSessionId: string;
+        key: string;
+        brief: string;
+        sources?: Sources;
+        standing?: { whenSending?: string };
+        bare?: boolean;
+        isMinor?: boolean;
+        thisConnectionOnly?: boolean;
+        isPassing?: boolean;
+        isCurrent?: () => boolean;
+        onDropped?: () => void;
+      } & (
+        | { toSay?: undefined; outcomeKnownAt?: undefined }
+        | ({ toSay?: () => string | undefined } & Known)
+      ),
+    ): boolean;
     /** How far one of these has got, if the call has it. */
     reachOf?(voiceSessionId: string, key: string): FactReach | undefined;
     bindVisualTurnGeneration?(input: {
@@ -4852,6 +4860,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return changed && controlPrompts(sessionLocale(sessionId)).cardsChanged(changed);
   };
 
+  /**
+   * From when on she can have told what came of what the owner approved for a task, in a text that
+   * was written then or now. Every way to tell it goes by this, on a call and after it.
+   */
+  const outcomeKnownAt = (
+    sessionId: string,
+    task: string | undefined,
+    at?: string | null,
+  ): number | undefined =>
+    service.cardOutcomeKnownAt(sessionId, task, at ? Date.parse(at) : undefined);
+
   /** What the owner may not have heard on a call that goes on after a restart. */
   const stillUnheardOn = (sessionId: string, callId: string): StillUnheard => {
     const none = { answers: [], looks: [] };
@@ -4879,6 +4898,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             states,
             sentAt: Date.parse(event.createdAt),
             changedSince: cardsChangedSince(sessionId, writtenAt(ledger.database, event, told)),
+            outcomeKnownAt: outcomeKnownAt(sessionId, task, event.createdAt),
             // The source of a part can be taken back while the rest still runs.
             isPending: isPartOnly
               ? () => !callRecords.unheard(sessionId, callId)?.parts[id]?.includes("settled")
@@ -5000,6 +5020,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       restsOn: { tasks: [ended] },
       bare: true,
       toSay: () => earlierWorkEnded(work, true),
+      outcomeKnownAt: outcomeKnownAt(voiceSessionId, ended),
     });
     if (isTold) ledger.presentedLateOutcome(candidateId);
   };
@@ -5358,6 +5379,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         providerCallId: claimed.providerCallId,
         beforeTold: noteBeforeResult,
         changedSince,
+        outcomeKnownAt: outcomeKnownAt(claimed.sessionId, claimed.taskId, event.createdAt),
         onHeard,
         onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId),
         ...withNotesToHer(claimed.sessionId, output, [event.payload, ...repliesOf(task)]),
@@ -6627,6 +6649,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               about: forCall,
               sources,
               request: request && work.about,
+              outcomeKnownAt: outcomeKnownAt(sessionId, work.taskId),
               states: [],
               isPending,
               onHeard: () => {},
@@ -6656,6 +6679,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           return options.judgeJob!(input, dispatch ? taskUsageCall(dispatch) : undefined);
         }
       : undefined,
+    outcomeKnownAt,
     // Nor while somebody else's phone call has the session, when nobody may read what its workers
     // found: without that the outcome would be recorded short of it.
     callActive: (sessionId) => isCallUp(sessionId) || !isOwnersSession(sessionId),
@@ -9558,6 +9582,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (noted) noted.heard = states;
         },
         onTold: () => void waitsTold.add(approvalId),
+        // Nothing has come of it yet.
+        outcomeKnownAt: undefined,
       },
     );
   };
@@ -9618,6 +9644,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             if (since.state === "waiting") return approvalCardBrief(told, "new card");
           },
         }),
+        // A Reset can have taken the card away. What came of it is known by now.
+        outcomeKnownAt: outcomeKnownAt(change.sessionId, change.taskId) ?? Date.now(),
       });
       if (!isNoted) continue;
       cardsNoted.set(noteKey, {
@@ -9667,6 +9695,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         states: [],
         isPending: () => done.stillHolds() && isTheirs(),
         onHeard: () => {},
+        // It was done without asking them.
+        outcomeKnownAt: undefined,
       },
       done.atMs,
     );
@@ -12743,6 +12773,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         changedSince: replies.length
           ? cardsChangedSince(task.sessionId, oldestOf(replies, Date.now()))
           : undefined,
+        outcomeKnownAt: replies.length ? outcomeKnownAt(task.sessionId, task.taskId) : undefined,
         onHeard: (states) => keepStates(delegation, "parts", eventsOf(replies), states),
         restsOn: hasWords ? { tasks: [task.taskId] } : NOTHING,
       });
@@ -15161,6 +15192,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const changedSince = finishedAt
           ? cardsChangedSince(sessionId, Date.parse(finishedAt))
           : undefined;
+        const asked = options.brainSubagents?.results.requestOf(handle);
         // What it was to find is worded by the request that started it, like its name.
         const named = helperNameSources({ ledger, service }, sessionId, handle);
         const task = named && (result.about ?? result.taskName);
@@ -15177,6 +15209,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             isPending,
             isKnown,
             changedSince,
+            outcomeKnownAt: outcomeKnownAt(sessionId, asked, finishedAt),
             onHeard,
             onTold,
           },
@@ -16478,6 +16511,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             providerCallId,
             output: { status, ...(what !== undefined && { what }) },
             ...(sources && { sources }),
+            outcomeKnownAt: undefined,
             restsOn: NOTHING,
           }),
         );
@@ -16768,6 +16802,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       spokenOver?: true;
       afterHiddenQuestion?: true;
       hiddenBefore?: TurnPlace;
+      heardFrom?: number;
       sources?: Sources;
     },
     optionsOverride?: {
@@ -16780,6 +16815,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (turn.analysis) return;
     const preSanitized = optionsOverride?.preSanitized === true;
     const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
+    jobAlerts.spoke(turn.voiceSessionId, turnId, turn.heardFrom);
     const phoneEntry =
       optionsOverride?.capturedEntry ?? phoneTrustSessions.get(turn.voiceSessionId);
     const words = turn.isNotShown ? REPLY_NOT_SHOWN : turn.text;
@@ -16880,6 +16916,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     spokenOver?: true;
     afterHiddenQuestion?: true;
     hiddenBefore?: TurnPlace;
+    heardFrom?: number;
     sources?: Sources;
   }): Promise<void> => {
     if (turn.analysis) return Promise.resolve();
@@ -17631,6 +17668,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       spokenOver?: true;
       afterHiddenQuestion?: true;
       hiddenBefore?: TurnPlace;
+      heardFrom?: number;
       sources?: Sources;
     }) {
       const connection = openAiConnections.get(turn.voiceSessionId);

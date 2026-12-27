@@ -327,6 +327,7 @@ async function mailbox(
     unknownAt: (writtenAt: number) => approvals.unknownAt(sessionId, 1, writtenAt),
     changedSince: (writtenAt: number, generation = 1) =>
       approvals.changedSince(sessionId, generation, writtenAt),
+    outcomeKnownAt: (by?: number) => approvals.outcomeKnownAt(sessionId, scope.taskId, by),
     goOn: (from: number, to: number) => approvals.goOn(sessionId, from, to),
     cardSince: (approvalId: string) => approvals.cardSince({ sessionId, approvalId }),
     binding: { sessionId, threadGeneration: 1, isCurrent: () => true, authorizePluginCall },
@@ -1630,6 +1631,38 @@ describe("what a text cannot say of a card that was open when it was written", (
       "Desde entonces ha cambiado una tarjeta de aprobación: se cerró sin respuesta. Otra que ya estaba abierta sigue esperando. Ahora espera una más reciente.",
     );
   });
+});
+
+test("what came of an approval is known once the plugin has answered", async () => {
+  await using mail = await mailbox();
+  const [started, delivered] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  mail.state.sending = { started: started.resolve, delivered: delivered.promise };
+  const sending = mail.run(send);
+  const card = await mail.card();
+  const whileItWaits = await now();
+  expect(mail.outcomeKnownAt()).toBeUndefined();
+
+  mail.answer(card.approvalId, "approve");
+  await started.promise;
+  const underWay = await now();
+  // That is as much as anybody knows so far.
+  expect(mail.outcomeKnownAt(underWay)).toBe(underWay);
+  delivered.resolve();
+  await sending;
+  const answered = await now();
+  const knownAt = mail.outcomeKnownAt()!;
+  expect(knownAt).toBeGreaterThan(underWay);
+  expect(knownAt).toBeLessThanOrEqual(answered);
+  // A text from before that says how it stood then.
+  expect([mail.outcomeKnownAt(underWay), mail.outcomeKnownAt(whileItWaits)]).toEqual([
+    underWay,
+    undefined,
+  ]);
+
+  const second = mail.run(send);
+  mail.answer((await mail.card()).approvalId, "deny");
+  await second;
+  expect(mail.outcomeKnownAt()).toBe(knownAt);
 });
 
 test("characters a reader cannot see are left out and pointed out", async () => {

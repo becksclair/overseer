@@ -16,7 +16,7 @@ import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { isWithheldFromMemory } from "./private-memory.ts";
 import { callOf, helperSource, recordSources } from "./source-labels.ts";
 import { controlPrompts } from "./prompts/index.ts";
-import { startTypedWork, write } from "./typed-work-fixture.ts";
+import { startTypedWork, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -70,8 +70,8 @@ async function onCall(call: "standard" | "later" = "standard") {
     desk,
     voice,
     /** The owner asks, and a worker writes this. */
-    asks(text: string) {
-      work.follow([write(text)]);
+    asks(text: string, then: Step[] = [waitsAgain]) {
+      work.follow([write(text), ...then]);
       desk.socket.send(task("mac", epoch, "send", `Tell Nora: ${READ_OUT}`));
     },
     /** What the call was given of the card itself, and not of the request that was typed. */
@@ -341,7 +341,8 @@ describe("a message that waits for the owner's approval during a call", () => {
 
   test("is not told to a caller who takes the line while it waits", async () => {
     const { work, desk, voice, asks, texts, unseen } = await onCall("later");
-    asks(WRITTEN);
+    // The caller ends the request, which can wait for nothing then.
+    asks(WRITTEN, []);
     const card = await desk.card();
     await openCall(work.runtime, "mac", desk.socket.epoch, { sessionChannel: "phone_call" });
     desk.approve(card);
@@ -392,7 +393,7 @@ async function onAnotherDevice(...calls: ("pocket" | "line" | "newer")[]) {
     desk,
     starts,
     asks(text = WRITTEN) {
-      work.follow([write(text)]);
+      work.follow([write(text), waitsAgain]);
       desk.socket.send(task("mac", desk.socket.epoch, "send", `Tell Nora: ${READ_OUT}`));
     },
     /** What a call was told of the card. How the request ended is told as well. */

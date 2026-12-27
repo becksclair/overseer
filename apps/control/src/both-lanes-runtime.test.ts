@@ -951,7 +951,12 @@ describe("on a later call, while the work of an earlier one goes on", () => {
         instruction,
       });
     const { hangUp } = await all.begin();
-    all.work.follow([write("See you at eight"), { says: "Sent." }, { says: "Tom it is." }]);
+    all.work.follow([
+      write("See you at eight"),
+      waitsAgain,
+      { says: "Sent." },
+      { says: "Tom it is." },
+    ]);
     await send("line-1", "delegate_to_operator", "Tell Nora about eight");
     await hangUp();
     const card = await (await all.owner()).card();
