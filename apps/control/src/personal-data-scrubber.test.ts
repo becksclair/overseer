@@ -425,9 +425,7 @@ test("hardens section stripping against BOM, unclosed/inline fences, fake closer
 
   // 5. Linear performance (no cubic ReDoS on long headings with trailing spaces)
   expect(stripForbiddenMarkdownSections(longHeading(3000)).text).not.toContain("secret");
-  expect(
-    await growth((spaces) => stripForbiddenMarkdownSections(longHeading(spaces)), 3000),
-  ).toBeLessThan(8);
+  expect(await growth(3000, longHeading, stripForbiddenMarkdownSections)).toBeLessThan(8);
 });
 
 test("catches 1-char trailing IBAN groups, lowercase IBANs, Markdown/table/JSON secrets, sensitive object keys, OTP/2FA, slash NSS and dotted DNI without corrupting benign prose", () => {
@@ -525,17 +523,22 @@ test("blocks Setext breakout inside forbidden sections, colon-inside-bold secret
   });
 
   // 64KB adversarial inputs must complete in linear time
-  const bombs: Array<(size: number) => unknown> = [
-    (size) => stripForbiddenMarkdownSections(`## ${"[".repeat(size)}`),
-    (size) => stripForbiddenMarkdownSections(`## ${"[[".repeat(size / 2)}`),
-    (size) => stripForbiddenMarkdownSections(`## x${" ".repeat(size)}!`),
-    (size) => stripForbiddenMarkdownSections(`## ${":".repeat(size)}!`),
-    (size) => stripForbiddenMarkdownSections(`## ${"<".repeat(size)}`),
-    (size) => stripForbiddenMarkdownSections("```a\n".repeat(size / 5)),
-    (size) => scrubPersonalData(`IBAN AA00${"a".repeat(41)} `.repeat(size / 51)),
-    (size) => scrubPersonalData(`AA00${"a".repeat(41)} `.repeat(size / 46)),
+  const documents: Array<(size: number) => string> = [
+    (size) => `## ${"[".repeat(size)}`,
+    (size) => `## ${"[[".repeat(size / 2)}`,
+    (size) => `## x${" ".repeat(size)}!`,
+    (size) => `## ${":".repeat(size)}!`,
+    (size) => `## ${"<".repeat(size)}`,
+    (size) => "```a\n".repeat(size / 5),
   ];
-  for (const bomb of bombs) expect(await growth(bomb, 16_000)).toBeLessThan(8);
+  for (const document of documents)
+    expect(await growth(16_000, document, stripForbiddenMarkdownSections)).toBeLessThan(8);
+  const accountLike: Array<(size: number) => string> = [
+    (size) => `IBAN AA00${"a".repeat(41)} `.repeat(size / 51),
+    (size) => `AA00${"a".repeat(41)} `.repeat(size / 46),
+  ];
+  for (const input of accountLike)
+    expect(await growth(16_000, input, scrubPersonalData)).toBeLessThan(8);
 });
 
 test("records canonical section names only, redacts NBSP/Unicode-space IBANs and cards, and safely defines __proto__ without prototype mutation", () => {

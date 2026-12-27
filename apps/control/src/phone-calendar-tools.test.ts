@@ -1756,44 +1756,46 @@ describe("Neon security hardening regressions", () => {
       ),
     ).toThrow();
 
-    let dots = 40_000;
-    const { deps } = makeDeps(async () =>
-      jsonResponse({
-        timeZone: "Not/A/Zone <script>",
-        items: [
-          {
-            id: "nullable-busy",
-            status: "confirmed",
-            summary: "Dinner whereby.com/secret around.co/r/123",
-            attendees: [{ email: null }],
-            organizer: { email: null },
-            start: { dateTime: "2026-12-19T18:00:00Z" },
-            end: { dateTime: "2026-12-19T19:00:00Z" },
-          },
-          {
-            id: "work-in-desc",
-            status: "confirmed",
-            summary: "Leo Architecture",
-            description: "Brave internal engineering sprint planning",
-            start: { dateTime: "2026-12-19T20:00:00Z" },
-            end: { dateTime: "2026-12-19T21:00:00Z" },
-          },
-          {
-            id: "custom-nonword",
-            status: "confirmed",
-            summary: "Discuss #eng roadmap",
-            start: { dateTime: "2026-12-19T21:00:00Z" },
-            end: { dateTime: "2026-12-19T22:00:00Z" },
-          },
-          {
-            id: "redos-summary",
-            status: "confirmed",
-            summary: "a.".repeat(dots),
-            start: { dateTime: "2026-12-20T09:00:00Z" },
-            end: { dateTime: "2026-12-20T10:00:00Z" },
-          },
-        ],
-      }),
+    const written = JSON.stringify({
+      timeZone: "Not/A/Zone <script>",
+      items: [
+        {
+          id: "nullable-busy",
+          status: "confirmed",
+          summary: "Dinner whereby.com/secret around.co/r/123",
+          attendees: [{ email: null }],
+          organizer: { email: null },
+          start: { dateTime: "2026-12-19T18:00:00Z" },
+          end: { dateTime: "2026-12-19T19:00:00Z" },
+        },
+        {
+          id: "work-in-desc",
+          status: "confirmed",
+          summary: "Leo Architecture",
+          description: "Brave internal engineering sprint planning",
+          start: { dateTime: "2026-12-19T20:00:00Z" },
+          end: { dateTime: "2026-12-19T21:00:00Z" },
+        },
+        {
+          id: "custom-nonword",
+          status: "confirmed",
+          summary: "Discuss #eng roadmap",
+          start: { dateTime: "2026-12-19T21:00:00Z" },
+          end: { dateTime: "2026-12-19T22:00:00Z" },
+        },
+        {
+          id: "redos-summary",
+          status: "confirmed",
+          summary: "LONG",
+          start: { dateTime: "2026-12-20T09:00:00Z" },
+          end: { dateTime: "2026-12-20T10:00:00Z" },
+        },
+      ],
+    });
+    const page = (dots: number) => written.replace("LONG", "a.".repeat(dots));
+    let served = page(40_000);
+    const { deps } = makeDeps(
+      async () => new Response(served, { headers: { "content-type": "application/json" } }),
     );
 
     const binding = phoneCalendarList(
@@ -1803,11 +1805,11 @@ describe("Neon security hardening regressions", () => {
 
     const list = () => binding.invoke(phoneCalendarListToolName, {}, call);
     const result = await list();
-    const listed = (size: number) => {
-      dots = size;
+    const listed = (next: string) => {
+      served = next;
       return list();
     };
-    expect(await growth(listed, 10_000)).toBeLessThan(8);
+    expect(await growth(10_000, page, listed)).toBeLessThan(8);
 
     const data = (
       result as {
