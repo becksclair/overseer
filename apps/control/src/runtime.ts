@@ -367,6 +367,7 @@ import {
   TYPED_ELSEWHERE,
   TYPED_TOO,
   MEMORY_FOUND,
+  MEMORY_RULES_REMOVED,
   MEMORY_UNANSWERED,
   MEMORY_UNTRACED,
   NO_TOOLS,
@@ -7328,13 +7329,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!isAllowed()) return;
     if (!memories) return { text: MEMORY_UNANSWERED[about], sources: [], untrusted: [] };
     const traced = memories.filter(({ isOwn, sources = [] }) => isOwn || holdsOutsideText(sources));
-    const untraced = traced.length < memories.length && MEMORY_UNTRACED[about];
-    const told = formatHindsightMemories(traced, {
+    // Told beside a new order, an old one was followed again although its mark said the rule is gone.
+    const holding = traced.filter(({ rulesRemoved }) => !rulesRemoved);
+    const leftOut = [
+      traced.length < memories.length && MEMORY_UNTRACED[about],
+      holding.length < traced.length && MEMORY_RULES_REMOVED,
+    ]
+      .filter(Boolean)
+      .join("\n");
+    const told = formatHindsightMemories(holding, {
       maxItems: RECALLED_ITEMS,
       exclude: (task.toldMemories ??= new Map()),
       timeZone: options.ownerClock?.timeZone,
     });
-    if (!told.length) return untraced ? { text: untraced, sources: [], untrusted: [] } : undefined;
+    if (!told.length) return leftOut ? { text: leftOut, sources: [], untrusted: [] } : undefined;
     noteToldItems(task.toldMemories, told);
     const lines = told.map(({ text }) => `- ${text}`).join("\n");
     const sources = asCarried(joinSources(told.map((item) => item.sources ?? [])));
@@ -7343,7 +7351,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       text: [
         MEMORY_FOUND[about],
         `--- BEGIN LONG-TERM MEMORY ---\n${lines.replace(/-{3,}/gu, "-")}\n--- END LONG-TERM MEMORY ---`,
-        untraced,
+        leftOut,
       ]
         .filter(Boolean)
         .join("\n"),

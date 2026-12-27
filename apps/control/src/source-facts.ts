@@ -147,6 +147,9 @@ export const MEMORY_UNTRACED = {
   addition:
     "Long-term memory has more on the words of this message that is not given here, because there is no record of where it came from. It can be somebody else's claim. memory_recall shows it.",
 };
+/** The same where some of it is left out because standing rules made from it were removed. */
+export const MEMORY_RULES_REMOVED =
+  "Some memories that fit are from when standing rules were made that have been removed since. They are not given here. memory_recall shows them, marked as such.";
 /** The same where it took too long or failed. */
 export const MEMORY_UNANSWERED = {
   request:

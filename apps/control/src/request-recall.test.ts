@@ -14,7 +14,12 @@ import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
 import { isWithheldFromMemory } from "./private-memory.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import { MEMORY_FOUND, MEMORY_UNANSWERED, MEMORY_UNTRACED } from "./source-facts.ts";
+import {
+  MEMORY_FOUND,
+  MEMORY_RULES_REMOVED,
+  MEMORY_UNANSWERED,
+  MEMORY_UNTRACED,
+} from "./source-facts.ts";
 import { STARTUP_HINDSIGHT_DOSSIER_QUERY } from "./live-context-briefing.ts";
 import {
   CARDS,
@@ -517,6 +522,24 @@ test.each([
     expect(told(at).includes(USUAL.text)).toBe(found.length > 1);
     // So the request holds nothing but the owner's own.
     expect(at.questions[0]!.sources).not.toContain("background");
+  },
+);
+
+const REMOVED = { ...USUAL, text: "Always sign as the lighthouse.", rulesRemoved: 1 };
+const CHANGED = { ...USUAL, text: "Always send it by courier.", rulesChanged: 1 };
+test.each([
+  ["alone", [REMOVED]],
+  ["beside one with a rule that was changed", [REMOVED, CHANGED]],
+  ["not at all", [CHANGED]],
+])(
+  "a memory from which a rule was made that is gone, found %s, is left out, and the request says so",
+  async (_, found) => {
+    const work = await start(async () => found);
+    await work.mac.say("order", ORDER, [], [{ says: "Done." }]);
+    const text = told(work);
+    expect(text).not.toContain(REMOVED.text);
+    expect(text.includes(MEMORY_RULES_REMOVED)).toBe(found.includes(REMOVED));
+    expect(text.includes(CHANGED.text)).toBe(found.includes(CHANGED));
   },
 );
 
