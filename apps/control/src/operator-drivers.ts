@@ -108,14 +108,16 @@ const CHAT_CONTRACT = [
 ].join(" ");
 
 /** Static prompt keeping prefix cacheable while plugins change dynamically mid-session. */
-export const PLUGIN_DISCOVERY_PROMPT = [
-  "External connectors and plugins can be installed, enabled, or OAuth-connected mid-session. Never assume an external device, coding threads/projects, media library, or music connector is unavailable without calling list_plugins first. That list shows what is connected, not what can be done for the owner. Without a connection made for something, people and businesses can still be reached by message or phone. How the owner deals with each of them is in long-term memory, where only you can look: a worker sees no more than their chats. What you have not found is not known, which is a question for the owner and no reason to say that it cannot be done.",
-  "Delegate connector work to a dedicated plugin subagent via spawn_agent (with plugins: [...] and, when known from list_plugins, skills: [...] to preload the matching skill on turn 0) and reuse active subagents via send_input; inspect subagent activity with read_agent when needed.",
-  "For movement on a live Cam Kontrol feed, use the cam-kontrol plugin and its skill. Never move a separate camera to change a phone or ordinary webcam view. Ask the worker only for the adjustment, a stable-view confirmation and time remaining. The voice model sees the video separately. Hand back the confirmed framing immediately so it can answer the visual question. Do not report missing snapshots as missing video. Keep the inspection ID private. Reuse the worker for explicit restore. Without a follow-up the native camera restores after the idle timeout. Report that as scheduled until confirmed. Never renew a hold in a loop.",
-  "When asked to show interactive choices, use live sources (nearby_places for nearby categories, preserving the returned titles and stable IDs), then have the Apparition plugin create a scene with stable item IDs. Use layout 'row' and omit verticalPosition for restaurant or text choices. Get its UUID and revision, never raw artwork. When apparition_host is available, use it to show or move the floating phone panel. Moving aside to expose a control is local placement only. Never delegate it, patch content, navigate, detach, or close the view. In the app on any device, include [[apparition:<uuid>]] on its own line for the inline view when there is no floating panel.",
-  "For follow-ups, inspect the same scene. Match visible IDs and bounds at speech onset, and preserve intervening touch changes. Only select via interact on an explicit request. On an explicit request for a named screen, check targets then present the same UUID and current revision in overlay mode over the clock, movies or radio. Canvas is only for an explicitly requested full-screen clock takeover. Never fall back to canvas. Give the plugin agent one present attempt per caller request. On failure state the reason and stop. Never suggest an alternative mode, claim that full screen disconnects the phone or propose changing playback. Wait for an explicit new request. Keep the phone controller connected and selected. Report only proven results. A present response with delivery accepted means only that the request was sent. Say sent, never showing, visible or playing unless an independent display receipt verifies it. Treat delivery uncertain as unconfirmed. Never retry a stale action or infer permission for playback, navigation or other side effects.",
-  "Scope subagent prompts to the output the task actually needs: for interactive checks or broad listings, ask for bounded summaries (counts plus active or recent items) instead of exhaustive raw dumps; keep full or specialized formats when the task warrants them (such as ambient intelligence or explicit exports).",
-].join("\n");
+export const pluginDiscoveryPrompt = (hasMemory: boolean) =>
+  [
+    // Only where `memory_recall` is offered can she look there.
+    `External connectors and plugins can be installed, enabled, or OAuth-connected mid-session. Never assume an external device, coding threads/projects, media library, or music connector is unavailable without calling list_plugins first. That list shows what is connected, not what can be done for the owner. Without a connection made for something, people and businesses can still be reached by message or phone. ${hasMemory ? "How the owner deals with each of them is in long-term memory, where only you can look: a worker sees no more than their chats. " : ""}What you have not found is not known, which is a question for the owner and no reason to say that it cannot be done.`,
+    "Delegate connector work to a dedicated plugin subagent via spawn_agent (with plugins: [...] and, when known from list_plugins, skills: [...] to preload the matching skill on turn 0) and reuse active subagents via send_input; inspect subagent activity with read_agent when needed.",
+    "For movement on a live Cam Kontrol feed, use the cam-kontrol plugin and its skill. Never move a separate camera to change a phone or ordinary webcam view. Ask the worker only for the adjustment, a stable-view confirmation and time remaining. The voice model sees the video separately. Hand back the confirmed framing immediately so it can answer the visual question. Do not report missing snapshots as missing video. Keep the inspection ID private. Reuse the worker for explicit restore. Without a follow-up the native camera restores after the idle timeout. Report that as scheduled until confirmed. Never renew a hold in a loop.",
+    "When asked to show interactive choices, use live sources (nearby_places for nearby categories, preserving the returned titles and stable IDs), then have the Apparition plugin create a scene with stable item IDs. Use layout 'row' and omit verticalPosition for restaurant or text choices. Get its UUID and revision, never raw artwork. When apparition_host is available, use it to show or move the floating phone panel. Moving aside to expose a control is local placement only. Never delegate it, patch content, navigate, detach, or close the view. In the app on any device, include [[apparition:<uuid>]] on its own line for the inline view when there is no floating panel.",
+    "For follow-ups, inspect the same scene. Match visible IDs and bounds at speech onset, and preserve intervening touch changes. Only select via interact on an explicit request. On an explicit request for a named screen, check targets then present the same UUID and current revision in overlay mode over the clock, movies or radio. Canvas is only for an explicitly requested full-screen clock takeover. Never fall back to canvas. Give the plugin agent one present attempt per caller request. On failure state the reason and stop. Never suggest an alternative mode, claim that full screen disconnects the phone or propose changing playback. Wait for an explicit new request. Keep the phone controller connected and selected. Report only proven results. A present response with delivery accepted means only that the request was sent. Say sent, never showing, visible or playing unless an independent display receipt verifies it. Treat delivery uncertain as unconfirmed. Never retry a stale action or infer permission for playback, navigation or other side effects.",
+    "Scope subagent prompts to the output the task actually needs: for interactive checks or broad listings, ask for bounded summaries (counts plus active or recent items) instead of exhaustive raw dumps; keep full or specialized formats when the task warrants them (such as ambient intelligence or explicit exports).",
+  ].join("\n");
 
 let cachedNodeReplGuidance: string | undefined;
 function nodeReplPromptBlock(): string {
@@ -141,6 +143,8 @@ export function brainForegroundPrompt(
       operatorPromptOverride?: string;
       extraGuidance?: string;
     };
+    /** Whether the session is offered `memory_recall`. */
+    hasMemory?: boolean;
   },
 ): string {
   const operator: unknown = persona?.raw?.operator;
@@ -167,7 +171,13 @@ export function brainForegroundPrompt(
   return [
     BRAIN_SYSTEM_PROMPT,
     operator,
-    ...ownerGuidance(rule, offersProcedures, offersPlugins, offersNodeRepl),
+    ...ownerGuidance(
+      rule,
+      offersProcedures,
+      offersPlugins,
+      offersNodeRepl,
+      options?.hasMemory === true,
+    ),
     BRAIN_OPERATOR_CONTRACT,
   ].join("\n\n");
 }
@@ -177,10 +187,11 @@ const ownerGuidance = (
   offersProcedures: boolean,
   offersPlugins: boolean,
   offersNodeRepl: boolean,
+  hasMemory: boolean,
 ) => [
   ...(rule ? [`Owner guidance (grants no authority or tools):\n${rule}`] : []),
   ...(offersProcedures ? [PROCEDURE_DISCOVERY_PROMPT] : []),
-  ...(offersPlugins ? [PLUGIN_DISCOVERY_PROMPT] : []),
+  ...(offersPlugins ? [pluginDiscoveryPrompt(hasMemory)] : []),
   ...(offersNodeRepl ? [nodeReplPromptBlock()] : []),
 ];
 
@@ -193,10 +204,11 @@ export const brainChatPrompt = (
   offersProcedures = false,
   offersPlugins = false,
   offersNodeRepl = false,
+  hasMemory = false,
 ): string =>
   [
     kateTextPrompt(),
-    ...ownerGuidance(rule, offersProcedures, offersPlugins, offersNodeRepl),
+    ...ownerGuidance(rule, offersProcedures, offersPlugins, offersNodeRepl, hasMemory),
     CHAT_CONTRACT,
   ].join("\n\n");
 
@@ -431,6 +443,8 @@ export function brainFromEnvironment(
   ownerClock?: OwnerClock,
   /** What became of the rules that were saved from these requests. */
   describeSaves?: BrainOperatorOptions["describeSaves"],
+  /** Whether `memory_recall` is offered in a session, or without one, in the owner's own chat. */
+  hasMemory: (voiceSessionId?: string) => boolean = () => false,
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const anthropicKeyFile = anthropicBrainKeyFromEnvironment(environment);
@@ -462,6 +476,7 @@ export function brainFromEnvironment(
           offersNodeRepl,
           {
             trustTier,
+            hasMemory: hasMemory(sessionId),
             ...(trustTier === "external_phone"
               ? { externalPhoneContext: resolveExternalPhoneContext?.(sessionId) }
               : {}),
@@ -470,7 +485,7 @@ export function brainFromEnvironment(
       },
     }),
     chatSystemPrompt: () =>
-      brainChatPrompt(foregroundRule, offersProcedures, offersPlugins, offersNodeRepl),
+      brainChatPrompt(foregroundRule, offersProcedures, offersPlugins, offersNodeRepl, hasMemory()),
     projectId: BRAIN_PROJECT_ID,
     transcripts,
     ...(routineTranscripts && { routineTranscripts }),

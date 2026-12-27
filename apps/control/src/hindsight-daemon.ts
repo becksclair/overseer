@@ -52,6 +52,14 @@ export function configureHindsight(
   if (memory) return new HindsightIntegration(memory, receipts, onError);
 }
 
+/**
+ * Whether `memory_recall` is offered in a session, for what its prompt says of memory. What is typed
+ * in the owner's own chat has a prompt for every session, and that chat always has a private persona.
+ */
+export const offersMemory =
+  (ledger: Ledger, hindsight: HindsightIntegration | undefined) => (sessionId?: string) =>
+    !!hindsight && (sessionId === undefined || mayUsePrivateMemory(ledger, sessionId));
+
 /** The Brain follows its own transcript. What is said on calls comes from the ledger. */
 export function startLedgerCapture(
   ledger: Ledger,

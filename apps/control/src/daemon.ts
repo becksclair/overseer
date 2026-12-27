@@ -92,7 +92,7 @@ import { configureDaemonLearning, daemonLearningExecutors } from "./learning/dae
 import { currentOwner } from "./routine-transcripts.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
 import { recalledSources } from "./hindsight-recall.ts";
-import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
+import { configureHindsight, offersMemory, startLedgerCapture } from "./hindsight-daemon.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import {
   configureFastmailRead,
@@ -847,6 +847,7 @@ async function startDaemon(
     savedOperatorOptions,
     ownerClock,
     (requests) => describeSaves(ledger.database, requests, clockIn(ownerClock.timeZone)),
+    offersMemory(ledger, hindsight),
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
