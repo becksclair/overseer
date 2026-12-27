@@ -39,6 +39,7 @@ import {
   reviewMessage,
   statedRepeat,
   together,
+  type Words,
 } from "./card-reasons.ts";
 import { note } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
@@ -374,6 +375,10 @@ const askedOn = ({
       : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
 
 const purchaseName = ({ shop, price }: { shop: string; price: string }) => `${price} at ${shop}`;
+const shownPurchase = (order: PurchaseOrder): Words => ({
+  en: shownLine(purchaseName(order), "a purchase"),
+  "es-ES": shownLine(`${order.price} en ${order.shop}`, "una compra"),
+});
 
 /** What the card for a call asks, in the words the operator hears it in. */
 export const callAsks = (
@@ -1265,7 +1270,7 @@ export class PluginApprovals {
           !mayPayTwice(thisCall, unclear);
         const orders = unclear.map(({ order }) => ({
           items: shownLine(order.items, "something"),
-          price: shownLine(purchaseName(order), "a price"),
+          price: shownPurchase(order),
         }));
         return {
           says: mayBeBought(orders, goesOn ? shownLine(plugin, "plugin") : undefined),
@@ -1720,18 +1725,17 @@ export class PluginApprovals {
         reason: "",
       };
       const language = cardLanguage(this.ledger, session);
-      const names = (order: PurchaseOrder) => shownLine(purchaseName(order), "a purchase");
       const reasons: Reason[] = [];
       if (message && doubt) reasons.push(doubt);
       else {
         const bought = purchases.filter(({ what }) => what.state === "approved");
         if (bought.length)
-          reasons.push(boughtBefore(bought.map(({ what }) => names(what.purchase!.order))));
+          reasons.push(boughtBefore(bought.map(({ what }) => shownPurchase(what.purchase!.order))));
         reasons.push(
           message
             ? reviewMessage
             : purchase
-              ? orderWaits(names(purchase))
+              ? orderWaits(shownPurchase(purchase))
               : isOwnTool
                 ? ownToolWaits(destructive)
                 : pluginWaits({
@@ -1740,6 +1744,11 @@ export class PluginApprovals {
                     tier: permissionTier,
                     destructive,
                     reachesOut: tool.annotations?.openWorldHint === true,
+                    usedBefore:
+                      !same &&
+                      madeEarlier({ plugin, server, tool }).some(
+                        ({ what }) => what.state !== "declined",
+                      ),
                     doubt,
                   }),
         );

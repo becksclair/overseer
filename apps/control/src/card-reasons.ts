@@ -10,7 +10,7 @@ import type { PluginPermissionTier } from "./plugin-state-store.ts";
 import { quotedLabel } from "./prompts/en.ts";
 
 /** What the owner reads, in each language that Overseer speaks. */
-type Words = Record<VoiceLocale, string>;
+export type Words = Record<VoiceLocale, string>;
 
 /**
  * Why the owner is asked. The card and its note in the inbox say it in their language: what waits,
@@ -102,11 +102,11 @@ export function ownTitle(
   return title && language === "es-ES" ? (OWN_TITLES_ES[title] ?? title) : title;
 }
 
-export const orderWaits = (order: string) =>
+export const orderWaits = ({ en, "es-ES": es }: Words) =>
   reason(
-    `An order is about to be placed: ${order}. If you approve, the last button is clicked once. If you do not, nothing is bought.`,
-    `An order is ready: ${order}. If you approve, it is placed once. If you do not, nothing is bought.`,
-    `Hay un pedido listo: ${order}. Si lo apruebas, se hace una sola vez. Si no, no se compra nada.`,
+    `An order is about to be placed: ${en}. If you approve, the last button is clicked once. If you do not, nothing is bought.`,
+    `An order is ready: ${en}. If you approve, it is placed once. If you do not, nothing is bought.`,
+    `Hay un pedido listo: ${es}. Si lo apruebas, se hace una sola vez. Si no, no se compra nada.`,
   );
 
 export const ownToolWaits = (destructive: boolean) =>
@@ -129,6 +129,7 @@ export function pluginWaits({
   tier,
   destructive,
   reachesOut,
+  usedBefore,
   doubt,
 }: {
   plugin: string;
@@ -137,6 +138,8 @@ export function pluginWaits({
   destructive: boolean;
   /** The plugin says that it acts on the world outside. */
   reachesOut: boolean;
+  /** An earlier run of the same request used it, for something else than this. */
+  usedBefore: boolean;
   doubt: Reason | undefined;
 }): Reason {
   const what = reason(
@@ -144,7 +147,7 @@ export function pluginWaits({
     `Kate is ready to use "${tool}" in "${plugin}".`,
     `Todo está listo para usar "${tool}" en "${plugin}".`,
   );
-  const why = whyPluginAsks({ plugin, tier, destructive, reachesOut, doubt });
+  const why = whyPluginAsks({ plugin, tier, destructive, reachesOut, usedBefore, doubt });
   if (!why) return what;
   return {
     exact: what.exact,
@@ -158,6 +161,7 @@ function whyPluginAsks({
   tier,
   destructive,
   reachesOut,
+  usedBefore,
   doubt,
 }: Omit<Parameters<typeof pluginWaits>[0], "tool">): Words | undefined {
   if (destructive) {
@@ -173,7 +177,14 @@ function whyPluginAsks({
       en: `You chose to be asked before each change in "${plugin}".`,
       "es-ES": `Elegiste que se te pregunte antes de cada cambio en "${plugin}".`,
     };
-  if (reachesOut)
+  if (tier === "full_access") {
+    // The owner lets it do everything, so that it reaches out is no reason to ask.
+    if (usedBefore)
+      return {
+        en: "It was already used for the same request, so it needs your OK this time.",
+        "es-ES": "Ya se usó en la misma solicitud, así que esta vez necesita tu permiso.",
+      };
+  } else if (reachesOut)
     return {
       en: `What it does may reach beyond "${plugin}", so it needs your OK.`,
       "es-ES": `Lo que hace puede llegar más allá de "${plugin}", así que necesita tu permiso.`,
@@ -199,12 +210,15 @@ export const doneBefore = reason(
   "Exactamente esto ya se hizo o se intentó una vez en la misma solicitud.",
 );
 
-export const boughtBefore = (orders: readonly string[]) =>
-  reason(
-    `You already approved ${orders.join(" and ")} in the same request. If that went through, this is another order.`,
-    `You already approved ${orders.join(" and ")} for the same request. If that went through, this is another order.`,
-    `Ya aprobaste ${orders.join(" y ")} en la misma solicitud. Si aquello se compró, este es otro pedido.`,
+export const boughtBefore = (orders: readonly Words[]) => {
+  const en = orders.map((order) => order.en).join(" and ");
+  const es = orders.map((order) => order["es-ES"]).join(" y ");
+  return reason(
+    `You already approved ${en} in the same request. If that went through, this is another order.`,
+    `You already approved ${en} for the same request. If that went through, this is another order.`,
+    `Ya aprobaste ${es} en la misma solicitud. Si aquello se compró, este es otro pedido.`,
   );
+};
 
 export const ownerSilent = reason(
   "This comes from a check after the last reply. You have not said anything since.",
@@ -279,12 +293,11 @@ export const mayPayAgain = reason(
 
 /** For the card of a call that could pay once more for something that may be bought already. */
 export function mayBeBought(
-  orders: readonly { items: string; price: string }[],
+  orders: readonly { items: string; price: Words }[],
   goesOnWith: string | undefined,
 ): Reason {
-  const listed = (link: string) =>
-    orders.map(({ items, price }) => `${items} ${link} ${price}`).join("; ");
-  const [en, es] = [listed("for"), listed("por")];
+  const en = orders.map(({ items, price }) => `${items} for ${price.en}`).join("; ");
+  const es = orders.map(({ items, price }) => `${items} por ${price["es-ES"]}`).join("; ");
   const known =
     orders.length === 1
       ? reason(

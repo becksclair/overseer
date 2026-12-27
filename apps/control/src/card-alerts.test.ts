@@ -517,7 +517,10 @@ describe("the note of a card", () => {
       "an order",
       "en",
       order,
-      orderWaits("EUR 14.00 at Tollgate Roasters"),
+      orderWaits({
+        en: "EUR 14.00 at Tollgate Roasters",
+        "es-ES": "EUR 14.00 en Tollgate Roasters",
+      }),
       "Buy this? An order is ready: EUR 14.00 at Tollgate Roasters. If you approve, it is placed once. If you do not, nothing is bought.",
     ],
   ])("for %s says what waits, then why (%s)", async (_what, language, args, says, text) => {

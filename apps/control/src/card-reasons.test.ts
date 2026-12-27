@@ -35,8 +35,14 @@ import {
   unknownRecipient,
 } from "./card-reasons.ts";
 
-const NOTEBOOKS = { items: "2 × Blue notebook", price: "EUR 23.40 at Paper & Twine" };
-const PENS = { items: "1 × Pen", price: "EUR 4.00 at Pens & Co" };
+const NOTEBOOKS = {
+  items: "2 × Blue notebook",
+  price: { en: "EUR 23.40 at Paper & Twine", "es-ES": "EUR 23.40 en Paper & Twine" },
+};
+const PENS = {
+  items: "1 × Pen",
+  price: { en: "EUR 4.00 at Pens & Co", "es-ES": "EUR 4.00 en Pens & Co" },
+};
 
 const chat = (recipient: OutgoingChat["recipient"]): OutgoingChat => ({
   kind: "chat",
@@ -66,6 +72,7 @@ const plugin = {
   tier: "ask",
   destructive: false,
   reachesOut: false,
+  usedBefore: false,
   doubt: undefined,
 } as const;
 
@@ -75,7 +82,7 @@ const NOT_ONE = "It does not go to one person alone with an address that can be 
 const REASONS: [Reason, string][] = [
   [reviewMessage, "Review this message before sending."],
   [
-    orderWaits("EUR 23.40 at Paper & Twine"),
+    orderWaits(NOTEBOOKS.price),
     "An order is about to be placed: EUR 23.40 at Paper & Twine. If you approve, the last button is clicked once. If you do not, nothing is bought.",
   ],
   [ownToolWaits(false), "This needs your approval."],
@@ -87,6 +94,10 @@ const REASONS: [Reason, string][] = [
   ],
   [
     pluginWaits({ ...plugin, tier: "full_access" }),
+    'Plugin "calendar" wants to run "add_event" (permission tier: full_access).',
+  ],
+  [
+    pluginWaits({ ...plugin, tier: "full_access", usedBefore: true }),
     'Plugin "calendar" wants to run "add_event" (permission tier: full_access).',
   ],
   [
@@ -224,6 +235,18 @@ test("who gets a message is said as it is", () => {
   expect(whoGets(mail({ replyTo: [{ email: "oskar@example.com" }] }))).toContain("someone else");
 });
 
+test("a Spanish text names a purchase in Spanish throughout", () => {
+  for (const { "es-ES": text } of [
+    orderWaits(NOTEBOOKS.price),
+    boughtBefore([NOTEBOOKS.price, PENS.price]),
+    mayBeBought([NOTEBOOKS], undefined),
+    mayBeBought([NOTEBOOKS, PENS], "browser"),
+  ]) {
+    expect(text).toContain("EUR 23.40 en Paper & Twine");
+    expect(text).not.toContain(" at ");
+  }
+});
+
 const saysOf = (more: Partial<Parameters<typeof pluginWaits>[0]>) =>
   pluginWaits({ ...plugin, ...more }).en;
 
@@ -233,6 +256,12 @@ test("a plugin's call says why it asks, and says a danger once", () => {
   expect(saysOf({ tier: "allow_low_risk", reachesOut: true })).toContain("may reach beyond");
   // A follow-up of Overseer's own is limited further, whatever the call can do.
   expect(saysOf({ tier: "allow_low_risk" })).toBe(`${ready} It needs your OK this time.`);
+  // With full access that it reaches out is no reason, but an earlier use in a follow-up is.
+  const full = { tier: "full_access", reachesOut: true } as const;
+  expect(saysOf(full)).toBe(`${ready} It needs your OK this time.`);
+  expect(saysOf({ ...full, usedBefore: true })).toBe(
+    `${ready} It was already used for the same request, so it needs your OK this time.`,
+  );
   expect(saysOf({ destructive: true })).toContain("may change or delete something for good");
   expect(saysOf({ destructive: true, doubt: DOUBTS.hasAdded })).toContain("for good");
   for (const doubt of [RISKS.destroys, DOUBTS.pluginDestroys])

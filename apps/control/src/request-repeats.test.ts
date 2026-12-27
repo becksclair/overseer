@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { command } from "./brain-driver-fixture.ts";
+import { doneBefore } from "./card-reasons.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
 import { installMessenger } from "./messenger-plugin-fixture.ts";
@@ -48,7 +49,8 @@ async function request(permissionTier: (typeof TIERS)[number]) {
   const progress: RequestProgress = { run: 0, additions: 0 };
   let cards = 0;
   let answer: "approve" | "deny" | undefined = "approve";
-  let reason = "";
+  /** The exact reason, and what the owner reads. */
+  let [reason, shown] = ["", ""];
   let approve: ((decision: "approve" | "deny") => unknown) | undefined;
   let isOver = false;
   let isOwnerThere = false;
@@ -63,6 +65,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
         cards += 1;
         const decision = answer;
         reason = approvals.exactReason(card) ?? "";
+        shown = card.reason;
         approve = (given) =>
           approvals.respond(
             {
@@ -99,6 +102,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     received: messenger.received,
     cards: () => cards,
     reason: () => reason,
+    shown: () => shown,
     declines: () => void (answer = "deny"),
     approves: () => void (answer = "approve"),
     looksAway: () => void (answer = undefined),
@@ -181,6 +185,27 @@ async function request(permissionTier: (typeof TIERS)[number]) {
 
 const NOTE = { text: "Dentist at six" };
 const idOf = (answer: unknown) => JSON.stringify(answer).match(/daemon:plugin:[\w-]+/u)![0];
+
+test("with full access, a follow-up says that the tool was used before, and not that it reaches out", async () => {
+  const at = await request("full_access");
+  await at.use("add_entry", NOTE);
+  expect(at.cards()).toBe(0);
+  at.sentBack();
+  await at.use("add_entry", { text: "Choir at one" });
+  expect(at.cards()).toBe(1);
+  expect(at.shown()).toBe(
+    'Kate is ready to use "add_entry" in "messenger". It was already used for the same request, so it needs your OK this time.',
+  );
+
+  // Of the very same call the card says that it was made before.
+  at.ownerAdds();
+  at.sentBack();
+  await at.use("add_entry", NOTE);
+  expect(at.cards()).toBe(2);
+  expect(at.shown()).toBe(
+    `Kate is ready to use "add_entry" in "messenger". It needs your OK this time. ${doneBefore.en}`,
+  );
+});
 
 describe.each(TIERS)("in a follow-up under %s", (tier) => {
   test("what the owner has not asked for again is not done again", async () => {
