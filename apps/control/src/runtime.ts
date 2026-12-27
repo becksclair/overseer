@@ -2679,6 +2679,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const cardsNoted = new Map<
     string,
     {
+      taskId: string;
       state: PluginApprovalChange["state"];
       /** Because of a secret, only the device that asked shows it. */
       isWithheld: boolean;
@@ -5200,6 +5201,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ? { status: outcome.status }
           : { ...outcome, request: task.instruction, leftToHer }),
         ...(!isHere && { askedOn: { ...askedOn, isSpoken: !isTyped } }),
+        ...(isAwaitingWordOf(connection, task.taskId) && { wasApproved: true }),
       });
     };
     options.openAiRealtime?.noteWatch?.({
@@ -9303,6 +9305,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   const cardNoteKey = (connection: OpenAiConnection, approvalId: string) =>
     `${callIdForUsage(connection)} ${approvalId}`;
+  /** Whether a call knows that they approved a card of this work, and not yet how that went. */
+  const isAwaitingWordOf = (connection: OpenAiConnection, task: string) => {
+    const call = cardNoteKey(connection, "");
+    return [...cardsNoted].some(
+      ([key, card]) =>
+        key.startsWith(call) &&
+        card.taskId === task &&
+        (card.state === "approved" || card.state === "done"),
+    );
+  };
   /**
    * Whether a call has had word of this card. A note that waits, as in Analysis Mode, has told it
    * nothing yet.
@@ -9528,6 +9540,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       });
       if (!isNoted) continue;
       cardsNoted.set(noteKey, {
+        taskId: change.taskId,
         state: change.state,
         isWithheld,
         ...(before?.isGiven && { isGiven: true }),

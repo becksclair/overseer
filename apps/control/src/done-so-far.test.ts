@@ -826,6 +826,50 @@ describe("a request from another device that ends during a call", () => {
     expect(endings()[0]!.isCurrent!()).toBe(false);
   });
 
+  /** As recorded: she was told of the tap, said that it had failed, and then got this. */
+  test.each(["approve", "deny"] as const)(
+    "says that she has not known how it went only if they approved its card (%s)",
+    async (answer) => {
+      const { work, voice, pocket, typesThere, over, endings } = await withPhone();
+      work.follow([MESSAGE, { says: "Nora has it." }]);
+      typesThere();
+      const card = await pocket.card();
+      const isTold = (words: string) => () =>
+        voice.noted.some(
+          ({ key, brief }) => key.startsWith("approval-card:") && brief.includes(words),
+        );
+      await until(isTold("Waiting for an answer"));
+      pocket.approve(card, answer);
+      await over();
+      const isApproved = answer === "approve";
+      expect(isTold("The owner approved")()).toBe(isApproved);
+      const [{ brief }] = endings() as [Voice["noted"][number]];
+      expect(brief).toContain("Nora has it.");
+      expect(brief.includes("until now not how that went")).toBe(isApproved);
+      expect(brief.startsWith("This is only for you to know")).toBe(!isApproved);
+    },
+  );
+
+  test.each([
+    [
+      "en",
+      `The request "${FERRY}", typed by the owner on their computer, has failed. On this call you were told that they approved its card, and until now not how that went. So whatever you have said of that, you said without knowing. The chat`,
+    ],
+    [
+      "es-ES",
+      "ha fallado. En esta llamada se te dijo que aprobó su tarjeta, y hasta ahora no cómo fue. Así que lo que hayas dicho de eso, lo dijiste sin saberlo. ",
+    ],
+  ] as const)("words that in %s", (locale, words) => {
+    const brief = controlPrompts(locale).endingBrief({
+      askedOn: { kind: "desktop", isSpoken: false },
+      request: FERRY,
+      status: "failed",
+      wasApproved: true,
+    });
+    expect(brief).toContain(words);
+    if (locale === "en") expect(brief).toStartWith(words);
+  });
+
   /** It is asked for on a call there, which is over when it ends. */
   async function saidThere(isCaller = false) {
     const at = await withPhone();

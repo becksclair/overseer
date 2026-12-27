@@ -83,6 +83,8 @@ export interface ControlPrompts {
     reason?: string;
     /** What in the summary was left for her to deal with, and answers nothing for them. */
     leftToHer?: readonly string[];
+    /** The call was told that they approved its card, and until now not how that went. */
+    wasApproved?: boolean;
   }) => string;
   /**
    * What a request has verifiably done or was refused, although it goes on. She is not to speak
@@ -554,6 +556,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     message,
     reason = message,
     leftToHer = [],
+    wasApproved = false,
   }) => {
     const isSpoken = askedOn?.isSpoken === true;
     const asked = isSpoken ? "said by the owner on a call" : "typed by the owner";
@@ -574,12 +577,17 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     const wrote = isSpoken
       ? "What came of it"
       : "They know the chat and you as one assistant, but it does not have all that you were given for this call. If it left something open that you know, only you can tell them. What it wrote";
+    const known = wasApproved
+      ? "On this call you were told that they approved its card, and until now not how that went. So whatever you have said of that, you said without knowing. "
+      : "";
     const became = {
-      completed: `is no longer being worked on. ${cameOfIt}${summary ? ` ${wrote}: ${summary}` : ""}`,
-      failed: `has failed. ${isRead}${reason ? ` The reason: ${reason}` : ""}`,
-      cancelled: `was cancelled. ${isRead}${reason ? ` The reason: ${reason}` : ""}`,
+      completed: `is no longer being worked on. ${known}${cameOfIt}${summary ? ` ${wrote}: ${summary}` : ""}`,
+      failed: `has failed. ${known}${isRead}${reason ? ` The reason: ${reason}` : ""}`,
+      cancelled: `was cancelled. ${known}${isRead}${reason ? ` The reason: ${reason}` : ""}`,
     }[status];
-    const forHer = askedOn ? "This is only for you to know, for when they come to it. " : "";
+    // They have come to it on this call.
+    const forHer =
+      askedOn && !wasApproved ? "This is only for you to know, for when they come to it. " : "";
     const left = leftToHer.length
       ? ` Of that, this was written for you to deal with, and does not answer them: “${leftToHer.join("\n\n")}”`
       : "";

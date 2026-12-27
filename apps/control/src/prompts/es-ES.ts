@@ -278,6 +278,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     message,
     reason = message,
     leftToHer = [],
+    wasApproved = false,
   }) => {
     const isSpoken = askedOn?.isSpoken === true;
     const asked = isSpoken ? "de viva voz en una llamada" : "por escrito";
@@ -292,12 +293,16 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     const wrote = isSpoken
       ? "Lo que ha salido"
       : "Para la usuaria, el chat y tú sois una sola asistente, pero el chat no tiene todo lo que se te ha dado para esta llamada. Si ha dejado algo sin resolver que tú sabes, solo tú puedes decírselo. Lo que ha escrito";
+    const known = wasApproved
+      ? "En esta llamada se te dijo que aprobó su tarjeta, y hasta ahora no cómo fue. Así que lo que hayas dicho de eso, lo dijiste sin saberlo. "
+      : "";
     const became = {
-      completed: `ya no está en marcha. ${cameOfIt}${summary ? ` ${wrote}: ${summary}` : ""}`,
-      failed: `ha fallado. ${isRead}${reason ? ` El motivo: ${reason}` : ""}`,
-      cancelled: `se ha cancelado. ${isRead}${reason ? ` El motivo: ${reason}` : ""}`,
+      completed: `ya no está en marcha. ${known}${cameOfIt}${summary ? ` ${wrote}: ${summary}` : ""}`,
+      failed: `ha fallado. ${known}${isRead}${reason ? ` El motivo: ${reason}` : ""}`,
+      cancelled: `se ha cancelado. ${known}${isRead}${reason ? ` El motivo: ${reason}` : ""}`,
     }[status];
-    const forHer = askedOn ? "Esto es solo para que lo sepas, por si sale el tema. " : "";
+    const forHer =
+      askedOn && !wasApproved ? "Esto es solo para que lo sepas, por si sale el tema. " : "";
     const left = leftToHer.length
       ? ` De eso, esto se escribió para que te ocupes tú, y no le responde: «${leftToHer.join("\n\n")}»`
       : "";
