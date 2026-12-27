@@ -1668,7 +1668,7 @@ test("a worker that only reads stays one for later instructions, also after a re
       binding.invoke(name, args, { toolCallId: `call-${++calls}` }) as Promise<{
         data: { agentId: string; summary: string; readsOnly?: boolean };
       }>;
-    return { ledger, call };
+    return { ledger, call, binding };
   };
   try {
     const first = start();
@@ -1687,6 +1687,14 @@ test("a worker that only reads stays one for later instructions, also after a re
     expect(writer.summary).toContain("ask_to_buy");
 
     const second = start();
+    const listed = (await second.binding.invoke("list_agents", {}, { toolCallId: "list" })) as {
+      data: { agents: { agentId: string; readsOnly?: boolean }[] };
+    };
+    const onlyReads = listed.data.agents.filter(({ readsOnly }) => readsOnly);
+    expect(onlyReads.map(({ agentId }) => agentId)).toEqual([reader.agentId]);
+    expect(
+      await second.binding.invoke("read_agent", { target: reader.agentId }, { toolCallId: "read" }),
+    ).toMatchObject({ data: { readsOnly: true } });
     for (const [worker, readsOnly] of [
       [reader, true],
       [writer, undefined],

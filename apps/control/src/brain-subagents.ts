@@ -333,6 +333,7 @@ export type PluginCatalogSummary = {
 
 export type SubagentIntrospectionResult = {
   agent: BrainSubagentRecord;
+  readsOnly?: true;
   events?: BrainSubagentEventRecord[];
   transcript?: BrainSubagentTranscriptTurn[];
 };
@@ -508,8 +509,6 @@ type LiveSubagent = {
   namedFrom?: Sources;
   /** Its results go through `report_result`. */
   files: boolean;
-  /** Every tool that could change or send something is refused to it, for as long as it lives. */
-  readsOnly?: boolean | undefined;
   /** What it may do for as long as it lives, if it only looks at what became of a purchase. */
   look?: (PurchaseLook & { also: AlsoToCheck }) | undefined;
   /** Overseer or its plugin stops, and nobody has called the job off. */
@@ -1040,6 +1039,14 @@ export class BrainSubagentCoordinator {
     return given[0] ? given : undefined;
   }
 
+  /**
+   * Whether every tool that could change or send something is refused to it, for as long as it
+   * lives. It is read from what was recorded with the worker, so a restart does not lose it.
+   */
+  #readsOnly(agentId: string): boolean {
+    return this.#options.store.given(agentId, "readsOnly").some(Boolean);
+  }
+
   /** What the workers of one job have done, for the owner to read. */
   jobWorkers(voiceSessionId: string, generations: Generations, taskId: string): JobWorkers {
     const workers = this.results.forJob(voiceSessionId, generations, taskId);
@@ -1159,7 +1166,7 @@ export class BrainSubagentCoordinator {
     const drafts = result ? undefined : this.#pendingDrafts(record.agentId);
     return {
       ...summarizeAgent(record, result),
-      ...(this.#live.get(record.agentId)?.readsOnly && { readsOnly: true }),
+      ...(this.#readsOnly(record.agentId) && { readsOnly: true }),
       ...(record.agentType === "plugin" && {
         // In words, because a worker's own text can call a draft "awaiting approval".
         approvalCard: this.#live.get(record.agentId)?.awaitingApproval.size
@@ -1565,7 +1572,10 @@ export class BrainSubagentCoordinator {
     ) {
       return undefined;
     }
-    const result: SubagentIntrospectionResult = { agent: record };
+    const result: SubagentIntrospectionResult = {
+      agent: record,
+      ...(this.#readsOnly(agentId) && { readsOnly: true }),
+    };
     if (options.includeEvents !== false) {
       result.events = this.#options.store.listEvents(agentId, options.eventLimit ?? 40);
     }
@@ -2432,7 +2442,6 @@ export class BrainSubagentCoordinator {
         pluginRuntime,
         currentAuthorize: authorizeCalls,
         look,
-        readsOnly,
         checking: 0,
         awaitingApproval: new Set(),
         awaitingTurn: new Set(),
@@ -2594,7 +2603,7 @@ export class BrainSubagentCoordinator {
       return joined ?? { kind: "denied" as const, reason: lookIsOver(live.agentId).denied };
     }
 
-    if (live.readsOnly && input[HAND_OVER_FIELD]) {
+    if (input[HAND_OVER_FIELD] && this.#readsOnly(live.agentId)) {
       return {
         kind: "denied" as const,
         reason: "Not delivered. A worker that only reads makes no click. Start another one for it.",
@@ -2823,7 +2832,7 @@ export class BrainSubagentCoordinator {
     let operator: OperatorContract | undefined;
     let liveRef: LiveSubagent | undefined;
     let phoneCallOnlyPlugins = new Set<string>();
-    const readsOnly = this.#options.store.given(agentId, "readsOnly").some(Boolean);
+    const readsOnly = this.#readsOnly(agentId);
     const discard = async () => {
       await pluginRuntime?.close().catch(() => undefined);
       if (operator) await this.#options.brain.discard(operator).catch(() => undefined);
@@ -2915,7 +2924,6 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
-        readsOnly,
         checking: 0,
         awaitingApproval: new Set(),
         awaitingTurn: new Set(),
