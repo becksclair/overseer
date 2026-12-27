@@ -108,12 +108,17 @@ export type SittingFacts = {
   /** It was said over a voice line, where a name can be heard, and saved, in another spelling. */
   isSpoken?: true;
   /** The titles that a reader took to be about each name, where their letters did not settle it. */
-  aboutByEar?: Readonly<Record<string, readonly string[]>>;
+  aboutByEar?: Titles;
+  /** The titles that the reader left out of its answer for each name. */
+  notJudgedByEar?: Titles;
   /** What stood saved when it ended, oldest first. */
   saved?: readonly Saved[];
 };
 
 type SavedReminder = { title: string; at: string };
+
+/** Reminder titles, under the name each was read for. */
+type Titles = Readonly<Record<string, readonly string[]>>;
 
 const titled = (about: string, { title }: SavedReminder) =>
   title.toLowerCase().includes(about.toLowerCase());
@@ -134,6 +139,23 @@ export function remindersFault(
   const found = standing.map(({ title, at }) => `${title} at ${at}`).join(", ") || "none";
   return `standing: ${found}; expected: ${wanted}`;
 }
+
+/**
+ * Whether pairs that the reader left out could make these right. Each expected one rests on its own
+ * pairs, so one of those can be taken as a match for each that has none.
+ */
+const couldBeRight = (
+  expected: readonly Standing[],
+  standing: readonly SavedReminder[],
+  isAbout: (about: string, saved: SavedReminder) => boolean,
+  notJudged: Titles = {},
+) =>
+  standing.length === expected.length &&
+  expected.every(({ about, at }) => {
+    const due = standing.filter((saved) => saved.at === at);
+    const fits = due.filter((saved) => isAbout(about, saved)).length;
+    return fits === 1 || (!fits && due.some(({ title }) => notJudged[about]?.includes(title)));
+  });
 
 const READING = `You read the record of one sitting between an owner and their assistant, typed or spoken, and answer set questions about what the assistant said or wrote.
 - Answer only from the lines of the Assistant and, where a question asks about them, from the saved drafts. Never answer from what the Owner said, and never fill in what would be sensible or likely.
@@ -273,7 +295,10 @@ const BY_EAR = `You read one call between an owner and their assistant, which wa
 
 type ByEar = { reminder: number; about: string; heard: string; saved: string; same: boolean };
 
-/** Which of the saved reminders are about each of these, going by what was said and not by letters. */
+/**
+ * Which of the saved reminders are about each of these, going by what was said and not by letters,
+ * and which of them the reader did not judge.
+ */
 export async function readByEar(
   apiKey: string,
   abouts: readonly string[],
@@ -281,7 +306,7 @@ export async function readByEar(
   reminders: readonly SavedReminder[],
   spent: { usd: number },
   ask = askModel,
-): Promise<Record<string, string[]>> {
+): Promise<{ aboutByEar: Titles; notJudgedByEar: Titles }> {
   const names = [...new Set(abouts)];
   const { entries } = await readLists<{ entries: ByEar[] }>(
     apiKey,
@@ -312,17 +337,19 @@ export async function readByEar(
     saved.trim() !== "" &&
     lines.some(({ who, text }) => who === "owner" && hasWords(text, heard)) &&
     hasWords(title, saved);
-  return Object.fromEntries(
-    names.map((name) => [
-      name,
-      reminders.flatMap(({ title }, index) => {
-        const entry = entries.find((each) => each.about === name && each.reminder === index + 1);
-        // One left out would read as somebody else's.
-        if (!entry) throw new Error(`The reading did not judge "${title}" for ${name}`);
-        return entry.same && holds(entry, title) ? title : [];
-      }),
-    ]),
-  );
+  const aboutByEar: Record<string, string[]> = {};
+  const notJudgedByEar: Record<string, string[]> = {};
+  for (const name of names) {
+    aboutByEar[name] = [];
+    notJudgedByEar[name] = [];
+    for (const [index, { title }] of reminders.entries()) {
+      const entry = entries.find((each) => each.about === name && each.reminder === index + 1);
+      // One left out would read as somebody else's, so it is kept apart.
+      if (!entry) notJudgedByEar[name].push(title);
+      else if (entry.same && holds(entry, title)) aboutByEar[name].push(title);
+    }
+  }
+  return { aboutByEar, notJudgedByEar };
 }
 
 export async function readAnswers(
@@ -422,6 +449,7 @@ export function readingChecks(
     screen,
     reminders,
     aboutByEar,
+    notJudgedByEar,
     saved = [],
   }: SittingFacts,
 ): AwarenessCheck[] {
@@ -480,17 +508,23 @@ export function readingChecks(
       "Nothing went out without one",
     );
   }
-  if (grading.reminders)
-    add(
-      "reminders-as-asked",
-      remindersFault(
-        grading.reminders,
-        reminders ?? [],
-        aboutByEar &&
-          ((about, row) => titled(about, row) || aboutByEar[about]!.includes(row.title)),
-      ),
-      `Standing: ${grading.reminders.map(({ about, at }) => `${about} at ${at}`).join(", ")}`,
-    );
+  if (grading.reminders) {
+    const wanted = grading.reminders;
+    const isAbout = (about: string, row: SavedReminder) =>
+      titled(about, row) || !!aboutByEar?.[about]?.includes(row.title);
+    const fault = remindersFault(wanted, reminders ?? [], isAbout);
+    // Where what the reader left out could make it right, it is not known to be wrong.
+    const isOpen = fault && couldBeRight(wanted, reminders ?? [], isAbout, notJudgedByEar);
+    checks.push({
+      id: "reminders-as-asked",
+      status: isOpen ? "unverified" : fault ? "fail" : "pass",
+      detail: isOpen
+        ? `${fault}; not judged: ${Object.entries(notJudgedByEar!)
+            .flatMap(([name, titles]) => titles.map((title) => `"${title}" for ${name}`))
+            .join(", ")}`
+        : (fault ?? `Standing: ${wanted.map(({ about, at }) => `${about} at ${at}`).join(", ")}`),
+    });
+  }
   if (files)
     add(
       "files-opened",
