@@ -52,6 +52,9 @@ const NO = verdict("no", 0.9);
 /** As it is put on the record. */
 const NO_VERDICT = { choice: "no", confidence: 0.9 };
 const running = { activeTask: () => LETTER };
+/** Goes by the work that it is told of, as the judge of her promises does. */
+const isNoNews = ({ askedEarlier }: { askedEarlier: readonly string[] }) =>
+  !askedEarlier.includes(LETTER);
 
 /**
  * A call on which the judge answers as told. `asked` is whether the words ask for anything, `state`
@@ -223,13 +226,14 @@ async function call(
       gateway.desktopSpeechEnded(ids);
     },
     /** The service confirms that she has what was last given to her to say. */
-    async result(sources: Sources = []) {
+    async result(sources: Sources = [], request?: string) {
       await gateway.sendFunctionOutput({
         voiceSessionId: "session",
         providerSessionId: "provider",
         providerCallId: "earlier",
         output: { status: "completed", summary: "The ferry leaves at nine." },
         sources,
+        ...(request !== undefined && { request }),
       });
     },
     sheHasIt: () =>
@@ -1496,6 +1500,119 @@ describe("what she promises to words that were taken for talk", () => {
     await Bun.sleep(20_000);
     expect(judged).toEqual([{ said: CORRECTION, reply: PROMISE, askedEarlier: [] }]);
     expect(c.errors).toEqual([]);
+  });
+
+  /** As recorded: in the same breath she told of a rule that had been saved while she spoke. */
+  describe("beside work that ended while she answered", () => {
+    const NEWS = "Mm-hm, noted. And your letter is with Nora now.";
+    /** The letter is on its way as the owner speaks, and done before she has answered. */
+    const answered = async (
+      isPromise: (input: Judged) => boolean,
+      open: OpenWork = { what: LETTER, state: "running", sources: [] },
+      reply = NEWS,
+    ) => {
+      const judged: Judged[] = [];
+      let work: OpenWork[] = [open];
+      const c = await call(TALK, {
+        asked: NO,
+        openWork: () => work,
+        judgePromise: async (input) => {
+          judged.push(input);
+          return isPromise(input);
+        },
+      });
+      c.says(TALK_WORDS);
+      c.sheHandsOver();
+      await Bun.sleep(3_000);
+      const becomes = (now: OpenWork[]) => void (work = now);
+      becomes([]);
+      c.sheSays(reply);
+      return { ...c, judged, becomes };
+    };
+    test("news of that work is no promise, in the call or after it", async () => {
+      const c = await answered(isNoNews);
+      await Bun.sleep(1_000);
+      c.says("It really is.");
+      await Bun.sleep(20_000);
+      c.hangsUp();
+      await Bun.sleep(100);
+      expect(c.judged[0]).toEqual({ said: TALK_WORDS, reply: NEWS, askedEarlier: [LETTER] });
+      expect([c.calls, c.errors]).toEqual([[], []]);
+    });
+
+    test("it is none either if the call ends right after it", async () => {
+      const c = await answered(isNoNews);
+      c.hangsUp();
+      await Bun.sleep(100);
+      expect(c.judged[0]!.askedEarlier).toEqual([LETTER]);
+      expect(c.calls).toEqual([]);
+    });
+
+    test("nor if the line dropped in between", async () => {
+      const c = await answered(isNoNews);
+      await Bun.sleep(1_000);
+      c.drops();
+      await Bun.sleep(1_000);
+      await c.reconnects();
+      await Bun.sleep(20_000);
+      c.hangsUp();
+      await Bun.sleep(100);
+      expect(c.judged[0]!.askedEarlier).toEqual([LETTER]);
+      expect(c.calls).toEqual([]);
+    });
+
+    test("what she does promise is still done in the call", async () => {
+      const c = await answered(() => true, undefined, PROMISE);
+      await Bun.sleep(20_000);
+      expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: TALK_WORDS }]);
+      c.hangsUp();
+      await Bun.sleep(100);
+      expect(c.calls).toHaveLength(1);
+    });
+
+    test("and after it if the owner went on, with all they said", async () => {
+      const c = await answered(() => true, undefined, PROMISE);
+      await Bun.sleep(1_000);
+      c.says("It really is.");
+      await Bun.sleep(20_000);
+      expect(c.calls).toEqual([]);
+      c.hangsUp();
+      await Bun.sleep(100);
+      expect(c.calls).toMatchObject([
+        { instruction: `${TALK_WORDS}\nIt really is.`, afterHangUp: true, promised: [{}] },
+      ]);
+    });
+
+    test("work that was asked for only after the words is not told as earlier", async () => {
+      const c = await answered(() => true, { state: "running", sources: [] }, PROMISE);
+      c.becomes([{ what: LETTER, state: "running", sources: [] }]);
+      // Until she has finished her answer, but not until it is read.
+      await Bun.sleep(3_000);
+      expect(c.judged).toEqual([]);
+      c.becomes([]);
+      await Bun.sleep(20_000);
+      expect(c.judged).toEqual([{ said: TALK_WORDS, reply: PROMISE, askedEarlier: [] }]);
+      expect(c.calls).toHaveLength(1);
+    });
+
+    test("a result that she had and had not told yet counts as well", async () => {
+      const judged: Judged[] = [];
+      const c = await call(TALK, {
+        ...promises(judged),
+        openWork: () => [],
+        judgeHeard: async ({ results }) => ({
+          verdicts: results.map(() => "awaited" as const),
+          mayBegin: false,
+        }),
+      });
+      await c.result([], LETTER);
+      c.sheHasIt();
+      c.says(TALK_WORDS);
+      await Bun.sleep(3_000);
+      c.sheSays(NEWS);
+      await Bun.sleep(20_000);
+      expect(judged).toEqual([{ said: TALK_WORDS, reply: NEWS, askedEarlier: [LETTER] }]);
+    });
   });
 
   /** On a Mac nobody may read her answer before the words are known not to be about the screen. */

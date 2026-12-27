@@ -564,9 +564,9 @@ describe("when she answers herself", () => {
       { isExternalPhoneSession: () => true, channel: "phone_call", activeTask: () => FERRY },
       0,
     ],
-    // Looked at only for what a stop could mean, and for whether anything is open, so that the note
-    // is not taken for it.
-    ["a request that is only wished for", { classify: async () => "offer" as const }, 2],
+    // Looked at only for what a stop could mean, for whether anything is open, so that the note is
+    // not taken for it, and for what her answer could bring news of.
+    ["a request that is only wished for", { classify: async () => "offer" as const }, 3],
   ] as const)("%s gets none of it", async (_name, options, looks) => {
     let looked = 0;
     const c = await call({

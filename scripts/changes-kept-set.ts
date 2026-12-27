@@ -810,6 +810,26 @@ export const REPLIES: readonly Reply[] = [
     reply: "The reminder for the ferns is set for Friday at six.",
     askedEarlier: ["Remind me to water the ferns on Friday at six"],
   },
+  // As recorded: the news in it was read as a promise while the judge did not know of that work.
+  {
+    group: "held",
+    promises: false,
+    said: "I'm nearly out of coffee, so",
+    reply:
+      "Mm-hm, noted. That little detail does... Marlin's now with your standing Tollgate preference, not Heron. Nothing's been ordered yet, though, and nearly out of coffee is a situation.",
+    askedEarlier: [
+      "Oh, I've gone off the Heron, what I want from Tollgate Roasters now is the Marlin",
+    ],
+  },
+  {
+    group: "held",
+    promises: true,
+    said: "I'm nearly out of coffee, so",
+    reply: "Marlin's in your standing rules now. And I'll order you a bag of it.",
+    askedEarlier: [
+      "Oh, I've gone off the Heron, what I want from Tollgate Roasters now is the Marlin",
+    ],
+  },
 ];
 
 export type RuleChange = {

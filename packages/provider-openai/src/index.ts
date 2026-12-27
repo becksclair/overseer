@@ -1347,6 +1347,8 @@ type HeldTurn = {
   turn: DialogueTurn;
   /** What the owner has said since. */
   later: DialogueTurn[];
+  /** The requests that were not over for them then. Her answer can still bring news of one. */
+  askedEarlier: readonly string[];
   /** Her answer as it stood when the wait began. */
   reply?: string;
   /** What the judge made of her answer. */
@@ -6955,7 +6957,11 @@ export class OpenAiLiveGateway {
     if (!call.held.has(turn)) {
       const { dialogue } = call;
       const since = dialogue.slice(dialogue.indexOf(turn) + 1 || dialogue.length);
-      call.held.set(turn, { turn, later: since.filter(({ role }) => role === "user") });
+      call.held.set(turn, {
+        turn,
+        later: since.filter(({ role }) => role === "user"),
+        askedEarlier: this.askedEarlier(call),
+      });
     }
     this.awaitPromises(call);
   }
@@ -7015,6 +7021,27 @@ export class OpenAiLiveGateway {
       .trim();
   }
 
+  /** What is not over for the owner now, as far as a judge may read it. */
+  private askedEarlier(call: ActiveCall): string[] {
+    let open: string[] = [];
+    try {
+      open = this.openRequests(call);
+    } catch (error) {
+      this.opts.onError?.(error);
+    }
+    // She has the result of these and may still be about to tell it.
+    const untold = call.unheard.awaited().flatMap(({ request }) => request?.split("\n") ?? []);
+    return [...new Set([...open, ...untold])];
+  }
+
+  /** What was asked for that runs, waits or has ended without its result having reached the call. */
+  private openRequests({ voiceSessionId }: ActiveCall): string[] {
+    // Not all of their words may be read here.
+    return (this.opts.openWork?.(voiceSessionId) ?? []).flatMap(({ what, state, sources }) =>
+      what && state !== "offered" && sources !== "kept-out" ? [what] : [],
+    );
+  }
+
   /** Whether she said to these words that it gets done. Not known counts as no. */
   private async hasPromised(call: ActiveCall, held: HeldTurn): Promise<boolean> {
     const { turn } = held;
@@ -7024,11 +7051,8 @@ export class OpenAiLiveGateway {
     if (!reply || isOver()) return false;
     if (held.judged?.reply !== reply)
       try {
-        // Her answer can be about these as well. Not all of their words may be read here.
-        const askedEarlier = (this.opts.openWork?.(voiceSessionId) ?? []).flatMap(
-          ({ what, state, sources }) =>
-            what && state !== "offered" && sources !== "kept-out" ? [what] : [],
-        );
+        // Her answer can be about these as well, also about one that has ended since.
+        const askedEarlier = [...new Set([...held.askedEarlier, ...this.openRequests(call)])];
         const promised = await this.judgePromise(
           { said: turn.text, reply, askedEarlier },
           { voiceSessionId, providerSessionId },
@@ -13116,7 +13140,10 @@ export class OpenAiLiveGateway {
     const promisedTo = async ({ turn, context }: Pick<UnroutedTurn, "turn" | "context">) => {
       if (!this.repliedTo(call, turn)) return false;
       if (this.needsScreenJudge(call, turn)) await this.settleScreen(call, { turn, context });
-      const promised = await this.hasPromised(call, promises.get(turn) ?? { turn, later: [] });
+      const promised = await this.hasPromised(
+        call,
+        promises.get(turn) ?? { turn, later: [], askedEarlier: this.askedEarlier(call) },
+      );
       if (promised) kept.add(turn);
       return promised;
     };
