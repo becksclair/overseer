@@ -205,6 +205,25 @@ function assistantUsageTokens(message: MessageLike): number {
 }
 
 /**
+ * `messages` as far as they are sent: a tool that comes back as it was last declared is sent by its
+ * name (`tools-again.ts`).
+ */
+function withToolsOnce(messages: readonly unknown[]): readonly unknown[] {
+  const declared = new Map<unknown, string>();
+  return messages.map((message) => {
+    const msg = asMessage(message);
+    if (msg?.role !== "system" || !Array.isArray(msg.toolsAdded)) return message;
+    const toolsAdded = msg.toolsAdded.map((tool: { name: unknown }) => {
+      const definition = safeJsonStringify(tool);
+      if (declared.get(tool.name) === definition) return tool.name;
+      declared.set(tool.name, definition);
+      return tool;
+    });
+    return { ...msg, toolsAdded };
+  });
+}
+
+/**
  * Estimates total context tokens for `messages`, preferring provider-reported usage on the latest
  * applicable assistant turn plus heuristic estimates for all messages after it.
  */
@@ -237,16 +256,9 @@ export function estimateMessagesTokens(messages: readonly unknown[]): number {
     }
   }
 
-  if (lastUsageIndex >= 0) {
-    let trailing = 0;
-    for (let i = lastUsageIndex + 1; i < messages.length; i++) {
-      trailing += estimateMessageTokens(messages[i]);
-    }
-    return lastUsageTokens + trailing;
-  }
-
-  let total = 0;
-  for (const message of messages) {
+  // Without any usage, the last index is -1 and all of them are estimated.
+  let total = lastUsageTokens;
+  for (const message of withToolsOnce(messages).slice(lastUsageIndex + 1)) {
     total += estimateMessageTokens(message);
   }
   return total;
@@ -340,10 +352,11 @@ export function selectCut<T>(
   if (nonSystemCount <= 2) return undefined;
 
   const budget = Math.max(0, keepRecentTokens);
+  const sent = withToolsOnce(messages);
   let keptTokens = 0;
   let cutIndex = messages.length;
   for (let i = messages.length - 1; i >= startIndex; i--) {
-    const tokens = estimateMessageTokens(messages[i]);
+    const tokens = estimateMessageTokens(sent[i]);
     if (cutIndex < messages.length && keptTokens + tokens > budget) {
       break;
     }

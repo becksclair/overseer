@@ -153,6 +153,33 @@ describe("token estimation", () => {
   });
 });
 
+const system = (toolsAdded: object[], toolsRemoved: object[] = []) => ({
+  role: "system",
+  content: "",
+  toolsAdded,
+  toolsRemoved,
+});
+
+describe("a tool that comes back as it was declared", () => {
+  const lookup = { name: "lookup", description: "Looks up. ".repeat(500) };
+  const report = [system([], [{ name: "lookup" }]), { role: "user", content: "A report" }];
+
+  test("counts once, and again after it has changed", () => {
+    const once = estimateMessagesTokens([system([lookup])]);
+    const again = [system([lookup]), ...report, system([lookup])];
+    expect(estimateMessagesTokens(again)).toBeLessThan(once * 1.1);
+    const changed = [system([lookup]), ...report, system([{ ...lookup, parameters: {} }])];
+    expect(estimateMessagesTokens(changed)).toBeGreaterThan(once * 2);
+  });
+
+  test("leaves its room to what was said", () => {
+    const turn = [{ role: "user", content: "A request" }, ...report, system([lookup])];
+    const messages = [system([lookup]), ...turn, ...turn, ...turn];
+    const kept = selectCut(messages, 1_000)?.toKeep ?? messages;
+    expect(kept.length).toBeGreaterThan(messages.length - 3);
+  });
+});
+
 describe("selectCut", () => {
   test("returns undefined when there is at most one non-system exchange", () => {
     expect(selectCut([], 100)).toBeUndefined();
