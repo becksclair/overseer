@@ -175,8 +175,13 @@ async function probeDevelopmentMemory(
                   .join("\n")
                   .match(/untrusted_data_([0-9a-f]{32})/)?.[1];
                 const output = model.requests[1]?.toolOutputs.at(-1);
+                // The daemon tells what memory has on the request with it. It is known from nowhere else.
+                const unrecalled = JSON.stringify(model.requests[0]).replaceAll(
+                  /--- BEGIN LONG-TERM MEMORY ---.*?--- END LONG-TERM MEMORY ---/gsu,
+                  "",
+                );
                 check(
-                  !JSON.stringify(model.requests[0]).includes(value) &&
+                  !unrecalled.includes(value) &&
                     nonce &&
                     output?.startsWith(`<untrusted_data_${nonce} source="hindsight">`) &&
                     output.endsWith(`</untrusted_data_${nonce}>`) &&

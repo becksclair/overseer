@@ -110,14 +110,11 @@ test("one eligible Brain turn reaches private capture and a new process recalls 
     expect(output.trim()).toBe(
       "Development memory verified. One completed capture and one fenced recall after restart.",
     );
-    expect(calls).toEqual([
-      "companion identity",
-      "capture identity",
-      "capture identity",
-      "capture retain",
-      "capture receipts",
-      "companion recall",
-    ]);
+    const callsOf = (role: string) =>
+      calls.flatMap((call) => (call.startsWith(role) ? call.slice(role.length + 1) : []));
+    expect(callsOf("capture")).toEqual(["identity", "identity", "retain", "receipts"]);
+    // With the words of each request, and then by the tool.
+    expect(callsOf("companion")).toEqual(["identity", "recall", "recall", "recall"]);
   } finally {
     server.stop(true);
     await rm(dir, { recursive: true, force: true });
