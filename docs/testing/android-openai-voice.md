@@ -10,7 +10,7 @@ The app opens on the owner's one conversation and connects to the session that t
 
 ## Reproducible local flow
 
-Prerequisites are Java 21, Android SDK/ADB, an unlocked physical Android device, a configured Brain, an explicitly authorized OpenAI credential, and a Tailnet HTTPS/WSS endpoint mapped to a disposable loopback daemon. The QR producer is:
+Prerequisites are Java 21, Android SDK/ADB, an unlocked phone running Android 16 (API 36) or newer, a configured Brain, an explicitly authorized OpenAI credential, and a Tailnet HTTPS/WSS endpoint mapped to a disposable loopback daemon. The QR producer is:
 
 ```bash
 OVERSEER_CONTROL_TOKEN=... bun run android:enroll:qr https://host.tailnet.ts:port "Device label"
