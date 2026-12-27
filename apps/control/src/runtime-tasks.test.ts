@@ -560,6 +560,48 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("an addition to Brain work carries the recent talk, so an answer keeps its question", async () => {
+    const operator = new FakeOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "brain";
+    const { runtime, voiceCall, close } = await voiceTask(operator, { ledger });
+    try {
+      const said = (role: "user" | "assistant", text: string, startMs: number) =>
+        runtime.recordVoiceTurn({
+          voiceSessionId: voiceCall.voiceSessionId,
+          providerSessionId: voiceCall.providerSessionId,
+          role,
+          text,
+          startMs,
+        });
+      said("assistant", "How many bags shall I order?", 1_000);
+      said("user", "One, please.", 2_000);
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "add",
+        name: "steer_operator",
+        instruction: "One, please.",
+      });
+      const addition = operator.actions[1];
+      expect(addition).toMatchObject({
+        delivery: "steer",
+        text: "One, please.",
+        transcriptTail: {
+          items: [
+            { role: "assistant", text: "How many bags shall I order?" },
+            { role: "user", text: "One, please." },
+          ],
+        },
+      });
+      // Nothing private came before it, so it is not told to read it that way.
+      expect(JSON.stringify(addition)).not.toContain(AFTER_HIDDEN_QUESTION.slice(0, 40));
+    } finally {
+      await close();
+      ledger.close();
+    }
+  });
+
   test("Brain recomputes device identity on steer and retry after handoff", async () => {
     const operator = new FakeOperator();
     operator.target.projectId = BRAIN_PROJECT_ID;

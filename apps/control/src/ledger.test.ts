@@ -746,7 +746,7 @@ describe("SQLite ledger", () => {
     say(100, "Yes, the blue one.", true);
     say(900, "No, wait, the red one.", false);
     for (const isOutside of [false, true])
-      expect(ledger.saidSinceHidden("session-1", "rtc-1", isOutside).items).toEqual([
+      expect(ledger.saidOnCall("session-1", "rtc-1", { isOutside }).items).toEqual([
         { role: "assistant", text: HIDDEN_QUESTION },
         { role: "user", text: "Yes, the blue one.", laterWordsNotShown: true },
       ]);

@@ -8395,20 +8395,21 @@ export class Ledger {
   }
 
   /**
-   * What was said on a call since the voice last said something private, for running work that is
-   * sent words which may be the answer to either. `isOutside` is for a reader that is no part of the
-   * call, as in `transcriptTailNow`.
+   * What was said on a call up to now, for running work that is sent more words, which may only make
+   * sense beside it, such as an answer to what she just asked. With `sinceHidden` only what was said
+   * since the voice last said something private, for words which may be the answer to either; its
+   * `isOutside` is for a reader that is no part of the call, as in `transcriptTailNow`.
    */
-  saidSinceHidden(
+  saidOnCall(
     sessionId: string,
     providerSessionId: string,
-    isOutside: boolean,
+    sinceHidden?: { isOutside: boolean },
   ): TaskSteerTranscriptTail {
     return this.transaction(() => {
       const { last_event_sequence } = this.session(sessionId);
       const callId = this.askingCallId(sessionId, { providerSessionId });
       const pick = [sessionId, last_event_sequence, callId, true, undefined] as const;
-      const { from: _, ...tail } = this.pickTaskSteerTranscriptTailInside(...pick, { isOutside });
+      const { from: _, ...tail } = this.pickTaskSteerTranscriptTailInside(...pick, sinceHidden);
       return tail;
     });
   }
