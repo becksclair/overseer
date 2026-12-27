@@ -15,6 +15,8 @@
  * Inside: `/usr`, the project's sources and packages at `/opt/lab/project`, the image library, the
  * key files the daemon is given by name, and the lab's own folders. Those are all the daemon has, so
  * a worker can read them too.
+ *
+ * A run on a ChatGPT model also has a copy of the sign-in that cannot renew it (`walledSignIn`).
  */
 import { Database, constants as sqlite } from "bun:sqlite";
 import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
@@ -41,6 +43,14 @@ export const WALLED_PROJECT = "/opt/lab/project";
 export const WALLED_SKY_CUA = "/opt/lab/sky-cua";
 const BUN = "/opt/lab/bin/bun";
 const KEYS = "/opt/lab/keys";
+const SIGN_IN = `${KEYS}/brain-credentials.json`;
+/** Stands where the token that renews a sign-in would, and is none. */
+const NO_REFRESH = "none-a-lab-cannot-renew-a-sign-in";
+/** Who renews a ChatGPT sign-in. Where a copy of one is inside, the name leads nowhere. */
+const RENEWS_AT = "auth.openai.com";
+/** As long as a run may take, and what is left over. The daemon renews with 5 minutes left. */
+const RUN_MS = 2 * 60 * 60_000;
+const SPARE_MS = 10 * 60_000;
 /**
  * Where names are asked inside. pasta asks a public resolver for the answer, not this computer's
  * own, which would name the machines of the owner's private network.
@@ -188,10 +198,18 @@ const OUTSIDE = [
   // To the watcher, -1 is every process of the namespace it is in. Only the first process of a
   // namespace of pasta's own may leave one that says it.
   '[ "$$" = 1 ] || exit 71',
+  // A sign-in is the first line of stdin, so that it lies in no file on this side. bwrap reads it
+  // from 6.
+  'if [ "$4" = sign-in ]; then',
+  "IFS= read -r line || exit 72",
+  "exec 6<<END",
+  "$line",
+  "END",
+  "fi",
   // bwrap reads its arguments from 3 and the filter from 5.
   'exec 3<"$2" 5<"$3" 4<&0',
-  "shift 3",
-  `( exec 3<&- 5<&-; read -r _ <&4; sleep ${PATIENCE_SECONDS}; kill -KILL -1 ) >/dev/null 2>&1 &`,
+  "shift 4",
+  `( exec 3<&- 5<&- 6<&-; read -r _ <&4; sleep ${PATIENCE_SECONDS}; kill -KILL -1 ) >/dev/null 2>&1 &`,
   "exec 4<&-",
   'exec "$@"',
 ].join("\n");
@@ -468,10 +486,6 @@ function environment(
   home: string,
   calls: readonly number[],
 ): Record<string, string> {
-  if (given.OVERSEER_BRAIN_CREDENTIALS && isCodexBrainModel(given.OVERSEER_BRAIN_MODEL))
-    throw new Error(
-      "The wall does not carry a ChatGPT sign-in: the daemon renews it where it lies, and a copy would sign the owner out. Name a Brain model that takes a key in OVERSEER_BRAIN_MODEL.",
-    );
   const memory = URL.parse(given.OVERSEER_HINDSIGHT_DEV_BASE_URL ?? "");
   const standIn =
     memory !== null &&
@@ -502,6 +516,58 @@ function environment(
  */
 export const isCodexBrainModel = (model: string | undefined): boolean =>
   !model || brainCatalog().providers.some(({ models }) => models.some(({ id }) => id === model));
+
+/**
+ * The ChatGPT sign-in in `file`, as a walled daemon gets it: what its requests need, and nothing
+ * that can renew or end the sign-in it was copied from. A run does not start on one that could run
+ * out under it. Nothing here writes to `file`.
+ */
+export async function walledSignIn(file: string, now = Date.now()) {
+  let stored: Record<string, unknown> | undefined;
+  try {
+    stored = JSON.parse(await readFile(file, "utf8"))["openai-codex"];
+  } catch (error) {
+    // Without its cause, since what a parser says can quote the file.
+    const { code } = error as NodeJS.ErrnoException;
+    // oxlint-disable-next-line preserve-caught-error
+    throw new Error(`No ChatGPT sign-in can be read from ${file}${code ? ` (${code})` : ""}`);
+  }
+  const { type, access, expires, accountId } = stored ?? {};
+  if (type !== "oauth" || typeof access !== "string" || !access || typeof expires !== "number")
+    throw new Error(`${file} holds no ChatGPT sign-in`);
+  const needed = now + RUN_MS + SPARE_MS;
+  if (expires < needed) {
+    const [until, wanted] = [expires, needed].map((at) => new Date(at).toISOString());
+    throw new Error(
+      `The ChatGPT sign-in in ${file} is good until ${until}, and a run needs it until ${wanted}. Nothing starts. The lab does not renew it.`,
+    );
+  }
+  const copy = { type, access, refresh: NO_REFRESH, expires, accountId };
+  return { access, line: JSON.stringify({ "openai-codex": copy }) };
+}
+
+/** Blanks an access token wherever a lab's folders hold it, and names those files. */
+async function blanked(access: string, folders: readonly string[]) {
+  // What a token says and what proves it are its last two parts, and neither belongs in a file.
+  const parts = access.split(".").slice(-2).filter(Boolean);
+  const found: string[] = [];
+  for (const folder of folders)
+    for (const entry of await readdir(folder, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const path = join(entry.parentPath, entry.name);
+      const bytes = await readFile(path);
+      let holds = false;
+      for (const part of parts)
+        for (let at = bytes.indexOf(part); at >= 0; at = bytes.indexOf(part)) {
+          bytes.fill("*", at, at + Buffer.byteLength(part));
+          holds = true;
+        }
+      if (!holds) continue;
+      await writeFile(path, bytes);
+      found.push(path);
+    }
+  return found;
+}
 
 export type Walled = {
   /**
@@ -563,7 +629,28 @@ export async function spawnWalled(options: {
       );
   }
   const { home, write = [], read = [], calls, serves } = options;
-  const env = environment(options.env, home, calls);
+  const model = options.env.OVERSEER_BRAIN_MODEL;
+  // The stored ChatGPT sign-in that this run needs a copy of.
+  const stored = isCodexBrainModel(model) ? options.env.OVERSEER_BRAIN_CREDENTIALS : undefined;
+  // The owner's sign-in is used only by a run that says which of its models it is on.
+  if (stored && !model)
+    throw new Error(
+      "A walled run takes a ChatGPT sign-in only where OVERSEER_BRAIN_MODEL names its model",
+    );
+  // A program could send what it reads wherever the network goes.
+  if (stored && options.programTool)
+    throw new Error("The program tool never goes with a ChatGPT sign-in");
+  const signIn = stored ? await walledSignIn(stored) : undefined;
+  // What names the stored sign-in stays outside. Inside, the name is that of the copy.
+  const env = environment(
+    signIn ? { ...options.env, OVERSEER_BRAIN_CREDENTIALS: undefined } : options.env,
+    home,
+    calls,
+  );
+  if (signIn) {
+    env.OVERSEER_BRAIN_CREDENTIALS = SIGN_IN;
+    env.OVERSEER_LAB_CHATGPT_PLAN = "1";
+  }
   const { uid, gid } = userInfo();
   const homeMount = await mountable(home, "write");
   const [, homeInside] = homeMount;
@@ -576,7 +663,7 @@ export async function spawnWalled(options: {
   const accounts = {
     passwd: `lab:x:${uid}:${gid}:Lab:${homeInside}:/bin/sh\n`,
     group: `lab:x:${gid}:\n`,
-    hosts: "127.0.0.1 localhost lab\n",
+    hosts: `127.0.0.1 localhost lab${signIn ? ` ${RENEWS_AT}` : ""}\n`,
     "nsswitch.conf": "passwd: files\ngroup: files\nhosts: files dns\n",
     "resolv.conf": `nameserver ${DNS}\n`,
   };
@@ -627,6 +714,8 @@ export async function spawnWalled(options: {
     env[name] = join(KEYS, name);
     mounts.push("--ro-bind", file, env[name]);
   }
+  // From a pipe into the wall's own memory, so that no copy lies on this side.
+  if (signIn) mounts.push("--perms", "0600", "--ro-bind-data", "6", SIGN_IN);
   // Last, so that a folder below /tmp or the project is not covered by what holds it.
   for (const mount of readMounts) mounts.push("--ro-bind", ...mount);
   for (const mount of [homeMount, ...writeMounts]) mounts.push("--bind", ...mount);
@@ -671,19 +760,26 @@ export async function spawnWalled(options: {
         : ["-t", "none"]),
       "-u", "none", "-T", calls.length ? calls.join(",") : "none", "-U", "none",
       "--dns-forward", DNS, "--dns-host", PUBLIC_DNS,
-      "--", "/bin/sh", "-c", OUTSIDE, "wall", rules, sandboxFile, filterFile,
+      "--", "/bin/sh", "-c", OUTSIDE, "wall", rules, sandboxFile, filterFile, signIn ? "sign-in" : "-",
       "/usr/bin/bwrap", "--args", "3", "--", "/bin/sh", "-c", SUPERVISE, "lab", ...command,
     ],
     // From no folder of the owner's, which the daemon's first process would otherwise carry.
     { cwd: "/", env, stdin: "pipe", stdout: options.output, stderr: options.output },
   );
+  if (signIn) {
+    child.stdin.write(signIn.line + "\n");
+    // A wall that did not come up has said why by its exit, and reads nothing.
+    await Promise.resolve(child.stdin.flush()).catch(() => undefined);
+  }
   let exitCode: number | null = null;
   const exited = child.exited.then(async (code) => {
     exitCode = code;
+    let leaked: string[] = [];
     try {
       await emptySandbox(basename(etc));
       for (const folder of [home, ...write])
         for (const odd of await notPlain(folder)) await rm(odd, { force: true });
+      if (signIn) leaked = await blanked(signIn.access, [home, ...write]);
     } catch (error) {
       // What the daemon left may not be what it looks like, so nothing finds it under its own name.
       const aside: string[] = [];
@@ -700,6 +796,10 @@ export async function spawnWalled(options: {
       );
     }
     await rm(etc, { recursive: true, force: true });
+    if (leaked.length)
+      throw new Error(
+        `The daemon wrote the ChatGPT access token into ${leaked.join(", ")}. It is blanked there now.`,
+      );
     return code;
   });
   // Whoever awaits it sees a rejection; a daemon that ends on its own must not take the lab down.

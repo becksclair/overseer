@@ -5,6 +5,10 @@
  * desk for room for the most that request can cost, and afterwards says what it did cost. With no
  * room the request does not leave. The daemon's half is a preload, at work where
  * `OVERSEER_LAB_SPEND_URL` names a desk.
+ *
+ * A ChatGPT plan bills no dollars for a request. Where the wall carried a sign-in
+ * (`OVERSEER_LAB_CHATGPT_PLAN`), requests to ChatGPT go without asking, and her ledger counts their
+ * tokens.
  */
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 
@@ -152,7 +156,11 @@ function metered(
 }
 
 /** `inner` with every request that costs money asked of the desk first. */
-export function gated(inner: typeof fetch, desk: string): typeof fetch {
+export function gated(
+  inner: typeof fetch,
+  desk: string,
+  { chatGptPlan = false } = {},
+): typeof fetch {
   const tell = (path: string, body: unknown, signal?: AbortSignal | null) =>
     inner(desk + path, { method: "POST", body: JSON.stringify(body), ...(signal && { signal }) });
   const through = async (input: string | URL | Request, init?: RequestInit) => {
@@ -162,6 +170,7 @@ export function gated(inner: typeof fetch, desk: string): typeof fetch {
     // A read costs nothing. The voices are billed by the minute, which the run counts itself.
     if (method !== "POST" || LOCAL.has(url.hostname) || url.pathname.startsWith("/v1/live/"))
       return inner(input, init);
+    if (chatGptPlan && url.hostname === "chatgpt.com") return inner(input, init);
     const body = init?.body ?? (request && (await request.clone().text()));
     const text =
       typeof body === "string"
@@ -372,4 +381,7 @@ export function spendDesk({
 export type SpendDesk = ReturnType<typeof spendDesk>;
 
 const desk = process.env.OVERSEER_LAB_SPEND_URL;
-if (desk) globalThis.fetch = gated(globalThis.fetch, desk);
+if (desk)
+  globalThis.fetch = gated(globalThis.fetch, desk, {
+    chatGptPlan: process.env.OVERSEER_LAB_CHATGPT_PLAN === "1",
+  });
