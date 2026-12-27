@@ -7,7 +7,7 @@ import { until } from "@overseer/test-support";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
-import { type Call, CARDS, startTypedWork, write } from "./typed-work-fixture.ts";
+import { type Call, CARDS, startTypedWork, waitsAgain, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -47,7 +47,7 @@ async function killedBetween(first: (typeof lanes)[number], asks: Call, words: s
   const open = () => work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
   type Owner = Awaited<ReturnType<typeof open>>;
   const ask = async (owner: Owner, id: string) => {
-    work.follow([asks]);
+    work.follow([asks, waitsAgain]);
     owner.socket.send(task(mac, owner.socket.epoch, id, words));
     const ends = until(() => work.state(id) === "completed", `${id} to end`);
     await until(() => work.state(id));
@@ -141,7 +141,10 @@ test.each(["mac", "phone"] as const)(
     const owner = await work.owner(mac, undefined, cards);
     const { socket } = await work.owner("pocket", "phone", cards);
     const pocket = cardScreen(socket, "pocket", "android");
-    work.follow([[spawn, { ...writes, owner_asked: { messages: [{ to: "Mum", text }] } }]]);
+    work.follow([
+      [spawn, { ...writes, owner_asked: { messages: [{ to: "Mum", text }] } }],
+      waitsAgain,
+    ]);
     owner.socket.send(task(mac, owner.socket.epoch, "request", "Tell Mum that noon works."));
     const card = await owner.card();
     expect(card.reason).toContain('this contact is remembered as "Mum".');

@@ -777,6 +777,8 @@ describe("what is shown of another device", () => {
     const release = all.work.holdWorkers();
     all.work.follow([
       { says: early, call: working("cactus") as Call },
+      // What they add ends the first wait, and the whole result must not come before the answer.
+      waitsAgain,
       { says: "Both are noted." },
     ]);
     await all.ask("Note ferns");

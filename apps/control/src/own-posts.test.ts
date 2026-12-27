@@ -850,7 +850,7 @@ describe("an errand that ends while the owner is away", () => {
   test("alerts them as it is while a card waits", async () => {
     const { work, desk, finish, ends, posts, item, raw, open, turns } = await missed();
     finish();
-    work.follow([writeToNora("Hello Nora")]);
+    work.follow([writeToNora("Hello Nora"), waitsAgain]);
     desk.socket.send(task("mac", desk.socket.epoch, "write", "Write to Nora"));
     await desk.card();
     await ends();

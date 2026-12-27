@@ -6,7 +6,14 @@ import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
-import { type Call, CARDS, type Card, startTypedWork, write } from "./typed-work-fixture.ts";
+import {
+  type Call,
+  CARDS,
+  type Card,
+  startTypedWork,
+  waitsAgain,
+  write,
+} from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -147,7 +154,7 @@ test("a fresh request a week after confirmed delivery can repeat the message wit
   await work.restart();
   const next = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
   const again = `Text ${to} I'm on my way.`;
-  const sending = next.say("next", again, [], [[...statement]]);
+  const sending = next.say("next", again, [], [[...statement], waitsAgain]);
   const card = await Promise.race([next.card(), sending.then(() => undefined)]);
   expect(work.notes).toEqual(["send_message " + message]);
   expect(card).toBeDefined();
@@ -285,7 +292,7 @@ test.each(["during the check", "between the check and the send"])(
         `CREATE TEMP TRIGGER leaves AFTER INSERT ON main.approved_cards BEGIN ${exclude("request")}; END`,
       );
     const [name, args] = write(text);
-    const sending = owner.say("correction", "Noon, not one.", [], [[name, args]]);
+    const sending = owner.say("correction", "Noon, not one.", [], [[name, args], waitsAgain]);
     if (when === "during the check") {
       await sending;
       expect(judged).toEqual([[wrong, "Shall I send it?"], undefined]);
@@ -311,7 +318,7 @@ test("a first message needs a clear yes once a no rested on words that left memo
   });
   const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
   await owner.say("request", drafts, [], [{ says: "What should it say?" }]);
-  const sending = owner.say("words", text, [], [stated(text)]);
+  const sending = owner.say("words", text, [], [stated(text), waitsAgain]);
   const card = await Promise.race([owner.card(), sending.then(() => undefined)]);
   expect(work.notes).toEqual([]);
   owner.approve(card!, "deny");
@@ -511,7 +518,7 @@ test.each([
 
   // She takes the question for a request, and words it anew.
   const question = "Did they get it?";
-  const asking = owner.say("question", question, [], [stated("Noon works for me.")]);
+  const asking = owner.say("question", question, [], [stated("Noon works for me."), waitsAgain]);
   const card = await Promise.race([owner.card(), asking.then(() => undefined)]);
   expect(work.notes).toHaveLength(1);
   expect(judged).toEqual([{ text: "Noon works for me.", sentBefore: before, saidSince: question }]);
@@ -526,7 +533,7 @@ test.each([
   expect(work.notes).toEqual(["send_message " + text, "send_message I'm late."]);
 
   // The same words are for code alone.
-  const again = owner.say("again", request, [], [stated(text)]);
+  const again = owner.say("again", request, [], [stated(text), waitsAgain]);
   owner.approve((await Promise.race([owner.card(card), again.then(() => undefined)]))!, "deny");
   await again;
   expect(judged).toHaveLength(2);
@@ -614,7 +621,7 @@ test.each([
   });
   const owner = await work.owner(mac, undefined, { ...CARDS, chatApprovalCards: 1 });
   const release = work.holdWorkers();
-  work.follow([stated(text), "answers", stated(says), "answers"]);
+  work.follow([stated(text), "answers", stated(says), waitsAgain, "answers"]);
   owner.socket.send(task(mac, owner.socket.epoch, "request", request));
   await until(() => work.workers[0]?.task);
   await owner.leave("next", next, []);
