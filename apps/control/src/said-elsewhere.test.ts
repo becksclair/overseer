@@ -1836,7 +1836,11 @@ function failedAfter(names: string[], code = "operator_failed", sources: Sources
     payload: { code, message: "No answer", retryable: false },
     taskId,
   });
+  return taskId;
 }
+const untouched = () => readTyped()!.untouched;
+const saveRule = (text: string) =>
+  ledger.standingInstructions.change({ action: "add", text }, "assistant");
 /** The line of that request in what a call is told. */
 const toldOnCall = (...of: Parameters<typeof readTyped>) =>
   readTyped(...of)!
@@ -1911,6 +1915,43 @@ describe("a call that starts", () => {
       const line = toldOnCall()!;
       expect(Buffer.byteLength(line)).toBeLessThan(1_200);
       expect(line).toMatch(/Guest 0.*… \([\d,]+ more characters, in said_\w+\)\)$/u);
+    });
+  });
+
+  describe("lists a request that nothing came of", () => {
+    test.each([
+      ["with nothing done", [], ["Send the menu"]],
+      ["after a mere look", ["list_standing_instructions"], ["Send the menu"]],
+      ["but not after a call that may have done something", ["add_standing_instruction"], []],
+    ] as const)("%s", (_, names, expected) => {
+      const taskId = failedAfter([]);
+      record(MAC, "admission", { commandId: taskId });
+      for (const name of names)
+        record(MAC, "message", {
+          message: { role: "assistant", content: [{ type: "toolCall", id: "1", name }] },
+        });
+      expect(untouched()).toEqual([...expected]);
+    });
+
+    test("that never arrived, and none of which nothing is known or that was answered", () => {
+      failedAfter([], "operator_unavailable");
+      expect(untouched()).toEqual(["Send the menu"]);
+      failedAfter([]);
+      exchange(MAC, "Buy candles", "Added.");
+      expect(untouched()).toEqual(["Send the menu"]);
+    });
+
+    test("only until a rule is saved after it", () => {
+      saveRule("Buy the green candles.");
+      minutes(1);
+      failedAfter([], "operator_unavailable");
+      expect(untouched()).toEqual(["Send the menu"]);
+      minutes(1);
+      saveRule("Send the menu on Fridays.");
+      expect(untouched()).toEqual([]);
+      minutes(1);
+      failedAfter([], "operator_unavailable");
+      expect(untouched()).toEqual(["Send the menu"]);
     });
   });
 

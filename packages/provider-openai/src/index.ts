@@ -52,6 +52,7 @@ import {
   createDecisionsClassifier,
   createOpenTurnJudge,
   createPromiseJudge,
+  createWishJudge,
   createScreenJudge,
   isAside,
   type JobsVerdict,
@@ -68,6 +69,7 @@ import {
   type RegisterJudge,
   type OpenTurnJudge,
   type PromiseJudge,
+  type WishJudge,
   type ScreenJudge,
   type Stops,
   type TurnAnswer,
@@ -785,6 +787,8 @@ export type LiveGatewayOptions = {
   judgeOpenTurn?: OpenTurnJudge;
   /** Whether her reply to words that were taken for talk says that something gets done about them. */
   judgePromise?: PromiseJudge;
+  /** Whether a request that failed before the call was a wish for the future. */
+  judgeWish?: WishJudge;
   onDecisionUsage?: UsageObserver;
   /**
    * Judges the register of the conversation after each user turn. When it changes, the voice
@@ -1368,6 +1372,20 @@ type BackgroundPart = {
   onSent?: () => void;
 };
 
+/**
+ * Wishes for the future from before a call that were never saved. The connections that take each
+ * other's place on the call share this, so what one of them finds out later holds for the next.
+ */
+type UnsavedWishes = {
+  isSought?: true;
+  wishes?: readonly string[] | undefined;
+  /**
+   * The first turn of the call that holds a wish. After it the older ones are out of date, and with
+   * them the judge took thanks for a change to what is kept.
+   */
+  replacedIn?: DialogueTurn | undefined;
+};
+
 type ActiveCall = {
   reply?: CausalReply;
   exchange: Exchange;
@@ -1399,6 +1417,7 @@ type ActiveCall = {
   callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
   initialTasks?: ContextSnapshot["tasks"];
   ownerBriefingCovers?: readonly OwnerBriefingArea[];
+  unsaved: UnsavedWishes;
   priorDialogueAgeMs?: number;
   supportsAnalysisSwap?: boolean;
   analysisSwapGeneration?: number;
@@ -2340,6 +2359,8 @@ export type LiveCallStart = {
   briefing: string;
   greetingHint: string | undefined;
   ownerBriefingCovers: readonly OwnerBriefingArea[] | undefined;
+  /** The owner's requests in the briefing that failed, with nothing done for them for certain. */
+  untouchedRequests?: readonly string[] | undefined;
   startup: { sources: Sources };
   /** The dialogue and tasks as they stand now, since what may be told of them can change. */
   contextSnapshot: ContextSnapshot;
@@ -2417,6 +2438,7 @@ export class OpenAiLiveGateway {
       left.looks.clear();
       left.replies = [];
       left.held.clear();
+      left.unsaved.wishes = undefined;
       this.reportLeftLooks(voiceSessionId, left);
     }
     const call = this.calls.get(voiceSessionId);
@@ -2432,6 +2454,7 @@ export class OpenAiLiveGateway {
     call.lastUserTurn = undefined;
     this.forgetBareFacts(call);
     call.initialTasks = undefined;
+    call.unsaved.wishes = undefined;
     call.asked = undefined;
     call.replies = [];
     call.unanswered = [];
@@ -2565,6 +2588,7 @@ export class OpenAiLiveGateway {
   private readonly judgeScreen: ScreenJudge;
   private readonly judgeOpenTurn: OpenTurnJudge;
   private readonly judgePromise: PromiseJudge;
+  private readonly judgeWish: WishJudge;
   private readonly exchanges = new WeakMap<DialogueTurn, readonly Exchange[]>();
   /** The judgments under way on a turn. */
   private readonly judgments = new WeakMap<DialogueTurn, Set<Promise<unknown>>>();
@@ -2601,6 +2625,7 @@ export class OpenAiLiveGateway {
       | "looks"
       | "replies"
       | "held"
+      | "unsaved"
     >
   >();
   /** Last words of calls the provider ended. An app closes its media before it reports the hang-up. */
@@ -2624,6 +2649,7 @@ export class OpenAiLiveGateway {
     this.judgeScreen = options.judgeScreen ?? createScreenJudge(decisions);
     this.judgeOpenTurn = options.judgeOpenTurn ?? createOpenTurnJudge(decisions);
     this.judgePromise = options.judgePromise ?? createPromiseJudge(decisions);
+    this.judgeWish = options.judgeWish ?? createWishJudge(decisions);
   }
 
   get recordCallsEnabled(): boolean {
@@ -2686,6 +2712,8 @@ export class OpenAiLiveGateway {
     greetingHint?: string;
     /** Which owner briefing areas are embedded in initial `session.instructions` (prevents false delegations). */
     ownerBriefingCovers?: readonly OwnerBriefingArea[];
+    /** The owner's requests in the briefing that failed, with nothing done for them for certain. */
+    untouchedRequests?: readonly string[] | undefined;
     /** What the call starts with drew on. Without it, earlier dialogue and tasks have no known source. */
     startup?: { sources: Sources };
     /** How long ago the snapshot's newest turn was spoken, when known. */
@@ -3089,6 +3117,7 @@ export class OpenAiLiveGateway {
         ...(input.ownerBriefingCovers?.length
           ? { ownerBriefingCovers: [...input.ownerBriefingCovers] }
           : {}),
+        unsaved: swapFrom?.unsaved ?? {},
         priorDialogueAgeMs: swapFrom ? swapFrom.priorDialogueAgeMs : input.priorDialogueAgeMs,
         supportsAnalysisSwap: Boolean(
           input.supportsAnalysisSwap || swapMode || swapFrom?.supportsAnalysisSwap,
@@ -3327,6 +3356,8 @@ export class OpenAiLiveGateway {
         this.diagnose(call, "call.forked", { providerSessionId });
       }
       if (input.isMediaReconnect) this.carryOver(call, input.stillUnheard);
+      if (this.resets.get(input.voiceSessionId) === resets)
+        void this.findUnsavedWishes(call, input.untouchedRequests ?? []);
       this.leftOver.delete(input.voiceSessionId);
       if (!input.isMediaReconnect) this.armSelftestCheckpoint(call, forkedFrom ? "fork" : "fresh");
       this.diagnose(call, "call.ready", { providerSessionId });
@@ -6590,6 +6621,9 @@ export class OpenAiLiveGateway {
       ...request,
       signal: this.untilReset(call.voiceSessionId),
       ...(kept && { kept }),
+      ...((!call.unsaved.replacedIn || call.unsaved.replacedIn === turn) && {
+        unsaved: call.unsaved.wishes,
+      }),
       ...(hidden && {
         hiddenReply: {
           ...hidden,
@@ -6659,6 +6693,8 @@ export class OpenAiLiveGateway {
     Object.assign(turn, heard);
     const intent = this.settleStop(call, turn, input, judged);
     turn.isLasting = isLasting || undefined;
+    if (isLasting) call.unsaved.replacedIn ??= turn;
+    else if (call.unsaved.replacedIn === turn) call.unsaved.replacedIn = undefined;
     turn.asksNothing =
       answer?.asked?.choice === "no"
         ? answer.asked.confidence >= ASKS_NOTHING_MIN_CONFIDENCE
@@ -6760,6 +6796,31 @@ export class OpenAiLiveGateway {
     if (settled.intent !== intent || !isAside(intent)) call.unclearStop = undefined;
     turn.stops = settled.stops;
     return settled.intent;
+  }
+
+  /**
+   * Which of the requests that came to nothing were wishes for the future. Another one is over: told
+   * of an order that failed, the judge took a new one for a change to what is kept. Until this is
+   * known, the turns are judged without.
+   */
+  private async findUnsavedWishes(call: ActiveCall, requests: readonly string[]) {
+    const { unsaved } = call;
+    if (!requests.length || unsaved.isSought) return;
+    if (!this.opts.kept || !this.isOwnersCall(call)) return;
+    unsaved.isSought = true;
+    const reset = this.untilReset(call.voiceSessionId);
+    const isWish = await Promise.all(
+      requests.map((request) =>
+        this.judgeWish(request, {
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+        }).catch((error) => {
+          this.opts.onError?.(error);
+          return false;
+        }),
+      ),
+    );
+    if (!reset.aborted) unsaved.wishes = requests.filter((_, index) => isWish[index]);
   }
 
   /** What a correction of the owner's can be about. Nobody else may hear of it. */
@@ -9982,6 +10043,7 @@ export class OpenAiLiveGateway {
     for (const answer of answers)
       if (answer.id !== undefined) call.unheard.follow(answer, -Infinity);
     call.looks = left.looks;
+    call.unsaved = left.unsaved;
     this.passHeld(left, call);
     this.flushWatch(call);
     this.scheduleIdleNudge(call);
@@ -12689,6 +12751,7 @@ export class OpenAiLiveGateway {
       looks: this.looksLeft(call),
       replies: [],
       held: call.held,
+      unsaved: call.unsaved,
     });
     this.clearPrivateExit(call);
     this.closedObserver?.(voiceSessionId, call.providerSessionId, code);

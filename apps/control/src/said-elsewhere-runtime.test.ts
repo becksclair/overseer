@@ -242,6 +242,22 @@ describe("a call that starts", () => {
     expect(later!.text).not.toContain("azure planter");
   });
 
+  test("is given what the owner typed and nothing came of, apart from the text", async () => {
+    const { work, onMac, onPhone, ask, realtime, state, runtime } = await devices();
+    const [mac, phone] = [await onMac(), await onPhone()];
+    await phone.say("p1", "Dinner with Nora is on Saturday", [], []);
+    // A request that fails gets one more try.
+    work.follow(["fails", "fails"]);
+    ask(mac, MAC, "m1");
+    await until(() => state("m1") === "failed");
+    await openCall(runtime, PHONE, phone.socket.epoch);
+    const created = realtime.created.at(-1)! as Partial<LiveCallStart> & {
+      current: () => LiveCallStart;
+    };
+    for (const start of [created, created.current()])
+      expect(start.untouchedRequests).toEqual(["Request m1"]);
+  });
+
   test("reads it again as it is offered, and loses what was cleared meanwhile", async () => {
     const { ledger, onMac, onPhone, told, runtime } = await devices();
     const [mac, phone] = [await onMac(), await onPhone()];

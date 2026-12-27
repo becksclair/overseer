@@ -70,6 +70,7 @@ async function call(
     aboutScreen = {},
     judges,
     isReconnected = false,
+    untouchedRequests,
     ...options
   }: Partial<LiveGatewayOptions> & {
     asked?: Verdict;
@@ -88,6 +89,8 @@ async function call(
     judges?: (questions: string[]) => Promise<Record<string, Verdict>>;
     /** It goes on from a connection of which nobody knows what she said last. */
     isReconnected?: boolean;
+    /** What the owner wrote before the call and nothing came of. */
+    untouchedRequests?: string[];
   } = {},
 ) {
   const calls: FunctionCall[] = [];
@@ -143,12 +146,14 @@ async function call(
     ...(state && { openWork: () => [] }),
     ...options,
   });
-  const connect = (isMediaReconnect = false) =>
+  const connect = (isMediaReconnect = false, analysisSwap?: "enter" | "exit") =>
     gateway.createCall({
       voiceSessionId: "session",
       sdp: "v=0\r\n",
       ...(isMediaReconnect && { isMediaReconnect }),
       ...(channel && { sessionChannel: channel }),
+      // A swap has another connection for the same call, and nothing is read for it again.
+      ...(analysisSwap ? { analysisSwap, supportsAnalysisSwap: true } : { untouchedRequests }),
       persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
     });
   await connect(isReconnected);
@@ -176,6 +181,13 @@ async function call(
     /** The line drops. The app comes back for the same call with `reconnects`. */
     drops: (code?: "out_of_credits") => gateway.closeCall("session", { ...(code && { code }) }),
     reconnects: () => connect(true),
+    /** Goes to Analysis Mode and back, each time on another connection. */
+    async visitsAnalysis() {
+      gateway.setAnalysisMode("session", true);
+      await connect(false, "enter");
+      gateway.setAnalysisMode("session", false);
+      await connect(false, "exit");
+    },
     /** Only what Overseer sends and hears beside the call. It comes back by itself. */
     losesSideband: () => socket.onclose?.(),
     /** The service hears the owner begin, or stop, before any word of it is written. */
@@ -892,6 +904,137 @@ describe("a wish for the future said in passing", () => {
     await Bun.sleep(6_000);
     expect(c.calls).toHaveLength(1);
     expect(c.calls[0]).not.toHaveProperty("isLasting");
+  });
+});
+
+describe("a written wish that failed before the call", () => {
+  const WISH = "When you order my coffee, I want the Heron.";
+  const ORDER = "Order one bag of the Heron.";
+  const NOW = "I've gone off the Heron, what I want is the Marlin.";
+  const THANKS = "Thanks, you're a lifesaver.";
+
+  /** What the judge is told of it with each turn, where the words in `lasting` hold a wish. */
+  async function heard({
+    lasting = [NOW],
+    ...options
+  }: Parameters<typeof call>[1] & { lasting?: string[] }) {
+    const told: [string, readonly string[] | undefined][] = [];
+    const c = await call(TALK, {
+      kept: () => [],
+      untouchedRequests: [ORDER, WISH],
+      judgeWish: async (request) => request === WISH,
+      classify: async ({ dialogue, unsaved, onLasting }) => {
+        const { text } = dialogue.at(-1)!;
+        told.push([text, unsaved]);
+        if (!lasting.includes(text)) return "none";
+        onLasting?.();
+        return "delegate";
+      },
+      ...options,
+    });
+    const say = async (text: string) => {
+      c.says(text);
+      await Bun.sleep(6_000);
+      c.sheSays("Mm.");
+      await Bun.sleep(1_000);
+    };
+    const toldWith = (words: string) => told.findLast(([text]) => text === words)![1];
+    return { ...c, told, toldWith, say };
+  }
+
+  test("is told to the judge until the owner says what they want now", async () => {
+    const c = await heard({});
+    await c.say("The blue is lovely.");
+    await c.say(NOW);
+    await c.say(THANKS);
+    expect(new Map(c.told)).toEqual(
+      new Map([
+        ["The blue is lovely.", [WISH]],
+        [NOW, [WISH]],
+        [THANKS, undefined],
+      ]),
+    );
+    expect(c.calls).toMatchObject([{ instruction: NOW, isLasting: true }]);
+    expect(c.errors).toEqual([]);
+  });
+
+  test("stays out of date on the connection that takes the place of a lost one", async () => {
+    const c = await heard({});
+    await c.say(NOW);
+    c.drops();
+    await c.reconnects();
+    await c.say(THANKS);
+    expect(c.toldWith(THANKS)).toBeUndefined();
+  });
+
+  test("is still told after a lost connection, and asked about only once", async () => {
+    const asked: string[] = [];
+    const c = await heard({
+      judgeWish: async (request) => (asked.push(request), request === WISH),
+    });
+    c.drops();
+    await c.reconnects();
+    await c.say(NOW);
+    expect(c.toldWith(NOW)).toEqual([WISH]);
+    expect(asked).toEqual([ORDER, WISH]);
+  });
+
+  test("is told though Analysis Mode came before anybody knew what it was", async () => {
+    const known = Promise.withResolvers<void>();
+    const c = await heard({
+      judgeWish: async (request) => (await known.promise, request === WISH),
+    });
+    await c.visitsAnalysis();
+    known.resolve();
+    await c.say(NOW);
+    expect(c.toldWith(NOW)).toEqual([WISH]);
+  });
+
+  test("is told again once the words that replaced it are taken for something else", async () => {
+    let judged = 0;
+    const told: (readonly string[] | undefined)[] = [];
+    const c = await heard({
+      classify: async ({ dialogue, unsaved, onLasting }) => {
+        told.push(unsaved);
+        if (dialogue.at(-1)!.text !== NOW) return "none";
+        if (++judged === 1) onLasting?.();
+        return "unsure";
+      },
+    });
+    await c.say(NOW);
+    c.sheHandsOver();
+    await Bun.sleep(6_000);
+    expect(judged).toBe(2);
+    await c.say(THANKS);
+    expect(told.at(-1)).toEqual([WISH]);
+  });
+
+  test("is not told after a Reset", async () => {
+    const c = await heard({});
+    c.resets();
+    await c.say("The blue is lovely.");
+    expect(c.told.map(([, unsaved]) => unsaved)).toEqual([undefined]);
+  });
+
+  test("is not asked about on a caller's line", async () => {
+    const asked: string[] = [];
+    await heard({
+      channel: "phone_call",
+      isExternalPhoneSession: () => true,
+      judgeWish: async (request) => asked.push(request) > 0,
+    });
+    expect(asked).toEqual([]);
+  });
+
+  test("leaves the call as it is if nobody can tell whether it was one", async () => {
+    const c = await heard({
+      judgeWish: async () => {
+        throw new Error("The judge is out of reach");
+      },
+    });
+    await c.say("The blue is lovely.");
+    expect(c.told).toEqual([["The blue is lovely.", []]]);
+    expect(c.errors).toHaveLength(2);
   });
 });
 

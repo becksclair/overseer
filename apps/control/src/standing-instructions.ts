@@ -41,6 +41,17 @@ export const removalTimes = (db: Database): { at: string }[] =>
     `)
     .all(REMOVED);
 
+/** When a rule was last saved, changed or removed, by whom ever. */
+export const lastRuleChange = (db: Database): string =>
+  db
+    .query<{ at: string }, []>(`
+      SELECT coalesce(max(at), '') AS at FROM (
+        SELECT updated_at AS at FROM standing_instructions
+        UNION ALL SELECT at FROM standing_instruction_changes
+        UNION ALL SELECT at FROM standing_instruction_words)
+    `)
+    .get()!.at;
+
 /** Where the owner said something, by its event. */
 export type RuleWord = { sessionId: string; eventId: string };
 
