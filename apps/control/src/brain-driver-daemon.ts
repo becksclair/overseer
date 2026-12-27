@@ -11,6 +11,7 @@ import {
   type OperatorContract,
   type OperatorEvent,
   type OperatorManagerContract,
+  type OperatorModelSelection,
   type OperatorResult,
   type OperatorTarget,
   OperatorUnavailableError,
@@ -130,6 +131,8 @@ export async function daemonParts(
   fastmail?: OperatorRuntimeOptions["fastmailRead"],
   /** Other models that a chat can run, besides the one it begins with. */
   otherModels: readonly string[] = [],
+  /** Claude for what is typed outside a call. Its key file is missing unless a test writes one. */
+  chat?: OperatorModelSelection,
 ) {
   const directory = mkdtempSync(join(tmpdir(), "brain-driver-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
@@ -155,6 +158,7 @@ export async function daemonParts(
       {
         ...(brainEnabled && { OVERSEER_BRAIN_CREDENTIALS: credentials }),
         OVERSEER_BRAIN_BASE_URL: fixture.baseUrl,
+        ...(chat && { OVERSEER_ANTHROPIC_CREDENTIALS: join(directory, "anthropic.json") }),
       },
       ledger.brainTranscripts.transcripts,
     );
@@ -165,6 +169,7 @@ export async function daemonParts(
         t3,
         {
           ...brain,
+          ...(chat && { chat }),
           alternatives: () => otherModels.map((model) => ({ provider: "openai-codex", model })),
         },
         (voiceSessionId, threadGeneration) =>

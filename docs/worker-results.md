@@ -129,7 +129,7 @@ Code holds the limits, whatever access the plugin has:
   when it waits. It then gives up that wait and reports on both, to the request that started it. If it
   ends before it waits again, a second start begins a new look and an instruction is refused. Until one
   or the other is clear, that call waits. An approval that the owner gave since the look began stays as
-  it was.
+  it was, unless the look that runs has taken on that very purchase. Its click then counts as made.
 - If a worker holds the approval and nothing but reading followed it, its click was not made. Then no
   look starts, and she is told so. For an approval that she holds herself nobody can tell, because the
   record does not show what she does on the screen.

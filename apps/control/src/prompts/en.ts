@@ -700,6 +700,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     provider: "The AI service that was doing it reported an error",
     run: "A technical error stopped it",
     turns: "It took more steps than one request may take, so it was stopped before it was finished",
+    tooLong: "There was more to read than the model can take at once, so this was not finished",
     noReply: "It finished without an answer",
     interrupted: "It was interrupted before there was an answer",
     claudeNoKey: "Claude could not be used, because there is no working Anthropic key",
