@@ -610,8 +610,17 @@ describe("what is shown of another device", () => {
     expect(all.requestsOf("call").at(-1)).not.toContain("orchid");
   });
 
-  test("is not given to work if that device is withheld on the way", async () => {
-    const all = await onCall();
+  test.each([
+    ["withheld", false],
+    ["withheld and Reset", true],
+  ])("is not given to work if that device is %s on the way", async (_, isReset) => {
+    const judged: string[][] = [];
+    const all = await onCall({
+      judgeReply: async ({ asked }) => {
+        judged.push([...asked]);
+        return "complete";
+      },
+    });
     const release = await all.working("ferns");
     all.work.follow([working("cactus"), { says: "Noted." }]);
     let goOn: (() => void) | undefined;
@@ -627,11 +636,52 @@ describe("what is shown of another device", () => {
     all.ledger.conversation.withhold(KITCHEN);
     // Its own chat had read of the call, so that is stopped as well.
     await until(() => all.work.state("change") === "cancelled");
+    if (isReset) reset(all.ledger, KITCHEN);
     goOn!();
     release();
     await until(() => all.heard().includes("completed"));
     expect(all.requestsOf("call").at(-1)).toContain(TYPED_ELSEWHERE);
     expect(all.requestsOf("call").at(-1)).not.toContain("orchid");
+    expect(judged.at(-1)).toEqual(["Note ferns"]);
+  });
+
+  test("is not sent to work at all if it is taken back before that", async () => {
+    const all = await onCall();
+    const release = await all.working("ferns");
+    const { ledger } = all;
+    const claim = ledger.claimDelegationSteer.bind(ledger);
+    ledger.claimDelegationSteer = (steerId) => {
+      const claimed = claim(steerId);
+      ledger.conversation.withhold(KITCHEN);
+      return claimed;
+    };
+    all.work.followInChat([ADD]);
+    const { socket } = await all.work.owner(KITCHEN);
+    socket.send({ ...task(KITCHEN, socket.epoch, "change", correction), source: "desktop" });
+    await until(() => all.work.state("change") === "cancelled");
+    all.work.follow([{ says: "Noted." }]);
+    release();
+    await until(() => all.heard().includes("completed"));
+    for (const text of all.requestsOf("call")) {
+      expect(text).not.toContain(TYPED_ELSEWHERE);
+      expect(text).not.toContain("orchid");
+    }
+  });
+
+  test("is among what the answer of the work is checked against", async () => {
+    const judged: string[][] = [];
+    const all = await onCall({
+      judgeReply: async ({ asked }) => {
+        judged.push([...asked]);
+        return "complete";
+      },
+    });
+    const release = await all.working("ferns");
+    all.work.follow([working("cactus"), { says: "Both are noted." }]);
+    await all.typeOn(KITCHEN, "change", correction, [ADD, { says: "Passed on." }]);
+    release();
+    await until(() => all.heard().includes("completed"));
+    expect(judged.at(-1)).toEqual(["Note ferns", correction]);
   });
 
   test("stays if the work it names turns out to be private while the chat still answers", async () => {

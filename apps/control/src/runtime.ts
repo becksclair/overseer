@@ -7444,7 +7444,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   background: (told) => {
                     // Read here, so that also the first step already goes by it.
                     const typed = isTold ? ledger.giveHeldAdditions(claimed.commandId) : [];
-                    claimed.additions = typed.map(({ instruction }) => instruction);
+                    claimed.additions = typed.map(({ steerId }) => steerId);
                     const results = readNews && resultsForOperator(claimed);
                     const failed = readFailed?.(told, results?.agentIds);
                     const said = readSaid?.(told, failed);
@@ -8085,6 +8085,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       untrusted: [],
     };
   };
+  /** The addition as it is stored now. Its words can have been taken back since it was claimed. */
+  const stillThere = ({ delegationId, steerId }: DurableDelegationSteer) =>
+    ledger
+      .delegationSteers(delegationId)
+      .filter((steer) => steer.steerId === steerId && steer.instruction);
   /** Records what the thread of a request is about to be shown of other devices. */
   const recordRead = (reader: ThreadOf, pieces: readonly Opened[]) => {
     const { sessionId } = reader;
@@ -8120,7 +8125,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (claimed && task) {
       task.accumulate = true;
       task.round = (task.round ?? 0) + 1;
-      (task.additions ??= []).push(claimed.instruction);
+      (task.additions ??= []).push(claimed.steerId);
       task.additionCount = (task.additionCount ?? 0) + 1;
       // It was a step towards what they had asked for until now.
       delete task.step;
@@ -8181,7 +8186,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           task.cancelledBy ||
           task.state !== "active" ||
           currentDelegation?.delegationId !== claimed.delegationId ||
-          currentDelegation.callbackState !== "waiting_terminal"
+          currentDelegation.callbackState !== "waiting_terminal" ||
+          stillThere(claimed).length === 0
         ) {
           // Resolution raced with a completion or an interrupt. Settle the
           // pending addition just like any other request that was never sent.
@@ -8234,13 +8240,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             operator,
             task,
             prompt,
-            isLent
-              ? () =>
-                  typedWords(
-                    task,
-                    mayTellIn(task.sessionId, typedAt(claimed)?.sessionId) ? [claimed] : [],
-                  )
-              : undefined,
+            isLent ? () => typedWords(task, stillThere(claimed)) : undefined,
           );
         }
       } catch {
@@ -8290,7 +8290,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (notice) await Promise.race([notice.catch(() => {}), Bun.sleep(0)]);
       if (isActive(task)) {
         task.round = (task.round ?? 1) - 1;
-        task.additions?.splice(task.additions.lastIndexOf(claimed.instruction), 1);
+        task.additions = task.additions?.filter((steerId) => steerId !== claimed.steerId);
       }
       answered?.();
       const held = isActive(task) ? task.heldCompletion : undefined;
@@ -12615,7 +12615,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const left = listening ? voiceNotesOf(task) : notesTold(task).join("\n\n");
         verdict = await options.judgeReply(
           {
-            asked: [task.instruction, ...(task.additions ?? [])],
+            asked: [task.instruction, ...addedWords(task)],
             reply: listening ? task.replyText! : wholeReply(task.replyText, notesOwed(task)),
             // Said apart, or the judge asks the operator for what the voice is about to answer.
             leftToVoice: left || undefined,
@@ -13138,6 +13138,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     line.deferredCompletion = undefined;
   }
 
+  /** The words that were added to the task, without those that were taken back since. */
+  const addedWords = (task: ActiveTask) =>
+    additionsTo(task).flatMap(({ steerId, instruction }) =>
+      instruction && task.additions?.includes(steerId) ? [instruction] : [],
+    );
+
   /** What the owner added to the task, as the ledger has it now. */
   const additionsTo = (task: TaskDispatch) => {
     const delegation = ledger.delegationForTask(task.sessionId, task.taskId);
@@ -13301,8 +13307,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!isActive(task)) return;
 
     const additions = additionsTo(task);
-    task.additions = additions.flatMap(({ state, instruction }) =>
-      state === "completed" && instruction ? [instruction] : [],
+    task.additions = additions.flatMap(({ state, steerId }) =>
+      state === "completed" ? [steerId] : [],
     );
     const { threadId } = operator.target;
     const past = operator.history?.(task.commandId) ?? [];
