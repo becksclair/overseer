@@ -625,6 +625,8 @@ type ActiveTask = TaskDispatch & {
   accumulate?: boolean;
   /** What the user added while it ran. */
   additions?: string[];
+  /** Which of them went with its first prompt, so that every reply can answer them. */
+  givenAtStart?: string[];
   /** How often they said something, also if it was refused. It only goes up. */
   additionCount?: number;
   /** Counts everything sent to the operator, so a verdict on an older reply can be told apart. */
@@ -7456,7 +7458,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   background: (told) => {
                     // Read here, so that also the first step already goes by it.
                     const typed = isTold ? ledger.giveHeldAdditions(claimed.commandId) : [];
-                    claimed.additions = typed.map(({ steerId }) => steerId);
+                    claimed.givenAtStart = typed.map(({ steerId }) => steerId);
+                    claimed.additions = [...claimed.givenAtStart];
                     const results = readNews && resultsForOperator(claimed);
                     const failed = readFailed?.(told, results?.agentIds);
                     const said = readSaid?.(told, failed);
@@ -13192,7 +13195,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const at = sent.indexOf(until);
     return additions.filter(
       ({ state, steerId }, index) =>
-        state === "completed" && (isTheirs ? index > last : at >= 0 && sent.indexOf(steerId) > at),
+        state === "completed" &&
+        !task.givenAtStart?.includes(steerId) &&
+        (isTheirs ? index > last : at >= 0 && sent.indexOf(steerId) > at),
     );
   };
 

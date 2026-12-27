@@ -409,8 +409,8 @@ describe.each(["the same device", "another device"])(
   (where) => {
     const isElsewhere = where === "another device";
     /** The work of the call is under way, and a wish waits for it that is then corrected. */
-    async function corrected() {
-      const all = await onCall();
+    async function corrected(options: Parameters<typeof onCall>[0] = {}) {
+      const all = await onCall(options);
       const release = await all.working("ferns");
       // A lasting wish is a request of its own, which comes after the work of the call.
       await all.ask("Always water the cactus", { isLasting: true });
@@ -479,6 +479,24 @@ describe.each(["the same device", "another device"])(
       const places = [correction, ...later].map((words) => prompt!.indexOf(words));
       expect(places).not.toContain(-1);
       expect(places).toEqual(places.toSorted((a, b) => a - b));
+    });
+
+    test("is not told to be open beside an answer to that prompt", async () => {
+      const early = "The orchid is kept.";
+      const all = await corrected({ partialReplyDelayMs: 1, judgeNarration: async () => false });
+      const release = all.work.holdWorkers();
+      const call = working("orchid") as Call;
+      all.work.follow([{ says: "The ferns are noted." }, { says: early, call }, { says: "Kept." }]);
+      all.release();
+      const outputs = () =>
+        all.realtime.outputs.map(({ output }) => output as { status: string; summary?: string });
+      await until(() => outputs().some(({ summary }) => summary === early));
+      expect(outputs().find(({ summary }) => summary === early)).toEqual({
+        status: "partial",
+        summary: early,
+      });
+      release();
+      await until(() => all.heard().filter((status) => status === "completed").length === 2);
     });
 
     test("is given to it once after a restart", async () => {
