@@ -4109,11 +4109,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ledger.isAskedByCaller(commandId) ? "external_phone" : sessionTrustTier(sessionId);
   const hasRules = (sessionId: string) =>
     sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId);
-  const ownerRules = (sessionId: string) =>
+  /** Where a call is, by its own device. Another one can have been in use last. */
+  const zoneOf = (device: CallDevice | undefined) =>
+    device?.timeZone ?? options.ownerClock?.timeZone;
+  const ownerRules = (sessionId: string, timeZone = options.ownerClock?.timeZone) =>
     hasRules(sessionId)
       ? [
-          ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
-          describeRemovals(ledger.database, sessionId, options.ownerClock?.timeZone),
+          ledger.standingInstructions.prompt(clockIn(timeZone)),
+          describeRemovals(ledger.database, sessionId, timeZone),
         ]
           .filter(Boolean)
           .join("\n")
@@ -4130,8 +4133,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Without a phone that receives them, results only wait in the app, and she must not promise more. */
   const afterCallGuidance = (id: string, contracts: PersonaContracts) =>
     isPrivatePersona(id) && service.reachesPhone() ? `\n\n${contracts.afterCallRules}` : "";
-  const liveRules = (sessionId: string) => {
-    const rules = ownerRules(sessionId);
+  const liveRules = (sessionId: string, timeZone: string | undefined) => {
+    const rules = ownerRules(sessionId, timeZone);
     return rules ? "\n\n" + liveStandingGuidance + "\n" + rules : "";
   };
   const sessionAuthState = (sessionId: string): PhoneAuthState | undefined => {
@@ -4349,13 +4352,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     persona: ReturnType<Ledger["personaSnapshot"]>,
     settings: VoiceSettings,
     owner: NonNullable<OpenAiCallRequest["toolContext"]>,
-    device?: CallDevice,
+    device: CallDevice | undefined,
+    timeZone: string | undefined,
   ) =>
     forkRegistry?.revision(sessionId, [
       OPENAI_LIVE_MODEL,
       persona.id,
       persona.raw.live,
-      liveRules(sessionId),
+      liveRules(sessionId, timeZone),
       personaContracts(personaLanguage(persona)),
       settings,
       owner.ownerId,
@@ -9610,7 +9614,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             options.openAiRealtime?.isAnalysisMode?.(id)
           )
             continue;
-          const rules = ownerRules(id);
+          const rules = ownerRules(id, zoneOf(connection.callDevice));
           // As in the instructions that a call starts with, rules draw on nothing.
           if (rules)
             options.openAiRealtime?.updateSessionInstructions?.(id, rules, { sources: [] });
@@ -10348,6 +10352,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               : voiceCallId
                 ? intent?.callDevice
                 : service.connectedCallDevice(sessionId, connectionEpoch);
+            // Decided once, as whatever the call starts with is compared by its times.
+            const callZone = zoneOf(callDevice);
             if (creatingOpenAiCalls.has(sessionId))
               throw new Error("Voice call creation is already in progress");
             const binding = ledger.operatorGeneration(sessionId);
@@ -10391,7 +10397,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   : recoveringMediaConnection
                     ? callIdForUsage(recoveringMediaConnection)
                     : knownCallId({ voiceCallId, desktopAttemptId }),
-              timeZone: options.ownerClock?.timeZone,
+              timeZone: callZone,
             };
             // Whatever was cut short is over by now, and this call is told of it.
             if (!analysisSwap) finishCutShort({ sessionId, callId: later.callId });
@@ -10661,7 +10667,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   read = readTypedElsewhere(ledger.database, {
                     sessionId,
                     locale: personaLanguage(persona),
-                    timeZone: callDevice?.timeZone ?? options.ownerClock?.timeZone,
+                    timeZone: callZone,
                     allowOutside,
                     waitingCards: service.cardsWaitingFor,
                   });
@@ -10745,6 +10751,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     settings.desired,
                     effectiveToolContext,
                     callDevice,
+                    callZone,
                   )
                 : undefined;
               const source = forkRevision
@@ -10762,7 +10769,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   : undefined;
               const rules =
                 resolvedSessionChannel === "standard" && analysisSwap !== "enter"
-                  ? liveRules(sessionId)
+                  ? liveRules(sessionId, callZone)
                   : "";
               const ownerInstructions = () => {
                 const locale = personaLanguage(persona);
@@ -11150,9 +11157,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   noteForCall(sessionId, task, event);
               if (
                 rules &&
-                (analysisSwap === "exit" || call.forkedFrom || rules !== liveRules(sessionId))
+                (analysisSwap === "exit" ||
+                  call.forkedFrom ||
+                  rules !== liveRules(sessionId, callZone))
               ) {
-                gateway.updateSessionInstructions?.(sessionId, liveRules(sessionId), {
+                gateway.updateSessionInstructions?.(sessionId, liveRules(sessionId, callZone), {
                   sources: [],
                 });
               }
@@ -15533,9 +15542,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       .filter((u) => u.failed)
       .map(whatsappText)
       .join("\n");
-    const arrived = fresh
-      .filter((u) => !u.failed)
-      .map((u) => whatsappItem(u, clockIn(options.ownerClock?.timeZone)));
     for (const plan of plans) {
       if (!plan || !plan.stillHere() || sessionTrustTier(plan.call.voiceSessionId) !== "owner")
         continue;
@@ -15549,6 +15555,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           isCurrent: plan.stillHere,
         });
       }
+      const clock = clockIn(zoneOf(plan.conn.callDevice));
+      const arrived = fresh.filter((u) => !u.failed).map((u) => whatsappItem(u, clock));
       if (arrived.length)
         noteWhatsApp(plan.call.voiceSessionId, plan.lane, {
           items: arrived,
@@ -15695,7 +15703,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       lane.asking = call.providerSessionId;
       const { completed, items } = await whatsappUnread(
         read,
-        options.ownerClock?.timeZone,
+        zoneOf(connection.callDevice),
         options.onError,
         (ready) => report(ready, false),
       );

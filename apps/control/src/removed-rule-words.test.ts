@@ -281,3 +281,56 @@ test("the opening dialogue marks the words of a rule that was changed later, and
   store.change({ action: "update", id, revision, text: "Sign with the pier." }, "owner");
   expect(await marks()).toEqual([0, 1]);
 });
+
+test("a call has every time by the clock of its own device, also if another was used last", async () => {
+  const updates: string[] = [];
+  const openAiRealtime = Object.assign(new FakePhoneLines(), {
+    updateSessionInstructions: (_: string, text: string) => updates.push(text) > 0,
+  });
+  const ownerClock = new OwnerClock();
+  const work = await startTypedWork({
+    openAiRealtime,
+    ownerClock,
+    judgeRuleChange: async () => true,
+  });
+  const store = work.ledger.standingInstructions;
+  enrollPhone(work.ledger, "handset");
+  const mac = await work.owner(MAC, undefined, {
+    callDevice: { kind: "desktop", timeZone: "Asia/Tokyo" },
+  });
+  const phone = await work.owner(PHONE, "handset", {
+    callDevice: { kind: "phone", timeZone: "Europe/Madrid" },
+  });
+  await mac.say("here", ORDER, [], saves());
+  store.change({ ...store.list()[0]!, action: "update", text: "Sign with the pier." }, "owner");
+  const [list, , says] = saves();
+  const adds = (text: string): Step[] => [list!, ["add_standing_instruction", { text }], says!];
+  const oats = "Always get me oat milk.";
+  await phone.say("there", oats, [], adds("Get oat milk."));
+  store.change({ ...store.list()[1]!, action: "update", text: "Get almond milk." }, "owner");
+  expect(ownerClock.timeZone).toBe("Europe/Madrid");
+
+  await openCall(work.runtime, MAC, mac.socket.epoch);
+  const { full, dayAndTime, time } = clockIn("Asia/Tokyo");
+  const [pier, milk] = store.list().map(({ updatedAt }) => updatedAt);
+  const { persona, contextSnapshot } = openAiRealtime.created.at(-1)!;
+  const told = persona.effectiveLiveInstructions;
+  expect(told).toContain(
+    `[{"text":"Sign with the pier.","saved":"${full(pier!)}"},{"text":"Get almond milk.","saved":"${full(milk!)}"}]`,
+  );
+  expect(told).toContain(`Owner: ${oats}`);
+  expect(told).toContain(`It was changed later: ${dayAndTime(milk!)}.`);
+  expect(told).not.toContain("Europe/Madrid");
+  expect(contextSnapshot!.dialogue.flatMap(({ rulesChanged }) => rulesChanged ?? [])).toEqual([
+    { count: 1, at: dayAndTime(pier!) },
+  ]);
+  expect(time(pier!)).not.toBe(clockIn("Europe/Madrid").time(pier!));
+  // The list did not change while the call started.
+  expect(updates).toEqual([]);
+
+  await phone.say("more", "Always get rye bread too.", [], adds("Get rye bread."));
+  const bread = store.list().find(({ text }) => text === "Get rye bread.")!;
+  expect(updates).toHaveLength(1);
+  expect(updates[0]).toContain(`{"text":"Get rye bread.","saved":"${full(bread.updatedAt)}"}`);
+  expect(updates[0]).not.toContain("Europe/Madrid");
+});
