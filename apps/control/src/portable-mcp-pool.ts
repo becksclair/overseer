@@ -1580,13 +1580,13 @@ export class PortableMcpPool {
     const oneAttempt = `That was permission for one attempt only. ${noRetry}`;
     const anotherSend =
       "If the owner knows it may have arrived and asks again, send it without waiting for proof.";
-    const onFailure = tool.sendsMessage
+    const sendsMessage = tool.sendsMessage && !otherHints;
+    const onFailure = sendsMessage
       ? ` It may or may not have been sent. The owner needs to know that before asking again. ${oneAttempt} ${anotherSend}`
       : "";
-    const onError =
-      card.reviewed || tool.sendsMessage
-        ? `${card.reviewed ? `${owner}. ` : ""}If delivery is unclear, the owner needs to know it may have arrived before asking again. ${oneAttempt} ${anotherSend} If the error shows that nothing was sent, you can correct the call and send with the same recipient and text.`
-        : "";
+    const onError = sendsMessage
+      ? `${card.reviewed ? `${owner}. ` : ""}If the error shows that nothing was sent, you can correct the call and send with the same recipient and text. If delivery is unclear, permission covered one attempt only. ${noRetry} The owner needs to know it may have arrived before asking again. ${anotherSend}`
+      : "";
     const maySend = card.reviewed
       ? ` ${owner} and it may or may not have been sent, which they do not know yet. A draft that still looks unsent does not settle it. ${oneAttempt} ${anotherSend}`
       : onFailure;
