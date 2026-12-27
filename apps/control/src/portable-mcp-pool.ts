@@ -492,10 +492,16 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * Gives the one click of an approved purchase to another job of the same request, once. Only the
    * job that the owner answered can, because nobody else knows that the click was not made. Without
    * `from` or `to` that is the operator. Returns why it cannot be done, or what does it, so that
-   * whatever has to succeed first can be tried in between.
+   * whatever has to succeed first can be tried in between. `isClear` says whether the result that a
+   * helper hands it over with settles its job.
    */
   handOver?:
-    | ((purchase: { approvalId: string; from?: string; to?: string }) => string | (() => void))
+    | ((purchase: {
+        approvalId: string;
+        from?: string;
+        to?: string;
+        isClear?: boolean;
+      }) => string | (() => void))
     | undefined;
   /**
    * Tells that the turn of a helper is over, and whether it filed a result that settles its job.
@@ -519,6 +525,8 @@ export type PurchaseLook = PortableMcpCallAuthorization & {
    * to undo that if the look could not start.
    */
   begin: () => () => void;
+  /** The look that already runs is to check this purchase as well. */
+  joins: () => void;
 };
 
 export type PortableMcpCallOutcome = {

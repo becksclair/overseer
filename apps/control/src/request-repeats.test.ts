@@ -51,6 +51,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
   let reason = "";
   let approve: ((decision: "approve" | "deny") => unknown) | undefined;
   let isOver = false;
+  let isOwnerThere = false;
   const bind = (asker: DaemonToolScope) =>
     approvals.bind(
       asker,
@@ -75,7 +76,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
           );
         if (decision) queueMicrotask(() => approve?.(decision));
       },
-      { progress: () => ({ ...progress }), goesOn: () => true },
+      { progress: () => ({ ...progress }), goesOn: () => true, ownerStays: () => isOwnerThere },
     );
   const authorize = bind(scope);
   type Asks = { from?: typeof authorize; worker?: string; changed?: string; shop?: string };
@@ -106,6 +107,8 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     sentBack: () => void (progress.run += 1),
     /** The request has ended, and the owner lets the work of a call go on in the background. */
     ends: () => void (isOver = true),
+    /** The same, and the owner can still answer cards. */
+    endsAndOwnerStays: () => void ([isOver, isOwnerThere] = [true, true]),
     ownerAdds: () => void (progress.additions += 1),
     /** Asks before the last click of a purchase. */
     handOver: authorize.handOver!,
@@ -114,10 +117,15 @@ async function request(permissionTier: (typeof TIERS)[number]) {
       const look = authorize.lookAfter!(approvalId, ["browser"]);
       return typeof look === "string" ? look : look.begin();
     },
+    /** A second start only adds to the look that runs. */
+    joinsLook(approvalId: string) {
+      const look = authorize.lookAfter!(approvalId, ["browser"]);
+      if (typeof look !== "string") look.joins();
+    },
     installBrowser: messenger.installBrowser,
     turnEnds: (worker: string, isClear: boolean) => authorize.turnEnded!({ worker, isClear }),
     /** A call that was allowed and then never reached the plugin. */
-    comesToNothing: (by: string) =>
+    comesToNothing: (by: string, outcome = Promise.resolve<"not_run">("not_run")) =>
       authorize({
         plugin: "messenger",
         server: "messenger",
@@ -126,7 +134,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
         permissionTier: "full_access",
         decision: "allow",
         by,
-        outcome: Promise.resolve("not_run"),
+        outcome,
       }),
     /** Overseer has sent the request back by itself after a reply. */
     goesOnAlone: () => void Object.assign(progress, { run: progress.run + 1, isOwnerSilent: true }),
@@ -367,7 +375,7 @@ test("once a look has begun, another click needs a new card while the request st
   for (const by of [undefined, "worker-1"])
     expect(await at.use("next", {}, by)).toContain("chose not to go ahead");
   expect(at.cards()).toBe(3);
-  expect(at.reason()).toContain("You approved a purchase in the same request");
+  expect(at.reason()).toContain("This step could pay for it again.");
   expect(at.calls).toEqual(["next"]);
   at.approves();
   expect(await at.use("next")).toBeUndefined();
@@ -576,6 +584,14 @@ describe("once the job with the approval has ended its turn after a possible cli
     expect(await step(at, worker)).toEqual(["went", 0]);
     if (isClear !== undefined) at.turnEnds(worker, isClear);
     return idOf(answer);
+  }
+
+  /** Two steps of the same job. The owner approves whatever comes up. */
+  async function goesOn(at: At, by: string, plugin?: string, tool = "next", args = {}) {
+    expect(await step(at, by, plugin, tool, args)).toEqual(["went", 1]);
+    const isPromised = at.reason().includes(ONE_CARD);
+    expect(await step(at, by, plugin, tool, args)).toEqual(["went", isPromised ? 0 : 1]);
+    return isPromised;
   }
 
   test("no other job can click again without a card if the outcome is open", async () => {
@@ -802,9 +818,10 @@ describe("once the job with the approval has ended its turn after a possible cli
     expect(await step(at, "other")).toEqual(["went", 1]);
     expect(at.reason()).toContain(NAMED);
     expect(await step(at, "other")).toEqual(["went", 0]);
-    // With another plugin each step is asked about, as after any purchase that is looked after.
-    for (const _ of ["one", "two"]) expect(await step(at, "other", "browser")).toEqual(["went", 1]);
-    expect(at.reason()).not.toContain(ONE_CARD);
+    // From a look on every other plugin counts too, and each has its own card.
+    expect(await step(at, "other", "browser")).toEqual(["went", 1]);
+    expect(at.reason()).toContain(`the same job goes on with "browser" ${ONE_CARD}`);
+    expect(await step(at, "other", "browser")).toEqual(["went", 0]);
     at.ends();
     expect(await step(at, "other")).toEqual(["stayed", 0]);
   });
@@ -822,6 +839,144 @@ describe("once the job with the approval has ended its turn after a possible cli
         expect(at.reason()).not.toContain(ONE_CARD);
       }
     }
+  });
+
+  describe("a card promises what its yes gives", () => {
+    test("once the request has ended and the owner can still answer", async () => {
+      const at = await request("full_access");
+      await buys(at, "buyer", false);
+      at.endsAndOwnerStays();
+      expect(await goesOn(at, "other")).toBeFalse();
+      expect(at.reason()).toContain(NAMED);
+    });
+
+    test("for a tool that has no card of its own in a plugin that has cards", async () => {
+      const at = await request("allow_low_risk");
+      await at.asksToBuy(23.4, { worker: "buyer" });
+      await at.use("next", {}, "buyer");
+      at.turnEnds("buyer", false);
+      expect(await goesOn(at, "other", undefined, "post", NOTE)).toBeFalse();
+      expect(at.reason()).toContain(NAMED);
+    });
+
+    test("during a look at one purchase, if another one was settled", async () => {
+      const at = await request("full_access");
+      await buys(at, "buyer", true);
+      const approvalId = await buys(at, "second buyer", false, { shop: "Pens & Co" });
+      expect(at.lookAfter(approvalId)).toBeFunction();
+      expect(await goesOn(at, "other")).toBeTrue();
+      expect(at.reason()).toContain("EUR 23.40 at Pens & Co");
+      expect(at.reason()).not.toContain("Paper & Twine");
+      // The settled one is no reason to ask by itself, and no reason to let another job through.
+      at.declines();
+      expect(await step(at, "third")).toEqual(["stayed", 1]);
+    });
+
+    test("during a look at one purchase, if another one is open in another plugin", async () => {
+      const at = await request("full_access");
+      await at.installBrowser();
+      await at.asksToBuy(23.4, { worker: "buyer" });
+      await step(at, "buyer", "browser");
+      at.turnEnds("buyer", false);
+      const approvalId = await buys(at, "second buyer", false, { shop: "Pens & Co" });
+      expect(at.lookAfter(approvalId)).toBeFunction();
+      expect(await goesOn(at, "other")).toBeTrue();
+      expect(at.reason()).toContain(`${NAMED}; 2 × Blue notebook for EUR 23.40 at Pens & Co`);
+    });
+
+    test("during a look at a purchase that its job had called settled", async () => {
+      const at = await request("full_access");
+      const undo = at.lookAfter(await buys(at, "buyer", true)) as () => void;
+      expect(await goesOn(at, "other")).toBeTrue();
+      expect(at.reason()).toContain(NAMED);
+      at.declines();
+      expect(await step(at, "third")).toEqual(["stayed", 1]);
+      const list = { tab_id: "1", url: "http://127.0.0.1:1/orders" };
+      expect(await step(at, "third", undefined, "browser_navigate", list)).toEqual(["stayed", 1]);
+      undo();
+      expect(await step(at, "third")).toEqual(["went", 0]);
+    });
+
+    test.each([
+      ["a second look", "lookAfter"],
+      ["the look that runs", "joinsLook"],
+    ] as const)("once %s is at the settled one as well", async (_, looks) => {
+      const at = await request("full_access");
+      const settled = await buys(at, "buyer", true);
+      at.lookAfter(await buys(at, "second buyer", false, { shop: "Pens & Co" }));
+      expect(await goesOn(at, "other")).toBeTrue();
+      at[looks](settled);
+      expect(await goesOn(at, "other")).toBeTrue();
+      expect(at.reason()).toContain(NAMED);
+      expect(at.reason()).not.toContain("Pens & Co");
+    });
+
+    test("after the start of a second look came to nothing", async () => {
+      const at = await request("full_access");
+      const settled = await buys(at, "buyer", true);
+      at.lookAfter(await buys(at, "second buyer", false, { shop: "Pens & Co" }));
+      expect(await goesOn(at, "other")).toBeTrue();
+      const undo = at.lookAfter(settled) as () => void;
+      undo();
+      expect(await step(at, "other")).toEqual(["went", 0]);
+      at.declines();
+      expect(await step(at, "third")).toEqual(["stayed", 1]);
+    });
+
+    test("during a look, if nobody can tell what became of an approval that she kept", async () => {
+      const at = await request("full_access");
+      await at.asksToBuy(12, { shop: "Pens & Co" });
+      expect(at.lookAfter(await buys(at, "buyer", false))).toBeFunction();
+      expect(await goesOn(at, "other")).toBeFalse();
+    });
+  });
+
+  test("a call that never reached the plugin was no click, also if that is known only later", async () => {
+    for (const isClear of [true, false]) {
+      const at = await request("full_access");
+      const approvalId = idOf(await at.asksToBuy(23.4, { worker: "buyer" }));
+      const outcome = Promise.withResolvers<"not_run">();
+      await at.comesToNothing("buyer", outcome.promise);
+      at.turnEnds("buyer", isClear);
+      outcome.resolve("not_run");
+      await outcome.promise;
+      expect(at.mayLook(approvalId)).toBeFalse();
+      expect(await step(at, "other")).toEqual(["went", 0]);
+      const again = await at.asksToBuy(23.4, { worker: "buyer" });
+      expect(again).toMatchObject({ reason: expect.stringContaining("still stands") });
+      expect(at.handOver({ approvalId, from: "buyer", isClear: false })).toBeFunction();
+      // The click is still to be made, and counts once it is.
+      expect(await step(at, "buyer")).toEqual(["went", 0]);
+      at.turnEnds("buyer", false);
+      at.declines();
+      expect(await step(at, "other")).toEqual(["stayed", 1]);
+    }
+  });
+
+  test("a plugin goes on in which nothing of the buyer had run", async () => {
+    const at = await request("full_access");
+    await at.installBrowser();
+    await at.asksToBuy(23.4, { worker: "buyer" });
+    await at.comesToNothing("buyer");
+    await step(at, "buyer", "browser");
+    at.turnEnds("buyer", false);
+    expect(await step(at, "other")).toEqual(["went", 0]);
+    at.declines();
+    expect(await step(at, "other", "browser")).toEqual(["stayed", 1]);
+  });
+
+  test("a click is handed over only with a result that settles whether it was made", async () => {
+    const at = await request("full_access");
+    const approvalId = await buys(at, "buyer");
+    const hands = (isClear: boolean) => at.handOver({ approvalId, from: "buyer", isClear });
+    expect(hands(false)).toContain("nobody can tell whether the click was made");
+    expect(hands(true)).toBeFunction();
+    at.turnEnds("buyer", false);
+    at.declines();
+    expect(await step(at, "other")).toEqual(["stayed", 1]);
+    // Whoever did nothing with it can hand it over with any result.
+    const next = idOf(await (at.approves(), at.asksToBuy(12, { worker: "third" })));
+    expect(at.handOver({ approvalId: next, from: "third", isClear: false })).toBeFunction();
   });
 });
 

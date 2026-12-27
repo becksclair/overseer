@@ -110,7 +110,8 @@ Code holds the limits, whatever access the plugin has:
 - Once a look begins, every approval of a purchase in that request is closed: of any order, for any job
   and whether its click was made or not. None can be handed over any more. From then on every other
   call of that request needs a new card, whichever worker makes it and although the owner asked for
-  it. Reading goes on, and so does a tool that says of itself that it destroys nothing and reaches
+  it. Whether one yes then covers the rest of a job is the same as
+  [before a look](#one-approval-one-purchase). Reading goes on, and so does a tool that says of itself that it destroys nothing and reaches
   nobody else. Overseer's own tools have their own rules. They are closed before the look is prepared,
   so that no click comes in between, and hold as before if it could not start.
 - After that at most one approval holds: the one from the owner's latest answer to a question about a
@@ -173,14 +174,22 @@ the same plugin then needs a card, whichever job makes it, before any look and w
 - One card is enough. It names the purchase, says that its outcome is not known and that this step could
   pay for it again. A yes lets that job go on with that plugin for the rest of the request. Another job,
   another plugin that the click can have been made with, or another purchase with an open outcome has a
-  card of its own. If each step has a card for another reason, such as the plugin's access or a check
-  after the last reply, a yes covers that step alone and the card promises no more.
+  card of its own.
+- The card promises that only if the next step then has no card for the same reason, and one function
+  decides both. If each step has a card anyway, a yes covers that step alone and the card promises no
+  more: in a plugin that does not have full access, once the request has ended, in a check after the last
+  reply, or during a look if nobody can tell what became of an approval that no worker used.
+- A later look makes the outcome of its purchase open, whatever a job had said of it. Every plugin counts
+  from then on. A purchase that is settled and that nobody looks after is no reason to ask again.
 - A yes allows the rest only if the card said so. A yes to the card of a message sends that one message
   and never allows a payment, so that card says nothing of the purchase.
 - The plugins are those that the job used before that turn ended. What it does with others later was not
   the click.
 - Whoever asks about the same order again, or wants to hand the approval over, hears the same thing that
   the cards go by: it still stands, or it is used up and the order may have gone through.
+- A job that did something that can have been the click can hand it over only with a result that settles
+  its job. Otherwise nothing is filed, and it is told why. A call that never reached the plugin was no
+  click, also if that is known only after the turn.
 - These never need that card: reading, tools that say that they destroy nothing and reach nobody else,
   opening an address and scrolling with the tools that are known to do only that. None of them is taken
   for the click either.

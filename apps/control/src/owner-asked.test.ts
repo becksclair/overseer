@@ -1967,7 +1967,7 @@ describe("the card of a message, after a purchase that may have gone through", (
     test.each([
       ["on a device that shows reasons", { showsReasons: true }, "could pay for it again"],
       ["on a device that shows none", { showsReasons: false }, "could pay for it again"],
-      ["after a look has begun", { isLookedAfter: true }, "whether this would pay again"],
+      ["after a look has begun", { isLookedAfter: true }, "could pay for it again"],
     ])("allows that message and no payment, %s", async (_, more, payment) => {
       for (const [to, says] of [
         ["Mum", CARD],

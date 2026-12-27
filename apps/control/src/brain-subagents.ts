@@ -2025,6 +2025,7 @@ export class BrainSubagentCoordinator {
             if (!running) return spawn();
             const allowed = authorize?.lookAfter?.(purchase, input.plugins ?? []);
             if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
+            allowed.joins();
             const joined = await this.#alsoCheck(
               running,
               input,
@@ -3029,7 +3030,11 @@ export class BrainSubagentCoordinator {
             if (live.look?.also.isOver) return LOOK_FILED.reason;
             const { [HAND_OVER_FIELD]: approvalId, ...result } = report;
             const hands = approvalId
-              ? live.currentAuthorize?.handOver?.({ approvalId, from: live.agentId })
+              ? live.currentAuthorize?.handOver?.({
+                  approvalId,
+                  from: live.agentId,
+                  isClear: result.outcome === "answered",
+                })
               : undefined;
             if (typeof hands === "string") return hands;
             // The instruction may repeat what its task had read.

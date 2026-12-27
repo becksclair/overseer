@@ -334,13 +334,14 @@ function handsOf(binding: OperatorToolBinding, url: string, signal: AbortSignal)
     isStopped: new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true })),
     names: binding.tools.map(({ name }) => name),
     /** What it found, or else what it saw while the outcome is still open. */
-    reports: (decision: string, isFound = false) =>
-      invoke(
-        REPORT_RESULT_TOOL_NAME,
-        isFound
-          ? { outcome: "answered", decision, reference: `${url}/orders` }
-          : { outcome: "unknown", decision, uncertain: "The outcome." },
-      ),
+    reports: (decision: string, isFound = false, more: object = {}) =>
+      invoke(REPORT_RESULT_TOOL_NAME, {
+        decision,
+        ...(isFound
+          ? { outcome: "answered", reference: `${url}/orders` }
+          : { outcome: "unknown", uncertain: "The outcome." }),
+        ...more,
+      }),
     asks: (total = 23.4, changed?: string) =>
       invoke(PURCHASE_CARD_TOOL, {
         shop: "Paper & Twine",
@@ -532,6 +533,58 @@ describe("a second click while the request still runs, before any look", () => {
     await said;
     expect(second).toContain("did not run");
     expect(at.shop.orders).toBe(1);
+  });
+
+  test("needs a card although the buyer wanted to hand the click over with an open result", async () => {
+    let second = "";
+    const told: string[] = [];
+    const at = await shopping(
+      async (tools) => (second = await tools.click()),
+      async ({ asks, click, reports }) => {
+        const purchase_approval = approvalIn(await asks());
+        await click();
+        told.push(await reports(WORDS, false, { purchase_approval }), await reports(WORDS));
+        return WORDS;
+      },
+    );
+    const said = at.desk.say(
+      "buy",
+      "Order notebooks",
+      [],
+      [spawn("Buy"), spawn("Look"), "answers"],
+    );
+    const first = await at.desk.card();
+    at.desk.approve(first);
+    at.desk.approve(await at.desk.card(first), "deny");
+    await said;
+    expect(told[0]).toContain("Nothing was filed");
+    expect(told[1]).toContain('"filed":true');
+    expect(second).toContain("did not run");
+    expect(at.shop.orders).toBe(1);
+  });
+
+  test("has a card for each step, and says so, in a job that outlasts the request", async () => {
+    const mayStart = Promise.withResolvers<void>();
+    const did: string[] = [];
+    const at = await shopping(
+      async ({ click }) => {
+        await mayStart.promise;
+        did.push(await click(), await click());
+        return "Still open";
+      },
+      buysAnd(async () => "Still open"),
+    );
+    const first = at.desk.card();
+    await at.order([spawn("Buy"), spawn("Look", { wait: false }), "answers"]);
+    mayStart.resolve();
+    const second = await at.desk.card(await first);
+    expect(second.reason).toContain("This step could pay for it again.");
+    expect(second.reason).not.toContain("without asking at each step");
+    at.desk.approve(second);
+    at.desk.approve(await at.desk.card(second), "deny");
+    await until(() => did.length === 2);
+    expect(did[1]).toContain("did not run");
+    expect(at.shop.orders).toBe(2);
   });
 
   test("asks once for all steps of a job that the owner lets go on", async () => {
