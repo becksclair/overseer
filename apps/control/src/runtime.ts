@@ -5249,6 +5249,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           : { ...outcome, request: task.instruction, leftToHer }),
         ...(!isHere && { askedOn: { ...askedOn, isSpoken: !isTyped } }),
         ...(isAwaitingWordOf(voiceSessionId, connection, task.taskId) && { wasApproved: true }),
+        isCardOpen: service
+          .cardsWaitingFor(sessionId, task.taskId)
+          .some(({ approvalId }) => hasWordOf(voiceSessionId, connection, approvalId)),
       });
     };
     options.openAiRealtime?.noteWatch?.({
@@ -9672,6 +9675,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         brief: approvalCardBrief({
           ...told,
           ...(isWithheld && { keptTo: isSameDevice ? "this device" : "another device" }),
+          ...(change.expiresAt && {
+            openUntil: clockIn(zoneOf(connection.callDevice)).full(
+              new Date(change.expiresAt).toISOString(),
+            ),
+          }),
         }),
         sources: cardSources(change, voiceSessionId),
         // It can name what the work had read, as the one a draft is to.

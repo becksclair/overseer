@@ -187,7 +187,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) =>
     withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
-      const { sendsMessage, state, earlier, keptTo, isAsked, hasEnded } = change;
+      const { sendsMessage, state, earlier, keptTo, isAsked, hasEnded, openUntil } = change;
       const isIn = hasEnded
         ? "llega por sí solo, en esta llamada o en el chat: a la petición en sí ya se respondió antes"
         : "está en el resultado de la tarea";
@@ -234,7 +234,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       }
       switch (state) {
         case "waiting":
-          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${before} Si responde a esta, lo sabrás al momento${before ? "; si dice que ya le dio, fue a una anterior" : `. Hasta entonces no consta que se haya ${did} nada, ${saysTapped}`}.`;
+          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${openUntil ? ` Si no le da, sigue abierta hasta el ${openUntil} y luego se cierra sola, sin que se haya ${did} nada con ella.` : ""}${before} Si responde a esta, lo sabrás al momento${before ? "; si dice que ya le dio, fue a una anterior" : `. Hasta entonces no consta que se haya ${did} nada, ${saysTapped}`}.`;
         case "approved":
           return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.${before} ${once}`;
         case "done":
@@ -283,6 +283,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     reason = message,
     leftToHer = [],
     wasApproved = false,
+    isCardOpen = false,
   }) => {
     const isSpoken = askedOn?.isSpoken === true;
     const asked = isSpoken ? "de viva voz en una llamada" : "por escrito";
@@ -296,7 +297,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       : "El chat le ha escrito allí, donde puede leerlo.";
     const wrote = isSpoken
       ? "Lo que ha salido"
-      : "Para la usuaria, el chat y tú sois una sola asistente, pero el chat no tiene todo lo que se te ha dado para esta llamada. Si ha dejado algo sin resolver que tú sabes, solo tú puedes decírselo. Lo que ha escrito";
+      : `Para la usuaria, el chat y tú sois una sola asistente, pero el chat no tiene todo lo que se te ha dado para esta llamada.${isCardOpen ? "" : " Si ha dejado algo sin resolver que tú sabes, solo tú puedes decírselo."} Lo que ha escrito`;
     const known = wasApproved
       ? "En esta llamada se te dijo que aprobó su tarjeta, y hasta ahora no cómo fue. Así que lo que hayas dicho de eso, lo dijiste sin saberlo. "
       : "";

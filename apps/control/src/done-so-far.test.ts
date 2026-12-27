@@ -540,6 +540,20 @@ describe("a card that waits for what was asked for on the call", () => {
     };
     expect(controlPrompts("en").cardStillWaits(change)).toBe(en);
     expect(controlPrompts("es-ES").cardStillWaits(change)).toBe(es);
+    // Its first note says until when, in the same words of what the card does.
+    const openUntil = "Mon, 8 Jun 2026, 12:58 (Europe/Madrid)";
+    const [did, hecho] =
+      "isPurchase" in card
+        ? ["ordered", "pedido"]
+        : card.sendsMessage
+          ? ["sent", "enviado"]
+          : ["done", "hecho"];
+    expect(controlPrompts("en").approvalCardBrief({ ...change, openUntil })).toContain(
+      ` Left alone, it stays open until ${openUntil} and then closes by itself, with nothing ${did} through it.`,
+    );
+    expect(controlPrompts("es-ES").approvalCardBrief({ ...change, openUntil })).toContain(
+      ` Si no le da, sigue abierta hasta el ${openUntil} y luego se cierra sola, sin que se haya ${hecho} nada con ella.`,
+    );
   });
 });
 
@@ -1040,6 +1054,38 @@ describe("a request from another device that ends during a call", () => {
       expect(brief.startsWith("This is only for you to know")).toBe(!isApproved);
     },
   );
+
+  const ONLY_YOU = "If it left something open that you know, only you can tell them.";
+
+  test.each(["is open", "has been answered"] as const)(
+    "leaves what is open to her unless it is a card of its own that %s",
+    async (card) => {
+      const { work, voice, pocket, typesThere, over, endings } = await withPhone();
+      const isOpen = card === "is open";
+      // The answer comes while the card waits, or once its worker has read the tap.
+      work.follow([MESSAGE, ...(isOpen ? [] : [waitsAgain]), { says: "It waits on a card." }]);
+      typesThere();
+      const shown = await pocket.card();
+      await until(() => voice.noted.some(({ brief }) => brief.startsWith("Waiting for an answer")));
+      if (!isOpen) pocket.approve(shown, "deny");
+      await over();
+      const [{ brief }] = endings() as [Voice["noted"][number]];
+      expect(brief).toContain("What it wrote: It waits on a card.");
+      expect(brief.includes(ONLY_YOU)).toBe(!isOpen);
+      if (isOpen) pocket.approve(shown, "deny");
+    },
+  );
+
+  test.each([
+    ["en", ONLY_YOU],
+    ["es-ES", "Si ha dejado algo sin resolver que tú sabes, solo tú puedes decírselo."],
+  ] as const)("leaves that out with an open card only, in %s", (locale, words) => {
+    const ending = { request: FERRY, status: "completed", summary: ANSWER } as const;
+    const { endingBrief } = controlPrompts(locale);
+    const whole = endingBrief(ending);
+    expect(whole).toContain(` ${words} `);
+    expect(endingBrief({ ...ending, isCardOpen: true })).toBe(whole.replace(` ${words}`, ""));
+  });
 
   /** Notes of cards that say this are only left for the call, as while she speaks. */
   class Busy extends Voice {
