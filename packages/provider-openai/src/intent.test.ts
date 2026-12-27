@@ -1367,6 +1367,44 @@ test("a wish that was never saved is told beside what is kept, and nowhere else"
   expect(await sentWith({ unsaved })).not.toContain("take the Heron.");
 });
 
+test("what is saved by now is told right before the last turn, after the talk that changed it", async () => {
+  const input: Partial<TurnIntentRequest> = {
+    kept: ["Order the Marlin on Fridays."],
+    unsaved: ["Always take oat milk."],
+    dialogue: [
+      { role: "user", text: "Not the Heron. I meant the other one." },
+      { role: "assistant", text: "I'll change your rule." },
+      { role: "user", text: "Thanks, you're a star." },
+    ],
+  };
+  const asItHappened = ["oat milk", "Not the Heron", "Order the Marlin", "a star"];
+  const inOrder = async (extra: Partial<TurnIntentRequest>) => {
+    const sent = await sentWith({ ...input, ...extra });
+    return asItHappened
+      .map((words) => ({ words, at: sent.indexOf(words) }))
+      .toSorted((one, other) => one.at - other.at)
+      .map(({ words, at }) => (at < 0 ? `${words} is missing` : words));
+  };
+
+  expect(await inOrder({})).toEqual(asItHappened);
+  // On the Mac, the earlier turns are told as one block.
+  expect(await inOrder({ desktopMode: "on", desktopReference: true })).toEqual(asItHappened);
+  // The place where the phone's screen was offered stays where it was.
+  const shared = await sentWith({
+    ...input,
+    allowVisual: true,
+    cameraOn: true,
+    screenOffered: true,
+    saidSinceOffer: 2,
+  });
+  expect(shared.indexOf("offers her phone screen here")).toBeLessThan(
+    shared.indexOf("I'll change your rule."),
+  );
+  expect(shared.indexOf("offers her phone screen here")).toBeGreaterThan(
+    shared.indexOf("Not the Heron"),
+  );
+});
+
 const isWrittenWish = (...answers: unknown[]) =>
   createWishJudge({ apiKey: "dummy-key", fetch: answering(answers).fetcher })("Take the Heron.");
 

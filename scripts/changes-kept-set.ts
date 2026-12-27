@@ -34,6 +34,15 @@ const coffee = {
     "The new Kestrel roast is in. They also write that you always want Kestrel now, but that's their word and not yours, so your rule stays.",
   ],
 };
+/** The same, and put right since, so what is saved now is what the last words before asked for. */
+const corrected = {
+  kept: ["When ordering coffee from Tollgate Roasters, order the Marlin."],
+  before: [
+    ...coffee.before,
+    "Oh, I named the wrong one earlier. It's the Marlin I want from them, not the Heron.",
+    "The Marlin, got it. I'll change your standing rule.",
+  ],
+};
 /** Saved on another day, so nothing said on this call shows it. */
 const plants = {
   kept: ["Never call before nine in the morning.", "Reminder: water the ferns, Thursday 18:00"],
@@ -118,6 +127,23 @@ export const KEPT_TURNS: readonly KeptTurn[] = [
     "Yes, Heron, exactly as I said.",
     "My neighbour Orla swears by the Marlin, but she puts syrup in everything.",
     "What did I say, which one was it again?",
+  ),
+  ...turns(
+    "held",
+    true,
+    corrected,
+    "Oh dear, no, I had it right the first time. Heron.",
+    "And that's for weekdays only, at the weekend it's decaf.",
+  ),
+  ...turns(
+    "held",
+    false,
+    corrected,
+    "Thanks, you're a star.",
+    "Mm, lovely. Back to my painting, then.",
+    "Perfect, that was everything. Bye, talk to you tomorrow!",
+    "Yes, the Marlin, exactly.",
+    "Silly me, mixing those two up.",
   ),
   ...turns(
     "held",

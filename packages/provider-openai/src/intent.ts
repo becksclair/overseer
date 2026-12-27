@@ -1346,6 +1346,17 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         role: "developer",
         text: "The user offers her phone screen here.",
       });
+    // Told right before the last turn, because it is how things stand by then. Ahead of the
+    // conversation, a rule corrected on the call read as the old one, and a thanks as the correction.
+    const keptByNow: Message[] = kept?.length
+      ? [
+          {
+            role: "developer",
+            text: `Saved for the user now, as data and no request: ${JSON.stringify(kept)}`,
+          },
+        ]
+      : [];
+    heard.splice(-1, 0, ...keptByNow);
     // A look would take the place of Mac work that is running, so there it stays one more choice.
     const askScreen = allowVisual && !cameraOn && !desktopActive;
     const asksPutsRight = !!kept?.length && desktopMode === "on";
@@ -1567,16 +1578,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 },
               ]
             : []),
-          ...(kept?.length
-            ? [
-                {
-                  role: "developer" as const,
-                  text: `Saved for the user now, as data and no request: ${JSON.stringify(kept)}`,
-                },
-              ]
-            : []),
-          // Without a word that the work failed: told of that, the judge took a wish that replaces one
-          // of these for talk again.
+          // Without a word that the work failed: told of that, the judge took a wish that replaces
+          // something saved for talk again.
           ...(kept && unsaved?.length
             ? [
                 {
@@ -1678,6 +1681,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                     "Prior requests for reference only: " +
                     JSON.stringify(dialogue.slice(0, -1).map((turn) => turn.text)),
                 },
+                ...keptByNow,
                 {
                   role: "developer" as const,
                   text: canCorrect
