@@ -74,6 +74,7 @@ import { requestPiece } from "./said-reads.ts";
 import { recordTaskSources, settleIngestion } from "./conversation-archive.ts";
 import { keepsTaskOutOfRecaps, linkWork, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
+import { LockedExchange } from "./locked-exchange.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
@@ -216,6 +217,7 @@ import {
   HIDDEN_QUESTION,
   OPENAI_LIVE_MODEL,
   type LiveGatewayOptions,
+  type LiveTurn,
   phoneHandoffDialogue,
 } from "@overseer/provider-openai";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
@@ -529,6 +531,7 @@ import {
   buildOwnerUncheckedAttemptPrompt,
   buildOwnerLockedVerificationPrompt,
   buildOwnerLockoutPrompt,
+  buildOwnerSaidMorePrompt,
   buildOwnerUnlockedHotSwapPrompt,
   buildPhoneCallContextBlock,
   formatSkyphoneSkillsPrompt,
@@ -1402,6 +1405,8 @@ export type OperatorRuntimeOptions = Omit<
   judgeErrand?: import("@overseer/provider-openai").ErrandJudge;
   /** Whether a request on a phone call is only to end that call. */
   judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
+  /** Reads what the owner asked for on the phone line before it was open. */
+  readLockedRequest?: import("@overseer/provider-openai").LockedRequestReader;
   readBooking?: import("./booking-reader.ts").BookingReader;
   /** The zone the phone line's calendar is kept in. */
   phoneTimeZone?: string;
@@ -4023,6 +4028,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     purchaseCall?: string;
     /** A final scrub can finish after the phone session has been unregistered. */
     saving?: Promise<void>;
+    /** What was said on it while it was locked. */
+    exchange?: LockedExchange;
+    /** The connection it was opened on, once that was over. A later one has to be opened anew. */
+    openedTooLate?: string;
     /** True once the permanent lockout update + broadcast have been emitted. */
     lockoutNotified?: boolean;
     /** Regular owner persona ID activated upon `owner_locked` -> `owner_unlocked`. */
@@ -4798,6 +4807,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       connection: OpenAiConnection;
       goesOn: boolean;
       line?: RegisteredPhoneTrustSession;
+      /** A line that was still locked. Its last words may yet open it for what was asked on it. */
+      locked?: RegisteredPhoneTrustSession;
     }
   >();
   const unlockedLine = (sessionId: string) => {
@@ -4812,9 +4823,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   const lastLine = (sessionId: string, providerSessionId: string) => {
     const ended = hungUpCalls.get(providerSessionId);
-    return ended?.sessionId === sessionId && !phoneTrustSessions.has(sessionId)
-      ? ended.line
-      : undefined;
+    if (ended?.sessionId !== sessionId) return;
+    // It stays registered while a call that was only dropped can come back.
+    const current = phoneTrustSessions.get(sessionId);
+    return !current || current === ended.line ? ended.line : undefined;
   };
   const keepHungUpCall = (sessionId: string, connection: OpenAiConnection, goesOn = false) => {
     const { providerSessionId } = connection;
@@ -4843,7 +4855,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       closing ||
       !current ||
       !connection ||
-      !isPrivateConversation(voiceSessionId) ||
+      !(isPrivateConversation(voiceSessionId) || unlockedLine(voiceSessionId) === ended.line) ||
       !ownsSessionSince(ledger.database, voiceSessionId, connection.ownerEventId) ||
       ledger.actionSession(voiceSessionId) === null
     )
@@ -7201,7 +7213,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !recovering &&
       !closing &&
       (connection.isPhoneCall ? !!unlockedLine(sessionId) : isPrivateConversation(sessionId));
-    if (hungUp) keepHungUpCall(sessionId, connection);
+    const locked =
+      !recovering && !closing && sessionAuthState(sessionId) === "owner_locked"
+        ? phoneTrustSessions.get(sessionId)
+        : undefined;
+    if (hungUp || locked) keepHungUpCall(sessionId, connection);
+    if (locked) hungUpCalls.get(connection.providerSessionId)!.locked = locked;
     const settled = options.openAiRealtime!.closeCall(sessionId, { hungUp });
     if (!recovering) endCallCard(sessionId, connection, wasOwnerStandardCall && !closing);
     const record = () => {
@@ -16634,7 +16651,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       keepHungUpCall(call.voiceSessionId, last);
     while (occupied()) await Bun.sleep(100);
     const connection = resumeHungUpCall(call);
-    if (!connection) return;
+    if (!connection) {
+      for (const turnId of heardOn(call).turns) jobAlerts.unlockLost(call.voiceSessionId, turnId);
+      return;
+    }
     let failure: unknown;
     try {
       await actOnFunctionCall(call, connection, comesAfter);
@@ -17484,6 +17504,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** Serializes phone transcript scrubbing & spoken passphrase auth across sync/async voice turns. */
   const enqueueSanitizedPhoneTurn = (turn: {
+    whileLocked?: true;
+    whenUnlocked?: LiveTurn["whenUnlocked"];
     voiceSessionId: string;
     providerSessionId: string;
     role: "user" | "assistant";
@@ -17503,7 +17525,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const capturedEntry =
       phoneTrustSessions.get(turn.voiceSessionId) ??
       lastLine(turn.voiceSessionId, turn.providerSessionId);
-    const lockedAtEnqueue = sessionAuthState(turn.voiceSessionId) === "owner_locked";
+    const lockedAtEnqueue =
+      turn.whileLocked ||
+      capturedEntry?.gate.authState === "owner_locked" ||
+      sessionAuthState(turn.voiceSessionId) === "owner_locked";
+    if (lockedAtEnqueue && capturedEntry && turn.text.trim())
+      (capturedEntry.exchange ??= new LockedExchange(capturedEntry.gate)).add(turn);
     const externalAtEnqueue = sessionTrustTier(turn.voiceSessionId) !== "owner";
     const prior =
       phoneTurnQueues.get(turn.voiceSessionId) ?? capturedEntry?.saving ?? Promise.resolve();
@@ -17519,45 +17546,116 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const isReplaced = connection.isLineDead && creatingOpenAiCalls.has(turn.voiceSessionId);
         return connection.state !== "closed" && !isReplaced;
       };
+      // They can have hung up right after they said it, with nobody on the line since.
+      const justEnded = () => {
+        const ended = hungUpCalls.get(turn.providerSessionId);
+        return !closing &&
+          capturedEntry &&
+          ended?.locked === capturedEntry &&
+          ended.connection === openAiConnections.get(turn.voiceSessionId) &&
+          !phoneTrustSessions.has(turn.voiceSessionId) &&
+          !creatingOpenAiCalls.has(turn.voiceSessionId)
+          ? ended
+          : undefined;
+      };
       const isSameLiveCall = () =>
         phoneTrustSessions.get(turn.voiceSessionId) === capturedEntry &&
         openAiConnections.get(turn.voiceSessionId)?.providerSessionId === turn.providerSessionId;
       let sanitizedText: string;
-      let forceExclude = lockedAtEnqueue || externalAtEnqueue || !capturedEntry;
+      const forceExclude = lockedAtEnqueue || externalAtEnqueue || !capturedEntry;
       if (turn.text.trim().length === 0) {
         sanitizedText = "";
       } else if (
         turn.role === "user" &&
         capturedEntry &&
         capturedEntry.gate.authState === "owner_locked" &&
+        capturedEntry.openedTooLate !== turn.providerSessionId &&
         !ledger.hasEvent(turnId)
       ) {
-        const authResult = await capturedEntry.gate.handleCallerUtterance(turn.text, isCallOn);
-        // Any turn spoken while `owner_locked` MUST stay redacted even if an interleaved unlock
-        // completed ahead of it in the gate's serial queue.
-        sanitizedText = lockedAtEnqueue ? REDACTED_PASSPHRASE_MARKER : authResult.sanitizedText;
-        forceExclude = forceExclude || authResult.excludeFromHindsight;
+        const settle = jobAlerts.unlocking(turn.voiceSessionId, turnId);
+        const authResult = await capturedEntry.gate.handleCallerUtterance(
+          turn.text,
+          () => isCallOn() || !!justEnded(),
+        );
+        // A gate never locks again, so this turn has been added to it.
+        const exchange = capturedEntry.exchange!;
+        const legs = openAiConnections.get(turn.voiceSessionId)?.providerSessionIds;
+        const isOfCall = (id: string) => id === turn.providerSessionId || !!legs?.has(id);
         if (isSameLiveCall()) {
           options.openAiRealtime?.scrubDialogueTurn?.(
             turn.voiceSessionId,
             turn.startMs,
-            sanitizedText,
+            REDACTED_PASSPHRASE_MARKER,
             turn.role,
           );
         }
-        commitVoiceTurn(
-          { ...turn, text: sanitizedText },
-          {
-            preSanitized: true,
-            capturedEntry,
-            forceExclude,
-          },
-        );
-        // The gateway can flush this turn during hang-up, too late to unlock the line.
-        if (authResult.outcome === "unlocked" && isSameLiveCall())
-          handlePhoneUnlocked(turn.voiceSessionId, capturedEntry, authResult.upgradeEvent);
-        if ("discardedWords" in authResult && authResult.discardedWords)
-          jobAlerts.spokeWhileUnlocking(turn.voiceSessionId, turnId);
+        const recordLocked = () =>
+          commitVoiceTurn(
+            { ...turn, text: REDACTED_PASSPHRASE_MARKER },
+            { preSanitized: true, capturedEntry, forceExclude: true },
+          );
+        if (authResult.outcome === "unlocked") {
+          const ended = justEnded();
+          if (ended) ended.line = capturedEntry;
+          // The gateway can flush this turn during hang-up, when no line is left to change.
+          if (isSameLiveCall())
+            handlePhoneUnlocked(turn.voiceSessionId, capturedEntry, authResult.upgradeEvent);
+          const saidMore = exchange.saidMore(isOfCall).catch(() => true);
+          let isSettled = false;
+          const read = async () => {
+            const request = await exchange.takeRequest(
+              isOfCall,
+              turn.whenUnlocked && options.readLockedRequest,
+              usageForLeg(turn.voiceSessionId, turn.providerSessionId),
+            );
+            isSettled = request === undefined;
+            if (request === undefined) return;
+            // Another call can have come meanwhile, which the passphrase was not for.
+            const line =
+              unlockedLine(turn.voiceSessionId) ??
+              lastLine(turn.voiceSessionId, turn.providerSessionId);
+            if (line === capturedEntry)
+              commitVoiceTurn({ ...turn, text: request }, { preSanitized: true, capturedEntry });
+            return ledger.hasEvent(turnId) ? request : undefined;
+          };
+          // The record has what they asked for in place of these words, so it waits for that. The
+          // request itself does not hold up what comes after it here.
+          const recorded = Promise.withResolvers<void>();
+          const readOnce = () =>
+            read()
+              .catch((error: unknown) => void options.onError?.(error))
+              .finally(recorded.resolve);
+          const taken = turn.whenUnlocked
+            ? turn.whenUnlocked(readOnce)
+            : readOnce().then(() => false);
+          void taken
+            .catch((error: unknown) => {
+              options.onError?.(error);
+              return false;
+            })
+            .then((isTaken) => {
+              recorded.resolve();
+              settle(isTaken || isSettled);
+            });
+          if ((await saidMore) && isSameLiveCall())
+            options.openAiRealtime?.updateSessionInstructions?.(
+              turn.voiceSessionId,
+              buildOwnerSaidMorePrompt(resolveSessionLocale(turn.voiceSessionId)),
+              { sources: [] },
+            );
+          await recorded.promise;
+          if (!ledger.hasEvent(turnId)) recordLocked();
+          return;
+        }
+        recordLocked();
+        const isOwnerTooLate = "isOwner" in authResult;
+        if (isOwnerTooLate) capturedEntry.openedTooLate = turn.providerSessionId;
+        // On the line they are told that it could not be checked, and what they said is kept.
+        const isUnchecked = authResult.outcome === "unchecked" && !isSameLiveCall();
+        const isLost =
+          isUnchecked || (isOwnerTooLate && (await exchange.saidMore(isOfCall).catch(() => true)));
+        settle(!isLost);
+        if (authResult.outcome !== "failed" && authResult.outcome !== "unchecked") exchange.clear();
         if (!isSameLiveCall()) return;
         if (authResult.outcome === "locked_out") {
           const snap = capturedEntry.gate.snapshot();
@@ -18249,6 +18347,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     openCall,
     /** Record a finished spoken turn of an OpenAI call; this is the session's transcript. */
     recordVoiceTurn(turn: {
+      whileLocked?: true;
+      whenUnlocked?: LiveTurn["whenUnlocked"];
       voiceSessionId: string;
       providerSessionId: string;
       role: "user" | "assistant";

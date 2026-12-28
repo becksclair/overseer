@@ -24,6 +24,7 @@ import {
   createCodeEar,
   createCodeJudge,
   createLastWordsJudge,
+  createLockedRequestReader,
   createPromiseJudge,
   createDecisionsClassifier,
   createOpenTurnJudge,
@@ -1600,6 +1601,8 @@ async function startDaemon(
     judgeWhatsAppReply: createWhatsAppReplyJudge(decisions),
     judgeErrand: createErrandJudge(decisions),
     judgeCallEnd: createCallEndJudge(decisions),
+    // Outside the diagnostics, as it is given the words that the line was opened with.
+    readLockedRequest: createLockedRequestReader(liveDecisions),
     readBooking: createBookingReader({
       brain: brain.manager,
       model: (phoneSessionId) => businessCalls.model(phoneSessionId) ?? afterCallModel,

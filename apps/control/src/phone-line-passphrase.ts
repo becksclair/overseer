@@ -84,7 +84,7 @@ async function atomicWriteFile0600(targetPath: string, data: Uint8Array | string
 }
 
 /** What `work` gives, or an error that says `late` if it takes longer. */
-async function within<T>(limitMs: number, work: Promise<T>, late: string): Promise<T> {
+export async function within<T>(limitMs: number, work: Promise<T>, late: string): Promise<T> {
   const limit = Promise.withResolvers<never>();
   const timer = setTimeout(() => limit.reject(new Error(late)), limitMs);
   try {

@@ -13,6 +13,7 @@ import { readCleared, type Cleared } from "./call-limits.ts";
 import { readRepliesSince } from "./said-elsewhere.ts";
 import type { RuleChange } from "./done-so-far.ts";
 import { saveJobItem } from "./job-items.ts";
+import { inOneTransaction } from "./leg-reads.ts";
 import {
   isHiddenReply,
   isHiddenTask,
@@ -193,10 +194,56 @@ export class JobAlerts {
 
   constructor(private readonly options: JobAlertsOptions) {
     this.#database = options.ledger.database;
+    // Not part of the ledger's schema, which stays at an earlier one while it cannot be moved on.
+    this.#database.exec(`CREATE TABLE IF NOT EXISTS phone_unlocks (
+      turn_id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE
+    ) STRICT`);
+  }
+
+  /**
+   * Something said on the locked phone line with this turn may be a request of the owner. If the
+   * daemon ends before the returned function is told how that went, they are asked to say it again.
+   * Only IDs are kept for that.
+   */
+  unlocking(sessionId: string, turnId: string): (isSettled: boolean) => void {
+    this.#database.run("INSERT OR IGNORE INTO phone_unlocks VALUES (?, ?)", [turnId, sessionId]);
+    return (isSettled) => {
+      if (this.#closed) return;
+      if (!isSettled) this.unlockLost(sessionId, turnId);
+      else this.#database.run("DELETE FROM phone_unlocks WHERE turn_id = ?", [turnId]);
+    };
+  }
+
+  /** Nobody can act on that request any more. Does nothing if somebody has, or for any other turn. */
+  unlockLost(sessionId: string, turnId: string): void {
+    inOneTransaction(this.#database, () => {
+      const { changes } = this.#database.run("DELETE FROM phone_unlocks WHERE turn_id = ?", [
+        turnId,
+      ]);
+      if (changes) this.#spokeWhileUnlocking(sessionId, turnId);
+    });
+  }
+
+  #reportLostUnlocks(): void {
+    const left = this.#database
+      .query<{ turn_id: string; session_id: string; is_started: number }, []>(
+        `SELECT turn_id, session_id, EXISTS (
+           SELECT 1 FROM session_events e, json_each(e.envelope_json, '$.payload.heard.turns') heard
+           WHERE e.session_id = phone_unlocks.session_id AND e.event_type = 'TaskAccepted'
+             AND heard.value = turn_id
+         ) AS is_started FROM phone_unlocks`,
+      )
+      .all();
+    for (const { turn_id, session_id, is_started } of left)
+      // A job that was started tells by itself how it ended.
+      if (is_started) this.#database.run("DELETE FROM phone_unlocks WHERE turn_id = ?", [turn_id]);
+      else this.unlockLost(session_id, turn_id);
   }
 
   /** Checks what an earlier run of the daemon left open. */
   start(): void {
+    this.#reportLostUnlocks();
     const sessions = this.#database
       .query<{ session_id: string }, []>("SELECT DISTINCT session_id FROM job_alerts")
       .all();
@@ -263,7 +310,7 @@ export class JobAlerts {
   }
 
   /** Only the notice goes to the owner. Nothing from a locked turn belongs in the inbox. */
-  spokeWhileUnlocking(sessionId: string, turnId: string): void {
+  #spokeWhileUnlocking(sessionId: string, turnId: string): void {
     this.#save(
       { sessionId, key: turnId, title: "Your phone call" },
       "failed",

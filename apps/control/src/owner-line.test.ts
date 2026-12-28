@@ -311,18 +311,18 @@ for (const ending of [true, false])
   });
 
 test("no request notice for a failed attempt or just the passphrase", async () => {
-  const { work, ledger, providerSessionId } = await setup({ unlock: false });
-  for (const [idx, text] of ["Please cancel the ferry.", passphrase + "!"].entries())
+  for (const text of ["Please cancel the ferry.", passphrase + "!"]) {
+    const { work, ledger, providerSessionId } = await setup({ unlock: false });
     await work.runtime.recordPhoneTurn({
       voiceSessionId: sessionId,
       providerSessionId,
-      startMs: idx * 1000,
+      startMs: 1000,
       role: "user",
       text,
       sources: [],
     });
-  expect(work.runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
-  expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toEqual([]);
+    expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toEqual([]);
+  }
 });
 
 async function incoming(extra?: Parameters<typeof startTypedWork>[0]) {

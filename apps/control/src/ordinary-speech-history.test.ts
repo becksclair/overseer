@@ -517,7 +517,9 @@ describe("the passphrase that was said last on a phone call", () => {
     const checked = Promise.withResolvers<void>();
     const asked: string[] = [];
     const has = spyOn(store, "hasPassphrase").mockImplementation(async () => true);
-    const scrub = spyOn(store, "scrubPassphrase").mockImplementation(async (text) => text);
+    const scrub = spyOn(store, "scrubPassphrase").mockImplementation(async (text) =>
+      text.replace("Blue lanterns at noon", REDACTED_PASSPHRASE_MARKER),
+    );
     const verify = spyOn(store, "verifySpokenUtterance").mockImplementation(async (text) => {
       asked.push(text);
       await checked.promise;
