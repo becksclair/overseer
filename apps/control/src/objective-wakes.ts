@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { deletedBookingNotice, deletedBookingReceipt } from "./objective-bookings.ts";
 import {
   isObjectiveOpen,
   joinSources,
@@ -435,12 +436,18 @@ export class ObjectiveWakes {
   #reportLateReceipts(id: string, report?: { evidenceId: string; message?: string }) {
     const { deliver, explainStop } = this.#runner;
     if (!deliver || this.#explaining.has(id)) return;
+    const warning = this.#store.readable(id)?.isUnconfirmed
+      ? deletedBookingReceipt(this.#database, this.#store, id)
+      : undefined;
     for (let receipt; (receipt = this.#store.nextReceipt(id));) {
       const current = this.#store.readable(id);
       if (!current || (isObjectiveOpen(current) && !isHeld(current))) return;
       const { evidenceId, chatId, explain } = receipt;
-      const fact =
-        !current.isUnconfirmed && current.evidence.find((item) => item.id === evidenceId);
+      const fact = current.isUnconfirmed
+        ? warning === receipt.receiptId
+          ? { text: deletedBookingNotice, at: this.#isoNow(), sources: [] }
+          : undefined
+        : current.evidence.find((item) => item.id === evidenceId);
       if (fact && explain && explainStop && report?.evidenceId !== evidenceId) {
         const controller = new AbortController();
         this.#explaining.set(id, controller);
@@ -467,7 +474,7 @@ export class ObjectiveWakes {
           const { text, at, sources } = fact;
           const runId = `receipt-${evidenceId}`;
           return deliver({
-            objective: current,
+            objective: current.isUnconfirmed ? seenByOthers(current) : current,
             check: {
               runId,
               at,

@@ -1511,3 +1511,30 @@ test.each([false, true])(
     expect(await stream.sse.nextEvent()).toBeNull();
   },
 );
+
+test("a failed reconnect cannot erase the earlier send of a goal call", async () => {
+  const awake = Promise.withResolvers<Awaited<ReturnType<typeof openStream>>>();
+  const { bridge } = makeBridge({
+    wakeDevice: async () => {
+      awake.resolve(await openStream(bridge));
+      return true;
+    },
+  });
+  const first = await openStream(bridge);
+  await first.sse.nextEvent();
+  let checks = 0;
+  const pending = bridge.placeCall("+12025550173", {
+    beforeSend: () => {
+      if (++checks === 2) bridge.disconnectDevice(DEVICE_ID);
+      return true;
+    },
+  });
+  const rejected = expect(pending).rejects.toMatchObject({ sent: true, code: "device_offline" });
+  await readCommandEvent(first.sse);
+  bridge.disconnectDevice(DEVICE_ID);
+  const second = await awake.promise;
+  await rejected;
+  expect(checks).toBe(2);
+  expect((await second.sse.nextEvent())?.event).toBe("connected");
+  expect(await second.sse.nextEvent()).toBeNull();
+});

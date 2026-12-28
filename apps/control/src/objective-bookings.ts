@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { Objective, ObjectiveDestination } from "@overseer/protocol";
 import { z } from "zod";
+import { tableExists } from "./main-conversation.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { ObjectiveStore } from "./objective-store.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
@@ -45,6 +46,23 @@ const result = z.strictObject({
     .describe("What the venue, page or confirmation actually says and where you found it."),
 });
 const denied = (reason: string) => ({ kind: "denied" as const, reason });
+
+export const deletedBookingNotice =
+  "A reservation may have gone through before the conversation was deleted. Check for confirmation before trying again.";
+
+/** The owner still needs a warning even if the uncertain result was already read by a run. */
+export function deletedBookingReceipt(db: Database, store: ObjectiveStore, id: string) {
+  if (!tableExists(db, "objective_bookings")) return;
+  const row = db
+    .query<{ attempt: string }, [string]>(
+      "SELECT attempt FROM objective_bookings WHERE objective=? AND booking=1 AND state='checking'",
+    )
+    .get(id);
+  if (!row) return;
+  const receiptId = "booking-deleted:" + row.attempt;
+  store.recordReceipt(id, { receiptId, text: deletedBookingNotice, sources: [] });
+  return receiptId;
+}
 
 /** A single record across channels. A broken connection does not free the goal to book elsewhere. */
 export class ObjectiveBookings {

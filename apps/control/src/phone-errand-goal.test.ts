@@ -3,7 +3,14 @@ import type { EventEnvelope, ObjectiveGrant, ObjectiveResult } from "@overseer/p
 import { callState } from "@overseer/test-support";
 import type { ErrandReview } from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
-import { exchange, startSession } from "./main-conversation-fixture.ts";
+import { BRAIN_PROVIDER } from "@overseer/brain-operator";
+import { fixtureCredentials } from "@overseer/brain-operator/testing";
+import { reviewProvider } from "./learning-executor-fixture.ts";
+import { brainObjectiveRunner } from "./objective-runner.ts";
+import { brainFromEnvironment } from "./operator-drivers.ts";
+import { ObjectiveWakes } from "./objective-wakes.ts";
+import { currentOwner } from "./routine-transcripts.ts";
+import { beginDeletion, exchange, startSession } from "./main-conversation-fixture.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
 import { ObjectiveBookings, BOOKING_RESULT } from "./objective-bookings.ts";
 import {
@@ -264,6 +271,8 @@ test("a paid booking uses the owner's existing permission exactly once", async (
   await f.dial();
   f.connect();
   const deposit = { ...fits, payment: "charge", quantity: 1 };
+  expect(await f.proposal({ fits: true, quantity: 1 }, 20)).toMatchObject(refused);
+  expect(f.store.purchases.pending(f.read().id)).toHaveLength(0);
   expect(await f.proposal(deposit, 30)).toMatchObject(refused);
   expect(await f.proposal(deposit, 20)).toMatchObject(accepted);
   expect(await f.proposal(deposit, 20)).toMatchObject(refused);
@@ -344,6 +353,7 @@ test.each(["before dial", "during call", "unverified"] as const)(
     }
     f.restart();
     expect(f.calls.store.listInboxItems()).toEqual([]);
+    expect(f.notices).toEqual([]);
     const row = f.bookings.history(f.read().id)[0]!;
     expect(row.state).toBe("checking");
     const count = f.dials.length;
@@ -402,22 +412,30 @@ test("a promised callback keeps the reservation pending across a restart", async
   expect(f.goals.waiting()).toHaveLength(1);
 });
 
-test("a change to the goal during preparation requires reconsideration", async () => {
-  const f = setup();
-  f.sim.beforeDial = () => {
-    f.sim.beforeDial = () => {};
-    const current = f.read();
-    ok(
-      f.store.update(
-        current.id,
-        { expectedRevision: current.revision, latest: { text: "One guest has a new constraint." } },
-        { by: "kate", sources: [] },
-      ),
-    );
-  };
-  expect(await f.dial()).toMatchObject({ data: { status: "aborted" } });
-  expect(f.dials).toEqual([]);
-});
+test.each(["user", "kate"] as const)(
+  "a note from %s during preparation supersedes the dial only for an owner edit",
+  async (by) => {
+    const f = setup();
+    f.sim.beforeDial = () => {
+      f.sim.beforeDial = () => {};
+      const current = f.read();
+      ok(
+        f.store.update(
+          current.id,
+          {
+            expectedRevision: current.revision,
+            latest: { text: "One guest has a new constraint." },
+          },
+          { by, sources: [] },
+        ),
+      );
+    };
+    expect(await f.dial()).toMatchObject({
+      data: { status: by === "user" ? "aborted" : "dialing" },
+    });
+    expect(f.dials).toEqual(by === "user" ? [] : [number]);
+  },
+);
 
 test("the price at the venue is distinct from a charge or guarantee now", async () => {
   const f = setup();
@@ -555,6 +573,10 @@ test("a venue confirms no deposit or booking after accepting the offer, without 
   expect(await f.run().invoke(BOOKING_RESULT, args, { toolCallId })).toMatchObject({
     kind: "denied",
   });
+  expect(
+    await f.run().invoke(BOOKING_RESULT, { ...args, payment: "failed" }, { toolCallId }),
+  ).toMatchObject({ kind: "denied" });
+  expect(f.store.purchases.pending(f.read().id)).toHaveLength(1);
   expect(
     await f
       .run()
@@ -719,4 +741,244 @@ test("a call cannot use a second payment even if a failed deposit frees the perm
   expect(f.store.purchases.settle(id, payment.attempt, "failed")).toBe(true);
   expect(f.store.purchases.permission(f.read())).toBeDefined();
   expect(await f.proposal(deposit, 20)).toMatchObject(refused);
+});
+
+/** Complete a real wake through finish_check. Its latest note, findings and report are progress. */
+async function checkReceipt(f: ReturnType<typeof setup>) {
+  const { id, nextWakeAt: dueAt } = f.read();
+  const observation = "The venue call is pending.";
+  const provider = reviewProvider([
+    {
+      calls: [
+        {
+          name: "finish_check",
+          args: {
+            outcome: "completed",
+            observation,
+            findings: [{ id: "pending", text: "A call is still queued." }],
+            message: "I am waiting to reach the venue.",
+            next: { kind: "waiting", for: "person", text: "Waiting for the restaurant" },
+          },
+        },
+      ],
+    },
+    { text: "Submitted." },
+  ]);
+  const brain = brainFromEnvironment(
+    {
+      OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials(),
+      OVERSEER_BRAIN_BASE_URL: provider.baseUrl,
+    },
+    f.ledger.brainTranscripts.transcripts,
+  );
+  const errors: unknown[] = [];
+  const runner = brainObjectiveRunner({
+    brain: brain.manager,
+    model: { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
+    offers: () => [],
+    rules: () => undefined,
+    deliver: () => () => {},
+  });
+  const wakes = new ObjectiveWakes(f.ledger.database, f.store, runner, {
+    owner: currentOwner(),
+    onArmed: () => {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    wakes.start();
+    expect(f.store.nextReceipt(id)).toBeDefined();
+    const runId = crypto.randomUUID();
+    const { settled } = await wakes.executor.start(
+      {
+        action: { objectiveId: id },
+        runId,
+        routineId: "dinner",
+        title: "Dinner",
+        executor: "objective",
+        dueAt: dueAt!,
+        claimedAt: dueAt!,
+      },
+      { admitted: Promise.resolve(true) },
+    );
+    await settled;
+    expect(errors).toEqual([]);
+    expect(f.read().lastCheck).toMatchObject({ runId, outcome: "completed" });
+    expect(f.read().latest?.text).toBe(observation);
+    expect(f.read().evidence.some((e) => e.text === "A call is still queued.")).toBe(true);
+  } finally {
+    wakes.stop();
+    await brain.manager.close();
+    provider.stop();
+  }
+}
+
+test("a completed goal check leaves the original queued dial and both unanswered retries intact", async () => {
+  const f = setup();
+  await f.dial(closed);
+  const id = f.goals.waiting()[0]!;
+  for (let count = 0; count < 3; count++) {
+    await checkReceipt(f);
+    f.restart();
+    const next = f.calls.getErrand(id)!.nextRetryAt!;
+    f.sim.now = new Date(Date.parse(next) + 1000);
+    await f.calls.processScheduledWork();
+    expect(f.dials).toHaveLength(count + 1);
+    expect(f.calls.getErrand(id)?.retryCount).toBe(count);
+    await f.calls.handlePhoneCallEnded({ errandId: id, connected: false });
+  }
+  expect(f.goals.waiting()).toEqual([]);
+  expect(f.calls.getErrand(id)?.retryCount).toBe(2);
+  expect(f.calls.getErrand(id)?.state).not.toBe("scheduled_retry");
+  await f.calls.processScheduledWork();
+  expect(f.dials).toHaveLength(3);
+});
+
+test("a completed goal check leaves a promised callback due for a status call", async () => {
+  const f = setup();
+  await f.dial({ targetLanguage: "en" });
+  const id = f.connect()!.errandId;
+  f.sim.review = { verdict: "callback", evidence: 0 };
+  await f.end("I will call back in 30 minutes.");
+  await checkReceipt(f);
+  f.restart();
+  f.sim.now = new Date(Date.parse(f.calls.getErrand(id)!.callbackExpectedUntil!) + 1000);
+  await f.calls.processScheduledWork();
+  expect(f.dials).toHaveLength(2);
+  expect(f.calls.getErrand(id)?.retryCount).toBe(1);
+  expect(f.connect()?.brief.renderedPrompt).toContain("Do not book");
+});
+
+test.each([true, false])(
+  "authority is checked again by the phone after it wakes, queued %s",
+  async (queued) => {
+    const f = setup();
+    let called = false;
+    f.line.placeCall = async (_, options) => {
+      called = true;
+      expect(options?.beforeSend?.()).toBe(true);
+      f.stop();
+      expect(options?.beforeSend?.()).toBe(false);
+      return {
+        ok: false,
+        commandId: "stopped",
+        timestamp: f.sim.now.toISOString(),
+        error: "withdrawn",
+      };
+    };
+    if (queued)
+      f.line.snapshot = () => ({
+        connected: false,
+        deviceId: null,
+        callState: null,
+        updatedAt: null,
+      });
+    await f.dial(queued ? closed : {});
+    if (queued) {
+      f.sim.now = new Date("2027-01-08T12:15:00Z");
+      await f.calls.processScheduledWork();
+    }
+    expect(called).toBe(true);
+    expect(f.read().isPaused).toBe(true);
+    expect(f.dials).toEqual([]);
+  },
+);
+
+test("a pending payment blocks a new reservation by phone", async () => {
+  const f = setup(grant, true);
+  const paid = f.store.purchases.claim(
+    f.read(),
+    { shop: "Copper Plum", items: [{ name: "Deposit", quantity: 1 }], currency: "EUR", total: 20 },
+    new AbortController().signal,
+  );
+  expect(paid.kind).toBe("claimed");
+  await f.dial();
+  expect(f.dials).toEqual([]);
+  expect(f.goals.waiting()).toEqual([]);
+});
+
+test("a stop on a callback leaves another caller alone and cancels the queued errand", async () => {
+  const f = setup();
+  await f.dial();
+  const id = f.connect()!.errandId;
+  f.sim.review = { verdict: "callback", evidence: 0 };
+  await f.end("I will call back in 30 minutes.");
+  f.calls.matchInboundCallbackContext({ callerNumber: number, phoneSessionId: "return" });
+  f.line.snapshot = () => ({
+    connected: true,
+    deviceId: null,
+    callState: callState({ callId: "different", callerNumber: "+12025550174" }),
+    updatedAt: null,
+  });
+  f.stop();
+  await Promise.resolve();
+  expect(f.closed).toEqual(["return"]);
+  expect(f.hungUp).toEqual([]);
+  f.calls.releaseInboundCallbackSession("return");
+  await Promise.resolve();
+  expect(f.calls.getErrand(id)?.state).toBe("cancelled");
+  expect(f.goals.waiting()).toEqual([]);
+});
+
+test.each(["queued", "active", "checking"])(
+  "deleting the conversation while %s reports only a real possibility, once",
+  async (state) => {
+    const f = setup();
+    const messages: string[] = [];
+    const wakes = new ObjectiveWakes(
+      f.ledger.database,
+      f.store,
+      {
+        offers: () => [],
+        run: async () => {
+          throw Error("unexpected wake");
+        },
+        deliver:
+          ({ message }) =>
+          () =>
+            void messages.push(message!),
+      },
+      { owner: currentOwner(), onArmed: () => {} },
+    );
+    wakes.start();
+    cleanup.push(() => wakes.stop());
+    await f.dial(state === "queued" ? closed : {});
+    if (state !== "queued") f.connect();
+    if (state === "checking") {
+      f.sim.review = { verdict: "unverified" };
+      await f.end("One moment...");
+      const receipt = f.store.nextReceipt(f.read().id)!;
+      f.store.received(f.read().id, receipt.evidenceId);
+    }
+    startSession(f.ledger, "other");
+    const finalize = beginDeletion(f.ledger, "other", "owner");
+    f.calls.forgetSession("owner");
+    finalize();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(f.read().isUnconfirmed).toBe(true);
+    wakes.catchUp();
+    expect(messages).toEqual(
+      state === "queued" ? [] : [expect.stringContaining("reservation may have gone through")],
+    );
+    expect(messages.join(" ")).not.toContain("Copper Plum");
+    expect(f.bookings.history(f.read().id)).toHaveLength(state === "queued" ? 0 : 1);
+  },
+);
+
+test("a later completed check cannot hide the owner's change to a queued call", async () => {
+  const f = setup();
+  await f.dial(closed);
+  const goal = f.read();
+  const id = f.goals.waiting()[0]!;
+  ok(
+    f.store.update(
+      goal.id,
+      { expectedRevision: goal.revision, latest: { text: "One guest cannot attend." } },
+      { by: "user" },
+    ),
+  );
+  await checkReceipt(f);
+  f.sim.now = new Date("2027-01-08T12:15:00Z");
+  await f.calls.processScheduledWork();
+  expect(f.calls.getErrand(id)?.state).toBe("cancelled");
+  expect(f.dials).toEqual([]);
 });
