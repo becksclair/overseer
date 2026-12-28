@@ -66,6 +66,16 @@ export const authorTurns = ({ turn, read = [] }: ObjectiveAuthor): TurnRef[] => 
   ...read,
 ];
 
+const EVERYTHING = "*";
+/**
+ * Stands for every turn that anything in an objective ever came from. The ledger has the list, so
+ * whatever rests on this goes as soon as one of them is forgotten.
+ */
+export const everythingBehind = (objectiveId: string): TurnRef => ({
+  sessionId: objectiveId,
+  id: EVERYTHING,
+});
+
 type Behind = { from: readonly TurnRef[]; sources: Sources };
 const joined = (all: readonly Behind[]) => ({
   from: unique(all.flatMap(({ from }) => from)),
