@@ -306,17 +306,19 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   that nobody knows if they had approved it already. The worker's events hold which cards it was
   waiting on (`owner_card` with the state `waiting` or `queued`).
 - **Done, and left out of the result.** The result of a request can leave out what it saved on the way.
-  So when a request from the call has ended, each thing that it has saved, changed or removed is
-  followed by itself until the owner has heard it: silently before Kate's next reply, and aloud once
-  in a silence. The text comes from the same records as the silent note, and not from the worker. She
-  can have told it from the moment that note went out, so a confirmation in passing counts. It has
-  the privacy marks of the request, and is let go once the thing no longer stands like that. What was
-  typed is answered in the chat. Not followed is what was refused, or what was done after a restart
-  of the daemon, on another call than the one they asked on, or by a request that had already ended.
-  It is still the same call if it only lost its connection. What became of a standing rule is also kept
-  with the job until they have heard it, and is told [after the call](#after-the-call) if nobody did.
-  Once Kate has probably said it, neither that nor the part of her answer that says the same comes
-  back to her during the call. If it is still open as they leave, it is hers to say then.
+  So each thing that a request from the call saves, changes or removes is followed by itself until the
+  owner has heard it, from when it is done and not only from when the request ends: silently before
+  Kate's next reply, and aloud once in a silence. While the request goes on it is said in place of a
+  sound that would fill the wait. Only what was last done to a thing is followed. The text comes from
+  the same records as the silent note, and not from the worker. She can have told it from the moment
+  that note went out, so a confirmation in passing counts. It has the privacy marks of the request, and
+  is let go once the thing no longer stands like that. What was typed is answered in the chat. Not
+  followed is what was refused, or what was done after a restart of the daemon, on another call than the
+  one they asked on, or by a request that had already ended. It is still the same call if it only lost
+  its connection. What became of a standing rule is also kept with the job until they have heard it, and
+  is told [after the call](#after-the-call) if nobody did. Once Kate has probably said it, neither that
+  nor the part of her answer that says the same comes back to her during the call. If it is still open
+  as they leave, it is hers to say then.
 - **Asked for on another device.** If such a request ends during a call, typed or said on a call that
   is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
   It is only for her to know, and corrects what the call had as still open. Of something private she

@@ -5622,7 +5622,12 @@ export class OpenAiLiveGateway {
   }
 
   /** What somebody waits for is told as `kind`. The rest is told silently, and once. */
-  private tellUnheard(call: ActiveCall, judged: Judged, kind: "thinking" | "commentary"): void {
+  private tellUnheard(
+    call: ActiveCall,
+    judged: Judged,
+    kind: "thinking" | "commentary",
+    isInPlaceOfSound = false,
+  ): void {
     const toAdd = call.open.user?.toAdd ?? [];
     const unheard = judged.unheard.filter(
       ({ answer, due }) => (kind === "commentary" || due) && !toAdd.includes(answer),
@@ -5637,8 +5642,8 @@ export class OpenAiLiveGateway {
     this.noteOpen(call, "thinking", news, (answer) => call.unheard.noted(answer, "soon"));
     for (const answer of minor) if (answer.isNoted) answer.isLeftToHer = true;
     const awaited = those("awaited");
-    // That something was done is no reason to break a silence.
-    if (kind === "thinking" || !isOnlyDone({ answers: awaited }))
+    // That something was done is no reason to break a silence that would last without it.
+    if (kind === "thinking" || isInPlaceOfSound || !isOnlyDone({ answers: awaited }))
       this.noteOpen(
         call,
         kind,
@@ -10185,7 +10190,8 @@ export class OpenAiLiveGateway {
    * While work runs, let her make a sound once the line has been quiet for a while. The quiet is
    * counted from the last word either of them said, so talk during a lookup postpones the sound
    * without starting the whole wait again. An answer that they have not heard goes before it: they
-   * wait for both, and a sound followed by quiet would only hide it.
+   * wait for both, and a sound followed by quiet would only hide it. So does a part of the work that
+   * is done already, which says more than a sound.
    */
   private scheduleNudge(
     call: ActiveCall,
@@ -10206,7 +10212,7 @@ export class OpenAiLiveGateway {
       const again = () => this.scheduleNudge(call, work, from);
       if (quietLeft() > 0) return again();
       const open = this.isSilent(call) ? this.openAnswers(call, Infinity, "wait") : [];
-      if (isOnlyDone({ answers: open })) {
+      if (!open.length) {
         if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false)
           this.cueWait(call, work, kind);
         return this.scheduleNudge(call, work);
@@ -10216,11 +10222,11 @@ export class OpenAiLiveGateway {
         if (isOver() || !this.isSilent(call) || call.lastTranscriptAt !== lastTranscriptAt)
           return again();
         const awaited = judged.unheard.filter(
-          ({ answer, verdict }) => judged.mayBegin && verdict === "awaited" && !answer.isDone,
+          ({ verdict }) => judged.mayBegin && verdict === "awaited",
         );
         if (awaited.some(({ answer }) => !answer.isRaised)) {
           const unheard = judged.unheard.filter(({ answer }) => !answer.isRaised);
-          this.tellUnheard(call, { ...judged, unheard }, "commentary");
+          this.tellUnheard(call, { ...judged, unheard }, "commentary", true);
           work.nudges += 1;
         } else {
           // Brought up once, and passed over. She reads of it again, and what she says is up to her.

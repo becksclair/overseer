@@ -455,8 +455,11 @@ What the brain offers to memory capture (Hindsight) is narrower than its transcr
 
 ### Hear when a job is done
 
-Hand over a job on your own voice call, hang up and lock the phone. Or type it on any device and
-close the app. When the job finishes, fails or needs a decision, [your devices alert you](#get-alerts-on-every-device). The alert says only whether
+Hand over a job on an app call or after you unlock the phone line. You can correct the request
+right up to hang-up, then lock your phone. A job from the unlocked line keeps its tools, including
+the session plan, after the call ends. You can also type a request on any device and close the app.
+
+When the job finishes, fails or needs a decision, [your devices alert you](#get-alerts-on-every-device). The alert says only whether
 a job is done, failed or needs you. Tapping it opens the result in the phone inbox, and
 **Open conversation** leads to the whole exchange. A result that you were given on the call or already
 had on screen, on any device, does not alert you. On the Mac that means that the chat was in view and
@@ -521,10 +524,13 @@ on after that. You also hear when the thread waits for your answer or approval. 
 only reads there. It never writes to the thread or approves anything. If nothing runs in it,
 you are told so at once.
 
-News comes on your call. Without one it goes to the inbox and
-[your devices alert you](#get-alerts-on-every-device). A watch outlives a restart. It ends if the
-thread moves to another machine, is archived or is deleted, and you hear about that too. Ask what is
-watched, or to stop. Other callers, public personas and routines can't start or stop a watch.
+You can hear updates on your own app call or while the phone line is unlocked. Anything you
+hear there stays out of the inbox. If you hang up before an update is spoken, or you have no
+private call, it goes to the inbox once and [your devices alert you](#get-alerts-on-every-device).
+
+A watch outlives a restart. It ends if the thread moves to another machine, is archived or is
+deleted, and you hear about that too. Ask what is watched, or to stop.
+Other callers, public personas and routines can't start or stop a watch.
 
 ### Pick reasoning effort for a typed task (opt-in)
 

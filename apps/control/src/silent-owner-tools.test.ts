@@ -63,6 +63,7 @@ type From =
   | "voice call"
   | "phone call"
   | "unlocked"
+  | "handed over"
   | "contact"
   | "drive";
 
@@ -266,14 +267,16 @@ async function everything(from: From) {
       : from === "drive"
         ? { kind: from }
         : undefined;
-  const isSpoken = from === "voice call" || from === "unlocked";
+  let jobActive = true;
+  const line = from === "unlocked" || from === "handed over";
+  const isSpoken = from === "voice call" || line;
   /** The tools of a request, as the runtime binds them. */
   const bind = () =>
     service.service.bindOperatorTools(
       service.scope("owner"),
       isSpoken ? "read-only" : "user",
       Promise.resolve(true),
-      () => true,
+      () => from !== "handed over",
       { isCurrent: () => true, read: () => ({}) as never },
       lookup,
       false,
@@ -285,10 +288,14 @@ async function everything(from: From) {
           : undefined,
       {
         progress: () => progress,
+        ...(from === "handed over" && {
+          fromOwnerLine: true,
+          afterCall: { ownerHolds: () => true, jobRuns: () => jobActive },
+        }),
         ...(from === "computer" && {
           previousTask: { learn: noted("learn"), isCorrectable: noted("correct", true) },
         }),
-        ...((from === "computer" || from === "unlocked") && {
+        ...((from === "computer" || line) && {
           objectives: new ObjectiveTool(
             service.ledger,
             { sessionId: "owner", lane: "work" },
@@ -300,7 +307,16 @@ async function everything(from: From) {
         }),
       },
     )!;
-  return { ...service, client, progress, bind, reached };
+  return {
+    ...service,
+    client,
+    progress,
+    bind,
+    reached,
+    endJob: () => {
+      jobActive = false;
+    },
+  };
 }
 type At = Awaited<ReturnType<typeof everything>>;
 
@@ -415,8 +431,31 @@ const names = async (from: From) => {
   return at.bind().tools.map(({ name }) => name);
 };
 
+test("the job that survives hang-up can still invoke its tools", async () => {
+  const at = await everything("handed over");
+  at.progress.isOwnerSilent = false;
+  const tools = at.bind();
+  const invoke = (name: string) => tools.invoke(name, {}, { toolCallId: crypto.randomUUID() });
+  expect(await invoke("js")).toMatchObject({ kind: "result" });
+  expect(at.reached).toContain("js");
+  expect(await invoke("session_plan_read")).toMatchObject({
+    kind: "untrusted",
+    source: "session-plan",
+  });
+  expect(await invoke("get_daemon_health")).toMatchObject({ kind: "result", ok: true });
+  at.endJob();
+  expect(await invoke("js")).toMatchObject({ kind: "denied" });
+  expect(await invoke("session_plan_read")).toMatchObject({ kind: "denied" });
+  expect(await invoke("get_daemon_health")).toMatchObject({ kind: "denied" });
+});
+
 test("an unlocked owner can reach the tools of chat and its selected lookups", async () => {
   const line = await names("unlocked");
+  const handedOver = await names("handed over");
+  expect(line.filter((name) => !handedOver.includes(name)).toSorted()).toEqual([
+    "end_phone_call",
+    "send_dtmf",
+  ]);
   const chat = new Set([
     ...(await names("computer")),
     ...(await names("drive")),

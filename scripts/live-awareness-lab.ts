@@ -1214,10 +1214,6 @@ export async function openLab(options: {
 
       /** Waits until a card is on the owner's screen. */
       card,
-      /** The owner taps the button that approves it. */
-      async approveCard() {
-        (await card()).approve();
-      },
       /** Whether a card has come up for the owner so far. */
       cardSeen: () => cardSeen || pendingCard?.() !== undefined,
       /**

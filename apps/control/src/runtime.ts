@@ -2258,10 +2258,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   const lineOf = { work: openLine("work"), chat: openLine("chat") };
   const allLines = LANES.map((lane) => lineOf[lane]);
-  /** Work from a call, and everything with the Mac, is always in this one. */
   const workSlot = lineOf.work.slot;
   const slotOf = ({ lane }: Pick<TaskDispatch, "lane">) => lineOf[lane].slot;
-  /** What a session has the operator work on now, in either lane. What calls asked for is first. */
   const runningIn = (sessionId: string) =>
     allLines.flatMap(({ slot }) => (slot.task?.sessionId === sessionId ? [slot.task] : []));
   const runningTask = (sessionId: string, id: string | undefined) =>
@@ -2703,8 +2701,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     episodeId?: string;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
+  type DoneSoFar = WorkDone & {
+    atMs: number;
+    /** Tells it from what became of the same thing before or after. */
+    nth: number;
+    /** Whether the owner has heard it on the call where they asked for it. */
+    heard?: readonly HeardState[];
+  };
+  let thingsDone = 0;
   /** What the requests that still go on have done so far, by thing, and when. */
-  const doneSoFar = new Map<string, WorkDone & { atMs: number }>();
+  const doneSoFar = new Map<string, DoneSoFar>();
+  /** The `nth` of what was last done to each thing. What came before is over, whatever it left. */
+  const lastDone = new Map<string, number>();
   /**
    * By task in whose request on a call something was heard that should stay, the standing rules and
    * reminders that it has changed since, by thing.
@@ -6408,7 +6416,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     fits: (task: ActiveTask) => boolean = () => true,
   ) =>
     runningIn(sessionId).find(
-      (task) => (id === undefined ? task.lane === "work" : task.taskId === id) && fits(task),
+      (task) =>
+        (id === undefined ? task.lane === "work" || ledger.isFromCall(task) : task.taskId === id) &&
+        fits(task),
     );
 
   /**
@@ -6708,7 +6718,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const mayKnowEnded = (id: string, work: EndedWork): boolean => {
     const { sessionId, sources } = work;
     const isElsewhere = id !== sessionId;
-    if (!mayHearOfWatches(id) || service.onFullLinePhone(id)) return false;
+    if (!isPrivateConversation(id) || service.onFullLinePhone(id)) return false;
     if (isElsewhere && !(isOwnersPart(id) && isOwnersPart(sessionId))) return false;
     if (!sources || !areNamed(sources)) return false;
     if (!work.taskId) return true;
@@ -9441,7 +9451,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const { t3Inspector } = options;
   /** Others may be speaking to a public persona. */
   const mayHearOfWatches = (sessionId: string) =>
-    sessionTrustTier(sessionId) === "owner" && isPrivateConversation(sessionId);
+    isPrivateConversation(sessionId) || !!unlockedLine(sessionId);
   const t3WatchNews = new T3WatchNews({
     ledger,
     rules: watchRules,
@@ -10039,15 +10049,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...(done.what.kind === "thread" ? [from("coding")] : []),
     ]);
   /**
-   * The request has ended, and its result can leave out what was done on the way. So what they asked
-   * for on this call is followed there by itself until they have heard it, from when it was done.
+   * What they asked for on this call is followed there by itself until they have heard it, from when
+   * it was done: the rest of the request can take long, and its result can leave this out. A call
+   * that was in no state for that then is given it once the request has ended.
    */
-  const followWorkDone = (done: WorkDone & { atMs: number }) => {
+  const followWorkDone = (done: DoneSoFar) => {
     const { sessionId, commandId, what } = done;
+    if (done.heard?.includes("settled")) return;
     const connection = openAiConnections.get(sessionId);
     const isTheirs = () => isOwnersSession(sessionId);
     // It can have been saved at another try since, and that is followed then.
     if (what.did === "refused") return;
+    // The thing can be as this left it again, and only what was done to it last is news.
+    const isLast = () => lastDone.get(doneKey(done)) === done.nth;
     // What was typed is answered in the chat.
     if (!takesNews(connection) || !isTheirs() || ledger.isTyped(commandId)) return;
     // They can have hung up since. It is still their call if it only lost its connection.
@@ -10057,15 +10071,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.openAiRealtime?.followResult?.(
       { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId },
       {
-        id: `${commandId}:${doneKey(done)}`,
+        id: `${commandId}:${doneKey(done)}:${done.nth}`,
         about: controlPrompts(sessionLocale(sessionId)).doneFact(what),
         ...(what.kind === "rule" && { changesRule: true }),
         // As private as the result itself, which can say the same.
         sources: doneSources(done, sessionId),
         request: requestOf(commandId),
-        states: [],
-        isPending: () => done.stillHolds() && isTheirs(),
-        onHeard: () => {},
+        states: done.heard ?? [],
+        isPending: () => isLast() && done.stillHolds() && isTheirs(),
+        onHeard: (states) => void (done.heard = states),
         ...(what.kind === "rule" && { onTold: () => jobAlerts.ruleHeard(done.taskId, what) }),
         // It was done without asking them.
         outcomeKnownAt: undefined,
@@ -10095,11 +10109,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const task = ledger.taskDispatchForCommand(commandId);
     // One that has ended can still finish what it was at. No later call needs to hear of that.
     // What a refusal left as it was still stands and may have to be heard, so it takes no place of it.
-    if (!startedCall && task && !task.completedAt) {
+    const isOnTheWay = !startedCall && task && !task.completedAt;
+    const soFar: DoneSoFar = { ...done, atMs: Date.now(), nth: ++thingsDone };
+    if (!startedCall && what.did !== "refused") lastDone.set(key, soFar.nth);
+    if (isOnTheWay) {
       const place = what.did === "refused" ? `${key}:refused` : key;
       // A later call is told in this order, and what came last has to be last there as well.
       doneSoFar.delete(place);
-      doneSoFar.set(place, { ...done, atMs: Date.now() });
+      doneSoFar.set(place, soFar);
     }
     const isPrivate = () =>
       !areNamed(recordedSources(ledger.database, sessionId, done.taskId)) ||
@@ -10155,6 +10172,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           restsOn: NOTHING,
         });
     }
+    // It is saved, whatever becomes of the word of it.
+    if (isOnTheWay)
+      try {
+        followWorkDone(soFar);
+      } catch (error) {
+        options.onError?.(error);
+      }
   };
   /** A call that goes on over a restart of the daemon has not been told what came of its cards. */
   const recallApprovalCards = (sessionId: string, connection: OpenAiConnection) => {

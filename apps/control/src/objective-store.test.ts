@@ -1477,7 +1477,7 @@ test.each([95, 88, 86])("the objectives of schema %i keep what is behind them", 
   const { world, later, objective } = withTwoTurns();
   world.update(
     objective,
-    { evidence: [{ id: "seen", text: "The secret is 4711", sources: [] }] },
+    { evidence: [{ id: "seen", text: "The secret is qz4711", sources: [] }] },
     { ...kate, sources: "kept-out" },
   );
   const before = world.store.read(objective.id);
@@ -1488,7 +1488,7 @@ test.each([95, 88, 86])("the objectives of schema %i keep what is behind them", 
   undoObjectiveTurns(world.ledger);
   // Its pointers have all of the words.
   world.ledger.database.exec(`
-    UPDATE context_pointers SET summary = 'The secret is 4711', sources = '"kept-out"'
+    UPDATE context_pointers SET summary = 'The secret is qz4711', sources = '"kept-out"'
       WHERE kind = 'objective';
     PRAGMA user_version = ${version};
   `);
@@ -1503,7 +1503,7 @@ test.each([95, 88, 86])("the objectives of schema %i keep what is behind them", 
   expect(rows()).toEqual(turns);
   expect(world.store.read(objective.id)).toEqual(before);
   expect(world.pointer(objective)).toMatchObject({ title: "Return the lamp", sources: [mail] });
-  expect(world.pointer(objective).summary).not.toContain("4711");
+  expect(world.pointer(objective).summary).not.toContain("qz4711");
   excludeTask(world.ledger, "today", later.turn.id);
   expect(world.store.read(objective.id)).toMatchObject({ evidence: [{ id: "sent" }, {}] });
 });
@@ -1563,7 +1563,7 @@ describe("a leg of the main conversation", () => {
     world.update(
       first,
       {
-        evidence: [{ id: "secret-7", text: "The secret is 4711", sources: [] }],
+        evidence: [{ id: "secret-7", text: "The secret is qz4711", sources: [] }],
         steps: [
           { op: "add", id: "secret-step", text: "Tell the secret", evidence: ["secret-7"] },
           { op: "update", id: "claim", notes: "Needs the secret" },
@@ -1586,7 +1586,7 @@ describe("a leg of the main conversation", () => {
     for (const told of [index, peeked, searched, world.pointer(first)]) {
       const text = JSON.stringify(told).toLowerCase();
       expect(text).not.toContain("secret");
-      expect(text).not.toContain("4711");
+      expect(text).not.toContain("qz4711");
       expect(text).not.toContain("40 eur");
       expect(text).toContain(PART_NOT_SHOWN.toLowerCase());
       expect(text).toContain("return the lamp");
