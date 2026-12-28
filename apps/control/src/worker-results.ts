@@ -618,7 +618,7 @@ export class WorkerResultStore {
         JOIN brain_worker_runs child ON child.agent_id = link.key
         WHERE current.seq = ? AND child.about = ? AND link.value = ?
           AND (child.lookup IS NOT NULL OR
-            (report.seq = current.seq AND child.state IN ('answered', 'empty', 'cancelled')))
+            (report.seq = current.seq AND child.state IN ('answered', 'empty', 'unknown', 'cancelled')))
         ORDER BY child.seq DESC LIMIT 1`)
       .get(origin, clean(about), question)?.handle;
   }
