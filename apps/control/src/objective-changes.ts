@@ -313,7 +313,14 @@ function withIds(objective: Objective, { facts, steps, limits }: NewIds): Object
   const { latest, lastCheck, waitingFor, result } = objective;
   return {
     ...objective,
-    limits: objective.limits.map((limit) => ({ ...limit, id: limits.get(limit.id) ?? limit.id })),
+    limits: objective.limits.map((limit) =>
+      Object.assign({}, limit, {
+        id: limits.get(limit.id) ?? limit.id,
+        ...(limit.purchaseGrantId && {
+          purchaseGrantId: limits.get(limit.purchaseGrantId) ?? limit.purchaseGrantId,
+        }),
+      }),
+    ),
     evidence: objective.evidence.map(({ correctedBy, ...rest }) => ({
       ...rest,
       id: fact(rest.id),
@@ -589,6 +596,7 @@ const hideKeptOut = <T extends ObjectiveStamp & { text?: string }>(text: T): T =
         ref: undefined,
         spend: undefined,
         purchase: undefined,
+        purchaseGrantId: undefined,
         grant: undefined,
         previousGrant: undefined,
         from: [],

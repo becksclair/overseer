@@ -496,7 +496,9 @@ export class ObjectiveStore {
       const changed = this.#apply(current, next ? { next } : {}, author, now);
       const granted = this.grants.allow(changed, input.grant, author, now);
       const objective = input.purchase
-        ? this.purchases.allow(granted, input.purchase, author, now)
+        ? this.purchases.allow(granted, input.purchase, author, now, {
+            purchaseGrantId: granted.limits.find((item) => item.grant)!.id,
+          })
         : granted;
       return { objective: this.#save(withoutTellingIds(objective, current)) };
     });
@@ -529,7 +531,9 @@ export class ObjectiveStore {
       return {
         objective: this.#save(
           withoutTellingIds(
-            this.purchases.allow(changed, input.terms, author, now, input.afterOrders),
+            this.purchases.allow(changed, input.terms, author, now, {
+              afterOrders: input.afterOrders,
+            }),
             current,
           ),
         ),

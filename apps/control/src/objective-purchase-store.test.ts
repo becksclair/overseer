@@ -479,3 +479,64 @@ test("a merge of unrelated purchases must keep the active permission on the surv
   ).toMatchObject({ ok: false, reason: "invalid" });
   expect(store.purchases.permission(active)).toBeDefined();
 });
+
+test("dinner and an independently authorized ticket order have separate ceilings on one goal", () => {
+  const { ledger, store, author, initial, purchases } = setup();
+  const id = initial.id;
+  const grant = {
+    what: "Book dinner",
+    actions: ["book" as const],
+    contacts: [{ role: "a nearby restaurant" }],
+    spend: { max: 40, currency: "EUR" },
+  };
+  const permission = { ...terms, maxTotal: 55 };
+  const ownerTurn = (text: string) => ({
+    ...author,
+    turn: { sessionId: "today", id: exchange(ledger, "today", text, "Understood.") },
+  });
+  const tickets = ok(
+    store.allowPurchase(
+      id,
+      { terms: permission, expectedRevision: initial.revision },
+      ownerTurn("Please get the tickets up to €55."),
+    ),
+  );
+  const both = ok(
+    store.allowGrant(
+      id,
+      { grant, expectedRevision: tickets.revision },
+      ownerTurn("Also book dinner nearby up to €40."),
+    ),
+  );
+  const buy = (total: number) =>
+    purchases.claim(both, { ...order, total }, signal, { independent: true });
+  expect(purchases.claim(both, { ...order, total: 50 }, signal)).toMatchObject({ kind: "denied" });
+  expect(buy(56)).toMatchObject({ kind: "denied" });
+  expect(buy(50)).toMatchObject({ kind: "claimed" });
+});
+
+test("a purchase confirmed with a reservation cannot shed its grant by changing the purpose", () => {
+  const { store, author, initial, purchases } = setup();
+  const current = ok(
+    store.allowGrant(
+      initial.id,
+      {
+        grant: {
+          what: terms.what,
+          actions: ["book"],
+          contacts: [{ role: "venue" }],
+          spend: { max: 40, currency: "EUR" },
+        },
+        purchase: terms,
+        expectedRevision: initial.revision,
+      },
+      author,
+    ),
+  );
+  expect(purchases.claim(current, order, signal, { independent: true })).toMatchObject({
+    kind: "denied",
+  });
+  expect(purchases.claim(current, { ...order, total: 40 }, signal)).toMatchObject({
+    kind: "claimed",
+  });
+});
