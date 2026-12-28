@@ -31,7 +31,7 @@ import {
   type TurnRef,
 } from "@overseer/protocol";
 import { z } from "zod";
-import { ObjectiveBookings } from "./objective-bookings.ts";
+import { ObjectiveBookings, type BookingReports } from "./objective-bookings.ts";
 import { ObjectiveGrants, checkWithdrawals } from "./objective-grants.ts";
 import {
   ObjectivePurchases,
@@ -215,6 +215,7 @@ export type ObjectiveDecision = {
   paymentQuestion?: boolean;
   passReply?: boolean;
   reportsFailure?: boolean;
+  reportedBookings?: BookingReports;
   failureSummary?: string;
   unfinished?: Objective["unfinished"];
 };
@@ -506,9 +507,30 @@ export class ObjectiveStore {
         objective = this.#apply(current, changes, author, now);
       }
       if (end) {
-        if (this.bookings.history(id).some((row) => row.state !== "booked"))
+        const reservations = this.bookings.history(id, true);
+        const pending = reservations.filter((r) => r.state === "checking" || r.state === "working");
+        if (pending.length)
           throw new InvalidObjectiveChange(
-            "A reservation is unresolved. Check what happened and record booking_outcome, or tell the owner and leave the question open.",
+            "A reservation is unresolved. Check each request and record booking_outcome, or tell the owner and leave the question open. " +
+              JSON.stringify(
+                pending.map(({ attempt, destination, state }) => ({
+                  attempt,
+                  destination: JSON.parse(destination),
+                  state,
+                })),
+              ),
+          );
+        const unreported = reservations.filter(
+          (r) =>
+            (r.state === "booked" || r.state === "cancelled") &&
+            r.notice &&
+            r.reported !== r.state &&
+            !proposal.reportedBookings?.some((x) => x.attempt === r.attempt && x.state === r.state),
+        );
+        if (unreported.length)
+          throw new InvalidObjectiveChange(
+            "Tell the owner the result and identify it in reportedBookings. " +
+              JSON.stringify(unreported.map(({ attempt, state }) => ({ attempt, state }))),
           );
         const { state, result } = objectiveEndSchema.parse({ ...end, expectedRevision: revision });
         objective = {

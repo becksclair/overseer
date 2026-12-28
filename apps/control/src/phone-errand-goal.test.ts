@@ -1025,8 +1025,11 @@ test("deleting an already finished goal's conversation does not reopen old uncer
     ),
   );
   const { remove, messages } = watchDeletion(f);
+  // Recovery reports the interrupted call at the stop. Deletion adds no new warning.
+  expect(messages).toEqual([expect.stringContaining("reservation may exist")]);
+  const beforeDeletion = [...messages];
   await remove();
-  expect(messages).toEqual([]);
+  expect(messages).toEqual(beforeDeletion);
 });
 
 test("deleting just the grant conversation during the call still reports a late agreement", async () => {
@@ -1159,3 +1162,28 @@ test("the phone bridge identifies and ends the withdrawn call when the dial ack 
   expect(await accept()).toMatchObject({ type: "end_call", callId: "line-2" });
   expect(f.connect()).toBeUndefined();
 });
+
+test.each(["checking", "booked"])(
+  "a quiet read of a %s call still needs an owner report on stop after restart",
+  async (state) => {
+    const f = setup();
+    await f.dial();
+    const id = f.connect()!.errandId;
+    if (state === "checking") f.sim.review = { verdict: "unverified" };
+    await f.end(state === "checking" ? "Let me check." : "Booked for Friday at eight.");
+    const receipt = f.store.nextReceipt(f.read().id)!;
+    f.store.received(f.read().id, receipt.evidenceId);
+    f.stop();
+    await new Promise((resolve) => setImmediate(resolve));
+    f.restart();
+    const { messages } = watchDeletion(f);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(messages).toEqual([
+      expect.stringContaining(
+        state === "checking" ? "reservation may exist" : "booking was agreed",
+      ),
+    ]);
+    expect(f.bookings.get(id)?.reported).toBe(state);
+    expect(f.store.nextReceipt(f.read().id)).toBeNull();
+  },
+);

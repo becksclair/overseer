@@ -338,14 +338,13 @@ export class GoalCalls {
       .filter(Boolean)
       .join(" · ");
     inOneTransaction(this.bookings.db, () => {
+      const notice = state === "checking" || state === "booked" ? `booking:${id}:${state}` : null;
       this.bookings.db
-        .query("UPDATE objective_bookings SET state=? WHERE attempt=?")
-        .run(state, id);
+        .query("UPDATE objective_bookings SET state=?, notice=? WHERE attempt=?")
+        .run(state, notice, id);
       this.bookings.store.recordReceipt(row.objective, {
-        receiptId:
-          state === "booked"
-            ? "phone-booked:" + id
-            : `phone:${id}:${errand?.state}:${last?.attemptId}`,
+        receiptId: notice ?? `phone:${id}:${errand?.state}:${last?.attemptId}`,
+        explain: !!notice,
         text,
         sources: [{ kind: "phone" }],
       });

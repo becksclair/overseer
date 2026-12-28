@@ -378,6 +378,7 @@ export class ObjectiveMessages {
                     outcome === "bought"
                       ? "Booking and payment confirmed in chat."
                       : "Venue confirmed no booking or charge in chat.",
+                    true,
                   );
                 return true;
               });

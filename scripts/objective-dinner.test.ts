@@ -675,7 +675,12 @@ test.each(["saved", "cut off"])(
         outcome: "completed",
         saw: message,
         sources: [],
-        decision: { revision: w.current().revision, message, end },
+        decision: {
+          revision: w.current().revision,
+          message,
+          end,
+          reportedBookings: [{ attempt, state: "booked" }],
+        },
       };
     });
     await notices.check();
@@ -1326,5 +1331,67 @@ test.each(["request", "withdrawal", "confirmed"])(
       scene === "withdrawal" ? "checking" : scene === "confirmed" ? "booked" : "absent",
     );
     expect(w.reserve("phone").kind).toBe(scene === "request" ? "claimed" : "denied");
+  },
+);
+
+test.each(["quiet", "other news", "reported", "other attempt", "other state", "cancelled"])(
+  "a stop remembers exactly which reservation news reached the owner after %s",
+  async (mode) => {
+    const w = await together();
+    const run = w.bindings();
+    await run("objective_chat", venue);
+    await run("objective_message", request);
+    const { attempt } = w.messages.bookings.history(w.id)[0]!;
+    await run("booking_outcome", {
+      attempt,
+      outcome: "booked",
+      verifiedBy: "message",
+      evidence: "Lime House confirmed Friday.",
+    });
+    const reportsResult = mode === "reported" || mode === "cancelled";
+    const message =
+      mode === "quiet"
+        ? undefined
+        : reportsResult
+          ? "Lime House confirmed Friday."
+          : "Ana has read my note.";
+    const notices = reports(w, async (check) => ({
+      outcome: "completed",
+      saw: "Checked dinner",
+      sources: [],
+      decision: {
+        revision: check.objective.revision,
+        message,
+        reportedBookings:
+          mode === "other news"
+            ? undefined
+            : [
+                {
+                  attempt: mode === "other attempt" ? "another" : attempt,
+                  state: mode === "other state" ? "checking" : "booked",
+                },
+              ],
+        progress: { next: { kind: "waiting", for: "person", text: "Waiting for Ana." } },
+      },
+    }));
+    expect(await notices.check()).toMatchObject({ status: "completed" });
+    expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
+    expect(w.messages.bookings.get(attempt)?.reported).toBe(reportsResult ? "booked" : null);
+    if (mode === "cancelled")
+      await w.bindings()("booking_outcome", {
+        attempt,
+        outcome: "cancelled",
+        verifiedBy: "message",
+        evidence: "Lime House confirmed the cancellation.",
+      });
+    w.pause();
+    await notices.flush();
+    expect(notices.explained).toEqual(
+      mode === "reported"
+        ? []
+        : [expect.stringContaining(mode === "cancelled" ? "cancelled:" : "booked:")],
+    );
+    expect(notices.messages).toHaveLength(Number(!!message) + Number(mode !== "reported"));
+    expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
   },
 );

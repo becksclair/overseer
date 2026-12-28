@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { isObjectiveOpen, type Objective, type ObjectiveDestination } from "@overseer/protocol";
 import { z } from "zod";
-import { tableExists } from "./main-conversation.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { ObjectiveStore } from "./objective-store.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
@@ -16,7 +15,22 @@ type Attempt = {
   booking: number;
   state: "working" | "checking" | "booked" | "absent" | "cancelled";
   payment: string | null;
+  reported: string | null;
+  notice: string | null;
 };
+
+export const bookingReports = z
+  .array(
+    z.strictObject({
+      attempt: z.string(),
+      state: z.enum(["checking", "booked", "cancelled"]),
+    }),
+  )
+  .optional()
+  .describe(
+    "Which reservations does this message tell the owner about? Identify each attempt and the state you are reporting. Use checking for a request or result still in doubt. / Indica cada reserva de la que informas en este mensaje y su estado. Usa checking si sigue en duda.",
+  );
+export type BookingReports = z.output<typeof bookingReports>;
 
 export const another = z
   .array(z.string())
@@ -51,8 +65,10 @@ const deletedBookingNotice =
 
 /** Never reveal the title or any details from a deleted conversation. */
 export function deletedBookingReport(receiptId: string, warning?: string) {
-  if (receiptId.startsWith("phone-booked:"))
-    return "A booking was agreed on the call. Check the confirmation before making other plans.";
+  if (receiptId.startsWith("booking:") && receiptId.endsWith(":booked"))
+    return "A booking was agreed. Check the confirmation before making other plans.";
+  if (receiptId.startsWith("booking:") && receiptId.endsWith(":cancelled"))
+    return "A reservation was cancelled. Check the confirmation for details.";
   if (receiptId === warning) return deletedBookingNotice;
 }
 
@@ -65,7 +81,7 @@ export class ObjectiveBookings {
     db.exec(`CREATE TABLE IF NOT EXISTS objective_bookings (
       attempt TEXT PRIMARY KEY, objective TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
       grant_id TEXT NOT NULL, contact INTEGER NOT NULL, destination TEXT NOT NULL,
-      booking INTEGER NOT NULL, state TEXT NOT NULL, payment TEXT
+      booking INTEGER NOT NULL, state TEXT NOT NULL, payment TEXT, notice TEXT, reported TEXT
     ) STRICT;
     CREATE INDEX IF NOT EXISTS bookings_by_objective ON objective_bookings(objective)`);
     store.onMerge((from, into) => {
@@ -77,7 +93,7 @@ export class ObjectiveBookings {
   deletedReceipt(id: string) {
     const goal = this.store.readable(id);
     if (!goal || !isObjectiveOpen(goal)) return;
-    const row = this.history(id).find((r) => r.state === "checking");
+    const row = this.history(id).find((r) => r.state === "checking" && r.reported !== r.state);
     if (!row) return;
     const receiptId = "booking-deleted:" + row.attempt;
     this.store.recordReceipt(id, { receiptId, text: deletedBookingNotice, sources: [] });
@@ -89,17 +105,20 @@ export class ObjectiveBookings {
 
   /** A request may survive the goal. The dispatch and this notice share an id. */
   reportOpenRequests(id: string) {
-    if (!tableExists(this.db, "objective_messages")) return;
     const pending = this.db
       .query<{ attempt: string; recipient: string; chatId: string; state: string }, [string]>(`
       SELECT m.attempt,m.recipient,m.chat_id AS chatId,m.state FROM objective_messages m
       JOIN objective_bookings b USING(attempt)
-      WHERE m.objective_id=? AND m.state IN ('sent','checking') AND b.state='checking' AND m.payment IS NULL`)
+      WHERE m.objective_id=? AND m.state IN ('sent','checking') AND b.state='checking' AND b.reported IS NOT b.state AND m.payment IS NULL`)
       .all(id);
     for (const row of pending) {
       if (this.sending.has(row.attempt)) continue;
+      const receiptId = "message-" + row.attempt + row.state;
+      this.db
+        .query("UPDATE objective_bookings SET notice=? WHERE attempt=?")
+        .run(receiptId, row.attempt);
       this.store.recordReceipt(id, {
-        receiptId: "message-" + row.attempt + row.state,
+        receiptId,
         text:
           row.state === "sent"
             ? `I stopped. My reservation request to ${row.recipient} went out. I haven't verified the outcome. Check their reply before making other plans.`
@@ -110,12 +129,41 @@ export class ObjectiveBookings {
     }
   }
 
-  /** The completed check and its receipts are saved together. */
-  reported(id: string) {
+  /** The daemon can stop between saving the owner's stop and delivering this update. */
+  unreportedGoals() {
+    return this.db
+      .query<{ id: string }, []>(`SELECT DISTINCT objective AS id FROM objective_bookings
+      WHERE booking=1 AND (state='checking' OR (notice IS NOT NULL AND state IN ('booked','cancelled'))) AND reported IS NOT state`)
+      .all();
+  }
+
+  /** Reading a receipt or telling the owner unrelated news does not report this reservation. */
+  remind(id: string, deleted = false) {
     this.db
-      .query(
-        "UPDATE objective_receipts SET pending=0 WHERE objective_id=? AND pending=1 AND receipt_id GLOB 'booking:*:booked'",
-      )
+      .query(`UPDATE objective_receipts SET pending=1 WHERE objective_id=?1 AND pending=0
+      AND receipt_id IN (SELECT notice FROM objective_bookings WHERE objective=?1 AND booking=1
+        AND state IN ('checking','booked','cancelled') AND reported IS NOT state
+        AND (NOT ?2 OR state<>'checking'))`)
+      .run(id, Number(deleted));
+  }
+
+  delivered(id: string, receiptId: string) {
+    this.db
+      .query("UPDATE objective_bookings SET reported=state WHERE objective=? AND notice=?")
+      .run(id, receiptId);
+  }
+
+  reported(id: string, reports: BookingReports) {
+    for (const { attempt, state } of reports ?? []) {
+      this.db
+        .query(
+          "UPDATE objective_bookings SET reported=state WHERE objective=? AND booking=1 AND attempt=? AND state=?",
+        )
+        .run(id, attempt, state);
+    }
+    this.db
+      .query(`UPDATE objective_receipts SET pending=0 WHERE objective_id=?1 AND pending=1 AND
+      receipt_id IN (SELECT notice FROM objective_bookings WHERE objective=?1 AND (reported=state OR state IN ('booked','cancelled')))`)
       .run(id);
   }
 
@@ -163,7 +211,7 @@ export class ObjectiveBookings {
       const payment = order === undefined ? undefined : purchases.claim(goal, order, signal);
       if (payment && payment.kind !== "claimed") return payment;
       this.db
-        .query("INSERT INTO objective_bookings VALUES(?,?,?,?,?,?,?,?)")
+        .query("INSERT INTO objective_bookings VALUES(?,?,?,?,?,?,?,?,NULL,NULL)")
         .run(
           attempt,
           goal.id,
@@ -178,19 +226,29 @@ export class ObjectiveBookings {
     });
   }
 
-  settle(row: Attempt, state: "booked" | "absent" | "cancelled", evidence: string) {
+  settle(
+    row: Attempt,
+    state: "booked" | "absent" | "cancelled",
+    evidence: string,
+    purchaseReceipt = false,
+  ) {
     return inOneTransaction(this.db, () => {
+      const receiptId = `booking:${row.attempt}:${state}`;
       const changed = this.db
         .query(
-          `UPDATE objective_bookings SET state=?1 WHERE attempt=?2 AND objective=?3 AND
+          `UPDATE objective_bookings SET state=?1, notice=?4 WHERE attempt=?2 AND objective=?3 AND
           (state='checking' OR (state='absent' AND ?1='booked') OR (state='booked' AND ?1='cancelled'))`,
         )
-        .run(state, row.attempt, row.objective);
+        .run(state, row.attempt, row.objective, purchaseReceipt ? null : receiptId);
       if (!changed.changes) return false;
+      if (row.notice)
+        this.db
+          .query("UPDATE objective_receipts SET pending=0 WHERE objective_id=? AND receipt_id=?")
+          .run(row.objective, row.notice);
       this.store.recordReceipt(row.objective, {
-        receiptId: `booking:${row.attempt}:${state}`,
-        // Paid bookings have a durable purchase report of their own.
-        observed: state !== "booked" || !!row.payment,
+        receiptId,
+        // A message_booking_receipt has a durable purchase report of its own.
+        observed: state === "absent" || purchaseReceipt,
         explain: true,
         text: `${state}: ${evidence}`,
         sources: [{ kind: "outside" }],

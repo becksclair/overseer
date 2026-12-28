@@ -259,6 +259,7 @@ export class ObjectiveWakes {
     });
     for (const { id } of this.#store.list({ isOpen: true })) this.#behind.add(id);
     for (const { id } of this.#store.pendingReceipts()) this.#behind.add(id);
+    for (const { id } of this.#store.bookings.unreportedGoals()) this.#behind.add(id);
     for (const { id } of this.#store.purchases.followUps()) this.#behind.add(id);
     this.catchUp();
   }
@@ -446,9 +447,10 @@ export class ObjectiveWakes {
     const { deliver, explainStop } = this.#runner;
     if (!deliver || this.#explaining.has(id)) return;
     const stopped = this.#store.readable(id);
-    if (stopped && !stopped.isUnconfirmed && (!isObjectiveOpen(stopped) || isHeld(stopped)))
-      this.#store.bookings.reportOpenRequests(id);
-    const warning = stopped?.isUnconfirmed ? this.#store.bookings.deletedReceipt(id) : undefined;
+    if (!stopped || (isObjectiveOpen(stopped) && !isHeld(stopped))) return;
+    if (!stopped.isUnconfirmed) this.#store.bookings.reportOpenRequests(id);
+    this.#store.bookings.remind(id, stopped.isUnconfirmed);
+    const warning = stopped.isUnconfirmed ? this.#store.bookings.deletedReceipt(id) : undefined;
     for (let receipt; (receipt = this.#store.nextReceipt(id));) {
       const current = this.#store.readable(id);
       if (!current || (isObjectiveOpen(current) && !isHeld(current))) return;
@@ -482,6 +484,7 @@ export class ObjectiveWakes {
           if (chatId) this.#runner.passReply?.(current, receipt);
           this.#store.received(id, evidenceId);
           if (!fact || chatId) return;
+          this.#store.bookings.delivered(id, receipt.receiptId);
           const { text, at, sources } = fact;
           const runId = `receipt-${evidenceId}`;
           return deliver({
@@ -882,7 +885,11 @@ export class ObjectiveWakes {
           const receipt = this.#store.nextReceipt(id);
           if (receipt?.evidenceId === record.receipt) this.#runner.passReply?.(current, receipt);
         }
-        if (record.outcome === "completed" && !record.unfinished) this.#store.bookings.reported(id);
+        if (record.outcome === "completed" && !record.unfinished)
+          this.#store.bookings.reported(
+            id,
+            message && this.#runner.deliver ? decision.reportedBookings : undefined,
+          );
         this.#store.recordCheck(id, record);
         const objective = this.#store.readable(id);
         if (!objective || objective.lastCheck?.isRemoved) return;
