@@ -292,7 +292,8 @@ class Release(unittest.TestCase):
             except RuntimeError as error:
                 result = str(error)
         self.opened = device.open.call_count
-        return result, [c.args[0].get("package") for c in device.click.call_args_list]
+        self.clicked = [c.args[0] for c in device.click.call_args_list]
+        return result, [node.get("package") for node in self.clicked]
 
     def test_open_app_is_reopened_only_without_a_prompt(self):
         update_flow = [(APP, prompt()), (INSTALLER, confirm()), (APP, [])]
@@ -305,12 +306,14 @@ class Release(unittest.TestCase):
     def test_postponed_prompt_is_reopened_from_the_notice(self):
         notice = button(APP, "Update ready · Install")
         del notice.attrib["resource-id"]
+        quote = ET.Element("node", package=APP, text="Update ready · Install")
         update_flow = [(APP, prompt()), (INSTALLER, confirm()), (APP, [])]
         result, taps = self.run_prompted_update(
-            [(APP, [notice])] * 3 + update_flow, LAUNCH
+            [(APP, [quote, notice, notice])] * 3 + update_flow, LAUNCH
         )
         self.assertIn("relaunched", result)
         self.assertEqual(taps, [APP, APP, INSTALLER])
+        self.assertIs(self.clicked[0], notice)
 
     def test_lost_tap_is_retried(self):
         history = iter(["", LAUNCH])

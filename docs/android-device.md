@@ -46,8 +46,10 @@ On Android 16 (API 36) or newer, with the phone unlocked and idle, supply the ve
 python3 scripts/android_update.py redmi 14.5.0
 ```
 
-This uses the installed app’s signed Vesper update path. It opens Overseer if needed. If already in front, the app keeps its normal check schedule. Use `--timeout 960` to cover the 15-minute interval. On Xiaomi it looks for the expected version and Vesper message, then the Android installer’s **Overseer** and **Update** labels. Before tapping again it checks Android’s system activity log for a single installer request from Overseer’s APK provider since the first tap.
+This uses the installed app’s signed Vesper update path. It opens Overseer if needed. If already in front, the app keeps its normal check schedule. Use `--timeout 960` to cover the 15-minute interval. Export `OVERSEER_UPDATES_ORIGIN` with the same HTTPS base as the installed release. The script checks that the feed offers the expected version before opening Overseer and checks the installed version afterward. The version is an expectation. The app always follows stable, so avoid switching releases during a test.
 
-Other manufacturers use the app’s automatic update path. Export `OVERSEER_UPDATES_ORIGIN` with the same HTTPS base as the installed release. The harness checks the feed before opening Overseer and checks the installed version afterward. The version is an expectation. The app always follows stable, so avoid switching releases during a test.
+On Xiaomi it looks for the **Update Overseer?** dialog with its Vesper message, then the Android installer’s **Overseer** and **Update** labels. If the dialog was put off for later, it opens it again from **Update ready · Install**. Before tapping again it checks Android’s system activity log for a single installer request from Overseer’s APK provider since the first tap.
+
+Other manufacturers use the app’s automatic update path.
 
 The command verifies the installed package version and relaunches the app after an upgrade. It exits immediately if already current. Check enrollment, microphone access and connectivity separately. If a permission, localized dialog or unfamiliar screen blocks the flow, inspect it before proceeding. The script does not unlock the phone, change permissions or sideload an APK.

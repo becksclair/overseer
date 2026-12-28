@@ -147,10 +147,12 @@ def update(device, version, timeout):
             opened = True
         elif button is None and package == APP and not offered:
             # A prompt put off for later comes back only from the notice.
-            notice = select(nodes, APP, text=NOTICE)
-            if notice is not None and time.monotonic() - tapped_at >= RETRY_TAP_SECONDS:
+            # Several screens carry the notice, and any of them opens it.
+            wanted = {"text": NOTICE, "clickable": "true"}
+            notices = [n for n in nodes if select([n], APP, **wanted) is not None]
+            if notices and time.monotonic() - tapped_at >= RETRY_TAP_SECONDS:
                 require_idle(device)
-                device.click(notice)
+                device.click(notices[0])
                 tapped_at = time.monotonic()
             return
         if button is None or button.get("enabled") != "true":
