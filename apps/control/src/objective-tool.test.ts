@@ -275,6 +275,7 @@ test("an unauthenticated caller has neither the owner's brief nor the tool", asy
   await openCall(runtime, sessionId, phone.epoch, { sessionChannel: "phone_call" });
   expect(calls.created[0]!.persona.effectiveLiveInstructions).not.toContain(title);
   expect(runtime.savedForCall(sessionId)).toBeUndefined();
+  expect(runtime.keptForCall(sessionId)).toEqual([]);
   await runtime.handleOpenAiFunctionCall({
     voiceSessionId: sessionId,
     providerSessionId: "rtc_" + sessionId,
@@ -298,6 +299,16 @@ test("public personas have no objective tool or opening brief", async () => {
   const guest = await connect(runtime.port!, sessionId);
   onCleanup(() => guest.close());
   expect(runtime.savedForCall(sessionId)).toBeUndefined();
+  ledger.standingInstructions.change({ action: "add", text: "Use metres." }, "owner");
+  const now = Date.now();
+  ledger.reminders.create(
+    { title: "Pack the atlas", dueAt: new Date(now + 86400000).toISOString() },
+    now,
+  );
+  const known = runtime.keptForCall(sessionId).join();
+  expect(known).toContain("Use metres.");
+  expect(known).toContain("Pack the atlas");
+  expect(known).not.toContain(title);
   guest.send(task(sessionId, guest.epoch, "guest-question", "What do you have on today?"));
   await until(() => outcomes(ledger, sessionId).length > 0);
   expect(fixture.requests.at(-1)!.tools).not.toContain("objectives");

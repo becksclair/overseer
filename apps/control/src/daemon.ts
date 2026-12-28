@@ -1104,7 +1104,7 @@ async function startDaemon(
         | "activeTaskInstruction"
         | "activeWork"
         | "openWork"
-        | "savedForCall"
+        | "keptForCall"
         | "waitingTask"
         | "offerPassed"
         | "recordVoiceTurn"
@@ -1294,7 +1294,7 @@ async function startDaemon(
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
     activeWork: (voiceSessionId, callId) => voice?.activeWork(voiceSessionId, callId),
     openWork: (voiceSessionId) => voice?.openWork(voiceSessionId),
-    kept: (sessionId) => voice?.savedForCall(sessionId)?.lines ?? [],
+    kept: (sessionId) => voice?.keptForCall(sessionId) ?? [],
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),
     offerPassed: (voiceSessionId, offerId) => voice?.offerPassed(voiceSessionId, offerId),
     judgeHangup: createHangupJudge(decisions),

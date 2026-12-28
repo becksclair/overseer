@@ -24,7 +24,7 @@ import {
   type WhatsAppUpdate,
 } from "./whatsapp-awareness.ts";
 import type { MessageOnCard } from "./message-on-card.ts";
-import { savedOnCall } from "./kept-for-owner.ts";
+import { keptForOwner, savedOnCall } from "./kept-for-owner.ts";
 import { clockIn, localClock } from "./owner-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { describeWait, hiddenAfterRequest } from "./waited-message.ts";
@@ -5304,7 +5304,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   const savedForCall = (sessionId: string) =>
-    isOwnersSession(sessionId) && isOwnerThere(sessionId)
+    isOwnersSession(sessionId) &&
+    (isOwnerThere(sessionId) || sessionAuthState(sessionId) === "owner_unlocked")
       ? savedOnCall(ledger, sessionId, options.ownerClock?.timeZone, !!objectiveRunner)
       : undefined;
 
@@ -17453,6 +17454,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     activeWork,
     openWork: workFor,
     savedForCall,
+    // The correction judge already knew rules and reminders on any owner session.
+    keptForCall: (sessionId: string) =>
+      isOwnersSession(sessionId)
+        ? (savedForCall(sessionId)?.lines ?? keptForOwner(ledger, options.ownerClock?.timeZone))
+        : [],
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = workKnownToCall(sessionId);
       if (!task) return undefined;
