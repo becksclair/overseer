@@ -123,6 +123,7 @@ import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
 import { bindOtherWorkTools, type OtherWork } from "./other-work.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
+import { phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { AndroidHandoffs, type HandoffPush, type PhoneLineWakePush } from "./android-handoffs.ts";
 import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { PhoneInboxDelivery, type PhoneInboxPush } from "./phone-inbox-delivery.ts";
@@ -762,6 +763,7 @@ export type ControlServiceOptions = {
   hindsight?: Pick<HindsightIntegration, "bind" | "spoke">;
   obsidianRead?: () => ObsidianReadBinding | undefined;
   dashboardRead?: () => ObsidianReadBinding | undefined;
+  phoneReadings?: PhoneReadings;
   ownerConnections?: (current: () => boolean) => OperatorToolBinding[];
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;
@@ -4623,6 +4625,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
             openCards(sessionId).some(({ card }) => "expiresAt" in card),
           );
         return json({ nowMs, devices: [...byId.values()], losesWork });
+      }
+      if (
+        request.method === "PUT" &&
+        url.pathname === "/v1/android/devices/self/reading" &&
+        options.phoneReadings
+      ) {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        let update;
+        try {
+          update = phoneUpdate.parse(await request.json());
+        } catch {
+          return errorResponse("invalid_request", "Invalid phone reading", 400);
+        }
+        if (
+          !handoffs.active(authenticated.deviceId) ||
+          !options.phoneReadings.accept(authenticated.deviceId, update)
+        )
+          return errorResponse("forbidden", "Active owner device required", 403);
+        return new Response(null, { status: 204 });
       }
       const handoffMatch =
         /^\/v1\/android\/devices\/self\/handoffs(?:\/([a-f0-9-]{36})(\/ack)?)?$/.exec(url.pathname);

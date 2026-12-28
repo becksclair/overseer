@@ -62,6 +62,7 @@ type Options = Pick<
   | "googleCalendarRead"
   | "hindsight"
   | "portableRead"
+  | "phoneReadings"
   | "ownerConnections"
 >;
 type Run =
@@ -176,6 +177,7 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
     options.googleCalendarRead?.bind(isCurrent),
     options.fastmailRead?.bind(isCurrent),
     options.gmailLabelRead?.bind(scope, isCurrent),
+    options.phoneReadings?.bind(),
     ...(options.ownerConnections?.(isCurrent) ?? []),
     ...("scope" in run
       ? [run.callCalendar?.bind(isCurrent)]

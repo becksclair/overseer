@@ -23,6 +23,8 @@ const OWNER_SOURCES = Object.keys(READERS) as OwnerSource[];
  */
 const OTHER_READERS: Readonly<Record<string, string>> = {
   [callCalendarTool.name]: "calendar shared with the call",
+  read_phone_calendar: "calendar shared by phone",
+  read_phone_location: "phone location",
   read_errand_lists: "errand lists",
   find_files: "files",
   find_vault_notes: "notes",
@@ -196,7 +198,7 @@ export function toolFacts({
 function withinReach({ tools, workerReads, usablePlugins, listsInNotes }: TurnSources) {
   const own = [...new Set([...tools].flatMap((tool) => placeOf(tool) ?? []))].toSorted();
   const seen = new Set(own);
-  if (tools.has(callCalendarTool.name)) seen.add("calendar");
+  if (tools.has(callCalendarTool.name) || tools.has("read_phone_calendar")) seen.add("calendar");
   const files: string[] = [];
   const plugins: string[] = [];
   let hasUnknown = false;
@@ -268,7 +270,7 @@ export function sourceFacts(turn: TurnSources): string | undefined {
 
   if (!connected.calendar && unseen.includes("calendar"))
     facts.push(
-      'No Google Calendar is connected to Overseer. A phone or tablet shares its own calendar only during a private call, while "Share calendar in private OpenAI calls" is on in its app.',
+      "No Google Calendar is connected to Overseer. A paired Android phone can share its calendar through the app’s calendar setting. An iPad can share its calendar during a private call.",
     );
   // The voice knows only the days around the call, so where the rest can be read still counts.
   const elsewhere = lacking.filter((source) => connected[source]);
