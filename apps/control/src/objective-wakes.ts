@@ -4,8 +4,6 @@ import {
   joinSources,
   type Objective,
   type ObjectiveOrigin,
-  type ObjectiveUpdate,
-  type ObjectiveEnd,
   type ObjectiveResult,
   type Sources,
   type TurnRef,
@@ -31,6 +29,7 @@ import {
   type CheckRecord,
   type Going,
   type ObjectiveStore,
+  type ObjectiveDecision,
 } from "./objective-store.ts";
 import {
   OBJECTIVE_EXECUTOR,
@@ -62,6 +61,9 @@ export type PreparedObjectiveRun = {
    */
   objective: Objective;
   origin: ObjectiveOrigin | null;
+  lastReply?: string;
+  isLastLook: boolean;
+  refusal: (proposal: ObjectiveDecision, drawnOn: RunSources) => string | undefined;
   /** These read or write to the owner. There are no others. */
   tools: ObjectiveTools;
   /**
@@ -79,14 +81,6 @@ export type PreparedObjectiveRun = {
   end: Bound<"end">;
   /** The owner paused, ended or deleted it, something it rests on was removed, or the daemon stops. */
   signal: AbortSignal;
-};
-
-/** A proposal from one look. Nothing leaves the daemon until this revision is committed. */
-export type ObjectiveDecision = {
-  revision: number;
-  progress?: Pick<ObjectiveUpdate, "steps" | "evidence" | "latest" | "next">;
-  end?: Omit<ObjectiveEnd, "expectedRevision">;
-  message?: string;
 };
 
 export type ObjectiveDelivery = (input: {
@@ -121,6 +115,7 @@ type OpenRun = {
   abort: AbortController;
   /** The objective and any other that it read, in each version that it was given. */
   seen: Objective[];
+  reply?: ReturnType<ObjectiveStore["lastReply"]>;
   /** How it decided that the objective goes on, each time. */
   chosen: Going[];
   /** It ended the objective itself, and may still have to say so. */
@@ -130,12 +125,16 @@ type OpenRun = {
 type RunTimes = Pick<CheckRecord, "runId" | "dueAt" | "claimedAt">;
 
 /** What a run writes can repeat anything that it was given, so all of that stands behind it. */
-function authorOf({ claim, seen }: OpenRun, { sources, read = [] }: RunSources): ObjectiveAuthor {
+function authorOf(
+  { claim, seen, reply }: OpenRun,
+  { sources, read = [] }: RunSources,
+): ObjectiveAuthor {
   const own = objectiveIdOf(claim);
   return {
     by: "kate",
-    sources: joinSources([sources, ...seen.map(objectiveSources)]),
+    sources: joinSources([sources, reply?.sources ?? [], ...seen.map(objectiveSources)]),
     read: [
+      ...(reply ? [reply.turn] : []),
       // Each check would add one that nobody can take back.
       ...read.filter(({ sessionId, id }) => sessionId !== own || id !== claim.runId),
       ...seen.flatMap((objective) =>
@@ -420,7 +419,22 @@ export class ObjectiveWakes {
         publish = this.#commit(id, record, result.decision);
       } catch (error) {
         this.#onError?.(error);
-        this.#recordInterruption(id, claim, "The check could not be saved");
+        const failure: CheckRecord = {
+          runId,
+          dueAt,
+          claimedAt,
+          at: record.at,
+          author: { by: "overseer" },
+          outcome: "failed",
+          text: "The check could not be saved",
+        };
+        try {
+          const notify = this.#commit(id, failure, { revision: result.decision.revision });
+          if (notify) this.#attempt(notify);
+        } catch (failureError) {
+          this.#onError?.(failureError);
+          this.#record(id, failure);
+        }
         return FAILED;
       }
       if (publish) this.#attempt(publish);
@@ -445,39 +459,36 @@ export class ObjectiveWakes {
           });
           return;
         }
-        let expectedRevision = current.revision;
-        if (decision.progress) {
-          const updated = this.#store.update(
-            id,
-            { expectedRevision, ...decision.progress },
-            record.author,
-          );
-          if (!updated.ok) throw new Error(`Objective progress refused: ${updated.reason}`);
-          expectedRevision = updated.objective.revision;
-          if (decision.progress.next) record.chosen = [goingOf(updated.objective)];
-        }
-        if (decision.end) {
-          const ended = this.#store.end(id, { expectedRevision, ...decision.end }, record.author);
-          if (!ended.ok) throw new Error(`Objective result refused: ${ended.reason}`);
-          record.hasEndedIt = true;
-        }
+        const updated = this.#store.decide(id, decision, record.author, "save");
+        if (!updated.ok) throw new Error(`Objective decision refused: ${updated.reason}`);
+        if (decision.progress?.next) record.chosen = [goingOf(updated.objective)];
+        if (decision.end) record.hasEndedIt = true;
+        record.unfinished = decision.unfinished;
+        // A restart or a conflict can count as a failed look without having alerted the owner.
+        const failed = record.outcome === "failed";
+        const message = failed && current.failureReported ? undefined : decision.message;
+        record.reported =
+          failed &&
+          !!this.#runner.deliver &&
+          !current.failureReported &&
+          (!!message || !!current.failedChecks);
         const eventId = `own-post:objective:${id}:${record.runId}`;
         const next = decision.progress?.next;
         if (
           next?.kind === "waiting" &&
           next.for === "owner" &&
-          decision.message &&
+          message &&
           this.#runner.postsInChat?.()
         )
           record.questionEventId = eventId;
         this.#store.recordCheck(id, record);
         const objective = this.#store.readable(id);
         if (!objective || objective.lastCheck?.isRemoved) return;
-        if (decision.message || objective.failedChecks === 2)
+        if (message || record.reported)
           return this.#runner.deliver?.({
             objective,
             check: record,
-            message: decision.message,
+            message,
             eventId,
           });
       })
@@ -488,6 +499,7 @@ export class ObjectiveWakes {
     const { id } = objective;
     const { signal } = run.abort;
     const origin = this.#store.origin(objective);
+    run.reply = this.#store.lastReply(id);
     const tools = chooseObjectiveTools(this.#runner.offers(objective, signal, origin), objective);
     const by = (drawnOn: RunSources) => {
       signal.throwIfAborted();
@@ -510,6 +522,12 @@ export class ObjectiveWakes {
       dueAt,
       objective,
       origin,
+      lastReply: run.reply?.text,
+      isLastLook: !!objective.until && objective.until <= run.claim.claimedAt,
+      refusal: (proposal, drawnOn) => {
+        const result = this.#store.decide(id, proposal, by(drawnOn), "check");
+        return result.ok ? undefined : "message" in result ? result.message : result.reason;
+      },
       signal,
       tools: {
         tools: tools.tools,

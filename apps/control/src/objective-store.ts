@@ -45,6 +45,7 @@ import {
   MainConversation,
   tableExists,
 } from "./main-conversation.ts";
+import { recordedSources } from "./source-labels.ts";
 import { upcomingSlots } from "./reminders.ts";
 import {
   absorb,
@@ -190,6 +191,13 @@ class Refused extends Error {
 
 type Row = { body: string };
 type Next = z.output<typeof objectiveCreateSchema>["next"];
+export type ObjectiveDecision = {
+  revision: number;
+  progress?: Pick<ObjectiveUpdate, "steps" | "evidence" | "latest" | "next">;
+  end?: Omit<ObjectiveEnd, "expectedRevision">;
+  message?: string;
+  unfinished?: true;
+};
 type Changes = Omit<z.output<typeof objectiveUpdateSchema>, "expectedRevision">;
 
 function readObjective(database: Database, id: string): Objective | undefined {
@@ -244,6 +252,25 @@ export class ObjectiveStore {
     return (origin && ownerWords(this.#database, origin)) ?? null;
   }
 
+  /** What Kate most recently told the owner about this work, if a later turn may still read it. */
+  lastReply(id: string) {
+    const row = this.#database
+      .query<{ sessionId: string; source: string; text: string }, [string]>(`
+      SELECT session_id AS sessionId, coalesce(envelope_json ->> '$.taskId',event_id) AS source,
+        coalesce(envelope_json ->> '$.payload.text',envelope_json ->> '$.payload.summary') AS text
+      FROM session_events WHERE event_type IN ('AssistantTurnFinal','TaskCompleted')
+        AND envelope_json -> '$.objectiveIds' IS NOT NULL
+        AND ? IN (SELECT value FROM json_each(envelope_json,'$.objectiveIds'))
+      ORDER BY created_at DESC,sequence DESC LIMIT 1
+    `)
+      .get(id);
+    if (!row?.text) return;
+    const turn = { sessionId: row.sessionId, id: row.source };
+    const sources = recordedSources(this.#database, row.sessionId, row.source);
+    if (areNamed(sources) && isReadable(this.#database, turn))
+      return { text: row.text, sources, turn };
+  }
+
   /** The owner's turn that asks for it becomes its origin. */
   create(input: ObjectiveCreate, author: ObjectiveAuthor): ObjectiveResult {
     return this.#change(author, undefined, (now) => {
@@ -277,6 +304,39 @@ export class ObjectiveStore {
       };
       const objective = this.#apply(blank, { until, ...changes }, author, now);
       return { objective: this.#save(withoutTellingIds(objective)) };
+    });
+  }
+
+  /** Check and commit the same proposal. A refusal at submission can still be corrected this run. */
+  decide(
+    id: string,
+    proposal: ObjectiveDecision,
+    author: ObjectiveAuthor,
+    mode: "check" | "save",
+  ): ObjectiveResult {
+    return this.#change(author, id, (now) => {
+      const { revision, progress, end } = proposal;
+      const current = this.#current(author, id, revision);
+      let objective = current;
+      if (progress) {
+        const { expectedRevision: _, ...changes } = objectiveUpdateSchema.parse({
+          ...progress,
+          expectedRevision: revision,
+        });
+        objective = this.#apply(current, changes, author, now);
+      }
+      if (end) {
+        const { state, result } = objectiveEndSchema.parse({ ...end, expectedRevision: revision });
+        objective = {
+          ...ended(objective, state, author, now),
+          result: learned(result, stamper(author, now, objective.evidence)),
+        };
+      }
+      if (objective === current) return { objective };
+      objective = withoutTellingIds(objective, current);
+      return {
+        objective: mode === "save" ? this.#save(objective) : objectiveSchema.parse(objective),
+      };
     });
   }
 
@@ -407,7 +467,7 @@ export class ObjectiveStore {
         { text, evidence: evidence?.filter((cited) => known.has(cited)) },
         stamper(author, check.at, current.evidence),
       );
-      const { failedChecks = 0, ...rest } = current;
+      const { failedChecks = 0, failureReported, ...rest } = current;
       const checked: Objective = {
         ...rest,
         ...(check.questionEventId &&
@@ -416,10 +476,19 @@ export class ObjectiveStore {
           }),
         lastCheck: { ...saw, ...(!text && isRemoved && { isRemoved: true }), runId, outcome },
         ...(outcome === "failed" && { failedChecks: failedChecks + 1 }),
+        ...(outcome === "failed" &&
+          (check.reported || failureReported) && { failureReported: true }),
         updatedAt: now,
         updatedBy: "overseer",
       };
-      if (isLastCheck(checked, check)) return this.#save(afterLastCheck(checked, now));
+      if (check.unfinished && isDue(checked, check.dueAt)) {
+        // This is still the same look, even on the end date. Preserve any question and cadence.
+        const nextWakeAt = new Date(
+          Math.max(Date.parse(now), Date.parse(check.dueAt) + 1),
+        ).toISOString();
+        return this.#save(this.#wakes({ ...checked, nextWakeAt }, now));
+      }
+      if (isLastCheck(current, check)) return this.#save(afterLastCheck(checked, now));
       if (!isDue(checked, check.dueAt)) return this.#save(checked);
       // The clock can have been set back since the claim. That does not bring back what was due.
       const from = now > check.claimedAt ? now : check.claimedAt;
@@ -614,6 +683,8 @@ export type CheckRecord = {
   evidence?: string[];
   author: ObjectiveAuthor;
   questionEventId?: string;
+  reported?: boolean;
+  unfinished?: true;
   /** It was cut off rather than tried, so the first time it is made up for at once. */
   isInterrupted?: boolean;
   /** How this run decided that it goes on, each time, as others than the owner read it. */

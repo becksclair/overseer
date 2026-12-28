@@ -174,6 +174,7 @@ export const objectiveSchema = z
     lastCheck: objectiveCheckSchema.optional(),
     /** How many looks failed since the last one that worked. */
     failedChecks: z.number().int().positive().optional(),
+    failureReported: z.literal(true).optional(),
     result: learnedSchema.optional(),
     /** The objective that has its work now. It stands for a result. */
     mergedInto: id.optional(),

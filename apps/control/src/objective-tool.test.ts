@@ -1,7 +1,9 @@
+import { PART_NOT_SHOWN } from "./objective-changes.ts";
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import {
   daemonParts,
+  SETTINGS,
   connect,
   useBrainDaemon,
   onCleanup,
@@ -114,4 +116,118 @@ test("no objectives by default", async () => {
   expect((await ask("Any news?"))[0]!.tools).not.toContain("objectives");
   await openCall(runtime, sessionId, chat.epoch);
   expect(calls.created[0]!.persona.effectiveLiveInstructions).not.toContain("lasting work");
+});
+
+test("what was kept out stays out of the brief and of a closer look both ways", async () => {
+  const { ledger, ask, sessionId, calls, chat, runtime } = await owner();
+  await ask("Keep looking for a car.", startRequest);
+  const { id } = ledger.objectives.list()[0]!;
+  const hidden = "Fern Road quote €173";
+  const current = ledger.objectives.read(id)!;
+  expect(
+    ledger.objectives.update(
+      id,
+      {
+        expectedRevision: current.revision,
+        latest: { text: hidden },
+        evidence: [{ text: hidden, sources: "kept-out" }],
+      },
+      { by: "kate", sources: "kept-out" },
+    ).ok,
+  ).toBe(true);
+  const detail = await ask("How is it going?", { action: "open", id });
+  const check = (text: string) => {
+    expect(text).toContain(PART_NOT_SHOWN);
+    expect(text).not.toContain(hidden);
+  };
+  check(JSON.stringify(detail[0]!.userBlocks));
+  check(detail.at(-1)!.toolOutputs.at(-1)!);
+  await openCall(runtime, sessionId, chat.epoch);
+  check(calls.created[0]!.persona.effectiveLiveInstructions);
+  const heard = await ask("What did you see about the car?", { action: "open", id }, true);
+  check(heard.at(-1)!.toolOutputs.at(-1)!);
+});
+
+test("a request on the call starts one, chat can pause, resume, merge and stop it", async () => {
+  const { ledger, ask, sessionId, chat, runtime } = await owner();
+  await openCall(runtime, sessionId, chat.epoch);
+  await ask("Find that automatic under €200, keep checking.", startRequest, true);
+  const { id } = ledger.objectives.list()[0]!;
+  const car = () => ledger.objectives.read(id)!;
+  expect(ledger.objectives.origin(car())?.isSpoken).toBe(true);
+  await ask("Give it a rest for now", { action: "pause", id, expectedRevision: car().revision });
+  expect(car().isPaused).toBe(true);
+  await ask("Keep going with a smaller car.", {
+    action: "update",
+    id,
+    expectedRevision: car().revision,
+    goal: "Small automatic",
+    next: startRequest.next,
+  });
+  expect(car().isPaused).toBeUndefined();
+  expect(car().goal).toBe("Small automatic");
+  await ask("Look for another rental for July", {
+    ...startRequest,
+    title: "July",
+    goal: "July rental",
+  });
+  const july = ledger.objectives.list().find((row) => row.id !== id)!;
+  await ask("Actually, that's the same trip.", {
+    action: "merge",
+    from: { id: july.id, expectedRevision: ledger.objectives.read(july.id)!.revision },
+    into: { id, expectedRevision: car().revision },
+  });
+  expect(ledger.objectives.read(july.id)?.mergedInto).toBe(id);
+  await ask("We're taking the train instead.", {
+    action: "end",
+    id,
+    expectedRevision: car().revision,
+    state: "stopped",
+    result: { text: "Taking the train." },
+  });
+  expect(ledger.objectives.list({ isOpen: true })).toEqual([]);
+});
+
+test("the phone line has neither the owner's brief nor the tool", async () => {
+  const { ask, runtime, calls, fixture, ledger } = await owner();
+  await ask("Keep looking for the rental.", startRequest);
+  const sessionId = "phone";
+  const phone = await connect(runtime.port!, sessionId, {
+    type: "start",
+    owner: "desktop",
+    sessionChannel: "phone_call",
+    callerNumber: "+34600111222",
+    callDirection: "inbound",
+  });
+  onCleanup(() => phone.close());
+  await openCall(runtime, sessionId, phone.epoch, { sessionChannel: "phone_call" });
+  expect(calls.created[0]!.persona.effectiveLiveInstructions).not.toContain(title);
+  await runtime.handleOpenAiFunctionCall({
+    voiceSessionId: sessionId,
+    providerSessionId: "rtc_" + sessionId,
+    providerCallId: "question",
+    name: "delegate_to_operator",
+    instruction: "What did the owner ask you to look into?",
+  });
+  await until(() => outcomes(ledger, sessionId).length > 0);
+  expect(fixture.requests.at(-1)!.tools).not.toContain("objectives");
+  expect(JSON.stringify(fixture.requests.at(-1)!.userBlocks)).not.toContain(title);
+});
+
+test("public personas have no objective tool or opening brief", async () => {
+  const { ask, runtime, calls, ledger, fixture } = await owner();
+  await ask("Keep looking for a rental.", startRequest);
+  const sessionId = "guest";
+  ledger.startSessionConnection(sessionId, "openai", "desktop", {
+    ...SETTINGS,
+    persona_id: "kate-public",
+  });
+  const guest = await connect(runtime.port!, sessionId);
+  onCleanup(() => guest.close());
+  guest.send(task(sessionId, guest.epoch, "guest-question", "What do you have on today?"));
+  await until(() => outcomes(ledger, sessionId).length > 0);
+  expect(fixture.requests.at(-1)!.tools).not.toContain("objectives");
+  expect(JSON.stringify(fixture.requests.at(-1)!.userBlocks)).not.toContain(title);
+  await openCall(runtime, sessionId, guest.epoch);
+  expect(calls.created.at(-1)!.persona.effectiveLiveInstructions).not.toContain(title);
 });

@@ -6876,9 +6876,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         postsInChat: () => ledger.ownWriting().enabled,
         deliver({ objective, check, message, eventId }) {
           const { id, title, origin } = objective;
-          const sessionId = origin?.sessionId;
-          if (!sessionId || !ledger.conversation.has(sessionId) || !isOwnerThere(sessionId))
-            throw new Error("No private conversation for this objective");
+          const sessionId =
+            origin &&
+            ledger.conversation.isWithheld(origin.sessionId) === false &&
+            isOwnerThere(origin.sessionId)
+              ? origin.sessionId
+              : ledger.database
+                  .query<{ id: string }, []>(`
+              SELECT session_id AS id FROM conversation_legs
+              WHERE kind = 'session' AND withheld = 0 ORDER BY joined_at DESC
+            `)
+                  .all()
+                  .find((leg) => isOwnerThere(leg.id))?.id;
+          if (!sessionId) throw new Error("No private conversation for this objective");
           const status =
             check.outcome === "failed"
               ? "failed"
