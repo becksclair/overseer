@@ -7772,14 +7772,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const scopeKey = daemonToolScopeKey(expected);
       const { progress } = bindOptions ?? {};
       const sameOwner = () => sameDispatchOwner(expected);
+      const jobRuns = () => bindOptions?.afterCall?.jobRuns() === true;
+      const lineJobAfterHangUp = () =>
+        !lookup &&
+        !ephemeralReplay &&
+        bindOptions?.fromOwnerLine === true &&
+        !options.isPhoneCallSession?.(sessionId) &&
+        jobRuns();
+      const ownerRun = () => isCurrentRun() && sameOwner();
       // The owner may hang up between handing the job over and this.
-      if (!(isCurrentRun() && sameOwner()) && !bindOptions?.afterCall?.jobRuns()) return;
+      if (!ownerRun() && !jobRuns()) return;
       const requestLives = () => {
         if (!isCurrentRun()) return false;
         if (ephemeralReplay) return sameOwner();
         return daemonToolScopes(sessionId).some((scope) => daemonToolScopeKey(scope) === scopeKey);
       };
-      const isCurrent = () => requestLives() && heldByAsker(expected);
+      const isCurrent = () => (requestLives() && heldByAsker(expected)) || lineJobAfterHangUp();
       const effectivePhoneTrust: ExternalPhoneBindOptions | undefined =
         phoneTrust ??
         (options.isPhoneCallSession?.(sessionId) === true
@@ -7952,10 +7960,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
       const ownerTrusted = () => !readPhoneContext || !isSandboxedPhoneContext(readPhoneContext());
       const isOwnerCurrent = () => isCurrent() && ownerTrusted();
-      // Only what is checked with this outlives the call. Cards do, because any device of the owner
-      // can answer them. Screens, devices, phone errands and call controls stay bound to the live
-      // connection.
-      const jobRuns = () => bindOptions?.afterCall?.jobRuns() === true;
       const jobContinues = () => isOwnerCurrent() || jobRuns();
       const stillBound = () => isCurrent() || jobRuns();
       /** Also after another desktop app took over: what waits on a card, and what comes of it. */
@@ -7976,12 +7980,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (RECEIPTS.has(tool)) hasReceipt = true;
         else turnTainted = true;
       };
-      // The line starts with a public persona. Only the live gate can switch to the owner.
       const unlocked =
-        initialPhoneContext?.authState === "owner_unlocked" && !lookup && !ephemeralReplay;
+        (initialPhoneContext?.authState === "owner_unlocked" && !lookup && !ephemeralReplay) ||
+        lineJobAfterHangUp();
       const stillUnlocked = () =>
-        unlocked && isOwnerCurrent() && readPhoneContext?.().authState === "owner_unlocked";
+        unlocked &&
+        (lineJobAfterHangUp() ||
+          (isOwnerCurrent() && readPhoneContext?.().authState === "owner_unlocked"));
       const ownerApp =
+        !unlocked &&
         !lookup &&
         !ephemeralReplay &&
         !options.isPhoneCallSession?.(sessionId) &&
@@ -8287,7 +8294,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         dispatchId,
         unlocked ? "user" : trigger,
         expected,
-        ephemeralReplay ? () => (isCurrent() ? expected : undefined) : undefined,
+        ephemeralReplay || unlocked ? () => (isCurrent() ? expected : undefined) : undefined,
         initialTrustTier,
       );
       const binding = ephemeralReplay
@@ -8924,7 +8931,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (ownCall || unlocked) && !binding.tools.some((tool) => tool.name === "list_reminders")
           ? daemonTools.bindReminderRead()
           : undefined;
-      const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
+      const maySearch = () => ownerRun() || jobContinues();
+      const hasFullTools = () => ownerRun() || lineJobAfterHangUp();
       const outlivesCall = (name: string) =>
         jobContinues() &&
         (name === saveTool?.name ||
@@ -8946,7 +8954,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const outcomes = new WeakMap<object, Promise<OwnCallOutcome>>();
       const registry: OperatorToolBinding = {
         getSkillOverride: () => {
-          if (!isCurrentRun() || !sameOwner()) return undefined;
+          if (!hasFullTools()) return undefined;
           for (const group of ownerTools) {
             if (
               group &&
@@ -8990,7 +8998,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ],
         async invoke(name, args, call) {
           const words = requestWords();
-          const runs = () => (isCurrentRun() && sameOwner()) || outlivesCall(name);
+          const runs = () => hasFullTools() || outlivesCall(name);
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
           const refusal = refusedAddress(name, args);

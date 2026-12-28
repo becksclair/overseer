@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import {
   connect,
   enrollPhone,
@@ -36,10 +37,12 @@ const line = {
 };
 async function setup({
   unlock = true,
+  hangBeforeWork = false,
   gateway,
   extra,
 }: {
   unlock?: boolean;
+  hangBeforeWork?: boolean;
   gateway?: OpenAiLiveGateway;
   extra?: Parameters<typeof startTypedWork>[0];
 } = {}) {
@@ -93,19 +96,38 @@ async function setup({
     await say(passphrase);
     expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
   }
+  const hang = async () =>
+    expect(
+      (await openAiCall(runtime, "DELETE", { sessionId, connectionEpoch: phone.epoch })).ok,
+    ).toBe(true);
   const ask = async (instruction: string, steps: Step[], follow = work.follow) => {
     follow(steps);
+    const said = [await say(instruction)];
+    if (hangBeforeWork) await hang();
     await runtime.handleOpenAiFunctionCall({
       voiceSessionId: sessionId,
       providerSessionId,
       providerCallId: crypto.randomUUID(),
       name: "delegate_to_operator",
       instruction,
-      said: [await say(instruction)],
+      said,
+      ...(hangBeforeWork && { afterHangUp: true }),
     });
   };
   const finished = () => outcomes(ledger, sessionId).length;
-  return { work, ledger, say, ask, finished, socket, screen, phone, calls, providerSessionId };
+  return {
+    work,
+    ledger,
+    say,
+    ask,
+    hang,
+    finished,
+    socket,
+    screen,
+    phone,
+    calls,
+    providerSessionId,
+  };
 }
 
 function resultOf(work: Awaited<ReturnType<typeof startTypedWork>>, tool: string) {
@@ -212,12 +234,13 @@ for (const decision of ["approve", "deny"] as const)
   );
 
 test("the app can answer after the line has hung up", async () => {
-  const { work, screen, ask, finished, phone } = await setup();
-  await ask("Send the directions.", [write("Take the ferry")]);
+  const { work, screen, ask, hang, finished, phone } = await setup();
+  await ask("Send the directions and check the plan.", [
+    write("Take the ferry"),
+    ["session_plan_read", {}],
+  ]);
   const card = await screen.sees();
-  expect(
-    (await openAiCall(work.runtime, "DELETE", { sessionId, connectionEpoch: phone.epoch })).ok,
-  ).toBe(true);
+  await hang();
   phone.close();
   await until(() => !work.runtime.appConnected(sessionId));
   const reply = screen.approval(card);
@@ -225,6 +248,7 @@ test("the app can answer after the line has hung up", async () => {
   expect(await screen.reply(reply)).toMatchObject({ type: "command" });
   await until(() => finished() === 1);
   expect(work.notes).toEqual(["send_message Take the ferry"]);
+  expect(resultOf(work, "session_plan_read")).toContain("session-plan");
 });
 
 test("an owner who opens their app later gets the pending card", async () => {
@@ -301,37 +325,36 @@ test("no request notice for a failed attempt or just the passphrase", async () =
   expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toEqual([]);
 });
 
-async function incoming() {
+async function incoming(extra?: Parameters<typeof startTypedWork>[0]) {
   let receive!: (data: string) => void;
+  let created = 0;
   let runtime!: Awaited<ReturnType<typeof startTypedWork>>["runtime"];
-  const judged: string[] = [];
-  const diagnostics: unknown[] = [];
   const errors: unknown[] = [];
   const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     timing: { userTurnGapMs: 1, missedDelegationMs: 1 },
     fetch: async () =>
-      Response.json({ session: { id: "rtc_" + sessionId }, transport: { sdp: "v=0\r\nanswer" } }),
+      Response.json({
+        session: { id: created++ ? "rtc_studio" : "rtc_" + sessionId },
+        transport: { sdp: "v=0\r\nanswer" },
+      }),
     socketFactory: async () => ({
       on(event, callback) {
         if (event === "open") queueMicrotask(callback);
-        if (event === "message") receive = callback;
+        if (event === "message" && created === 1) receive = callback;
       },
       send() {},
       close() {},
     }),
-    classify: async ({ dialogue }) => {
-      judged.push(dialogue.at(-1)!.text);
-      return "delegate";
-    },
+    activeTask: (id) => runtime.activeTaskInstruction(id),
+    classify: async ({ activeTask }) => (activeTask === undefined ? "delegate" : "steer"),
     isPhoneAuthLocked: (id) => runtime?.sessionAuthState(id) === "owner_locked",
     isExternalPhoneSession: (id) => runtime?.sessionTrustTier(id) === "external_phone",
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
     onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
-    onDiagnostic: (event) => diagnostics.push(event),
     onError: (error) => errors.push(error),
   });
-  const result = await setup({ unlock: false, gateway });
+  const result = await setup({ unlock: false, gateway, extra });
   runtime = result.work.runtime;
   const hear = (delta: string, start_ms = 1000) =>
     receive(
@@ -343,17 +366,19 @@ async function incoming() {
         end_ms: start_ms + 500,
       }),
     );
-  const hang = async () =>
-    expect(
-      (await openAiCall(runtime, "DELETE", { sessionId, connectionEpoch: result.phone.epoch })).ok,
-    ).toBe(true);
-  return { ...result, hear, hang, judged, diagnostics, errors };
+  return { ...result, hear, errors };
 }
 
-for (const kind of ["coding", "draft"] as const)
-  test(`the owner's app can approve ${kind} work from a call`, async () => {
+for (const [kind, hangBeforeWork] of [
+  ["coding", false],
+  ["draft", false],
+  ["coding", true],
+  ["draft", true],
+] as const)
+  test(`the owner's app can approve ${kind} work from a call (ended: ${hangBeforeWork})`, async () => {
     const jobs: string[] = [];
     const { ask, phone, screen, finished } = await setup({
+      hangBeforeWork,
       extra: (ledger) => ({
         codingWorkers: codingLane(ledger, jobs),
         draftTransport: {
@@ -466,6 +491,39 @@ test("nearby places and weather use the owner's paired phone, and a place can go
   expect(phone.messages.filter((m) => m.type === "phone.action")).toEqual([]);
 });
 
+test("after hang-up a verified request can still use places, weather and the session plan", async () => {
+  const center = { latitude: 45, longitude: 10 };
+  const calls: unknown[] = [];
+  const { work, say, hear, hang, finished, errors } = await incoming({
+    resolveArea: async () => center,
+    findPlaces: async (_query, point) => {
+      calls.push(point);
+      return [];
+    },
+    fetchLocalWeather: async (point) => {
+      calls.push(point);
+      return {
+        brief: "Fair",
+        observedAt: Date.now(),
+        readings: { temperatureC: 27, apparentTemperatureC: 26, wmoCode: 1 },
+      };
+    },
+  });
+  work.follow([
+    ["find_nearby_place", { query: "Pharmacy", center }],
+    ["get_call_weather", { area: "Winding Quay" }],
+    ["session_plan_read", {}],
+  ]);
+  await say(passphrase);
+  hear("Check the pharmacy and weather.", 2000);
+  await hang();
+  await until(() => finished() === 1 || errors.length > 0);
+  expect(errors).toEqual([]);
+  expect(calls).toEqual([center, center]);
+  expect(resultOf(work, "session_plan_read")).toContain("session-plan");
+  expect(work.requests[0]!.tools).toContain("search_pointers");
+});
+
 test("without a paired location the owner can still name a center", async () => {
   const center = { latitude: 45, longitude: 10 };
   const calls: unknown[] = [];
@@ -486,17 +544,19 @@ test("without a paired location the owner can still name a center", async () => 
   expect(calls).toEqual([center]);
 });
 
-async function whileDesktopCallWorks() {
-  const active = await setup({
-    extra: {
-      objectiveRunner: {
-        offers: () => [],
-        run: async () => {
-          throw new Error("Nothing is due");
+async function whileDesktopCallWorks(call?: Awaited<ReturnType<typeof incoming>>) {
+  const active =
+    call ??
+    (await setup({
+      extra: {
+        objectiveRunner: {
+          offers: () => [],
+          run: async () => {
+            throw new Error("Nothing is due");
+          },
         },
       },
-    },
-  });
+    }));
   const { work } = active;
   const desktop = "studio";
   const { socket } = await work.owner(desktop);
@@ -515,6 +575,99 @@ async function whileDesktopCallWorks() {
   const job = { id: work.runtime.foregroundTasks(desktop)[0]!.taskId };
   return { ...active, release, desktop, job };
 }
+
+for (const ended of [true, false])
+  test(`a correction steers phone work beside a desktop call (ended: ${ended})`, async () => {
+    const call = await incoming();
+    await call.say(passphrase);
+    const { work, ledger, ask, release, finished } = await whileDesktopCallWorks(call);
+    const original = "Book a ferry table for two.";
+    await ask(original, [working("ferry table")], work.followInChat);
+    await until(() => work.workers.length === 2);
+    expect(work.runtime.activeTaskInstruction(sessionId)).toBe(original);
+    const phoneJob = work.runtime.foregroundTasks(sessionId)[0]!.taskId;
+    const correction = "Make it four, not two.";
+    call.hear(correction, 3000);
+    if (ended) await call.hang();
+    await until(() => ledger.delegationSteers().length > 0 || call.errors.length > 0);
+    expect(ledger.delegationSteers()).toMatchObject([
+      { sessionId, taskId: phoneJob, instruction: correction },
+    ]);
+    release();
+    await until(() => finished() === 1);
+    expect(
+      work.requests.some(
+        ({ tools, text }) => tools.includes("add_to_other_work") && text.includes(correction),
+      ),
+    ).toBe(true);
+    expect(call.errors).toEqual([]);
+  });
+
+test("watch news is spoken only while the owner has the line unlocked", async () => {
+  using clock = stoppedClock();
+  const { work, ledger, say, calls, hang } = await clock.through(
+    setup({
+      unlock: false,
+      extra: {
+        t3Inspector: {
+          listThreads: async () => ({ threads: [] }),
+          readThreadActivity: async (threadId) => ({
+            thread: { threadId, title: threadId, status: "running" },
+            items: [],
+          }),
+          listPendingQuestions: async () => ({ requestIds: [] }),
+          readPendingQuestion: async () => ({}),
+        },
+      },
+    }),
+  );
+  const inbox = () =>
+    ledger.phoneErrands
+      .listInboxItems({ kind: "job_result" })
+      .map(({ title }) => title)
+      .toSorted();
+  const nudges: Parameters<OpenAiLiveGateway["enqueueIdleNudge"]>[0][] = [];
+  Object.assign(calls, {
+    enqueueIdleNudge: (item: (typeof nudges)[number]) => {
+      nudges.push(item);
+      return true;
+    },
+  });
+  const news = (title: string) =>
+    work.runtime.watchRules.ingest({
+      eventId: crypto.randomUUID(),
+      source: "t3",
+      subjectId: title,
+      kind: "completed",
+      title,
+      summary: "Finished",
+      thread: { threadId: title, runId: "run" },
+      preferredDelivery: "nudge",
+    });
+  await news("Locked");
+  await clock.pass(5_000);
+  expect(nudges).toHaveLength(0);
+  expect(inbox()).toEqual(["Locked"]);
+
+  await clock.through(say(passphrase));
+  await news("Harbour map");
+  await news("Tide table");
+  await clock.pass(5_000);
+  expect(inbox()).toEqual(["Locked"]);
+  expect(nudges.map((n) => n.voiceSessionId)).toEqual([sessionId, sessionId]);
+  const [spoken, waiting] = nudges.map((n) => n.content);
+  if (typeof spoken !== "function" || typeof waiting !== "function")
+    throw new Error("Missing check at delivery");
+  expect(spoken()).toContain("Harbour map");
+  nudges[0]!.onSent?.();
+  expect(waiting()).toContain("Tide table");
+  work.runtime.unregisterPhoneTrustGate(sessionId);
+  expect(waiting()).toBeFalsy();
+  await clock.through(hang());
+  await clock.pass(10_000);
+  expect(inbox()).toEqual(["Locked", "Tide table"]);
+});
+
 for (const tool of ["add_to_other_work", "stop_other_work"] as const)
   test(`a verified caller can use ${tool} during work on a desktop call`, async () => {
     const { work, ledger, desktop, ask, finished, release, job } = await whileDesktopCallWorks();
