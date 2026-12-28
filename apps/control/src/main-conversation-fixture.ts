@@ -108,6 +108,18 @@ export const excludeTask = (ledger: Ledger, sessionId: string, taskId: string) =
     ingestionPolicy: "exclude",
   } as Event);
 
+/** What a ledger of schemas 86 to 95 has in the place of the turns behind each objective. */
+export const undoObjectiveTurns = (ledger: Ledger) =>
+  ledger.database.exec(`
+    CREATE TABLE objective_sources (
+      session_id TEXT NOT NULL,
+      objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      PRIMARY KEY (session_id, objective_id)
+    ) STRICT, WITHOUT ROWID;
+    INSERT INTO objective_sources SELECT DISTINCT session_id, objective_id FROM objective_turns;
+    DROP TABLE objective_turns;
+  `);
+
 const command = (ledger: Ledger, sessionId: string) => ({
   protocolVersion: 1,
   sessionId,

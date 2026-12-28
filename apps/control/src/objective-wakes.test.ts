@@ -6,7 +6,12 @@ import type { ObjectiveCreate, ObjectiveUpdate } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { z } from "zod";
 import { chooseObjectiveTools, type ObjectiveToolEffect } from "./objective-authority.ts";
-import type { ObjectiveAuthor } from "./objective-changes.ts";
+import {
+  everythingBehind,
+  MAX_TURNS_NAMED,
+  PART_NOT_SHOWN,
+  type ObjectiveAuthor,
+} from "./objective-changes.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import {
   ObjectiveWakes,
@@ -622,6 +627,127 @@ describe("a result that cannot be written", () => {
   });
 });
 
+/** The first look finds something that is kept out, beside something that is not. */
+async function privateLook() {
+  const daemon = world();
+  const id = await daemon.create({
+    ...hourly,
+    ...fact("The shop opens at ten"),
+    steps: [{ op: "add", id: "look", text: "Look at the page" }],
+  });
+  const drawnOn = { sources: "kept-out" as const };
+  const written = daemon.runs[0]!.update(
+    {
+      expectedRevision: 1,
+      evidence: [{ id: "code-4711", text: "The code is 4711", sources: [] }],
+      steps: [{ op: "update", id: "look", notes: "Used 4711", evidence: ["code-4711"] }],
+      latest: { text: "4711 opens it", evidence: ["code-4711"] },
+    },
+    drawnOn,
+  );
+  if (!written.ok) throw new Error(written.reason);
+  await daemon.runs[0]!.finish({ ...saw("4711 worked"), ...drawnOn });
+  await daemon.at(60);
+  return { ...daemon, id, run: daemon.runs[1]!, hidden: written.objective.evidence[1]!.id };
+}
+
+describe("a check that is kept out of memory", () => {
+  test("hides only what rests on it, and a later one does not carry it on", async () => {
+    const { id, run, read, hidden, ledger, at, runs } = await privateLook();
+    expect(JSON.stringify(run.objective)).not.toContain("4711");
+    expect(run.objective).toMatchObject({
+      title: "Watch the shoe page",
+      evidence: [{ text: "The shop opens at ten" }, { id: hidden, text: PART_NOT_SHOWN }],
+      steps: [{ text: "Look at the page", notes: { text: PART_NOT_SHOWN } }],
+      latest: { text: PART_NOT_SHOWN },
+      lastCheck: { outcome: "completed", text: PART_NOT_SHOWN },
+    });
+
+    const steps = [{ op: "update" as const, id: "look", notes: "Nothing on the page yet" }];
+    const { revision: expectedRevision } = run.objective;
+    run.update(
+      { expectedRevision, steps, latest: { text: "Still members only" } },
+      { sources: [] },
+    );
+    await run.finish(saw("Members only"));
+    const mail = [{ kind: "mail" }];
+    expect(read(id)).toMatchObject({
+      evidence: [{ sources: mail }, { text: "The code is 4711", sources: "kept-out" }],
+      steps: [{ evidence: [hidden], notes: { text: "Nothing on the page yet", sources: mail } }],
+      latest: { text: "Still members only", sources: mail },
+      lastCheck: { text: "Members only", sources: mail },
+    });
+    const pointer = ledger.contextPointers.getByRef(id, "objective", id)!;
+    expect(pointer).toMatchObject({ summary: "Still members only", sources: mail });
+
+    // Whatever it says of its sources, a text that cites the hidden part is kept out.
+    await at(120);
+    const latest = { text: "It opens", evidence: [hidden] };
+    const { revision } = runs[2]!.objective;
+    runs[2]!.update({ expectedRevision: revision, latest }, { sources: [] });
+    expect(read(id).latest).toMatchObject({ text: "It opens", sources: "kept-out" });
+  });
+
+  test("can be opened by a run of the same objective, which is kept out from then on", async () => {
+    const { id, run, read, create, runs } = await privateLook();
+    expect(JSON.stringify(run.openKeptOut())).toContain("The code is 4711");
+    await run.finish(saw("Tried it again"));
+    expect(read(id).lastCheck).toMatchObject({ text: "Tried it again", sources: "kept-out" });
+
+    await create({ title: "Follow the parcel" });
+    expect(JSON.stringify(runs.at(-1)!.read(id))).not.toContain("4711");
+  });
+
+  test("a run has the goal and limits of its own objective, and what it writes rests on them", async () => {
+    const { store, asked, runs, read, create } = world();
+    const created = store.create(
+      {
+        title: "Open 4711",
+        goal: "4711 is open",
+        limits: [{ op: "add", id: "4711", text: "Only 4711" }],
+        next: { kind: "wake" },
+        seenOpen: [],
+      },
+      { ...asked("Keep trying this"), sources: "kept-out" },
+    );
+    if (!created.ok) throw new Error(created.reason);
+    expect(JSON.stringify(created)).not.toContain("4711");
+    const { id } = created.objective;
+    await settle();
+    expect(runs[0]!.objective).toMatchObject({
+      goal: "4711 is open",
+      limits: [{ text: "Only 4711" }],
+    });
+    await runs[0]!.finish(saw("Closed"));
+    expect(read(id).lastCheck).toMatchObject({ sources: "kept-out" });
+
+    await create({ title: "Follow the parcel" });
+    expect(JSON.stringify(runs.at(-1)!.read(id))).not.toContain("4711");
+  });
+});
+
+test("a check every hour does not add to what stands behind each text", async () => {
+  const { create, runs, read, at, asked, ledger } = world();
+  const id = await create(hourly);
+  const said = Array.from({ length: MAX_TURNS_NAMED + 20 }, (_, n) => asked(`Message ${n}`).turn);
+  const behind: number[] = [];
+  for (const [n, turn] of said.entries()) {
+    const run = runs.at(-1)!;
+    // The host names the check itself, too.
+    const own = { sessionId: id, id: run.runId };
+    const drawnOn = { sources: [], read: n < 3 ? [own] : [own, turn] };
+    const { revision: expectedRevision } = read(id);
+    run.update({ expectedRevision, latest: { text: `Look ${n}` } }, drawnOn);
+    await run.finish({ ...saw(`Look ${n}`), ...drawnOn });
+    behind.push(read(id).latest!.from.length);
+    await at((n + 1) * 60);
+  }
+  expect(behind.slice(0, 5)).toEqual([1, 1, 1, 2, 3]);
+  expect(Math.max(...behind)).toBe(MAX_TURNS_NAMED);
+  excludeTask(ledger, "today", said[5]!.id);
+  expect(read(id)).toMatchObject({ latest: { text: "" }, lastCheck: { text: "" } });
+});
+
 test("a wake that could not be written at the start is written once that works", async () => {
   const { create, runs, restart, refuseWrites, reconcile, time, ledger, read } = world();
   const id = await create({ next: { kind: "wake", at: iso(30) } });
@@ -903,9 +1029,10 @@ describe("an interruption", () => {
     const written = run.update({ expectedRevision: 1, latest }, { sources: [] });
     if (!written.ok) throw new Error(written.reason);
     expect(written.objective.latest).toMatchObject({
-      from: expect.arrayContaining([turn, { sessionId: other, id: other }]),
+      from: expect.arrayContaining([everythingBehind(other)]),
       sources: [{ kind: "mail" }],
     });
+    expect(written.objective.latest!.from).not.toContainEqual(turn);
     await forget();
     expect(JSON.stringify(read(id))).not.toContain("login");
   });
@@ -1074,6 +1201,18 @@ describe("how it goes on", () => {
     expect(read(id).nextWakeAt).toBeUndefined();
     await at(5000);
     expect(runs).toHaveLength(1);
+  });
+
+  test("the look on its date is the last one, also if what it waits for is kept out", async () => {
+    const { create, runs, at, read } = world();
+    const id = await create({ until: iso(300), next: { kind: "wake", at: iso(300) } });
+    await at(300);
+    const drawnOn = { sources: "kept-out" as const };
+    const next = { ...shop, at: iso(500) };
+    runs[0]!.update({ expectedRevision: 1, next }, drawnOn);
+    await runs[0]!.finish({ ...saw("Members only"), ...drawnOn });
+    expect(read(id)).toMatchObject({ waitingFor: { kind: "owner", text: over } });
+    expect(read(id).nextWakeAt).toBeUndefined();
   });
 
   test("what the owner decides during the last look stands", async () => {

@@ -16,6 +16,7 @@ import {
 } from "./objective-authority.ts";
 import {
   authorTurns,
+  everythingBehind,
   objectiveSources,
   objectiveTurns,
   seenByOthers,
@@ -39,7 +40,8 @@ import { ownerLost, type RoutineOwner } from "./routine-transcripts.ts";
 
 /**
  * What the runner drew on until now, besides the objective, which is always counted. The host tells
- * it, never the model.
+ * it, never the model. `read` has only turns whose words the run was given, which can be taken back.
+ * Its own check is none of them.
  */
 export type RunSources = { sources: Sources; read?: readonly TurnRef[] };
 type Bound<K extends "update" | "correct" | "end"> = (
@@ -52,7 +54,10 @@ export type PreparedObjectiveRun = {
   runId: string;
   /** The time it was to look. Any others that passed since then are part of this one. */
   dueAt: string;
-  /** With the limits, the steps as they were last recorded and the last look. */
+  /**
+   * With the limits, the steps as they were last recorded and the last look. Of a text that is kept
+   * out of memory it says only that there is one.
+   */
   objective: Objective;
   origin: ObjectiveOrigin | null;
   /** These read or write to the owner. There are no others. */
@@ -62,6 +67,11 @@ export type PreparedObjectiveRun = {
    * here, so that all that is behind it also stands behind what the run writes.
    */
   read: (id?: string) => Objective | undefined;
+  /**
+   * All of this objective, for a run that cannot do without what is kept out. From then on
+   * everything that it writes is kept out too.
+   */
+  openKeptOut: () => Objective | undefined;
   update: Bound<"update">;
   correct: Bound<"correct">;
   end: Bound<"end">;
@@ -98,12 +108,16 @@ type RunTimes = Pick<CheckRecord, "runId" | "dueAt" | "claimedAt">;
 /** What a run writes can repeat anything that it was given, so all of that stands behind it. */
 function authorOf({ claim, seen }: OpenRun, { sources, read = [] }: RunSources): ObjectiveAuthor {
   const own = objectiveIdOf(claim);
-  // Another one can be deleted as a whole, or lose something that has no turn.
-  const others = seen.filter(({ id }) => id !== own).map(({ id }) => ({ sessionId: id, id }));
   return {
     by: "kate",
     sources: joinSources([sources, ...seen.map(objectiveSources)]),
-    read: [...read, ...seen.flatMap(objectiveTurns), ...others],
+    read: [
+      // Each check would add one that nobody can take back.
+      ...read.filter(({ sessionId, id }) => sessionId !== own || id !== claim.runId),
+      ...seen.flatMap((objective) =>
+        objective.id === own ? objectiveTurns(objective) : everythingBehind(objective.id),
+      ),
+    ],
   };
 }
 
@@ -334,9 +348,10 @@ export class ObjectiveWakes {
     if (!(await admitted) || this.#isStopped) return FAILED;
     const { runId, claimedAt, dueAt } = claim;
     const id = objectiveIdOf(claim);
-    const objective = this.#store.readable(id);
+    const current = this.#store.readable(id);
     // The owner paused, moved or ended it after this was claimed. Then nothing is left to do.
-    if (!objective || !isDue(objective, dueAt)) return { status: "completed" };
+    if (!current || !isDue(current, dueAt)) return { status: "completed" };
+    const objective = seenByOthers(current, { withPlan: true });
 
     const run: OpenRun = { claim, abort: new AbortController(), seen: [objective], chosen: [] };
     this.#open.set(id, run);
@@ -384,6 +399,13 @@ export class ObjectiveWakes {
       else if ("current" in result) run.seen.push(result.current);
       return result;
     };
+    const read = (wanted: string, view: (current: Objective) => Objective) => {
+      signal.throwIfAborted();
+      const current = this.#store.readable(wanted);
+      const shown = current && view(current);
+      if (shown) run.seen.push(shown);
+      return shown;
+    };
     return {
       runId: run.claim.runId,
       dueAt,
@@ -400,13 +422,10 @@ export class ObjectiveWakes {
           });
         },
       },
-      read: (wanted = id) => {
-        signal.throwIfAborted();
-        const current = this.#store.readable(wanted);
-        const shown = current && seenByOthers(current);
-        if (shown) run.seen.push(shown);
-        return shown;
-      },
+      read: (wanted = id) =>
+        read(wanted, (current) => seenByOthers(current, { withPlan: wanted === id })),
+      openKeptOut: () =>
+        read(id, (current) => (current.isUnconfirmed ? seenByOthers(current) : current)),
       update: (input, drawnOn) => {
         const result = answered(this.#store.update(id, input, by(drawnOn)));
         if (result.ok && input.next) run.chosen.push(goingOf(result.objective));
