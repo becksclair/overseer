@@ -4,7 +4,7 @@ import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
 import type { ObjectiveRunner } from "./objective-wakes.ts";
-import type { Coordinates, NearbyPlace, PlaceSearch } from "./phone-places.ts";
+import type { PlaceSearch } from "./phone-places.ts";
 import {
   isTypedIn,
   PUBLIC_WEB_FETCH_TOOL_NAME,
@@ -22,15 +22,7 @@ const place = z.strictObject({
   includeHours: z.boolean().optional(),
 });
 
-function places(
-  search: (
-    query: string,
-    center: Coordinates,
-    osmTag?: string,
-    signal?: AbortSignal,
-    includeHours?: boolean,
-  ) => Promise<NearbyPlace[]>,
-): OperatorToolBinding {
+function places(search: PlaceSearch): OperatorToolBinding {
   return {
     tools: [
       {

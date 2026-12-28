@@ -14,18 +14,22 @@ import { z } from "zod";
 import type { Ledger } from "./ledger.ts";
 import { ThreadObjectives, type ObjectiveRequest } from "./objective-access.ts";
 
-const id = z.string().min(1);
-const evidence = objectiveCorrectSchema.shape.evidence.omit({ sources: true });
-const facts = { evidence: z.array(evidence).optional() };
+const objectiveId = z.string().min(1);
+const factSchema = objectiveCorrectSchema.shape.evidence.omit({ sources: true });
+const facts = { evidence: z.array(factSchema).optional() };
 const inputSchema = z.strictObject({
   request: z.discriminatedUnion("action", [
     z.strictObject({ action: z.literal("list"), which: z.enum(["open", "finished", "all"]) }),
-    z.strictObject({ action: z.literal("open"), id }),
+    z.strictObject({ action: z.literal("open"), id: objectiveId }),
     objectiveCreateSchema.omit({ seenOpen: true }).extend({ action: z.literal("start"), ...facts }),
-    objectiveUpdateSchema.extend({ action: z.literal("update"), id, ...facts }),
-    objectiveCorrectSchema.extend({ action: z.literal("correct"), id, evidence }),
-    objectivePauseSchema.extend({ action: z.literal("pause"), id }),
-    objectiveEndSchema.extend({ action: z.literal("end"), id }),
+    objectiveUpdateSchema.extend({ action: z.literal("update"), id: objectiveId, ...facts }),
+    objectiveCorrectSchema.extend({
+      action: z.literal("correct"),
+      id: objectiveId,
+      evidence: factSchema,
+    }),
+    objectivePauseSchema.extend({ action: z.literal("pause"), id: objectiveId }),
+    objectiveEndSchema.extend({ action: z.literal("end"), id: objectiveId }),
     objectiveMergeSchema.extend({ action: z.literal("merge") }),
   ]),
 });
@@ -48,14 +52,14 @@ function change(
       return thread.change("create", by, {
         ...input,
         seenOpen,
-        evidence: evidence?.map((fact) => ({ ...fact, sources: [] })),
+        evidence: evidence?.map(({ id: key, text, at }) => ({ id: key, text, at, sources: [] })),
       });
     }
     case "update": {
       const { action: _, id, evidence, ...input } = request;
       return thread.change("update", by, id, {
         ...input,
-        evidence: evidence?.map((fact) => ({ ...fact, sources: [] })),
+        evidence: evidence?.map(({ id: key, text, at }) => ({ id: key, text, at, sources: [] })),
       });
     }
     case "correct": {

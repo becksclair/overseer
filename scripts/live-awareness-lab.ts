@@ -95,6 +95,11 @@ export type LabMessage = {
 export type LabMemory = { text: string; domain: "relationship" | "private" };
 
 export type LabDay = {
+  /** A closed web for objectives. Unknown addresses return 404 from the fixture. */
+  publicWeb?: {
+    pages: Record<string, { title?: string; text: string }>;
+    searchResults?: { title: string; url: string; snippet: string }[];
+  };
   notes: Record<Note, string>;
   /** Further notes in the vault, by name. */
   otherNotes?: Readonly<Record<string, string>>;
@@ -787,6 +792,8 @@ export async function openLab(options: {
       closers.push(connector.stop);
       await connector.setup(home);
     }
+    const webFixture = day.publicWeb && join(home, "webFixture.json");
+    if (webFixture) await writeFile(webFixture, JSON.stringify({ publicWeb: day.publicWeb }));
     const credentials = await loadSelftestBrainEnv({ walled: true });
     const apiKey = projectOpenAiKey();
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
@@ -831,6 +838,7 @@ export async function openLab(options: {
       env: {
         ...environment,
         ...memory.env,
+        ...(webFixture && { OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: webFixture }),
         TZ: zone,
         OVERSEER_PORT: String(port),
         OVERSEER_DATABASE: database,

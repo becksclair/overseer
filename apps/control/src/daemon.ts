@@ -1912,7 +1912,7 @@ async function startDaemon(
     ...(process.env.OVERSEER_OBJECTIVES === "1" && {
       objectiveBrain: {
         brain: brain.manager,
-        model: defaultGeneralSubagentModel,
+        model: chatLane.model ?? defaultGeneralSubagentModel,
         web: (addresses) =>
           phoneToolsFixture?.publicWeb && memoryProfile !== "production"
             ? createFixturePublicWebVerifyBinding(

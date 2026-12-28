@@ -65,6 +65,7 @@ export type ObjectiveBrain = Pick<Parameters<typeof objectiveLookups>[0], "web" 
 type Options = Pick<ObjectiveBrain, "brain" | "model"> & {
   offers: ObjectiveRunner["offers"];
   deliver: ObjectiveDelivery;
+  postsInChat?: () => boolean;
   rules: (objective: Objective) => string | undefined;
   now?: () => number;
 };
@@ -105,6 +106,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
   return {
     offers,
     deliver,
+    postsInChat: options.postsInChat,
     forget: (id) => void pages.delete(id),
     async run(prepared) {
       const { objective, runId } = prepared;

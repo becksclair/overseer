@@ -97,13 +97,21 @@ export const peekContextArgsSchema = z.strictObject({
   from: z.number().int().min(0).optional(),
 });
 
-const searchedKindSchema = contextPointerKindSchema;
+const searchedKindSchema = contextPointerKindSchema.exclude(["objective"]);
 
 export const searchPointersArgsSchema = z.strictObject({
   query: z.string().trim().min(1).max(240),
   kinds: z.array(searchedKindSchema).min(1).max(searchedKindSchema.options.length).optional(),
   includeFaded: z.boolean().optional(),
   limit: z.number().int().min(1).max(20).optional(),
+});
+
+const withObjectives = searchPointersArgsSchema.extend({
+  kinds: z
+    .array(contextPointerKindSchema)
+    .min(1)
+    .max(contextPointerKindSchema.options.length)
+    .optional(),
 });
 
 export type PeekContextArgs = z.infer<typeof peekContextArgsSchema>;
@@ -1844,6 +1852,7 @@ export function createContextPointerToolBinding(
 
   type Helper = { meta?: PeekSubagentMetadata; isPhoneCallOnly: boolean };
   /** What the trust in a helper depends on. It never changes, and may take a while to look up. */
+  const searchSchema = options.objectives ? withObjectives : searchPointersArgsSchema;
   const inspectHelper = async (pointer: ContextPointer): Promise<Helper | undefined> => {
     if (pointer.kind !== "subagent") return undefined;
     const meta = await options.resolvers?.inspectSubagent?.(pointer);
@@ -1894,7 +1903,7 @@ export function createContextPointerToolBinding(
           "Search all context pointers of this session and of earlier ones with the owner (including " +
           "older faded pointers omitted from the prompt index) by keywords, topic, or pointer ID. " +
           "A match on `transcript` has the words somewhere in that session: peek with them as focus.",
-        inputSchema: searchPointersArgsSchema,
+        inputSchema: searchSchema,
         validateRawArguments: true,
       },
     ],
@@ -2127,7 +2136,7 @@ export function createContextPointerToolBinding(
       }
 
       if (name === SEARCH_POINTERS_TOOL_NAME) {
-        const parsed = searchPointersArgsSchema.safeParse(rawArgs);
+        const parsed = searchSchema.safeParse(rawArgs);
         if (!parsed.success) {
           return {
             kind: "denied",
