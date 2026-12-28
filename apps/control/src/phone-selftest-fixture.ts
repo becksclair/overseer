@@ -24,6 +24,7 @@ import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
   createPublicWebVerifyBinding,
   type PublicWebSearchResultItem,
+  type WebAddresses,
 } from "./public-web-verify.ts";
 
 const fixtureCalendarEventSchema = z.object({
@@ -677,10 +678,14 @@ export function createFixturePublicWebVerifyBinding(
   fixture: PhoneToolsFixture,
   ownerPhoneNumbers: readonly string[],
   ownerVoice = false,
+  addresses?: WebAddresses,
+  maxLookupsPerCall?: number,
 ): OperatorToolBinding {
   const webFixture = fixture.publicWeb ?? { searchResults: [], pages: {} };
   return createPublicWebVerifyBinding({
     ownerPhoneNumbers,
+    addresses,
+    maxLookupsPerCall,
     ownerResearch: ownerVoice,
     voiceRequest: ownerVoice,
     timeoutMs: webFixture.delayMs ? webFixture.delayMs + 6000 : undefined,

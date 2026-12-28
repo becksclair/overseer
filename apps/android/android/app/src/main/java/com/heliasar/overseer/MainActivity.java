@@ -15,6 +15,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.animation.DecelerateInterpolator;
 import android.webkit.WebView;
+import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.splashscreen.SplashScreen;
@@ -41,6 +42,12 @@ public class MainActivity extends BridgeActivity {
     private final ActivityResultLauncher<Intent> updateInstaller = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), result -> ReleaseUpdates.installerClosed(this));
 
+    final OnBackPressedCallback objectivesBack = new OnBackPressedCallback(false) {
+        @Override public void handleOnBackPressed() {
+            bridge.triggerWindowJSEvent("overseer-objectives-back");
+        }
+    };
+
     final PhoneActions phoneActions = new PhoneActions(this);
     private final ActivityResultLauncher<String[]> locationGrant = registerForActivityResult(
         new ActivityResultContracts.RequestMultiplePermissions(), result -> phoneActions.permissionResult());
@@ -63,6 +70,11 @@ public class MainActivity extends BridgeActivity {
         SplashScreen splash = SplashScreen.installSplashScreen(this);
         bridgeBuilder.addWebViewListener(new WebViewListener() {
             @Override
+            public void onPageStarted(WebView view) {
+                objectivesBack.setEnabled(false);
+            }
+
+            @Override
             public void onPageLoaded(WebView view) {
                 if (pageReady) return;
                 // A document that failed before starting the app still needs to surface its error.
@@ -71,6 +83,7 @@ public class MainActivity extends BridgeActivity {
                 });
             }
         });
+        getOnBackPressedDispatcher().addCallback(this, objectivesBack);
         registerPlugin(SecureCredentialPlugin.class);
         registerPlugin(AssistantScreenPlugin.class);
         registerPlugin(CallAudioPlugin.class);

@@ -116,6 +116,7 @@ async function setup(way: Way) {
       forget: none,
       hasCall: () => false,
       readingSince: () => undefined,
+      objectiveMessage: () => undefined,
       rowAt: () => undefined,
       setCall: none,
       setElsewhere: none,

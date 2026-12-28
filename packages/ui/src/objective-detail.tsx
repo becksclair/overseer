@@ -12,7 +12,7 @@ import {
 import { CirclePause, CirclePlay, Flag, Hand, TriangleAlert } from "lucide-react";
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Learned } from "./objective-learned.tsx";
-import { ObjectiveSteps } from "./objective-steps.tsx";
+import { ObjectiveSteps, UnsavedWords } from "./objective-steps.tsx";
 import {
   amountText,
   counted,
@@ -41,9 +41,11 @@ function NeedsYou({
   objective,
   busy,
   onGoOn,
+  onShowMessage,
 }: {
   objective: Objective;
   busy: boolean;
+  onShowMessage?: () => void;
   /** Without it, going on is no answer. */
   onGoOn?: () => void;
 }) {
@@ -72,6 +74,12 @@ function NeedsYou({
         <div className="objectives__actions">
           <button type="button" data-primary disabled={busy} onClick={onGoOn}>
             <CirclePlay aria-hidden="true" size={18} /> Go on
+          </button>
+        </div>
+      ) : onShowMessage ? (
+        <div className="objectives__actions">
+          <button type="button" disabled={busy} onClick={onShowMessage}>
+            Show in chat
           </button>
         </div>
       ) : (
@@ -184,15 +192,18 @@ function BasedOn({
 }
 
 function EndForm({
+  isOpen,
   busy,
   onEnd,
   onCancel,
 }: {
   busy: boolean;
+  isOpen: boolean;
   onEnd: (state: "done" | "stopped", text: string) => void;
   onCancel: () => void;
 }) {
   const [text, setText] = useState("");
+  if (!isOpen) return <UnsavedWords text={text} onDismiss={onCancel} />;
   const result = text.trim();
   return (
     <form
@@ -233,7 +244,9 @@ export function ObjectiveView({
   busy,
   api,
   onChange,
+  onShowMessage,
 }: {
+  onShowMessage?: () => void;
   detail: ObjectiveDetail;
   busy: boolean;
   api: ObjectivesPanelApi;
@@ -256,7 +269,7 @@ export function ObjectiveView({
   return (
     <article className="objectives__detail">
       <header>
-        <h2>{objective.title}</h2>
+        <h2 tabIndex={-1}>{objective.title}</h2>
         <p className="objectives__goal">{objective.goal}</p>
         <p
           className="objectives__state"
@@ -272,6 +285,7 @@ export function ObjectiveView({
         <NeedsYou
           objective={objective}
           busy={busy}
+          onShowMessage={onShowMessage}
           onGoOn={canGoOn ? () => void update({ next: { kind: "wake" } }) : undefined}
         />
       )}
@@ -298,14 +312,12 @@ export function ObjectiveView({
           </p>
         </Section>
       )}
-      {steps.length > 0 && (
-        <ObjectiveSteps
-          objective={objective}
-          isLong={isLong}
-          busy={busy}
-          onSave={isOpen ? (ops) => update({ steps: ops }) : undefined}
-        />
-      )}
+      <ObjectiveSteps
+        objective={objective}
+        isLong={isLong}
+        busy={busy}
+        onSave={isOpen ? (ops) => update({ steps: ops }) : undefined}
+      />
       {limits.length > 0 && (
         <Section title="Your limits">
           <ul className="objectives__limits">
@@ -326,13 +338,15 @@ export function ObjectiveView({
       <Origin origin={origin} />
       {evidence.length > 0 && <BasedOn evidence={evidence} isLong={isLong} />}
 
-      {isOpen && isEnding && (
+      {isEnding && (
         <EndForm
+          isOpen={isOpen}
           busy={busy}
           onCancel={() => setIsEnding(false)}
-          onEnd={(state, text) =>
-            void onChange(() => api.end(id, { expectedRevision, state, result: { text } }))
-          }
+          onEnd={async (state, text) => {
+            if (await onChange(() => api.end(id, { expectedRevision, state, result: { text } })))
+              setIsEnding(false);
+          }}
         />
       )}
       {isOpen && !isEnding && (

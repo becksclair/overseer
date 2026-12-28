@@ -24,6 +24,7 @@ type Timeline = Pick<
   | "clear"
   | "forget"
   | "hasCall"
+  | "objectiveMessage"
   | "readingSince"
   | "rowAt"
   | "setCall"
@@ -804,6 +805,21 @@ export function createConversation(options: ConversationOptions) {
           (sequence === undefined ? since < at : reachesBack(sessionId, sequence));
         if (row && (row.isExact || isLoaded) && timeline.show(row.id)) return "shown";
         if (before === null || (isLoaded && !row)) return "gone";
+        if (!(await older(true)) && !loading) return "unreachable";
+      }
+    },
+    /** Only jump if the owner is still looking at the same question once its page arrives. */
+    async findObjective(
+      id: string,
+      eventId?: string,
+    ): Promise<"gone" | "unreachable" | (() => boolean)> {
+      const life = lives;
+      for (;;) {
+        await loading;
+        if (life !== lives) return "gone";
+        const row = timeline.objectiveMessage(id, eventId);
+        if (row) return () => life === lives && timeline.show(row, { openTranscript: true });
+        if (before === null) return "gone";
         if (!(await older(true)) && !loading) return "unreachable";
       }
     },

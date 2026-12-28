@@ -28,6 +28,7 @@ export const TOOL_SEARCH_TOOL_NAME = "tool_search";
 export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   ...standingTools.map((tool) => tool.name),
   saveReminderTool.name,
+  "objectives",
   "list_reminders",
   ...reminderChangeTools.map((tool) => tool.name),
   "memory_recall",

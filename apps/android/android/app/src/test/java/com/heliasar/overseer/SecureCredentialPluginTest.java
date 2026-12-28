@@ -33,6 +33,19 @@ import org.junit.Test;
 
 public class SecureCredentialPluginTest {
     @Test
+    public void objectivesOnlyAddressOneObjectiveOrItsNamedAction() {
+        assertEquals("/v1/objectives", SecureCredentialPlugin.objectivePath("list", null));
+        for (String action : List.of("read", "update", "pause", "end")) {
+            String suffix = action.equals("pause") || action.equals("end") ? "/" + action : "";
+            assertEquals("/v1/objectives/one-2_a" + suffix, SecureCredentialPlugin.objectivePath(action, "one-2_a"));
+            assertNull(SecureCredentialPlugin.objectivePath(action, null));
+            assertNull(SecureCredentialPlugin.objectivePath(action, "../devices"));
+            assertNull(SecureCredentialPlugin.objectivePath(action, "one/pause"));
+        }
+        assertNull(SecureCredentialPlugin.objectivePath("delete", "one"));
+    }
+
+    @Test
     public void slowDripCannotBlockRemovalOrPairingIndefinitely() {
         var device = new SecureCredentialPlugin.DeviceConfig("https://example.invalid/", "test", "Phone", "test");
         var client = new OkHttpClient.Builder().addInterceptor(chain -> {

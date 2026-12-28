@@ -29,6 +29,7 @@ import {
   type CheckRecord,
   type Going,
   type ObjectiveStore,
+  type ObjectiveDecision,
 } from "./objective-store.ts";
 import {
   OBJECTIVE_EXECUTOR,
@@ -60,6 +61,9 @@ export type PreparedObjectiveRun = {
    */
   objective: Objective;
   origin: ObjectiveOrigin | null;
+  lastReply?: string;
+  claimedAt: string;
+  refusal: (proposal: ObjectiveDecision, drawnOn: RunSources) => string | undefined;
   /** These read or write to the owner. There are no others. */
   tools: ObjectiveTools;
   /**
@@ -79,16 +83,30 @@ export type PreparedObjectiveRun = {
   signal: AbortSignal;
 };
 
-export type ObjectiveRunResult = RunSources &
-  (
+export type ObjectiveDelivery = (input: {
+  objective: Objective;
+  check: CheckRecord;
+  message?: string;
+  eventId: string;
+}) => () => void;
+
+export type ObjectiveRunResult = RunSources & { decision?: ObjectiveDecision } & (
     | { outcome: "completed"; saw: string; evidence?: string[] }
     /** It could not look. That is never an answer to what it looked for. */
     | { outcome: "failed"; reason: string }
   );
 
-/** Thinks about one objective, once. The real one comes with the unprompted wakes of ADR 0005. */
+/** Thinks about one objective, once. */
 export type ObjectiveRunner = {
-  offers: (objective: Objective) => readonly ObjectiveToolOffer[];
+  offers: (
+    objective: Objective,
+    signal: AbortSignal,
+    origin: ObjectiveOrigin | null,
+  ) => readonly ObjectiveToolOffer[];
+  /** Writes the post and inbox entry in the check transaction. Publish only after commit. */
+  deliver?: ObjectiveDelivery;
+  postsInChat?: () => boolean;
+  forget?: (id: string) => void;
   run: (prepared: PreparedObjectiveRun) => Promise<ObjectiveRunResult>;
 };
 
@@ -97,6 +115,7 @@ type OpenRun = {
   abort: AbortController;
   /** The objective and any other that it read, in each version that it was given. */
   seen: Objective[];
+  reply?: ReturnType<ObjectiveStore["lastReply"]>;
   /** How it decided that the objective goes on, each time. */
   chosen: Going[];
   /** It ended the objective itself, and may still have to say so. */
@@ -106,12 +125,16 @@ type OpenRun = {
 type RunTimes = Pick<CheckRecord, "runId" | "dueAt" | "claimedAt">;
 
 /** What a run writes can repeat anything that it was given, so all of that stands behind it. */
-function authorOf({ claim, seen }: OpenRun, { sources, read = [] }: RunSources): ObjectiveAuthor {
+function authorOf(
+  { claim, seen, reply }: OpenRun,
+  { sources, read = [] }: RunSources,
+): ObjectiveAuthor {
   const own = objectiveIdOf(claim);
   return {
     by: "kate",
-    sources: joinSources([sources, ...seen.map(objectiveSources)]),
+    sources: joinSources([sources, reply?.sources ?? [], ...seen.map(objectiveSources)]),
     read: [
+      ...(reply ? [reply.turn] : []),
       // Each check would add one that nobody can take back.
       ...read.filter(({ sessionId, id }) => sessionId !== own || id !== claim.runId),
       ...seen.flatMap((objective) =>
@@ -190,6 +213,10 @@ export class ObjectiveWakes {
     this.#onError = options.onError;
   }
 
+  isChecking(id: string) {
+    return this.#open.has(id);
+  }
+
   /** Call before the clock starts. */
   start(): void {
     if (!this.#store.isAvailable) return;
@@ -235,7 +262,10 @@ export class ObjectiveWakes {
   }
 
   #changed(id: string, isForgotten: boolean): void {
-    if (isForgotten) this.#forget(id);
+    if (isForgotten) {
+      this.#runner.forget?.(id);
+      this.#forget(id);
+    }
     const run = this.#open.get(id);
     if (run && !run.isInterrupted && !run.hasEndedIt) {
       const objective = this.#store.readable(id);
@@ -371,7 +401,7 @@ export class ObjectiveWakes {
     if (run.isInterrupted) this.#saveAgain(runId);
     if (run.isInterrupted || (isUnwanted && result.outcome === "failed")) return FAILED;
     const { outcome } = result;
-    this.#record(id, {
+    const record: CheckRecord = {
       runId,
       dueAt,
       claimedAt,
@@ -382,14 +412,95 @@ export class ObjectiveWakes {
       ...(outcome === "completed"
         ? { outcome, text: result.saw, evidence: result.evidence }
         : { outcome, text: result.reason }),
-    });
+    };
+    if (result.decision) {
+      let publish: (() => void) | undefined;
+      try {
+        publish = this.#commit(id, record, result.decision);
+      } catch (error) {
+        this.#onError?.(error);
+        const failure: CheckRecord = {
+          runId,
+          dueAt,
+          claimedAt,
+          at: record.at,
+          author: { by: "overseer" },
+          outcome: "failed",
+          text: "The check could not be saved",
+        };
+        try {
+          const notify = this.#commit(id, failure, { revision: result.decision.revision });
+          if (notify) this.#attempt(notify);
+        } catch (failureError) {
+          this.#onError?.(failureError);
+          this.#record(id, failure);
+        }
+        return FAILED;
+      }
+      if (publish) this.#attempt(publish);
+    } else this.#record(id, record);
     return outcome === "completed" ? { status: "completed" } : FAILED;
+  }
+
+  #commit(id: string, record: CheckRecord, decision: ObjectiveDecision) {
+    return this.#database
+      .transaction(() => {
+        const current = this.#store.readable(id);
+        if (!current) return;
+        if (current.revision !== decision.revision || !isDue(current, record.dueAt)) {
+          // A later answer may change the question this run was answering.
+          this.#store.recordCheck(id, {
+            ...record,
+            outcome: "failed",
+            isInterrupted: true,
+            author: { by: "overseer" },
+            text: "The objective changed during the check",
+            evidence: [],
+          });
+          return;
+        }
+        const updated = this.#store.decide(id, decision, record.author, "save");
+        if (!updated.ok) throw new Error(`Objective decision refused: ${updated.reason}`);
+        if (decision.progress?.next) record.chosen = [goingOf(updated.objective)];
+        if (decision.end) record.hasEndedIt = true;
+        record.unfinished = decision.unfinished;
+        // A restart or a conflict can count as a failed look without having alerted the owner.
+        const failed = record.outcome === "failed";
+        const { message } = decision;
+        record.reported =
+          failed &&
+          !!this.#runner.deliver &&
+          !current.failureReported &&
+          (!!message || !!current.failedChecks || !!current.unfinished);
+        const eventId = `own-post:objective:${id}:${record.runId}`;
+        const next = decision.progress?.next;
+        if (
+          next?.kind === "waiting" &&
+          next.for === "owner" &&
+          message &&
+          this.#runner.postsInChat?.()
+        )
+          record.questionEventId = eventId;
+        this.#store.recordCheck(id, record);
+        const objective = this.#store.readable(id);
+        if (!objective || objective.lastCheck?.isRemoved) return;
+        if (message || record.reported)
+          return this.#runner.deliver?.({
+            objective,
+            check: record,
+            message,
+            eventId,
+          });
+      })
+      .immediate();
   }
 
   #prepare(run: OpenRun, objective: Objective, dueAt: string): PreparedObjectiveRun {
     const { id } = objective;
     const { signal } = run.abort;
-    const tools = chooseObjectiveTools(this.#runner.offers(objective));
+    const origin = this.#store.origin(objective);
+    run.reply = this.#store.lastReply(id);
+    const tools = chooseObjectiveTools(this.#runner.offers(objective, signal, origin), objective);
     const by = (drawnOn: RunSources) => {
       signal.throwIfAborted();
       return authorOf(run, drawnOn);
@@ -410,7 +521,13 @@ export class ObjectiveWakes {
       runId: run.claim.runId,
       dueAt,
       objective,
-      origin: this.#store.origin(objective),
+      origin,
+      lastReply: run.reply?.text,
+      claimedAt: run.claim.claimedAt,
+      refusal: (proposal, drawnOn) => {
+        const result = this.#store.decide(id, proposal, by(drawnOn), "check");
+        return result.ok ? undefined : "message" in result ? result.message : result.reason;
+      },
       signal,
       tools: {
         tools: tools.tools,
