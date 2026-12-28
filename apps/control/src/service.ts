@@ -2465,7 +2465,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
   }
   const cardOwner = (sessionId: string) =>
-    daemonToolOwner(sessionId) ?? awayContext(sessionId, "work");
+    daemonToolOwner(sessionId) ??
+    pluginApprovals.ownerOnLine(sessionId) ??
+    awayContext(sessionId, "work");
   const codingCard = (scopes: readonly DaemonToolScope[]) =>
     cardIn(scopes, (scope) => scope && codingApprovals.currentCard(scope));
   /** The request that has a card up, also through a helper. Only one card is up at a time. */
@@ -2527,7 +2529,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
   /** The cards that wait in a session now, whether or not the device that holds it is connected. */
   function openCards(sessionId: string): ConversationCard[] {
-    const owner = isOwnersSession(sessionId) ? cardOwner(sessionId) : undefined;
+    const onLine = pluginApprovals.ownerOnLine(sessionId);
+    const owner = onLine || isOwnersSession(sessionId) ? cardOwner(sessionId) : undefined;
     if (!owner) return [];
     const { connectionEpoch } = owner;
     const scopes = daemonToolScopes(sessionId);
@@ -2549,6 +2552,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         card,
       } as ConversationCard;
     });
+    if (onLine)
+      return daemonCards.filter(({ cardId }) => pluginApprovals.ownerOnLine(sessionId, cardId));
     const requests = scopes.flatMap(({ taskId }) => {
       const request = ledger.projectedTaskRequest(sessionId, taskId);
       if (!request) return [];
@@ -2562,6 +2567,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     options.conversation &&
     new OwnerCards({
       ledger,
+      onOwnerLine: (id, cardId) => !!pluginApprovals.ownerOnLine(id, cardId),
       conversation: options.conversation,
       read: openCards,
       isConnected: (sessionId) => !!targetFor(ledger.actionSession(sessionId), false)?.socket,
@@ -2589,8 +2595,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const cardAlerts = new CardAlerts({
     ledger,
     read: openCards,
-    isShared: ({ sessionId, taskId }) => showsTask(sessionId, taskId) === true,
+    isShared: ({ sessionId, taskId, cardId }) =>
+      showsTask(sessionId, taskId) === true || !!pluginApprovals.ownerOnLine(sessionId, cardId),
     isOnOlderApp(sessionId) {
+      if (pluginApprovals.ownerOnLine(sessionId)) return false;
       const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
       return !!socket && !socket.data.conversationCards;
     },
@@ -2676,7 +2684,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const cardId = answeredCard(command);
     const device = () => {
       const listener = cardListener(socket);
-      return ownerCards && listener && ownerCards.mayAnswerIn(listener, sessionId)
+      return ownerCards && listener && ownerCards.mayAnswerIn(listener, sessionId, cardId)
         ? listener
         : undefined;
     };
@@ -2744,7 +2752,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const scopes = owner ? daemonToolScopes(sessionId, socket) : [];
       if (actionApprovalCards) {
         const card =
-          socket.data.pluginApprovalCards && owner ? pluginApprovals.currentCard(owner) : undefined;
+          socket.data.pluginApprovalCards && owner && !pluginApprovals.ownerOnLine(sessionId)
+            ? pluginApprovals.currentCard(owner)
+            : undefined;
         const plugin =
           card &&
           withKnownPreviews(
@@ -7218,7 +7228,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const reader = cardListener(socket);
             const owner =
               sessionId === data.sessionId
-                ? daemonToolOwner(sessionId, socket)
+                ? pluginApprovals.ownerOnLine(sessionId, approvalId)
+                  ? undefined
+                  : daemonToolOwner(sessionId, socket)
                 : reader && ownerCards?.find(reader, sessionId, approvalId)?.state === "open"
                   ? cardOwner(sessionId)
                   : undefined;
@@ -7327,7 +7339,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!owner || (isCoding && !hasDesktopBrainOwner(command.sessionId)))
               throw new Error("This card is outside the current owner");
             // Only an app that shows such a card can answer one.
-            const shows = data[ANSWERED_BY[answer.kind]] === true;
+            const shows =
+              data[ANSWERED_BY[answer.kind]] === true &&
+              !pluginApprovals.ownerOnLine(command.sessionId, answeredCard(command));
             if (!shows && (!lookup || isCoding)) throw new Error("No such card is available");
             const scope = () => scopeOfTask(command, socket);
             await settleAnswer(socket, command, () =>
@@ -7671,6 +7685,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       phoneTrust?: ExternalPhoneBindOptions,
       bindOptions?: {
         objectives?: ObjectiveTool;
+        fromOwnerLine?: boolean;
         skipDeferredWrap?: boolean;
         /**
          * Told every tool the request got, also those that wait behind the tool search, and how to
@@ -8145,24 +8160,32 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return { kind: "untrusted", source, data: result.structuredContent };
         },
       };
+      const fromOwnerLine = unlocked || bindOptions?.fromOwnerLine === true;
       const bindApprovals = (more: Parameters<PluginApprovals["bind"]>[4] = {}) =>
         pluginApprovals.bind(
           expected,
           cardsLive,
           (shown) =>
-            approvalScreen(
-              targetFor(ledger.actionSession(sessionId), false)?.socket,
-              daemonToolScopes(sessionId),
-              shown,
-            ),
+            fromOwnerLine
+              ? anyShowsCards(isLongSummary(shown))
+                ? "ready"
+                : "no_screen"
+              : approvalScreen(
+                  targetFor(ledger.actionSession(sessionId), false)?.socket,
+                  daemonToolScopes(sessionId),
+                  shown,
+                ),
           refreshCards,
           {
+            fromOwnerLine,
             // A phone call on this session is another caller unless its own trust says otherwise.
             ownerStays: () =>
               sameOwner() &&
               ownerTrusted() &&
               (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)),
-            ownerReturns: () => ownerTrusted() && ownerReturns(expected),
+            ownerReturns: () =>
+              ownerTrusted() &&
+              (fromOwnerLine ? !!ownerCards && !!ledger.conversation.id : ownerReturns(expected)),
             goesOn: () =>
               bindOptions?.afterCall?.ownerHolds() === true &&
               !isTaskStopped(ledger.database, sessionId, expected.taskId),

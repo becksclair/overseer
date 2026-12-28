@@ -77,6 +77,8 @@ export class OwnerCards {
   readonly #open = new Map<string, readonly string[]>();
   /** The last card of a leg that has none open since. */
   readonly #last = new Map<string, string>();
+  /** A verified phone request shares its card and the decision, never the line's history. */
+  readonly #onLine = new Map<string, string>();
   /** The leg of the device that a card was answered on. */
   readonly #answeredFrom = new Map<string, string>();
   /** Answers that are being carried out. */
@@ -87,6 +89,8 @@ export class OwnerCards {
     private readonly options: {
       ledger: Ledger;
       conversation: ConversationReader;
+      /** The line carrying the owner's call has no leg. It lends only its current card. */
+      onOwnerLine?: (sessionId: string, cardId: string) => boolean;
       /** The cards that wait in a leg now, whether or not its device is connected. */
       read: (sessionId: string) => readonly ConversationCard[];
       isConnected: (sessionId: string) => boolean;
@@ -117,15 +121,18 @@ export class OwnerCards {
   }
 
   /** Whether a device answers for the owner in a leg that it does not hold. */
-  mayAnswerIn(reader: CardListener, sessionId: string): boolean {
+  mayAnswerIn(reader: CardListener, sessionId: string, cardId?: string): boolean {
     return (
-      reader.sessionId !== sessionId && this.#mayRead(reader) && this.#isLeg(reader, sessionId)
+      reader.sessionId !== sessionId &&
+      this.#mayRead(reader) &&
+      (this.#isLeg(reader, sessionId) ||
+        (cardId !== undefined && this.#onLine.get(sessionId) === cardId))
     );
   }
 
   /** The card as this device shows it, or nothing if it is not open or none of its business. */
   find(reader: CardListener, sessionId: string, cardId: string): Seen | undefined {
-    if (!this.mayAnswerIn(reader, sessionId)) return;
+    if (!this.mayAnswerIn(reader, sessionId, cardId)) return;
     const card = this.options.read(sessionId).find((other) => other.cardId === cardId);
     return card && this.#seenBy(reader, card);
   }
@@ -168,6 +175,9 @@ export class OwnerCards {
   #reread(sessionId: string) {
     const before = this.#open.get(sessionId) ?? [];
     const now = this.options.read(sessionId).map(({ cardId }) => cardId);
+    const shared = now.find((id) => this.options.onOwnerLine?.(sessionId, id));
+    if (shared) this.#onLine.set(sessionId, shared);
+    else if (now.length) this.#onLine.delete(sessionId);
     if (now.length) this.#open.set(sessionId, now);
     else this.#open.delete(sessionId);
     if (now.some((cardId) => !before.includes(cardId))) this.#last.delete(sessionId);
@@ -186,7 +196,10 @@ export class OwnerCards {
       open: seen.flatMap(({ state, card }) => (state === "open" ? card : [])),
       withheld: seen.flatMap(({ state, card }) => (state === "withheld" ? card : [])),
       decided: [...this.#last]
-        .filter(([sessionId]) => this.#isLeg(listener, sessionId))
+        .filter(
+          ([sessionId, id]) =>
+            this.#isLeg(listener, sessionId) || this.#onLine.get(sessionId) === id,
+        )
         .flatMap(([sessionId, cardId]) => this.decision(sessionId, cardId) ?? []),
     };
   }
@@ -197,7 +210,9 @@ export class OwnerCards {
    */
   #seenBy(reader: CardListener, card: ConversationCard): Seen | undefined {
     const { sessionId, cardId, taskId } = card;
-    const isPublic = this.options.conversation.showsTask(reader, sessionId, taskId);
+    const isPublic =
+      this.options.conversation.showsTask(reader, sessionId, taskId) ??
+      (this.options.onOwnerLine?.(sessionId, cardId) ? true : undefined);
     if (isPublic === undefined) return;
     const isWhole = isPublic && (reader.showsLongCards || !isLong(card));
     const device = this.#device(sessionId);

@@ -7,7 +7,10 @@ import {
   outcomes,
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
+import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
+import { cardScreen } from "./card-screen-fixture.ts";
 import { task } from "./brain-driver-fixture.ts";
+import { openAiCall } from "./runtime-fixture.ts";
 import { openCall, putPhoneLineSettings, settledTurn } from "./phone-runtime-fixture.ts";
 import { startTypedWork, type Step, write } from "./typed-work-fixture.ts";
 
@@ -24,7 +27,13 @@ async function setup() {
   const work = await startTypedWork({}, { isOn: true });
   const { runtime, ledger } = work;
   enrollPhone(ledger, "pocket");
-  const { socket } = await work.owner("chat", "pocket");
+  const { socket } = await work.owner("chat", "pocket", {
+    actionApprovalCards: 1,
+    pluginApprovalCards: 1,
+    messageApprovalCards: 1,
+    conversationCards: 1,
+  });
+  const screen = cardScreen(socket, "chat", "android");
 
   await putPhoneLineSettings(runtime, {
     ownerPhoneNumbers: [line.callerNumber],
@@ -34,6 +43,10 @@ async function setup() {
   const phone = await connect(runtime.port!, sessionId, {
     type: "start",
     owner: "desktop",
+    actionApprovalCards: 1,
+    pluginApprovalCards: 1,
+    messageApprovalCards: 1,
+    conversationCards: 1,
     ...line,
   });
   onCleanup(() => phone.close());
@@ -60,7 +73,7 @@ async function setup() {
     });
   };
   const finished = () => outcomes(ledger, sessionId).length;
-  return { work, ledger, ask, finished, socket };
+  return { work, ledger, ask, finished, socket, screen, phone };
 }
 
 test("the verified owner reads shared pointers without adding the phone line to chat", async () => {
@@ -108,4 +121,75 @@ test("the owner can stop work in chat from the verified line", async () => {
   } finally {
     release();
   }
+});
+
+const order = {
+  shop: "Gallery, gallery.example",
+  items: [{ name: "Poster", quantity: 1 }],
+  total: 12,
+  currency: "EUR",
+};
+for (const decision of ["approve", "deny"] as const)
+  test.each(["purchase", "message"] as const)(
+    `the owner's app can ${decision} the %s card from the unlocked line`,
+    async (kind) => {
+      const { work, screen, ask, finished, phone } = await setup();
+      await ask(kind === "purchase" ? "Buy the gallery poster." : "Send the directions.", [
+        kind === "purchase" ? [PURCHASE_CARD_TOOL, order] : write("Take the ferry"),
+      ]);
+      await until(() => screen.shown().open.length > 0 || finished() > 0);
+      const card = screen.shown().open.at(0);
+
+      expect(card?.sessionId).toBe(sessionId);
+      expect(work.notes).toEqual([]);
+      expect(phone.messages.filter((m) => m.type === "action.approval" && m.approval)).toEqual([]);
+      const reply = screen.approval(card!, decision);
+      screen.elsewhere(reply);
+      expect(await screen.reply(reply)).toMatchObject({ type: "command" });
+      await until(() => finished() === 1);
+      expect(work.notes).toEqual(
+        kind === "message" && decision === "approve" ? ["send_message Take the ferry"] : [],
+      );
+      await screen.noneOpen();
+      expect(screen.shown().decided).toMatchObject([
+        { cardId: card!.cardId, outcome: decision === "approve" ? "approved" : "declined" },
+      ]);
+    },
+  );
+
+test("the app can answer after the line has hung up", async () => {
+  const { work, screen, ask, finished, phone } = await setup();
+  await ask("Send the directions.", [write("Take the ferry")]);
+  const card = await screen.sees();
+  expect(
+    (await openAiCall(work.runtime, "DELETE", { sessionId, connectionEpoch: phone.epoch })).ok,
+  ).toBe(true);
+  phone.close();
+  await until(() => !work.runtime.appConnected(sessionId));
+  const reply = screen.approval(card);
+  screen.elsewhere(reply);
+  expect(await screen.reply(reply)).toMatchObject({ type: "command" });
+  await until(() => finished() === 1);
+  expect(work.notes).toEqual(["send_message Take the ferry"]);
+});
+
+test("an owner who opens their app later gets the pending card", async () => {
+  const { work, ask, finished, socket } = await setup();
+  socket.close();
+  await until(() => !work.runtime.appConnected("chat"));
+  await ask("Buy a poster.", [[PURCHASE_CARD_TOOL, order]]);
+  await until(() => work.runtime.waitingCards(sessionId).length > 0 || finished() > 0);
+  expect(finished()).toBe(0);
+  const owner = await work.owner("chat", "pocket", {
+    actionApprovalCards: 1,
+    pluginApprovalCards: 1,
+    messageApprovalCards: 1,
+    conversationCards: 1,
+  });
+  const back = cardScreen(owner.socket, "chat", "android");
+  const card = await back.sees();
+  const reply = back.approval(card, "deny");
+  back.elsewhere(reply);
+  expect(await back.reply(reply)).toMatchObject({ type: "command" });
+  await until(() => finished() === 1);
 });

@@ -7816,6 +7816,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     currentPhoneTrust,
                     {
                       objectives,
+                      fromOwnerLine,
                       onBound: (names, left) => {
                         bound = names;
                         rights = left;

@@ -608,6 +608,7 @@ export function recipients(message: OutgoingMessage): string | undefined {
 type ShownCard = { card: PluginMcpApproval; exact: string };
 
 type Pending = ShownCard & {
+  fromOwnerLine?: boolean;
   owner: DaemonToolOwner;
   files: ReviewedFiles | undefined;
   shown: OwnerCard;
@@ -730,6 +731,13 @@ export class PluginApprovals {
 
   currentCard(owner: DaemonToolOwner): PluginMcpApproval | undefined {
     return this.#current(owner)?.card;
+  }
+
+  /** Only this card goes from an unlocked phone line to the owner's apps. */
+  ownerOnLine(sessionId: string, cardId?: string): DaemonToolOwner | undefined {
+    const pending = this.#pending.get(sessionId);
+    if (pending?.fromOwnerLine && (cardId === undefined || pending.card.approvalId === cardId))
+      return pending.owner;
   }
 
   /** Why a card waits, as exact as the worker hears it. */
@@ -1133,6 +1141,7 @@ export class PluginApprovals {
     refresh: () => void,
     options: {
       signal?: AbortSignal;
+      fromOwnerLine?: boolean;
       /**
        * Whether the same owner still has this conversation. A worker can outlive the turn that
        * started it: the owner may still answer what it asked about, and it may still look up what
@@ -1965,6 +1974,7 @@ export class PluginApprovals {
         timer.unref?.();
         const pending: Pending = {
           owner: scope,
+          fromOwnerLine: options.fromOwnerLine,
           ...version(),
           files,
           shown,
