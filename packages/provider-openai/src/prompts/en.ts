@@ -912,7 +912,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     completedAlreadyHeard:
       "That work has now finished. She has already heard the whole answer. Do not repeat it.",
     completedWrapUpThinking:
-      "If the result ends with a wrap-up question for the caller, give the result, including when it takes effect, and ask that one question. End your turn on the question and wait silently. If the caller declines, say only a brief goodbye. If they ask for something else, help with that.",
+      "If the result ends with a wrap-up question for the caller, give the result, including when it takes effect, and ask that one question. End your turn on the question and wait silently.",
     completedDefault: "It is done.",
     failed: ({ reason, requests, isUntouched, isLasting }) =>
       [
