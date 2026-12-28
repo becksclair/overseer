@@ -148,6 +148,21 @@ const taskOf = ({ work }: Awaited<ReturnType<typeof onCall>>) =>
 
 const RECOVERY = { reason: "media-recovery" };
 
+/** A call on which the owner has a rule changed. */
+async function changing() {
+  const at = await onCall();
+  const { standingInstructions } = at.work.ledger;
+  return {
+    ...at,
+    changesTo: (text: string) => (): Call => {
+      const { id, revision } = standingInstructions.list()[0]!;
+      return ["update_standing_instruction", { id, revision, text: `Order the ${text}` }];
+    },
+    open: () =>
+      at.voice.followed.flatMap(({ result }) => (result.isPending!() ? [result.about] : [])),
+  };
+}
+
 describe("what a job that was asked for on the call has done", () => {
   test("is followed by itself from when it was done, whatever the result says", async () => {
     const at = await onCall();
@@ -889,6 +904,48 @@ describe("a job that goes on after one part of it is done", () => {
         changesRule: true,
       },
     ]);
+  });
+
+  describe("a rule that ends as it had been in between", () => {
+    const [ADDED, CHANGED] = ["added to", "changed among"].map(
+      (how) => `Done: ${how} their standing rules, which now have "Order the Marlin".`,
+    ) as [string, string];
+    test("is to be heard once, while the request goes on and once it has ended", async () => {
+      const { asks, results, changesTo, open } = await changing();
+      let meanwhile: string[] = [];
+      await asks([
+        ["add_standing_instruction", { text: "Order the Starling" }],
+        changesTo("Marlin"),
+        changesTo("Heron"),
+        changesTo("Marlin"),
+        () => {
+          meanwhile = open();
+          return ["list_standing_instructions"];
+        },
+        { says: "All set." },
+      ]);
+      await until(() => results().length > 0);
+      expect(meanwhile).toEqual([CHANGED]);
+      expect(open()).toEqual([CHANGED]);
+    });
+
+    test("is to be heard of the request that did it last", async () => {
+      const { asks, results, changesTo, open } = await changing();
+      await asks([["add_standing_instruction", { text: "Order the Marlin" }], { says: "Saved." }]);
+      await until(() => results().length === 1);
+      expect(open()).toEqual([ADDED]);
+      await asks(
+        [
+          ["list_standing_instructions"],
+          changesTo("Heron"),
+          changesTo("Marlin"),
+          { says: "As before." },
+        ],
+        "back",
+      );
+      await until(() => results().length === 2);
+      expect(open()).toEqual([CHANGED]);
+    });
   });
 
   describe("a rule that was saved, and then not changed", () => {

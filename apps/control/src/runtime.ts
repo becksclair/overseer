@@ -2711,6 +2711,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   let thingsDone = 0;
   /** What the requests that still go on have done so far, by thing, and when. */
   const doneSoFar = new Map<string, DoneSoFar>();
+  /** The `nth` of what was last done to each thing. What came before is over, whatever it left. */
+  const lastDone = new Map<string, number>();
   /**
    * By task in whose request on a call something was heard that should stay, the standing rules and
    * reminders that it has changed since, by thing.
@@ -10058,6 +10060,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isTheirs = () => isOwnersSession(sessionId);
     // It can have been saved at another try since, and that is followed then.
     if (what.did === "refused") return;
+    // The thing can be as this left it again, and only what was done to it last is news.
+    const isLast = () => lastDone.get(doneKey(done)) === done.nth;
     // What was typed is answered in the chat.
     if (!takesNews(connection) || !isTheirs() || ledger.isTyped(commandId)) return;
     // They can have hung up since. It is still their call if it only lost its connection.
@@ -10074,7 +10078,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         sources: doneSources(done, sessionId),
         request: requestOf(commandId),
         states: done.heard ?? [],
-        isPending: () => done.stillHolds() && isTheirs(),
+        isPending: () => isLast() && done.stillHolds() && isTheirs(),
         onHeard: (states) => void (done.heard = states),
         ...(what.kind === "rule" && { onTold: () => jobAlerts.ruleHeard(done.taskId, what) }),
         // It was done without asking them.
@@ -10107,6 +10111,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What a refusal left as it was still stands and may have to be heard, so it takes no place of it.
     const isOnTheWay = !startedCall && task && !task.completedAt;
     const soFar: DoneSoFar = { ...done, atMs: Date.now(), nth: ++thingsDone };
+    if (!startedCall && what.did !== "refused") lastDone.set(key, soFar.nth);
     if (isOnTheWay) {
       const place = what.did === "refused" ? `${key}:refused` : key;
       // A later call is told in this order, and what came last has to be last there as well.
