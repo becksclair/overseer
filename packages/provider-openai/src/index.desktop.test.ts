@@ -978,6 +978,27 @@ test("a rule put right while the Mac is at work goes to the work, and the Mac go
   expect(f.actions).toHaveLength(2);
 });
 
+test("a folder correction stays on the Mac despite a weaker rule verdict", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Make a folder for the Lisbon photos on my desktop.", "folder");
+  await Bun.sleep(30);
+  expect(f.actions).toHaveLength(1);
+
+  const classify = answeredWith(
+    { intent: "desktop_followup", changes_kept: "yes", puts_right: "computer" },
+    0.81,
+    0.52,
+  );
+  f.state.classify = (request) =>
+    classify({ ...request, kept: ["Name my photo folders by date."] });
+  f.speak("This one is for Porto, not Lisbon.", "rename");
+  await Bun.sleep(45);
+  expect(f.actions).toHaveLength(2);
+  expect(f.phases.at(-1)?.phase).toBe("replace");
+  expect(f.work).toEqual([]);
+});
+
 const TERRACE = "When you book a table, ask for the terrace.";
 test.each([
   ["puts_right", { needs_screen: "no", puts_right: "arrangement" }, [TERRACE]],

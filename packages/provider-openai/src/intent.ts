@@ -668,7 +668,9 @@ const CHANGES_KEPT: Question = {
  * busy   yes     both / both / worker        Mac / Mac / worker
  *
  * An idle Mac has a separate screen check: only off-screen corrections reach here.
- * Rule corrections keep their existing route except beside an active Mac stop.
+ * A rule change competes with a busy Mac follow-up in the same way, but can
+ * introduce a rule even where none is saved. A separate Mac request has no
+ * such reference back to the current task.
  */
 function correctionRoute(
   busy: boolean,
@@ -677,14 +679,13 @@ function correctionRoute(
   correction: Pick<TurnAnswer, "choice" | "confidence">,
 ) {
   if (intent.choice !== "cancel") {
-    const macAction = intent.choice === "desktop" || intent.choice === "desktop_followup";
-    if (
-      busy &&
-      macAction &&
-      correction.choice === "work" &&
-      (!saved || intent.confidence >= correction.confidence)
-    )
-      return "ordinary";
+    const followUp = intent.choice === "desktop_followup";
+    const macAction = followUp || intent.choice === "desktop";
+    if (busy && macAction) {
+      if (correction.choice === "work" && !saved) return "ordinary";
+      if ((followUp || correction.choice === "work") && intent.confidence >= correction.confidence)
+        return "ordinary";
+    }
     return "worker";
   }
   if (!busy)

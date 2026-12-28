@@ -1,4 +1,4 @@
-const GROUPS = ["tuning", "held", "later"] as const;
+const GROUPS = ["tuning", "held", "later", "search"] as const;
 
 /**
  * Words said while she may use the Mac: corrections of what is kept for the owner and new rules, which
@@ -6,6 +6,8 @@ const GROUPS = ["tuning", "held", "later"] as const;
  * belong to the Mac. Everybody and everything in them is invented. Nothing was tuned on the `held`
  * and `later` ones, and no sentence is in two groups. The `later` ones were written once talk that
  * agrees with what is kept had been taken for a correction of it, before the question was changed.
+ * The search group checks a Mac search beside a saved one. Its first two turns reproduce a review
+ * case. The others were written before looking at the scores.
  */
 export type ScreenCorrection = {
   group: (typeof GROUPS)[number];
@@ -67,12 +69,36 @@ const naming: Scene = { ...idle, onMac: ["Make a folder for the Lisbon photos on
 const foto: Scene = { ...libre, onMac: ["Abre la foto del puerto en Vista Previa"] };
 const orden: Scene = { ...libre, onMac: ["Ordena la carpeta Descargas por nombre"] };
 
+const shoes: Scene = { before, kept: [], onMac: ["Search for blue shoes in this shop."] };
+const watching: Scene = {
+  ...shoes,
+  kept: ["Ongoing objective: check every morning for a rental car under €200 at the quay."],
+};
+
 const home: Scene = { kept: HOME, before: ["What a day.", "Tell me. I have time."] };
 const casa: Scene = { kept: CASA, before: ["Menudo día.", "Cuéntame, tengo tiempo."] };
 const homeWork: Scene = { ...home, activeTask: "Find a plumber who has time tomorrow" };
 const casaWork: Scene = { ...casa, activeTask: "Busca un fontanero que pueda mañana" };
 
 export const SCREEN_CORRECTIONS: readonly ScreenCorrection[] = [
+  ...turns(shoes, "mac", {
+    search: ["Search for red ones instead.", "Search for hats too."],
+  }),
+  ...turns(watching, "mac", {
+    search: [
+      "Switch the colour to green.",
+      "Show me the cheapest pair first.",
+      "Can you find the matching belt in this shop too?",
+    ],
+  }),
+  ...turns(watching, "work", {
+    search: [
+      "Change the limit on the car search to €210.",
+      "Keep looking for a rental, but check twice a day now.",
+      "We’re taking the train. You can stop looking for a car.",
+      "Put the rental search on hold until Friday.",
+    ],
+  }),
   // What is kept is wrong now.
   ...turns(idle, "work", {
     tuning: [
