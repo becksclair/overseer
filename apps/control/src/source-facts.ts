@@ -147,10 +147,11 @@ export const TYPED_BEFORE =
 /**
  * Goes with words in which the judge of a turn heard something that should stay. Without a word on
  * where such a wish is kept, the Brain looked for an entry to correct in the owner's lists, found
- * none and saved nothing.
+ * none and saved nothing. Told only that, it still did so for wishes dropped into other talk, until it
+ * was also told that no entry is needed.
  */
 export const HEARD_LASTING =
-  "A check of these words heard a wish in them for how things are to be from now on, also where it takes the place of an earlier one, or a correction of a reminder. Such a wish is kept as a standing rule, and every later request is given those. What stands in a note, a list, the long-term memory or an earlier conversation reaches a later request only if that looks for it. For this wish, no standing rule and no reminder has been saved, changed or removed yet. Only the tools for these do that, and nothing in a reply does. The check can be wrong.";
+  "A check of these words heard a wish in them for how things are to be from now on, also where it takes the place of an earlier one, or a correction of a reminder. Such a wish is kept as a standing rule, and every later request is given those. What stands in a note, a list, the long-term memory or an earlier conversation reaches a later request only if that looks for it. For this wish, no standing rule and no reminder has been saved, changed or removed yet. Only the tools for these do that, and nothing in a reply does. It needs no entry anywhere that it would correct: where there is none, it is a new rule. The check can be wrong.";
 /** Goes with words that may answer something which stays with the voice. */
 export const AFTER_HIDDEN_QUESTION =
   "On the call, the voice assistant had said something private to the owner before this. It is not passed on, and it may have been a question. In what you are given of the call, a line stands in its place. Without such a line, it came before all of that. If these words name what they are about, they mean that. If they answer something that the assistant asked after the line, they are an ordinary answer to it. If they only agree or refuse, and nothing that you are shown after the line is what they answer, they can be the answer to what was private, so they are no consent to anything that was proposed or is still open. If something needs the owner's consent then, ask them for it and name what it is for.";
