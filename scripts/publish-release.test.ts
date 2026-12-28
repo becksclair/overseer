@@ -1,6 +1,6 @@
 import { expect, jest, test } from "bun:test";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readlink, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -343,6 +343,37 @@ test("publishes verified pairs atomically, resumes immutable releases and refuse
       "arm64",
     ]);
     expect(collision.stderr.toString()).toContain("different release inputs");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("keeps the two releases before stable and the one with its Mac build", async () => {
+  const { root, channel, withoutMac, stage } = await releaseChannel("overseer-prune-");
+  const signed = { linuxArch: "x64", linuxSigner: "a".repeat(64) };
+  const releases = join(root, "releases");
+  const kept = async () => (await readdir(releases)).sort();
+  const release = async (tag: string, options = {}) => {
+    const run = "withoutMac" in options ? withoutMac : channel;
+    expect(run("register", tag, await stage(tag, { ...signed, ...options })).exitCode).toBe(0);
+    expect(run("activate", tag).exitCode).toBe(0);
+  };
+  try {
+    await release("v1.8.0");
+    await release("v1.9.0");
+    for (const tag of ["v1.9.1", "v1.9.2", "v1.10.0"]) await release(tag, { withoutMac: true });
+    await mkdir(join(releases, "notes"));
+    // Registered for later. Only what is older than stable can go.
+    const next = await stage("v1.12.0", { ...signed, withoutMac: true });
+    expect(withoutMac("register", "v1.12.0", next).exitCode).toBe(0);
+    expect(await kept()).toEqual(["notes", "v1.10.0", "v1.12.0", "v1.9.0", "v1.9.1", "v1.9.2"]);
+
+    await release("v1.11.0", { withoutMac: true });
+    expect(await kept()).toEqual(["notes", "v1.10.0", "v1.11.0", "v1.12.0", "v1.9.0", "v1.9.2"]);
+
+    // A new Mac build ends the need for the old one.
+    await release("v1.13.0");
+    expect(await kept()).toEqual(["notes", "v1.11.0", "v1.12.0", "v1.13.0"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
