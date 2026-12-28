@@ -54,19 +54,25 @@ import {
   applyStepOps,
   askToGoOn,
   authorTurns,
+  everythingBehind,
   failedText,
   InvalidObjectiveChange,
   isHeld,
   learned,
+  mixedWith,
   newEvidence,
+  type ObjectiveAuthor,
   objectiveSources,
   objectiveTurns,
+  PART_NOT_SHOWN,
   RESULT_CORRECTED,
   seenByOthers,
   stamper,
   summarize,
+  turnKey,
+  withBoundedTurns,
+  withoutTellingIds,
   withoutTurns,
-  type ObjectiveAuthor,
 } from "./objective-changes.ts";
 
 /**
@@ -87,13 +93,35 @@ export function migrateObjectives(database: Database): void {
       CHECK (state <> 'waiting' OR COALESCE(json_extract(body, '$.waitingFor.text'), '') <> ''),
       CHECK (state NOT IN ('done', 'stopped') OR next_wake_at IS NULL)
     ) STRICT;
-    -- The sessions that something in an objective came from. The body names the turns.
-    CREATE TABLE IF NOT EXISTS objective_sources (
-      session_id TEXT NOT NULL,
-      objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
-      PRIMARY KEY (session_id, objective_id)
-    ) STRICT, WITHOUT ROWID;
   `);
+  migrateObjectiveTurns(database);
+}
+
+/**
+ * Schema 96. Every turn that something in an objective ever came from, until it is forgotten. A text
+ * can be gone from the objective while a thread, a call or another objective still has it. Before,
+ * there were only the sessions of those that it has now. Call it before anything is taken back.
+ */
+export function migrateObjectiveTurns(database: Database): void {
+  if (!tableExists(database, "objectives")) return;
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS objective_turns (
+      session_id TEXT NOT NULL,
+      turn_id TEXT NOT NULL,
+      objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      PRIMARY KEY (session_id, turn_id, objective_id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS objective_turns_objective ON objective_turns (objective_id);
+    DROP TABLE IF EXISTS objective_sources;
+  `);
+  for (const { id } of database
+    .query<{ id: string }, []>("SELECT objective_id AS id FROM objectives")
+    .all()) {
+    const objective = readObjective(database, id)!;
+    linkTurns(database, objective);
+    // The pointers from before have texts that are kept out.
+    writePointer(database, objective);
+  }
 }
 
 const POINTER_STATES: Record<ObjectiveState, ContextPointerState> = {
@@ -218,7 +246,7 @@ export class ObjectiveStore {
 
   /** The owner's turn that asks for it becomes its origin. */
   create(input: ObjectiveCreate, author: ObjectiveAuthor): ObjectiveResult {
-    return this.#change(author, (now) => {
+    return this.#change(author, undefined, (now) => {
       const { title, goal, seenOpen, until, ...changes } = objectiveCreateSchema.parse(input);
       if (!author.turn || !ownerWords(this.#database, author.turn))
         throw new Refused({
@@ -247,15 +275,17 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: author.by,
       };
-      return { objective: this.#save(this.#apply(blank, { until, ...changes }, author, now)) };
+      const objective = this.#apply(blank, { until, ...changes }, author, now);
+      return { objective: this.#save(withoutTellingIds(objective)) };
     });
   }
 
   update(id: string, input: ObjectiveUpdate, author: ObjectiveAuthor): ObjectiveResult {
-    return this.#change(author, (now) => {
+    return this.#change(author, id, (now) => {
       const { expectedRevision, ...changes } = objectiveUpdateSchema.parse(input);
       const current = this.#current(author, id, expectedRevision);
-      return { objective: this.#save(this.#apply(current, changes, author, now)) };
+      const objective = this.#apply(current, changes, author, now);
+      return { objective: this.#save(withoutTellingIds(objective, current)) };
     });
   }
 
@@ -268,7 +298,7 @@ export class ObjectiveStore {
     input: ObjectiveCorrect,
     author: ObjectiveAuthor,
   ): ObjectiveResult<{ evidenceId: string; affected: ObjectiveAffected }> {
-    return this.#change(author, (now) => {
+    return this.#change(author, id, (now) => {
       const { expectedRevision, evidenceId, evidence } = objectiveCorrectSchema.parse(input);
       const current = this.#current(author, id, expectedRevision, { evenEnded: true });
       const index = current.evidence.findIndex(({ id: known }) => known === evidenceId);
@@ -278,20 +308,21 @@ export class ObjectiveStore {
         throw new InvalidObjectiveChange(`It was corrected already, by ${wrong.correctedBy}`);
 
       const right = addedTo(wrong, newEvidence(evidence, stamper(author, now)));
-      const objective = this.#save({
+      const corrected = {
         ...current,
         evidence: [...current.evidence.with(index, { ...wrong, correctedBy: right.id }), right],
         updatedAt: now,
         updatedBy: author.by,
-      });
+      };
+      const objective = this.#save(withoutTellingIds(corrected, current));
       const affected = affectedBy(shownTo(author, objective), evidenceId);
-      return { objective, evidenceId: right.id, affected };
+      return { objective, evidenceId: objective.evidence.at(-1)!.id, affected };
     });
   }
 
   /** Moves the work of one objective into another. The first one ends and names the other. */
   merge(input: ObjectiveMerge, author: ObjectiveAuthor): ObjectiveResult {
-    return this.#change(author, (now) => {
+    return this.#change(author, undefined, (now) => {
       const { from, into } = objectiveMergeSchema.parse(input);
       if (from.id === into.id)
         throw new InvalidObjectiveChange("An objective cannot be merged into itself");
@@ -324,7 +355,7 @@ export class ObjectiveStore {
     { expectedRevision }: { expectedRevision: number },
     author: ObjectiveAuthor,
   ): ObjectiveResult {
-    return this.#change(author, (now) => {
+    return this.#change(author, undefined, (now) => {
       const { nextWakeAt: _, ...current } = this.#current(author, id, expectedRevision);
       const objective = this.#save({
         ...current,
@@ -339,7 +370,7 @@ export class ObjectiveStore {
   }
 
   end(id: string, input: ObjectiveEnd, author: ObjectiveAuthor): ObjectiveResult {
-    return this.#change(author, (now) => {
+    return this.#change(author, id, (now) => {
       const { expectedRevision, state, result } = objectiveEndSchema.parse(input);
       const current = this.#current(author, id, expectedRevision);
       return {
@@ -392,9 +423,13 @@ export class ObjectiveStore {
     });
   }
 
-  /** One transaction. A refusal is an answer, and leaves everything as it was. */
+  /**
+   * One transaction. A refusal is an answer, and leaves everything as it was. With the objective that
+   * is changed, it says no more of it than its author may read.
+   */
   #change<T extends { objective: Objective }>(
     author: ObjectiveAuthor,
+    id: string | undefined,
     work: (now: string) => T,
   ): ({ ok: true } & T) | ObjectiveRefusal {
     try {
@@ -406,15 +441,15 @@ export class ObjectiveStore {
       });
     } catch (error) {
       if (error instanceof Refused) return error.refusal;
-      if (error instanceof InvalidObjectiveChange)
-        return { ok: false, reason: "invalid", message: error.message };
-      if (error instanceof z.ZodError)
-        return {
-          ok: false,
-          reason: "invalid",
-          message: [...new Set(error.issues.map(({ message }) => message))].join(". "),
-        };
-      throw error;
+      const isZod = error instanceof z.ZodError;
+      if (!isZod && !(error instanceof InvalidObjectiveChange)) throw error;
+      const isHidden = author.by !== "user" && id && this.read(id)?.isUnconfirmed;
+      const message = isHidden
+        ? "It does not fit something that is not shown until the owner has confirmed the objective"
+        : isZod
+          ? [...new Set(error.issues.map((issue) => issue.message))].join(". ")
+          : error.message;
+      return { ok: false, reason: "invalid", message };
     }
   }
 
@@ -454,6 +489,8 @@ export class ObjectiveStore {
     if (every !== undefined || (movesWake && current.every))
       this.#needsOwner(author, "Only the owner sets how often it is checked");
     const isPlanned = title !== undefined || goal !== undefined || until !== undefined;
+    const isWholePlan =
+      title !== undefined && goal !== undefined && (until !== undefined || !current.until);
     if (isPlanned)
       this.#needsOwner(
         author,
@@ -474,7 +511,7 @@ export class ObjectiveStore {
       ...(title !== undefined && { title }),
       ...(goal !== undefined && { goal }),
       ...(deadline && { until: deadline }),
-      ...(isPlanned && { plan: addedTo(current.plan, stamp()) }),
+      ...(isPlanned && { plan: (isWholePlan ? addedTo : mixedWith)(current.plan, stamp()) }),
       ...(interval && { every: interval }),
       limits: applyLimitOps(current.limits, limits ?? [], stamp),
       evidence: known,
@@ -574,7 +611,7 @@ export type CheckRecord = {
   author: ObjectiveAuthor;
   /** It was cut off rather than tried, so the first time it is made up for at once. */
   isInterrupted?: boolean;
-  /** How this run decided that it goes on, each time. */
+  /** How this run decided that it goes on, each time, as others than the owner read it. */
   chosen?: readonly Going[];
   /** It ended the objective itself. */
   hasEndedIt?: boolean;
@@ -612,7 +649,7 @@ const isLastCheck = (
   !!objective.until &&
   objective.until <= claimedAt &&
   (objective.nextWakeAt === dueAt ||
-    chosen.some((going) => Bun.deepEquals(going, goingOf(objective))));
+    chosen.some((going) => Bun.deepEquals(going, goingOf(seenByOthers(objective)))));
 
 function afterLastCheck(objective: Objective, now: string): Objective {
   const { nextWakeAt: _, ...checked } = objective;
@@ -717,9 +754,20 @@ function dueBy(objective: Objective, now: string): Objective {
     : objective;
 }
 
+/** Adds the turns behind it to its list. What stands for the list is not in it. */
+function linkTurns(database: Database, objective: Objective): void {
+  const list = everythingBehind(objective.id);
+  const link = database.query("INSERT OR IGNORE INTO objective_turns VALUES (?, ?, ?)");
+  for (const { sessionId, id } of objectiveTurns(objective))
+    if (sessionId !== list.sessionId || id !== list.id) link.run(sessionId, id, objective.id);
+}
+
 /** Writes the next revision with its pointer. Belongs in a transaction. */
 function saveObjective(database: Database, changed: Objective): Objective {
-  const objective = objectiveSchema.parse({ ...changed, revision: changed.revision + 1 });
+  const objective = objectiveSchema.parse({
+    ...withBoundedTurns(changed),
+    revision: changed.revision + 1,
+  });
   const { id, state, nextWakeAt, updatedAt } = objective;
   database
     .query(`
@@ -730,10 +778,8 @@ function saveObjective(database: Database, changed: Objective): Objective {
     `)
     .run(id, state, nextWakeAt ?? null, updatedAt, JSON.stringify(objective));
 
-  database.query("DELETE FROM objective_sources WHERE objective_id = ?").run(id);
-  const link = database.query("INSERT OR IGNORE INTO objective_sources VALUES (?, ?)");
-  for (const { sessionId } of objectiveTurns(objective)) link.run(sessionId, id);
-
+  // With those that a text no longer names itself.
+  linkTurns(database, changed);
   writePointer(database, objective);
   alarms.get(database)?.follow(objective);
   announce(database, id);
@@ -755,17 +801,18 @@ function shortForm(objective: Objective) {
       .filter(Boolean)
       .join("\n"),
     openLoops: objective.steps
-      .filter(({ status }) => status !== "done")
+      .filter(({ status, text }) => status !== "done" && text !== PART_NOT_SHOWN)
       .slice(0, CONTEXT_POINTER_MAX_OPEN_LOOPS)
       .map(({ text }) => clipAtWordBoundary(text, CONTEXT_POINTER_MAX_OPEN_LOOP_CHARS)),
   };
 }
 
-/** Opening it shows the objective whole. */
+/** What opening it shows is read then, by the same rule. */
 function writePointer(database: Database, objective: Objective): void {
   const { id, state, updatedAt, isUnconfirmed } = objective;
-  const { title, summary, openLoops } = shortForm(seenByOthers(objective));
-  const sources = objectiveSources(objective);
+  const shown = seenByOthers(objective);
+  const { title, summary, openLoops } = shortForm(shown);
+  const sources = objectiveSources(shown);
   new ContextPointerStore(database, { ensureSchema: false }).upsertPointer({
     parentSessionId: id,
     kind: "objective",
@@ -798,44 +845,60 @@ export function forgetInObjectives(database: Database, sessionId: string, turnId
   if (turnId && isReadable(database, { sessionId, id: turnId })) return;
   // It can be the session of an objective that is about to be deleted.
   announce(database, sessionId, true);
-  forget(
-    database,
-    sessionId,
-    (turn) => !isReadable(database, turn),
-    turnId ? "kept-out" : "cleared",
-  );
+  const gone = database
+    .query<TurnRow, [string]>(`
+      SELECT session_id AS sessionId, turn_id AS id, objective_id AS objectiveId
+      FROM objective_turns WHERE session_id = ?
+    `)
+    .all(sessionId)
+    .filter((turn) => !isReadable(database, turn));
+  const why = turnId ? "kept-out" : "cleared";
+  for (const [id, turns] of lostWith(database, gone)) forget(database, id, turns, why);
 }
 
-function forget(
-  database: Database,
-  sessionId: string,
-  isGone: (turn: TurnRef, objectiveId: string) => boolean,
-  why: Withdrawal,
-): void {
-  const now = new Date().toISOString();
-  for (const { id } of database
-    .query<{ id: string }, [string]>(
-      "SELECT objective_id AS id FROM objective_sources WHERE session_id = ?",
-    )
-    .all(sessionId)) {
-    // Another one of them may have changed it by now.
-    const objective = readObjective(database, id)!;
-    const cleaned = withoutTurns(
-      objective,
-      (turn) => turn.sessionId === sessionId && isGone(turn, id),
-      now,
-    );
-    if (cleaned === objective) continue;
-    saveObjective(database, { ...cleaned, updatedAt: now, updatedBy: "overseer" });
-    const pointer = new ContextPointerStore(database, { ensureSchema: false }).getByRef(
-      id,
-      "objective",
-      id,
-    );
-    if (pointer) withdrawPointer(database, pointer.pointerId, { why });
-    announce(database, id, true);
-    // Another objective may have learned it from this one. Nothing says which part. What this one
-    // worked out in its own leg says itself what it rests on.
-    if (id !== sessionId) forget(database, id, (_, learner) => learner !== id, why);
+type TurnRow = TurnRef & { objectiveId: string };
+
+/** What each objective loses with these turns, also through another one that it learned from. */
+function lostWith(database: Database, gone: readonly TurnRow[]): Map<string, TurnRef[]> {
+  const lost = new Map<string, TurnRef[]>();
+  const learnedFrom = database.query<TurnRow, [string]>(`
+    SELECT session_id AS sessionId, turn_id AS id, objective_id AS objectiveId
+    FROM objective_turns WHERE session_id = ?1 AND objective_id <> ?1
+  `);
+  const open = [...gone];
+  for (const { objectiveId, sessionId, id } of open) {
+    const known = lost.get(objectiveId);
+    if (known) known.push({ sessionId, id });
+    else {
+      lost.set(objectiveId, [everythingBehind(objectiveId), { sessionId, id }]);
+      // Nothing says which part of it the others have. What it worked out in its own leg says itself
+      // what it rests on.
+      open.push(...learnedFrom.all(objectiveId));
+    }
   }
+  return lost;
+}
+
+function forget(database: Database, id: string, turns: readonly TurnRef[], why: Withdrawal): void {
+  const now = new Date().toISOString();
+  const gone = new Set(turns.map(turnKey));
+  const objective = readObjective(database, id)!;
+  const canStillBeRead = (turn: TurnRef) => isReadable(database, turn);
+  const isGone = (turn: TurnRef) => gone.has(turnKey(turn));
+  const cleaned = withoutTurns(objective, isGone, now, canStillBeRead);
+  if (cleaned !== objective)
+    saveObjective(database, { ...cleaned, updatedAt: now, updatedBy: "overseer" });
+  const unlink = database.query(
+    "DELETE FROM objective_turns WHERE session_id = ? AND turn_id = ? AND objective_id = ?",
+  );
+  for (const turn of turns) if (!canStillBeRead(turn)) unlink.run(turn.sessionId, turn.id, id);
+
+  // Whoever read it can have a text that it no longer has.
+  const pointer = new ContextPointerStore(database, { ensureSchema: false }).getByRef(
+    id,
+    "objective",
+    id,
+  );
+  if (pointer) withdrawPointer(database, pointer.pointerId, { why });
+  announce(database, id, true);
 }

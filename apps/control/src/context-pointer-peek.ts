@@ -49,7 +49,7 @@ import { recordLegReads, type Opened } from "./leg-reads.ts";
 import { EVENT_TASK, KEEPS_TASK_OUT_OF_RECAPS } from "./main-conversation.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import { ObjectiveStore } from "./objective-store.ts";
-import { objectiveText } from "./objective-changes.ts";
+import { objectiveText, seenByOthers } from "./objective-changes.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
 import { isSaidHandle, openSaid, readTypedSince } from "./said-elsewhere.ts";
 import {
@@ -242,6 +242,7 @@ export type ContextPointerPeekResolvers = {
   ) => ReturnType<typeof openSaid>;
   /** All of an archived session that may be read now, in order. */
   readArchivedSession?: (pointer: ContextPointer) => string | undefined;
+  /** As others than the owner may read it. */
   readObjective?: (pointer: ContextPointer) => Objective | undefined;
   readEpisode?: (pointer: ContextPointer, options: PeekReadOptions) => PeekEpisodeSlice | undefined;
   readSubagent?: (
@@ -1715,7 +1716,10 @@ export function createSqliteContextPointerResolvers(options: {
         isLaterRead: true,
       });
     },
-    readObjective: ({ refId }) => new ObjectiveStore(options.database).read(refId),
+    readObjective: ({ refId }) => {
+      const objective = new ObjectiveStore(options.database).readable(refId);
+      return objective && seenByOthers(objective);
+    },
     openSaid: (reader, handle, cut) =>
       openSaid(options.database, { ...reader, timeZone: options.timeZone?.() }, handle, cut),
     readArchivedSession: (pointer) => readArchivedText(options.database, pointer.parentSessionId),

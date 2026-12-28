@@ -39,6 +39,7 @@ export interface ControlPrompts {
   readonly directionsWrist: string;
   readonly directionsDefault: string;
   readonly nearbyPlaces: string;
+  readonly visitHours: (hasMaps: boolean) => string;
   readonly androidIntents: string;
   readonly desktopOpenConfirm: string;
   readonly locationBrief: (localityJson: string, observedAt: string) => string;
@@ -429,6 +430,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "For directions, use the current device when it supports the requested action.",
   nearbyPlaces:
     " For the nearest business or a place near me, use Overseer’s find_nearby_place without a center so the device supplies a fresh fix. Use a center when the user names a different search area. For directions to a search result, call walk_to_place with its placeId. For another way of travelling, or to show a place on the map, call open_map.",
+  visitHours: (hasMaps) =>
+    `If you suggest going in at a particular time, she counts on the place being open. Check that day's hours first${hasMaps ? " on Google Maps (find_nearby_place with includeHours)" : " on the web if available"}. If unconfirmed or sources disagree, say so briefly in your reply. No check or caveat for a place without hours or just a map link. For the link alone, the public name and town suffice for a Google Maps search URL in chat.`,
   androidIntents:
     " For another Android app, ask the operator to discover its actions with find_android_intents and use run_android_intent with a matching candidate.",
   desktopOpenConfirm: " Report an open only when the device confirms it.",

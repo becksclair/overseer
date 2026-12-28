@@ -185,7 +185,7 @@ const listActionsArgsSchema = listPluginsArgsSchema.extend({
 });
 
 const HEARD_DETAILS =
-  "An address or name heard on a call can be misspelled, so say where it came from, and the worker can look it up. In a message to somebody else, a doubt about a name reads as the owner's own. If the owner means the connected account's own address, say that and let the account supply it. Pass on any other address as they gave it.";
+  "An address or name heard on a call can be misspelled, so say where it came from, and the worker can look it up. In a message to somebody else, a doubt about a name reads as the owner's own. So does anything else that you ask for there. Give as the owner's wish only what they said or what is known of them. An idea of your own, such as a condition or a deadline, is welcome if you name it as your suggestion: the worker leaves it out of the message and hands it back to you, for the owner to decide. If the owner means the connected account's own address, say that and let the account supply it. Pass on any other address as they gave it.";
 
 const handOverSchema = z
   .string()

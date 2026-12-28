@@ -7494,6 +7494,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const currentPhoneTrust = externalPhoneBindOptions(claimed.sessionId);
           // From here on a Cancel waits for T3's answer, then interrupts the thread.
           answered = slot.beginSend(claimed);
+          const isTyped = ledger.isTyped(claimed.commandId);
           const baseAction = promptAction(
             // Its words and their labels can have changed while it waited.
             claimed.transcriptTail
@@ -7509,7 +7510,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             preparedAttachments,
             currentTrustTier === "owner" ? background : undefined,
             driverOf(operator.target) === "brain",
-            ledger.isTyped(claimed.commandId),
+            isTyped,
           );
           const pluginDeltaCue =
             driverOf(operator.target) === "brain" && foregroundTools && currentTrustTier === "owner"
@@ -7707,15 +7708,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       .filter(Boolean)
                       .join("\n\n")
                   : "";
+              const visitHours =
+                isTyped && isTold
+                  ? controlPrompts(sessionLocale(claimed.sessionId)).visitHours(
+                      bound.has("find_nearby_place"),
+                    )
+                  : undefined;
               const action =
-                known && cued.kind === "prompt"
+                (known || visitHours) && cued.kind === "prompt"
                   ? {
                       ...cued,
                       // The context of the owner's device is not for an outside caller.
                       ...(isOutsideCaller
                         ? { hostNote: known }
                         : {
-                            deviceContext: [cued.deviceContext, known].filter(Boolean).join("\n\n"),
+                            deviceContext: [cued.deviceContext, visitHours, known]
+                              .filter(Boolean)
+                              .join("\n\n"),
                           }),
                     }
                   : cued;
