@@ -2472,7 +2472,8 @@ export class OutboundErrandOrchestrator {
     const errand = this.#store.getErrand(id);
     if (errand?.state !== "dialing" && errand?.state !== "active") return;
     this.#callIds.set(id, callId);
-    if (!this.#options.goalCalls?.live(id)) this.#hangUp(id, callId);
+    // If the withdrawal is still queued, its listener will see the call ID we just saved.
+    if (!this.#withdrawals.has(id) && !this.#options.goalCalls?.live(id)) this.#hangUp(id, callId);
   }
 
   #hangUp(id: string, callId: string) {

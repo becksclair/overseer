@@ -167,6 +167,16 @@ export class GoalCalls {
     if (goal) return this.bookings.store.purchases.permission(goal);
   }
 
+  /** Progress and receipts leave the owner's instructions intact. */
+  #currentTerms(attempt: string, objective: string) {
+    const queued = this.bookings.db
+      .query<{ revision: number }, [string]>(
+        "SELECT revision FROM objective_call_terms WHERE attempt=?",
+      )
+      .get(attempt);
+    return !!queued && this.bookings.store.ownerRevision(objective) <= queued.revision;
+  }
+
   retry(errand: PhoneErrandRecord) {
     const row = this.bookings.get(errand.errandId);
     if (
@@ -176,14 +186,7 @@ export class GoalCalls {
     )
       return false;
     const goal = this.bookings.store.readable(row.objective);
-    // Progress reports and receipts are not changes to the owner's instructions.
-    const queued = this.bookings.db
-      .query<{ revision: number }, [string]>(
-        "SELECT revision FROM objective_call_terms WHERE attempt=?",
-      )
-      .get(errand.errandId);
-    if (!goal || !queued || this.bookings.store.ownerRevision(goal.id) > queued.revision)
-      return false;
+    if (!goal || !this.#currentTerms(errand.errandId, goal.id)) return false;
     return !!this.bookings.store.grants.bind(
       goal,
       "call",
@@ -209,6 +212,11 @@ export class GoalCalls {
     const row = this.bookings.get(id);
     const live = this.live(id);
     const errand = this.errands.getErrand(id);
+    if (row && !this.#currentTerms(id, row.objective))
+      return {
+        ...denied,
+        note: "The owner changed the instructions for this call. Accept nothing further. End the conversation courteously. The goal will reconsider the new terms. / Cambió el encargo. No aceptes nada más. Despídete con amabilidad. El objetivo retomará el asunto con las nuevas condiciones.",
+      };
     if (
       !row?.booking ||
       !live?.terms.actions.includes("book") ||
@@ -313,6 +321,9 @@ export class GoalCalls {
       last?.scrubbedSummary,
       errand?.acceptedTerms?.summary,
       errand?.pendingQuestion,
+      errand &&
+        !this.#currentTerms(id, row.objective) &&
+        "The owner changed the instructions. Reconsider the result against the current goal before doing anything further.",
       errand?.nextRetryAt && "Retry at " + errand.nextRetryAt,
       errand?.callbackExpectedUntil && "Callback by " + errand.callbackExpectedUntil,
       state === "checking" &&
@@ -331,7 +342,10 @@ export class GoalCalls {
         .query("UPDATE objective_bookings SET state=? WHERE attempt=?")
         .run(state, id);
       this.bookings.store.recordReceipt(row.objective, {
-        receiptId: `phone:${id}:${errand?.state}:${last?.attemptId}`,
+        receiptId:
+          state === "booked"
+            ? "phone-booked:" + id
+            : `phone:${id}:${errand?.state}:${last?.attemptId}`,
         text,
         sources: [{ kind: "phone" }],
       });

@@ -2,6 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import type { EventEnvelope, ObjectiveGrant, ObjectiveResult } from "@overseer/protocol";
 import { callState } from "@overseer/test-support";
 import type { ErrandReview } from "@overseer/provider-openai";
+import { phoneLineCallCommandSchema } from "@overseer/protocol";
+import { PhoneLineControlBridge, PhoneLineControlError } from "./phone-line-control.ts";
 import { Ledger } from "./ledger.ts";
 import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
@@ -44,7 +46,7 @@ const input = {
 };
 const phoneSessionId = "venue";
 const toolCallId = "lab";
-function setup(terms = grant, paid = false) {
+function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
   const ledger = new Ledger(":memory:");
   cleanup.push(() => ledger.close());
   const sessionId = "owner";
@@ -121,7 +123,7 @@ function setup(terms = grant, paid = false) {
       ownerSession: () => sessionId,
       stopGoalCall: (s) => closed.push(s),
       schedulerIntervalMs: 0,
-      phoneLineControl: line,
+      phoneLineControl: bridge ?? line,
       now: () => sim.now,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       judgeErrand: async () => sim.review,
@@ -146,6 +148,7 @@ function setup(terms = grant, paid = false) {
         return { delivered: true, persisted: true, sessionId, liveClients: 1, pushSent: false };
       },
       onError: (error) => {
+        if (error instanceof PhoneLineControlError && error.code === "device_offline") return;
         throw error;
       },
     });
@@ -540,12 +543,13 @@ test.each(["device_offline", "command_timeout"])(
   async (code) => {
     const f = setup();
     const place = f.line.placeCall;
+    const checks: Array<{ singleAttempt?: boolean; allowed?: boolean }> = [];
     f.line.placeCall = async (_, options) => {
-      expect(options?.singleAttempt).not.toBe(true);
-      expect(options?.beforeSend?.()).toBe(true);
-      throw Object.assign(new Error(code), { code });
+      checks.push({ singleAttempt: options?.singleAttempt, allowed: options?.beforeSend?.() });
+      throw new PhoneLineControlError(code, code, 503, code === "command_timeout");
     };
     await f.dial();
+    expect(checks).toEqual([{ singleAttempt: undefined, allowed: true }]);
     f.sim.now = new Date("2027-01-08T10:15:00Z");
     expect(f.calls.pendingCalls()).toHaveLength(0);
     await Promise.resolve();
@@ -565,6 +569,7 @@ test("a venue confirms no deposit or booking after accepting the offer, without 
   expect(await f.proposal({ ...fits, payment: "charge", quantity: 1 }, 20)).toMatchObject(accepted);
   f.sim.review = { verdict: "declined", evidence: 0, commitment: "none" };
   await f.end("We couldn't take the deposit. We have no table for you.");
+  expect(f.bookings.get(id)?.state).toBe("checking");
   const args = {
     attempt: id,
     outcome: "absent",
@@ -852,12 +857,11 @@ test.each([true, false])(
   "authority is checked again by the phone after it wakes, queued %s",
   async (queued) => {
     const f = setup();
-    let called = false;
+    const checks: Array<boolean | undefined> = [];
     f.line.placeCall = async (_, options) => {
-      called = true;
-      expect(options?.beforeSend?.()).toBe(true);
+      checks.push(options?.beforeSend?.());
       f.stop();
-      expect(options?.beforeSend?.()).toBe(false);
+      checks.push(options?.beforeSend?.());
       return {
         ok: false,
         commandId: "stopped",
@@ -877,7 +881,7 @@ test.each([true, false])(
       f.sim.now = new Date("2027-01-08T12:15:00Z");
       await f.calls.processScheduledWork();
     }
-    expect(called).toBe(true);
+    expect(checks).toEqual([true, false]);
     expect(f.read().isPaused).toBe(true);
     expect(f.dials).toEqual([]);
   },
@@ -919,29 +923,56 @@ test("a stop on a callback leaves another caller alone and cancels the queued er
   expect(f.goals.waiting()).toEqual([]);
 });
 
-test.each(["queued", "active", "checking"])(
+function watchDeletion(f: ReturnType<typeof setup>) {
+  const messages: string[] = [];
+  const titles: string[] = [];
+  const wakes = new ObjectiveWakes(
+    f.ledger.database,
+    f.store,
+    {
+      offers: () => [],
+      run: async () => {
+        throw Error("unexpected wake");
+      },
+      deliver:
+        ({ message, objective }) =>
+        () => {
+          titles.push(objective.title);
+          messages.push(message!);
+        },
+    },
+    { owner: currentOwner(), onArmed: () => {} },
+  );
+  wakes.start();
+  cleanup.push(() => wakes.stop());
+  return {
+    titles,
+    messages,
+    async remove(session = "owner") {
+      startSession(f.ledger, "other");
+      const finalize = beginDeletion(f.ledger, "other", session);
+      f.calls.forgetSession(session);
+      finalize();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(f.read().isUnconfirmed).toBe(true);
+      wakes.catchUp();
+    },
+  };
+}
+
+test.each(["queued", "active", "checking", "agreed", "inquiry", "connected before retry"])(
   "deleting the conversation while %s reports only a real possibility, once",
   async (state) => {
     const f = setup();
-    const messages: string[] = [];
-    const wakes = new ObjectiveWakes(
-      f.ledger.database,
-      f.store,
-      {
-        offers: () => [],
-        run: async () => {
-          throw Error("unexpected wake");
-        },
-        deliver:
-          ({ message }) =>
-          () =>
-            void messages.push(message!),
-      },
-      { owner: currentOwner(), onArmed: () => {} },
+    const { remove, messages, titles } = watchDeletion(f);
+    await f.dial(
+      state === "queued"
+        ? closed
+        : state === "inquiry"
+          ? { mandate: { action: "information" } }
+          : {},
     );
-    wakes.start();
-    cleanup.push(() => wakes.stop());
-    await f.dial(state === "queued" ? closed : {});
+    const id = f.goals.waiting()[0]!;
     if (state !== "queued") f.connect();
     if (state === "checking") {
       f.sim.review = { verdict: "unverified" };
@@ -949,20 +980,81 @@ test.each(["queued", "active", "checking"])(
       const receipt = f.store.nextReceipt(f.read().id)!;
       f.store.received(f.read().id, receipt.evidenceId);
     }
-    startSession(f.ledger, "other");
-    const finalize = beginDeletion(f.ledger, "other", "owner");
-    f.calls.forgetSession("owner");
-    finalize();
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(f.read().isUnconfirmed).toBe(true);
-    wakes.catchUp();
+    if (state === "agreed") await f.end("Your table for two is booked.");
+    if (state === "connected before retry") {
+      f.sim.review = { verdict: "callback", evidence: 0 };
+      await f.end("I will call back in 30 minutes.");
+      f.calls.store.updateErrand(id, {
+        state: "scheduled_retry",
+        nextRetryAt: "2027-01-08T11:00:00Z",
+        updatedAt: f.sim.now.toISOString(),
+      });
+      await Promise.resolve();
+    }
+    await remove();
+    const silent = state === "queued" || state === "inquiry";
     expect(messages).toEqual(
-      state === "queued" ? [] : [expect.stringContaining("reservation may have gone through")],
+      silent
+        ? []
+        : [
+            expect.stringContaining(
+              state === "agreed" ? "booking was agreed" : "reservation may have gone through",
+            ),
+          ],
     );
     expect(messages.join(" ")).not.toContain("Copper Plum");
-    expect(f.bookings.history(f.read().id)).toHaveLength(state === "queued" ? 0 : 1);
+    expect(titles).not.toContain("Dinner");
+    expect(f.bookings.history(f.read().id)).toHaveLength(silent ? 0 : 1);
   },
 );
+
+test("deleting an already finished goal's conversation does not reopen old uncertainty", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  f.sim.review = { verdict: "unverified" };
+  await f.end("Let me check.");
+  const goal = f.read();
+  const receipt = f.store.nextReceipt(goal.id)!;
+  f.store.received(goal.id, receipt.evidenceId);
+  ok(
+    f.store.end(
+      goal.id,
+      { expectedRevision: goal.revision, state: "stopped", result: { text: "I'll handle it." } },
+      { by: "user" },
+    ),
+  );
+  const { remove, messages } = watchDeletion(f);
+  await remove();
+  expect(messages).toEqual([]);
+});
+
+test("deleting just the grant conversation during the call still reports a late agreement", async () => {
+  const f = setup();
+  startSession(f.ledger, "permission");
+  const goal = f.read();
+  const turn = {
+    sessionId: "permission",
+    id: exchange(f.ledger, "permission", grant.what, "I'll call."),
+  };
+  ok(
+    f.store.allowGrant(
+      goal.id,
+      { grant, expectedRevision: goal.revision },
+      { by: "kate", turn, sources: [] },
+    ),
+  );
+  const { remove, messages, titles } = watchDeletion(f);
+  await f.dial();
+  f.connect();
+  expect(await f.proposal(fits)).toMatchObject(accepted);
+  await remove("permission");
+  await f.end("You're booked for Friday.");
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(f.hungUp).toEqual(["line-1"]);
+  expect(messages).toEqual([expect.stringContaining("booking was agreed")]);
+  expect(titles).not.toContain("Dinner");
+});
 
 test("a later completed check cannot hide the owner's change to a queued call", async () => {
   const f = setup();
@@ -981,4 +1073,89 @@ test("a later completed check cannot hide the owner's change to a queued call", 
   await f.calls.processScheduledWork();
   expect(f.calls.getErrand(id)?.state).toBe("cancelled");
   expect(f.dials).toEqual([]);
+});
+
+test.each(["ringing", "connected"])(
+  "owner changes while %s prevent a live agreement and return the call to the goal",
+  async (phase) => {
+    const f = setup(grant, true);
+    await f.dial();
+    if (phase === "connected") f.connect();
+    const goal = f.read();
+    ok(
+      f.store.update(
+        goal.id,
+        { expectedRevision: goal.revision, limits: [{ op: "add", text: "Actually 40 at most." }] },
+        { by: "user" },
+      ),
+    );
+    if (phase === "ringing") f.connect();
+    expect(await f.proposal(fits, 55)).toMatchObject({
+      data: { ...refused.data, note: expect.stringContaining("End the conversation courteously") },
+    });
+    expect(await f.proposal({ fits: true, quantity: 1, payment: "charge" }, 20)).toMatchObject(
+      refused,
+    );
+    expect(f.store.purchases.attempt(goal.id)).toBeNull();
+    f.sim.review = { verdict: "declined", commitment: "none", evidence: 0 };
+    await f.end("No problem, nothing reserved. Goodbye.");
+    expect(f.bookings.history(goal.id)).toHaveLength(0);
+    expect(f.read().evidence.at(-1)?.text).toContain("owner changed the instructions");
+    expect(f.store.nextReceipt(goal.id)).not.toBeNull();
+    await f.dial();
+    expect(f.dials).toHaveLength(2);
+  },
+);
+
+test("a queued call never sent to an offline phone leaves no possible booking", async () => {
+  const f = setup();
+  await f.dial(closed);
+  const id = f.goals.waiting()[0]!;
+  f.line.snapshot = () => ({ connected: false, deviceId: null, callState: null, updatedAt: null });
+  f.line.placeCall = async () => {
+    throw new PhoneLineControlError("device_offline", "Disconnected", 503);
+  };
+  f.sim.now = new Date("2027-01-08T12:15:00Z");
+  await f.calls.processScheduledWork();
+  expect(f.calls.getErrand(id)?.state).toBe("failed");
+  expect(f.calls.pendingCalls()).toHaveLength(0);
+  expect(f.bookings.get(id)?.state).toBe("absent");
+  expect(f.read().evidence.at(-1)?.text).not.toContain("reservation may exist");
+});
+
+test("the phone bridge identifies and ends the withdrawn call when the dial ack omitted its id", async () => {
+  const device = { kind: "device", deviceId: "simulated-line" } as const;
+  const bridge = new PhoneLineControlBridge({
+    authorizedDeviceId: device.deviceId,
+    keepaliveIntervalMs: 0,
+  });
+  cleanup.push(() => bridge.close());
+  const stream = bridge.openCommandStream(device.deviceId, undefined, device).body!.getReader();
+  const f = setup(grant, false, bridge);
+  const accept = async () => {
+    for (;;) {
+      const { done, value } = await stream.read();
+      if (done) throw Error("Unexpected end of phone stream");
+      const event = new TextDecoder().decode(value);
+      if (!event.includes("event: command")) continue;
+      const data = event.split("\n").find((line) => line.startsWith("data:"))!;
+      const command = phoneLineCallCommandSchema.parse(JSON.parse(data.slice(5)));
+      bridge.recordCommandAck(
+        { commandId: command.commandId, ok: true, timestamp: f.sim.now.toISOString() },
+        device,
+      );
+      return command;
+    }
+  };
+  const dial = f.dial();
+  expect(await accept()).toMatchObject({ type: "place_call", phoneNumber: number });
+  await dial;
+  f.stop();
+  bridge.recordCallState(
+    callState({ direction: "outbound", state: "dialing", callerNumber: number, callId: "line-2" }),
+    device.deviceId,
+    device,
+  );
+  expect(await accept()).toMatchObject({ type: "end_call", callId: "line-2" });
+  expect(f.connect()).toBeUndefined();
 });

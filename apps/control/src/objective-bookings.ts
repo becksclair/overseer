@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { Objective, ObjectiveDestination } from "@overseer/protocol";
+import { isObjectiveOpen, type Objective, type ObjectiveDestination } from "@overseer/protocol";
 import { z } from "zod";
 import { tableExists } from "./main-conversation.ts";
 import { inOneTransaction } from "./leg-reads.ts";
@@ -46,8 +46,15 @@ const result = z.strictObject({
 });
 const denied = (reason: string) => ({ kind: "denied" as const, reason });
 
-export const deletedBookingNotice =
+const deletedBookingNotice =
   "A reservation may have gone through before the conversation was deleted. Check for confirmation before trying again.";
+
+/** Never reveal the title or any details from a deleted conversation. */
+export function deletedBookingReport(receiptId: string, warning?: string) {
+  if (receiptId.startsWith("phone-booked:"))
+    return "A booking was agreed on the call. Check the confirmation before making other plans.";
+  if (receiptId === warning) return deletedBookingNotice;
+}
 
 /** A single record across channels. A broken connection does not free the goal to book elsewhere. */
 export class ObjectiveBookings {
@@ -68,6 +75,8 @@ export class ObjectiveBookings {
 
   /** The owner still needs a warning even if a run already saw the uncertain result. */
   deletedReceipt(id: string) {
+    const goal = this.store.readable(id);
+    if (!goal || !isObjectiveOpen(goal)) return;
     const row = this.history(id).find((r) => r.state === "checking");
     if (!row) return;
     const receiptId = "booking-deleted:" + row.attempt;

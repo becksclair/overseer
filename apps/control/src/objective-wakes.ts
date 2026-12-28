@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { deletedBookingNotice } from "./objective-bookings.ts";
+import { deletedBookingReport } from "./objective-bookings.ts";
 import {
   isObjectiveOpen,
   joinSources,
@@ -444,9 +444,10 @@ export class ObjectiveWakes {
       const current = this.#store.readable(id);
       if (!current || (isObjectiveOpen(current) && !isHeld(current))) return;
       const { evidenceId, chatId, explain } = receipt;
+      const notice = deletedBookingReport(receipt.receiptId, warning);
       const fact = current.isUnconfirmed
-        ? warning === receipt.receiptId
-          ? { text: deletedBookingNotice, at: this.#isoNow(), sources: [] }
+        ? notice
+          ? { text: notice, at: this.#isoNow(), sources: [] }
           : undefined
         : current.evidence.find((item) => item.id === evidenceId);
       if (fact && explain && explainStop && report?.evidenceId !== evidenceId) {
