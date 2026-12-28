@@ -404,8 +404,10 @@ export type LiveTurn = {
   text: string;
   startMs: number;
   endMs: number;
-  /** True for visual Q&A turns that must stay excluded from operator dialogue tails and lookups. */
+  /** Visual Q&A stays separate in the live dialogue used to judge requests. */
   visual?: boolean;
+  /** A resolved visual answer. Keep its words with their sources. */
+  shown?: true;
   /** True for Analysis Mode turns, which stay excluded from Hindsight capture and context snapshots. */
   analysis?: boolean;
   /** A reply was given here that stays with the call. `text` is empty. */
@@ -946,6 +948,8 @@ type DialogueTurn = {
   visual?: boolean;
   /** True while an unclassified user turn is provisionally excluded on a screen-capable call. */
   provisionalVisual?: boolean;
+  /** A resolved look stays separate in the live dialogue, but its answer can be saved. */
+  shown?: true;
   /** Why a provisional turn still needs to be judged for the screen, or stayed out. */
   unsettled?: "unsure" | "failed" | "aside" | "hang_up" | "screen" | "desktop";
   /** How often this turn was routed. A verdict about an earlier attempt cannot settle a later one. */
@@ -1221,6 +1225,7 @@ type Asked = { question: string };
 export const HIDDEN_QUESTION =
   "[The assistant says something here that is private, so its words are left out. It may have asked the user something.]";
 /** Stands for what she said on a connection that is gone, or that nobody can look up any more. */
+const SHOWN = [{ kind: "shown" }] as const;
 const HIDDEN_REPLY: DialogueTurn = { role: "assistant", text: "", visual: true };
 type VisualTurnState = {
   turnId: string;
@@ -2405,10 +2410,10 @@ export type LiveCallStart = {
 export type MemoryObserver = {
   /** The call now holds something that may not be named, so none of her replies may be kept. */
   contextUnnamed(call: SessionIds): void;
-  /** This turn of the owner may be about the screen. Until somebody finds that it was not, it is. */
+  /** This turn of the owner may be about the screen. Hold capture until it is resolved. */
   turnUndecided(call: SessionIds, startMs: number): void;
-  /** It was not. */
-  turnOrdinary(call: SessionIds, startMs: number): void;
+  /** The question was settled as ordinary speech or a look with a known source. */
+  turnResolved(call: SessionIds, startMs: number): void;
   /** Nothing is open any more about whether a turn belongs in the conversation. */
   turnsSettled(call: SessionIds): void;
   /** The call ended before its last turns were settled, and not because the owner hung up. */
@@ -2543,9 +2548,9 @@ export class OpenAiLiveGateway {
     return (turn.resets ?? 0) < (this.resets.get(call.voiceSessionId) ?? 0);
   }
 
-  /** A turn that nobody found to be ordinary counts as one about the screen. */
+  /** Only unresolved visual turns still limit the rest of the call. */
   private settleTurns(call: ActiveCall) {
-    if (call.provisional.some((turn) => turn.visual)) call.sources.add("kept-out");
+    if (call.provisional.some((turn) => turn.visual && !turn.shown)) call.sources.add("kept-out");
     this.memoryObserver?.turnsSettled(call);
   }
 
@@ -4197,7 +4202,9 @@ export class OpenAiLiveGateway {
           ? this.opts.cameraOn(call.voiceSessionId)
           : call.camera === "on" || (call.videoActive === true && call.screenVideo !== "on");
     if (desiredCameraOn && call.camera !== "on") {
-      if (this.append(call, "thinking", undefined, openAiPrompts(call.locale).cameraOnNote)) {
+      if (
+        this.append(call, "thinking", undefined, openAiPrompts(call.locale).cameraOnNote, SHOWN)
+      ) {
         call.camera = "on";
         call.pendingCameraSync = undefined;
       }
@@ -4207,6 +4214,7 @@ export class OpenAiLiveGateway {
         "thinking",
         undefined,
         openAiPrompts(call.locale).cameraOffNote,
+        [],
       );
       call.camera = told ? undefined : "ending";
       if (told) call.pendingCameraSync = undefined;
@@ -4220,7 +4228,7 @@ export class OpenAiLiveGateway {
         ? pendingScreen === "on"
         : !desiredCameraOn && this.videoTransmitting(call);
     if (desiredScreenOn && call.screenVideo !== "on") {
-      if (this.append(call, "thinking", undefined, this.screenVideoOnNote(call.locale))) {
+      if (this.append(call, "thinking", undefined, this.screenVideoOnNote(call.locale), SHOWN)) {
         call.screenVideo = "on";
         call.pendingScreenVideoSync = undefined;
       }
@@ -4232,7 +4240,13 @@ export class OpenAiLiveGateway {
         call.pendingScreenVideoSync = undefined;
         return;
       }
-      const told = this.append(call, "thinking", undefined, this.screenVideoOffNote(call.locale));
+      const told = this.append(
+        call,
+        "thinking",
+        undefined,
+        this.screenVideoOffNote(call.locale),
+        [],
+      );
       call.screenVideo = told ? undefined : "ending";
       if (told) call.pendingScreenVideoSync = undefined;
       return;
@@ -4301,7 +4315,7 @@ export class OpenAiLiveGateway {
         : undefined;
     const note = current ?? (call.desktopNote && openAiPrompts(call.locale).desktopOver);
     if (!note || note === call.desktopNote || call.standby) return;
-    if (!this.append(call, "thinking", undefined, note)) return;
+    if (!this.append(call, "thinking", undefined, note, SHOWN)) return;
     call.desktopNote = current;
     this.desktopEvidence("context", [note]);
   }
@@ -5149,7 +5163,7 @@ export class OpenAiLiveGateway {
     // It holds nothing of what was asked or seen, so she can be remembered from here on.
     if (left.size && note(lookLeft(left.has("mac")), [])) call.looks.forgetLeft();
     for (const look of call.looks.missedBefore(turn)) {
-      if (!note(lookMissed(clip(look.question, 300, "")))) continue;
+      if (!note(lookMissed(clip(look.question, 300, "")), SHOWN)) continue;
       call.looks.letGo(look);
       // What was expected of her next turn is expected of the next replies instead.
       call.looks.noted(call.expectVisualAssistantTurn === "desktop" ? "mac" : look.kind);
@@ -5877,6 +5891,8 @@ export class OpenAiLiveGateway {
             : undefined))
         : undefined;
     const isVisualAssistant = role === "assistant" && Boolean(turn.visualAnswer);
+    if (isVisualAssistant || (role === "assistant" && this.isVideoActive(call)))
+      call.sources.add(SHOWN);
     const camera =
       role === "user" && !armedCapture && (this.cameraOn(call) || !!turn.inSight?.camera);
     if (camera) {
@@ -5950,7 +5966,7 @@ export class OpenAiLiveGateway {
           }
         : {}),
       ...(camera && !desktopSpeech ? { camera } : {}),
-      sources: role === "user" ? [] : isVisualAssistant ? "kept-out" : call.sources.current,
+      sources: role === "user" ? [] : call.sources.current,
     };
     if (role === "assistant") call.sources.carry();
     if (provisionalVisual) {
@@ -6026,16 +6042,26 @@ export class OpenAiLiveGateway {
     } else if (role === "assistant" && turn.visualAnswer === "desktop")
       // Nobody can tell from the dialogue what she said here.
       call.unheard.followed(turn.endMs, 1, 0);
-    // The ledger still stores excluded transcripts. Only publish desktop speech after
-    // ordinary routing promotes it. Screen answers never enter dialogue or the ledger.
+    // Desktop speech still waits for routing. Save her answer with its sources separately
+    // from the dialogue used to judge the next request.
+    const saveLook =
+      isVisualAssistant &&
+      !isAnalysisTurn &&
+      !turn.analysisForgotten &&
+      areNamed(finished.sources!);
     for (const answer of answers) this.recordAnswer(call, answer);
     // The owner would see their question without an answer.
-    if (turn.beginsKeptReply && turn.visualAnswer === "desktop" && turn.exchanges?.length) {
+    if (
+      !saveLook &&
+      turn.beginsKeptReply &&
+      turn.visualAnswer === "desktop" &&
+      turn.exchanges?.length
+    ) {
       const place: DialogueTurn = { ...finished, text: "", isNotShown: true };
       this.exchanges.set(place, turn.exchanges);
       this.recordAnswer(call, place);
     }
-    if (!answers.length && !desktopSpeech && turn.visualAnswer !== "desktop") {
+    if (!answers.length && !desktopSpeech && (saveLook || turn.visualAnswer !== "desktop")) {
       finished.recorded = true;
       this.opts.onTurn?.({
         voiceSessionId: call.voiceSessionId,
@@ -6045,6 +6071,7 @@ export class OpenAiLiveGateway {
         startMs: turn.startMs,
         endMs: turn.endMs,
         ...(finished.visual ? { visual: true } : {}),
+        ...(saveLook && { shown: true }),
         ...(isAnalysisTurn ? { analysis: true } : {}),
         ...recordedAfterHidden(finished, call.providerSessionId),
         ...this.heardFrom(call, finished),
@@ -6429,6 +6456,7 @@ export class OpenAiLiveGateway {
             }
             const clean = trimmed(note);
             if (clean) {
+              call.sources.add(SHOWN);
               this.expectFromLook(call, false);
               this.tell(
                 call,
@@ -6491,9 +6519,10 @@ export class OpenAiLiveGateway {
               visual.desktopMode
                 ? openAiPrompts(call.locale).desktopRetired
                 : openAiPrompts(call.locale).visualClearedNote,
+              [],
             );
           } else if (visual.failed) {
-            this.append(call, "conclude", delegationId, this.failedNote(call, visual));
+            this.append(call, "conclude", delegationId, this.failedNote(call, visual), []);
           } else if (visual.answered && visual.camera) {
             this.releaseAfterAnswer(call, delegationId);
           } else if (visual.answered) {
@@ -6504,6 +6533,7 @@ export class OpenAiLiveGateway {
               visual.desktopMode
                 ? openAiPrompts(call.locale).desktopRetired
                 : openAiPrompts(call.locale).visualAlreadyAnswered,
+              [],
             );
           } else {
             visual.delegationIds.add(delegationId);
@@ -7369,8 +7399,8 @@ export class OpenAiLiveGateway {
     sent?.push(...contents);
     const spoken = contents.pop()!;
     return (
-      contents.every((content) => this.append(call, "thinking", undefined, content)) &&
-      this.append(call, "commentary", delegationId, spoken)
+      contents.every((content) => this.append(call, "thinking", undefined, content, SHOWN)) &&
+      this.append(call, "commentary", delegationId, spoken, SHOWN)
     );
   }
 
@@ -7385,7 +7415,7 @@ export class OpenAiLiveGateway {
     if (typeof note === "string") contents.push(note);
     const sent =
       typeof note === "string"
-        ? this.append(call, "commentary", delegationId, note)
+        ? this.append(call, "commentary", delegationId, note, [])
         : this.appendDesktopReport(call, note.label, note.report, delegationId, contents);
     if (!sent) return false;
     if (status) this.desktopEvidence("reply", contents);
@@ -7411,6 +7441,8 @@ export class OpenAiLiveGateway {
       reason === "conversation" || reason === "status" || reason === "stop" ? reason : "withheld",
     );
     call.claimed.add(turn);
+    if (isPlaced(turn) || reason === "conversation" || reason === "status" || reason === "stop")
+      this.resolveLook(call, turn);
     call.heldBack.set(turn, openAiPrompts(call.locale).desktopRetired);
     const work = call.desktopWork;
     const question =
@@ -7533,7 +7565,10 @@ export class OpenAiLiveGateway {
       const stale = turn.attempt !== attempt;
       if (verdict === "ordinary") {
         if (!stale) this.promoteNonVisualTurn(call, turn);
-      } else if (verdict === "screen" || !stale) turn.unsettled = verdict;
+      } else if (verdict === "screen" || !stale) {
+        turn.unsettled = verdict;
+        if (verdict === "screen") this.resolveLook(call, turn);
+      }
       this.diagnose(call, "turn.screen_judge", {
         startMs: turn.startMs,
         reason,
@@ -7614,6 +7649,14 @@ export class OpenAiLiveGateway {
     );
   }
 
+  private resolveLook(call: ActiveCall, turn: DialogueTurn) {
+    if (turn.shown || turn.analysis || this.isForgotten(call, turn)) return;
+    turn.shown = true;
+    call.sources.add(SHOWN);
+    if (turn.startMs !== undefined) this.memoryObserver?.turnResolved(call, turn.startMs);
+    this.recordAnswers(call, turn);
+  }
+
   private isExchangeKept(call: ActiveCall, { question, without }: Exchange): boolean {
     if (question) return !question.visual && !question.analysis && !!question.recorded;
     return without ? without === "empty" : !this.maySeeScreen(call);
@@ -7650,7 +7693,18 @@ export class OpenAiLiveGateway {
     if (isForgotten && answer.recorded) return;
     const withheld =
       isForgotten || !exchanges.every((exchange) => this.isExchangeKept(call, exchange));
-    if (answer.recorded && !!answer.withheld === withheld) return;
+    const shown =
+      !isForgotten &&
+      withheld &&
+      !answer.isNotShown &&
+      exchanges.every(
+        (exchange) =>
+          (exchange.question?.shown && !exchange.question.analysis) ||
+          this.isExchangeKept(call, exchange),
+      );
+    if (answer.recorded && !!answer.withheld === withheld && !!answer.shown === shown) return;
+    answer.shown = shown || undefined;
+    if (shown) answer.sources = joinSources([answer.sources ?? "unknown", SHOWN]);
     answer.withheld = withheld;
     const undecided = exchanges.some(({ question, without }) =>
       question
@@ -7712,6 +7766,7 @@ export class OpenAiLiveGateway {
       startMs: turn.startMs,
       endMs: turn.endMs ?? turn.startMs,
       visual: visual || turn.isNotShown === true,
+      ...(turn.role === "assistant" && turn.shown && { shown: true }),
       ...(turn.isNotShown && { isNotShown: true }),
       ...(this.isTalkedOver(call, turn) && { spokenOver: true }),
       ...recordedAfterHidden(turn, call.providerSessionId),
@@ -8466,7 +8521,7 @@ export class OpenAiLiveGateway {
       const gone = !turn.screenOffer;
       this.claimVisualTurn(call, turn, "voice", delegationId, folded, undefined, gone);
       if (gone && !delegationId)
-        this.append(call, "thinking", undefined, openAiPrompts(call.locale).visualClearedNote);
+        this.append(call, "thinking", undefined, openAiPrompts(call.locale).visualClearedNote, []);
       return true;
     }
     const speech = turn.desktopSpeech;
@@ -8644,9 +8699,9 @@ export class OpenAiLiveGateway {
         turn.offeredScreen === "unclear" ? androidScreenUnclear : androidScreenNotNeeded,
       );
     }
-    if (isPlaced(turn)) return this.recordAnswers(call, turn);
+    if (isPlaced(turn)) return this.resolveLook(call, turn);
     turn.visual = false;
-    if (turn.startMs !== undefined) this.memoryObserver?.turnOrdinary(call, turn.startMs);
+    if (turn.startMs !== undefined) this.memoryObserver?.turnResolved(call, turn.startMs);
     this.publish(call, turn, false);
     this.recordAnswers(call, turn);
   }
@@ -8666,7 +8721,7 @@ export class OpenAiLiveGateway {
     cleared = false,
     references?: readonly string[],
   ): void {
-    call.sources.add("kept-out");
+    this.resolveLook(call, turn);
     const androidScreen = route === "voice" ? this.offeredTo(turn) : undefined;
     if (androidScreen) {
       // The phone gives its text once. Words heard since then were not said to another screen.
@@ -8833,7 +8888,7 @@ export class OpenAiLiveGateway {
           !state.progress &&
           this.currentDesktopOwner(call, state)
         )
-          this.append(call, "thinking", undefined, openAiPrompts(call.locale).desktopPending);
+          this.append(call, "thinking", undefined, openAiPrompts(call.locale).desktopPending, []);
         const action = turn.desktopPhrase ? "instant" : "action";
         if (desktopMode) this.desktopRoute(route === "desktop" ? action : "read", call, turn);
         return result;
@@ -8960,7 +9015,7 @@ export class OpenAiLiveGateway {
       notice.pending = undefined;
       return;
     }
-    notice.pending = this.append(call, "thinking", undefined, content) ? undefined : content;
+    notice.pending = this.append(call, "thinking", undefined, content, []) ? undefined : content;
   }
 
   offerAndroidScreen(
@@ -9017,7 +9072,7 @@ export class OpenAiLiveGateway {
     if (call.open.user && !call.open.user.visualCleared) {
       call.open.user.armedCapture = arm;
     }
-    this.append(call, "thinking", undefined, openAiPrompts(call.locale).visualArmedNote);
+    this.append(call, "thinking", undefined, openAiPrompts(call.locale).visualArmedNote, []);
     return true;
   }
 
@@ -9030,7 +9085,13 @@ export class OpenAiLiveGateway {
       call.open.assistant?.visualAnswer === "desktop"
     ) {
       // Appended instructions can cut short speech already submitted to Live.
-      this.append(call, "instructions", undefined, openAiPrompts(call.locale).desktopStopUpdate);
+      this.append(
+        call,
+        "instructions",
+        undefined,
+        openAiPrompts(call.locale).desktopStopUpdate,
+        [],
+      );
     }
     const speech = call.desktopSpeech;
     if (speech || call.desktopWork) {
@@ -9110,7 +9171,7 @@ export class OpenAiLiveGateway {
     }
     this.reportLooks(call);
     if (!input.preserveArm)
-      this.append(call, "thinking", undefined, openAiPrompts(call.locale).visualClearedNote);
+      this.append(call, "thinking", undefined, openAiPrompts(call.locale).visualClearedNote, []);
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
     return true;
   }
@@ -9148,7 +9209,9 @@ export class OpenAiLiveGateway {
       );
     for (const id of state.delegationIds) {
       if (state.desktopMode) this.tell(call, id, openAiPrompts(call.locale).desktopRetired);
-      else if (!this.append(call, "conclude", id, openAiPrompts(call.locale).visualClearedNote)) {
+      else if (
+        !this.append(call, "conclude", id, openAiPrompts(call.locale).visualClearedNote, [])
+      ) {
         (state.pendingClearDelegations ??= new Set()).add(id);
       }
     }
@@ -9326,7 +9389,7 @@ export class OpenAiLiveGateway {
       );
     for (const id of state.delegationIds) {
       if (state.desktopMode) this.tell(call, id, openAiPrompts(call.locale).desktopRetired);
-      else if (!this.append(call, "conclude", id, this.failedNote(call, state))) {
+      else if (!this.append(call, "conclude", id, this.failedNote(call, state), [])) {
         (state.pendingFailDelegations ??= new Set()).add(id);
       }
     }
@@ -9371,8 +9434,14 @@ export class OpenAiLiveGateway {
       !(report
         ? this.appendDesktopReport(call, [label, ...spokenSince].join(" "), report, delegationId)
         : isAnswered
-          ? this.append(call, "thinking", undefined, answeredMeanwhile(summary), undefined, true)
-          : this.append(call, "commentary", delegationId, [...spokenSince, summary].join("\n\n")))
+          ? this.append(call, "thinking", undefined, answeredMeanwhile(summary), SHOWN, true)
+          : this.append(
+              call,
+              "commentary",
+              delegationId,
+              [...spokenSince, summary].join("\n\n"),
+              SHOWN,
+            ))
     )
       return false;
     this.expectFromLook(call, state.desktopMode !== undefined);
@@ -9412,6 +9481,7 @@ export class OpenAiLiveGateway {
           state.desktopMode
             ? openAiPrompts(call.locale).desktopRetired
             : openAiPrompts(call.locale).visualAlreadyAnswered,
+          [],
         );
     }
     // Wait a full quiet beat after delivering a visual answer so queued watch nudges never
@@ -9427,7 +9497,7 @@ export class OpenAiLiveGateway {
       if (state.failed && state.pendingFailDelegations?.size) {
         const pendingIds = Array.from(state.pendingFailDelegations);
         for (const id of pendingIds) {
-          if (this.append(call, "conclude", id, this.failedNote(call, state))) {
+          if (this.append(call, "conclude", id, this.failedNote(call, state), [])) {
             state.pendingFailDelegations.delete(id);
           }
         }
@@ -9436,7 +9506,7 @@ export class OpenAiLiveGateway {
       if (state.cleared && state.pendingClearDelegations?.size) {
         const pendingIds = Array.from(state.pendingClearDelegations);
         for (const id of pendingIds) {
-          if (this.append(call, "conclude", id, openAiPrompts(call.locale).visualClearedNote)) {
+          if (this.append(call, "conclude", id, openAiPrompts(call.locale).visualClearedNote, [])) {
             state.pendingClearDelegations.delete(id);
           }
         }
@@ -10368,7 +10438,7 @@ export class OpenAiLiveGateway {
       }
       if (
         !call.camera &&
-        !this.append(call, "thinking", undefined, openAiPrompts(call.locale).cameraOnNote)
+        !this.append(call, "thinking", undefined, openAiPrompts(call.locale).cameraOnNote, SHOWN)
       ) {
         call.pendingCameraSync = "on";
         call.pendingCapabilities = { force: true };
@@ -10388,7 +10458,7 @@ export class OpenAiLiveGateway {
       call.open.assistant
     )
       return false;
-    return this.append(call, "thinking", undefined, clip(text, 600, ""), undefined, true);
+    return this.append(call, "thinking", undefined, clip(text, 600, ""), SHOWN, true);
   }
 
   /**
@@ -10418,7 +10488,7 @@ export class OpenAiLiveGateway {
       }
       if (
         call.screenVideo !== "on" &&
-        !this.append(call, "thinking", undefined, this.screenVideoOnNote(call.locale))
+        !this.append(call, "thinking", undefined, this.screenVideoOnNote(call.locale), SHOWN)
       ) {
         call.pendingScreenVideoSync = "on";
         call.pendingCapabilities = { force: true };
@@ -10447,6 +10517,7 @@ export class OpenAiLiveGateway {
             "thinking",
             undefined,
             this.screenVideoOffNote(call.locale),
+            [],
           );
           call.screenVideo = told ? undefined : "ending";
         }
@@ -11484,7 +11555,13 @@ export class OpenAiLiveGateway {
       call.camera = undefined;
       return true;
     }
-    const told = this.append(call, "thinking", undefined, openAiPrompts(call.locale).cameraOffNote);
+    const told = this.append(
+      call,
+      "thinking",
+      undefined,
+      openAiPrompts(call.locale).cameraOffNote,
+      [],
+    );
     call.camera = told ? undefined : "ending";
     return told;
   }

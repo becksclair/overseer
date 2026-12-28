@@ -35,6 +35,7 @@ function randomness(seed: number) {
 const VERDICTS = ["ordinary", "screen", "unsure", "failed"] as const;
 type Verdict = (typeof VERDICTS)[number] | "open" | "never";
 type Judged = { verdict: Verdict };
+const resolved = ({ verdict }: Judged) => verdict === "ordinary" || verdict === "screen";
 type Spoken = { text: string; isOwner: boolean; call: Call; asked?: Judged; isCleared?: true };
 /** Something the call got, or may have got, before the turn at `at` was said. */
 type Limit = { at: number; cause: "source" | "reset" | Judged };
@@ -48,13 +49,13 @@ class Model {
   #asked: Judged | undefined;
 
   isKept({ call, isOwner, asked }: Spoken, at: number): boolean {
-    // A turn about the screen stays out with what she answers to it.
-    if (asked && asked.verdict !== "ordinary") return false;
+    // A resolved look keeps the answer. The visual question itself stays out.
+    if (asked && (isOwner ? asked.verdict !== "ordinary" : !resolved(asked))) return false;
     return !call.limits.some(
       (limit) =>
         limit.at <= at &&
         (limit.cause === "reset" ||
-          (!isOwner && (limit.cause === "source" || limit.cause.verdict !== "ordinary"))),
+          (!isOwner && (limit.cause === "source" || !resolved(limit.cause)))),
     );
   }
 
@@ -89,7 +90,7 @@ class Model {
   takeOver() {
     this.#asked = undefined;
     const isLimited = this.call.limits.some(
-      ({ cause }) => typeof cause === "string" || cause.verdict !== "ordinary",
+      ({ cause }) => typeof cause === "string" || !resolved(cause),
     );
     if (isLimited) this.limit("source");
   }

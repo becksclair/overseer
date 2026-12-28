@@ -11,6 +11,8 @@ export const SOURCE_KINDS = [
   "web",
   "files",
   "coding",
+  /** What the owner showed on camera or screen. Only words travel. */
+  "shown",
   /** Long-term memory. */
   "memory",
   /** Another session of the owner. */

@@ -19,6 +19,8 @@ import { UsageStore } from "./usage-store.ts";
 
 /** What plugins read that have a kind of their own. */
 const PLUGIN_KINDS: Readonly<Record<string, SourceKind>> = {
+  "cam-kontrol": "shown",
+  "sky-cua": "shown",
   whatsapp: "whatsapp",
   "whatsapp-mcp": "whatsapp",
   fastmail: "mail",
@@ -29,8 +31,8 @@ const PLUGIN_KINDS: Readonly<Record<string, SourceKind>> = {
   obsidian: "notes",
   "obsidian-mcp": "notes",
 };
-/** They show a camera or a screen, or hold secrets. */
-const KEPT_OUT_PLUGINS: ReadonlySet<string> = new Set(["cam-kontrol", "sky-cua", "onepassword"]);
+/** These plugins can carry secrets. */
+const KEPT_OUT_PLUGINS: ReadonlySet<string> = new Set(["onepassword"]);
 
 /** What a result of this plugin's tools comes from. */
 export const pluginSources = (plugin: string): Sources =>
@@ -291,8 +293,7 @@ export const callOf = (database: Database, sessionId: string, leg: string): stri
   new UsageStore(database).logicalCallForLeg(sessionId, leg) ?? leg;
 
 /*
- * What a model that reads after a call does not get, as it may repeat what a camera, a screen or
- * another private source showed: a spoken reply, or what a task said about its work, that is
+ * What a model that reads after a call does not get, as it may repeat a private source: a spoken reply, or what a task said about its work, that is
  * `kept-out`. What nobody recorded anything for, as before there were labels, is told as before.
  * The request and the title stay, and the owner's own history keeps every word. A recap leaves the
  * title out too, because her voice wrote it and other sessions read it. The call that goes on,
@@ -622,7 +623,7 @@ export function labelPointer(
 }
 
 /**
- * A turn that might have been about the screen was not, so it limits its call no longer. The
+ * A turn that might have been about the screen was resolved, so it limits its call no longer. The
  * pointers of what was made from the replies since then have to say so too.
  */
 export function clearTurn(

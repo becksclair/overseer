@@ -542,7 +542,7 @@ describe("what memory may keep of a call", () => {
     r.gateway.setMemoryObserver({
       contextUnnamed() {},
       turnUndecided() {},
-      turnOrdinary() {},
+      turnResolved() {},
       lastWords() {},
       turnsSettled: () => settled.push(!r.gateway.hasUnsettledTurns(ids)),
     });
@@ -572,7 +572,7 @@ describe("what memory may keep of a call", () => {
     r.gateway.setMemoryObserver({
       contextUnnamed: () => heard.push("context"),
       turnUndecided: (_, startMs) => heard.push(`undecided ${startMs}`),
-      turnOrdinary: (_, startMs) => heard.push(`ordinary ${startMs}`),
+      turnResolved: (_, startMs) => heard.push(`ordinary ${startMs}`),
       turnsSettled() {},
       lastWords() {},
     });
@@ -596,16 +596,33 @@ describe("what memory may keep of a call", () => {
     expect(r.turns.at(-1)).toMatchObject({ role: "assistant", sources: "kept-out" });
   });
 
-  test("words about the screen stay out, and so does what she says from then on", async () => {
+  test("a resolved look and later replies are saved with their source", async () => {
     const r = dialogueHarness({ inspection: true, intent: "visual" });
+    const limits = new Set<number>();
+    const lifted: number[] = [];
+    r.gateway.setMemoryObserver({
+      contextUnnamed() {
+        throw new Error("A resolved look must not limit the call");
+      },
+      turnUndecided(_, at) {
+        limits.add(at);
+      },
+      turnResolved(_, at) {
+        if (limits.delete(at)) lifted.push(at);
+      },
+      turnsSettled() {},
+      lastWords() {},
+    });
     await r.start();
     r.pair();
-    await Bun.sleep(100);
+    await until(() => memorable(r.turns).includes(155));
     r.state.intent = "none";
     r.pair(400);
-    await Bun.sleep(100);
+    await until(() => memorable(r.turns).includes(455) && !limits.size);
     r.gateway.closeCall("voice-1");
-    expect(memorable(r.turns)).toEqual([400]);
+    expect(lifted).toEqual([100, 400]);
+    expect(memorable(r.turns)).toEqual([155, 400, 455]);
+    expect(r.turns.at(-1)?.sources).toMatchObject([{ kind: "shown" }]);
   });
 
   test("an answer that was over before its question opened Analysis Mode is taken back too", async () => {
@@ -633,7 +650,7 @@ describe("what memory may keep of a call", () => {
       contextUnnamed: (call) => void unnamed.push(call),
       turnsSettled() {},
       turnUndecided() {},
-      turnOrdinary() {},
+      turnResolved() {},
       lastWords() {},
     });
     await r.start();

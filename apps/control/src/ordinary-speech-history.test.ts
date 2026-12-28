@@ -14,7 +14,7 @@ import { conversation } from "./spoken-conversation-fixture.ts";
 
 const texts = (turns: readonly { text: string }[]) => turns.map(({ text }) => text);
 
-test("a new call remembers ordinary speech from one that could see the screen, never half an exchange", async () => {
+test("a new call remembers ordinary speech and the answer to a resolved look", async () => {
   using timers = stoppedClock();
   const lastWords = Promise.withResolvers<void>();
   const { call, say, kept, created, close } = await conversation({
@@ -44,6 +44,7 @@ test("a new call remembers ordinary speech from one that could see the screen, n
     const remembered = [
       "My sister lands on Friday.",
       "I bet you've missed her.",
+      "Which COBALT?",
       "And tell her that",
     ];
     expect(kept()).toEqual(remembered);
@@ -52,7 +53,7 @@ test("a new call remembers ordinary speech from one that could see the screen, n
     const places = remembered.map((text) => second!.lastIndexOf(text));
     expect(places).not.toContain(-1);
     expect(places).toEqual(places.toSorted((a, b) => a - b));
-    expect(second).not.toContain("COBALT");
+    expect(second).not.toContain("What does COBALT mean there?");
   } finally {
     lastWords.resolve();
     await close();
@@ -823,7 +824,7 @@ test("a daemon stops at once when no words are open", async () => {
 });
 
 test.each(["screen", "ordinary"] as const)(
-  "the next call hears the last words of a camera call only if they were ordinary (%s)",
+  "the next call hears the answer after either verdict on a camera call (%s)",
   async (verdict) => {
     using timers = stoppedClock();
     const camera = { on: false };
@@ -841,9 +842,12 @@ test.each(["screen", "ordinary"] as const)(
       expect((await timers.through(call("POST"))).ok).toBe(true);
       const ordinary = verdict === "ordinary";
       expect(kept()).toEqual(
-        ordinary ? ["What does COBALT mean there?", "COBALT is the blue one."] : [],
+        ordinary
+          ? ["What does COBALT mean there?", "COBALT is the blue one."]
+          : ["COBALT is the blue one."],
       );
-      expect(created[1]!.includes("COBALT")).toBe(ordinary);
+      expect(created[1]).toContain("COBALT is the blue one.");
+      expect(created[1]!.includes("What does COBALT mean there?")).toBe(ordinary);
     } finally {
       await close();
     }
@@ -874,6 +878,7 @@ describe("a call that goes on", () => {
     // Only a lost connection ends Analysis Mode here.
     if (what === "analysis" && lost === "nothing") return before;
     if (what === "nothing") return [...before, ...after];
+    if (what === "screen" || what === "a screen verdict") return [...before, look[1], ...after];
     if (what === "an ordinary verdict") return [...before, ...look, ...after];
     if (what !== "no verdict yet") return [...before, after[0]];
     // The verdict comes just before the hangup, and is that the words were ordinary.
@@ -988,7 +993,7 @@ test("words that the daemon's stop cut short count as about the screen for the c
 });
 
 test.each(["ordinary", "screen", "unsure"] as const)(
-  "what she says while a verdict is open waits for it, and is kept if the words were ordinary (%s)",
+  "what she says waits for a verdict and is kept for ordinary speech and resolved looks (%s)",
   async (verdict) => {
     using timers = stoppedClock();
     const judged = Promise.withResolvers<void>();
@@ -1025,18 +1030,12 @@ test.each(["ordinary", "screen", "unsure"] as const)(
       say("output", "Any time.", 1_000);
       await timers.pass(80);
       expect((await timers.through(call("DELETE"))).ok).toBe(true);
-      expect(remember()).toEqual(
-        verdict === "ordinary"
-          ? [
-              "What about COBALT?",
-              "When does the ferry leave?",
-              "Thanks.",
-              "It is blue.",
-              "At nine, by the blue sign.",
-              "Any time.",
-            ]
-          : ["When does the ferry leave?", "Thanks."],
-      );
+      expect(remember()).toEqual([
+        ...(verdict === "ordinary" ? ["What about COBALT?"] : []),
+        "When does the ferry leave?",
+        "Thanks.",
+        ...(verdict === "unsure" ? [] : ["It is blue.", "At nine, by the blue sign.", "Any time."]),
+      ]);
     } finally {
       judged.resolve();
       await close();

@@ -22,6 +22,7 @@ import {
   clearTurn,
   hiddenReplies,
   isHiddenReply,
+  parseSources,
   pluginSources,
   recordedSources,
   recordSources,
@@ -47,8 +48,8 @@ function openLedger() {
       return ledger;
     },
     /** Changes the file as another version of the daemon left it, and opens it again. */
-    reopen(sql: string) {
-      ledger.database.exec(sql);
+    reopen(sql?: string) {
+      if (sql) ledger.database.exec(sql);
       ledger.close();
       return (ledger = new Ledger(path));
     },
@@ -448,10 +449,22 @@ test("a ledger that cannot hold labels never offers a labelled answer to memory"
   ]);
 });
 
-test("a plugin is known by its name, and one that shows a camera or a secret stays out", () => {
+test("a restart keeps older exclusions and an unknown kind fails closed", () => {
+  const file = openLedger();
+  startSession(file.ledger, "today");
+  const task = exchange(file.ledger, "today", "What do you see?", "A blue boat");
+  recordSources(file.ledger.database, "today", task, "kept-out");
+  const { database } = file.reopen();
+  expect(recordedSources(database, "today", task)).toBe("kept-out");
+  expect(parseSources('[{"kind":"future-kind"}]')).toBe("kept-out");
+});
+
+test("camera and screen plugins have a label, while the password store stays out", () => {
+  expect(pluginSources("onepassword")).toBe("kept-out");
   expect(pluginSources("whatsapp-mcp")).toEqual([{ kind: "whatsapp", ref: "whatsapp-mcp" }]);
   expect(pluginSources("tide-tables")).toEqual([{ kind: "connector", ref: "tide-tables" }]);
-  expect(pluginSources("cam-kontrol")).toBe("kept-out");
+  for (const ref of ["cam-kontrol", "sky-cua"])
+    expect(pluginSources(ref)).toEqual([{ kind: "shown", ref }]);
 });
 
 test("what a call is told of its own accord brings the labels of what it was made from", () => {

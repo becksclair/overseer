@@ -1159,7 +1159,9 @@ describe("protocol envelopes", () => {
 
     for (const source of ["android", "openai", "operator", "consult"])
       expect(() => parseCommandEnvelope({ ...command, source })).toThrow();
-    expect(() => parseCommandEnvelope({ ...command, ingestionPolicy: "eligible" })).toThrow();
+    expect(parseCommandEnvelope({ ...command, ingestionPolicy: "eligible" }).ingestionPolicy).toBe(
+      "eligible",
+    );
     const { taskId: _omitted, ...withoutTaskId } = command;
     expect(() => parseCommandEnvelope(withoutTaskId)).toThrow();
   });

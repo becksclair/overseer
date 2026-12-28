@@ -62,7 +62,7 @@ export function desktopWindowLookup(owner: ControlIdentity) {
         },
         taskId,
       ),
-      ingestionPolicy: "exclude" as const,
+      ingestionPolicy: "eligible" as const,
     };
   };
 }

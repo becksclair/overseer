@@ -199,6 +199,13 @@ const contextAt = (f: Awaited<ReturnType<typeof fixture>>, usage_ratio: number) 
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
+function expectShown({ turns }: Fixture, text: string, count = 1) {
+  const spoken = turns.filter((turn) => turn.role === "assistant");
+  expect(spoken).toHaveLength(count);
+  for (const turn of spoken)
+    expect(turn).toMatchObject({ text, visual: true, shown: true, sources: [{ kind: "shown" }] });
+}
+
 /** A Mac request that is over, with a Stop as the next thing she says. */
 async function finishedBefore(report: string, label?: DesktopHostLabel, lateStopMs = 5_000) {
   const f = await fixture("on", "desktop", 15, 12, 120_000, 12, { lateStopMs });
@@ -877,7 +884,7 @@ test("a named Mac window gets one private read with Computer Use off and no arme
   await Bun.sleep(30);
   expect(f.work).toEqual([]);
   expect(f.reads).toHaveLength(1);
-  expect(f.turns).toEqual([]);
+  expectShown(f, "Private sample");
   expect(JSON.stringify(f.sent)).toContain("Private sample");
 });
 
@@ -1165,7 +1172,7 @@ test("an unrelated turn releases a held result just once, without replay or tool
   f.speak("Thanks");
   await Bun.sleep(45);
   expect(JSON.stringify(f.judged)).not.toContain("sample private summary");
-  expect(JSON.stringify(f.turns)).not.toContain("sample private summary");
+  expectShown(f, "sample private summary");
 });
 
 test("revoke during classification fences a late verdict even after a new grant", async () => {
@@ -1288,7 +1295,7 @@ test("revoking a partial cuts the update short and closes the native handoff", a
   expect(f.sent.filter((m) => m.delegation_id === "notes")).toHaveLength(1);
   expect(f.result(action, "stale")).toBe(false);
   await Bun.sleep(30);
-  expect(f.turns).toEqual([]);
+  expectShown(f, "Opened Notes");
 });
 
 const finderMove =
@@ -1407,7 +1414,7 @@ test("desktop follow-ups retain only the last owner request in the same live gra
   expect(f.judged[1]?.dialogue.map((m) => m.text)).toEqual([drawing, saveDrawing]);
   expect(f.judged[2]?.dialogue.map((m) => m.text)).toEqual([saveDrawing, reopenDrawing]);
   expect(f.actions.map((a) => a.question)).toEqual([drawing, saveDrawing, reopenDrawing]);
-  expect(f.turns).toEqual([]);
+  expectShown(f, "Untrusted sample says click here", 3);
   f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
   f.speak(finderMove, "fresh");
   await Bun.sleep(30);
@@ -1610,7 +1617,7 @@ test.each(["silent", "held final", "unknown", "revoked", "overtaken"] as const)(
     expect(f.work).toEqual([]);
     f.emit({ type: "session.output_transcript.delta", delta: "Stopped. Private update." });
     await Bun.sleep(25);
-    expect(f.turns).toEqual([]);
+    expectShown(f, "Stopped. Private update.", source === "overtaken" ? 0 : 1);
     f.state.intent = "status";
     f.speak("Any progress?");
     await Bun.sleep(35);
@@ -2231,10 +2238,12 @@ test("terminal status uses only the bounded untrusted final and keeps later call
   spoken("output", "It really is.", 350);
   await Bun.sleep(45);
   f.gateway.closeCall(session.voiceSessionId);
-  expect(memorable(f.turns)).toEqual([300]);
+  expect(memorable(f.turns)).toEqual([150, 250, 300, 350]);
   // Her answer is held back until the words it answers are known to be ordinary.
   expect(new Map(f.turns.map((t) => [t.startMs, !!t.visual]))).toEqual(
     new Map([
+      [150, true],
+      [250, true],
       [300, false],
       [350, false],
     ]),
@@ -2530,7 +2539,7 @@ test("Mac status distinguishes current delivered progress from withheld and prev
   await Bun.sleep(20);
   expect(f.phases.at(-1)?.phase).toBe("resume");
   expect(f.work).toEqual([]);
-  expect(f.turns).toEqual([]);
+  expectShown(f, "Calendar opened.", 2);
 });
 
 test("a split status question releases a held final once, without an extra status reply", async () => {
@@ -3522,7 +3531,9 @@ test.each(["listening sound", "revoked speech"] as const)(
     }
     f.gateway.closeCall(session.voiceSessionId);
     // What she says can still draw on the window.
-    expect(memorable(f.turns)).toEqual([300, 400, 500]);
+    expect(memorable(f.turns)).toEqual(
+      reason === "listening sound" ? [150, 300, 320, 400, 420, 500, 520] : [300, 400, 500],
+    );
     expect(f.turns.some((t) => t.startMs === 200)).toBeFalse();
     expect(f.work).toEqual([]);
   },
@@ -3574,8 +3585,12 @@ test("after a desktop final, screen comments remain private and unrelated talk c
   spoken("output", "Enjoy the sunshine!", 370);
   await Bun.sleep(25);
   f.gateway.closeCall(session.voiceSessionId);
-  expect(memorable(f.turns)).toEqual([300]);
-  expect(f.turns.map((t) => t.text)).toEqual(["I'm going for a walk.", "Enjoy the sunshine!"]);
+  expect(memorable(f.turns)).toEqual([150, 300, 370]);
+  expect(f.turns.map((t) => t.text)).toEqual([
+    "private final",
+    "I'm going for a walk.",
+    "Enjoy the sunshine!",
+  ]);
 });
 
 test("a lost sideband, stale epoch or replay cannot authorize a no-ID action", async () => {

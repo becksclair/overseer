@@ -4240,7 +4240,7 @@ describe("Fireworks foreground Brain", () => {
       { type: "image_url", image_url: { url: `data:image/png;base64,${sample}` } },
     ]);
     const result = toolResults(transcripts)[0];
-    expect(result.details).toBe("exclude-from-memory");
+    expect(result.details).toBe("owner-shown");
     expect(result.content).toHaveLength(1);
     expect(result.content[0].text).toBe(label);
     expect(result.content[0].text).toContain("Pixels are available only to the immediate reply.");
@@ -4255,7 +4255,13 @@ describe("Fireworks foreground Brain", () => {
     expect(texts(await untilTerminal(followup))).toEqual(["Foreground reply"]);
     expect(wire).toHaveLength(3);
     expect(calls).toHaveLength(1);
-    expect(captures(transcripts).map((entry) => entry.role)).toEqual(["user", "user"]);
+    expect(captures(transcripts).map((entry) => entry.role)).toEqual([
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+    ]);
+    expect(captures(transcripts).at(-1)?.sources).toEqual([{ kind: "shown", isCarried: true }]);
     expect(JSON.stringify([events, transcripts.commits, wire[0], ...wire.slice(2)])).not.toMatch(
       /iVBOR|image_url|data:image|computerUse|Unverified narration/u,
     );
@@ -5024,7 +5030,8 @@ describe("Fireworks foreground Brain", () => {
     expect(receipts[1]).toContain("A screenshot was captured for this step.");
     expect(receipts[2]).toBe(receipts[1]);
     expect(wire[3]).not.toContain("History excludes");
-    expect(captures(transcripts).map((c) => c.role)).toEqual(["user"]);
+    expect(captures(transcripts).map((c) => c.role)).toEqual(["user", "assistant"]);
+    expect(captures(transcripts).at(-1)?.sources).toEqual([{ kind: "shown" }]);
     await manager.close();
     const resumed = await open().bind(operator.target);
     await resumed.dispatch(prompt, { tools });

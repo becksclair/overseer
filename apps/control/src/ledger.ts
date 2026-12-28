@@ -768,6 +768,8 @@ export type TaskDispatch = {
   /** Which of her threads does it. */
   lane: OperatorLane;
   ingestionPolicy: CommandEnvelope["ingestionPolicy"];
+  /** A snapshot handoff, with the separate untrusted diagnosis if supplied. */
+  snapshotDiagnosis?: string;
   requiredLookup?: "contact" | "drive" | "window" | "desktop";
   transcriptTail?: TaskSteerTranscriptTail;
   /** The voice had asked the owner something private right before. */
@@ -4528,6 +4530,7 @@ export class Ledger {
     completedAt: string,
     desktop = false,
     needsOwner = false,
+    snapshotDiagnosis?: string,
   ): void {
     const generation = this.database
       .query<{ history_generation: number }, []>(
@@ -4570,7 +4573,7 @@ export class Ledger {
         command.protocolVersion,
         command.type,
         hash,
-        JSON.stringify(stored),
+        JSON.stringify(snapshotDiagnosis === undefined ? stored : { ...stored, snapshotDiagnosis }),
         receiptState,
         JSON.stringify(outcome),
         command.createdAt,
@@ -4955,6 +4958,7 @@ export class Ledger {
       queued = false,
       transcriptTailOf,
       desktop = false,
+      snapshotDiagnosis,
       needsOwner = false,
       isElsewhere = false,
       afterHiddenQuestion,
@@ -4966,6 +4970,7 @@ export class Ledger {
       /** The command whose transcript this one takes along. */
       transcriptTailOf?: string;
       desktop?: boolean;
+      snapshotDiagnosis?: string;
       needsOwner?: boolean;
       /** An answer from another device, which was checked. This session may have reconnected since. */
       isElsewhere?: boolean;
@@ -5111,7 +5116,15 @@ export class Ledger {
         })),
       };
       const completedAt = new Date().toISOString();
-      this.insertCommandReceipt(command, hash, outcome, completedAt, desktop, needsOwner);
+      this.insertCommandReceipt(
+        command,
+        hash,
+        outcome,
+        completedAt,
+        desktop,
+        needsOwner,
+        snapshotDiagnosis,
+      );
       if (command.type === "TaskSteer") {
         const taskId = command.taskId ?? command.commandId;
         if (lane === "chat") this.beginChatInside(command.sessionId, completedAt);
@@ -8338,11 +8351,17 @@ export class Ledger {
   private mapDispatch(row: TaskDispatchRow): TaskDispatch {
     const receipt = this.database
       .query<
-        { eligible: number; needsOwner: number; lookup: TaskDispatch["requiredLookup"] | null },
+        {
+          eligible: number;
+          needsOwner: number;
+          snapshotDiagnosis: string | null;
+          lookup: TaskDispatch["requiredLookup"] | null;
+        },
         [string]
       >(`
         SELECT json_extract(envelope_json, '$.ingestionPolicy') IS 'eligible' AS eligible,
                json_extract(envelope_json, '$.needsOwnerConnection') IS 1 AS needsOwner,
+               envelope_json ->> '$.snapshotDiagnosis' AS snapshotDiagnosis,
                CASE WHEN json_extract(envelope_json, '$.requiresContactSelection') IS 1 THEN 'contact'
                     WHEN json_extract(envelope_json, '$.requiresDriveSelection') IS 1 THEN 'drive'
                     WHEN json_extract(envelope_json, '$.requiresWindowSelection') IS 1 THEN 'window'
@@ -8364,6 +8383,7 @@ export class Ledger {
       lane: row.lane,
       ingestionPolicy: receipt?.eligible ? "eligible" : "exclude",
       ...(receipt?.lookup && { requiredLookup: receipt.lookup }),
+      ...(receipt?.snapshotDiagnosis != null && { snapshotDiagnosis: receipt.snapshotDiagnosis }),
       ...(transcriptTail ? { transcriptTail } : {}),
       ...(picked?.afterHiddenQuestion && { afterHiddenQuestion: true }),
       state: row.state,
