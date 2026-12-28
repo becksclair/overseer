@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { StandingInstruction } from "@overseer/protocol";
 import { deleteReminderTool, changeReminderTool } from "./reminder-changes.ts";
-import type { ReminderClock, ReminderDefinition } from "./reminders.ts";
+import type { ReminderDefinition, ReminderStore } from "./reminders.ts";
 import type { StandingInstructionStore } from "./standing-instructions.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { stopWatchingT3ThreadTool, watchT3ThreadTool } from "./t3-watch-tools.ts";
@@ -18,8 +18,10 @@ export type DoneThing =
   | { kind: "rule"; did: "refused"; id: string; text?: string }
   | { kind: "thread"; did: "watched" | "unwatched"; id: string; title?: string | undefined };
 
-/** What became of a standing rule. */
-export type RuleChange = Exclude<Extract<DoneThing, { kind: "rule" }>, { did: "refused" }>;
+/** What became of a standing rule or a reminder, which the owner has to hear of in any case. */
+export type SavedThing = Exclude<DoneThing, { did: "refused" } | { kind: "thread" }>;
+
+export const idOf = (what: DoneThing) => (what.kind === "reminder" ? what.reminder.id : what.id);
 
 /** What a request has done so far. It may go on, as while a card of it waits for an answer. */
 export type WorkDone = {
@@ -40,25 +42,24 @@ export type KeptForWish = {
 };
 
 type Records = {
-  reminders: Pick<ReminderClock, "list">;
+  reminders: Pick<ReminderStore, "scheduled" | "paused">;
   rules: Pick<StandingInstructionStore, "list">;
   watcher: Pick<T3ThreadWatcher, "listWatches"> | undefined;
 };
 
 /** One for each thing, so that what becomes of it later replaces what was done to it before. */
 export function doneKey({ what }: Pick<WorkDone, "what">) {
-  const id = what.kind === "reminder" ? what.reminder.id : what.id;
   // Another program chooses the ID of a thread, and it can be as long as a whole key.
-  return `done:${what.kind}:${createHash("sha256").update(id).digest("hex")}`;
+  return `done:${what.kind}:${createHash("sha256").update(idOf(what)).digest("hex")}`;
 }
 
 const fields = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
 
-const allReminders = ({ reminders }: Records): ReminderDefinition[] => {
-  const { reminders: scheduled, pausedReminders } = reminders.list();
-  return [...scheduled, ...pausedReminders];
-};
+const allReminders = ({ reminders }: Records): ReminderDefinition[] => [
+  ...reminders.scheduled(),
+  ...reminders.paused(),
+];
 
 type Change = "saved" | "changed" | "deleted";
 const aboutReminder = (did: Change, reminder: ReminderDefinition | undefined) =>
@@ -74,16 +75,6 @@ const ifDone =
     return said[field] === true ? done(said) : undefined;
   };
 
-/** Whether the rule is still as this left it. */
-export function ruleStillHolds(
-  rules: Records["rules"],
-  what: Extract<DoneThing, { kind: "rule" }>,
-): boolean {
-  if (what.did === "refused" && what.text === undefined) return true;
-  const now = rules.list().find(({ id }) => id === what.id);
-  return what.did === "deleted" ? !now : now?.text === what.text;
-}
-
 /** Whether the thing is still as this left it. */
 export function stillHolds(records: Records, what: DoneThing): boolean {
   switch (what.kind) {
@@ -91,8 +82,11 @@ export function stillHolds(records: Records, what: DoneThing): boolean {
       const now = allReminders(records).find(({ id }) => id === what.reminder.id);
       return what.did === "deleted" ? !now : Bun.deepEquals(now, what.reminder);
     }
-    case "rule":
-      return ruleStillHolds(records.rules, what);
+    case "rule": {
+      if (what.did === "refused" && what.text === undefined) return true;
+      const now = records.rules.list().find(({ id }) => id === what.id);
+      return what.did === "deleted" ? !now : now?.text === what.text;
+    }
     case "thread": {
       const watches = records.watcher?.listWatches() ?? [];
       return watches.some(({ threadId }) => threadId === what.id) === (what.did === "watched");

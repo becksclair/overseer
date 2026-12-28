@@ -622,6 +622,8 @@ function withWorkers(
   const said: string[][] = [];
   const received: string[] = [];
   const known = new Map<string, ResultItem>();
+  /** What no longer is as it was saved. */
+  const gone = new Set<string>();
   /** What the judge finds, and since when it was known what came of what they approved. */
   const about: { knownAt?: number } & Omit<Verdict, "open" | "doubtful"> & {
       open?: number[];
@@ -638,7 +640,10 @@ function withWorkers(
     mayBeSeen,
     workers: () => ({ ...workers }),
     leftForCall: (_sessionId, note) => note,
-    ruleNews: (_sessionId, { text }) => ({ text: `Kept: ${text}`, shown: `You have: ${text}` }),
+    savedNews: (_sessionId, saved) => {
+      const text = saved.kind === "rule" ? saved.text : saved.reminder.title;
+      return gone.has(text) ? undefined : { text: `Kept: ${text}`, shown: `You have: ${text}` };
+    },
     outcomeKnownAt: () => about.knownAt,
     ...(tell && { tell }),
     knownReports: () => known,
@@ -652,7 +657,7 @@ function withWorkers(
   });
   cleanups.push(() => alerts.close());
   alerts.track("voice-1", taskId);
-  return { ledger, taskId, workers, alerts, said, received, known, about };
+  return { ledger, taskId, workers, alerts, said, received, known, gone, about };
 }
 const RULE = { kind: "rule", did: "saved", id: "coffee", text: "Order the Marlin" } as const;
 type OnCall = "AssistantTurnFinal" | "UserTurnFinal";
@@ -955,7 +960,7 @@ describe("a job that left work to background workers", () => {
       () => false,
       (work) => offered.push(work),
     );
-    alerts.ruleChanged(taskId, RULE);
+    alerts.saved(taskId, RULE);
     workers.running = false;
     workers.finished = [{ at: later(-8), text: "Luna is full.", said: "no", sources: [] }];
     about.open = [0];
@@ -972,12 +977,44 @@ describe("a job that left work to background workers", () => {
     ]);
   });
 
+  test("what no longer is as it was saved is told neither by her nor by the inbox", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, about, taskId, gone } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    alerts.saved(taskId, RULE);
+    workers.running = false;
+    workers.finished = [{ at: later(-8), text: "Luna is full.", said: "no", sources: [] }];
+    about.open = [0];
+    alerts.seen("voice-1", 10_000);
+    alerts.changed("voice-1");
+    await until(() => offered.length === 1);
+    gone.add(RULE.text);
+    expect(offered[0]!.isUntold()).toBeFalse();
+    offered[0]!.settle("alert");
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual(["Luna is full."]);
+  });
+
+  test("a rule that an earlier version of Overseer noted is told", async () => {
+    const { ledger, workers, alerts, taskId } = await handedOn();
+    ledger.database.run("UPDATE job_alerts SET rules = ? WHERE task_id = ?", [
+      `{"${RULE.id}":{"kind":"rule","did":"saved","id":"${RULE.id}","text":"${RULE.text}"}}`,
+      taskId,
+    ]);
+    workers.running = false;
+    alerts.seen("voice-1", 10_000);
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual(["You have: Order the Marlin"]);
+  });
+
   test("a rule is still theirs to hear once they have read the answer", async () => {
     const { ledger, workers, alerts, taskId, said } = await handedOn();
-    alerts.ruleChanged(taskId, { ...RULE, text: "Order the Heron" });
-    alerts.ruleChanged(taskId, RULE);
+    alerts.saved(taskId, { ...RULE, text: "Order the Heron" });
+    alerts.saved(taskId, RULE);
     // What they heard of it before does not tell them of the change.
-    alerts.ruleHeard(taskId, { ...RULE, text: "Order the Heron" });
+    alerts.savedHeard(taskId, { ...RULE, text: "Order the Heron" });
     workers.running = false;
     alerts.seen("voice-1", 10_000);
     alerts.changed("voice-1");
@@ -998,7 +1035,7 @@ describe("a job that left work to background workers", () => {
     );
     await job.settled();
     const { ledger, workers, alerts, taskId } = withWorkers(job, () => false);
-    alerts.ruleChanged(taskId, RULE);
+    alerts.saved(taskId, RULE);
     workers.running = false;
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
@@ -1084,7 +1121,7 @@ describe("a job that left work to background workers", () => {
       const { offered, offer } = leavesAll();
       const start = isTyped ? typedOn : handedOn;
       const { ledger, workers, alerts, about, taskId } = await start(() => false, offer);
-      if (isRule) alerts.ruleChanged(taskId, RULE);
+      if (isRule) alerts.saved(taskId, RULE);
       if (onCall) saysOnCall(ledger, "Well, bye.", onCall);
       Object.assign(about, { open: [0], ...verdict });
       workers.running = false;
@@ -1115,7 +1152,7 @@ describe("a job that left work to background workers", () => {
 
   test("a rule alerts, though an answer that they have probably heard names it", async () => {
     const { ledger, workers, alerts, about, taskId, said } = await handedOn();
-    alerts.ruleChanged(taskId, RULE);
+    alerts.saved(taskId, RULE);
     Object.assign(about, { open: [0], doubtful: [0] });
     workers.running = false;
     alerts.changed("voice-1");

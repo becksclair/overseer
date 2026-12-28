@@ -11,7 +11,7 @@ import {
 import { type JobJudge, partsOf } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
 import { readRepliesSince } from "./said-elsewhere.ts";
-import type { RuleChange } from "./done-so-far.ts";
+import { idOf, type SavedThing } from "./done-so-far.ts";
 import { saveJobItem } from "./job-items.ts";
 import {
   isHiddenReply,
@@ -62,12 +62,15 @@ type JobRow = {
   created_at: string;
   /** Up to when the owner has what came of it, while a worker still waits for their answer. */
   told_at: string | null;
-  /** What it did to their standing rules and nobody is known to have told them, by rule. */
+  /**
+   * What it did to their standing rules and reminders and nobody is known to have told them, by ID.
+   * The column is from when it held only rules.
+   */
   rules: string | null;
 };
 
-const rulesOf = ({ rules }: Pick<JobRow, "rules">) =>
-  JSON.parse(rules ?? "{}") as Record<string, RuleChange>;
+const savedOf = ({ rules }: Pick<JobRow, "rules">) =>
+  JSON.parse(rules ?? "{}") as Record<string, SavedThing>;
 
 /** What the background workers of a job have done. */
 export type JobWorkers = {
@@ -114,10 +117,10 @@ type Part = {
   shown?: string;
   /** The worker's result that it is from. Without one she answered it herself. */
   of?: JobWorkers["finished"][number];
-  /** It is from the records of their standing rules, whatever the answer says. */
-  isRule?: boolean;
+  /** It is from the records of their rules and reminders, whatever the answer says. */
+  saved?: SavedThing;
 };
-const isAnswer = ({ of, isRule }: Part) => !of && !isRule;
+const isAnswer = ({ of, saved }: Part) => !of && !saved;
 const joined = (texts: readonly (string | false | undefined)[]) =>
   texts.filter(Boolean).join("\n\n");
 
@@ -147,8 +150,11 @@ type JobAlertsOptions = {
   outcomeKnownAt: (sessionId: string, taskId: string) => number | undefined;
   /** Shows the owner what was left for the voice, which may not have come to it. */
   leftForCall: (sessionId: string, note: string) => string;
-  /** What became of a rule, for the judge and for the owner. Nothing if it is no longer so. */
-  ruleNews?: (sessionId: string, rule: RuleChange) => { text: string; shown: string } | undefined;
+  /**
+   * What became of a rule or a reminder, for the judge and for the owner. Nothing if it is no longer
+   * so, as when they removed it since or the reminder has come up.
+   */
+  savedNews?: (sessionId: string, saved: SavedThing) => { text: string; shown: string } | undefined;
   /** What her answer cannot have told, for her to write to the owner. Without it they get it raw. */
   tell?: (work: EndedWork) => void;
   /** Whether the owner is on a call that cannot be told of this. They are not written to then. */
@@ -214,30 +220,31 @@ export class JobAlerts {
     );
   }
 
-  /** The job did this to a standing rule, which the owner is told even if its answer leaves it out. */
-  ruleChanged(taskId: string, rule: RuleChange): void {
-    this.#updateRules(taskId, (rules) => ({ ...rules, [rule.id]: rule }));
+  /** The job did this, which the owner is told even if its answer leaves it out. */
+  saved(taskId: string, what: SavedThing): void {
+    this.#updateSaved(taskId, (saved) => ({ ...saved, [idOf(what)]: what }));
   }
 
   /** They have heard it on the call. */
-  ruleHeard(taskId: string, rule: RuleChange): void {
-    this.#updateRules(taskId, ({ [rule.id]: known, ...others }) =>
+  savedHeard(taskId: string, what: SavedThing): void {
+    const id = idOf(what);
+    this.#updateSaved(taskId, ({ [id]: known, ...others }) =>
       // It can have been changed once more since.
-      known && !Bun.deepEquals(known, rule) ? { ...others, [rule.id]: known } : others,
+      known && !Bun.deepEquals(known, what) ? { ...others, [id]: known } : others,
     );
   }
 
-  #updateRules(
+  #updateSaved(
     taskId: string,
-    update: (rules: Record<string, RuleChange>) => Record<string, RuleChange>,
+    update: (saved: Record<string, SavedThing>) => Record<string, SavedThing>,
   ) {
     const row = this.#database
       .query<Pick<JobRow, "rules">, [string]>("SELECT rules FROM job_alerts WHERE task_id = ?")
       .get(taskId);
     if (!row) return;
-    const rules = update(rulesOf(row));
+    const saved = update(savedOf(row));
     this.#database.run("UPDATE job_alerts SET rules = ? WHERE task_id = ?", [
-      Object.keys(rules).length ? JSON.stringify(rules) : null,
+      Object.keys(saved).length ? JSON.stringify(saved) : null,
       taskId,
     ]);
   }
@@ -470,7 +477,7 @@ export class JobAlerts {
     if (!parts.length && (later.length || !isAnswerTold))
       parts.push({ text: "", shown: "The job finished without a written result." });
 
-    // The chat shows her answer, and not what became of a rule.
+    // The chat shows her answer, and not what became of a rule or a reminder.
     const isSettled =
       !parts.length || (!later.length && (await this.#wasSeen(row, terminalSequence)));
     if (isSettled && !row.rules) return settle();
@@ -530,7 +537,7 @@ export class JobAlerts {
       open.every(
         (part) => !part.of?.failed && verdict?.doubtful?.includes(parts.indexOf(part)) === true,
       );
-    const rules = await this.#openRules(
+    const saved = await this.#openSaved(
       row,
       // What they have read of the answer, or are about to be told, can say it as well. What only
       // waits in the inbox tells them nothing yet.
@@ -540,27 +547,32 @@ export class JobAlerts {
       commandId,
     );
     if (isTooEarly()) return;
+    /** They can remove it, or the reminder can come up, until they are told. */
+    const holds = (part: Part) =>
+      !part.saved || this.options.savedNews?.(sessionId, part.saved) !== undefined;
     open = [
       ...open.filter((part) => !isAnswer(part)),
-      ...rules,
+      ...saved,
       // They can have read it in the meantime.
       ...(wasRead() ? [] : open.filter(isAnswer)),
     ];
     if (!open.length) return settle();
-    // A rule that is kept leaves nothing to decide, and did not fail.
-    const isJobOpen = open.length > rules.length;
+    const hasSaved = saved.length > 0;
+    // What is saved leaves nothing to decide, and did not fail.
+    const isJobOpen = open.length > saved.length;
     const isUndecided = isJobOpen && verdict?.stands === "needs_decision";
     const status = isUndecided ? "needs_decision" : isJobOpen && hasFailed ? "failed" : "finished";
     const news = later.filter((result) => open.some(({ of }) => of === result));
     const isAnswerOpen = open.some(isAnswer);
     // Their chat shows neither.
-    const isMore = news.length > 0 || rules.length > 0;
+    const isMore = news.length > 0 || hasSaved;
     const sources = joinSources([
       ...news.map((result) => result.sources),
-      ...(isAnswerOpen || rules.length ? [recordedSources(this.#database, sessionId, key)] : []),
+      ...(isAnswerOpen || hasSaved ? [recordedSources(this.#database, sessionId, key)] : []),
     ]);
-    const textOf = () => joined(open.map(({ text, shown }) => shown ?? text));
-    const save = (priority?: "normal") =>
+    const textOf = () => joined(open.filter(holds).map(({ text, shown }) => shown ?? text));
+    const save = (priority?: "normal") => {
+      if (!open.some(holds)) return;
       this.#save(
         this.#subject(row),
         status,
@@ -570,10 +582,11 @@ export class JobAlerts {
         toldThrough,
         isMore ? sources : undefined,
       );
+    };
     // They have probably heard it, so it is there to read, and no device alerts them. She keeps what
     // she has of it for the chat and the next call. What an item has no room for only she can tell.
     const isCut = isMore && textOf().length > PHONE_INBOX_SUMMARY_MAX;
-    if (isDoubtful && !rules.length && status === "finished" && !isCut)
+    if (isDoubtful && !hasSaved && status === "finished" && !isCut)
       return settle(() => save("normal"));
     // The chat does not show what came in after her answer. After a Reset no model may read it.
     const last = news.at(-1);
@@ -609,7 +622,7 @@ export class JobAlerts {
       status,
       outcome: joined([
         ...news.map(({ text, report }) => report?.text ?? text),
-        ...rules.map(({ text }) => text),
+        ...open.flatMap((part) => (part.saved ? [part.text] : [])),
         isAnswerOpen && wholeReply(answer, forVoice),
       ]),
       endedAt: last.at,
@@ -639,6 +652,7 @@ export class JobAlerts {
           // What was said on a call since then may have told it, which the next check finds out.
           readSaid().length === said.length &&
           (!isAnswerOpen || !wasRead()) &&
+          open.every(holds) &&
           this.#isOpen(row)
         );
       },
@@ -647,7 +661,7 @@ export class JobAlerts {
       alertsAnyway: () =>
         isOutcome ||
         !isDone ||
-        rules.length > 0 ||
+        hasSaved ||
         ((isFromCall || said.length > 0) &&
           verdict !== undefined &&
           open.some((part) => !verdict.doubtful?.includes(parts.indexOf(part)))),
@@ -685,27 +699,27 @@ export class JobAlerts {
   }
 
   /**
-   * What the job did to their standing rules and nothing shows them to know: not what she said on a
-   * call, and not `read`, which they have from the job in any case.
+   * What the job did to their standing rules and reminders and nothing shows them to know: not what
+   * she said on a call, and not `read`, which they have from the job in any case.
    */
-  async #openRules(
+  async #openSaved(
     row: JobRow,
     read: string,
     cleared: Cleared,
     isReadable: boolean,
     commandId: string,
   ): Promise<Part[]> {
-    const { judge, ruleNews } = this.options;
+    const { judge, savedNews } = this.options;
     const { session_id: sessionId, created_at: since } = row;
-    const rules = Object.values(rulesOf(row)).flatMap((rule) => {
-      const news = ruleNews?.(sessionId, rule);
-      return news ? [{ ...news, isRule: true }] : [];
+    const parts = Object.values(savedOf(row)).flatMap((saved) => {
+      const news = savedNews?.(sessionId, saved);
+      return news ? [{ ...news, saved }] : [];
     });
     // No approval was needed for them, so she can have told them at any time.
     const said = this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared);
     if (read) said.push(read);
-    if (!judge || !rules.length || !said.length || cleared.at >= since || !isReadable) return rules;
-    const texts = rules.map(({ text }) => text);
+    if (!judge || !parts.length || !said.length || cleared.at >= since || !isReadable) return parts;
+    const texts = parts.map(({ text }) => text);
     const { told, open } = await judge(
       {
         request: this.#request(row),
@@ -718,7 +732,7 @@ export class JobAlerts {
       },
       commandId,
     );
-    return told ? [] : rules.filter((_, index) => open?.includes(index) ?? true);
+    return told ? [] : parts.filter((_, index) => open?.includes(index) ?? true);
   }
 
   /** An errand or a coding job is over, which the inbox has all of. */
