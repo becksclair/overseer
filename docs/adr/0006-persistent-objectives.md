@@ -141,7 +141,7 @@ After the shared history and the one chat of ADR 0005, and before the unprompted
 
 The daemon setting `OVERSEER_OBJECTIVES=1` enables timed wakes, Kate's tool and the open objectives in the owner's conversation. It is off by default. Kate sees the title, latest state and next look, and can open a record for the steps and evidence behind it. The tool reads and changes objectives through `ThreadObjectives` and passes on the sources with the text.
 
-Each wake gives the Brain one objective and the read tools available to it. Public web, place search and memory recall are wired first. The remaining connected reads follow through the shared owner tools. The progress, next look or result and any message are saved in one transaction. A message follows the ordinary chat and background job notification paths. Three minutes or 24 tool calls end one stretch of work. Unfinished evidence stays with the objective for the next stretch.
+Each wake gives the Brain one objective and the read tools available to it. It can look up public pages and places and use the shared owner tools for memory and connected reads. The progress, next look or result and any message are saved in one transaction. A message follows the ordinary chat and background job notification paths. Three minutes or 24 tool calls end one stretch of work. Unfinished evidence stays with the objective for the next stretch.
 
 One limit stays. What a thread knows from its own earlier turns, or was told in some other way, is not recorded as read. If it reports that in an objective later, only the turn in which it does so stands behind the text.
 

@@ -406,6 +406,7 @@ import { JobAlerts } from "./job-alerts.ts";
 import { ObjectiveTool, objectiveBrief } from "./objective-tool.ts";
 import { ThreadObjectives } from "./objective-access.ts";
 import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts";
+import { ownerReads } from "./owner-reads.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
 import { saveJobItem } from "./job-items.ts";
 import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
@@ -6864,7 +6865,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     (options.objectiveBrain &&
       brainObjectiveRunner({
         ...options.objectiveBrain,
-        offers: objectiveLookups({ ...options.objectiveBrain, memory: options.hindsight }),
+        offers: objectiveLookups({
+          ...options.objectiveBrain,
+          reads: (sessionId, signal) => ownerReads(options, ledger, { sessionId, signal }),
+        }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
         postsInChat: () => ledger.ownWriting().enabled,
         deliver({ objective, check, message, failureSummary, eventId }) {

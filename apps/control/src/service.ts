@@ -8908,11 +8908,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (objectives && name === objectiveTool.name) {
             if (!jobContinues()) return denied;
             turnTainted = true;
-            return objectives.invoke(
+            const result = objectives.invoke(
               args,
               joinSources([drawnOn(), call.sources ?? []]),
               progress?.().isOwnerSilent === true,
             );
+            // An earlier owner turn can have supplied the page. Only the tracked read can tell
+            // us what is still visible to this request. A write cannot vouch for its own URL.
+            if (result.data && "origin" in result.data) webAddresses.read(result.data);
+            return result;
           }
           if (otherWork?.tools.some((tool) => tool.name === name))
             return otherWork.invoke(name, args, call);
