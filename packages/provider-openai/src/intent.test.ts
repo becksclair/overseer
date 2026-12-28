@@ -1332,13 +1332,14 @@ const judgeChangesKept = (
 };
 
 test.each([
-  [false, false, ["cancel", "delegate", "delegate"]],
-  [false, true, ["delegate", "delegate", "delegate"]],
-  [true, false, ["cancel", "cancel", "cancel"]],
-  [true, true, ["both", "both", "delegate"]],
+  // Mac busy, saved, then routes for a stop and an action. Scores below, at and above the Mac's.
+  [false, false, ["cancel", "delegate", "delegate"], ["delegate", "delegate", "delegate"]],
+  [false, true, ["delegate", "delegate", "delegate"], ["delegate", "delegate", "delegate"]],
+  [true, false, ["cancel", "cancel", "cancel"], ["mac", "mac", "mac"]],
+  [true, true, ["both", "both", "delegate"], ["mac", "mac", "delegate"]],
 ] as const)(
-  "a stop beside a saved change, Mac busy %s, something saved %s",
-  async (busy, saved, expected) => {
+  "a Mac intent beside a saved change, Mac busy %s, something saved %s",
+  async (busy, saved, stops, actions) => {
     const kept = saved ? ["Every morning, check the car."] : [];
     for (const [index, confidence] of [0.35, 0.6, 0.95].entries()) {
       let alsoStops = false;
@@ -1347,22 +1348,32 @@ test.each([
         desktopMode: "on" as const,
         allowVisual: true,
         desktopActive: busy,
+        desktopReference: busy,
         onStopMacToo: () => {
           alsoStops = true;
         },
       };
       const intent = await judgeChangesKept("cancel", { choice: "work", confidence }, input)
         .verdict;
-      const route = expected[index]!;
+      const route = stops[index]!;
       expect(intent).toBe(route === "both" ? "delegate" : route);
       expect(alsoStops).toBe(route === "both");
       expect(
         await judgeChangesKept("cancel", { choice: "work", confidence: 0.1 }, input).verdict,
       ).toBe("cancel");
-      if (!busy)
-        expect(
-          await judgeChangesKept("desktop", { choice: "work", confidence }, input).verdict,
-        ).toBe("delegate");
+      // Without a saved-work verdict, the original Mac route stands. On an idle Mac the
+      // separate screen judge here has said the correction needs no screen.
+      const unchanged = { choice: "no", confidence };
+      expect(await judgeChangesKept("cancel", unchanged, input).verdict).toBe("cancel");
+      for (const mac of ["desktop", "desktop_followup"] as const) {
+        if (!busy && mac === "desktop_followup") continue;
+        alsoStops = false;
+        const baseline = await judgeChangesKept(mac, unchanged, input).verdict;
+        expect(baseline).toBe(mac);
+        const action = await judgeChangesKept(mac, { choice: "work", confidence }, input).verdict;
+        expect(action).toBe(actions[index] === "mac" ? baseline : "delegate");
+        expect(alsoStops).toBe(false);
+      }
     }
   },
 );

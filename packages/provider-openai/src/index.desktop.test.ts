@@ -1018,7 +1018,35 @@ test.each([
       await Bun.sleep(45);
       expect(f.work).toMatchObject([{ name: "delegate_to_operator", instruction: words }]);
       expect(f.phases.at(-1)?.phase).toBe(score > 0.9 ? "resume" : "cancel");
+      expect(f.work[0]?.stoppedMac).toBe(score <= 0.9 ? true : undefined);
       if (score <= 0.9) expect(JSON.stringify(f.sent)).toContain("stopped further Mac work");
+    }
+  },
+);
+
+test.each(["desktop", "desktop_followup"])(
+  "a busy Mac receives %s unless a saved search is the stronger reading",
+  async (intent) => {
+    for (const kept of [[], ["Check car prices daily."]]) {
+      for (const score of [0.35, 0.9, 0.95]) {
+        const f = await fixture();
+        f.state.intent = "desktop";
+        f.speak("Search for blue shoes in this shop.", "blue");
+        await Bun.sleep(30);
+        const classify = answeredWith({ intent, changes_kept: "work" }, 0.9, score);
+        f.state.classify = (request) => classify({ ...request, kept });
+        const saved = kept.length > 0 && score > 0.9;
+        const words = saved
+          ? "Change the car limit to €210."
+          : intent === "desktop"
+            ? "Search for hats too."
+            : "Search for red ones instead.";
+        f.speak(words, "change");
+        await Bun.sleep(45);
+        expect(f.actions).toHaveLength(saved ? 1 : 2);
+        expect(f.phases.at(-1)?.phase).toBe(saved ? "resume" : "replace");
+        expect(f.work).toHaveLength(saved ? 1 : 0);
+      }
     }
   },
 );

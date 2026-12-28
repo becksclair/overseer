@@ -658,16 +658,17 @@ const CHANGES_KEPT: Question = {
   ],
 };
 /**
- * A correction that passed the screen check, beside a cancellation.
+ * A qualifying saved-work verdict beside a Mac intent. Each triplet reads
+ * stronger Mac verdict, tie, stronger saved-work verdict.
  *
- * Mac    Saved   Stronger stop   Tie       Stronger correction
- * idle   no      ordinary*       worker    worker
- * idle   yes     worker          worker    worker
- * busy   no      ordinary        ordinary  ordinary
- * busy   yes     both            both      worker
+ * Mac    Saved   Stop                       New Mac request or follow-up
+ * idle   no      ordinary / worker / worker  worker / worker / worker
+ * idle   yes     worker / worker / worker    worker / worker / worker
+ * busy   no      Mac / Mac / Mac             Mac / Mac / Mac
+ * busy   yes     both / both / worker        Mac / Mac / worker
  *
- * * Only for ongoing work. A rule can be put right even before its first save.
- * A desktop intent alone never overrides a correction judged off-screen.
+ * An idle Mac has a separate screen check: only off-screen corrections reach here.
+ * Rule corrections keep their existing route except beside an active Mac stop.
  */
 function correctionRoute(
   busy: boolean,
@@ -675,7 +676,17 @@ function correctionRoute(
   intent: Pick<TurnAnswer, "choice" | "confidence">,
   correction: Pick<TurnAnswer, "choice" | "confidence">,
 ) {
-  if (intent.choice !== "cancel") return "worker";
+  if (intent.choice !== "cancel") {
+    const macAction = intent.choice === "desktop" || intent.choice === "desktop_followup";
+    if (
+      busy &&
+      macAction &&
+      correction.choice === "work" &&
+      (!saved || intent.confidence >= correction.confidence)
+    )
+      return "ordinary";
+    return "worker";
+  }
   if (!busy)
     return !saved && correction.choice === "work" && intent.confidence > correction.confidence
       ? "ordinary"

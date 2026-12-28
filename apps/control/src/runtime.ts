@@ -365,6 +365,7 @@ import {
   HEARD_IN_PUBLIC,
   HEARD_LASTING,
   HEARD_TOO,
+  STOPPED_MAC,
   TYPED_BEFORE,
   TYPED_ELSEWHERE,
   TYPED_TOO,
@@ -1813,6 +1814,7 @@ type DispatchStart = {
   background?: LabelledText;
   /** What the voice had told the owner that gets done, for a call that asked for it. */
   promised?: FunctionCall["promised"];
+  stoppedMac?: true;
   /** It was to have the tools of a call that no longer has any right to them. */
   lacksCallTools?: boolean;
   foregroundTools?: {
@@ -7435,7 +7437,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const dispatchPending = async (
     pending: TaskDispatch,
-    { background, promised, foregroundTools, lacksCallTools }: DispatchStart = {},
+    { background, promised, stoppedMac, foregroundTools, lacksCallTools }: DispatchStart = {},
   ) => {
     if (pending.snapshotDiagnosis !== undefined)
       background = {
@@ -7873,6 +7875,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ? [
                       facts?.text,
                       heard,
+                      stoppedMac && STOPPED_MAC,
                       keptForWishes.has(claimed.taskId) && HEARD_LASTING,
                       promised &&
                         describePromise(ledger.database, claimed.sessionId, promised, {
@@ -8598,7 +8601,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const dispatchSteer = async (
     pending: DurableDelegationSteer,
     answers: "call" | "chat" | "nobody",
-    isLasting = false,
+    { isLasting, stoppedMac }: Pick<FunctionCall, "isLasting" | "stoppedMac"> = {},
   ): Promise<"steered" | "steer_refused" | "steer_unconfirmed"> => {
     const claimed = ledger.claimDelegationSteer(pending.steerId);
     const task = claimed ? runningTask(claimed.sessionId, claimed.taskId) : undefined;
@@ -8692,6 +8695,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ? [
                 isTypedAddition(claimed) ? TYPED_TOO : HEARD_TOO,
                 isLasting && HEARD_LASTING,
+                stoppedMac && STOPPED_MAC,
                 claimed.afterHiddenQuestion && transcriptTail && AFTER_HIDDEN_QUESTION,
               ]
                 .filter(Boolean)
@@ -16797,7 +16801,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (committed.duplicate) return;
       noteHeard(task, heardOn(call));
       if (call.isLasting) noteLasting(task.taskId);
-      await dispatchSteer(committed.steer, "call", call.isLasting);
+      await dispatchSteer(committed.steer, "call", call);
       return;
     }
     if (call.name === "queue_operator_task") {
@@ -17092,6 +17096,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ].filter((part) => part !== undefined);
     const start = (): DispatchStart => ({
       promised: call.promised,
+      stoppedMac: call.stoppedMac,
       lacksCallTools:
         isHeld &&
         !!toolContext &&

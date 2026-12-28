@@ -381,6 +381,8 @@ export type FunctionCall = {
   said?: TurnPlace[];
   /** A wish for the future, or a correction of what is kept for the owner, was heard in the words. */
   isLasting?: true;
+  /** These words already stopped further work on the Mac. */
+  stoppedMac?: true;
   /**
    * The voice had said something private before these words that is not passed on, and it is not
    * established that they are about anything else. Whoever reads them has to know that.
@@ -1009,6 +1011,7 @@ type DialogueTurn = {
   /** The judge heard a wish for the future in them, or a correction of what is kept for the owner. */
   isLasting?: true;
   stopMacToo?: true;
+  stoppedMac?: true;
   /**
    * The judge took these words to need no work, but heard a request in them, and they are not known
    * to be about anything she can answer from what she has. If she hands them over, they are work.
@@ -8775,6 +8778,7 @@ export class OpenAiLiveGateway {
           openAiPrompts(call.locale),
         );
         this.endDesktopSpeech(call, "cancel");
+        turn.stoppedMac = true;
         if (!call.standby && !call.desktopSpeech)
           this.append(call, "thinking", undefined, note, []);
       } else this.endDesktopSpeech(call, "resume");
@@ -10016,6 +10020,7 @@ export class OpenAiLiveGateway {
       ...(source?.saidAt && { said: [source.saidAt] }),
       ...(source && afterHiddenQuestion(source)),
       ...(source?.isLasting && { isLasting: true }),
+      ...(source?.stoppedMac && { stoppedMac: true }),
       ...(source && unclearAddition(source, name)),
       ...(source?.handedOverAgain && source.lookId !== undefined && { endsLook: source.lookId }),
       ...(call.closed && { afterHangUp: true }),

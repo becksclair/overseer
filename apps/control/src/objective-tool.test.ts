@@ -467,6 +467,7 @@ test.each(["before payment", "with an uncertain payment"])(
     expect(purchases.outstanding()).toHaveLength(pending ? 1 : 0);
     const receipt = reply.at(-1)!.toolOutputs.at(-1)!;
     const stillSaved = runtime.savedForCall(sessionId)!.lines.join();
+    expect(stillSaved).not.toContain("Ongoing objective");
     if (pending) {
       expect(stillSaved).toContain("Checking an earlier order");
       expect(stillSaved).toContain(concert);

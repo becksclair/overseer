@@ -136,6 +136,8 @@ export const HEARD =
   "The owner said this on a call and speech recognition wrote it down, so a name in it is spelled by its sound. A spelling that they typed, or that a contact, a chat, a note or a place's own page has, is how it is written. Only the letters are in doubt: what the owner wants is as sure as they said it, also in what you save. There, a word beside a name that it was heard tells whoever reads it later to look it up. Without one, it passes for written. Other people know nothing of speech recognition, so in a message to them a doubt about a name reads as the owner's own doubt about what they want.";
 /** For what is added to a request that already said the rest. */
 export const HEARD_TOO = "This was said on the call too.";
+export const STOPPED_MAC =
+  "These same words already stopped further work on the Mac. The owner may have meant only that. Use the conversation and what is saved to judge whether they also wanted anything else changed.";
 /** For what the owner typed in the chat and the thread there passed on. */
 export const TYPED_TOO =
   "The owner typed this in the chat while you were at work, and it is passed on to you word for word. The thread of the chat answers there what in it is not about this work.";
