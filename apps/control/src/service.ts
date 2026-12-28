@@ -211,6 +211,7 @@ import {
 } from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import {
+  type PurchaseJudge,
   type RuleChangeJudge,
   TOOL_INTENT_LIMITS,
   type ToolIntentJudge,
@@ -921,6 +922,7 @@ export type ControlServiceOptions = {
   judgeToolIntent?: ToolIntentJudge;
   /** Whether the owner's own words call for a change to a standing rule. */
   judgeRuleChange?: RuleChangeJudge;
+  judgePurchase?: PurchaseJudge;
   /** Holds a message that the owner is said to have asked for against their own words. */
   judgeAskedMessage?: ToolIntentJudge;
   ownerSpeechPending?: (sessionId: string) => boolean;
@@ -8934,14 +8936,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (objectives && name === objectiveTool.name) {
             if (unlocked ? !stillUnlocked() : !jobContinues()) return denied;
             turnTainted = true;
-            const result = objectives.invoke(
+            const result = await objectives.invoke(
               args,
               joinSources([drawnOn(), call.sources ?? []]),
               progress?.().isOwnerSilent === true,
+              options.judgePurchase,
+              call.signal,
+              ownerClock.timeZone,
             );
             // An earlier owner turn can have supplied the page. Only the tracked read can tell
             // us what is still visible to this request. A write cannot vouch for its own URL.
-            if (result.data && "origin" in result.data) webAddresses.read(result.data);
+            if ("data" in result && result.data && "origin" in result.data)
+              webAddresses.read(result.data);
             return result;
           }
           if (otherWork?.tools.some((tool) => tool.name === name))

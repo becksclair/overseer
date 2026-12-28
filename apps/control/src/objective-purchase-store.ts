@@ -9,6 +9,7 @@ import { inOneTransaction } from "./leg-reads.ts";
 import {
   InvalidObjectiveChange,
   isHeld,
+  seenByOthers,
   stamper,
   turnKey,
   type ObjectiveAuthor,
@@ -54,6 +55,12 @@ type Attempt = {
   state: "checking" | "failed" | "bought";
   attempt: string;
 };
+type RecordedOrder = Attempt & {
+  quantity: number;
+  total: number;
+  currency: string;
+  submittedAt: string;
+};
 const denied = (reason: string) => ({ kind: "denied" as const, reason });
 
 /** An attempt outlives the grant, the wake and a crash while the shop was answering. */
@@ -76,10 +83,21 @@ export class ObjectivePurchases {
       covers TEXT REFERENCES objectives(objective_id) ON DELETE SET NULL,
       state TEXT NOT NULL CHECK(state IN ('checking','failed','bought'))
     ) STRICT;
-    CREATE INDEX IF NOT EXISTS purchases_covered ON objective_purchase_attempts(covers)`);
+    CREATE INDEX IF NOT EXISTS purchases_covered ON objective_purchase_attempts(covers);
+    CREATE TABLE IF NOT EXISTS objective_order_totals (
+      attempt TEXT PRIMARY KEY REFERENCES objective_purchase_attempts(attempt) ON DELETE CASCADE,
+      started_on TEXT NOT NULL, quantity INTEGER NOT NULL, total REAL NOT NULL,
+      currency TEXT NOT NULL, submitted_at TEXT NOT NULL, reported TEXT, check_at INTEGER
+    ) STRICT`);
   }
 
-  allow(objective: Objective, terms: PurchaseTerms, author: ObjectiveAuthor, now: string) {
+  allow(
+    objective: Objective,
+    terms: PurchaseTerms,
+    author: ObjectiveAuthor,
+    now: string,
+    afterOrders?: string[],
+  ) {
     const changed = withPurchase(objective, terms, author, now);
     if (!author.turn)
       throw new InvalidObjectiveChange("This purchase requires the owner's confirmation.");
@@ -110,8 +128,14 @@ export class ObjectivePurchases {
 
     // Only an explicit fresh order after success starts a different purchase. A change of ceiling
     // still covers the same order, including any receipt that arrives late.
-    if (state === "bought")
+    if (state === "bought") {
+      const paid = this.attempts(id).filter((row) => row.state === "bought");
+      if (!paid.every((row) => afterOrders?.includes(row.attempt)))
+        throw new InvalidObjectiveChange(
+          "This purchase already went through. Check the order with the owner before treating this as another purchase.",
+        );
       this.db.query("UPDATE objective_purchase_attempts SET covers=NULL WHERE covers=?").run(id);
+    }
     this.db.query("UPDATE objective_purchases SET active=0 WHERE objective_id=?").run(id);
     this.db
       .query("INSERT INTO objective_purchases(objective_id,confirmation) VALUES (?,?)")
@@ -125,17 +149,41 @@ export class ObjectivePurchases {
       throw new InvalidObjectiveChange(
         "Check the outstanding order before combining these objectives.",
       );
-    if (differentPurchases) {
-      if (source.limits.some((limit) => limit.purchase) && state !== "bought")
-        throw new InvalidObjectiveChange(
-          "Merge into the objective with the active permission to keep it.",
-        );
-      return combined;
-    }
+    const live = this.permission(source);
+    if (
+      live &&
+      (differentPurchases ||
+        (!Bun.deepEquals(live.terms, this.permission(combined)?.terms) &&
+          this.attempt(combined.id)?.state !== "bought"))
+    )
+      throw new InvalidObjectiveChange(
+        "Merge into the objective with the active permission to keep it. Resolve differing terms first.",
+      );
+    if (differentPurchases) return combined;
     this.db
-      .query("UPDATE objective_purchase_attempts SET covers=? WHERE covers=?")
-      .run(combined.id, source.id);
+      .query(
+        "UPDATE objective_purchase_attempts SET original=?,covers=CASE WHEN covers IS NULL THEN NULL ELSE ? END WHERE original=?",
+      )
+      .run(combined.id, combined.id, source.id);
     return state === "bought" ? withoutPurchase(combined) : combined;
+  }
+
+  /** Keep completed totals visible after a fresh order, without addresses, payment details or page text. */
+  orders(id: string, state: "checking" | "bought" = "bought") {
+    return this.db
+      .query<RecordedOrder, [string, string]>(
+        "SELECT attempt,state,quantity,total,currency,submitted_at AS submittedAt FROM objective_purchase_attempts a JOIN objective_order_totals USING(attempt) WHERE a.original=? AND state=? ORDER BY a.rowid DESC",
+      )
+      .all(id, state);
+  }
+
+  /** A fresh additional order releases the old grant. A delayed receipt can still correct it. */
+  history(id: string) {
+    return this.db
+      .query<Attempt, [string]>(
+        "SELECT attempt,state FROM objective_purchase_attempts WHERE original=? ORDER BY rowid DESC",
+      )
+      .all(id);
   }
 
   attempts(id: string) {
@@ -156,6 +204,10 @@ export class ObjectivePurchases {
       .get(id);
   }
 
+  pending(id: string) {
+    return this.orders(id, "checking");
+  }
+
   outstanding() {
     return this.db
       .query<{ id: string; attempt: string }, []>(
@@ -164,12 +216,62 @@ export class ObjectivePurchases {
       .all();
   }
 
-  permission({ id, revision }: Objective) {
+  /** This work survives a pause, an end, and a crash between recording and reporting a receipt. */
+  followUps() {
+    return this.db
+      .query<{ id: string }, []>(
+        `SELECT DISTINCT original AS id FROM objective_purchase_attempts JOIN objective_order_totals USING(attempt)
+       WHERE state='checking' OR reported IS NOT state`,
+      )
+      .all();
+  }
+
+  updates(id: string, stopped = false) {
+    return this.db
+      .query<RecordedOrder, [string, string]>(
+        `SELECT attempt,state,quantity,total,currency,submitted_at AS submittedAt
+       FROM objective_purchase_attempts JOIN objective_order_totals USING(attempt)
+       WHERE original=? AND reported IS NOT CASE WHEN state='checking' THEN ? ELSE state END ORDER BY submitted_at`,
+      )
+      .all(id, stopped ? "stopped" : "checking");
+  }
+
+  reported(id: string, stopped = false) {
+    this.db
+      .query(`UPDATE objective_order_totals SET reported=CASE WHEN a.state='checking' THEN ? ELSE a.state END
+      FROM objective_purchase_attempts a WHERE a.original=? AND a.attempt=objective_order_totals.attempt`)
+      .run(stopped ? "stopped" : "checking", id);
+  }
+
+  /** If the run could not finish, look again immediately. Keep checking while the bank may be
+   * waiting, then slow down for a delayed receipt. The owner's own earlier wake still wins. */
+  nextCheck(id: string, advance = false, chosen?: string) {
+    const row = this.db
+      .query<{ attempt: string; at: number | null; submitted: string }, [string]>(
+        `SELECT attempt,check_at AS at,submitted_at AS submitted FROM objective_purchase_attempts
+       JOIN objective_order_totals USING(attempt) WHERE original=? AND state='checking'`,
+      )
+      .get(id);
+    if (!row) return;
+    if (advance || row.at === null || chosen) {
+      const now = this.now();
+      const age = now - Date.parse(row.submitted);
+      // The bank can need an answer in minutes. Afterwards double the elapsed time between
+      // looks unless the shop gave Kate a better time to check.
+      const delay = row.at === null ? 1 : age < 3 * 60_000 ? 15_000 : Math.max(15 * 60_000, age);
+      row.at = chosen && Date.parse(chosen) > now ? Date.parse(chosen) : now + delay;
+      this.db
+        .query("UPDATE objective_order_totals SET check_at=? WHERE attempt=?")
+        .run(row.at, row.attempt);
+    }
+    return row.at;
+  }
+
+  permission({ id, limits }: Pick<Objective, "id" | "limits">) {
     const current = this.store.readable(id);
-    if (!current || current.revision !== revision || isHeld(current) || !isObjectiveOpen(current))
-      return;
+    if (!current || isHeld(current) || !isObjectiveOpen(current)) return;
     const limit = current.limits.find((item) => item.purchase);
-    if (!limit?.purchase) return;
+    if (!limit?.purchase || !limits.some((item) => item.id === limit.id && item.purchase)) return;
     const state = this.attempt(id)?.state;
     if (state === "checking" || state === "bought") return;
     const active = this.db
@@ -187,8 +289,17 @@ export class ObjectivePurchases {
     return { id: limit.id, terms: limit.purchase };
   }
 
+  changedSince(id: string, revision: number) {
+    const current = this.store.readable(id);
+    if (current && current.revision !== revision) return seenByOthers(current, { withPlan: true });
+  }
+
   /** Commit uncertainty before handing the one click to the bridge. No await between the two. */
-  claim(objective: Objective, args: unknown, signal: AbortSignal) {
+  claim(
+    objective: Pick<Objective, "id" | "limits" | "revision">,
+    args: unknown,
+    signal: AbortSignal,
+  ) {
     const checked = checkPurchase(args, true);
     if ("kind" in checked) return checked;
     const { order } = checked;
@@ -197,6 +308,14 @@ export class ObjectivePurchases {
       const grant = this.permission(objective);
       if (!grant || signal.aborted)
         return denied("No current permission. Check any outstanding order first.");
+      // A note need not withdraw permission. It does mean the offer must be judged with that note.
+      const current = this.changedSince(objective.id, objective.revision);
+      if (current)
+        return {
+          kind: "changed" as const,
+          reason: "Reconsider the offer using the updated objective.",
+          current,
+        };
       const { quantity, minimum = quantity, currency, maxTotal } = grant.terms;
       if (
         units < minimum ||
@@ -216,6 +335,18 @@ export class ObjectivePurchases {
           "INSERT INTO objective_purchase_attempts(attempt,original,covers,state) VALUES (?,?,?,'checking')",
         )
         .run(attempt, objective.id, objective.id);
+      this.db
+        .query(
+          "INSERT INTO objective_order_totals(attempt,started_on,quantity,total,currency,submitted_at) VALUES (?,?,?,?,?,?)",
+        )
+        .run(
+          attempt,
+          objective.id,
+          units,
+          order.total,
+          order.currency,
+          new Date(this.now()).toISOString(),
+        );
       return { kind: "claimed" as const, attempt };
     });
   }
@@ -224,7 +355,9 @@ export class ObjectivePurchases {
     return (
       this.db
         .query(
-          "UPDATE objective_purchase_attempts SET state=? WHERE (original=? OR covers=?) AND attempt=? AND (state='checking' OR (state='failed' AND ?='bought'))",
+          `UPDATE objective_purchase_attempts SET state=?
+            WHERE (original=? OR attempt IN (SELECT attempt FROM objective_order_totals WHERE started_on=?))
+              AND attempt=? AND (state='checking' OR (state='failed' AND ?='bought'))`,
         )
         .run(state, id, id, attempt, state).changes === 1
     );

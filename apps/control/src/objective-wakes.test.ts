@@ -62,7 +62,7 @@ const settle = async () => {
 };
 
 /** The daemon with a clock that the test moves, and a runner that the test plays. */
-function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
+function world(options: Partial<Pick<ObjectiveRunner, "offers" | "deliver" | "postsInChat">> = {}) {
   const directory = mkdtempSync(join(tmpdir(), "overseer-objective-wakes-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const time = { now: START };
@@ -70,6 +70,8 @@ function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
   const errors: unknown[] = [];
   const runner: ObjectiveRunner = {
     offers: options.offers ?? (() => []),
+    deliver: options.deliver,
+    postsInChat: options.postsInChat,
     run(prepared) {
       const { promise, resolve, reject } = Promise.withResolvers<ObjectiveRunResult>();
       runs.push({
@@ -639,14 +641,14 @@ async function privateLook() {
   const written = daemon.runs[0]!.update(
     {
       expectedRevision: 1,
-      evidence: [{ id: "code-4711", text: "The code is 4711", sources: [] }],
-      steps: [{ op: "update", id: "look", notes: "Used 4711", evidence: ["code-4711"] }],
-      latest: { text: "4711 opens it", evidence: ["code-4711"] },
+      evidence: [{ id: "code-QZ4711", text: "The code is QZ4711", sources: [] }],
+      steps: [{ op: "update", id: "look", notes: "Used QZ4711", evidence: ["code-QZ4711"] }],
+      latest: { text: "QZ4711 opens it", evidence: ["code-QZ4711"] },
     },
     drawnOn,
   );
   if (!written.ok) throw new Error(written.reason);
-  await daemon.runs[0]!.finish({ ...saw("4711 worked"), ...drawnOn });
+  await daemon.runs[0]!.finish({ ...saw("QZ4711 worked"), ...drawnOn });
   await daemon.at(60);
   return { ...daemon, id, run: daemon.runs[1]!, hidden: written.objective.evidence[1]!.id };
 }
@@ -654,7 +656,7 @@ async function privateLook() {
 describe("a check that is kept out of memory", () => {
   test("hides only what rests on it, and a later one does not carry it on", async () => {
     const { id, run, read, hidden, ledger, at, runs } = await privateLook();
-    expect(JSON.stringify(run.objective)).not.toContain("4711");
+    expect(JSON.stringify(run.objective)).not.toContain("QZ4711");
     expect(run.objective).toMatchObject({
       title: "Watch the shoe page",
       evidence: [{ text: "The shop opens at ten" }, { id: hidden, text: PART_NOT_SHOWN }],
@@ -672,7 +674,7 @@ describe("a check that is kept out of memory", () => {
     await run.finish(saw("Members only"));
     const mail = [{ kind: "mail" }];
     expect(read(id)).toMatchObject({
-      evidence: [{ sources: mail }, { text: "The code is 4711", sources: "kept-out" }],
+      evidence: [{ sources: mail }, { text: "The code is QZ4711", sources: "kept-out" }],
       steps: [{ evidence: [hidden], notes: { text: "Nothing on the page yet", sources: mail } }],
       latest: { text: "Still members only", sources: mail },
       lastCheck: { text: "Members only", sources: mail },
@@ -690,39 +692,39 @@ describe("a check that is kept out of memory", () => {
 
   test("can be opened by a run of the same objective, which is kept out from then on", async () => {
     const { id, run, read, create, runs } = await privateLook();
-    expect(JSON.stringify(run.openKeptOut())).toContain("The code is 4711");
+    expect(JSON.stringify(run.openKeptOut())).toContain("The code is QZ4711");
     await run.finish(saw("Tried it again"));
     expect(read(id).lastCheck).toMatchObject({ text: "Tried it again", sources: "kept-out" });
 
     await create({ title: "Follow the parcel" });
-    expect(JSON.stringify(runs.at(-1)!.read(id))).not.toContain("4711");
+    expect(JSON.stringify(runs.at(-1)!.read(id))).not.toContain("QZ4711");
   });
 
   test("a run has the goal and limits of its own objective, and what it writes rests on them", async () => {
     const { store, asked, runs, read, create } = world();
     const created = store.create(
       {
-        title: "Open 4711",
-        goal: "4711 is open",
-        limits: [{ op: "add", id: "4711", text: "Only 4711" }],
+        title: "Open QZ4711",
+        goal: "QZ4711 is open",
+        limits: [{ op: "add", id: "QZ4711", text: "Only QZ4711" }],
         next: { kind: "wake" },
         seenOpen: [],
       },
       { ...asked("Keep trying this"), sources: "kept-out" },
     );
     if (!created.ok) throw new Error(created.reason);
-    expect(JSON.stringify(created)).not.toContain("4711");
+    expect(JSON.stringify(created)).not.toContain("QZ4711");
     const { id } = created.objective;
     await settle();
     expect(runs[0]!.objective).toMatchObject({
-      goal: "4711 is open",
-      limits: [{ text: "Only 4711" }],
+      goal: "QZ4711 is open",
+      limits: [{ text: "Only QZ4711" }],
     });
     await runs[0]!.finish(saw("Closed"));
     expect(read(id).lastCheck).toMatchObject({ sources: "kept-out" });
 
     await create({ title: "Follow the parcel" });
-    expect(JSON.stringify(runs.at(-1)!.read(id))).not.toContain("4711");
+    expect(JSON.stringify(runs.at(-1)!.read(id))).not.toContain("QZ4711");
   });
 });
 
@@ -1455,4 +1457,340 @@ test("the service wakes objectives only when it has a runner", async () => {
     looks[1]!(saw("Nothing yet"));
     await until(() => ledger.objectives.read(created.objective.id)!.lastCheck, "its record");
   }
+});
+
+test.each(["pause", "end", "timeout", "restart"])(
+  "a submitted order is checked and reported after %s",
+  async (stop) => {
+    const messages: string[] = [];
+    const w = world({
+      deliver:
+        ({ message }) =>
+        () => {
+          if (message) messages.push(message);
+        },
+    });
+    const id = await w.create({ next: { kind: "wake", at: iso(1) } });
+    const grant = w.store.allowPurchase(
+      id,
+      {
+        expectedRevision: w.read(id).revision,
+        terms: {
+          what: "Tickets",
+          quantity: 2,
+          currency: "EUR",
+          sellers: ["Stage"],
+          maxTotal: 90,
+          expires: iso(120),
+        },
+      },
+      w.asked("Buy both for up to 90 all in."),
+    );
+    if (!grant.ok) throw new Error(grant.reason);
+    await w.at(1);
+    const run = w.runs[0]!;
+    const paid = w.store.purchases.claim(
+      run.objective,
+      {
+        shop: "Stage",
+        items: [{ name: "Tickets", quantity: 2 }],
+        total: 88,
+        currency: "EUR",
+      },
+      run.signal,
+    );
+    if (paid.kind !== "claimed") throw new Error(paid.reason);
+    const expectedRevision = w.read(id).revision;
+    if (stop === "pause") expect(w.store.pause(id, { expectedRevision }, owner).ok).toBe(true);
+    if (stop === "end")
+      expect(
+        w.store.end(id, { expectedRevision, state: "stopped", result: { text: "Enough" } }, owner)
+          .ok,
+      ).toBe(true);
+    if (stop === "restart") await w.restart(2);
+    else await run.finish(failed("Cut off"));
+    expect(w.errors).toEqual([]);
+    expect(messages).toEqual([expect.stringContaining("bank prompt")]);
+    await w.at(stop === "restart" ? 2.01 : 1.01);
+    const follow = w.runs[1]!;
+    expect(follow).toBeDefined();
+    if (stop === "pause" || stop === "end") expect(follow.orderOnly).toBe(true);
+    expect(w.store.purchases.permission(follow.objective)).toBeUndefined();
+    await follow.finish(saw("No receipt yet"));
+    expect(messages).toHaveLength(1);
+    await w.at(stop === "restart" ? 2.3 : 1.3);
+    expect(w.runs).toHaveLength(3);
+    expect(w.store.purchases.settle(id, paid.attempt, "bought")).toBe(true);
+    if (stop === "restart") await w.restart(2.5);
+    else await w.runs[2]!.finish(saw("Paid"));
+    expect(w.errors).toEqual([]);
+    expect(messages).toEqual([expect.any(String), expect.stringContaining("Purchase confirmed")]);
+    await w.restart(3);
+    expect(messages).toHaveLength(2);
+    if (stop === "pause" || stop === "end") expect(w.runs).toHaveLength(3);
+  },
+);
+
+async function waitingAtBank() {
+  const messages: string[] = [];
+  const w = world({
+    postsInChat: () => true,
+    deliver:
+      ({ message }) =>
+      () => {
+        if (message) messages.push(message);
+      },
+  });
+  const id = await w.create({ title: "Hidden event", next: { kind: "wake", at: iso(1) } });
+  startSession(w.ledger, "other");
+  const turn = {
+    sessionId: "other",
+    id: exchange(w.ledger, "other", "Buy a pair for 90.", "Will do."),
+  };
+  const permission = w.store.allowPurchase(
+    id,
+    {
+      expectedRevision: w.read(id).revision,
+      terms: {
+        what: "Tickets",
+        quantity: 2,
+        currency: "EUR",
+        sellers: ["Stage"],
+        maxTotal: 90,
+        expires: iso(3000),
+      },
+    },
+    { ...kate, turn },
+  );
+  if (!permission.ok) throw new Error(permission.reason);
+  await w.at(1);
+  const run = w.runs[0]!;
+  const payment = w.store.purchases.claim(
+    run.objective,
+    {
+      shop: "Stage",
+      items: [{ name: "Tickets", quantity: 2 }],
+      total: 88,
+      currency: "EUR",
+    },
+    run.signal,
+  );
+  if (payment.kind !== "claimed") throw new Error(payment.reason);
+  const ask = () =>
+    run.finish({
+      ...saw("Bank confirmation"),
+      decision: {
+        revision: w.read(id).revision,
+        progress: { next: { kind: "waiting", for: "owner", text: "Confirm in the bank app." } },
+        message: "Confirm in the bank app.",
+      },
+    });
+  return { w, id, messages, run, payment, ask };
+}
+
+test("deleting the original session still alerts the owner without repeating the erased title", async () => {
+  const { w, id, run, messages } = await waitingAtBank();
+  beginDeletion(w.ledger, "other", "today")();
+  await settle();
+  expect(w.read(id).isUnconfirmed).toBe(true);
+  await run.finish(failed("Cut off"));
+  expect(w.errors).toEqual([]);
+  expect(messages).toEqual([expect.stringContaining("EUR 88")]);
+  expect(messages[0]).not.toContain("Hidden event");
+  expect(messages[0]).toContain("Checks have stopped");
+  expect(messages[0]).toContain("chat or on a call");
+  await w.restart(2);
+  expect(messages).toHaveLength(1);
+});
+
+test.each([true, false])(
+  "a confirmed decline resumes a still-authorized purchase, chosen next time %s",
+  async (chosen) => {
+    const { w, id, payment, ask, messages } = await waitingAtBank();
+    await ask();
+    await w.at(1.1);
+    const check = w.runs[1]!;
+    expect(check.orderOnly).toBe(true);
+    expect(w.store.purchases.settle(id, payment.attempt, "failed")).toBe(true);
+    await check.finish({
+      ...saw("Declined"),
+      decision: {
+        revision: w.read(id).revision,
+        ...(chosen && { progress: { next: { kind: "wake", at: iso(5) } } }),
+      },
+    });
+    expect(w.errors).toEqual([]);
+    expect(messages).toEqual(["Confirm in the bank app.", expect.stringContaining("No order")]);
+    if (chosen) expect(w.read(id).nextWakeAt).toBe(iso(5));
+    await w.at(5);
+    expect(w.runs[2]?.orderOnly).toBeUndefined();
+    expect(w.store.purchases.permission(w.runs[2]!.objective)).toBeDefined();
+  },
+);
+
+test("Kate chooses when to check again. Unchanged uncertainty backs off and prompts only once", async () => {
+  const { w, id, ask, messages } = await waitingAtBank();
+  await ask();
+  await w.at(1.1);
+  const check = w.runs[1]!;
+  await check.finish({
+    ...saw("Try in an hour"),
+    decision: {
+      revision: w.read(id).revision,
+      progress: { next: { kind: "wake", at: iso(61) } },
+    },
+  });
+  await w.at(60);
+  expect(w.runs).toHaveLength(2);
+  for (const time of [61, 121, 241, 481]) {
+    await w.at(time);
+    const latest = w.runs.at(-1)!;
+    expect(latest.dueAt).toBe(iso(time));
+    await latest.finish(saw("No news"));
+  }
+  expect(w.runs).toHaveLength(6);
+  expect(messages).toEqual(["Confirm in the bank app."]);
+  expect(w.errors).toEqual([]);
+});
+
+const purchaseQuestion = (text: string) => ({
+  kind: "waiting" as const,
+  for: "owner" as const,
+  text,
+});
+
+test.each(["bought", "not bought", "declined"] as const)(
+  "a lost response, repeated checks, a login, an owner reply and a payment %s",
+  async (outcome) => {
+    const { w, id, run, payment, messages } = await waitingAtBank();
+    const read = () => w.read(id);
+    const reply = async (words: string, spoken = false) => {
+      let author: ObjectiveAuthor;
+      if (spoken) {
+        const eventId = "voice:call-1:item-1";
+        append(w.ledger, "today", {
+          type: "UserTurnFinal",
+          eventId,
+          payload: { turnId: "answer", text: words },
+        } as Parameters<typeof append>[2]);
+        author = { ...kate, turn: { sessionId: "today", id: eventId } };
+      } else author = w.asked(words);
+      const result = await w.update(id, { next: { kind: "wake" } }, author);
+      expect(result.ok).toBe(true);
+      expect(read().waitingFor).toBeUndefined();
+      await w.at((w.time.now - START) / MINUTE + 0.01);
+      return w.runs.at(-1)!;
+    };
+    const write = async (
+      check: Run,
+      message: string,
+      next?: ReturnType<typeof purchaseQuestion> | { kind: "wake"; at: string },
+    ) => {
+      const proposal = {
+        ...saw(message),
+        decision: {
+          revision: read().revision,
+          message,
+          progress: { next },
+          ...(!next && { end: { state: "done" as const, result: { text: message } } }),
+        },
+      };
+      expect(check.postPurchase!(proposal)).toBeUndefined();
+      expect(messages.at(-1)).toBe(message);
+      const count = messages.length;
+      await check.finish(proposal);
+      expect(messages).toHaveLength(count);
+    };
+    await run.finish(failed("Lost response after payment"));
+    expect(messages).toEqual([expect.stringContaining("bank prompt")]);
+    await w.at(1.1);
+    expect(w.runs[1]?.orderOnly).toBe(true);
+    await w.runs[1]!.finish(saw("Still unclear"));
+    expect(messages).toHaveLength(1);
+    await w.at(1.5);
+    const loggedOut = w.runs[2]!;
+    expect(loggedOut.orderOnly).toBe(true);
+    const login = "Please sign in again so I can check the order.";
+    await write(loggedOut, login, purchaseQuestion(login));
+    expect(messages).toEqual([expect.any(String), login]);
+    expect(read().waitingFor).toMatchObject({
+      kind: "owner",
+      text: login,
+      eventId: expect.any(String),
+    });
+    expect(w.store.purchases.permission(read())).toBeUndefined();
+    const resumed = await reply("Signed in. Check it now.");
+    expect(resumed.runId).not.toBe(loggedOut.runId);
+    expect(w.store.purchases.permission(read())).toBeUndefined();
+    if (outcome === "declined") {
+      const bank = "Can you check your bank app?";
+      await write(resumed, bank, purchaseQuestion(bank));
+      expect(messages).toEqual([expect.any(String), login, bank]);
+      await w.at(2);
+      const check = w.runs.at(-1)!;
+      expect(check.orderOnly).toBe(true);
+      expect(w.store.purchases.settle(id, payment.attempt, "failed")).toBe(true);
+      const choice = "The bank declined it. Try the other card or leave it?";
+      await write(check, choice, purchaseQuestion(choice));
+      expect(messages).toEqual([expect.any(String), login, bank, choice]);
+      expect(read().waitingFor).toMatchObject({
+        kind: "owner",
+        text: choice,
+        eventId: expect.any(String),
+      });
+      expect(read().nextWakeAt).toBeUndefined();
+      await w.at(60);
+      expect(w.runs.at(-1)?.runId).toBe(check.runId);
+      const back = await reply("Try the other card.", true);
+      expect(back.runId).not.toBe(check.runId);
+      expect(w.store.purchases.permission(back.objective)).toBeDefined();
+    } else if (outcome === "bought") {
+      expect(w.store.purchases.settle(id, payment.attempt, "bought")).toBe(true);
+      await write(resumed, "Order confirmed.");
+      expect(messages).toEqual([expect.any(String), login, "Order confirmed."]);
+      expect(read().state).toBe("done");
+      expect(w.store.purchases.permission(read())).toBeUndefined();
+      await w.at(60);
+      expect(w.runs.at(-1)?.runId).toBe(resumed.runId);
+    } else {
+      expect(w.store.purchases.settle(id, payment.attempt, "failed")).toBe(true);
+      await write(resumed, "No order or charge. I'll try at ten.", { kind: "wake", at: iso(60) });
+      expect(messages).toEqual([expect.any(String), login, "No order or charge. I'll try at ten."]);
+      expect(read().nextWakeAt).toBe(iso(60));
+      await w.at(60);
+      expect(w.runs.at(-1)?.runId).not.toBe(resumed.runId);
+      expect(w.store.purchases.permission(read())).toBeDefined();
+    }
+    expect(w.errors).toEqual([]);
+  },
+);
+
+test("a paused order can still ask for a login after the automatic notice", async () => {
+  const { w, id, run, messages } = await waitingAtBank();
+  expect(w.store.pause(id, { expectedRevision: w.read(id).revision }, owner).ok).toBe(true);
+  await run.finish(failed("Lost response"));
+  const login = "Please sign in again to check the order.";
+  await w.at(1.1);
+  const check = w.runs[1]!;
+  const result = {
+    ...saw("Logged out"),
+    decision: { revision: w.read(id).revision, message: login },
+  };
+  expect(check.postPurchase!(result)).toBeUndefined();
+  await check.finish(result);
+  expect(messages).toEqual([expect.stringContaining("bank prompt"), login]);
+  expect(w.read(id).isPaused).toBe(true);
+  expect(w.errors).toEqual([]);
+});
+
+test("removing the origin after a pending notice corrects it once when checks stop", async () => {
+  const { w, id, run, messages } = await waitingAtBank();
+  await run.finish(failed("Lost response"));
+  expect(messages).toEqual([expect.stringContaining("verification is still in progress")]);
+  beginDeletion(w.ledger, "other", "today")();
+  await settle();
+  expect(w.read(id).isUnconfirmed).toBe(true);
+  expect(messages).toEqual([expect.any(String), expect.stringContaining("Checks have stopped")]);
+  await w.restart(2);
+  expect(messages).toHaveLength(2);
 });

@@ -17,6 +17,7 @@ import {
   type UsageObserver,
   createAnswerPicker,
   createTandemPicker,
+  createPurchaseJudge,
   createRuleChangeJudge,
   createToolIntentJudge,
   createBackgroundJudge,
@@ -44,6 +45,7 @@ import {
 import { generateOpenAiVoicePreview } from "@overseer/provider-openai/voice-preview";
 import projectPackage from "../../../package.json";
 import { keptForOwner, withoutCredentialsIn } from "./kept-for-owner.ts";
+import { localBrowse } from "./objective-browse.ts";
 import { Ledger } from "./ledger.ts";
 import { clockIn, OwnerClock } from "./owner-clock.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
@@ -1918,6 +1920,7 @@ async function startDaemon(
     isSessionExcludedFromHindsight: (sessionId, threadGeneration) =>
       isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
     judgeToolIntent,
+    judgePurchase: createPurchaseJudge(decisions),
     judgeRuleChange: createRuleChangeJudge(decisions),
     judgeAskedMessage,
     portableRead: portableMcp?.configuredPortableMcpRead(
@@ -1940,7 +1943,9 @@ async function startDaemon(
       routineTandems: new Map([[LEARNING_EXECUTOR, subagents.learning]]),
     }),
     routineOwner,
-    ...(process.env.OVERSEER_OBJECTIVES === "1" && { objectiveBrain: unattended }),
+    ...(process.env.OVERSEER_OBJECTIVES === "1" && {
+      objectiveBrain: { ...unattended, browse: localBrowse() },
+    }),
     messageBrain: unattended,
     handoffPush: process.env.OVERSEER_FCM_PROJECT_ID
       ? fcmHandoffPush(process.env.OVERSEER_FCM_PROJECT_ID)

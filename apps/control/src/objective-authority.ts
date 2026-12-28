@@ -8,6 +8,7 @@ export type ObjectiveToolEffect = "read" | "write-to-owner" | "purchase" | "othe
 
 export type ObjectiveToolOffer = {
   binding: OperatorToolBinding;
+  purchase?: { id: string; allows: (name: string) => boolean };
   /** Never from what a connected service says of itself. Undefined for a tool nobody has judged. */
   effectOf: (tool: string, objective?: { id: string }) => ObjectiveToolEffect | undefined;
 };
@@ -15,31 +16,42 @@ export type ObjectiveToolOffer = {
 export type ObjectiveTools = Pick<OperatorToolBinding, "tools" | "invoke">;
 
 /**
- * The tools of a run that works alone. An objective grants nothing, so it can read, look things up
- * and write to the owner (ADR 0006). Everything else is neither offered nor carried out.
+ * An unattended run can read and write to the owner. A purchase also needs a live permission
+ * for this objective, both at discovery and when the call arrives (ADR 0006).
  */
 export function chooseObjectiveTools(
   offers: readonly ObjectiveToolOffer[],
   objective?: { id: string },
 ): ObjectiveTools {
   const tools: ObjectiveTools["tools"][number][] = [];
-  const bindings = new Map<string, OperatorToolBinding>();
-  for (const { binding, effectOf } of offers)
+  const bindings = new Map<string, OperatorToolBinding["invoke"]>();
+  for (const { binding, effectOf, purchase } of offers)
     for (const tool of binding.tools) {
       const { name } = tool;
       const effect = effectOf(name, objective);
-      if (effect !== "read" && effect !== "write-to-owner") continue;
+      const permitted = () =>
+        effect === "read" ||
+        effect === "write-to-owner" ||
+        (effect === "purchase" &&
+          purchase &&
+          purchase.id === objective?.id &&
+          purchase.allows(name));
+      if (!permitted()) continue;
       // The name is all that a call has, so it must not reach another tool than the one judged.
       if (bindings.has(name)) throw new Error(`Two tools are named ${name}`);
-      bindings.set(name, binding);
+      bindings.set(name, async (_, args, call) =>
+        permitted()
+          ? binding.invoke(name, args, call)
+          : { kind: "denied", reason: "The purchase permission no longer holds." },
+      );
       tools.push(tool);
     }
   return {
     tools,
     invoke: async (name, args, call) =>
-      bindings.get(name)?.invoke(name, args, call) ?? {
+      bindings.get(name)?.(name, args, call) ?? {
         kind: "denied",
-        reason: "Work on an objective can only read and write to the owner",
+        reason: "This tool is unavailable for this objective.",
       },
   };
 }

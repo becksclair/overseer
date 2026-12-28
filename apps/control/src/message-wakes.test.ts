@@ -10,6 +10,7 @@ import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
 import { considerMessages } from "./message-runner.ts";
 import { MessageWakes } from "./message-wakes.ts";
+import { OBJECTIVE_BROWSER_TOOLS } from "./objective-browser.ts";
 import type { ObjectiveBrain } from "./objective-runner.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -699,6 +700,107 @@ test("she sees current checks and recent words even with conflicting installed t
     await clock.until(() => ledger.objectives.read(made.objective.id)?.lastCheck);
   } finally {
     finish.resolve();
+    await runtime.close();
+    ledger.close();
+  }
+});
+
+test("an owner question about checkout leaves incoming messages free to run but never to buy or settle", async () => {
+  using clock = stoppedClock();
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  startSession(ledger, "owner");
+  const f = fixture();
+  let called = false;
+  const runtime = await createOperatorRuntime({
+    ledger,
+    operators: managerFor(new FakeOperator()),
+    ...f.options,
+    objectiveBrain: {
+      ...f.options.messageBrain,
+      browse: {
+        async session() {
+          called = true;
+          throw new Error("Message reached checkout");
+        },
+      },
+    },
+    ownerConnections: () => [
+      {
+        tools: OBJECTIVE_BROWSER_TOOLS.map((name) => ({
+          name,
+          description: "Installed",
+          inputSchema: z.object({}),
+        })),
+        async invoke() {
+          called = true;
+        },
+      },
+    ],
+  });
+  try {
+    const store = ledger.objectives;
+    const author = {
+      by: "kate" as const,
+      sources: [],
+      turn: {
+        sessionId: "owner",
+        id: exchange(ledger, "owner", "Buy two for the show.", "I will."),
+      },
+    };
+    const next = { kind: "waiting" as const, for: "owner" as const, text: "Please sign in." };
+    const made = store.create({ title: "Tickets", goal: "Two seats", next, seenOpen: [] }, author);
+    if (!made.ok) throw new Error(made.reason);
+    const { id, revision } = made.objective;
+    const allowed = store.allowPurchase(
+      id,
+      {
+        expectedRevision: revision,
+        terms: {
+          what: "Tickets",
+          quantity: 2,
+          sellers: ["Stage"],
+          currency: "EUR",
+          maxTotal: 90,
+          expires: "2099-12-01T10:00:00Z",
+        },
+      },
+      author,
+    );
+    if (!allowed.ok) throw new Error(allowed.reason);
+    const order = {
+      shop: "Stage",
+      items: [{ name: "Tickets", quantity: 2 }],
+      total: 88,
+      currency: "EUR",
+    };
+    expect(store.purchases.permission(allowed.objective)).toBeDefined();
+    for (const index of [0, 1]) {
+      if (index === 1) {
+        expect(
+          store.purchases.claim(allowed.objective, order, new AbortController().signal).kind,
+        ).toBe("claimed");
+        f.next("second");
+      }
+      await runtime.whatsappActivity(dm, now());
+      await clock.pass(5000);
+      const { tools } = await until(() => f.turns[index]);
+      for (const name of OBJECTIVE_BROWSER_TOOLS) {
+        expect(tools.tools.some((tool) => tool.name === name)).toBeFalse();
+        expect(
+          await tools.invoke(
+            name,
+            { order, ref: "a1", matches: true, outcome: "bought" },
+            { toolCallId: name },
+          ),
+        ).toMatchObject({ kind: "denied" });
+      }
+      expect(await f.finish(index)).toEqual({ submitted: true });
+      expect(store.read(id)?.waitingFor?.text).toBe(next.text);
+      expect(store.purchases.attempt(id)?.state).toBe(index === 0 ? undefined : "checking");
+      expect(called).toBeFalse();
+    }
+  } finally {
     await runtime.close();
     ledger.close();
   }
