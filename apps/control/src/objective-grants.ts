@@ -8,6 +8,7 @@ import {
   type ObjectiveDestination,
 } from "@overseer/protocol";
 import {
+  archiveGrant,
   InvalidObjectiveChange,
   isHeld,
   stamper,
@@ -71,7 +72,7 @@ export class ObjectiveGrants {
       grant,
       ...(grant.spend && { spend: grant.spend }),
     };
-    return { ...objective, limits: [...objective.limits.filter((item) => !item.grant), limit] };
+    return { ...objective, limits: [...objective.limits.map(archiveGrant), limit] };
   }
 
   /** New notes require reconsideration at dispatch, but do not withdraw a running errand. */

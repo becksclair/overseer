@@ -89,6 +89,8 @@ test("pause withdraws immediately and resuming cannot replay the old turn", asyn
   store.grants.onWithdrawal(id, live.id, () => stopped++);
   const paused = ok(store.pause(id, { expectedRevision: current.revision }, author));
   expect(store.grants.current(id)).toBeUndefined();
+  expect(paused.limits[0]?.previousGrant).toEqual(grant);
+  expect(paused.limits[0]?.grant).toBeUndefined();
   await Promise.resolve();
   expect(stopped).toBe(1);
   const resumed = ok(

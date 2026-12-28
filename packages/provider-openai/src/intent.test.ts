@@ -2323,6 +2323,28 @@ describe("if only what is saved cannot be judged", () => {
   });
 });
 
+test("the same judge sees the actual confirmation, goal and recipients", async () => {
+  const mock = answering([{ choice: "confirmed", confidence: 1 }]);
+  const question = {
+    dialogue: [{ role: "assistant" as const, text: "Shall I contact Ana and arrange dinner?" }],
+    turn: "Yes. Up to €60 for both.",
+    grant: {
+      what: "Arrange dinner",
+      actions: ["message" as const],
+      contacts: [{ name: "Ana", destination: { kind: "whatsapp" as const, chatId: "ana-1" } }],
+      spend: { max: 60, currency: "EUR" },
+    },
+    goal: "Dinner near Ana this week",
+    at: "2099-01-01T10:00:00Z",
+    timeZone: "UTC",
+  };
+  expect(await createPurchaseJudge({ apiKey: "dummy-key", fetch: mock.fetcher })(question)).toBe(
+    true,
+  );
+  for (const word of [question.goal, question.turn, "ana-1", question.dialogue[0]!.text])
+    expect(JSON.stringify(mock.bodies)).toContain(word);
+});
+
 test("purchase permission is judged against the owner's turn and terms, and stays unresolved without an answer", async () => {
   const question = {
     dialogue: [

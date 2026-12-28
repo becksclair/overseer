@@ -62,7 +62,9 @@ const settle = async () => {
 };
 
 /** The daemon with a clock that the test moves, and a runner that the test plays. */
-function world(options: Partial<Pick<ObjectiveRunner, "offers" | "deliver" | "postsInChat">> = {}) {
+function world(
+  options: Partial<Pick<ObjectiveRunner, "offers" | "deliver" | "postsInChat" | "passReply">> = {},
+) {
   const directory = mkdtempSync(join(tmpdir(), "overseer-objective-wakes-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const time = { now: START };
@@ -72,6 +74,7 @@ function world(options: Partial<Pick<ObjectiveRunner, "offers" | "deliver" | "po
     offers: options.offers ?? (() => []),
     deliver: options.deliver,
     postsInChat: options.postsInChat,
+    passReply: options.passReply,
     run(prepared) {
       const { promise, resolve, reject } = Promise.withResolvers<ObjectiveRunResult>();
       runs.push({
@@ -2091,6 +2094,30 @@ describe("receipts from an errand", () => {
     await w.restart(4);
     expect(w.store.recordReceipt(id, first)).toBe(false);
     expect(w.runs).toHaveLength(2);
+    expect(w.errors).toEqual([]);
+  });
+
+  test("an unrelated reply returns to ordinary handling exactly once across restart", async () => {
+    const passed: string[] = [];
+    const w = world({ passReply: (_, receipt) => void passed.push(receipt.receiptId) });
+    const id = await w.create({ next: waiting });
+    const reply = {
+      receiptId: "coffee",
+      text: "Coffee tomorrow?",
+      reply: { chatId: "ana", messageId: "two" },
+    };
+    w.store.recordReceipt(id, reply);
+    await w.restart(2);
+    const run = w.runs[0]!;
+    expect(run.receipt?.chatId).toBe("ana");
+    await run.finish({
+      ...saw("Another topic"),
+      decision: { revision: run.objective.revision, passReply: true, progress: { next: waiting } },
+    });
+    await w.restart(3);
+    expect(w.store.recordReceipt(id, reply)).toBe(false);
+    expect(passed).toEqual(["coffee"]);
+    expect(w.runs).toHaveLength(1);
     expect(w.errors).toEqual([]);
   });
 

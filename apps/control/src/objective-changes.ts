@@ -236,6 +236,13 @@ export function applyStepOps(
   return result;
 }
 
+/** A past agreement stays legible, with no live authority or spending limit. */
+export function archiveGrant(limit: ObjectiveLimit): ObjectiveLimit {
+  if (!limit.grant) return limit;
+  const { grant, spend: _, ...stamp } = limit;
+  return { ...stamp, previousGrant: grant };
+}
+
 export function applyLimitOps(
   limits: readonly ObjectiveLimit[],
   ops: readonly ObjectiveLimitOp[],
@@ -583,6 +590,7 @@ const hideKeptOut = <T extends ObjectiveStamp & { text?: string }>(text: T): T =
         spend: undefined,
         purchase: undefined,
         grant: undefined,
+        previousGrant: undefined,
         from: [],
         sources: [],
       }

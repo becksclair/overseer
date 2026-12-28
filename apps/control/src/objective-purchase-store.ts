@@ -9,6 +9,7 @@ import {
 import { tableExists } from "./main-conversation.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import {
+  archiveGrant,
   InvalidObjectiveChange,
   isHeld,
   seenByOthers,
@@ -44,11 +45,11 @@ function withPurchase(
 }
 
 /** A pause or loss of the owner's words permanently withdraws it, including across a resume. */
-export function withdrawPurchase(objective: Objective): Objective {
+export function withdrawPermissions(objective: Objective): Objective {
   if (!isHeld(objective) && isObjectiveOpen(objective)) return objective;
   return {
     ...objective,
-    limits: objective.limits.filter((limit) => !limit.purchase && !limit.grant),
+    limits: objective.limits.filter((limit) => !limit.purchase).map(archiveGrant),
   };
 }
 

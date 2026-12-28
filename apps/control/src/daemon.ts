@@ -1649,6 +1649,7 @@ async function startDaemon(
     plugins: pluginManager,
     apparition: pluginMcpPool,
     whatsappEnabled: () => ledger.plugins.getInstallation(whatsappServer.plugin)?.enabled,
+    whatsappCall: pluginMcpPool.callTool.bind(pluginMcpPool),
     whatsappRead: async (tool, args, signal) => {
       const result = await pluginMcpPool.callReadOnlyTool(whatsappServer, tool, args, { signal });
       if (result.isError) throw new Error("WhatsApp read failed");
