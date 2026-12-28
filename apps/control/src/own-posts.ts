@@ -42,7 +42,9 @@ export type EndedWork = {
   /** What a call is told of it, which can be one on another device. */
   forCall: string;
   /** That they may know a part of it. */
-  heardBefore?: string;
+  heardBefore?: string | undefined;
+  /** That her own answer is in it, which they have not read yet. */
+  ownAnswer?: string | undefined;
   /** Left out if no model may read it. */
   sources?: Sources;
   /** Whether the owner still has to be told exactly this. Asked again right before it is recorded. */
@@ -51,6 +53,8 @@ export type EndedWork = {
   toldInChat?: () => Promise<boolean> | undefined;
   /** What another thread may have received, and what this thread learns on admission. */
   forThread?: () => { heardBefore?: string; given: () => void };
+  /** Whether it alerts them even if she finds it not worth a message. */
+  alertsAnyway?: () => boolean;
   /**
    * The owner was told, or it is theirs to read as it is: in their inbox, with an alert or without.
    * Part of the transaction that posts, if there is one.
@@ -487,6 +491,7 @@ export class OwnPosts {
           ]
             .filter(Boolean)
             .join(" ") || undefined,
+        ownAnswer: work.ownAnswer,
         answersSince: answers?.texts.length ? answers.texts : undefined,
       });
     });
@@ -543,7 +548,7 @@ export class OwnPosts {
       return this.#refuse(turn, "You may not write to the owner now.");
 
     // A card shows them that they approved it, and not how it ended. So she is asked once more, and
-    // then they get it as it is. That it was done, as they wanted, she may leave to the inbox.
+    // then they get it as it is. She need not be asked again if it was done, as they wanted.
     const unknownStill = [...known, ...quiet].filter((id) => {
       const { approved, isUntold } = open.get(id)!;
       if (approved?.mayHaveRead() !== false || !isUntold()) return false;
@@ -555,6 +560,12 @@ export class OwnPosts {
       for (const id of reminds) turn.reminded.add(id);
       return { written: false, reason: stillUnknown(reminds), open: openIn(turn) };
     }
+
+    const alerted = [...known, ...quiet].filter(
+      (id) =>
+        unknownStill.includes(id) ||
+        (quiet.includes(id) && open.get(id)!.alertsAnyway?.() === true),
+    );
 
     let refusal: object | undefined;
     let alert: (() => void) | undefined;
@@ -571,7 +582,7 @@ export class OwnPosts {
       if (message) alert = this.options.post(turn.sessionId, message, sources, works);
       for (const id of covers) open.get(id)!.settle("told");
       for (const id of [...known, ...quiet])
-        open.get(id)!.settle(unknownStill.includes(id) ? "alert" : "inbox");
+        open.get(id)!.settle(alerted.includes(id) ? "alert" : "inbox");
     });
     if (refusal) return { written: false, ...refusal, open: openIn(turn) };
     for (const id of named) this.#drop(turn, open.get(id)!);
@@ -581,7 +592,7 @@ export class OwnPosts {
       posted: covers,
       known,
       quiet,
-      alerted: unknownStill,
+      alerted,
     });
     alert?.();
     return { written: message !== undefined, open: openIn(turn) };

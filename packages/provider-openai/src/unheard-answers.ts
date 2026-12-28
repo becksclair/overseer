@@ -46,6 +46,7 @@ export type StoredAnswer = Pick<
   | "request"
   | "task"
   | "waitsForUser"
+  | "changesRule"
   | "notesToHer"
   | "isPending"
   | "isKnown"
@@ -146,6 +147,8 @@ export type UnheardAnswer = {
   isAsked?: true;
   /** It says that something waits for their tap on a card, which is all that they have to know. */
   waitsForUser?: true;
+  /** It says that a standing rule of theirs was saved, changed or removed. */
+  changesRule?: true;
   /** What of it was not written for them, but left for her to deal with, such as a question. */
   notesToHer?: readonly NoteToHer[] | undefined;
   /** It is such a note, in the words in which it was left. */
@@ -205,6 +208,12 @@ export type UnheardAnswer = {
   isLikelyTold?: true;
   /** She may have told it where nobody can read that again. */
   isUnclear?: true;
+  /**
+   * She has probably said that a standing rule was saved, and this says so. Told that they may not
+   * have heard it, she would say it twice. So whatever later readings find, it does not come back to
+   * her during the call. If it is still open, it is hers to say as they leave.
+   */
+  isSaidRule?: true;
   /** They would miss it if they never heard it. */
   isMissed?: boolean;
   /** On the last reading she had not spoken since it came. */
@@ -339,8 +348,12 @@ export function partsOf(text: string): string[] {
  * How much of each text there is room for. A short one stays whole, and the others share what it
  * leaves.
  */
-export function roomFor(texts: readonly string[], room: number): number[] {
-  const rooms = texts.map(({ length }) => length);
+export function roomFor(
+  texts: readonly string[],
+  room: number,
+  sizeOf = ({ length }: string) => length,
+): number[] {
+  const rooms = texts.map(sizeOf);
   let left = room;
   let others = texts.length;
   for (const index of [...texts.keys()].toSorted((one, other) => rooms[one]! - rooms[other]!)) {
@@ -448,6 +461,7 @@ export function forJudge({
   changedSince,
   isAsked,
   waitsForUser,
+  changesRule,
 }: Pick<
   UnheardAnswer,
   | "about"
@@ -461,6 +475,7 @@ export function forJudge({
   | "changedSince"
   | "isAsked"
   | "waitsForUser"
+  | "changesRule"
 >): HeardResult | undefined {
   const isPart = Boolean(whole || task);
   const isAfterHer = isFresh ? { cameAfterHerLastWords: true as const } : {};
@@ -469,6 +484,7 @@ export function forJudge({
     ...isAfterHer,
     ...(inPart.length && { toldInPart: inPart }),
     ...(waitsForUser && { waitsForUser }),
+    ...(changesRule && { changesRule }),
   };
   if (sources === "kept-out")
     return request ? { request: shortened(request), text: "(private)", ...known } : undefined;
@@ -491,6 +507,12 @@ const isAnswered = ({ isPending }: UnheardAnswer) => isPending?.() === false;
 
 /** Live has confirmed every part of it. It may not say which one it refused. */
 export const isRead = ({ unread }: UnheardAnswer) => unread?.size === 0;
+
+/** As far as is known, she has told it, though nothing is sure of that. */
+export const isProbablyTold = ({
+  isLikelyTold,
+  isSaidRule,
+}: Pick<UnheardAnswer, "isLikelyTold" | "isSaidRule">) => Boolean(isLikelyTold || isSaidRule);
 
 /** She has read or been told that it is open. */
 const isReminded = (answer: UnheardAnswer) =>
@@ -743,7 +765,7 @@ export class UnheardAnswers {
       answer.turns = (answer.turns ?? 0) + count;
       if (answer.turns <= visible) continue;
       if (answer.isPassing || answer.isAsked || isAnswered(answer)) this.letGo(answer);
-      else if (isReminded(answer)) {
+      else if (isReminded(answer) || answer.isSaidRule) {
         answer.isUnclear = true;
         answer.turns = 0;
       } else answer.turns = Infinity;
@@ -757,6 +779,7 @@ export class UnheardAnswers {
         (answer.turns ?? 0) > visible &&
         (answer.sinceNote ?? 0) >= TURNS_BETWEEN_NOTES * (answer.refusals ?? 0) &&
         !isReminded(answer) &&
+        !answer.isSaidRule &&
         !answer.isPassing &&
         !isAnswered(answer),
     );
@@ -766,8 +789,13 @@ export class UnheardAnswers {
   awaited(): UnheardAnswer[] {
     return [...this.#answers].filter(
       (answer) =>
-        !answer.isPassing && !answer.isAsked && !answer.isLikelyTold && !isAnswered(answer),
+        !answer.isPassing && !answer.isAsked && !isProbablyTold(answer) && !isAnswered(answer),
     );
+  }
+
+  /** Open word of a standing rule that she has probably said. No reading may have it again. */
+  saidRules(): UnheardAnswer[] {
+    return [...this.#answers].filter(({ changesRule, isSaidRule }) => changesRule && isSaidRule);
   }
 
   letGo(answer: UnheardAnswer): void {
@@ -818,7 +846,7 @@ export class UnheardAnswers {
         (at === "turn" ||
           ((at === "wait" || !answer.isRaised) &&
             !answer.isLeftToHer &&
-            !answer.isLikelyTold &&
+            !isProbablyTold(answer) &&
             !answer.isForHer &&
             answer.sources !== "kept-out")) &&
         !answer.isRefused &&
@@ -857,6 +885,7 @@ export class UnheardAnswers {
     this.#corrections.set(turn, correction);
     answer.corrects = correction;
     delete answer.isLikelyTold;
+    delete answer.isSaidRule;
     if (correction.isQuoted) return;
     delete answer.isUnclear;
     delete answer.doubtful;

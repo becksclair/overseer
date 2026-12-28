@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import {
@@ -10,7 +13,12 @@ import type { JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { Ledger } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
-import type { EndedWork } from "./own-posts.ts";
+import type {
+  OperatorAction,
+  OperatorContract,
+  OperatorDispatchContext,
+} from "@overseer/operator-contract";
+import { type EndedWork, OwnPosts } from "./own-posts.ts";
 import type { ResultItem, SaidOnCall } from "./worker-results.ts";
 import { reset } from "./main-conversation-fixture.ts";
 import {
@@ -302,6 +310,36 @@ describe("a delegated job", () => {
     expect(jobs(job.runtime.ledger)).toEqual([]);
   });
 
+  test.each([
+    ["the message", "finished"],
+    ["what waits for them", "needs_decision"],
+  ] as const)("brings only what they did not hear: %s", async (what, status) => {
+    const letter = "Ilse wrote: “The spare key is with Mrs Pellworm at the kiosk.”";
+    const missing = what === "the message" ? letter : RESULT;
+    const job = await delegated(({ parts }) => ({
+      open: [parts!.indexOf(missing)],
+      stands: status === "finished" ? "done" : status,
+    }));
+    operatorReply(job.operator, "reply", `${RESULT}\n\n${letter}`);
+    operatorFinish(job.operator, "done");
+    await until(() => job.types().includes("TaskCompleted"));
+    job.says("Take Hotel Sol, it costs 90 euros.");
+    await job.hangUp();
+    await job.settled();
+    expect(job.judged).toMatchObject([{ parts: [RESULT, letter] }]);
+    expect(jobs(job.runtime.ledger)).toMatchObject([
+      { priority: "high", summary: missing, job: { status } },
+    ]);
+  });
+
+  test("is not taken apart when it says one thing", async () => {
+    const job = await delegated();
+    await job.finish();
+    await job.hangUp();
+    await job.settled();
+    expect(job.judged[0]).not.toHaveProperty("parts");
+  });
+
   test("keeps the tables and code that she cannot say aloud", async () => {
     const job = await delegated();
     // Only a Brain reply is rewritten for speech.
@@ -386,6 +424,18 @@ describe("a delegated job", () => {
       { lockScreenSummary: "A job needs your decision.", job: { status: "needs_decision" } },
     ]);
 
+    const reason = "The booking site did not answer.";
+    const doubted = await delegated(() => ({ open: [0], doubtful: [0] }));
+    doubted.says("The booking site does not answer.");
+    await doubted.hangUp();
+    operatorFail(doubted.operator, "broken", reason);
+    await until(() => doubted.operator.actions.length === 2);
+    operatorFail(doubted.operator, "broken-again", reason);
+    await doubted.settled();
+    expect(jobs(doubted.runtime.ledger)).toMatchObject([
+      { priority: "high", job: { status: "failed" } },
+    ]);
+
     const cancelled = await delegated();
     await cancelled.hangUp();
     cancelled.inbox.socket.send(
@@ -412,7 +462,7 @@ describe("a delegated job", () => {
   });
 
   test("leaves a call it placed to the errand's own report", async () => {
-    const job = await delegated(({ callPlaced }) => ({ stands: callPlaced ? "calling" : "done" }));
+    const job = await delegated(({ callPlaced }) => ({ told: callPlaced }));
     job.runtime.ledger.phoneErrands.createErrand({
       errandId: "errand-1",
       originatingSessionId: "voice-1",
@@ -534,14 +584,35 @@ async function handedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => voi
   return withWorkers(job, mayBeSeen, tell);
 }
 
+/** The same for work that was typed after the call. */
+async function typedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => void) {
+  const job = await delegated();
+  await job.hangUp();
+  await job.finish();
+  await job.settled();
+  const taskId = "task-flowers";
+  job.inbox.socket.send(
+    JSON.stringify({
+      ...taskCommand("voice-1", job.session.connectionEpoch, "flowers"),
+      taskId,
+      payload: { instruction: "Order tulips" },
+    }),
+  );
+  await until(() => job.operator.actions.length === 2);
+  operatorReply(job.operator, "tulips", RESULT);
+  operatorFinish(job.operator, "tulips-done");
+  await until(() => job.types().filter((type) => type === "TaskCompleted").length === 2);
+  await job.settled();
+  return withWorkers({ ...job, taskId }, mayBeSeen, tell);
+}
+
 function withWorkers(
   { runtime, taskId }: Awaited<ReturnType<typeof delegated>>,
   mayBeSeen: () => boolean,
   tell?: (work: EndedWork) => void,
 ) {
   const { ledger } = runtime;
-  const [item] = jobs(ledger);
-  ledger.phoneErrands.removeInboxItem(item!.itemId);
+  for (const { itemId } of jobs(ledger)) ledger.phoneErrands.removeInboxItem(itemId);
   const workers: { -readonly [K in keyof JobWorkers]: JobWorkers[K] } = {
     running: true,
     onCard: false,
@@ -552,17 +623,22 @@ function withWorkers(
   const received: string[] = [];
   const known = new Map<string, ResultItem>();
   /** What the judge finds, and since when it was known what came of what they approved. */
-  const about: { told: boolean; knownAt?: number } = { told: false };
+  const about: { knownAt?: number } & Omit<Verdict, "open" | "doubtful"> & {
+      open?: number[];
+      doubtful?: number[];
+    } = { told: false, stands: "done" };
   const alerts = new JobAlerts({
     ledger,
     judge: async (input) => {
       said.push([input.result]);
-      return { told: about.told, stands: "done" };
+      const { knownAt: _knownAt, ...verdict } = about;
+      return verdict;
     },
     callActive: () => false,
     mayBeSeen,
     workers: () => ({ ...workers }),
     leftForCall: (_sessionId, note) => note,
+    ruleNews: (_sessionId, { text }) => ({ text: `Kept: ${text}`, shown: `You have: ${text}` }),
     outcomeKnownAt: () => about.knownAt,
     ...(tell && { tell }),
     knownReports: () => known,
@@ -576,9 +652,95 @@ function withWorkers(
   });
   cleanups.push(() => alerts.close());
   alerts.track("voice-1", taskId);
-  return { ledger, workers, alerts, said, received, known, about };
+  return { ledger, taskId, workers, alerts, said, received, known, about };
+}
+const RULE = { kind: "rule", did: "saved", id: "coffee", text: "Order the Marlin" } as const;
+type OnCall = "AssistantTurnFinal" | "UserTurnFinal";
+type LeftCase = Partial<Verdict> & {
+  knownAt?: number;
+  isTyped?: true;
+  onCall?: OnCall;
+  isRule?: true;
+};
+
+const saysOnCall = (ledger: Ledger, text: string, type: OnCall = "AssistantTurnFinal") =>
+  ledger.appendEvent("voice-1", ledger.currentSessionConnection("voice-1")!.connectionEpoch, {
+    eventId: "told",
+    source: "openai",
+    ingestionPolicy: "eligible",
+    type,
+    payload: { turnId: "told", text },
+  });
+
+/** She writes by herself of what is offered here, and finds none of it worth a message. */
+function leavesAll() {
+  const offered = new Set<string>();
+  let writing = 0;
+  const operator = {
+    async dispatch({ kind, commandId }: OperatorAction, context: OperatorDispatchContext = {}) {
+      const { background, tools } = context;
+      if (kind !== "abort" && typeof background === "function") {
+        background([]);
+        const args = { not_worth_a_message: [...offered] };
+        const leave = () => tools!.invoke("write_to_owner", args, { toolCallId: "write" });
+        // Of what they approved she is asked once more.
+        void leave().then(leave);
+      }
+      return { kind: "accepted", commandId };
+    },
+  } as unknown as OperatorContract;
+  const posts: OwnPosts = new OwnPosts({
+    mayWrite: () => "yes",
+    hold() {
+      writing += 1;
+      return () => void (writing -= 1);
+    },
+    open: async () => operator,
+    context: () => ({}),
+    answersSince: () => ({ texts: [], sources: [] }),
+    transaction: (work) => work(),
+    post: () => () => {},
+    recheck() {},
+    tellCall: () => false,
+    whenFree: () => (writing ? posts.heldUp() : posts.next()),
+    onAbort() {},
+    stopWaitMs: 0,
+  });
+  cleanups.push(() => posts.close());
+  const offer = (work: EndedWork) => {
+    offered.add(work.id);
+    posts.offer(work);
+  };
+  return { offered, offer };
 }
 const later = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+
+test.each([
+  ["neither column", ["told_at", "rules"], null],
+  // One that was mended by hand, or created since.
+  ["the first of them", ["rules"], "2026-12-28"],
+  ["both", [], "2026-12-28"],
+])(
+  "a ledger from before that has %s keeps its open jobs, and can hold what is recorded now",
+  (_, missing, toldAt) => {
+    const path = join(mkdtempSync(join(tmpdir(), "overseer-job-alerts-")), "ledger.db");
+    cleanups.push(() => rmSync(dirname(path), { recursive: true }));
+    const before = new Ledger(path);
+    before.startSessionConnection("voice-1", "openai", "desktop");
+    before.database.exec(`
+    INSERT INTO job_alerts (task_id, session_id, created_at, told_at)
+      VALUES ('job', 'voice-1', '2026', '2026-12-28');
+    ${missing.map((column) => `ALTER TABLE job_alerts DROP COLUMN ${column};`).join("\n")}
+    PRAGMA user_version = 97;
+  `);
+    before.close();
+    const now = new Ledger(path);
+    cleanups.push(() => now.close());
+    expect(now.database.query("SELECT task_id, told_at, rules FROM job_alerts").all()).toEqual([
+      { task_id: "job", told_at: toldAt, rules: null },
+    ]);
+  },
+);
 
 test("an open app has half a minute to report the result as seen", async () => {
   const { ledger, workers, alerts } = await handedOn(() => true);
@@ -686,7 +848,7 @@ describe("a job that left work to background workers", () => {
     alerts.changed("voice-1");
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
-    expect(said.flat()).toEqual([`${RESULT}\n\nHotel Luna has no rooms.`]);
+    expect(said.flat()).toEqual([`Hotel Luna has no rooms.\n\n${RESULT}`]);
     const items: PhoneInboxItem[] = jobs(ledger);
     expect(items.map(({ summary }) => summary)).toEqual([`Hotel Luna has no rooms.\n\n${RESULT}`]);
     // The conversation does not show what the workers found, so having it open settles nothing.
@@ -708,6 +870,272 @@ describe("a job that left work to background workers", () => {
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
     expect(jobs(ledger)).toHaveLength(alerted);
+  });
+
+  test("what they heard of it is not told once more in the inbox, and she knows of it", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, about } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    const letter = "Ilse wrote that the key is under the pot.";
+    workers.running = false;
+    workers.finished = [
+      { at: later(-8), text: `Luna is full.\n\n${letter}`, said: "no", sources: [] },
+    ];
+    about.open = [1];
+    alerts.changed("voice-1");
+    await until(() => offered.length > 0);
+    // She gets it whole, to understand what is open. Another call is given that alone.
+    expect(offered[0]).toMatchObject({
+      outcome: `Luna is full.\n\n${letter}`,
+      heardBefore: expect.stringContaining(JSON.stringify([letter])),
+      forCall: `Count the files and name the branch: ${letter}`,
+    });
+    offered[0]!.settle("alert");
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([letter]);
+  });
+
+  test("only her answer is left to tell, and nobody closes it with what they heard", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, about } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    workers.running = false;
+    workers.finished = ["Luna is full.", "Mar is closed."].map((text, index) => ({
+      at: later(index - 9),
+      text,
+      said: "no" as const,
+      sources: [],
+    }));
+    about.open = [2];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    // The chat shows it, so it needs no message of hers but an alert.
+    expect(offered).toEqual([]);
+    expect(jobs(ledger)).toMatchObject([
+      { priority: "high", summary: RESULT, job: { eventSequence: expect.any(Number) } },
+    ]);
+  });
+
+  test("she gets her own answer beside what came in later, until they have read it", async () => {
+    const offered: EndedWork[] = [];
+    const { workers, alerts, about } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    workers.running = false;
+    workers.finished = ["Luna is full.", "Mar is closed."].map((text, index) => ({
+      at: later(index - 9),
+      text,
+      said: "no" as const,
+      sources: [],
+    }));
+    about.open = [1, 2];
+    alerts.changed("voice-1");
+    await until(() => offered.length === 1);
+    expect(offered[0]).toMatchObject({
+      outcome: `Mar is closed.\n\n${RESULT}`,
+      heardBefore: undefined,
+      ownAnswer: expect.stringContaining("your own answer"),
+    });
+    alerts.seen("voice-1", 10_000);
+    expect(offered[0]!.isUntold()).toBeFalse();
+    alerts.changed("voice-1");
+    await until(() => offered.length === 2);
+    expect(offered[1]!.outcome).toBe("Mar is closed.");
+    expect(offered[1]!.heardBefore).toBeUndefined();
+    expect(offered[1]!.ownAnswer).toBeUndefined();
+  });
+
+  test("she gets what became of a rule beside what came in later, and the chat settles none of it", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, about, taskId } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    alerts.ruleChanged(taskId, RULE);
+    workers.running = false;
+    workers.finished = [{ at: later(-8), text: "Luna is full.", said: "no", sources: [] }];
+    about.open = [0];
+    alerts.seen("voice-1", 10_000);
+    alerts.changed("voice-1");
+    await until(() => offered.length === 1);
+    expect(offered[0]!.outcome).toBe("Luna is full.\n\nKept: Order the Marlin");
+    expect(offered[0]!.heardBefore).toBeUndefined();
+    expect(offered[0]!.isUntold()).toBeTrue();
+    offered[0]!.settle("inbox");
+    alerts.seen("voice-1", 10_000);
+    expect(jobs(ledger)).toMatchObject([
+      { state: "unread", summary: "Luna is full.\n\nYou have: Order the Marlin" },
+    ]);
+  });
+
+  test("a rule is still theirs to hear once they have read the answer", async () => {
+    const { ledger, workers, alerts, taskId, said } = await handedOn();
+    alerts.ruleChanged(taskId, { ...RULE, text: "Order the Heron" });
+    alerts.ruleChanged(taskId, RULE);
+    // What they heard of it before does not tell them of the change.
+    alerts.ruleHeard(taskId, { ...RULE, text: "Order the Heron" });
+    workers.running = false;
+    alerts.seen("voice-1", 10_000);
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(said).toEqual([["Kept: Order the Marlin"]]);
+    // The chat does not show it, so having that open again settles nothing.
+    alerts.seen("voice-1", 10_000);
+    expect(jobs(ledger)).toMatchObject([
+      { state: "unread", summary: "You have: Order the Marlin", job: { status: "finished" } },
+    ]);
+  });
+
+  test("a rule that was saved before they called the job off is told", async () => {
+    const job = await delegated();
+    await job.hangUp();
+    job.inbox.socket.send(
+      JSON.stringify({ ...cancelTask(job.session.connectionEpoch), taskId: job.taskId }),
+    );
+    await job.settled();
+    const { ledger, workers, alerts, taskId } = withWorkers(job, () => false);
+    alerts.ruleChanged(taskId, RULE);
+    workers.running = false;
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual(["You have: Order the Marlin"]);
+  });
+
+  const FULL = { at: later(-8), text: "Luna is full.", said: "no", sources: [] } as const;
+  test.each([
+    ["alerts no device, and waits in the inbox", {}, [FULL], "normal", "Luna is full."],
+    [
+      "alerts if the rest is surely open",
+      { open: [0, 1] },
+      [FULL],
+      "high",
+      `Luna is full.\n\n${RESULT}`,
+    ],
+    [
+      "alerts if it asks them something",
+      { stands: "needs_decision" },
+      [FULL],
+      "high",
+      "Luna is full.",
+    ],
+    [
+      "alerts if they approved it, as it can have failed",
+      { knownAt: 1 },
+      [FULL],
+      "high",
+      "Luna is full.",
+    ],
+    ["alerts if a worker failed", {}, [{ ...FULL, failed: true }], "high", "Luna is full."],
+  ] as const)(
+    "what they have probably heard %s",
+    async (_, verdict, finished, priority, summary) => {
+      const { ledger, workers, alerts, about } = await handedOn();
+      Object.assign(about, { open: [0], doubtful: [0], ...verdict });
+      workers.running = false;
+      workers.finished = finished;
+      alerts.changed("voice-1");
+      await until(() => open(ledger) === 0);
+      expect(jobs(ledger)).toMatchObject([{ state: "unread", priority, summary }]);
+    },
+  );
+
+  test("she writes nothing of her own about what they have probably heard", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, about } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    Object.assign(about, { open: [0], doubtful: [0] });
+    workers.running = false;
+    workers.finished = [FULL];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(offered).toEqual([]);
+    expect(jobs(ledger)).toMatchObject([{ priority: "normal", summary: "Luna is full." }]);
+  });
+
+  test.each([
+    ["ordinary news of typed work", { isTyped: true }, FULL, "normal"],
+    [
+      "news of typed work that two readings of a call since then found open",
+      { isTyped: true, onCall: "AssistantTurnFinal" },
+      FULL,
+      "high",
+    ],
+    [
+      "the same of work from a call on which she spoke",
+      { onCall: "AssistantTurnFinal" },
+      FULL,
+      "high",
+    ],
+    ["and on which only the owner said goodbye", { onCall: "UserTurnFinal" }, FULL, "high"],
+    ["and on which nobody spoke", {}, FULL, "high"],
+    ["a failure", { doubtful: [0] }, { ...FULL, failed: true }, "high"],
+    ["a decision", { doubtful: [0], stands: "needs_decision" }, FULL, "high"],
+    ["what came of an approval", { doubtful: [0], knownAt: 1 }, FULL, "high"],
+    ["a saved rule", { doubtful: [0], isRule: true }, FULL, "high"],
+  ] as const)(
+    "she finds it not worth a message: %s",
+    async (_, { isTyped, onCall, isRule, ...verdict }: LeftCase, result, priority) => {
+      const { offered, offer } = leavesAll();
+      const start = isTyped ? typedOn : handedOn;
+      const { ledger, workers, alerts, about, taskId } = await start(() => false, offer);
+      if (isRule) alerts.ruleChanged(taskId, RULE);
+      if (onCall) saysOnCall(ledger, "Well, bye.", onCall);
+      Object.assign(about, { open: [0], ...verdict });
+      workers.running = false;
+      workers.finished = [result];
+      alerts.changed("voice-1");
+      await until(() => open(ledger) === 0);
+      expect(offered.size).toBe(1);
+      expect(jobs(ledger)).toMatchObject([{ state: "unread", priority }]);
+      expect(jobs(ledger)[0]!.summary).toContain("Luna is full.");
+    },
+  );
+
+  test("what they have probably heard is hers to tell if an item cannot hold it", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, about } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    Object.assign(about, { open: [0], doubtful: [0] });
+    workers.running = false;
+    const text = `${"Luna is full. ".repeat(3_000)}Sol has a room.`;
+    workers.finished = [{ ...FULL, text }];
+    alerts.changed("voice-1");
+    await until(() => offered.length === 1);
+    expect(offered[0]!.outcome).toContain("Sol has a room.");
+    expect(jobs(ledger)).toEqual([]);
+  });
+
+  test("a rule alerts, though an answer that they have probably heard names it", async () => {
+    const { ledger, workers, alerts, about, taskId, said } = await handedOn();
+    alerts.ruleChanged(taskId, RULE);
+    Object.assign(about, { open: [0], doubtful: [0] });
+    workers.running = false;
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    // She said nothing, and what waits in the inbox has told them nothing yet.
+    expect(said).toEqual([[RESULT]]);
+    expect(jobs(ledger)).toMatchObject([
+      { priority: "high", summary: `You have: Order the Marlin\n\n${RESULT}` },
+    ]);
+  });
+
+  test("what came of an approval is told whole while it may have been missed, and nothing else that they heard", async () => {
+    const { ledger, workers, alerts, about } = await handedOn();
+    const text = "Nora did not get it.\n\nHer number is not on WhatsApp.";
+    Object.assign(about, { open: [1], knownAt: 1 });
+    workers.running = false;
+    workers.finished = [{ at: later(-8), text, said: "partly", sources: [] }];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([text]);
   });
 
   test("tells the result while the last worker waits for a card, and only what follows after it", async () => {
@@ -874,7 +1302,9 @@ describe("a job that left work to background workers", () => {
       known.set(String(index), { key: String(index), number: 1, text });
     const work = offered[0]!;
     const turn = work.forThread!();
-    expect(work.outcome).toBe("As before.\n\nFinished.\nHer last words.\n\nA correction.");
+    expect(work.outcome).toBe(
+      `As before.\n\nFinished.\nHer last words.\n\nA correction.\n\n${RESULT}`,
+    );
     expect(received).toEqual([]);
     turn.given();
     expect(received).toEqual(["1", "2"]);
@@ -909,15 +1339,16 @@ describe("a job that left work to background workers", () => {
     const first = await offer(1);
     first.forThread!().given();
     expect(received).toEqual(["1", "2"]);
-    expect(first.outcome).toBe("Hotel Sol has two.\n\nHotel Mar is closed.");
-    expect(first.heardBefore).toContain("may have heard some of this on a call");
+    expect(first.outcome).toBe(`Hotel Sol has two.\n\nHotel Mar is closed.\n\n${RESULT}`);
+    expect(first.heardBefore).toContain("may know some of this already");
     expect(said.flat().join()).not.toContain("Luna");
 
     // A verdict on her last words comes in after the call.
     hear("yes", "yes", "no");
     expect(first.isUntold()).toBeFalse();
     const second = await offer(2);
-    expect([second.outcome, second.heardBefore]).toEqual(["Hotel Mar is closed.", undefined]);
+    expect(second.outcome).toBe(`Hotel Mar is closed.\n\n${RESULT}`);
+    expect(second.heardBefore).toBeUndefined();
 
     // Nothing is left but her answer, which she does not write once more.
     hear("yes", "yes", "yes");
@@ -939,19 +1370,15 @@ describe("a job that left work to background workers", () => {
       alerts.changed("voice-1");
       await until(() => offered.length === 1);
       const [work] = offered;
-      expect(work).toMatchObject({ outcome: "Hotel Luna has no rooms.", status: "finished" });
+      expect(work).toMatchObject({
+        outcome: `Hotel Luna has no rooms.\n\n${RESULT}`,
+        status: "finished",
+      });
       expect(work!.isUntold()).toBeTrue();
 
       if (what === "a Reset") reset(ledger, "voice-1");
       else {
-        const { connectionEpoch } = ledger.currentSessionConnection("voice-1")!;
-        ledger.appendEvent("voice-1", connectionEpoch, {
-          eventId: "told",
-          source: "openai",
-          ingestionPolicy: "eligible",
-          type: "AssistantTurnFinal",
-          payload: { turnId: "told", text: "Luna is full, by the way." },
-        });
+        saysOnCall(ledger, "Luna is full, by the way.");
       }
       expect(work!.isUntold()).toBeFalse();
       // Nothing is lost by it: the next check offers it again, or alerts the owner as it is.

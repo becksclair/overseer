@@ -1894,6 +1894,11 @@ export class Ledger {
           PRAGMA user_version = 97;
         `);
       });
+    if (version < 98)
+      this.transaction(() => {
+        migrateJobAlerts(this.database);
+        this.database.exec("PRAGMA user_version = 98");
+      });
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */

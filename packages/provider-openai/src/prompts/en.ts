@@ -97,8 +97,8 @@ export type FunctionOutputPrompts = {
   readonly lastPart: (parts: number, text: string) => string;
   /** The same for one on several requests, where the last part would pass for all of it. */
   readonly partsBefore: (parts: number, requests: readonly string[]) => string;
-  /** Makes her speak of what is open once more, where that takes several silent notes. */
-  readonly piecesBefore: (notes: number, requests: readonly string[]) => string;
+  /** Makes her speak of what is open once more, where that took several silent notes before it. */
+  readonly stillMissing: (news: string) => string;
   readonly cameWhileTalking: (about: string) => string;
   readonly notHeardYet: (about: string) => string;
   /** Nothing shows for certain whether she told it, or all of it. */
@@ -868,8 +868,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       `This result came in ${parts} parts, and the silent notes just before this one are its beginning, not background. Its last part: ${text}`,
     partsBefore: (parts, requests) =>
       `A result is in on one or more of their requests (${each(requests)}). It came in ${parts} parts, which are the silent notes just before this one. None of them is background.`,
-    piecesBefore: (notes, requests) =>
-      `What they may still be missing${requests.length ? ` on ${requests.length > 1 ? `one or more of their requests (${each(requests)})` : each(requests)}` : ""} is in the ${notes} silent notes just before this one, in its order. They belong together, and none of them is background.`,
+    stillMissing: (news) =>
+      `They may still be missing this. Give them what they would be sorry not to have heard, in your own way: “${news}”`,
     cameWhileTalking: (about) => `This reached you while they were still talking: “${about}”`,
     notHeardYet: (about) =>
       `As far as this call shows, they have not heard this from you yet: “${about}”`,

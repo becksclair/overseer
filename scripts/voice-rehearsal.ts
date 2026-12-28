@@ -225,6 +225,8 @@ class Session {
   readonly startedAt = Date.now();
   readonly sockets = new Set<ServerWebSocket<Session>>();
   readonly history: Message[] = [];
+  /** What has come in since the other side began to speak. It stands after their words. */
+  private meanwhile: Message[] | undefined;
   closed = false;
   private open = false;
   /** Events from before the page could receive any. */
@@ -321,7 +323,7 @@ class Session {
         : kind === "thinking"
           ? `For you to know. Nobody said it on the call: ${event.content}`
           : event.content;
-    this.history.push({ role: "developer", content });
+    this.note(content);
     const at = Date.now() - this.startedAt;
     this.emit({
       type: `session.${kind}.appended`,
@@ -339,18 +341,24 @@ class Session {
 
   /** Tells this side of something that has happened, for it to react to in its own way. */
   prompt(content: string) {
-    this.history.push({ role: "developer", content });
+    this.note(content);
     void this.answer();
+  }
+
+  private note(content: string) {
+    (this.meanwhile ?? this.history).push({ role: "developer", content });
   }
 
   /** Words of the other side, as they are spoken. */
   hear(delta: string, startMs: number, endMs: number) {
     this.wake();
+    this.meanwhile ??= [];
     this.emit({ type: "session.input_transcript.delta", delta, start_ms: startMs, end_ms: endMs });
   }
 
   heard(text: string) {
-    this.history.push({ role: "user", content: text });
+    this.history.push({ role: "user", content: text }, ...(this.meanwhile ?? []));
+    this.meanwhile = undefined;
     void this.answer();
   }
 

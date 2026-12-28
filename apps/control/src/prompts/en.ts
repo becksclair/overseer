@@ -3,7 +3,7 @@ import { APPEND_TOKENS, type AskedOn } from "@overseer/provider-openai";
 import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
-import type { DoneThing, KeptForWish } from "../done-so-far.ts";
+import type { DoneThing, KeptForWish, RuleChange } from "../done-so-far.ts";
 import type { CardPart, MessageOnCard } from "../message-on-card.ts";
 import type {
   ApprovedSender,
@@ -169,6 +169,8 @@ export interface ControlPrompts {
   readonly firstPartWithdrawn: string;
   /** Shows the owner what an operator left for the voice, once no call is there to be told. */
   readonly leftForCall: (note: string) => string;
+  /** Tells the owner what became of a standing rule, if nobody is known to have said it. */
+  readonly ruleForOwner: (rule: RuleChange) => string;
   /** Said with a request's result: something that was added to it got lost on the way. */
   readonly additionUnconfirmed: string;
   readonly visualUnavailable: string;
@@ -766,6 +768,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   firstPartWithdrawn:
     "The part before your addition stopped because something it was using was removed. Some of it may already be done. You can ask for it again.",
   leftForCall: (note) => `This was left for your call, and you may not have heard it:\n\n${note}`,
+  ruleForOwner: ({ did, text }) =>
+    did === "deleted"
+      ? `This is no longer one of your standing instructions: “${text}”`
+      : `Your standing instructions now say: “${text}”`,
   additionUnconfirmed:
     "Something you added may not have been taken up. You can ask again for anything that is missing.",
   failureWithoutReason: "It stopped without saying why",

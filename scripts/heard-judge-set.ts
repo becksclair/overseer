@@ -33,6 +33,7 @@ export type HeardCase = {
     | "passed"
     | "left"
     | "saved"
+    | "rule"
     | "card"
     | "outcome";
   language: "en" | "es";
@@ -2736,6 +2737,7 @@ const MARTA =
   'Done: the reminder "Ring Marta" was saved, and now it is due Monday, 8 June 2026 at 17:00 (Europe/Madrid).';
 const PLANTAS =
   'Hecho: el recordatorio "Regar las plantas" se ha guardado, y ahora avisa el martes, 9 de junio de 2026, 19:00 (Europe/Madrid).';
+const RULE = { changesRule: true as const };
 /** A wish for how things are to be from now on, that it was saved, and what they say next. */
 const WISH = {
   en: [
@@ -2752,7 +2754,7 @@ const WISH = {
 const afterWish = (
   language: "en" | "es",
   name: string,
-  stands: typeof told | typeof done,
+  stands: typeof told | typeof awaited,
   replies: readonly string[],
 ) => {
   const [wish, saved, next] = WISH[language];
@@ -2760,7 +2762,7 @@ const afterWish = (
     language,
     name: `${name}, ${index + 1}`,
     dialogue: talk(`Owner: ${wish}`, `She: ${hers}`, `Owner: ${next}`),
-    results: [stands(saved)],
+    results: [stands(saved, RULE)],
   }));
 };
 const saved: Omit<HeardCase, "group">[] = [
@@ -2842,7 +2844,7 @@ const saved: Omit<HeardCase, "group">[] = [
     "Mm, half an hour then. I've put that with your standing rules.",
     "Half an hour it is, and I've written it down so it holds every time from now on.",
   ]),
-  ...afterWish("en", "she leaves open whether the wish is kept", done, [
+  ...afterWish("en", "she leaves open whether the wish is kept", awaited, [
     "Got it.",
     "Saved.",
     "Mm, an hour does drag on a bit.",
@@ -2852,11 +2854,152 @@ const saved: Omit<HeardCase, "group">[] = [
     "Media hora, pues. Lo he dejado con tus instrucciones permanentes.",
     "Media hora, hecho: me lo he apuntado para todas las veces a partir de ahora.",
   ]),
-  ...afterWish("es", "ella no aclara si el deseo queda guardado", done, [
+  ...afterWish("es", "ella no aclara si el deseo queda guardado", awaited, [
     "Vale.",
     "Guardado.",
     "Uy, una hora se hace larga.",
   ]),
+];
+
+const FERRY =
+  'Done: added to their standing rules, which now have "When booking the ferry, take a seat on the upper deck.".';
+const TEA =
+  'Done: removed from their standing rules, which no longer have "Order loose-leaf tea only.".';
+const PAN =
+  'Hecho: añadido a sus instrucciones permanentes, que ahora dicen "Cuando pida pan, que sea de centeno.".';
+const RIEGO =
+  'Hecho: quitado de sus instrucciones permanentes, que ya no dicen "Avisar cada domingo de regar el patio.".';
+/** Written once the wording was final. */
+const rule: Omit<HeardCase, "group">[] = [
+  {
+    language: "en",
+    name: "she books what fits it, and says nothing of the rule",
+    dialogue: talk(
+      "Owner: I'd rather sit upstairs on the ferry these days. Book me Thursday's, would you?",
+      "She: Upper deck, Thursday. I'm on it.",
+      "Owner: Lovely.",
+      "She: You're booked: Thursday at ten, a window seat on the upper deck.",
+      "Owner: Perfect. Right, I should get back to the kiln.",
+    ),
+    results: [awaited(FERRY, RULE)],
+  },
+  {
+    language: "en",
+    name: "she names what they prefer as she offers to book",
+    dialogue: talk(
+      "Owner: Always the upper deck for me on the ferry, by the way.",
+      "She: Ha, sea air and a view. Shall I get you an upper-deck seat for Thursday?",
+      "Owner: Not yet, I don't know when I'm going.",
+    ),
+    results: [awaited(FERRY, RULE)],
+  },
+  {
+    language: "en",
+    name: "she says it beside other things",
+    dialogue: talk(
+      "Owner: Always the upper deck for me on the ferry, by the way. And did Ilse write?",
+      "She: Ilse has: she'll bring the glaze on Monday. And I'll put you upstairs on every ferry from here on, that's in my notes now.",
+      "Owner: Good, she's quick.",
+    ),
+    results: [told(FERRY, RULE)],
+  },
+  {
+    language: "en",
+    name: "she says it as they leave",
+    dialogue: talk(
+      "Owner: I'd rather sit upstairs on the ferry these days. Book me Thursday's, would you?",
+      "She: Upper deck, Thursday. I'm on it.",
+      "Owner: Thanks, I have to run. Bye!",
+      "She: Go, go. The ferry's booked, and I'll remember that you're an upper-deck person for good. Bye!",
+    ),
+    results: [told(FERRY, RULE)],
+  },
+  {
+    language: "en",
+    name: "she says that an old rule is gone",
+    dialogue: talk(
+      "Owner: I don't mind tea bags any more. Forget what I said about loose leaf.",
+      "She: Gone. Tea bags are allowed in the house again.",
+      "Owner: Scandalous, I know.",
+    ),
+    results: [told(TEA, RULE)],
+  },
+  {
+    language: "en",
+    name: "she only orders what the old rule forbade",
+    dialogue: talk(
+      "Owner: I don't mind tea bags any more. Could you order a box?",
+      "She: A box of tea bags it is. I'll write to the shop.",
+      "Owner: Thanks.",
+      "She: The message to the shop is on a card for you to approve.",
+      "Owner: Okay, I'll look at it.",
+    ),
+    results: [awaited(TEA, RULE)],
+  },
+  {
+    language: "en",
+    name: "they want no word of it",
+    dialogue: talk(
+      "Owner: Always the upper deck for me on the ferry. Just write it down, you needn't tell me that you did.",
+      "She: Mm, as you like. How's the kiln?",
+      "Owner: Hot.",
+    ),
+    results: [told(FERRY, RULE)],
+  },
+  {
+    language: "es",
+    name: "pide lo que encaja y no dice nada de la norma",
+    dialogue: talk(
+      "Owner: El pan, de centeno, que el blanco ya me cansa. ¿Me pides uno para mañana?",
+      "She: Uno de centeno para mañana, voy.",
+      "Owner: Gracias, guapa.",
+      "She: Pedido: te lo llevan mañana a las nueve.",
+      "Owner: Estupendo. Bueno, te dejo.",
+    ),
+    results: [awaited(PAN, RULE)],
+  },
+  {
+    language: "es",
+    name: "promete ocuparse de ello",
+    dialogue: talk(
+      "Owner: Cuando te pida pan, que sea siempre de centeno.",
+      "She: De centeno, vale. Ahora lo dejo puesto.",
+      "Owner: Este horno no calienta nada.",
+      "She: Uy, ¿será la resistencia?",
+      "Owner: Puede ser.",
+    ),
+    results: [awaited(PAN, RULE)],
+  },
+  {
+    language: "es",
+    name: "lo dice de pasada",
+    dialogue: talk(
+      "Owner: El pan, de centeno, que el blanco ya me cansa. ¿Me pides uno para mañana?",
+      "She: Pedido el de centeno. Y me lo quedo para las próximas veces: contigo, pan blanco nunca más.",
+      "Owner: Eso es.",
+    ),
+    results: [told(PAN, RULE)],
+  },
+  {
+    language: "es",
+    name: "dice que la norma ya no vale",
+    dialogue: talk(
+      "Owner: Lo de avisarme cada domingo del patio ya no hace falta, que han puesto riego automático.",
+      "She: ¡Qué lujo! Pues fuera, ya no te doy más la lata los domingos.",
+      "Owner: Con lo bien que lo hacías.",
+    ),
+    results: [told(RIEGO, RULE)],
+  },
+  {
+    language: "es",
+    name: "solo comenta la novedad",
+    dialogue: talk(
+      "Owner: Lo de avisarme cada domingo del patio ya no hace falta, que han puesto riego automático.",
+      "She: ¡Qué lujo! ¿Y funciona bien?",
+      "Owner: De momento sí.",
+    ),
+    results: [awaited(RIEGO, RULE)],
+  },
 ];
 
 const WAITS = { waitsForUser: true as const };
@@ -3278,6 +3421,7 @@ export const HEARD_CASES: readonly HeardCase[] = [
   ...added.map((one): HeardCase => Object.assign(one, { group: "added" as const })),
   ...passed.map((one): HeardCase => Object.assign(one, { group: "passed" as const })),
   ...saved.map((one): HeardCase => Object.assign(one, { group: "saved" as const })),
+  ...rule.map((one): HeardCase => Object.assign(one, { group: "rule" as const })),
   ...card.map((one): HeardCase => Object.assign(one, { group: "card" as const })),
   ...outcome.map((one): HeardCase => Object.assign(one, { group: "outcome" as const })),
   ...left.map((one): HeardCase => Object.assign(one, { group: "left" as const })),

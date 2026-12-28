@@ -1,83 +1,154 @@
 import { expect, test } from "bun:test";
 import { createJobJudge } from "./intent.ts";
 
+const HOTEL = "The Alba, 92 EUR a night.";
+const ILSE = "Ilse wrote that the key is under the pot.";
 const job = {
-  request: "Find me a hotel under 100",
-  result: "The Alba, 92 EUR a night.",
+  request: "Find me a hotel under 100, and did Ilse write?",
+  result: `${HOTEL}\n\n${ILSE}`,
+  parts: [HOTEL, ILSE],
   said: ["On it.", "The Alba wins, ninety-two a night."],
   asked: [] as string[],
   callPlaced: false,
 };
 
-function answering(...answers: Record<string, number>[]) {
-  const names: string[][] = [];
+type Read = { evidence?: string; lacks?: string; heard?: string; asks?: string; alone?: string };
+const TOLD: Read = { evidence: "the Alba wins", heard: "yes" };
+
+/** What the model reads of each part. Without a word it asks nothing and can be understood alone. */
+function reading(...reads: Read[]) {
+  const asked: { input: { content: { text: string }[] }[]; text: { format: unknown } }[] = [];
   const fetcher = (async (_url, init) => {
-    const asked = JSON.parse(String(init?.body)).questions.map(
-      ({ name }: { name: string }) => name,
+    asked.push(JSON.parse(String(init?.body)));
+    const text = JSON.stringify(
+      Object.fromEntries(
+        reads.map((read, index) => [
+          `part_${index + 1}`,
+          { evidence: "", lacks: "", heard: "no", asks: "no", alone: "yes", ...read },
+        ]),
+      ),
     );
-    names.push(asked);
     return Response.json({
-      answers: answers.splice(0, asked.length).map((odds) => ({
-        choice: Object.keys(odds)[0],
-        // Lower than the odds, as the API reports it for a clear answer.
-        confidence: 0.5,
-        probabilities: Object.entries(odds).map(([value, probability]) => ({ value, probability })),
-      })),
+      status: "completed",
+      output: [{ content: [{ type: "output_text", text }] }],
     });
   }) as typeof fetch;
-  return { names, judge: createJobJudge({ apiKey: "fixture", fetch: fetcher, onError: () => {} }) };
+  return { asked, fetcher, judge: createJobJudge({ apiKey: "fixture", fetch: fetcher }) };
 }
 
-test.each([
-  [{ done: 0.9 }, { told: 0.74, not_told: 0.26 }, { told: true, stands: "done" }],
-  [{ done: 0.9 }, { told: 0.58, not_told: 0.42 }, { told: false, stands: "done" }],
-  [{ needs_decision: 0.94 }, { not_told: 0.9 }, { told: false, stands: "needs_decision" }],
-  [{ needs_decision: 0.6, done: 0.4 }, { not_told: 0.9 }, { told: false, stands: "done" }],
-  // Hearing a question does not settle it, so it still has to reach a phone.
-  [{ needs_decision: 0.96 }, { told: 0.92 }, { told: false, stands: "needs_decision" }],
-  [{ calling: 0.92 }, { not_told: 0.95 }, { told: false, stands: "calling" }],
-] as const)("%j and %j", async (stands, told, expected) => {
-  expect(await answering(stands, told).judge({ ...job, callPlaced: "calling" in stands })).toEqual(
-    expected,
-  );
+test("gets the parts, what each of them said, and nothing as an instruction", async () => {
+  const { judge, asked } = reading(TOLD, {});
+  await judge({ ...job, asked: ["Lovely."] });
+  expect(JSON.parse(asked[0]!.input[0]!.content[0]!.text)).toEqual({
+    request: job.request,
+    result: { part_1: HOTEL, part_2: ILSE },
+    she_said: job.said,
+    user_said: ["Lovely."],
+  });
+  // Nobody was called, so no part can be about that.
+  expect(JSON.stringify(asked[0]!.text.format)).not.toContain("calling");
 });
 
+/** A part is settled only if something shows it, so whatever is unknown reaches the owner. */
 test.each([
-  [{ needs_decision: 0.9 }, { answered: 0.93 }, true],
-  [{ needs_decision: 0.9 }, { answered: 0.85, open: 0.15 }, false],
-  // Once it was answered, the judge may no longer see a question in the result.
-  [{ done: 0.9 }, { answered: 0.93 }, true],
-] as const)("a result that is %j, with the user's later words %j", async (stands, answer, told) => {
-  const { judge, names } = answering(stands, { not_told: 0.9 }, answer);
-  expect((await judge({ ...job, asked: ["The Alba, please."] })).told).toBe(told);
-  expect(names).toEqual([["stands", "told"], ["answered"]]);
+  ["one was heard and the other not", [TOLD, {}], [1]],
+  ["both were", [TOLD, { ...TOLD, evidence: "On it… ninety-two a night" }], []],
+  ["one only in part", [TOLD, { ...TOLD, heard: "partly" }], [1]],
+  ["the judge is unsure of one", [TOLD, { ...TOLD, heard: "unsure" }], [1]],
+  ["it says nothing of one", [TOLD], [0, 1]],
+  ["it says yes without her words", [TOLD, { heard: "yes" }], [1]],
+  ["it quotes the result, which she never said", [TOLD, { heard: "yes", evidence: ILSE }], [1]],
+  ["the other holds nothing they would miss", [TOLD, { heard: "nothing" }], []],
+  ["nothing was heard at all, also not of a Done", [{}, { heard: "nothing" }], [0, 1]],
+  ["the other is heard and the main outcome open", [{}, TOLD], [0]],
+  ["one is no news without what stands before it", [TOLD, { alone: "no" }], [0, 1]],
+] as const)("if %s", async (_, reads, open) => {
+  const { told, ...verdict } = await reading(...reads).judge(job);
+  expect(verdict).toEqual({ open: [...open], stands: "done" });
+  expect(told).toBe(!open.length);
 });
 
-/** What came of an approval counts as told only by what would do on the call as well. */
+const ANSWERED: Read = { evidence: "The Alba, please", heard: "yes", asks: "answered" };
 test.each([
-  [{ done: 0.9 }, { told: 0.78, not_told: 0.22 }, { open: 1 }, false],
-  [{ done: 0.9 }, { told: 0.82, not_told: 0.18 }, { open: 1 }, true],
-  [{ needs_decision: 0.9 }, { told: 0.78, not_told: 0.22 }, { answered: 0.95 }, false],
-  [{ needs_decision: 0.9 }, { told: 0.82, not_told: 0.18 }, { answered: 0.95 }, true],
-  [{ needs_decision: 0.9 }, { told: 0.82, not_told: 0.18 }, { open: 1 }, false],
+  ["unanswered", [{ ...TOLD, asks: "open" }, TOLD], [0], "needs_decision"],
+  ["unclear", [{ ...TOLD, asks: "unsure" }, TOLD], [0], "done"],
+  ["answered, though she never read it out", [ANSWERED, TOLD], [], "done"],
+  ["answered beside a message that they missed", [ANSWERED, {}], [1], "done"],
+  ["answered in one part with news", [{ ...ANSWERED, heard: "partly" }, TOLD], [0], "done"],
+  ["answered without a word that shows it", [{ asks: "answered" }, TOLD], [0], "done"],
+  ["open, with a message that they heard", [{ asks: "open" }, TOLD], [0], "needs_decision"],
+] as const)("a question that is %s", async (_, reads, open, stands) => {
+  const verdict = await reading(...reads).judge({ ...job, asked: ["The Alba, please."] });
+  expect(verdict).toEqual({ told: !open.length, open: [...open], stands });
+});
+
+test("she said nothing, and they answered what one part asks", async () => {
+  const { judge } = reading(ANSWERED, { heard: "yes", evidence: "the key" });
+  expect(await judge({ ...job, said: [], asked: ["The Alba, please."] })).toMatchObject({
+    open: [1],
+  });
+});
+
+/** "I've sent it" can be wrong, and then nobody corrects it. */
+test.each([
+  ["what they said of it", { heard: "yes", evidence: "I've sent it" }, true, false],
+  [
+    "the same of something that needed no approval",
+    { heard: "yes", evidence: "I've sent it" },
+    false,
+    true,
+  ],
+  ["an answer to what they have not heard", { asks: "answered" }, true, false],
+  ["an answer to what they have heard", { ...TOLD, asks: "answered" }, true, true],
+] as const)("what came of an approval and %s", async (_, read, isOutcome, told) => {
+  const { judge } = reading(read);
+  const { parts: _parts, ...whole } = { ...job, result: HOTEL };
+  expect((await judge({ ...whole, asked: ["I've sent it."], isOutcome })).told).toBe(told);
+});
+
+/** One reading can take words on something else for it. */
+test.each([
+  ["heard", [TOLD, { heard: "yes", evidence: "On it" }], [TOLD, {}], [1], [1], "done"],
+  ["heard beside one that neither has", [TOLD, {}], [{}, {}], [0, 1], [0], "done"],
+  ["asked", [{ ...TOLD, asks: "open" }, TOLD], [TOLD, TOLD], [0], [0], "needs_decision"],
 ] as const)(
-  "an outcome that is %j and was %j, with the user's later words %j",
-  async (stands, heard, answer, told) => {
-    const { judge } = answering(stands, heard, answer);
-    const verdict = await judge({ ...job, asked: ["I've sent it."], isOutcome: true });
-    expect(verdict.told).toBe(told);
+  "what only one of two readings has %s stays open",
+  async (_, one, other, open, doubtful, stands) => {
+    for (const [first, second] of [
+      [one, other],
+      [other, one],
+    ] as const) {
+      const answers = [reading(...first).fetcher, reading(...second).fetcher];
+      const judge = createJobJudge({
+        apiKey: "fixture",
+        fetch: ((...request) => answers.shift()!(...request)) as typeof fetch,
+      });
+      expect(await judge(job)).toEqual({
+        told: false,
+        open: [...open],
+        doubtful: [...doubtful],
+        stands,
+      });
+    }
   },
 );
 
-test("asks what she was told only if something was said, and alerts when the judge fails", async () => {
-  const silent = answering({ done: 1 });
-  expect(await silent.judge({ ...job, said: [] })).toEqual({ told: false, stands: "done" });
-  expect(silent.names).toEqual([["stands"]]);
+test("a call that is being made reports its own outcome", async () => {
+  const { judge, asked } = reading({ heard: "calling" }, {});
+  expect(await judge({ ...job, callPlaced: true })).toMatchObject({ open: [1] });
+  expect(JSON.stringify(asked[0]!.text.format)).toContain("calling");
+});
 
-  const broken = createJobJudge({
+test.each([
+  ["no answer", () => new Response(null, { status: 500 })],
+  ["half an answer", () => Response.json({ status: "incomplete", output: [] })],
+])("all of it is open after %s", async (_, respond) => {
+  const errors: unknown[] = [];
+  const judge = createJobJudge({
     apiKey: "fixture",
-    fetch: (async () => new Response(null, { status: 500 })) as unknown as typeof fetch,
-    onError: () => {},
+    fetch: (async () => respond()) as unknown as typeof fetch,
+    onError: (error) => errors.push(error),
   });
-  expect(await broken(job)).toEqual({ told: false, stands: "done" });
+  expect(await judge(job)).toEqual({ told: false, stands: "done" });
+  expect(errors).toHaveLength(1);
 });

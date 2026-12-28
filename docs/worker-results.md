@@ -289,7 +289,10 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   the privacy marks of the request, and is let go once the thing no longer stands like that. What was
   typed is answered in the chat. Not followed is what was refused, or what was done after a restart
   of the daemon, on another call than the one they asked on, or by a request that had already ended.
-  It is still the same call if it only lost its connection.
+  It is still the same call if it only lost its connection. What became of a standing rule is also kept
+  with the job until they have heard it, and is told [after the call](#after-the-call) if nobody did.
+  Once Kate has probably said it, neither that nor the part of her answer that says the same comes
+  back to her during the call. If it is still open as they leave, it is hers to say then.
 - **Asked for on another device.** If such a request ends during a call, typed or said on a call that
   is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
   It is only for her to know, and corrects what the call had as still open. Of something private she
@@ -341,6 +344,11 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     it. Only she can have put it right later. So the correction stays open until she has given it.
   - If she gave only some of a part, that stays known and the judge reads it with later turns. The
     rest is owed like any other. She reads that they may not have heard all of it.
+  - That a standing rule was saved, changed or removed is news of its own (`changesRule` in
+    `intent.ts`), however small it looks beside a message or an order. It is asked about in a request
+    of its own, like a waiting card: whether she has told them, in whatever words, that it holds from
+    now on or no longer does. That she ordered what fits the rule, or promised to see to it, does not
+    tell them. Until she has said it, it counts as open news, also as they leave.
   - Each part has a note of its own, with what was asked for.
   - She reads whether they asked for it and still want to know. She also reads that it came after her
     last words, as long as she has not spoken since. Until then nothing counts as perhaps told, and
@@ -376,11 +384,14 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     more words came after that. If something keeps them from listening, or the judge is unsure or
     late, the third note is silent as well. So it is if the words may be for the camera or, with
     Computer Use on, for the computer. There is one such cue, and no silence is broken for it after
-    that. If several are open, only the last result is the cue, and a line ahead says that they are
-    there to choose from, not to read out. The cue is on all that is open of that result, in its
-    order and not shortened. If that takes more than one append, they are all silent, and the cue
-    after them says how many there are and on which request. Otherwise she would take the last piece
-    for all of it.
+    that. One text that fits into an append is the cue itself. Otherwise what is open is with her in
+    silent notes, in its order and not shortened, after a line that says that they are there to
+    choose from, not to read out. The cue after them holds the news itself, of every result and in
+    short if it is long, and leaves it to her what she says of it and how. The results share the
+    room first and are shortened within their share, so a long one takes none of another's. In replays of 18 goodbyes,
+    three times each, she passed on a friend's message in 14 of 33 when only the last result was the
+    cue or the cue pointed to the notes, and in 27 of 33 with this one. What they may have heard, or
+    what only says that something was done, is in the cue only if nothing else is open.
   - If they end the call with these words, there is no later reply. So all that is open is given to
     her to say then, however few notes she has read of it, with one cue. To hear something twice costs
     them less than never to hear it. So that goes also for what she has perhaps or probably told, if
@@ -524,8 +535,22 @@ app can also start behind the lock screen, as after an update. So the Mac app as
 start whether the screen is locked, and again each time it needs to know, until macOS says no or the
 owner unlocks it. It may have missed the unlock, and a Mac that slept without a lock screen counts as
 locked and reports none. Without an answer within five seconds the screen counts as not locked. If no app reports it, a judge compares the result with what was said
-on the call. A question is settled once they answer it on the call. If they only heard it, it still
-alerts them. The judge also says whether the result asks the owner something. It is not asked about a
+on the call, part by part, because one that gives the outcome can stand beside a friend's message that
+she never got to. A part is settled only if the judge can quote the words from which they know it, and
+the quote is found in what was said. It first names what the quote by itself leaves out of the part, so
+a promise to look does not count for what was found. It reads all of it twice. A part closes only if both
+readings agree that it was told. If they differ on all that is open, that waits in the inbox and alerts
+no device. A failure, a question that needs an answer, what came of an approval and a standing rule
+always alert.
+One that asks them something is settled once they have answered it, and what else that part says only
+if they heard it. Whatever is unknown, unsure or missing from the verdict stays open, as an alert too many costs
+less than lost news. If a part cannot be understood by itself, the one before it comes with it. What is open is kept in one place, and all
+that tells the owner of it reads that: the alert, Kate as she writes, a later call, and the check of
+what they were told in the chat since, which can settle more of it. What was left for the voice counts
+as a part of its own. So does each standing rule that the job saved, changed or removed, from the
+records and not from the answer: it is told unless she said so on a call, or the answer that they have
+read or are about to get says it. Seeing the chat alone does not settle it, and it is let go once the
+rule no longer stands like that. The judge also says whether the result asks the owner something. It is not asked about a
 job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in
 the phone inbox. `CardAlerts` brings it to the device they are at, as it does with a card: the Mac
 or iPad in use at once, and the companion phone if the item is still unread 20 seconds later, or if
@@ -568,7 +593,13 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   Her only tool is `write_to_owner`. She writes a message and names the work it covers, says that the
   owner knows something already, or leaves it in the inbox. If she thinks they already know, the
   result still stays unread in the inbox without an alert, just as when she decides it needs no
-  message. What she writes outside the tool is not shown.
+  message. Only ordinary news can wait there like that because she finds it not worth a message. A
+  failure, a decision, what came of an approval, a standing rule, and what both readings of a call
+  found untold reach them with an alert, as they are. Work that was asked for on a call
+  counts there also if nobody said a word after it, and typed work once she has spoken on one since.
+  What they have probably heard does not come to her, unless it is longer than an inbox item can be:
+  then she gets it to tell.
+  What she writes outside the tool is not shown.
   The other tools of the conversation are withdrawn for this turn. The next request brings them back
   by name (`tools-again.ts`), so a report does not add all of their definitions to the conversation
   again. Only a tool that is new or has changed is declared in full.
@@ -584,7 +615,8 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **An answer while a result waits.** Before a writing turn, the job judge checks any new visible
   answers to typed requests after the result arrived, across the owner's devices in the same
   conversation. Only if they clearly convey every outstanding outcome does the job go straight to
-  the quiet unread inbox. Decisions and failures, including a worker's failure on a completed job,
+  the quiet unread inbox. What they convey of it is otherwise no longer open, for her, for the alert and
+  for a call. Decisions and failures, including a worker's failure on a completed job,
   skip this check. In doubt or on an error, she still gets the writing turn. The check leaves the
   operator free for another request or a call.
 - **Told once.** Whether each outcome is still untold is asked again in the transaction that posts. If
