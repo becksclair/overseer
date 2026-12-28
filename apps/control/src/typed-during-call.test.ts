@@ -882,6 +882,29 @@ describe("what is shown of another device", () => {
   });
 });
 
+test("the automatic check still knows what the owner said without handing it over", async () => {
+  const request = "Get a bag for me and check when the shop opens.";
+  const preference = "From now on I like the red ones.";
+  const all = await onCall({
+    judgeReply: async ({ asked }) => (asked.includes(request) ? "partial" : "complete"),
+  });
+  all.work.follow([
+    { says: "Understood." },
+    { says: "The shop opens at nine." },
+    { says: "<nothing-to-add/>" },
+  ]);
+  await all.ask("I have gone off the green ones.");
+  await until(() => all.heard().includes("completed"));
+  all.say(preference);
+  await all.ask(request);
+  await until(() => all.heard().filter((s) => s === "completed").length === 2);
+  const [, order, check] = all.requestsOf("call");
+  expect(order).toContain(preference);
+  expect(check).toContain("An automatic check");
+  expect(check).toContain(preference);
+  expect(check).toContain("it gives no permission");
+});
+
 test("a new job on the call gets the question and answer typed on another device", async () => {
   const all = await onCall();
   const question = "What is left of a 24 by 30 cover after margins of two on each edge?";
