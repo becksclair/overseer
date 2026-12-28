@@ -84,8 +84,28 @@ const limitFields = {
     .strictObject({ max: z.number().nonnegative(), currency: z.string().regex(/^[A-Z]{3}$/) })
     .optional(),
 };
+/** Terms the owner confirmed for a single order. A plain spending limit never grants this. */
+export const purchaseTermsSchema = z.strictObject({
+  what: text,
+  quantity: z.int().positive().describe("Exact quantity, or maximum if a minimum was agreed."),
+  minimum: z
+    .int()
+    .positive()
+    .optional()
+    .describe("Only if the owner accepts fewer. Use 1 for any positive quantity."),
+  maxTotal: z.number().nonnegative().describe("Highest total including fees, delivery and tax."),
+  currency: z.string().regex(/^[A-Z]{3}$/),
+  sellers: z.array(text).min(1).describe("Sellers or kinds of seller the owner accepts."),
+  expires: instant,
+});
+export type PurchaseTerms = z.infer<typeof purchaseTermsSchema>;
+
 /** What the owner allows or asks for, in one sentence, with the amount if there is one. */
-export const objectiveLimitSchema = objectiveStampSchema.extend({ id, ...limitFields });
+export const objectiveLimitSchema = objectiveStampSchema.extend({
+  id,
+  ...limitFields,
+  purchase: purchaseTermsSchema.optional(),
+});
 export type ObjectiveLimit = z.infer<typeof objectiveLimitSchema>;
 
 export const objectiveWaitKindSchema = z.enum(["event", "person", "owner"]);
@@ -177,7 +197,12 @@ export const objectiveSchema = z
     /** The owner already heard about this outage, through chat or the service alert. */
     failureReported: z.literal(true).optional(),
     /** The last stretch saved lookups but did not settle the check. */
-    unfinished: z.literal(true).optional(),
+    unfinished: z
+      .strictObject({
+        stretches: z.number().int().positive(),
+        bound: z.enum(["time", "tools"]),
+      })
+      .optional(),
     result: learnedSchema.optional(),
     /** The objective that has its work now. It stands for a result. */
     mergedInto: id.optional(),
@@ -351,6 +376,12 @@ export const objectiveEndSchema = z.strictObject({
 export type ObjectiveEnd = z.input<typeof objectiveEndSchema>;
 
 export const objectiveMergeSchema = z.strictObject({
+  differentPurchases: z
+    .boolean()
+    .optional()
+    .describe(
+      "True when an order on one objective is separate from the purchase on the other. Merge into the objective whose permission should remain active.",
+    ),
   from: z.strictObject({ id, expectedRevision }),
   into: z.strictObject({ id, expectedRevision }),
 });

@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import type { CallCalendarRead } from "./call-calendars.ts";
@@ -16,8 +17,11 @@ import { standingTools } from "./standing-instructions.ts";
 const lists = {
   name: "read_errand_lists",
   description:
-    "Read the owner's current Groceries.md and Shopping.md lists, including checked items and headings. A missing list is unknown.",
-  inputSchema: z.strictObject({}),
+    "Read the owner's current Groceries.md and Shopping.md lists, including checked items and headings. A missing list is unknown. Pass a list's next as offset with its path for the next page.",
+  inputSchema: z.strictObject({
+    path: z.enum([errandNotes.groceries, errandNotes.shopping]).optional(),
+    offset: z.int().nonnegative().optional(),
+  }),
   validateRawArguments: true,
 } as const;
 
@@ -25,11 +29,16 @@ function errands(notes: OperatorToolBinding): OperatorToolBinding {
   return {
     tools: [lists],
     async invoke(_name, args, call) {
-      if (!lists.inputSchema.safeParse(args).success)
+      const input = lists.inputSchema.safeParse(args).data;
+      if (!input || (input.offset !== undefined && !input.path))
         return { kind: "denied", reason: "Invalid list request." };
       const entries = await Promise.all(
-        Object.values(errandNotes).map(async (path) => {
-          const item = await notes.invoke(obsidianReadNoteToolName, { path }, call);
+        (input.path ? [input.path] : Object.values(errandNotes)).map(async (path) => {
+          const item = await notes.invoke(
+            obsidianReadNoteToolName,
+            { path, ...(input.offset !== undefined && { offset: input.offset }) },
+            call,
+          );
           return item &&
             typeof item === "object" &&
             "kind" in item &&
@@ -108,10 +117,21 @@ function independentReads(
         };
       },
     });
+  return reads;
+}
+
+function extraReads(
+  options: Options,
+  isCurrent: () => boolean,
+  binding: OperatorToolBinding,
+): OperatorToolBinding {
   const portable = options.portableRead?.bind({ isCurrent });
-  if (portable)
-    reads.push({
-      tools: portable.tools,
+  if (!portable) return binding;
+  const own = new Set(binding.tools.map((tool) => tool.name));
+  return combineOperatorToolBindings([
+    binding,
+    {
+      tools: portable.tools.filter((tool) => !own.has(tool.name)),
       async invoke(name, args, call) {
         const result = await portable.invoke(name, args, call);
         if (result.kind !== "result") return result;
@@ -123,8 +143,8 @@ function independentReads(
           data,
         };
       },
-    });
-  return reads;
+    },
+  ]);
 }
 
 /** One read surface for the owner's private conversation, objectives and wakes. The caller
@@ -133,8 +153,11 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
   const { sessionId } = run;
   const isCurrent = "signal" in run ? () => !run.signal.aborted : run.isCurrent;
   const dashboard = options.dashboardRead?.();
-  const notes = (options.obsidianRead?.() ?? dashboard)?.bind(isCurrent, { ignoreCase: true });
-  const listReader = dashboard?.bind(isCurrent) ?? notes;
+  const notes = (options.obsidianRead?.() ?? dashboard)?.bind(isCurrent, {
+    ignoreCase: true,
+    paged: true,
+  });
+  const listReader = dashboard?.bind(isCurrent, { paged: true }) ?? notes;
   const scope =
     "scope" in run
       ? run.scope
@@ -147,7 +170,7 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
           contextEpoch: 0,
           threadGeneration: 1,
         };
-  const binding = combineOperatorToolBindings([
+  const directly = combineOperatorToolBindings([
     notes,
     listReader && errands(listReader),
     options.googleCalendarRead?.bind(isCurrent),
@@ -158,6 +181,7 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
       ? [run.callCalendar?.bind(isCurrent)]
       : independentReads(options, ledger, sessionId, isCurrent)),
   ]);
+  const binding = "scope" in run ? directly : extraReads(options, isCurrent, directly);
   return {
     tools: binding.tools,
     async invoke(name, args, call) {
@@ -186,8 +210,18 @@ export function ownerFiles(
   const find = {
     name: "find_vault_notes",
     description:
-      "Search the owner's synced notes by text, or list their paths. Open a result with read_file.",
-    inputSchema: z.strictObject({ text: z.string().optional() }),
+      "Search the owner's synced notes by text, or list their paths. Narrow with a folder relative to the vault. Open a result with read_file.",
+    inputSchema: z.strictObject({
+      text: z.string().optional(),
+      folder: z
+        .string()
+        .refine((value) =>
+          value
+            .split("/")
+            .every((part) => part.length > 0 && !part.startsWith(".") && !part.includes("\\")),
+        )
+        .optional(),
+    }),
     validateRawArguments: true,
   } as const;
   return combineOperatorToolBindings([
@@ -199,7 +233,7 @@ export function ownerFiles(
         if (!input.success) return { kind: "denied", reason: "Invalid notes query." };
         const found = await files.invoke(
           "find_files",
-          { folder, name: "**/*.md", ...input.data },
+          { folder: join(folder, input.data.folder ?? ""), name: "**/*.md", text: input.data.text },
           call,
         );
         return found && typeof found === "object" && "kind" in found && found.kind === "untrusted"

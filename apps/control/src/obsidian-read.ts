@@ -23,6 +23,7 @@ const notePath = z
       path.split("/").every((part) => part.length > 0 && !part.startsWith(".")),
   );
 const noteInput = z.strictObject({ path: notePath });
+const pageInput = noteInput.extend({ offset: z.int().nonnegative().optional() });
 // With the Unicode flag, valid surrogate pairs are a single code point outside this class.
 const loneSurrogate = /\p{Surrogate}/u;
 const findInput = z.strictObject({
@@ -46,6 +47,8 @@ const invalid = { kind: "denied", reason: "Invalid Obsidian read request" } as c
 type DiscoveryConfig = { pathsJson: string | undefined; onInvalid: () => void };
 
 export type ObsidianBindOptions = {
+  /** Direct owner reads can continue through a large note. Briefings keep their single read. */
+  paged?: boolean;
   /** Exclude matching candidate paths BEFORE discovery opens or searches them. */
   excludeDiscoveryPath?: (path: string) => boolean;
   /** Transform/scrub note text BEFORE discovery checks `text.includes(query)`. */
@@ -110,18 +113,21 @@ class ObsidianRead {
     directory?.[Symbol.dispose]();
   }
 
-  async #readNote(path: string, current: () => boolean) {
+  async #readNote(path: string, current: () => boolean, from?: number) {
     try {
       if (!(await this.#rootIsCurrent()) || !this.#directory || !current()) return;
       await using file = await this.#directory.openFile(path);
       if (!current()) return;
       const before = await file.stat();
-      if (!current() || before.nlink !== 1 || before.size > MAX_NOTE_BYTES) return;
+      if (!current() || before.nlink !== 1 || (from === undefined && before.size > MAX_NOTE_BYTES))
+        return;
 
-      const bytes = Buffer.alloc(before.size);
+      const start = from ?? 0;
+      if (start > before.size) return;
+      const bytes = Buffer.alloc(Math.min(MAX_NOTE_BYTES, before.size - start));
       let offset = 0;
       while (offset < bytes.length) {
-        const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+        const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, start + offset);
         if (!current() || bytesRead === 0) return;
         offset += bytesRead;
       }
@@ -136,7 +142,12 @@ class ObsidianRead {
         return;
       if (!(await this.#rootIsCurrent()) || !current()) return;
 
-      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      // Streaming leaves a split UTF-8 character for the start of the next page.
+      const more = start + bytes.length < before.size;
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes, {
+        stream: more,
+      });
+      return { text, ...(more && { next: start + Buffer.byteLength(text) }) };
     } catch {
       // Missing, changed, unreadable, or invalid text. The path and error stay local.
     }
@@ -159,7 +170,7 @@ class ObsidianRead {
     const folded = (text: string) => (bindOptions?.ignoreCase ? text.toLowerCase() : text);
     const wanted = folded(query);
     for (const [index, path] of scopedCandidates.entries()) {
-      const rawText = await this.#readNote(path, current);
+      const rawText = (await this.#readNote(path, current))?.text;
       if (!current()) return stale;
       if (!this.#directory) return unavailable;
       if (rawText === undefined) {
@@ -202,8 +213,9 @@ class ObsidianRead {
         {
           name: obsidianReadNoteToolName,
           description:
-            "Read one Markdown note by its exact path relative to the configured Obsidian directory.",
-          inputSchema: noteInput,
+            "Read one Markdown note by its exact path relative to the configured Obsidian directory." +
+            (bindOptions?.paged ? " Pass next as offset for the following page." : ""),
+          inputSchema: bindOptions?.paged ? pageInput : noteInput,
         },
         ...(candidates
           ? [
@@ -231,13 +243,18 @@ class ObsidianRead {
           return await this.#findNotes(candidates, input.data.query, current, bindOptions);
         }
         if (name !== obsidianReadNoteToolName) return invalid;
-        const input = noteInput.safeParse(args);
+        const input = pageInput.safeParse(args);
         if (!input.success) return invalid;
         const { path } = input.data;
-        const text = await this.#readNote(path, current);
+        if (!bindOptions?.paged && input.data.offset !== undefined) return invalid;
+        const page = await this.#readNote(
+          path,
+          current,
+          bindOptions?.paged ? (input.data.offset ?? 0) : undefined,
+        );
         if (!current()) return stale;
-        if (!this.#directory || text === undefined) return unavailable;
-        return { kind: "untrusted", source: "obsidian", data: { path, text } };
+        if (!this.#directory || !page) return unavailable;
+        return { kind: "untrusted", source: "obsidian", data: { path, ...page } };
       },
     };
   }

@@ -2,27 +2,81 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import type { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import type { PortableMcpPool } from "./portable-mcp-pool.ts";
+import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
+import { PortableMcpError } from "./portable-mcp-target.ts";
 import { pluginSources } from "./source-labels.ts";
 
 const list = {
   name: "list_connected_reads",
   description:
     "List connected apps and servers. Give a plugin name to see its read tools and their argument schemas, including calendars, messages, mail, maps or files.",
-  inputSchema: z.strictObject({ plugin: z.string().optional() }),
+  inputSchema: z.strictObject({ plugin: z.string().min(1).optional() }),
   validateRawArguments: true,
 } as const;
 const read = {
   name: "read_connected_app",
   description:
-    "Read a connected app using a plugin, server, tool and JSON arguments from list_connected_reads. Use '{}' for no arguments.",
+    "Read a connected app using a plugin, server, tool and JSON arguments from list_connected_reads. Use '{}' for no arguments. Repeat with next as offset for more results.",
   inputSchema: z.strictObject({
-    plugin: z.string(),
+    plugin: z.string().min(1),
     server: z.string(),
     tool: z.string(),
     argumentsJson: z.string(),
+    offset: z.int().nonnegative().optional(),
   }),
   validateRawArguments: true,
 } as const;
+
+// Keep the app’s ranking. A single oversized item or free text can still be read in pieces.
+const pageSize = 16_384;
+function page(data: unknown, offset = 0): unknown {
+  const whole = typeof data === "string" ? data : JSON.stringify(data);
+  if (whole.length <= pageSize) return data;
+  if (typeof data === "string") {
+    try {
+      const parsed = JSON.parse(data);
+      if (parsed && typeof parsed === "object") return page(parsed, offset);
+    } catch {
+      /* A text result is paged below. */
+    }
+  }
+  const more = (end: number, total: number) => ({
+    offset,
+    remaining: Math.max(0, total - end),
+    ...(end < total && { next: end, continue: "Repeat the same read with next as offset." }),
+  });
+  const object = data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  const field = Object.keys(object).find(
+    (key) =>
+      Array.isArray(Reflect.get(object, key)) &&
+      whole.length - JSON.stringify(Reflect.get(object, key)).length < pageSize / 2,
+  );
+  const items = field ? Reflect.get(object, field) : data;
+  if (Array.isArray(items)) {
+    const sizes = items.map((item) => JSON.stringify(item).length + 1);
+    if (sizes.every((size) => size <= pageSize)) {
+      let end = offset;
+      let room = pageSize;
+      while (end < sizes.length && sizes[end]! <= room) room -= sizes[end++]!;
+      const shown = items.slice(offset, end);
+      return {
+        result: field ? { ...object, [field]: shown } : shown,
+        unit: "items",
+        ...more(end, items.length),
+      };
+    }
+  }
+  let end = Math.min(whole.length, offset + pageSize);
+  if (end < whole.length && /[\uD800-\uDBFF]/u.test(whole[end - 1]!)) end--;
+  return { text: whole.slice(offset, end), unit: "characters", ...more(end, whole.length) };
+}
+
+const failed = (error: unknown) =>
+  error instanceof PortableMcpAuthRequiredError
+    ? "The app needs sign-in."
+    : error instanceof PortableMcpError
+      ? error.message
+      : "The app server could not be reached.";
 
 /** Use the same installed servers and read-only dispatch as the daemon's background lookups.
  * Descriptions and schemas from a server stay inside an outside result, like the records themselves. */
@@ -31,7 +85,7 @@ export function connectedReads(
   pool: Pick<PortableMcpPool, "listTools" | "callReadOnlyTool">,
   current: () => boolean,
 ): OperatorToolBinding {
-  const unavailable = { kind: "unavailable", reason: "The connected app could not be read." };
+  const unavailable = { kind: "unavailable", reason: "The app read has ended." };
   return {
     tools: [list, read],
     async invoke(name, args, { signal }) {
@@ -40,6 +94,12 @@ export function connectedReads(
       const request = name === read.name && read.inputSchema.safeParse(args).data;
       if (!query && !request) return { kind: "denied", reason: "Invalid app read." };
       const plugin = request ? request.plugin : query && query.plugin;
+      const result = (data: unknown) => ({
+        kind: "untrusted",
+        source: "portable-mcp",
+        sourceLabels: plugin ? pluginSources(plugin) : [],
+        data,
+      });
       try {
         const appsNow = await apps.listPlugins(undefined, undefined, { includeDisabled: false });
         const servers = appsNow.flatMap((app) =>
@@ -49,49 +109,94 @@ export function connectedReads(
         );
         if (!active()) return unavailable;
         if (!plugin) return { kind: "untrusted", source: "daemon", data: { servers } };
-        const result = (data: unknown) => ({
-          kind: "untrusted",
-          source: "portable-mcp",
-          sourceLabels: pluginSources(plugin),
-          data,
-        });
-        const catalog = async (id: (typeof servers)[number]) =>
-          (await pool.listTools(id, { signal, background: "cancel" })).filter(
-            (tool) =>
-              tool.annotations?.readOnlyHint &&
-              !tool.annotations.destructiveHint &&
-              !tool.sendsMessage,
-          );
+        if (!servers.length)
+          return {
+            kind: "unavailable",
+            reason:
+              "No connected server for that plugin. Call list_connected_reads without a plugin for the installed names.",
+          };
+        const catalog = async (id: (typeof servers)[number]) => {
+          const tools = await pool.listTools(id, { signal, background: "cancel" });
+          return {
+            tools: tools
+              .filter(
+                (tool) =>
+                  tool.annotations?.readOnlyHint &&
+                  !tool.annotations.destructiveHint &&
+                  !tool.sendsMessage,
+              )
+              .map(({ name: tool, description, inputSchema }) => ({
+                name: tool,
+                description,
+                inputSchema,
+              })),
+            unmarked: tools
+              .filter(
+                (tool) =>
+                  tool.annotations?.readOnlyHint === undefined &&
+                  !tool.annotations?.destructiveHint &&
+                  !tool.sendsMessage,
+              )
+              .map((tool) => tool.name),
+          };
+        };
         if (!request) {
           const listings = await Promise.all(
             servers.map(async (id) => {
               try {
-                const tools = (await catalog(id)).map(
-                  ({ name: tool, description, inputSchema }) => ({
-                    name: tool,
-                    description,
-                    inputSchema,
+                const { tools, unmarked } = await catalog(id);
+                return {
+                  ...id,
+                  tools,
+                  ...(unmarked.length && {
+                    unmarked,
+                    reason:
+                      "The server has not marked these tools read-only. A plugin worker can use them with the usual permissions.",
                   }),
-                );
-                return { ...id, tools };
-              } catch {
-                return { ...id, unavailable: true };
+                };
+              } catch (error) {
+                return { ...id, unavailable: true, reason: failed(error) };
               }
             }),
           );
           return result({ servers: listings });
         }
         const id = servers.find(({ server }) => server === request.server);
-        if (!id || !(await catalog(id)).some((tool) => tool.name === request.tool))
-          return unavailable;
-        const input = JSON.parse(request.argumentsJson);
+        if (!id)
+          return {
+            kind: "unavailable",
+            reason: "No such server in this plugin. Check list_connected_reads.",
+          };
+        if (!(await catalog(id)).tools.some((tool) => tool.name === request.tool))
+          return {
+            kind: "unavailable",
+            reason: "That tool is not listed as a direct read. Check list_connected_reads.",
+          };
+        let input: unknown;
+        try {
+          input = JSON.parse(request.argumentsJson);
+        } catch {
+          return { kind: "denied", reason: "argumentsJson must contain valid JSON." };
+        }
+        if (!active()) return unavailable;
         const answer = await pool.callReadOnlyTool(id, request.tool, input, {
           signal,
           authorize: active,
+          includeResources: true,
         });
-        return answer.isError || !active() ? unavailable : result(answer.data);
-      } catch {
-        return unavailable;
+        if (!active()) return unavailable;
+        return result(
+          answer.isError
+            ? {
+                error: page(
+                  answer.data || answer.text || "The app refused this read.",
+                  request.offset,
+                ),
+              }
+            : page(answer.data, request.offset),
+        );
+      } catch (error) {
+        return active() ? result({ error: failed(error) }) : unavailable;
       }
     },
   };

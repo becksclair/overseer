@@ -1180,7 +1180,7 @@ describe("brain driver", () => {
     const steer = {
       ...task(id, owner.epoch, "read", WINDOW_LOOKUP_INSTRUCTION),
       createdAt: new Date(Date.now() - (scenario === "stale" ? 120_000 : 0)).toISOString(),
-      ingestionPolicy: "exclude",
+      ingestionPolicy: scenario === "owner" ? "eligible" : "exclude",
       payload: { instruction: WINDOW_LOOKUP_INSTRUCTION, windowLookup: target },
     };
     try {
@@ -1209,7 +1209,7 @@ describe("brain driver", () => {
       } else {
         await until(() => outcomes(ledger, id).length === 1);
         const outcome = outcomes(ledger, id)[0];
-        expect(outcome?.ingestionPolicy).toBe("exclude");
+        expect(outcome?.ingestionPolicy).toBe(scenario === "owner" ? "eligible" : "exclude");
         if (scenario === "owner" || scenario === "owner-1017" || scenario === "intermediate-text") {
           expect(outcome?.type).toBe("TaskCompleted");
           expect(captures).toEqual([target]);
@@ -1226,7 +1226,11 @@ describe("brain driver", () => {
           expect(wire[1]).toContain(encoded);
           expect(wire[1]!.split(encoded)).toHaveLength(2);
           expect(png.every((byte) => byte === 0)).toBe(true);
-          expect(captured(ledger, id)).toEqual([]);
+          if (scenario === "owner")
+            expect(captured(ledger, id)).toMatchObject([
+              { role: "assistant", text: "Code 425.", sources: [{ kind: "shown" }] },
+            ]);
+          else expect(captured(ledger, id)).toEqual([]);
           expect(ledger.commitCommand(steer).duplicate).toBe(true);
           const history = JSON.stringify([
             ledger.replay(id, 0),
@@ -1236,6 +1240,9 @@ describe("brain driver", () => {
           expect(history).not.toContain(target.bundleId);
           expect(history).not.toContain("image_url");
           expect(history).not.toContain("windowLookup");
+          expect(
+            ledger.replay(id, 0).events.find((e) => e.type === "TaskAccepted")?.payload,
+          ).toMatchObject({ submission: { text: "/look" } });
           expect(history).not.toContain("Unverified screenshot.");
         } else expect(outcome?.type).toBe("TaskFailed");
       }
@@ -2433,11 +2440,11 @@ describe("brain driver", () => {
           delegation: { id: "visual-1", type: "delegation", target: "client" },
         });
         await timers.until(() => calls.length > 0);
+        const correction =
+          scenario !== "independent"
+            ? "No, use Ready instead."
+            : "Create a diagram with an arrow in the drawing window.";
         if (isReplacement) {
-          const correction =
-            scenario !== "independent"
-              ? "No, use Ready instead."
-              : "Create a diagram with an arrow in the drawing window.";
           if (delivered) {
             if (resumed) {
               await timers.until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial));
@@ -2573,7 +2580,7 @@ describe("brain driver", () => {
           expect(
             ledger.replay(id, 0).events.find((event) => event.type === "TaskFailed"),
           ).toMatchObject({
-            ingestionPolicy: "exclude",
+            ingestionPolicy: "eligible",
             payload: {
               message:
                 "I stopped repeating the same steps on your Mac. I couldn't confirm the result.",
@@ -2601,7 +2608,7 @@ describe("brain driver", () => {
           expect(
             ledger.replay(id, 0).events.find((event) => event.type === "TaskFailed"),
           ).toMatchObject({
-            ingestionPolicy: "exclude",
+            ingestionPolicy: "eligible",
             payload: { message: "I couldn't find that window on your Mac." },
           });
         } else if (cannotConfirm) {
@@ -2736,11 +2743,27 @@ describe("brain driver", () => {
             body: JSON.stringify(identity),
           });
           expect(status).toBe(200);
-          await timers.until(() => bank.records.length >= 2);
-          expect(bank.records.map((r) => r.text)).toEqual([
-            "My favourite fruit is a peach.",
-            "Synthetic private reply",
-          ]);
+          const replies = captured(ledger, id).filter((t) => t.role === "assistant");
+          await timers.until(() => bank.records.length >= 2 + replies.length);
+          expect(
+            bank.records.map((r) => r.text!.replace(/^OVERSEER SOURCES .*\n/u, "")).toSorted(),
+          ).toEqual(
+            [
+              ...replies.map((t) => t.text),
+              [
+                "My favourite fruit is a peach.",
+                question,
+                ...(isReplacement ? [correction] : []),
+              ].join("\n"),
+              "Synthetic private reply",
+            ].toSorted(),
+          );
+          if (scenario === "read")
+            expect(
+              bank.records.some(
+                (r) => r.text?.includes('"kind":"shown"') && r.text.endsWith(answer),
+              ),
+            ).toBe(true);
           expect(errors).toEqual([]);
         }
         expect(codex.requests).toHaveLength(0);
@@ -2757,7 +2780,10 @@ describe("brain driver", () => {
           "private-page-label-425",
         ])
           expect(durable).not.toContain(token);
-        expect(JSON.stringify(captured(ledger, id))).not.toContain(answer);
+        for (const entry of captured(ledger, id)) {
+          expect(entry.role).toBe("assistant");
+          expect(entry.sources).toMatchObject([{ kind: "shown" }]);
+        }
       } finally {
         release.resolve();
         owner.close();
@@ -3306,7 +3332,7 @@ describe("brain driver", () => {
                 .replay(sessionId, 0)
                 .events.find((e) => e.eventId === "voice:synthetic-provider:user:200")
                 ?.ingestionPolicy,
-            ).toBe("exclude");
+            ).toBe("eligible");
           }
           fixture.answer(() => "Synthetic work result");
           say("input", 300, "Run the fixture");
@@ -3344,12 +3370,21 @@ describe("brain driver", () => {
         if (scenario === "brain" || scenario === "named") {
           await timers.until(() => pending().length === 0);
           // The request and its result are saved from the call and from the operator's own record.
-          expect(texts().toSorted()).toEqual(
+          if (scenario === "named")
+            expect(texts().filter((t) => t.includes('"kind":"shown"'))).toHaveLength(2);
+          expect(
+            texts()
+              .map((t) => t.replace(/^OVERSEER SOURCES .*\n/u, ""))
+              .toSorted(),
+          ).toEqual(
             [
               ...captured(ledger, sessionId).map((row) => row.text),
-              "Synthetic question\nRun the fixture\nMore caller speech",
-              // After she looked at the screen, nothing she says on this call is saved.
-              scenario === "named" ? "Synthetic answer" : "Synthetic answer\nSpoken work result",
+              scenario === "named"
+                ? "Synthetic question\nInspect the fixture\nRun the fixture\nMore caller speech"
+                : "Synthetic question\nRun the fixture\nMore caller speech",
+              scenario === "named"
+                ? "Synthetic answer\nSynthetic visual detail\nSpoken work result"
+                : "Synthetic answer\nSpoken work result",
             ].toSorted(),
           );
         } else if (scenario === "recovery" || scenario === "owner") {

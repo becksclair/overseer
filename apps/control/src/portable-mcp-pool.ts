@@ -571,6 +571,31 @@ function extractToolFile(content: unknown): Uint8Array | undefined {
   return undefined;
 }
 
+/** Direct readers also get the links and embedded text. Never copy binary blocks into a prompt. */
+export function readContent(content: unknown, structured: unknown, text: string): unknown {
+  const extra: unknown[] = [];
+  for (const block of Array.isArray(content) ? content : []) {
+    if (block?.type === "text") continue;
+    if (block?.type === "resource_link") {
+      const { uri, name, description, mimeType } = block;
+      extra.push({ uri, name, description, mimeType });
+    } else if (block?.type === "resource" && typeof block.resource?.text === "string") {
+      const { uri, text: embedded, mimeType } = block.resource;
+      extra.push({ uri, text: embedded, mimeType });
+    } else
+      extra.push({
+        omitted: block?.resource?.mimeType ?? block?.mimeType ?? block?.type ?? "unknown content",
+      });
+  }
+  const alsoSaid = structured !== undefined && text && text !== JSON.stringify(structured);
+  if (!extra.length && !alsoSaid) return structured ?? text;
+  return {
+    result: structured ?? text,
+    ...(alsoSaid && { text }),
+    ...(extra.length && { resources: extra }),
+  };
+}
+
 function extractToolText(result: { content?: unknown[]; structuredContent?: unknown }): string {
   if (Array.isArray(result.content)) {
     const parts: string[] = [];
@@ -1200,6 +1225,7 @@ export class PortableMcpPool {
       timeoutMs?: number;
       authorize?: PortableMcpCallAuthorization;
       includeFile?: boolean;
+      includeResources?: boolean;
     } = {},
   ): Promise<PortableMcpCallOutcome> {
     return this.#admitWork(
@@ -1223,6 +1249,7 @@ export class PortableMcpPool {
       readOnlyOnly?: boolean;
       /** Return an embedded file. Off by default so its bytes never reach a model. */
       includeFile?: boolean;
+      includeResources?: boolean;
       /** A connector identified a pending draft, or its send/cancel tool took it up. */
       onDraft?: (key: string, state: "saved" | "requested") => void;
       /** Files an argument may name by reference. Only the server receives their bytes. */
@@ -1621,7 +1648,11 @@ export class PortableMcpPool {
           ? undefined
           : describeSendReviews([...conn.rawTools.values()]).get(rawTool.name);
       const text = unseen ? `${unseen}\n\n${said}` : said;
-      const data = result.structuredContent !== undefined ? result.structuredContent : text;
+      const data = options.includeResources
+        ? readContent(result.content, result.structuredContent, text)
+        : result.structuredContent !== undefined
+          ? result.structuredContent
+          : text;
       // A write alone (archive, label, etc.) says nothing about a draft. The connector must
       // return a pending status and the same fields its message review takes.
       const saved = result.structuredContent;

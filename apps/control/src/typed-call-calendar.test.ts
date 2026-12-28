@@ -159,7 +159,8 @@ test("it reads what the phone shares by then", async () => {
   await share({ events: [pottery()] });
   send({ events: [pottery("18:15")] });
   // The daemon spaces out the changes that it takes from a phone.
-  await timers.until(() => told().includes("18:15"));
+  // Notes also carry the time of day, so this looks for a start time.
+  await timers.until(() => told().includes("18:15 – "));
   const moved = await type([READ, { says: "At 18:15." }]);
   expect(moved.last).toContain(LISTED.replace("19:00", "18:15"));
 

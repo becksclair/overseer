@@ -2397,7 +2397,7 @@ const commandEnvelopeCoreSchema = envelopeBaseSchema
         lookupKinds > 1 ||
         (lookupKinds === 1 &&
           (value.source !== "desktop" ||
-            value.ingestionPolicy !== "exclude" ||
+            (value.payload.windowLookup === undefined && value.ingestionPolicy !== "exclude") ||
             (value.payload.contactNamePrefix !== undefined &&
               value.payload.instruction !== CONTACT_LOOKUP_INSTRUCTION) ||
             (value.payload.driveLookup && value.payload.instruction !== DRIVE_LOOKUP_INSTRUCTION) ||

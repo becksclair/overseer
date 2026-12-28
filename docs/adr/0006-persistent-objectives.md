@@ -62,7 +62,7 @@ A small store of its own holds this. Steps reuse the revision check of `session_
 
 The owner sees all of an objective in the app. Every other reader gets the same view of it: the main chat, a call, a run, another objective, and whatever opens, lists or searches its pointer.
 
-- **Only a text whose own label is `kept-out` is hidden.** In its place stands a fixed line that a part is not shown here. So Kate can say so, and look at the source again if it matters. The rest stays visible. Which sources keep a text out is decided by [the labels](../source-labels.md), not here.
+- **Only a text whose own label is `kept-out` is hidden.** In its place stands a fixed line that a part is not shown here. So Kate can say so, and look at the source again if it matters. The rest stays visible. The [source labels](../source-labels.md) decide this. New findings from a camera or screen carry `shown`. The offer’s price, dates and seller remain available as outside evidence. Earlier exclusions still apply.
 - **The label does not travel on by itself.** A run gets the same view, so what it writes does not rest on the hidden part. Neither does a text that replaces a hidden one. A text that newly cites hidden evidence does. The daemon decides this from what it handed out. The writer has no say in it.
 - **A run needs the goal and the limits of its own objective** and always gets them. If they are kept out, so is everything that it writes.
 - **A run that cannot do without a hidden part** can open its own objective whole. Everything that it writes from then on is kept out. Nothing else can do this.
@@ -103,7 +103,7 @@ The owner can ask for something like "check this page every two hours and tell m
 
 An objective grants nothing by itself. While it works alone, Kate can read what she can read in chat or on a call, look things up and write to the owner. This includes connected mail, messages, calendar, notes, lists, files and location. A run cannot send to anyone else, call, book, delete or buy, including through a helper or plugin. The later "handle this entirely on your end" grant attaches to one objective.
 
-**A permission to buy.** Decided by the owner on 28 December 2026 and not built yet. One kind of permission can be attached to an objective: to buy a named thing, such as concert tickets, once it is available. The owner confirms once, when the goal is set, that this is what they want. Kate then buys without asking again before the last click. Without that confirmation, finding something does not authorize buying it.
+**A permission to buy.** One kind of permission can be attached to an objective: to buy a named thing, such as concert tickets, once it is available. The owner confirms once, when the goal is set, that this is what they want. Kate then buys without asking again before the last click. Without that confirmation, finding something does not authorize buying it.
 
 - **What is confirmed is structured data:** what, how many, the highest total with fees, which seller or kind of seller, and until when.
 - **Code enforces** the amount, the quantity, the expiry and a withdrawal. Whether an offer is what the owner meant is Kate's judgment. She asks if it falls outside.
@@ -114,7 +114,7 @@ An objective grants nothing by itself. While it works alone, Kate can read what 
 
 **Continuing after an interruption.** When an approved action breaks off, Kate first checks the real state, such as the booking or the order.
 
-- **It clearly did not happen:** she may continue under the same approval if the effect, amount and payee are unchanged and the approval has not expired or been withdrawn.
+- **It clearly did not happen:** she may continue under the same approval if the effect, amount and payee are unchanged and the approval has not expired or been withdrawn. For a permission to buy within agreed limits, a certain failure leaves any offer within those limits covered.
 - **It happened:** she records the result and does not repeat it.
 - **It cannot be determined:** she stops and asks the owner. She does not try again, since that could charge twice.
 

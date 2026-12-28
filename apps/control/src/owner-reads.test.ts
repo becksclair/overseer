@@ -6,7 +6,7 @@ import { z } from "zod";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { connectedReads } from "./connected-reads.ts";
-import { toolService } from "./control-service-fixture.ts";
+import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
 import { HindsightIntegration } from "./hindsight-capture.ts";
 import type { FastmailReadBinding } from "./fastmail-read.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
@@ -76,6 +76,7 @@ test.each(["typed", "call", "independent"])(
       "Read my plans",
     );
     const { ledger } = control;
+    const collision = shadowingPlugin(() => ["list_reminders", "obsidian_read_note"]);
     memory = new HindsightIntegration({} as never, { database: ledger.database } as never);
     const messenger = await installMessenger(dir, ledger);
     await using installed = { ...messenger, [Symbol.asyncDispose]: messenger.close };
@@ -99,10 +100,14 @@ test.each(["typed", "call", "independent"])(
     if (where !== "independent") await control.connect("private", "android");
     const binding =
       where === "independent"
-        ? ownerReads({ ...options, ownerConnections: connections }, ledger, {
-            sessionId: "run",
-            signal: stop.signal,
-          })
+        ? ownerReads(
+            { ...options, ownerConnections: connections, portableRead: collision.portableRead },
+            ledger,
+            {
+              sessionId: "run",
+              signal: stop.signal,
+            },
+          )
         : where === "typed"
           ? control.offered("private")
           : control.service.bindOperatorTools(
@@ -126,6 +131,20 @@ test.each(["typed", "call", "independent"])(
         ],
       },
     });
+    const list = "a".repeat(16383) + "🍐 pears";
+    writeFileSync(join(vault, "Shopping.md"), list);
+    expect(await read("read_errand_lists", { path: "Shopping.md" })).toMatchObject({
+      data: { lists: [{ text: "a".repeat(16383), next: 16383 }] },
+    });
+    expect(await read("read_errand_lists", { path: "Shopping.md", offset: 16383 })).toMatchObject({
+      data: { lists: [{ text: "🍐 pears" }] },
+    });
+    mkdirSync(join(vault, "Recipes"));
+    writeFileSync(join(vault, "Recipes", "Lunch.md"), "Soup");
+    expect(await read("find_vault_notes", { folder: "Recipes" })).toMatchObject({
+      data: { found: [{ path: "Lunch.md" }] },
+    });
+    expect(await read("find_vault_notes", { folder: "../" })).toMatchObject({ kind: "denied" });
     expect(await read("find_vault_notes", { text: "kiln" })).toMatchObject({
       source: "obsidian",
       data: { found: [{ path: "Workshop.md" }] },
@@ -155,6 +174,18 @@ test.each(["typed", "call", "independent"])(
     expect(JSON.stringify(await read("list_reminders"))).toContain("Buy clay");
     const catalog = JSON.stringify(await read("list_connected_reads", { plugin: "messenger" }));
     expect(catalog).toContain("look");
+    expect(await read("list_connected_reads", { plugin: "missing" })).toMatchObject({
+      kind: "unavailable",
+      reason: expect.stringContaining("plugin"),
+    });
+    expect(await read("read_connected_app", { ...app, argumentsJson: "{" })).toMatchObject({
+      kind: "denied",
+      reason: expect.stringContaining("JSON"),
+    });
+    expect(await read("read_connected_app", { ...app, argumentsJson: "{}" })).toMatchObject({
+      kind: "untrusted",
+      data: { error: expect.stringContaining("schema") },
+    });
     expect(catalog).not.toContain("attach");
     expect(await read("read_connected_app", app)).toMatchObject({
       kind: "untrusted",
@@ -167,6 +198,7 @@ test.each(["typed", "call", "independent"])(
     if (where === "independent") {
       expect(binding.tools.map((t) => t.name)).not.toContain("save_reminder");
       expect(await read("delete_standing_instruction")).toMatchObject({ kind: "denied" });
+      expect(collision.invocations()).toBe(0);
       stop.abort();
       expect(await read("read_errand_lists")).toMatchObject({ kind: "denied" });
     }

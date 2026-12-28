@@ -704,6 +704,37 @@ async function lookAtTheCamera() {
   return connectionEpoch;
 }
 
+test("a shown offer reaches the recap, the next call and a task with its source", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const offer = "North Quay offers the cabin for €425 from 8 to 11 June.";
+  const sources = [{ kind: "shown" }] as const;
+  const answer = { ...call, role: "assistant" as const, text: offer, startMs: 1500, visual: true };
+  await say("user", "What are the details of this offer?", 1000, []);
+  runtime.recordVoiceTurn({ ...answer, sources: [] });
+  runtime.recordVoiceTurn({ ...answer, shown: true, sources });
+  await say("assistant", "The comparison is ready.", 2000, [{ kind: "shown", isCarried: true }]);
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")?.sources).toMatchObject(
+    sources,
+  );
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const next = realtime.created[1]!;
+  expect(next.contextSnapshot.dialogue.map((t) => t.text)).toContain(offer);
+  expect(next.startup?.sources).toMatchObject(sources);
+  const steer = taskCommand("voice-1", connectionEpoch, "steer");
+  sockets
+    .at(-1)!
+    .socket.send(
+      JSON.stringify({ ...steer, payload: { ...steer.payload, includeTranscriptTail: true } }),
+    );
+  await until(() => operator.actions.length > 0);
+  expect(JSON.stringify(operator.actions[0])).toContain(offer);
+  expect(operator.actions[0]).toMatchObject({ transcriptTail: { sources } });
+});
+
 test("a reply found late to be kept out leaves the archive that had it", async () => {
   const connectionEpoch = await connect("voice-1");
   await openAiCall(runtime, "POST", { connectionEpoch });

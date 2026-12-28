@@ -519,6 +519,14 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
     onPhoneCallToolEvent: (event) => {
       phoneToolEvents.push(event as unknown as Record<string, unknown>);
     },
+    ownerConnections: () => [
+      {
+        tools: [toolDefinition("read_errand_lists")],
+        async invoke() {
+          return { kind: "untrusted", source: "obsidian", data: { lists: ["Bread"] } };
+        },
+      },
+    ],
     portableRead: {
       bind: () => ({
         tools: [toolDefinition("portable_owner_read")],
@@ -1882,6 +1890,13 @@ describe("Wave 1 phone end-to-end integration", () => {
           const names = toolNames(ownerTools);
           expect(names).toContain("list_watch_rules");
           expect(names).toContain("portable_owner_read");
+          expect(names).toContain("list_standing_instructions");
+          expect(names).not.toContain("add_standing_instruction");
+          expect(names).toContain("list_reminders");
+          expect(names).toContain("read_errand_lists");
+          expect(
+            await ownerTools.invoke("read_errand_lists", {}, { toolCallId: "owner-list" }),
+          ).toMatchObject({ kind: "untrusted", data: { lists: ["Bread"] } });
           expect(names).toContain("end_phone_call");
           expect(names).toContain("send_dtmf");
           expect(names).not.toEqual(["end_phone_call"]);

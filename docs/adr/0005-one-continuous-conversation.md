@@ -108,7 +108,7 @@ She decides whether to say something. Silence is a normal result.
 
 #### Amended on 28 December 2026: the same reads for the owner
 
-What Kate can read for the owner goes with her into the chat, private calls, objectives and wakes. This includes calendars, location, places and hours, notes, lists, mail, messages, files, memory, standing instructions and reminders. Each source depends on what the owner connected or shared. Reading something gives no permission to act on it. The restrictions on calls with others and public personas stay in force.
+What Kate can read for the owner goes with her into the chat, private calls, objectives and wakes. This includes calendars, location, places and hours, notes, lists, mail, messages, files, memory, standing instructions and reminders. Each source depends on what the owner connected or shared. Reading something gives no permission to act on it. On the phone line, these reads start only after the owner unlocks the call. Locked callers, other people and public personas have no access to them.
 
 The daemon offers these reads through `ownerReads`. It can read a synced vault with `OVERSEER_AMBIENT_VAULT_ROOT` alone. It uses the installed plugins' read-only tools without opening a card. Results are outside data with their source labels, including when no app is open.
 

@@ -227,14 +227,15 @@ const noted = async (kind: Kind) => {
   c.owner(30_000, 31_000, "What a day.");
   await turnEnds();
   expect(c.notes()).toHaveLength(1);
-  /** What the app gets of her turn: nothing of one that may be about a Mac. */
+  /** The app gets the spoken words, while the live judge still sees a gap. */
   const published = (words: string) => c.turns.filter(({ text }) => text === words);
   return {
     ...c,
-    async isKeptBack(words: string) {
+    async isShown(words: string) {
       await turnEnds();
-      if (isMac(kind)) expect(published(words)).toEqual([]);
-      else expect(published(words)).toMatchObject([{ visual: true, sources: "kept-out" }]);
+      expect(published(words)).toMatchObject([
+        { visual: true, shown: true, sources: [{ kind: "shown" }] },
+      ]);
     },
     async isPublished(words: string) {
       await turnEnds();
@@ -601,15 +602,15 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
   describe("after the note", () => {
     const REPEATED = "And it is 4711 Rosenweg.";
 
-    test("what she adds to her reply stays for this call alone", async () => {
+    test("what she adds to her reply keeps its source", async () => {
       const c = await noted(kind);
       c.she(35_500, 37_000, "Those are the worst.");
-      await c.isKeptBack("Those are the worst.");
+      await c.isShown("Those are the worst.");
       c.she(39_000, 41_000, REPEATED);
-      await c.isKeptBack(REPEATED);
+      await c.isShown(REPEATED);
     });
 
-    test("so does her next reply, and the one after that is published", async () => {
+    test("the next reply also keeps its source and stays out of the turn judge", async () => {
       const c = await noted(kind);
       c.she(35_500, 37_000, "Those are the worst.");
       await turnEnds();
@@ -619,7 +620,7 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
       c.owner(41_000, 42_000, "They are.");
       await turnEnds();
       c.she(43_000, 45_000, REPEATED);
-      await c.isKeptBack(REPEATED);
+      await c.isShown(REPEATED);
       c.owner(50_000, 51_000, "When is the dentist?");
       await turnEnds();
       c.she(52_000, 53_000, "At half past nine.");
@@ -627,37 +628,28 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
       expect(JSON.stringify(c.judged)).not.toContain("4711");
     });
 
-    test("each reply that the app does not get leaves one empty turn in its place", async () => {
+    test("a saved reply leaves no empty turn in its place", async () => {
       const c = await noted(kind);
       const places = () => c.turns.filter(({ isNotShown }) => isNotShown);
-      const expected = (count: number) => (isMac(kind) ? count : 0);
       c.she(35_500, 37_000, "Those are the worst.");
       await turnEnds();
       c.she(38_500, 40_000, REPEATED);
       await turnEnds();
-      expect(places()).toHaveLength(expected(1));
+      expect(places()).toHaveLength(0);
       c.owner(41_000, 42_000, "They are.");
       await turnEnds();
       c.she(43_000, 45_000, REPEATED);
       await turnEnds();
-      expect(places()).toHaveLength(expected(2));
+      expect(places()).toHaveLength(0);
       c.owner(50_000, 51_000, "When is the dentist?");
       await turnEnds();
       c.she(52_000, 53_000, "At half past nine.");
       await turnEnds();
-      expect(places()).toHaveLength(expected(2));
-      for (const place of places())
-        expect(place).toMatchObject({ role: "assistant", text: "", visual: true });
-      // Each comes after the words that it answers, and no judge reads it as hers.
-      if (isMac(kind))
-        expect(c.turns.map(({ text }) => text).slice(-6)).toEqual([
-          "What a day.",
-          "",
-          "They are.",
-          "",
-          "When is the dentist?",
-          "At half past nine.",
-        ]);
+      expect(places()).toHaveLength(0);
+      expect(c.turns.filter((t) => t.text === REPEATED)).toMatchObject([
+        { shown: true, visual: true },
+        { shown: true, visual: true },
+      ]);
       expect(JSON.stringify(c.judged)).not.toMatch(/not shown|""/u);
     });
 
@@ -670,11 +662,11 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
       expect(c.turns.filter(({ isNotShown }) => isNotShown)).toEqual([]);
     });
 
-    test("a clear does not publish what she still knows", async () => {
+    test("a clear keeps the label on what she still knows", async () => {
       const c = await noted(kind);
       c.gateway.clearVisualSnapshot({ voiceSessionId: SESSION });
       c.she(35_500, 37_000, REPEATED);
-      await c.isKeptBack(REPEATED);
+      await c.isShown(REPEATED);
     });
 
     test("what she says after a long silence is published", async () => {
@@ -696,7 +688,7 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     });
   });
 
-  test("stays for this call alone when she repeats it after the note", async () => {
+  test("keeps its source when she repeats it after the note", async () => {
     const c = await call(kind);
     c.talk(5_000, 7_000, [[5_600, 7_500, "Nora wrote about lunch."]]);
     await turnEnds();
@@ -706,9 +698,7 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     c.she(35_500, 37_000, "It is 4711 Rosenweg.");
     await turnEnds();
     const repeated = c.turns.filter(({ text }) => text.includes("4711"));
-    // The app never gets the words that go with a Mac task.
-    if (isMac(kind)) expect(repeated).toEqual([]);
-    else expect(repeated).toMatchObject([{ visual: true, sources: "kept-out" }]);
+    expect(repeated).toMatchObject([{ visual: true, shown: true, sources: [{ kind: "shown" }] }]);
   });
 
   // With the camera on, what is said may be about what it shows.
