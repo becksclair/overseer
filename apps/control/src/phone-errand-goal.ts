@@ -72,7 +72,7 @@ export class GoalCalls {
   ) {
     bookings.db.exec(`CREATE TABLE IF NOT EXISTS objective_call_terms (
       attempt TEXT PRIMARY KEY REFERENCES objective_bookings(attempt) ON DELETE CASCADE,
-      revision INTEGER NOT NULL
+      objective TEXT NOT NULL, revision INTEGER NOT NULL
     ) STRICT`);
   }
 
@@ -134,8 +134,8 @@ export class GoalCalls {
               );
               if (claimed.kind !== "claimed") return claimed.reason;
               this.bookings.db
-                .query("INSERT INTO objective_call_terms VALUES(?,?)")
-                .run(errandId, goal.revision);
+                .query("INSERT INTO objective_call_terms VALUES(?,?,?)")
+                .run(errandId, goal.id, goal.revision);
             },
           });
           return {
@@ -170,10 +170,10 @@ export class GoalCalls {
   /** Progress and receipts leave the owner's instructions intact. */
   #currentTerms(attempt: string, objective: string) {
     const queued = this.bookings.db
-      .query<{ revision: number }, [string]>(
-        "SELECT revision FROM objective_call_terms WHERE attempt=?",
+      .query<{ revision: number }, [string, string]>(
+        "SELECT revision FROM objective_call_terms WHERE attempt=? AND objective=?",
       )
-      .get(attempt);
+      .get(attempt, objective);
     return !!queued && this.bookings.store.ownerRevision(objective) <= queued.revision;
   }
 

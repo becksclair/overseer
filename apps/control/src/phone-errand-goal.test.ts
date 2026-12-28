@@ -1187,3 +1187,39 @@ test.each(["checking", "booked"])(
     expect(f.store.nextReceipt(f.read().id)).toBeNull();
   },
 );
+
+test("a live call cannot use a revision from before its goal merged into another", async () => {
+  const f = setup();
+  const goal = f.read();
+  const target = ok(
+    f.store.create(
+      {
+        title: "Friday",
+        goal: grant.what,
+        next: { kind: "wake" },
+        seenOpen: [goal.id],
+        limits: [{ op: "add", text: "Spend at most €40." }],
+      },
+      f.author,
+    ),
+  );
+  // The queued revision can exceed the revision of the surviving goal.
+  f.store.recordReceipt(goal.id, { receiptId: "time", text: "Dinner at eight." });
+  await f.dial();
+  const id = f.connect()!.errandId;
+  const source = f.read();
+  const merged = ok(
+    f.store.merge(
+      {
+        from: { id: source.id, expectedRevision: source.revision },
+        into: { id: target.id, expectedRevision: target.revision },
+      },
+      { by: "user" },
+    ),
+  );
+  expect(merged.revision).toBeLessThanOrEqual(source.revision);
+  expect(f.bookings.get(id)?.objective).toBe(merged.id);
+  expect(await f.proposal(fits, 55)).toMatchObject({
+    data: { ...refused.data, note: expect.stringContaining("End the conversation courteously") },
+  });
+});
