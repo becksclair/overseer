@@ -43,7 +43,13 @@ export function chooseObjectiveTools(
       bindings.set(name, async (_, args, call) =>
         permitted()
           ? binding.invoke(name, args, call)
-          : { kind: "denied", reason: `The ${effect} permission no longer holds.` },
+          : {
+              kind: "denied",
+              reason:
+                effect === "grant"
+                  ? "This goal or its permission has changed. Check the latest evidence before continuing."
+                  : `The ${effect} permission no longer holds.`,
+            },
       );
       tools.push(tool);
     }

@@ -2,9 +2,19 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
 import { clockIn, utcOffset } from "./owner-clock.ts";
-import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+import { createEventInputSchema, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
 
+export const removeAppointment = "remove_goal_appointment";
+export const occasion = z
+  .string()
+  .trim()
+  .min(1)
+  .optional()
+  .describe(
+    "Leave out for the main appointment. For additional appointments use the same key across changes of time or venue.",
+  );
+const entrySchema = createEventInputSchema.extend({ occasion });
 const times = z.looseObject({
   start: z.iso.datetime({ offset: true }),
   end: z.iso.datetime({ offset: true }),
@@ -23,16 +33,38 @@ export function goalCalendar(
     grant: { id, allows: current },
     effectOf: () => "grant",
     binding: {
-      tools: calendar.tools
-        .filter((t) => t.name === paCalendarCreateEventToolName)
-        .map((tool) =>
-          Object.assign({}, tool, {
-            description:
-              "Save a confirmed arrangement to the owner's calendar. Give venue-local start and end with their actual offsets and the venue timeZone (defaults to the owner's zone). Guarda la cita confirmada con las horas, desfases y zona del lugar.",
-          }),
-        ),
+      tools: calendar.tools.some((t) => t.name === paCalendarCreateEventToolName)
+        ? [
+            {
+              name: paCalendarCreateEventToolName,
+              inputSchema: entrySchema,
+              validateRawArguments: true,
+              description:
+                "Save or move this goal's appointment. The same appointment follows a change of time. Give venue-local start and end with actual offsets and the venue timeZone (defaults to the owner's zone). Guarda o mueve la cita con las horas, desfases y zona del lugar.",
+            },
+            {
+              name: removeAppointment,
+              inputSchema: z.strictObject({ occasion }),
+              validateRawArguments: true,
+              description:
+                "Remove this goal's calendar entry for a cancelled arrangement. This does not cancel the booking itself. Borra del calendario la cita cancelada de este encargo.",
+            },
+          ]
+        : [],
       async invoke(name, args, call) {
-        const eventInput = times.parse(args);
+        const { occasion: key = "main" } = z.looseObject({ occasion }).parse(args);
+        const context = {
+          ...call,
+          calendarEventId: fingerprint([id, key]).slice(0, 32),
+          calendarEntry: {
+            marker: fingerprint(["goal", id, key]),
+            action: name === removeAppointment ? ("remove" as const) : ("save" as const),
+          },
+          calendarStillAuthorized: current,
+        };
+        if (name === removeAppointment)
+          return calendar.invoke(paCalendarCreateEventToolName, {}, context);
+        const { occasion: _, ...eventInput } = entrySchema.parse(args);
         const { start, end, timeZone } = eventInput;
         const owner = clockIn(ownerZone);
         let venue;
@@ -53,11 +85,7 @@ export function goalCalendar(
         const result = await calendar.invoke(
           name,
           { ...eventInput, timeZone: venue.zone },
-          {
-            ...call,
-            calendarEventId: fingerprint([id, Date.parse(start)]).slice(0, 32),
-            calendarStillAuthorized: current,
-          },
+          context,
         );
         const event = saved.safeParse(result).data;
         if (!event) return result;

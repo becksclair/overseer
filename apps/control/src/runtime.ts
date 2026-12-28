@@ -414,6 +414,7 @@ import { MessageWakes } from "./message-wakes.ts";
 import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { ObjectiveMessages } from "./objective-messages.ts";
+import { chooseObjectiveTools } from "./objective-authority.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
 import { saveJobItem } from "./job-items.ts";
 import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
@@ -6957,6 +6958,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.objectiveBrain && options.whatsappRead && options.whatsappCall
       ? new ObjectiveMessages(ledger, options.whatsappRead, options.whatsappCall, whatsappAvailable)
       : undefined;
+  const goalCalendarBinding = (id: string, current: () => boolean) =>
+    options.phoneCalendar?.(id, ledger.phoneLineSettings(), current);
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
@@ -6965,8 +6968,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         purchases,
         messages: objectiveMessages,
         timeZone: () => options.ownerClock?.timeZone,
+        inbox: () => messageWakes,
         passReply(objective, receipt) {
-          objectiveMessages?.passReply(objective.id, receipt.receiptId, messageWakes);
+          objectiveMessages?.replies.pass(objective.id, receipt.receiptId, messageWakes);
         },
         offers: objectiveLookups({
           ...options.objectiveBrain,
@@ -6974,8 +6978,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           grants: ledger.objectives.grants,
           messages: objectiveMessages,
           timeZone: () => options.ownerClock?.timeZone,
-          calendar: (id, current) =>
-            options.phoneCalendar?.(id, ledger.phoneLineSettings(), current),
+          calendar: goalCalendarBinding,
           reads: (sessionId, signal) => ownerReads(options, ledger, { sessionId, signal }),
         }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
@@ -7806,6 +7809,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     service.checkingObjective,
                     options.objectiveBrain?.browse,
                     phoneRequest,
+                    goalCalendarBinding,
+                    (id, signal) => {
+                      const goal = ledger.objectives.readable(id);
+                      if (!goal || !objectiveRunner) return [];
+                      const offers = objectiveRunner.offers(
+                        goal,
+                        signal,
+                        ledger.objectives.origin(goal),
+                      );
+                      return chooseObjectiveTools(offers, goal).tools.map((t) => t.name);
+                    },
                   )
                 : undefined;
             claimed.objectives = objectives;
@@ -16152,6 +16166,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const calls = [...openAiConnections].filter(
       ([session, conn]) => conn.state === "ready" && isPrivateConversation(session),
     );
+    if (
+      eventName === "whatsapp.send_failed" &&
+      typeof data.proposal_id === "string" &&
+      current() &&
+      !signal.aborted &&
+      objectiveMessages?.failed(data.proposal_id)
+    )
+      return;
     const updates =
       eventName === "whatsapp.send_failed" && typeof data.proposal_id === "string"
         ? [whatsappFailure(data.proposal_id, timestamp)]
@@ -16244,7 +16266,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             data.chat_kind === "direct"
             ? messageWakes
             : undefined,
-          data.chat_kind === "direct" ? objectiveMessages : undefined,
+          data.chat_kind === "direct" ? objectiveMessages?.replies : undefined,
         ),
     );
     if (!fresh.length || delivery === "badge") return;

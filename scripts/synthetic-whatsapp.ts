@@ -105,7 +105,11 @@ export function syntheticWhatsApp(
     refuses = {},
     sendFault,
     onSent,
+    proposalContract,
   }: {
+    /** Exercise the native draft states and direct-history API instead of the legacy voice fixture. */
+    proposalContract?: "accepted" | "failed" | "unknown";
+
     drafts?: readonly SyntheticChat[];
     /** Chats that cannot be written to, each with the reason the connector gives. */
     refuses?: Readonly<Record<string, string>>;
@@ -126,6 +130,26 @@ export function syntheticWhatsApp(
   let delivery: Delivery | undefined;
   let reachable = true;
   let refused = 0;
+  // whatsapp-connector 1a5065db, daemon/internal/{mcp/drafts,store/proposals}.go.
+  // A proposal can have no certain result even when the call itself returned normally.
+  function proposalStatus(proposal_id: unknown, draft: Draft, state: string) {
+    return {
+      proposal_id,
+      state,
+      authorization: "host_review",
+      sent: state === "accepted" ? true : state === "unknown" ? null : false,
+      ...(state === "pending" && {
+        proof: draft.proof,
+        draft: {
+          mode: "app",
+          text: draft.text,
+          recipient: draft.chat.phone ?? "",
+          recipient_name: draft.chat.name,
+          timer_seconds: 0,
+        },
+      }),
+    };
+  }
 
   /** What a draft tool returns, or nothing for a tool that only reads messages. */
   function draftResult(tool: string, args: Record<string, unknown>) {
@@ -139,6 +163,7 @@ export function syntheticWhatsApp(
       const [id, proof] = [crypto.randomUUID(), crypto.randomUUID()];
       const text = String(args.text);
       drafts.set(id, { chat, text, proof, status: "awaiting_confirmation", sends: 0 });
+      if (proposalContract) return { data: proposalStatus(id, drafts.get(id)!, "pending") };
       return {
         data: { status: "awaiting_confirmation", proposal_id: id, proof, chat: chat.name, text },
       };
@@ -157,6 +182,12 @@ export function syntheticWhatsApp(
         lost = true;
         draft.status = "unconfirmed";
         return undefined;
+      }
+      if (proposalContract) {
+        const outcome = args.decision === "send" ? proposalContract : "cancelled";
+        draft.status = outcome;
+        if (outcome === "accepted" && !canGoUnanswered) onSent?.(draft.chat.id, draft.text);
+        return { data: proposalStatus(args.proposal_id, draft, outcome) };
       }
       draft.status = args.decision === "send" ? "sent" : "cancelled";
       if (draft.status === "sent" && !canGoUnanswered) onSent?.(draft.chat.id, draft.text);
@@ -183,7 +214,10 @@ export function syntheticWhatsApp(
         message: "WhatsApp never confirmed this one, so it may or may not have gone out.",
       }),
     };
-    return { data, meta: { [REVIEW]: review } };
+    return {
+      data: proposalContract ? proposalStatus(args.proposal_id, draft, "pending") : data,
+      meta: { [REVIEW]: review },
+    };
   }
 
   async function post(target: Delivery, body: string) {
@@ -222,6 +256,19 @@ export function syntheticWhatsApp(
       if (method === "tools/list")
         return ok({
           tools: [
+            ...(proposalContract
+              ? [
+                  {
+                    ...readTool("read_messages"),
+                    inputSchema: {
+                      type: "object",
+                      properties: { chat_id: { type: "string" }, cursor: { type: "string" } },
+                      required: ["chat_id"],
+                      additionalProperties: false,
+                    },
+                  },
+                ]
+              : []),
             ...["search_messages", "get_unread_messages"].map(readTool).map((tool) =>
               // Otherwise an empty chat would look like proof that nothing went out.
               canGoUnanswered && tool.name === "search_messages"
@@ -271,6 +318,20 @@ export function syntheticWhatsApp(
           refused += 1;
           return new Response("WhatsApp cannot be reached", { status: 503 });
         }
+        if (
+          proposalContract &&
+          params.name === "search_messages" &&
+          ![
+            "query",
+            "since",
+            "until",
+            "sender",
+            "has_attachment",
+            "attachment_kind",
+            "mention",
+          ].some((key) => key in params.arguments)
+        )
+          return ok({ isError: true, content: [{ type: "text", text: "invalid_argument" }] });
         const drafted = draftResult(params.name, params.arguments);
         if (chats && params.name === "confirm_draft" && !drafted)
           return new Response("The connector stopped answering", { status: 502 });

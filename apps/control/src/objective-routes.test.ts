@@ -110,3 +110,32 @@ test("without the main conversation there are no objectives", async () => {
   ledger.database.run("DROP TABLE objectives");
   expect((await call("")).status).toBe(503);
 });
+
+test.each(["pause", "end"])(
+  "the goal view can %s even if a reply arrived while the form was open",
+  async (action) => {
+    const { ledger, call, id } = start();
+    const turn = { sessionId: "today", id: exchange(ledger, "today", "Ask the shop.", "Yes.") };
+    const result = ledger.objectives.allowGrant(
+      id,
+      {
+        expectedRevision: 2,
+        grant: { actions: ["message"], contacts: [{ role: "shop" }], what: "Ask the shop" },
+      },
+      { by: "kate", turn, sources: [] },
+    );
+    expect(result.ok).toBe(true);
+    const open = (await call("/" + id)).body;
+    expect(open.agreements[0].grant.what).toBe("Ask the shop");
+    expect(open.objective.limits[0]).not.toHaveProperty("grant");
+    ledger.objectives.recordReceipt(id, { receiptId: "shop", text: "We have it." });
+    const stopped = await call("/" + id + "/" + action, "POST", {
+      expectedRevision: open.objective.revision,
+      ...(action === "end" && { state: "stopped", result: { text: "Enough" } }),
+    });
+    expect(stopped.status).toBe(200);
+    expect(stopped.body.agreements[0].previousGrant.what).toBe("Ask the shop");
+    expect(stopped.body.objective.limits[0]).not.toHaveProperty("previousGrant");
+    expect(ledger.objectives.grants.current(id)).toBeUndefined();
+  },
+);

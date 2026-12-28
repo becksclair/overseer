@@ -63,7 +63,9 @@ const settle = async () => {
 
 /** The daemon with a clock that the test moves, and a runner that the test plays. */
 function world(
-  options: Partial<Pick<ObjectiveRunner, "offers" | "deliver" | "postsInChat" | "passReply">> = {},
+  options: Partial<
+    Pick<ObjectiveRunner, "offers" | "deliver" | "postsInChat" | "passReply" | "explainStop">
+  > = {},
 ) {
   const directory = mkdtempSync(join(tmpdir(), "overseer-objective-wakes-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
@@ -75,6 +77,7 @@ function world(
     deliver: options.deliver,
     postsInChat: options.postsInChat,
     passReply: options.passReply,
+    explainStop: options.explainStop,
     run(prepared) {
       const { promise, resolve, reject } = Promise.withResolvers<ObjectiveRunResult>();
       runs.push({
@@ -1495,6 +1498,16 @@ test.each(["pause", "end", "timeout", "restart"])(
   async (stop) => {
     const messages: string[] = [];
     const w = world({
+      offers: (goal) => [
+        {
+          binding: {
+            tools: [{ name: "contact", description: "Send", inputSchema: z.object({}) }],
+            invoke: async () => ({}),
+          },
+          grant: { id: goal.id, allows: () => true },
+          effectOf: () => "grant",
+        },
+      ],
       deliver:
         ({ message }) =>
         () => {
@@ -1545,7 +1558,18 @@ test.each(["pause", "end", "timeout", "restart"])(
     await w.at(stop === "restart" ? 2.01 : 1.01);
     const follow = w.runs[1]!;
     expect(follow).toBeDefined();
-    if (stop === "pause" || stop === "end") expect(follow.orderOnly).toBe(true);
+    if (stop === "pause" || stop === "end") {
+      expect(follow.orderOnly).toBe(true);
+      expect(run.tools.tools.map((t) => t.name)).toContain("contact");
+      expect(follow.tools.tools.map((t) => t.name)).not.toContain("contact");
+      w.store.recordReceipt(id, { receiptId: "bank", text: "Still checking", observed: true });
+      await settle();
+      expect(follow.signal.aborted).toBe(false);
+      expect(follow.newFacts!(follow.objective.revision)?.evidence.at(-1)?.text).toBe(
+        "Still checking",
+      );
+      expect(w.store.nextReceipt(id)).toBeNull();
+    }
     expect(w.store.purchases.permission(follow.objective)).toBeUndefined();
     await follow.finish(saw("No receipt yet"));
     expect(messages).toHaveLength(1);
@@ -2192,4 +2216,98 @@ test("the first reply arrives during a check and still has its own wake after re
   expect(w.store.nextReceipt(id)).toBeNull();
   expect(w.runs).toHaveLength(2);
   expect(w.errors).toEqual([]);
+});
+
+test("a reply goes back to ordinary handling if its goal loses the owner's words", async () => {
+  const passed: string[] = [];
+  const w = world({
+    deliver: () => () => {
+      throw new Error("No goal report");
+    },
+    passReply: (_, receipt) => void passed.push(receipt.receiptId),
+  });
+  const id = await w.create({ next: { kind: "waiting", for: "person", text: "Waiting for Ana" } });
+  w.store.recordReceipt(id, {
+    receiptId: "coffee",
+    text: "Coffee?",
+    reply: { chatId: "ana", messageId: "coffee" },
+  });
+  const origin = w.read(id).origin!;
+  excludeTask(w.ledger, origin.sessionId, origin.id);
+  await settle();
+  await w.restart(2);
+  expect(w.read(id).isUnconfirmed).toBe(true);
+  expect(passed).toEqual(["coffee"]);
+  expect(w.errors).toEqual([]);
+});
+
+test("a stop report interrupted by restart reaches the owner exactly once", async () => {
+  const messages: string[] = [];
+  const started = Promise.withResolvers<void>();
+  let first = true;
+  const w = world({
+    deliver:
+      ({ message }) =>
+      () =>
+        void messages.push(message!),
+    explainStop: async (_goal, _origin, _receipt, signal) => {
+      if (!first) return "Your message went out.";
+      first = false;
+      started.resolve();
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      return "Interrupted";
+    },
+  });
+  const id = await w.create({ next: { kind: "waiting", for: "person", text: "Ana" } });
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  w.store.recordReceipt(id, { receiptId: "sent", text: "Sent", explain: true });
+  await started.promise;
+  await w.restart(1);
+  await w.restart(2);
+  expect(messages).toEqual(["Your message went out."]);
+  expect(w.errors).toEqual([]);
+});
+
+test("a grant ending without a reply wakes the goal to report", async () => {
+  const messages: string[] = [];
+  const w = world({
+    deliver:
+      ({ message }) =>
+      () =>
+        void messages.push(message!),
+  });
+  const id = await w.create({ next: { kind: "waiting", for: "person", text: "Ana" } });
+  const result = w.store.allowGrant(
+    id,
+    {
+      expectedRevision: w.read(id).revision,
+      grant: {
+        what: "Write to Ana",
+        contacts: [{ name: "Ana", destination: { kind: "whatsapp", chatId: "ana" } }],
+        actions: ["message"],
+        expires: iso(5),
+      },
+    },
+    w.asked("Write to Ana. Stop in five minutes."),
+  );
+  expect(result.ok).toBe(true);
+  expect(w.read(id).nextWakeAt).toBe(iso(5));
+  await w.restart(4);
+  expect(w.runs).toHaveLength(0);
+  await w.at(5);
+  expect(w.store.grants.current(id)).toBeUndefined();
+  expect(w.runs).toHaveLength(1);
+  await w.runs[0]!.finish({
+    ...saw("No answer"),
+    decision: {
+      revision: w.read(id).revision,
+      message: "No reply from Ana.",
+      progress: { next: { kind: "waiting", for: "owner", text: "No reply from Ana." } },
+    },
+  });
+  await w.restart(6);
+  expect(messages).toEqual(["No reply from Ana."]);
+  expect(w.runs).toHaveLength(1);
 });

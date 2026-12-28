@@ -67,6 +67,7 @@ import {
   everythingBehind,
   failedText,
   InvalidObjectiveChange,
+  archiveGrant,
   isHeld,
   learned,
   mixedWith,
@@ -225,6 +226,15 @@ function readObjective(database: Database, id: string): Objective | undefined {
   return row ? objectiveSchema.parse(JSON.parse(row.body)) : undefined;
 }
 
+export type ObjectiveMessageAttempt = {
+  attempt: string;
+  chatId: string;
+  text: string;
+  recipient: string;
+  afterId: string | null;
+  payment: string | null;
+};
+
 export class ObjectiveStore {
   readonly #database: Database;
   readonly #onMerge = new Set<(fromId: string, intoId: string) => void>();
@@ -238,7 +248,7 @@ export class ObjectiveStore {
     database.exec(`CREATE TABLE IF NOT EXISTS objective_receipts (
       objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
       receipt_id TEXT NOT NULL, evidence_id TEXT NOT NULL, pending INTEGER NOT NULL DEFAULT 1,
-      chat_id TEXT, message_id TEXT, fallback TEXT, explain INTEGER NOT NULL,
+      chat_id TEXT, message_id TEXT, fallback TEXT, explain INTEGER NOT NULL, lead TEXT, passed INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (objective_id, receipt_id)
     ) STRICT;
     CREATE INDEX IF NOT EXISTS pending_objective_receipts ON objective_receipts(objective_id) WHERE pending=1`);
@@ -246,6 +256,13 @@ export class ObjectiveStore {
       objective_id TEXT PRIMARY KEY REFERENCES objectives(objective_id) ON DELETE CASCADE,
       revision INTEGER NOT NULL
     ) STRICT`);
+    database.exec(`CREATE TABLE IF NOT EXISTS objective_messages (
+      attempt TEXT PRIMARY KEY, proposal TEXT NOT NULL UNIQUE, request TEXT NOT NULL, objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      started_ms INTEGER NOT NULL, chat_id TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, after_id TEXT,
+      payment TEXT, state TEXT NOT NULL CHECK(state IN ('checking','sent','failed'))
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS messages_by_contact ON objective_messages(chat_id);
+    CREATE INDEX IF NOT EXISTS requests_by_goal ON objective_messages(objective_id,request)`);
     this.grants = new ObjectiveGrants(database, this, () => now().getTime());
     this.purchases = new ObjectivePurchases(database, this, () => now().getTime());
   }
@@ -305,6 +322,7 @@ export class ObjectiveStore {
       explain?: boolean;
       /** The running check is already looking at this result. */
       observed?: boolean;
+      lead?: string;
     },
   ): boolean {
     return inOneTransaction(this.#database, () => {
@@ -318,7 +336,7 @@ export class ObjectiveStore {
       );
       const saved = this.#database
         .query(
-          "INSERT OR IGNORE INTO objective_receipts(objective_id,receipt_id,evidence_id,chat_id,message_id,fallback,explain) VALUES(?,?,?,?,?,?,?)",
+          "INSERT OR IGNORE INTO objective_receipts(objective_id,receipt_id,evidence_id,chat_id,message_id,fallback,explain,lead) VALUES(?,?,?,?,?,?,?,?)",
         )
         .run(
           id,
@@ -328,6 +346,7 @@ export class ObjectiveStore {
           reply?.messageId ?? null,
           receipt.fallback ?? null,
           Number(!!receipt.explain),
+          receipt.lead ?? null,
         );
       if (!saved.changes) return false;
       const changed: Objective = {
@@ -352,6 +371,14 @@ export class ObjectiveStore {
     return this.#wakes({ ...current, nextWakeAt: now }, now);
   }
 
+  pendingMessage(id: string, chatId?: string) {
+    return this.#database
+      .query<ObjectiveMessageAttempt, [string, string | null]>(
+        "SELECT attempt,chat_id AS chatId,recipient,body AS text,after_id AS afterId,payment FROM objective_messages WHERE objective_id=? AND state='checking' AND (?2 IS NULL OR chat_id=?2) ORDER BY rowid",
+      )
+      .get(id, chatId ?? null);
+  }
+
   pendingReceipts() {
     return this.#database
       .query<{ id: string }, []>(
@@ -369,10 +396,11 @@ export class ObjectiveStore {
           chatId: string | null;
           messageId: string | null;
           explain: number;
+          lead: string | null;
         },
         [string]
       >(
-        "SELECT receipt_id AS receiptId,evidence_id AS evidenceId,chat_id AS chatId,message_id AS messageId,explain FROM objective_receipts WHERE objective_id=? AND pending=1 ORDER BY rowid LIMIT 1",
+        "SELECT receipt_id AS receiptId,evidence_id AS evidenceId,chat_id AS chatId,message_id AS messageId,explain,lead FROM objective_receipts WHERE objective_id=? AND pending=1 ORDER BY rowid LIMIT 1",
       )
       .get(id);
   }
@@ -492,6 +520,8 @@ export class ObjectiveStore {
     input: Pick<ObjectiveUpdate, "expectedRevision" | "next"> & {
       grant: ObjectiveGrant;
       purchase?: PurchaseTerms;
+      afterOrders?: string[];
+      undelivered?: string;
     },
     author: ObjectiveAuthor,
   ): ObjectiveResult {
@@ -513,12 +543,23 @@ export class ObjectiveStore {
         throw new InvalidObjectiveChange("The owner must first confirm the objective.");
       const changed = this.#apply(current, next ? { next } : {}, author, now);
       const granted = this.grants.allow(changed, input.grant, author, now);
+      if (input.undelivered) {
+        // The owner resolved delivery only. The outcome of a payment still needs its own evidence.
+        const failed = this.#database
+          .query(
+            "UPDATE objective_messages SET state='failed' WHERE objective_id=? AND attempt=? AND state='checking'",
+          )
+          .run(id, input.undelivered);
+        if (!failed.changes)
+          throw new InvalidObjectiveChange("This delivery has already been resolved.");
+      }
       const objective = input.purchase
         ? this.purchases.allow(granted, input.purchase, author, now, {
             purchaseGrantId: granted.limits.find((item) => item.grant)!.id,
+            afterOrders: input.afterOrders,
           })
         : granted;
-      return { objective: this.#save(withoutTellingIds(objective, current)) };
+      return { objective: this.#save(withoutTellingIds(dueBy(objective, now), current)) };
     });
   }
 
@@ -614,13 +655,41 @@ export class ObjectiveStore {
         throw new InvalidObjectiveChange(
           "The owner asked for both to be checked, each at its own interval",
         );
+      const fromGrant = this.grants.current(source.id);
+      const intoGrant = this.grants.current(target.id);
+      if (
+        fromGrant &&
+        (isHeld(target) || (intoGrant && !Bun.deepEquals(fromGrant.terms, intoGrant.terms)))
+      )
+        throw new InvalidObjectiveChange(
+          "Merging would lose an active grant. Keep these instructions separate or resolve the differing terms first.",
+        );
       const by = { updatedAt: now, updatedBy: author.by };
       const merged = {
         ...this.purchases.merge(source, absorb(target, source), differentPurchases),
         ...by,
       };
+      const db = this.#database;
+      db.query("UPDATE objective_messages SET objective_id=? WHERE objective_id=?").run(
+        into.id,
+        from.id,
+      );
+      db.query("UPDATE OR IGNORE objective_grants SET objective_id=? WHERE objective_id=?").run(
+        into.id,
+        from.id,
+      );
+      db.query("UPDATE OR IGNORE objective_receipts SET objective_id=? WHERE objective_id=?").run(
+        into.id,
+        from.id,
+      );
+      db.query("DELETE FROM objective_receipts WHERE objective_id=?").run(from.id);
+      db.query("UPDATE objective_receipts SET lead=? WHERE lead=?").run(into.id, from.id);
       const objective = this.#save(
-        merged.nextWakeAt === target.nextWakeAt ? merged : this.#wakes(merged, now),
+        this.nextReceipt(into.id)
+          ? this.#wakeForReceipt(merged, now)
+          : merged.nextWakeAt === target.nextWakeAt
+            ? dueBy(merged, now)
+            : this.#wakes(merged, now),
       );
       for (const move of this.#onMerge) move(source.id, target.id);
       this.#save({ ...ended(source, "stopped", author, now), mergedInto: target.id });
@@ -638,7 +707,9 @@ export class ObjectiveStore {
     author: ObjectiveAuthor,
   ): ObjectiveResult {
     return this.#change(author, undefined, (now) => {
-      const { nextWakeAt: _, ...current } = this.#current(author, id, expectedRevision);
+      const { nextWakeAt: _, ...current } = this.#current(author, id, expectedRevision, {
+        ownerStop: true,
+      });
       const objective = this.#save({
         ...current,
         state: "waiting",
@@ -654,7 +725,7 @@ export class ObjectiveStore {
   end(id: string, input: ObjectiveEnd, author: ObjectiveAuthor): ObjectiveResult {
     return this.#change(author, id, (now) => {
       const { expectedRevision, state, result } = objectiveEndSchema.parse(input);
-      const current = this.#current(author, id, expectedRevision);
+      const current = this.#current(author, id, expectedRevision, { ownerStop: true });
       return {
         objective: this.#save({
           ...ended(current, state, author, now),
@@ -735,6 +806,11 @@ export class ObjectiveStore {
         outcome === "failed" ? failedChecks + 1 : check.unfinished ? failedChecks : 0;
       const checked: Objective = {
         ...rest,
+        ...(check.toOwner && {
+          limits: rest.limits.map((l) =>
+            l.grant?.expires && l.grant.expires <= now ? archiveGrant(l) : l,
+          ),
+        }),
         ...(check.revisitAt && { revisitAt: check.revisitAt }),
         ...((check.questionEventId || check.paymentAttempt) &&
           rest.waitingFor?.kind === "owner" && {
@@ -836,12 +912,12 @@ export class ObjectiveStore {
     author: ObjectiveAuthor,
     id: string,
     expectedRevision: number,
-    { evenEnded = false } = {},
+    { evenEnded = false, ownerStop = false } = {},
   ): Objective {
     const objective = this.read(id);
     if (!objective) throw new Refused({ ok: false, reason: "not_found" });
     const current = shownTo(author, objective);
-    if (objective.revision !== expectedRevision)
+    if (objective.revision !== expectedRevision && !(ownerStop && this.#isOwner(author)))
       throw new Refused({ ok: false, reason: "conflict", current });
     if (!evenEnded && !isObjectiveOpen(objective))
       throw new Refused({ ok: false, reason: "ended", current });
@@ -1159,7 +1235,12 @@ function ended(
 
 /** Looks once more on the date after which the work has no point, so that nothing stays open past it. */
 function dueBy(objective: Objective, now: string): Objective {
-  const { until, nextWakeAt } = objective;
+  const { nextWakeAt } = objective;
+  const expires = objective.limits.find((item) => item.grant)?.grant?.expires;
+  const until =
+    expires && expires > now && (!objective.until || expires < objective.until)
+      ? expires
+      : objective.until;
   return until && until > now && (!nextWakeAt || nextWakeAt > until)
     ? { ...objective, nextWakeAt: until }
     : objective;
@@ -1297,6 +1378,14 @@ function forget(database: Database, id: string, turns: readonly TurnRef[], why: 
   const canStillBeRead = (turn: TurnRef) => availableSource(database, turn);
   const isGone = (turn: TurnRef) => gone.has(turnKey(turn));
   const cleaned = withoutTurns(objective, isGone, now, canStillBeRead);
+  if (cleaned.isUnconfirmed && !objective.isUnconfirmed) {
+    // Outgoing words may contain any part of the withdrawn plan. Keep the claim for deduplication.
+    database
+      .query(
+        "UPDATE objective_messages SET body='',recipient='',after_id=NULL WHERE objective_id=?",
+      )
+      .run(id);
+  }
   if (cleaned !== objective)
     saveObjective(database, { ...cleaned, updatedAt: now, updatedBy: "overseer" });
   const unlink = database.query(
