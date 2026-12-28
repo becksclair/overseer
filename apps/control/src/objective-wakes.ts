@@ -845,10 +845,15 @@ export class ObjectiveWakes {
           });
           return;
         }
-        // Ending synchronously hands unused replies back to the inbox. Claim the
-        // reply this decision used first, in the same transaction as the decision.
-        if (decision.end && record.receipt && record.outcome === "completed" && !decision.passReply)
-          this.#store.received(id, record.receipt);
+        // The revision check covers every reply shown in the final snapshot.
+        // Ending hands unused replies back to the inbox synchronously.
+        if (decision.end && record.outcome === "completed") {
+          this.#database
+            .query(`UPDATE objective_receipts SET pending=0,fallback=NULL
+             WHERE objective_id=? AND pending=1 AND chat_id IS NOT NULL AND evidence_id IS NOT ?`)
+            .run(id, decision.passReply ? (record.receipt ?? null) : null);
+          if (record.receipt && !decision.passReply) this.#store.received(id, record.receipt);
+        }
         const updated = this.#store.decide(id, decision, record.author, "save");
         if (!updated.ok) throw new Error(`Objective decision refused: ${updated.reason}`);
         if (decision.progress?.next) record.chosen = [goingOf(updated.objective)];

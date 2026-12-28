@@ -1,6 +1,7 @@
 import { ObjectiveWakes } from "../apps/control/src/objective-wakes.ts";
 import { currentOwner } from "../apps/control/src/routine-transcripts.ts";
-import { expect, test, afterEach, setSystemTime } from "bun:test";
+import { ObjectiveMessages } from "../apps/control/src/objective-messages.ts";
+import { expect, test, afterEach, setSystemTime, spyOn } from "bun:test";
 import {
   createT3OperatorRuntime,
   FakeOperator,
@@ -1043,6 +1044,7 @@ test("a send_failed event reaches the goal once and frees its payment, while a g
       ],
     }),
   });
+  const activity = spyOn(ObjectiveMessages.prototype, "activity");
   try {
     expect(w.ledger.objectives.purchases.pending(w.id)).toHaveLength(1);
     await runtime.whatsappActivity(
@@ -1053,6 +1055,13 @@ test("a send_failed event reaches the goal once and frees its payment, while a g
     expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
     const ordinary = () => w.ledger.phoneErrands.getInboxSnapshot(undefined, "whatsapp").items;
     expect(ordinary()).toHaveLength(1);
+    expect(activity).not.toHaveBeenCalled();
+    await runtime.whatsappActivity(
+      { chat_id: "ana", chat_kind: "direct", kinds: ["message"] },
+      time,
+      "silent",
+    );
+    expect(activity).toHaveBeenCalledWith("ana");
     for (let i = 0; i < 2; i++)
       await runtime.whatsappActivity(
         { proposal_id: proposal },
@@ -1062,12 +1071,14 @@ test("a send_failed event reaches the goal once and frees its payment, while a g
         undefined,
         "whatsapp.send_failed",
       );
+    expect(activity).toHaveBeenCalledWith("lime");
     expect(ordinary()).toHaveLength(1);
     expect(w.ledger.objectives.purchases.pending(w.id)).toHaveLength(0);
     expect(w.current().evidence.map((e) => e.text)).toEqual([
       "WhatsApp could not deliver the message to Lime House.",
     ]);
   } finally {
+    activity.mockRestore();
     await runtime.close();
   }
 });
@@ -1126,10 +1137,18 @@ test.each(["pause", "end", "expire"])(
       w.messages.activity("casper");
       await tick(181);
       expect(w.reads() - before).toBe(1);
-      w.add("ana", "Friday?", "connector");
+      const read = w.messages.readCurrent.bind(w.messages);
+      spyOn(w.messages, "readCurrent").mockImplementationOnce(async (...args) => {
+        const page = await read(...args);
+        w.add("ana", "Friday?", "connector");
+        w.messages.activity("ana");
+        return page;
+      });
       w.messages.activity("ana");
       await tick(182);
-      expect(w.reads() - before).toBe(2);
+      expect(w.messages.pending(w.id)).toBeTruthy();
+      await tick(183);
+      expect(w.reads() - before).toBe(3);
       expect(w.messages.pending(w.id)).toBeNull();
       wakes.stop();
     } finally {
@@ -1225,3 +1244,51 @@ test("another goal can take the lead during draft review", async () => {
   });
   expect(w.lines).toHaveLength(0);
 });
+
+test.each(["deposit", "linked"])(
+  "the dinner bill and %s payment have distinct checks",
+  async (kind) => {
+    const w = await ready(kind === "linked" ? { purchase: { ...oneDinner, maxTotal: 70 } } : {});
+    if (kind === "deposit") {
+      const turn = {
+        sessionId: "owner",
+        id: exchange(w.ledger, "owner", "Pay a €20 deposit at Lime House.", "Understood."),
+      };
+      expect(
+        w.ledger.objectives.allowPurchase(
+          w.id,
+          {
+            expectedRevision: w.current().revision,
+            terms: { ...oneDinner, what: "Deposit", maxTotal: 20 },
+          },
+          { by: "kate", turn, sources: [] },
+        ).ok,
+      ).toBeTrue();
+    }
+    const goal = w.current();
+    const tools = chooseObjectiveTools([w.messages.offer(goal)], goal);
+    const target = { contact: 1, chatId: "lime" };
+    await tools.invoke("objective_chat", target, { toolCallId: "lookup" });
+    const send = (price: number, total: number) =>
+      tools.invoke(
+        "objective_message",
+        {
+          ...target,
+          text: "Reserve dinner and take the deposit.",
+          price: { currency: "EUR", total: price },
+          booking: {
+            shop: "Lime House",
+            items: [{ name: "Deposit", quantity: 1 }],
+            currency: "EUR",
+            total,
+          },
+        },
+        { toolCallId: "deposit" },
+      );
+    expect(await send(61, 20)).toMatchObject({ kind: "denied" });
+    expect(await send(50, kind === "deposit" ? 21 : 61)).toMatchObject({ kind: "denied" });
+    expect(w.lines).toHaveLength(0);
+    expect(await send(50, 20)).toMatchObject({ data: { state: "sent" } });
+    expect(w.ledger.objectives.purchases.pending(w.id)).toMatchObject([{ total: 20 }]);
+  },
+);

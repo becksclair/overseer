@@ -2142,8 +2142,15 @@ describe("receipts from an errand", () => {
       });
       if (when === "before") await w.restart(2);
       const run = w.runs[0]!;
-      const goal = when === "before" ? run.objective : run.newFacts!(run.objective.revision)!;
-      expect(goal.evidence.at(-1)?.text).toBe("Table confirmed");
+      const first = when === "before" ? run.objective : run.newFacts!(run.objective.revision)!;
+      expect(first.evidence.at(-1)?.text).toBe("Table confirmed");
+      w.store.recordReceipt(id, {
+        receiptId: "ana",
+        text: "Friday is perfect.",
+        reply: { chatId: "ana", messageId: "yes" },
+      });
+      const goal = run.newFacts!(first.revision)!;
+      expect(goal.evidence.at(-1)?.text).toBe("Friday is perfect.");
       await run.finish({
         ...saw("Booked"),
         decision: {

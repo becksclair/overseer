@@ -405,8 +405,16 @@ export class ObjectiveMessages {
       return denied("This grant covers messaging but not a booking.");
     const paid = booking && booking !== "free";
     const purchase = paid && objective.limits.find((item) => item.purchase);
-    const limit = purchase && !purchase.purchaseGrantId ? purchase.spend : live.terms.spend;
-    if (limit && price && (price.currency !== limit.currency || price.total > limit.max))
+    // The full price can include the balance due at the venue. Only the order
+    // itself must fit the separate purchase permission for a deposit.
+    const limit = live.terms.spend;
+    const separate = purchase && !purchase.purchaseGrantId && purchase.spend;
+    if (
+      limit &&
+      price &&
+      (price.currency !== limit.currency || price.total > limit.max) &&
+      !(separate && price.currency === separate.currency && price.total <= separate.max)
+    )
       return denied("This price is outside the owner’s limit.");
     const request = fingerprint([chatId, page.messages.find((m) => !m.from_me)?.id ?? null, text]);
     const prior = database
