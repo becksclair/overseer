@@ -17663,6 +17663,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
   }
 
+  options.brainSubagents?.resumeLookups();
   return {
     ...service,
     captureContextSnapshot(input: unknown) {

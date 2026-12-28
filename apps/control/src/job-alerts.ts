@@ -77,7 +77,7 @@ export type JobWorkers = {
   running: boolean;
   /** All that still run wait for the owner to answer a card, which can take them long. */
   onCard: boolean;
-  /** All that still run look later at what became of a purchase, which can take them long too. */
+  /** Only delayed reads remain, including checks on purchases. */
   onlyLooks: boolean;
   /** Oldest first. Workers that were stopped on purpose are left out, but for those that are owed. */
   finished: ReadonlyArray<{
@@ -596,7 +596,7 @@ export class JobAlerts {
     const stillOpen = workers.onCard
       ? "Another part of it waits for the owner to answer a card."
       : workers.running
-        ? "A worker still looks at what became of the purchase, and tells what it finds by itself."
+        ? "A worker is still checking, and tells what it finds by itself."
         : undefined;
     const isDone = status === "finished" && !news.some(({ failed }) => failed);
     // She gets each result whole, to understand what is open of it.
