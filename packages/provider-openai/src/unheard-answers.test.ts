@@ -4574,21 +4574,29 @@ describe("while they wait for other work", () => {
   });
 
   test.each([
-    ["they want quiet", () => "awaited", { mayBegin: () => false }],
-    ["nobody would miss it", () => "minor", {}],
-    ["they know that it was done", () => "done", {}],
-    [
-      "it turns out that it only says that",
-      (_: string, { isSilent }: Asked) => (isSilent ? "done" : "awaited"),
-      {},
-    ],
-    ["she has probably told it", () => "likely_told", {}],
-    ["the judge does not answer", () => undefined, {}],
+    ["they want quiet", (): HeardVerdict => "awaited", { mayBegin: () => false }],
+    ["nobody would miss it", (): HeardVerdict => "minor", {}],
+    ["she has probably told it", (): HeardVerdict => "likely_told", {}],
+    ["the judge does not answer", (): undefined => undefined, {}],
   ] as const)("it is a sound as ever if %s", async (_, heard, options) => {
     const c = await waiting(heard as Parameters<typeof call>[0], options);
     const { cues } = await c.next(12_000);
     expect(cues).toEqual([expect.stringContaining(HUM)]);
     expect((await c.next(24_000)).cues).toEqual([expect.stringContaining(WAIT)]);
+  });
+
+  test.each([
+    ["is known to say", (): HeardVerdict => "done"],
+    [
+      "turns out to say",
+      (_: string, { isSilent }: Asked): HeardVerdict => (isSilent ? "done" : "awaited"),
+    ],
+  ] as const)("one that only %s that something was done goes before a sound", async (_, heard) => {
+    const c = await waiting(heard as Parameters<typeof call>[0]);
+    const { cues } = await c.next(12_000);
+    expect(cues).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
+    // Once is enough, and then it is how the work stands.
+    expect((await c.next(20_000)).cues).toEqual([expect.stringContaining(WAIT)]);
   });
 
   test("one that they may have heard is brought up once, and not with every word", async () => {

@@ -59,12 +59,19 @@ class Voice extends FakePhoneRealtime {
     return true;
   }
   /** What is followed until the owner has heard it, and since when she has had it. */
-  readonly followed: { result: Parameters<Follow>[1]; givenAtMs: number | undefined }[] = [];
+  readonly followed: {
+    result: Parameters<Follow>[1];
+    givenAtMs: number | undefined;
+    on: string;
+  }[] = [];
   /** The same of cards that wait for them, and on which call. */
   readonly cards: (Parameters<Follow>[1] & { on: string })[] = [];
-  followResult(...[{ voiceSessionId: on }, result, givenAtMs]: Parameters<Follow>) {
-    if (result.id!.startsWith("approval-card:")) this.cards.push({ ...result, on });
-    else this.followed.push({ result, givenAtMs });
+  followResult(...[call, result, givenAtMs]: Parameters<Follow>) {
+    const { voiceSessionId, providerSessionId: on } = call;
+    if (result.id!.startsWith("approval-card:")) this.cards.push({ ...result, on: voiceSessionId });
+    // A connection follows each once.
+    else if (!this.followed.some((one) => one.on === on && one.result.id === result.id))
+      this.followed.push({ result, givenAtMs, on });
   }
   /** Keys whose notes still wait to go out. */
   readonly waiting = new Set<string>();
@@ -139,16 +146,18 @@ const hasEnded = ({ work }: Awaited<ReturnType<typeof onCall>>) =>
 const taskOf = ({ work }: Awaited<ReturnType<typeof onCall>>) =>
   work.ledger.replay("mac", 0).events.findLast(({ type }) => type === "TaskAccepted")!.taskId!;
 
+const RECOVERY = { reason: "media-recovery" };
+
 describe("what a job that was asked for on the call has done", () => {
-  test("is followed by itself once the job has ended, whatever its result says", async () => {
+  test("is followed by itself from when it was done, whatever the result says", async () => {
     const at = await onCall();
     const { work, desk, voice, asks, waits, results, starts } = at;
     const before = Date.now();
     await asks([SAVE, MESSAGE, waitsAgain, { says: "Nora has her answer." }]);
     const card = await desk.card();
     await waits();
-    // Until then its result can still say it.
-    expect(voice.followed).toEqual([]);
+    // The rest can take long, and they may wait to hear of this.
+    expect(voice.followed).toHaveLength(1);
     const saved = Date.now();
     await until(() => Date.now() > saved);
     // Being told once more on a new connection does not make it any later.
@@ -157,6 +166,7 @@ describe("what a job that was asked for on the call has done", () => {
     desk.approve(card);
     await until(() => results().length > 0);
     expect(results()).toMatchObject([{ output: { summary: "Nora has her answer." } }]);
+    // The end of the job is no other news of it.
     const [{ result, givenAtMs }, ...more] = voice.followed as [Voice["followed"][number]];
     expect(more).toEqual([]);
     expect(result.changesRule).toBeUndefined();
@@ -190,13 +200,13 @@ describe("what a job that was asked for on the call has done", () => {
     ]);
     await until(() => results().length > 0);
     expect(results()).toMatchObject([{ sources: "kept-out" }]);
-    expect(voice.followed.map(({ result }) => result)).toMatchObject([
-      {
-        about:
-          'Done: the reminder "Water the tulips" was changed, and now it is due Saturday, 3 January 2099 at 19:00 and it is paused (Europe/Madrid).',
-        sources: "kept-out",
-      },
-    ]);
+    // How it stood in between is open no longer.
+    expect(voice.followed.map(({ result }) => result.isPending!())).toEqual([false, true]);
+    expect(voice.followed.at(-1)!.result).toMatchObject({
+      about:
+        'Done: the reminder "Water the tulips" was changed, and now it is due Saturday, 3 January 2099 at 19:00 and it is paused (Europe/Madrid).',
+      sources: "kept-out",
+    });
   });
 
   test("is told in the chat if they typed it, and nowhere once the call is over", async () => {
@@ -210,27 +220,32 @@ describe("what a job that was asked for on the call has done", () => {
     const card = await left.desk.card();
     await left.waits();
     await left.hangUp();
+    const { length } = left.voice.followed;
     left.desk.approve(card);
     await hasEnded(left);
-    expect(left.voice.followed).toEqual([]);
+    expect(left.voice.followed).toHaveLength(length);
   });
 
   test.each([
-    ["not on a new call after they hung up", {}, 0],
-    ["on the same call after it lost its connection", { reason: "media-recovery" }, 1],
-  ])("is followed only on the call that they asked on: %s", async (_, end, times) => {
+    ["not on a new call after they hung up", {}, [], []],
+    ["again on the same call after it lost its connection", RECOVERY, [], ["rtc_mac:1"]],
+    ["with how far they had heard it", RECOVERY, ["raised"] as const, ["rtc_mac:1"]],
+    ["not once they have heard it", RECOVERY, ["settled"] as const, []],
+  ])("is followed only on the call that they asked on: %s", async (_, end, heard, later) => {
     const at = await onCall(new Lines());
     const { desk, voice, asks, waits, hangUp, starts } = at;
     await asks([SAVE, MESSAGE, waitsAgain]);
     const card = await desk.card();
     await waits();
+    voice.followed[0]!.result.onHeard!(heard);
     await hangUp(end);
     await starts();
     expect(voice.created).toHaveLength(2);
 
     desk.approve(card);
     await hasEnded(at);
-    expect(voice.followed).toHaveLength(times);
+    expect(voice.followed.map(({ on }) => on)).toEqual(["rtc_mac", ...later]);
+    for (const { result } of voice.followed.slice(1)) expect(result.states).toEqual(heard);
   });
 
   test("comes with the coding threads as a source if it is about one", async () => {
@@ -867,7 +882,7 @@ describe("a job that goes on after one part of it is done", () => {
       'added to their standing rules, which now have "Order the Marlin".',
     );
     for (const note of done()) expect(note.isCurrent!()).toBe(true);
-    // Only what was saved is still to be heard once it has ended.
+    // Only what was saved is still to be heard.
     expect(voice.followed.map(({ result }) => result)).toMatchObject([
       {
         about: 'Done: added to their standing rules, which now have "Order the Marlin".',
@@ -880,7 +895,7 @@ describe("a job that goes on after one part of it is done", () => {
     const SAVED = 'added to their standing rules, which now have "Order the Marlin"';
     const STAYS = 'the standing rule "Order the Marlin", which stays as it is';
 
-    test("is still to be heard once the job has ended", async () => {
+    test("is still to be heard", async () => {
       const { voice, asks, done, results, steps } = await refusedChange();
       await asks([...steps, { says: "All set." }]);
       await until(() => results().length > 0);
