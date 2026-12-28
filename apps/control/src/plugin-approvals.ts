@@ -157,8 +157,7 @@ export type PluginApprovalChange = {
   to?: string;
   /**
    * Fingerprints of everyone a message goes to, of the name where nothing else is known of them. What
-   * no other message can have by chance is there once more, marked as `SURE`. `HAS_FILES` is there if
-   * files go with it.
+   * no other message can have by chance is there once more, marked as `SURE`.
    */
   addresses?: readonly string[];
   /** No card was shown, because the owner had asked for exactly this. */
@@ -169,15 +168,10 @@ export type PluginApprovalChange = {
   expiresAt?: number;
   state: "waiting" | PluginApprovalOutcome | AllowedCallOutcome;
   /**
-   * The owner approved cards for the same thing before this one, and this became of one of them: of
-   * all that is over, what says most about whether it was done already. Next to one that was done,
-   * another may have been as well.
-   */
-  earlier?: AllowedCallOutcome | "done_and_unknown";
-  /**
-   * Only while it waits. Another message to one of the same people may have gone out in this request,
-   * or another purchase was approved in it, and `earlier` does not warn of that already. `alike`:
-   * something much like this may have been done, in this request or another, and no more is known.
+   * Something may have been done before this card, in whatever state this one is. `alike`: the same,
+   * or much like it, on a card or as what they had asked for. `true`: another message to one of the
+   * same people in this request, or another purchase that they approved in it. Never that they agreed
+   * to what is on this card, which nobody can compare to the last byte.
    */
   mayRepeat?: true | "alike";
   /**
@@ -193,7 +187,7 @@ export type PluginApprovalChange = {
  */
 export type OwnerCard = Omit<
   PluginApprovalChange,
-  "state" | "earlier" | "message" | "expiresAt" | "mayRepeat" | "last"
+  "state" | "message" | "expiresAt" | "mayRepeat" | "last"
 > & {
   /** When it went up or, once approved, when the owner tapped it. */
   at: number;
@@ -249,8 +243,8 @@ export const cameToNothing = (
 ): state is Exclude<AllowedCallOutcome, "done"> =>
   state === "not_run" || state === "refused" || state === "unreadable" || state === "unknown";
 
-/** What a later try has to know first: whether it was done already, or may have been. */
-const MOST_TELLING = ["done", "unknown", "unreadable", "refused", "not_run"] as const;
+/** What can come of a card that the owner approved, once it is over. */
+const CAME_TO = ["done", "unknown", "unreadable", "refused", "not_run"] as const;
 
 /** Marks the fingerprint of an address with its kind, or of a draft whatever it says by now. */
 export const SURE = "sure:";
@@ -279,57 +273,28 @@ export function lastBefore(
         ? surelyShare(card, other)
         : !other.sendsMessage && other.plugin === card.plugin && other.tool === card.tool),
   )?.state;
-  if (!state || ["waiting", "approved", ...MOST_TELLING].includes(state)) return;
+  if (!state || ["waiting", "approved", ...CAME_TO].includes(state)) return;
   return state === "declined" ? "declined" : "unanswered";
 }
 
 /** Nobody can rule out that it was done. */
-const MAY_BE_DONE: ReadonlySet<string | undefined> = new Set([
+const MAY_BE_DONE: ReadonlySet<OwnerCard["state"]> = new Set([
   "approved",
   "done",
-  "done_and_unknown",
   "unknown",
   "unreadable",
 ]);
 
-/** Among the addresses of a message with files, of which only the name and the size are compared. */
-const HAS_FILES = "files";
-
-/** Whether two cards say or do the same, to the letter. */
-const saysSame = (one: OwnerCard, other: OwnerCard) => one.matches.at(-1) === other.matches.at(-1);
-
-/**
- * What became of those of these cards that asked for the same as this one. She tells the owner that
- * they agreed to it, so of a message it has to be the whole of it, to surely the same people. Of one
- * with files nobody can tell.
- */
-function earlierOf(
-  card: OwnerCard,
-  others: readonly OwnerCard[],
-): Pick<PluginApprovalChange, "earlier"> {
-  if (card.addresses?.includes(HAS_FILES)) return {};
-  // One that is still under way says nothing yet, and may end while this card is up.
-  const isIt = (other: OwnerCard) =>
-    isSame(other, card) && saysSame(other, card) && (!card.addresses || surelyShare(card, other));
-  const before = new Set(others.filter(isIt).map(({ state }) => state));
-  const most = MOST_TELLING.find((outcome) => before.has(outcome));
-  const isAnotherUnknown = before.has("unknown") || before.has("unreadable");
-  const earlier = most === "done" && isAnotherUnknown ? "done_and_unknown" : most;
-  return earlier ? { earlier } : {};
-}
-
-/** Whether another card may have done this already, or paid or written to one of the same people. */
+/** Whether one of these cards from before it may have done this already, or something near it. */
 function mayRepeat(
   card: OwnerCard,
-  cards: readonly OwnerCard[],
-): PluginApprovalChange["mayRepeat"] {
-  const others = cards.filter(({ state }) => MAY_BE_DONE.has(state));
-  const isAlike = (other: OwnerCard) =>
-    isSame(other, card) && (saysSame(other, card) || surelyShare(card, other));
-  if (others.some(isAlike)) return "alike";
-  const isKnown = (other: OwnerCard) =>
+  others: readonly OwnerCard[],
+): Pick<PluginApprovalChange, "mayRepeat"> {
+  const before = others.filter(({ state }) => MAY_BE_DONE.has(state));
+  if (before.some((other) => isSame(other, card))) return { mayRepeat: "alike" };
+  const isNear = (other: OwnerCard) =>
     other.taskId === card.taskId && (card.isPurchase ? other.isPurchase : surelyShare(card, other));
-  return others.some(isKnown) || undefined;
+  return before.some(isNear) ? { mayRepeat: true } : {};
 }
 
 /** What became of a call that the owner approved, or that needed no approval. */
@@ -1160,7 +1125,7 @@ export class PluginApprovals {
    */
   outcomesSince(sessionId: string, since: number, callId: string): PluginApprovalChange[] {
     return this.#everywhere(sessionId).flatMap((card, index, cards) => {
-      const state = MOST_TELLING.find((outcome) => outcome === card.state);
+      const state = CAME_TO.find((outcome) => outcome === card.state);
       if (!state || card.since < since || card.toldOnCall?.includes(callId)) return [];
       const { threadGeneration, approvalId, taskId, plugin, tool, sendsMessage } = card;
       const { to, addresses, isAsked } = card;
@@ -1174,14 +1139,14 @@ export class PluginApprovals {
         ...(addresses && { addresses }),
         ...(isAsked && { isAsked }),
       };
-      return [{ ...about, state, ...earlierOf(card, cards.slice(0, index)) }];
+      return [{ ...about, state, ...mayRepeat(card, cards.slice(0, index)) }];
     });
   }
 
   /** The call has been told what became of the card. */
   toldOnCall({ sessionId, approvalId }: Pick<OwnerCard, "sessionId" | "approvalId">, id: string) {
     const card = this.#cards.get(sessionId)?.find((other) => other.approvalId === approvalId);
-    if (!card || !MOST_TELLING.some((outcome) => outcome === card.state)) return;
+    if (!card || !CAME_TO.some((outcome) => outcome === card.state)) return;
     if (card.toldOnCall?.includes(id)) return;
     card.toldOnCall = [...(card.toldOnCall ?? []), id];
     this.#save(card);
@@ -1757,11 +1722,7 @@ export class PluginApprovals {
         ...(purchase && { isPurchase: true as const }),
         ...(to && { to }),
         ...(message && {
-          addresses: [
-            ...addresses,
-            ...sureKeys(asksFor, subject, message),
-            ...(message.attachments.length ? [HAS_FILES] : []),
-          ],
+          addresses: [...addresses, ...sureKeys(asksFor, subject, message)],
         }),
       };
       // What it did before, or after they had their answer, the card says.
@@ -1990,22 +1951,15 @@ export class PluginApprovals {
         if (mayBeDone(shown, tries)) return repeat;
         return otherInDoubt ? earlierWarning : first;
       };
-      const standing = (state: PluginApprovalChange["state"]): PluginApprovalChange => {
-        const others = this.#before(shown);
-        const earlier = earlierOf(shown, others);
-        const repeats =
-          state === "waiting" && !MAY_BE_DONE.has(earlier.earlier) && mayRepeat(shown, others);
-        return {
-          ...about,
-          ...(state === "waiting" && {
-            expiresAt: first.card.expiresAt,
-            ...(message && { message: messageOnCard(message, author) }),
-            ...(repeats && { mayRepeat: repeats }),
-          }),
-          state,
-          ...earlier,
-        };
-      };
+      const standing = (state: PluginApprovalChange["state"]): PluginApprovalChange => ({
+        ...about,
+        ...(state === "waiting" && {
+          expiresAt: first.card.expiresAt,
+          ...(message && { message: messageOnCard(message, author) }),
+        }),
+        state,
+        ...mayRepeat(shown, this.#before(shown)),
+      });
       const report = (state: PluginApprovalChange["state"]) => this.#report(standing(state));
       // It asks because they had said nothing. Once they do, on a call, the request has to read that
       // instead of waiting here. A worker reads nothing of it, so its card stays.

@@ -328,58 +328,35 @@ export function messageLines(
   return lines;
 }
 
-const MAYBE_DONE: ReadonlySet<string | undefined> = new Set([
-  "done",
-  "done_and_unknown",
-  "unreadable",
-  "unknown",
-]);
-
-/** Whether an earlier card may have done what this one can still do, or may have done as well. */
+/** Whether this card can still do what may have been done before it, or may have done it as well. */
 export const canBeRepeat = ({
   state,
-  earlier,
   mayRepeat,
-}: Pick<PluginApprovalChange, "state" | "earlier" | "mayRepeat">) =>
-  !!mayRepeat ||
-  (MAYBE_DONE.has(earlier) &&
-    (state === "waiting" || state === "approved" || MAYBE_DONE.has(state)));
-
-const unsure = "nobody knows whether that went through";
-const CAME_OF = {
-  not_run: "that came to nothing before it reached the plugin",
-  refused: "the plugin answered with an error",
-  unreadable: unsure,
-  unknown: unsure,
-  done: "the plugin answered that without an error",
-  done_and_unknown: "the plugin answered that without an error, and another's outcome is unknown",
-} as const;
+}: Pick<PluginApprovalChange, "state" | "mayRepeat">) =>
+  !!mayRepeat && ["waiting", "approved", "done", "unreadable", "unknown"].includes(state);
 
 /**
- * How much a note says of the cards before its own, the first that leaves the names whole. That it
- * can be a repeat is always said, because nothing else may tell her.
+ * A note of a card with what is known of the ones before it. How the last one went makes way for the
+ * names. That something may have been done already never does, because nothing else may tell her.
  */
-const HISTORY = ["line", "short"] as const;
-export type History = (typeof HISTORY)[number];
+export const waysToWrite = (write: (saysLast: boolean) => Written): [Written, Written] => [
+  write(true),
+  write(false),
+];
 
-export const waysToWrite = (write: (history: History) => Written) =>
-  HISTORY.map(write) as [Written, ...Written[]];
-
-/**
- * What a note says of the cards before its own: the one thing that matters most, or nothing. All but
- * the warning makes way for everything else in the note.
- */
-function lineBefore(change: PluginApprovalChange, history: History) {
-  const { earlier, mayRepeat, last, isPurchase, state } = change;
-  const first = state === "waiting" ? ", worth hearing first" : "";
-  const short = canBeRepeat(change) ? ` It can be a repeat${first}.` : "";
-  if (history === "short" || mayRepeat === "alike") return short;
-  if (mayRepeat)
-    return ` ${isPurchase ? "Earlier in this request they approved another purchase" : "Earlier in this request another message with a recipient in common may have gone out"}, so this one can be a repeat${first}.`;
-  // It can have gone out without a card, as exactly what they had asked for.
-  if (earlier)
-    return ` They already gave the go-ahead for the same, and ${CAME_OF[earlier]}${canBeRepeat(change) ? `, so this one can be a repeat${first}` : ""}.`;
-  if (!last) return "";
+/** What a note says of the cards before its own: the one thing that matters most, or nothing. */
+function lineBefore(change: PluginApprovalChange, saysLast: boolean) {
+  const { sendsMessage, mayRepeat, last, state } = change;
+  if (mayRepeat) {
+    const known = sendsMessage
+      ? "Earlier in this request another message with a recipient in common may have gone out"
+      : "Earlier in this request they approved another purchase";
+    const alike = `Earlier ${sendsMessage ? "another message much like it may have gone out" : "something much like it may have been done"}`;
+    // Without a word of why, and without being asked to, she hardly ever passes it on.
+    const repeat = `, so ${state === "waiting" ? "let them know that " : ""}this one can be a repeat`;
+    return ` ${mayRepeat === "alike" ? alike : known}${canBeRepeat(change) ? repeat : ""}.`;
+  }
+  if (!last || !saysLast) return "";
   return ` It is another card than the one before, which ${last === "declined" ? "they declined" : "went away unanswered"}, and it can say something else.`;
 }
 
@@ -548,7 +525,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "The rest was left to you alone, because it rests on a calendar that only you hold on this call. There is nothing to check first: what you were told of that calendar, and as of when, is all that this call can see of it. Answer from it now, in your own voice. If it is no longer shared, or leaves something open, say openly what you cannot see.",
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) => {
-    const write = (history: History) => (plugin: string, name: string) => {
+    const write = (saysLast: boolean) => (plugin: string, name: string) => {
       const { sendsMessage, state, keptTo, isAsked, hasEnded, openUntil } = change;
       const isIn = hasEnded
         ? "comes by itself, on this call or in the chat: the request itself was answered before"
@@ -560,7 +537,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       // A spoken "I tapped it" must not outweigh what she would have been told.
       const saysTapped = `even if they say that they tapped ${sendsMessage ? "Send" : "it"}`;
       const none = `An approval would have reached you as a note like this one, and none has, ${saysTapped}.`;
-      const before = lineBefore(change, history);
+      const before = lineBefore(change, saysLast);
       const say = toSay
         ? `${toSay === "new card" ? " A new card is up, unanswered." : " No card waits for them now."} Unless you told them, it helps them now, with what could be done and its risk, in your own words.`
         : "";
@@ -568,7 +545,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       const rest = (more: string) => say || `${unseen} ${more}`;
       // She may remember only this note, so it says for itself what can and cannot repeat it. The
       // one that she is to say has it as well, since she then speaks of what could be done.
-      const repeats = ` Only a new card could ${sendsMessage ? "send" : "do"} it ${canBeRepeat(change) ? "again" : "twice"}, not a tap on this card.`;
+      const repeats = ` Only a new card could ${sendsMessage ? "send" : "do"} it again, not a tap on this card.`;
       // What came of it goes first, so that a shortened restatement still says it.
       if (isAsked) {
         const why = "It went without a card, because the owner had asked for exactly it.";
@@ -587,7 +564,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       }
       switch (state) {
         case "waiting":
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${openUntil ? ` Left alone, it stays open until ${openUntil} and then closes by itself, with nothing ${did} through it.` : ""}${before} You hear of an answer at once${change.earlier || change.mayRepeat ? ", so a tap they speak of was not on this one" : `. Until then nothing is known to be ${did}, ${saysTapped}`}.`;
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${openUntil ? ` Left alone, it stays open until ${openUntil} and then closes by itself, with nothing ${did} through it.` : ""}${before} You hear of an answer at once${change.mayRepeat ? ", so a tap they speak of was not on this one" : `. Until then nothing is known to be ${did}, ${saysTapped}`}.`;
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":
@@ -610,9 +587,9 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     return withQuotedNames([change.plugin, namedOn(change)], ...waysToWrite(write));
   },
   cardStillWaits: (change) => {
-    const write = (history: History) => (plugin: string, name: string) => {
+    const write = (saysLast: boolean) => (plugin: string, name: string) => {
       const { subject, nothing, did } = onCard(change, plugin, name);
-      const before = lineBefore(change, history);
+      const before = lineBefore(change, saysLast);
       return `Not ${did} yet: ${subject}. It waits for their tap on an approval card that is open. ${nothing}.${before}`;
     };
     return withQuotedNames([change.plugin, namedOn(change)], ...waysToWrite(write));

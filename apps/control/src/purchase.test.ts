@@ -425,7 +425,7 @@ describe("a helper with full access at the last page of a shop", () => {
       "Nothing was ordered through this card. Only its buttons approve it, not a spoken yes.",
     );
     expect(waiting[1]).toContain(
-      "Earlier in this request they approved another purchase, so this one can be a repeat, worth hearing first.",
+      "Earlier in this request they approved another purchase, so let them know that this one can be a repeat.",
     );
     expect(waiting[1]).not.toMatch(/under ?way|answered|went away/u);
   });

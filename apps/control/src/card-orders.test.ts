@@ -2,7 +2,8 @@
  * What the voice knows after several cards for the same message. Each card has a note of its own on
  * the call, so each has to be true next to the others, in whatever order they came and ended.
  */
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import type { OutgoingMessage } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { command } from "./brain-driver-fixture.ts";
 import { Ledger } from "./ledger.ts";
@@ -12,42 +13,40 @@ import { controlPrompts } from "./prompts/index.ts";
 
 type Name = "A" | "B" | "C";
 type Step = [card: Name, "up" | "approve" | "deny" | "close" | AllowedCallOutcome];
-/** The state of a card, what it says of the ones before, and whether it can be a repeat of them. */
-type Note = [PluginApprovalChange["state"], keyof typeof EARLIER.en | "nothing earlier", "repeat"?];
+/** The state of a card, and whether something may have been done before it, which it can then repeat. */
+type Note = [PluginApprovalChange["state"], "nothing before" | "done before" | "repeat"];
 
-const EARLIER = {
-  en: {
-    "one went out": "the go-ahead for the same, and the plugin answered that without an error",
-    "one went out, one is unknown":
-      "the go-ahead for the same, and the plugin answered that without an error, and another's outcome is unknown",
-    "one is unknown": "the go-ahead for the same, and nobody knows whether that went through",
-    "one failed": "the go-ahead for the same, and the plugin answered with an error",
-    "one never ran":
-      "the go-ahead for the same, and that came to nothing before it reached the plugin",
-  },
-  "es-ES": {
-    "one went out": "el visto bueno a lo mismo, y el plugin respondió sin error",
-    "one went out, one is unknown":
-      "el visto bueno a lo mismo, y el plugin respondió sin error, y de otra vez no se sabe",
-    "one is unknown": "el visto bueno a lo mismo, y no se sabe si llegó a hacerse",
-    "one failed": "el visto bueno a lo mismo, y el plugin respondió con un error",
-    "one never ran": "el visto bueno a lo mismo, y se quedó en nada antes de llegar al plugin",
-  },
-};
 const WORDS = {
   en: {
-    any: "the go-ahead",
-    another: "another's outcome is unknown",
-    repeat: "so this one can be a repeat",
+    before: "Earlier another message much like it may have gone out",
+    repeat: "this one can be a repeat",
     nothing: "Nothing was sent through this card",
+    once: /twice|go-ahead/u,
   },
   "es-ES": {
-    any: "el visto bueno",
-    another: "de otra vez no se sabe",
-    repeat: "así que esta puede ser una repetición",
+    before: "Antes puede haber salido otro mensaje muy parecido",
+    repeat: "así que esta tarjeta puede ser una repetición",
     nothing: "Con esta tarjeta no se ha enviado nada",
+    once: /dos veces|visto bueno/u,
   },
 };
+const LOCALES = ["en", "es-ES"] as const;
+
+/** Each note is true next to the others, whatever state its card is in. */
+function saysOfBefore(change: PluginApprovalChange, of: Note[1]) {
+  for (const locale of LOCALES) {
+    const { approvalCardBrief, cardStillWaits } = controlPrompts(locale);
+    const words = WORDS[locale];
+    const notes = [approvalCardBrief(change)];
+    if (change.state === "waiting") notes.push(cardStillWaits(change));
+    for (const note of notes) {
+      expect(note.includes(words.before)).toBe(of !== "nothing before");
+      expect(note.includes(words.repeat)).toBe(of === "repeat");
+      // It is known neither that it was done only once, nor that they agreed to this very message.
+      expect(note).not.toMatch(words.once);
+    }
+  }
+}
 
 const went = (card: Name, cameTo: AllowedCallOutcome): Step[] => [
   [card, "approve"],
@@ -59,51 +58,51 @@ const ORDERS: [string, Step[], Partial<Record<Name, Note>>][] = [
     "sent, never reached the plugin, sent",
     [...went("A", "done"), ...went("B", "not_run"), ...went("C", "done")],
     {
-      A: ["done", "nothing earlier"],
-      B: ["not_run", "one went out"],
-      C: ["done", "one went out", "repeat"],
+      A: ["done", "nothing before"],
+      B: ["not_run", "done before"],
+      C: ["done", "repeat"],
     },
   ],
   [
     "unknown, never reached the plugin, sent",
     [...went("A", "unknown"), ...went("B", "not_run"), ...went("C", "done")],
-    { B: ["not_run", "one is unknown"], C: ["done", "one is unknown", "repeat"] },
+    { B: ["not_run", "done before"], C: ["done", "repeat"] },
   ],
   [
     "sent, answered with an error, sent",
     [...went("A", "done"), ...went("B", "refused"), ...went("C", "done")],
-    { B: ["refused", "one went out"], C: ["done", "one went out", "repeat"] },
+    { B: ["refused", "done before"], C: ["done", "repeat"] },
   ],
   [
     "sent, unknown, sent",
     [...went("A", "done"), ...went("B", "unknown"), ...went("C", "done")],
     {
-      B: ["unknown", "one went out", "repeat"],
-      C: ["done", "one went out, one is unknown", "repeat"],
+      B: ["unknown", "repeat"],
+      C: ["done", "repeat"],
     },
   ],
   [
     "unknown, sent, unreadable",
     [...went("A", "unknown"), ...went("B", "done"), ...went("C", "unreadable")],
     {
-      B: ["done", "one is unknown", "repeat"],
-      C: ["unreadable", "one went out, one is unknown", "repeat"],
+      B: ["done", "repeat"],
+      C: ["unreadable", "repeat"],
     },
   ],
   [
     "never reached the plugin, answered with an error, sent",
     [...went("A", "not_run"), ...went("B", "refused"), ...went("C", "done")],
-    { B: ["refused", "one never ran"], C: ["done", "one failed"] },
+    { B: ["refused", "nothing before"], C: ["done", "nothing before"] },
   ],
   [
     "sent, declined",
     [...went("A", "done"), ["B", "deny"]],
-    { A: ["done", "nothing earlier"], B: ["declined", "one went out"] },
+    { A: ["done", "nothing before"], B: ["declined", "done before"] },
   ],
   [
     "two under way, and the second ends first",
     [["A", "approve"], ...went("B", "done"), ["A", "done"]],
-    { A: ["done", "nothing earlier"], B: ["done", "nothing earlier"] },
+    { A: ["done", "nothing before"], B: ["done", "repeat"] },
   ],
   [
     "two under way, and the first ends first",
@@ -113,7 +112,7 @@ const ORDERS: [string, Step[], Partial<Record<Name, Note>>][] = [
       ["A", "done"],
       ["B", "done"],
     ],
-    { A: ["done", "nothing earlier"], B: ["done", "one went out", "repeat"] },
+    { A: ["done", "nothing before"], B: ["done", "repeat"] },
   ],
   [
     "the first ends while the second waits",
@@ -122,17 +121,17 @@ const ORDERS: [string, Step[], Partial<Record<Name, Note>>][] = [
       ["B", "up"],
       ["A", "done"],
     ],
-    { A: ["done", "nothing earlier"], B: ["waiting", "one went out", "repeat"] },
+    { A: ["done", "nothing before"], B: ["waiting", "repeat"] },
   ],
   [
     "the first ends while the second waits, which is then sent",
     [["A", "approve"], ["B", "up"], ["A", "done"], ...went("B", "done")],
-    { B: ["done", "one went out", "repeat"] },
+    { B: ["done", "repeat"] },
   ],
   [
     "sent, never reached the plugin, closed without an answer",
     [...went("A", "done"), ...went("B", "not_run"), ["C", "close"]],
-    { C: ["withdrawn", "one went out"] },
+    { C: ["withdrawn", "done before"] },
   ],
 ];
 
@@ -141,7 +140,17 @@ afterEach(() => {
   for (const close of cleanUp.splice(0).toReversed()) close();
 });
 
-test.each(ORDERS)("%s", async (_order, steps, expected) => {
+const MESSAGE = {
+  kind: "chat",
+  service: "Messenger",
+  recipient: { kind: "person", name: "Nora", number: "+1 202 555 0123" },
+  text: "Thursday works.",
+  attachments: [],
+  hiddenCharacters: false,
+} satisfies OutgoingMessage;
+
+/** Puts up cards for messages to Nora, and answers them. */
+function messenger() {
   const ledger = new Ledger(":memory:");
   cleanUp.push(() => ledger.close());
   const sessionId = "mac";
@@ -167,7 +176,7 @@ test.each(ORDERS)("%s", async (_order, steps, expected) => {
   const latest = (approvalId: string) =>
     changes.findLast((change) => change.approvalId === approvalId)!;
 
-  const putUp = async () => {
+  const putUp = async (message: OutgoingMessage = MESSAGE) => {
     const outcome = Promise.withResolvers<AllowedCallOutcome>();
     const request = new AbortController();
     const decided = authorize({
@@ -177,28 +186,19 @@ test.each(ORDERS)("%s", async (_order, steps, expected) => {
       arguments: { id: "draft-1" },
       permissionTier: "ask",
       decision: "require_approval",
-      message: {
-        kind: "chat",
-        service: "Messenger",
-        recipient: { kind: "person", name: "Nora", number: "+1 202 555 0123" },
-        text: "Thursday works.",
-        attachments: [],
-        hiddenCharacters: false,
-      },
+      message,
       outcome: outcome.promise,
       signal: request.signal,
     });
     const { approvalId } = await until(() => approvals.currentCard(scope));
     return { approvalId, outcome, request, decided };
   };
-  const cards = new Map<Name, Awaited<ReturnType<typeof putUp>>>();
-  for (const [name, step] of steps) {
-    const card = cards.get(name) ?? (await putUp());
-    cards.set(name, card);
+  type Card = Awaited<ReturnType<typeof putUp>>;
+  const take = async (card: Card, step: Step[1]) => {
     const { approvalId } = card;
-    if (step === "up") continue;
+    if (step === "up") return;
     if (step === "approve" || step === "deny") {
-      const answer = command(sessionId, connectionEpoch, `${step}-${name}`);
+      const answer = command(sessionId, connectionEpoch, `${step}-${approvalId}`);
       const payload = { approvalId, decision: step };
       approvals.respond(
         { ...answer, type: "ApprovalRespond", taskId: scope.taskId, payload },
@@ -213,21 +213,104 @@ test.each(ORDERS)("%s", async (_order, steps, expected) => {
       card.outcome.resolve(step);
       await until(() => latest(approvalId).state === step);
     }
+    return latest(approvalId);
+  };
+  /** What a later call is told of them by a daemon that started anew. */
+  const afterRestart = () => {
+    const restarted = new PluginApprovals(ledger, () => {});
+    cleanUp.push(() => restarted.close());
+    return restarted.outcomesSince(sessionId, 0, "later");
+  };
+  return { putUp, take, latest, afterRestart };
+}
+
+test.each(ORDERS)("%s", async (_order, steps, expected) => {
+  const { putUp, take, latest } = messenger();
+  const cards = new Map<Name, Awaited<ReturnType<typeof putUp>>>();
+  for (const [name, step] of steps) {
+    const card = cards.get(name) ?? (await putUp());
+    cards.set(name, card);
+    await take(card, step);
   }
 
-  for (const [name, [state, earlier, repeat]] of Object.entries(expected)) {
+  for (const [name, [state, before]] of Object.entries(expected)) {
     const change = latest(cards.get(name as Name)!.approvalId);
     expect(change.state).toBe(state);
-    for (const locale of ["en", "es-ES"] as const) {
-      const note = controlPrompts(locale).approvalCardBrief(change);
-      const words = WORDS[locale];
-      if (earlier === "nothing earlier") expect(note).not.toContain(words.any);
-      else expect(note).toContain(EARLIER[locale][earlier]);
-      expect(note.includes(words.another)).toBe(earlier === "one went out, one is unknown");
-      expect(note.includes(words.repeat)).toBe(repeat !== undefined);
-      // That nothing went out is only ever said of this one card.
-      const isUnsent = ["waiting", "not_run", "declined", "withdrawn"].includes(state);
-      expect(note.includes(words.nothing)).toBe(isUnsent);
-    }
+    saysOfBefore(change, before);
+    // That nothing went out is only ever said of this one card.
+    const isUnsent = ["waiting", "not_run", "declined", "withdrawn"].includes(state);
+    for (const locale of LOCALES)
+      expect(controlPrompts(locale).approvalCardBrief(change).includes(WORDS[locale].nothing)).toBe(
+        isUnsent,
+      );
   }
+});
+
+const RECORDING = { name: "note.ogg", size: 12_000 };
+const AGAIN: [string, OutgoingMessage, OutgoingMessage][] = [
+  ["the same message", MESSAGE, MESSAGE],
+  // Of its files only the name and the size are compared.
+  [
+    "the same message with a recording",
+    { ...MESSAGE, attachments: [RECORDING] },
+    { ...MESSAGE, attachments: [RECORDING] },
+  ],
+  [
+    "the same message with other files",
+    { ...MESSAGE, attachments: [RECORDING] },
+    { ...MESSAGE, attachments: [{ ...RECORDING, size: 13_000 }] },
+  ],
+];
+const CHANGED = { ...MESSAGE, text: "Friday works." };
+const COMES_TO: [PluginApprovalChange["state"], Step[1][]][] = [
+  ["declined", ["deny"]],
+  ["withdrawn", ["close"]],
+  ["not_run", ["approve", "not_run"]],
+  ["refused", ["approve", "refused"]],
+  ["unknown", ["approve", "unknown"]],
+  ["unreadable", ["approve", "unreadable"]],
+  ["done", ["approve", "done"]],
+];
+
+describe.each([
+  ["was sent", "done"],
+  ["may have been sent", "unknown"],
+] as const)("after a message that %s", (_what, first) => {
+  test.each(AGAIN)("%s is told as a possible repeat to the end", async (_which, one, other) => {
+    for (const [state, steps] of COMES_TO) {
+      const { putUp, take, latest, afterRestart } = messenger();
+      const before = await putUp(one);
+      await take(before, "approve");
+      await take(before, first);
+      const card = await putUp(other);
+      saysOfBefore(latest(card.approvalId), "repeat");
+      for (const step of steps) {
+        const change = (await take(card, step))!;
+        const canRepeat = ["approved", "unknown", "unreadable", "done"].includes(change.state);
+        saysOfBefore(change, canRepeat ? "repeat" : "done before");
+      }
+      expect(latest(card.approvalId).state).toBe(state);
+      // Word for word the same as the call heard at the time.
+      const later = afterRestart().find(({ approvalId }) => approvalId === card.approvalId);
+      const { approvalCardBrief } = controlPrompts("en");
+      if (later) expect(approvalCardBrief(later)).toBe(approvalCardBrief(latest(card.approvalId)));
+      expect(!!later).toBe(!["declined", "withdrawn"].includes(state));
+    }
+  });
+
+  test("another one to the same person is told as such to the end", async () => {
+    const { putUp, take, latest, afterRestart } = messenger();
+    const before = await putUp();
+    await take(before, "approve");
+    await take(before, first);
+    const card = await putUp(CHANGED);
+    const brief = () => controlPrompts("en").approvalCardBrief(latest(card.approvalId));
+    const RECIPIENT = "another message with a recipient in common may have gone out";
+    expect(brief()).toContain(`${RECIPIENT}, so let them know that this one can be a repeat.`);
+    await take(card, "approve");
+    await take(card, "unknown");
+    expect(brief()).toContain(`${RECIPIENT}, so this one can be a repeat.`);
+    expect(brief()).toContain("Only a new card could send it again, not a tap on this card.");
+    expect(controlPrompts("en").approvalCardBrief(afterRestart().at(-1)!)).toBe(brief());
+  });
 });

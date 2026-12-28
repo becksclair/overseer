@@ -378,14 +378,14 @@ describe("a message that waits for the owner's approval during a call", () => {
     await until(() => reports().length === 1);
     answer();
     await until(() => reports().length === 2);
-    expect(reports()[1]!.brief).toContain("gave the go-ahead for the same");
+    expect(reports()[1]!.brief).toContain("another message much like it may have gone out");
     expect(texts()).toHaveLength(2);
   });
 
   describe("in place of another one that went away", () => {
     const SAID = "It is another card than the one before, which went away unanswered, and";
     const SENT =
-      "Earlier in this request another message with a recipient in common may have gone out, so this one can be a repeat, worth hearing first.";
+      "Earlier in this request another message with a recipient in common may have gone out, so let them know that this one can be a repeat.";
     const other = write("Bring the ladder.");
 
     test.each([
@@ -486,10 +486,10 @@ describe("a message that waits for the owner's approval during a call", () => {
     expect(work.notes).toEqual([`send_message ${WRITTEN}`]);
     const { brief } = ofCard().find((note) => note.brief.startsWith("Waiting"))!;
     expect(brief).toContain(
-      "They already gave the go-ahead for the same, and the plugin answered that without an error, so this one can be a repeat",
+      "Earlier another message much like it may have gone out, so let them know that this one can be a repeat.",
     );
     expect(brief).toEndWith("a tap they speak of was not on this one.");
-    expect(brief).not.toMatch(/earlier card|approved/u);
+    expect(brief).not.toMatch(/earlier card|approved|go-ahead/u);
     desk.approve(card, "deny");
     await until(() => work.state("send") === "completed");
   });

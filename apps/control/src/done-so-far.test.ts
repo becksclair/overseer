@@ -591,7 +591,7 @@ describe("a card that waits for what was asked for on the call", () => {
     expect(one!.isPending!()).toBe(false);
     expect(other!.isPending!()).toBe(true);
     expect(other).toMatchObject({
-      about: `${TO_NORA} Earlier in this request another message with a recipient in common may have gone out, so this one can be a repeat, worth hearing first.`,
+      about: `${TO_NORA} Earlier in this request another message with a recipient in common may have gone out, so let them know that this one can be a repeat.`,
       sources: recordedSources(work.ledger.database, "mac", taskOf(at)),
       request: "Remind me of the tulips at five, and tell Nora that they are fine",
       states: [],
