@@ -93,6 +93,59 @@ test("only the owner grants authority, bound to their latest instructions and th
   expect(grants.permission(current)).toBeUndefined();
 });
 
+test("the latest change shows the owner's words and just the terms they changed", () => {
+  const { store, ledger, id, author, allow } = setup();
+  const first = allow();
+  expect(store.agreementChange(first)).toBeUndefined();
+  const owner = "I can do up to €75 for dinner. Everything else stays the same.";
+  const turn = { sessionId: "owner", id: exchange(ledger, "owner", owner, "Got it.") };
+  const spend = { max: 75, currency: "EUR" };
+  const revised = ok(
+    store.allowGrant(
+      id,
+      {
+        expectedRevision: first.revision,
+        grant: { ...grant, spend },
+      },
+      { ...author, turn, read: [author.turn] },
+    ),
+  );
+  expect(store.agreementChange(revised)).toEqual({
+    at: revised.updatedAt,
+    owner,
+    changes: { spend: { before: grant.spend, now: spend } },
+  });
+
+  const friday = "Move dinner to Friday. No price limit.";
+  const what = "Arrange dinner with Ana near her on Friday";
+  const renewed = ok(
+    store.allowGrant(
+      id,
+      {
+        expectedRevision: revised.revision,
+        grant: { ...grant, what, spend: undefined },
+      },
+      {
+        ...author,
+        turn: { sessionId: "owner", id: exchange(ledger, "owner", friday, "Understood.") },
+      },
+    ),
+  );
+  expect(store.agreementChange(renewed)).toEqual({
+    at: renewed.updatedAt,
+    owner: friday,
+    changes: { what: { before: grant.what, now: what }, spend: { before: spend, now: null } },
+  });
+  // The merged goal's older history cannot supersede the latest change.
+  const combined = {
+    ...revised,
+    limits: [...revised.limits, ...renewed.limits.filter((l) => l.previousGrant)],
+  };
+  expect(store.agreementChange(combined)).toEqual(store.agreementChange(revised));
+  excludeTask(ledger, "owner", turn.id);
+  expect(store.agreementChange(revised)?.owner).toBeNull();
+});
+
 test("pause withdraws immediately and resuming cannot replay the old turn", async () => {
   const { store, id, allow, author } = setup();
   const current = allow();

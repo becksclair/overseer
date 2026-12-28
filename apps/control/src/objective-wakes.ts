@@ -66,6 +66,7 @@ export type PreparedObjectiveRun = {
   objective: Objective;
   origin: ObjectiveOrigin | null;
   lastReply?: string;
+  agreementChange?: ReturnType<ObjectiveStore["agreementChange"]>;
   claimedAt: string;
   refusal: (proposal: ObjectiveDecision, drawnOn: RunSources) => string | undefined;
   /** A purchase message must reach the owner's conversation or inbox before the tool acknowledges it. */
@@ -929,6 +930,7 @@ export class ObjectiveWakes {
       objective,
       origin,
       lastReply: run.reply?.text,
+      agreementChange: this.#store.agreementChange(objective),
       claimedAt: run.claim.claimedAt,
       refusal: (proposal, drawnOn) => {
         const result = this.#store.decide(id, proposal, by(drawnOn), "check");

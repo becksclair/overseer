@@ -6,6 +6,7 @@ import {
   objectiveCorrectSchema,
   objectiveCreateSchema,
   objectiveEndSchema,
+  objectiveGrantSchema,
   objectiveMergeSchema,
   objectiveSchema,
   objectiveUpdateSchema,
@@ -44,6 +45,7 @@ import {
   CONTEXT_POINTER_MAX_SUMMARY_CHARS,
   CONTEXT_POINTER_MAX_TITLE_CHARS,
   ContextPointerStore,
+  withoutCredentials,
   type ContextPointerState,
 } from "./context-pointers.ts";
 import { inOneTransaction, type Withdrawal, withdrawPointer } from "./leg-reads.ts";
@@ -416,6 +418,28 @@ export class ObjectiveStore {
   /** The words that started it, as the conversation still has them. */
   origin({ origin }: Pick<Objective, "origin">): ObjectiveOrigin | null {
     return (origin && ownerWords(this.#database, origin)) ?? null;
+  }
+
+  /** A plan and the messages already sent can still describe the earlier agreement. */
+  agreementChange({ limits }: Objective) {
+    const index = limits.findIndex((limit) => limit.grant);
+    const current = limits[index];
+    if (!current?.grant) return;
+    // A merge can append another goal's archived grants after the active one.
+    const previous = limits.slice(0, index).findLast((limit) => limit.previousGrant)?.previousGrant;
+    if (!previous) return;
+
+    const changes: Partial<Record<keyof ObjectiveGrant, { before: unknown; now: unknown }>> = {};
+    for (const key of objectiveGrantSchema.keyof().options) {
+      const before = previous[key];
+      const now = current.grant[key];
+      if (!Bun.deepEquals(before, now)) changes[key] = { before: before ?? null, now: now ?? null };
+    }
+    if (!Object.keys(changes).length) return;
+
+    // The confirming turn comes first in the stamp. Only quote it while it's readable.
+    const words = this.origin({ origin: current.from[0] ?? null });
+    return { at: current.at, owner: words && withoutCredentials(words.text), changes };
   }
 
   /** What Kate most recently told the owner about this work, if a later turn may still read it. */

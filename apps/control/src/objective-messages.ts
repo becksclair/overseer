@@ -33,7 +33,7 @@ const sendInput = target.extend({
   price: objectiveOrder
     .pick({ total: true, currency: true })
     .optional()
-    .describe("Known all-in cost, even if a table itself is free to reserve."),
+    .describe("Known total price, including the amount due at the venue."),
   booking: z
     .union([z.literal("free"), objectiveOrder])
     .optional()
@@ -293,7 +293,7 @@ export class ObjectiveMessages {
             inputSchema: sendInput,
             validateRawArguments: true,
             description:
-              "Write or reply within this grant after reading the chat. Include the known total in price and a commitment in booking. The owner’s budget covers the whole arrangement, including costs payable later. Escribe o responde dentro del encargo tras leer el chat. Indica el coste total en price y en booking si el mensaje compromete una reserva.",
+              "Write or reply within this grant after reading the chat. Include the known total in price and a commitment in booking. Escribe o responde dentro del encargo tras leer el chat. Indica el coste total en price y en booking si el mensaje compromete una reserva.",
           },
         ],
         invoke: async (name, args, call) => {
