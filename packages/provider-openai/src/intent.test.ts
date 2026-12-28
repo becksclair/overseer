@@ -1330,6 +1330,27 @@ const judgeChangesKept = (
   return { verdict, bodies };
 };
 
+test("ending a saved watch is work even beside a stop, but withdrawing only an edit is a stop", async () => {
+  const kept = ["Ongoing objective: automatic car under €200, every morning."];
+  const activeTask = "Raise the car limit to €210.";
+  const heard = (text: string, choice: string, editing = true) =>
+    judgeChangesKept(
+      editing ? "cancel" : "none",
+      { choice, confidence: 0.9 },
+      {
+        kept,
+        ...(editing && { activeTask }),
+        dialogue: [{ role: "user", text }],
+        onLasting: () => {
+          throw new Error("Not a new standing rule");
+        },
+      },
+    ).verdict;
+  expect(await heard("My sister can lend me hers. Drop the search.", "work")).toBe("steer");
+  expect(await heard("Call it off altogether.", "work", false)).toBe("delegate");
+  expect(await heard("Never mind that change.", "no")).toBe("cancel");
+});
+
 test("what changes something that is saved for the owner is work, however it was taken", async () => {
   const kept = ["Order the Heron on Fridays."];
   const yes = { choice: "yes", confidence: 0.5 };

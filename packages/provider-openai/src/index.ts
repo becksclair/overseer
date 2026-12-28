@@ -6074,6 +6074,26 @@ export class OpenAiLiveGateway {
         0,
         ...(answers.length ? answers : [finished]),
       );
+      // A result and the way she put it can list the same choices in different orders.
+      // Carry the actual spoken order into the next reply, just as the worker's transcript does.
+      if (
+        role === "assistant" &&
+        this.mayJudgeHeard(call) &&
+        isKept(finished) &&
+        this.openAnswers(call, turn.endMs, "turn").some(
+          (answer) => answer.request && !answer.isAsked,
+        )
+      ) {
+        const { spokenReply } = openAiPrompts(call.locale).functionOutput;
+        for (const part of splitText(text, APPEND_TOKENS - byteLength(spokenReply(""))))
+          this.append(
+            call,
+            "thinking",
+            undefined,
+            spokenReply(part),
+            finished.sources ?? "unknown",
+          );
+      }
       call.unheard.followed(turn.endMs, answers.length || 1, judgedTurns(call).length);
       // The worker on a phone call may need a code or a promise from any point of it.
       if (call.sessionChannel !== "phone_call" && call.dialogue.length > MAX_DIALOGUE_TURNS)
@@ -12216,6 +12236,8 @@ export class OpenAiLiveGateway {
     sources?: Sources;
     /** What the owner asked for, one request a line. */
     request?: string | undefined;
+    /** Fresh owner state after an interrupted request, including changes already committed. */
+    stillSaved?: readonly string[];
     /** What of the words in `output` was left for her to deal with, each as whole paragraphs. */
     notesToHer?: readonly NoteToHer[];
     /**
@@ -12433,6 +12455,21 @@ export class OpenAiLiveGateway {
       // Only work that its owner did not cancel gives a reason.
       if (failed) deliverFailure(failed);
       else {
+        if (this.isOwnersCall(call)) {
+          const open = this.openWorkNote(call, APPEND_TOKENS);
+          if (open) send("thinking", undefined, open.text, open.sources);
+          if (request || input.stillSaved) {
+            const facts = JSON.stringify({
+              interruptedRequest: request,
+              stillSaved: input.stillSaved,
+            });
+            for (const part of splitText(
+              facts,
+              APPEND_TOKENS - byteLength(outputPrompts.afterStop("")),
+            ))
+              send("thinking", undefined, outputPrompts.afterStop(part), sources);
+          }
+        }
         deliver("conclude", outputPrompts.cancelled);
         call.unheard.gaveNewer();
       }

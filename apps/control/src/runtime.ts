@@ -24,6 +24,7 @@ import {
   type WhatsAppUpdate,
 } from "./whatsapp-awareness.ts";
 import type { MessageOnCard } from "./message-on-card.ts";
+import { savedOnCall } from "./kept-for-owner.ts";
 import { clockIn, localClock } from "./owner-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { describeWait, hiddenAfterRequest } from "./waited-message.ts";
@@ -1175,6 +1176,7 @@ export type OperatorRuntimeOptions = Omit<
         createResponse?: boolean;
         responseInstructions?: string;
         request?: string | undefined;
+        stillSaved?: readonly string[];
         notesToHer?: readonly NoteToHer[];
         isPending?: () => boolean;
         changedSince?: (() => string | undefined) | undefined;
@@ -5301,6 +5303,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   };
 
+  const savedForCall = (sessionId: string) =>
+    isOwnersSession(sessionId) && isOwnerThere(sessionId)
+      ? savedOnCall(ledger, sessionId, options.ownerClock?.timeZone, !!objectiveRunner)
+      : undefined;
+
   const handOverTerminal = async (event: EventEnvelope): Promise<void> => {
     if (!event.taskId) return;
     if (
@@ -5354,6 +5361,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       delegation.sessionId,
       writtenAt(ledger.database, event, told),
     );
+    // A write can win the race with a stop. Give the call the state that actually stands.
+    const saved =
+      event.type === "TaskCancelled" && !event.payload.reason
+        ? savedForCall(delegation.sessionId)
+        : undefined;
     const claimed = ledger.claimDelegationCallback(
       delegation.delegationId,
       delegation.sessionId,
@@ -5369,7 +5381,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
     // What she is given to say would otherwise count for more than what she knows.
     const noteBeforeResult = () => {
-      if (event.type === "TaskCancelled" && !event.payload.reason) return;
       // A failure without any trace of the work says itself that nothing was kept.
       if (!("isUntouched" in output)) noteWhatIsKept(recipient, claimed.taskId);
       if (
@@ -5421,9 +5432,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             : openAi.scenes?.context()
               ? " For a screen presentation only report the send or the failure. There is no TV visibility or playback evidence in this call. Never say the caller can see the result."
               : ""),
-        sources: recordedSources(ledger.database, claimed.sessionId, claimed.taskId),
+        sources: joinSources([
+          recordedSources(ledger.database, claimed.sessionId, claimed.taskId),
+          saved?.sources ?? [],
+        ]),
         request: requestOf(delegation.commandId),
-        restsOn: offered === undefined ? { tasks: [claimed.taskId] } : NOTHING,
+        ...(saved?.lines.length && { stillSaved: saved.lines }),
+        restsOn:
+          offered === undefined
+            ? { tasks: [claimed.taskId], ...(saved && { pieces: saved.pieces }) }
+            : NOTHING,
       });
       const { delegationId, sessionId, providerSessionId, providerCallId } = claimed;
       const callback = [delegationId, sessionId, providerSessionId, providerCallId] as const;
@@ -17358,6 +17376,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     activeWork,
     openWork: workFor,
+    savedForCall,
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = workKnownToCall(sessionId);
       if (!task) return undefined;

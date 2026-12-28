@@ -60,6 +60,7 @@ const firstBusyCue =
 function harness(
   options: {
     language?: "en" | "es-ES";
+    judgeHeard?: LiveGatewayOptions["judgeHeard"];
     onPhoneSceneCommand?: LiveGatewayOptions["onPhoneSceneCommand"];
     onSceneSpeechStarted?: LiveGatewayOptions["onSceneSpeechStarted"];
     recordCalls?: boolean;
@@ -168,6 +169,7 @@ function harness(
     onTurn: (turn) => turns.push(turn),
     ...(options.inspection && { onVisualQuestion: () => undefined }),
     ...(options.desktopMode && { desktopMode: () => options.desktopMode }),
+    judgeHeard: options.judgeHeard,
     onStandby: (change) => standby.push(change),
     onUsage: (sample) => usage.push(sample),
     onProviderClosed: providerClosed,
@@ -1195,6 +1197,62 @@ describe("OpenAiLiveGateway", () => {
       output,
     });
     expect(live.appends("commentary")).toMatchObject([{ delegation_id: "item_1" }]);
+  });
+
+  test("the cancelled request and current saved state go to the voice separately from the result", async () => {
+    const live = dialogueHarness({
+      intent: "delegate",
+      judgeHeard: async () => ({ verdicts: [], mayBegin: false }),
+    });
+    await live.start();
+    live.say("Tell me about the options.");
+    live.delegate("item_1");
+    await until(() => live.calls.length === 1);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      request: "Raise it to €210.",
+      stillSaved: ["Use metres. ".repeat(80), "Automatic under €200, next check at 09:00."],
+      sources: [],
+      output: { status: "cancelled" },
+    });
+    const data = live
+      .appends("thinking")
+      .map((frame) => frame.content)
+      .join("");
+    expect(data).toContain("Raise it to €210.");
+    expect(data).toContain("Automatic under €200, next check at 09:00.");
+    expect(live.appends("commentary").at(-1)?.content).toContain("Only the current request");
+  });
+
+  test("the voice gets back the choices in spoken order when it differs from the result", async () => {
+    const live = dialogueHarness({
+      intent: "delegate",
+      judgeHeard: async () => ({ verdicts: [], mayBegin: false }),
+    });
+    await live.start();
+    live.say("Tell me about the options.");
+    live.delegate("item_1");
+    await until(() => live.calls.length === 1);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      request: "What are the rates?",
+      output: { status: "completed", summary: "Harbour €52, Westgate €38." },
+      sources: [],
+    });
+    live.push({
+      type: "session.commentary.appended",
+      client_event_id: live.appends("commentary").at(-1)!.event_id,
+      start_ms: 100,
+      end_ms: 200,
+    });
+    const spoken = "Westgate’s €38, or Harbour’s €52. Which works?";
+    live.speak("assistant", 400, 1900, spoken);
+    await until(() => live.turns.some((turn) => turn.role === "assistant"));
+    expect(live.appends("thinking").at(-1)?.content).toContain(spoken);
   });
 
   test("work that stopped by itself says why, and is not called cancelled", async () => {

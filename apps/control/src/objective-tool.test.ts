@@ -165,6 +165,7 @@ test("what was kept out stays out of the brief and of a closer look both ways", 
   check(detail.at(-1)!.toolOutputs.at(-1)!);
   await openCall(runtime, sessionId, chat.epoch);
   check(calls.created[0]!.persona.effectiveLiveInstructions);
+  expect(runtime.savedForCall(sessionId)?.lines.join()).not.toContain(hidden);
   const heard = await ask("What did you see about the car?", { action: "open", id }, true);
   check(heard.at(-1)!.toolOutputs.at(-1)!);
 });
@@ -209,6 +210,56 @@ test("a request on the call starts one, chat can pause, resume, merge and stop i
   expect(ledger.objectives.list({ isOpen: true })).toEqual([]);
 });
 
+test("stopping an edit tells the call which request ended and what is still saved", async () => {
+  const { ask, runtime, calls, fixture, ledger, chat, sessionId } = await owner();
+  await ask("Keep looking for a rental at the quay.", startRequest);
+  const now = Date.now();
+  ledger.reminders.create(
+    { title: "Pack the atlas", dueAt: new Date(now + 86400000).toISOString() },
+    now,
+  );
+  ledger.reminders.createRoutine(
+    {
+      title: "Private path",
+      cron: "0 10 * * *",
+      timezone: "UTC",
+      action: { executor: "fixture", input: { note: "private payload" } },
+    },
+    now,
+  );
+  ledger.standingInstructions.change({ action: "add", text: "Use metres." }, "owner");
+  await openCall(runtime, sessionId, chat.epoch);
+  const instruction = "Raise the car limit to €210.";
+  const call = { voiceSessionId: sessionId, providerSessionId: "rtc_" + sessionId };
+  const before = fixture.requests.length;
+  fixture.holdUntilDisconnect(instruction);
+  await runtime.handleOpenAiFunctionCall({
+    ...call,
+    providerCallId: "edit",
+    name: "delegate_to_operator",
+    instruction,
+  });
+  await until(() => fixture.requests.length > before);
+  await runtime.handleOpenAiFunctionCall({
+    ...call,
+    providerCallId: "stop",
+    name: "cancel_operator_task",
+  });
+  const result = () => calls.outputs.find(({ providerCallId }) => providerCallId === "edit");
+  await until(() => !!result());
+  expect(result()).toMatchObject({ output: { status: "cancelled" }, request: instruction });
+  const saved = result()!.stillSaved!.join();
+  expect(saved).toContain("Under €200");
+  expect(saved).not.toContain("€210");
+  expect(saved).toContain("nextLook");
+  expect(saved).toContain("Pack the atlas");
+  expect(saved).toContain("Use metres");
+  expect(saved).toContain("Routine, next run");
+  expect(saved).not.toContain("Private path");
+  expect(saved).not.toContain("private payload");
+  expect(ledger.objectives.list({ isOpen: true })).toHaveLength(1);
+});
+
 test("the phone line has neither the owner's brief nor the tool", async () => {
   const { ask, runtime, calls, fixture, ledger } = await owner();
   await ask("Keep looking for the rental.", startRequest);
@@ -223,6 +274,7 @@ test("the phone line has neither the owner's brief nor the tool", async () => {
   onCleanup(() => phone.close());
   await openCall(runtime, sessionId, phone.epoch, { sessionChannel: "phone_call" });
   expect(calls.created[0]!.persona.effectiveLiveInstructions).not.toContain(title);
+  expect(runtime.savedForCall(sessionId)).toBeUndefined();
   await runtime.handleOpenAiFunctionCall({
     voiceSessionId: sessionId,
     providerSessionId: "rtc_" + sessionId,
@@ -245,6 +297,7 @@ test("public personas have no objective tool or opening brief", async () => {
   });
   const guest = await connect(runtime.port!, sessionId);
   onCleanup(() => guest.close());
+  expect(runtime.savedForCall(sessionId)).toBeUndefined();
   guest.send(task(sessionId, guest.epoch, "guest-question", "What do you have on today?"));
   await until(() => outcomes(ledger, sessionId).length > 0);
   expect(fixture.requests.at(-1)!.tools).not.toContain("objectives");

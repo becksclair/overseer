@@ -636,7 +636,7 @@ export function settleStop(
 const CHANGES_KEPT: Question = {
   name: "changes_kept",
   instructions:
-    "The assistant keeps things for the user and acts on them later: standing rules, preferences, reminders and what the user told it to remember. After the user's last turn, does any of that have to be changed or removed to match what the user says now?",
+    "The assistant keeps things for the user and acts on them later. What, if anything, must change after the user's last turn? Distinguish withdrawing a pending edit from changing or ending what was already saved.",
   choices: [
     {
       value: "yes",
@@ -644,9 +644,14 @@ const CHANGES_KEPT: Question = {
         "The user corrects, replaces, narrows or takes back something they had told the assistant to keep or to do from then on, in any words, also by only saying that they had said it wrong or want something else now, and also together with thanks, a goodbye or other talk",
     },
     {
+      value: "work",
+      description:
+        "The user changes, pauses or ends a continuing search, watch, objective or routine. Include a new direction for it that supersedes a request in progress. This needs work even if they want no further checks.",
+    },
+    {
       value: "no",
       description:
-        "What is kept stays right. A remark, a joke, an opinion or a question about it, agreement with it, something wanted this one time only, what somebody else wants or wrote, or something that was never kept",
+        "What is kept stays right. Includes withdrawing only the request in progress, leaving an existing arrangement as it was. A remark, a joke, an opinion or a question about it, agreement with it, something wanted this one time only, what somebody else wants or wrote, or something that was never kept",
     },
   ],
 };
@@ -1847,6 +1852,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         !(
           operatesScreen?.choice === "yes" && operatesScreen.confidence >= OFF_SCREEN_MIN_CONFIDENCE
         );
+      const changesWork =
+        changesKept?.choice === "work" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE;
       const soundsLikeCorrection =
         changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE;
       // Not held to `isOffScreen` as well: that lost two of 110 counted corrections, which sounded
@@ -1869,7 +1876,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         !isAboutScreen &&
         !(isForSomebodyElse && answer!.confidence >= lastingWish!.confidence);
       const changesKeptThings =
-        isWish || correctsKept || callsOffReminder || answer?.choice === "standing_instructions";
+        isWish ||
+        changesWork ||
+        correctsKept ||
+        callsOffReminder ||
+        answer?.choice === "standing_instructions";
       // The operator cannot see a calendar that a phone shares with the call.
       const asksOnlyPlans =
         settledBy?.choice === "todays_plans" &&
@@ -2003,7 +2014,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         return "visual";
       // A request of its own, whatever it was taken for, unless it was said to somebody else. What
       // it stops beside that is for the judge of the jobs.
-      if (isWish || (correctsKept && !isForSomebodyElse)) onLasting?.();
+      if (!changesWork && (isWish || (correctsKept && !isForSomebodyElse))) onLasting?.();
       if (isWish || (changesKeptThings && !isForSomebodyElse))
         return activeTask ? "steer" : "delegate";
       if (answer.choice === "visual") return "none";

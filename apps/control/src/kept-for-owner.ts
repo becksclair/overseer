@@ -1,5 +1,7 @@
 import { withoutCredentials } from "./context-pointers.ts";
 import type { PromiseJudge } from "@overseer/provider-openai";
+import { joinSources } from "@overseer/protocol";
+import { ThreadObjectives } from "./objective-access.ts";
 import type { Ledger } from "./ledger.ts";
 import { clockIn } from "./owner-clock.ts";
 
@@ -19,6 +21,51 @@ export function keptForOwner(ledger: Ledger, timeZone: string | undefined): stri
       ),
     ...ledger.reminders.paused().map(({ title }) => `Reminder, paused: ${title}`),
   ].map(withoutCredentials);
+}
+
+/** What can outlive a request on the owner's call. Use the same tracked view as a closer look. */
+export function savedOnCall(
+  ledger: Ledger,
+  sessionId: string,
+  timeZone: string | undefined,
+  withObjectives: boolean,
+) {
+  const lines = keptForOwner(ledger, timeZone);
+  const clock = clockIn(timeZone);
+  const routines = ledger.reminders.foregroundRoutines();
+  for (const routine of routines.entries)
+    lines.push(
+      routine.state === "active"
+        ? `Routine, next run ${clock.full(routine.nextDueAt)}`
+        : "Routine, paused",
+    );
+  if (routines.hasMore) lines.push("Other routines not shown");
+  const thread = new ThreadObjectives(ledger, { sessionId, lane: "work" });
+  const searches = withObjectives
+    ? ledger.objectives.list({ isOpen: true }).flatMap(({ id }) => thread.read(id) ?? [])
+    : [];
+  for (const { objective } of searches) {
+    const { title, goal, limits, state, nextWakeAt } = objective;
+    lines.push(
+      withoutCredentials(
+        "Ongoing objective " +
+          JSON.stringify({
+            title,
+            goal,
+            limits: limits.map(({ text }) => text),
+            state,
+            nextLook: nextWakeAt && clock.full(nextWakeAt),
+          }),
+      ),
+    );
+  }
+  return {
+    lines,
+    sources: joinSources(searches.map(({ sources }) => sources)),
+    pieces: searches.flatMap(
+      ({ objective: { id } }) => ledger.contextPointers.getByRef(id, "objective", id) ?? [],
+    ),
+  };
 }
 
 /** The judge of what she promised, which is given no credential either. */
