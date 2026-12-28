@@ -16577,7 +16577,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   };
 
-  /** Like a typed correction, an owner's call can reach work that already has the operator. */
   const canUseChatBesideWork = (sessionId: string) =>
     !!options.operators.isChatLaneOn &&
     lineOf.chat.slot.free &&
@@ -17250,7 +17249,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // The daemon keeps these cards itself, like the owner's reminders.
           scenes ? { text: scenes, sources: [] } : undefined,
         ].filter((part) => part !== undefined);
-    // The first request on the chat lane created its generation when it was committed.
     const chat = lane === "chat" ? ledger.operatorGeneration(voiceSessionId, lane) : undefined;
     const start = (): DispatchStart => ({
       promised: call.promised,

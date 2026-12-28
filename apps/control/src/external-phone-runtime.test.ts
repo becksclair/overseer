@@ -1,3 +1,4 @@
+import { PluginApprovals } from "./plugin-approvals.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -448,6 +449,10 @@ describe("external phone runtime integration", () => {
         expect(await use("add_to_other_work", { work_id: "work" })).toMatchObject({
           status: "added",
         });
+        // A live binding can outlast the phone gate. The default owner trust of an
+        // ordinary app session no longer proves this was an unlocked phone call.
+        context = { trustTier: "owner" };
+        expect(await use("get_current_model")).toMatchObject({ kind: "denied" });
         context = { trustTier: "external_phone", authState: "owner_locked" };
         for (const name of chat) expect(await use(name)).toMatchObject({ kind: "denied" });
         expect(web.invocations).toEqual(["public_web_search"]);
@@ -570,6 +575,94 @@ describe("external phone runtime integration", () => {
         expect(phoneBinding.invocations).toEqual(["end_phone_call"]);
       } finally {
         detach();
+        await fixture.close();
+      }
+    });
+
+    test("a line lends only the pending card of the verified request", async () => {
+      const fixture = await createServiceFixture({ isPhoneCallSession: () => true });
+      const { scope, service, sessionId } = fixture;
+      const owner = spyOn(PluginApprovals.prototype, "ownerOnLine").mockImplementation(
+        (id, cardId) =>
+          id === sessionId && (cardId === undefined || cardId === "shared") ? scope : undefined,
+      );
+      const card = spyOn(PluginApprovals.prototype, "currentCard");
+      try {
+        for (const approvalId of ["shared", "another"]) {
+          card.mockReturnValue({
+            state: "pending",
+            approvalId,
+            taskId: scope.taskId,
+            expiresAt: 1,
+            reason: "",
+            tool: "plugin_mcp_call",
+            args: {
+              plugin: "messenger",
+              server: "messenger",
+              mcpTool: "send",
+              destructive: true,
+              summary: "Directions",
+            },
+          });
+          expect(service.waitingCards(sessionId)).toEqual(
+            approvalId === "shared" ? [{ taskId: scope.taskId, waitsFor: "approval" }] : [],
+          );
+        }
+      } finally {
+        card.mockRestore();
+        owner.mockRestore();
+        await fixture.close();
+      }
+    });
+
+    test("a shared pointer is not opened after the line loses access during inspection", async () => {
+      let allowed = true;
+      const fixture = await createServiceFixture({
+        isPhoneCallSession: () => true,
+        canPeekContext: () => allowed,
+        pointerInspector: {
+          readThreadActivity: async () => {
+            allowed = false;
+            throw new Error("Inspector disconnected");
+          },
+          listPendingQuestions: unavailable,
+        },
+      });
+      const { ledger, scope, service } = fixture;
+      try {
+        ledger.startSessionConnection("app", "openai", "desktop");
+        const pointer = ledger.contextPointers.upsertPointer({
+          kind: "t3_thread",
+          parentSessionId: "app",
+          refId: "tide",
+          state: "waiting",
+          title: "Tide",
+          summary: "Check the tide",
+          now: "2025-01-01T00:00:00.000Z",
+        });
+        const tools = service.bindOperatorTools(
+          scope,
+          "read-only",
+          Promise.resolve(true),
+          () => true,
+          undefined,
+          undefined,
+          false,
+          true,
+          { trustTier: "owner", authState: "owner_unlocked" },
+          { skipDeferredWrap: true },
+        )!;
+        const result = await tools.invoke(
+          "peek_context",
+          { pointerId: pointer.pointerId },
+          { toolCallId: crypto.randomUUID() },
+        );
+        expect(allowed).toBe(false);
+        expect(result).toMatchObject({ kind: "denied" });
+        expect(ledger.contextPointers.getPointer(pointer.pointerId)?.lastTouchedAt).toBe(
+          pointer.lastTouchedAt,
+        );
+      } finally {
         await fixture.close();
       }
     });

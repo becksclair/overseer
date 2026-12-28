@@ -2467,7 +2467,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (listener) yield listener;
     }
   }
-  /** A coding or draft card belongs to its verified request, even once the bridge has left. */
   const lineCards = new Map<string, { scope: DaemonToolScope; id: string }>();
   function ownerOnLine(sessionId: string, cardId?: string) {
     const waiting = lineCards.get(sessionId);
@@ -8358,8 +8357,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       // A coding call without a card needs the app that asked too, which may be away.
       const codesAlone = () => cardsContinue() && stillBound();
-      // Some bindings can act, including a full-access T3 coding job. Keep them behind
-      // the owner gate and recheck admission before any invocation.
       const coding =
         ownerBrain && !ephemeralReplay
           ? options.codingWorkers?.bind(
@@ -8500,8 +8497,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         cardsChanged(sessionId);
       }
-      // The local Node REPL worker binds only to direct owner requests,
-      // never to ephemeral Analysis Mode replays, read-only wakes, lookups, or plugin subagents.
       const nodeRepl = options.nodeRepl?.[ledger.laneOf(dispatchId)];
       const nodeReplBinding =
         !ephemeralReplay && !lookup && ownerBrain && nodeRepl?.available

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import {
   connect,
@@ -12,6 +12,7 @@ import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { working } from "./chat-lane-fixture.ts";
 import { exchange } from "./main-conversation-fixture.ts";
+import { PluginApprovals } from "./plugin-approvals.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import {
@@ -22,7 +23,7 @@ import {
 } from "./phone-runtime-fixture.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { AndroidHandoffs } from "./android-handoffs.ts";
-import { codingLane, waitsAgain, startTypedWork, type Step, write } from "./typed-work-fixture.ts";
+import { codingLane, startTypedWork, type Step, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -92,8 +93,8 @@ async function setup({
     await say(passphrase);
     expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
   }
-  const ask = async (instruction: string, steps: Step[]) => {
-    work.follow(steps);
+  const ask = async (instruction: string, steps: Step[], follow = work.follow) => {
+    follow(steps);
     await runtime.handleOpenAiFunctionCall({
       voiceSessionId: sessionId,
       providerSessionId,
@@ -104,7 +105,7 @@ async function setup({
     });
   };
   const finished = () => outcomes(ledger, sessionId).length;
-  return { work, ledger, ask, finished, socket, screen, phone, calls, providerSessionId };
+  return { work, ledger, say, ask, finished, socket, screen, phone, calls, providerSessionId };
 }
 
 test("the verified owner reads shared pointers without adding the phone line to chat", async () => {
@@ -134,25 +135,32 @@ test("the verified owner reads shared pointers without adding the phone line to 
   expect(ledger.conversation.has(sessionId)).toBe(false);
 });
 
-test("the owner can stop work in chat from the verified line", async () => {
-  const { work, ask, finished, socket } = await setup();
-  const release = work.holdWorkers();
-  try {
-    work.followInChat([write("Check the tide")]);
-    socket.send({
-      ...task("chat", socket.epoch, "tide", "Check the tide table"),
-      source: "android",
-    });
-    await until(() => work.workers.length === 1);
-    await ask("Stop checking the tide.", [["stop_other_work", { work_id: "task-tide" }]]);
-    await until(() => finished() === 1);
-    expect(work.requests[1]!.text).toContain("Check the tide table");
-    expect(work.requests[1]!.text).toContain("task-tide");
-    expect(work.state("tide")).toBe("cancelled");
-  } finally {
-    release();
-  }
-});
+for (const left of [false, true])
+  test(`the verified owner can stop work only while its device belongs to the conversation (left: ${left})`, async () => {
+    const { work, ledger, ask, finished, socket } = await setup();
+    const release = work.holdWorkers();
+    try {
+      work.followInChat([write("Check the tide")]);
+      socket.send({
+        ...task("chat", socket.epoch, "tide", "Check the tide table"),
+        source: "android",
+      });
+      await until(() => work.workers.length === 1);
+      if (left) ledger.conversation.leave("chat");
+      await ask("Stop checking the tide.", [["stop_other_work", { work_id: "task-tide" }]]);
+      await until(() => finished() === 1);
+      if (left) {
+        expect(work.requests.at(-1)?.text).toContain("No such work");
+        expect(work.state("tide")).not.toBe("cancelled");
+        return;
+      }
+      expect(work.requests[1]!.text).toContain("Check the tide table");
+      expect(work.requests[1]!.text).toContain("task-tide");
+      expect(work.state("tide")).toBe("cancelled");
+    } finally {
+      release();
+    }
+  });
 
 const order = {
   shop: "Gallery, gallery.example",
@@ -480,7 +488,7 @@ async function whileDesktopCallWorks() {
   await openCall(work.runtime, desktop, socket.epoch);
   const release = work.holdWorkers();
   onCleanup(release);
-  work.follow([working("Check the tide"), waitsAgain]);
+  work.follow([working("Check the tide")]);
   await work.runtime.handleOpenAiFunctionCall({
     voiceSessionId: desktop,
     providerSessionId: "rtc_" + desktop,
@@ -496,7 +504,7 @@ for (const tool of ["add_to_other_work", "stop_other_work"] as const)
   test(`a verified caller can use ${tool} during work on a desktop call`, async () => {
     const { work, ask, finished, release, job } = await whileDesktopCallWorks();
     try {
-      await ask("Check the north side instead.", [[tool, { work_id: job.id }]]);
+      await ask("Check the north side instead.", [[tool, { work_id: job.id }]], work.followInChat);
       await until(() => finished() === 1);
       const request = work.requests.find(
         ({ text, tools }) => tools.includes(tool) && text.includes(job.id),
@@ -548,7 +556,7 @@ for (const forgotten of [false, true])
     const queued = ledger.queuedTaskDispatches().find((item) => item.sessionId === desktop)!;
     expect(queued).toBeDefined();
     const correction = "Pause the ferry objective instead.";
-    await ask(correction, [["add_to_other_work", { work_id: queued.taskId }]]);
+    await ask(correction, [["add_to_other_work", { work_id: queued.taskId }]], work.followInChat);
     await until(() => finished() === 1);
     expect(work.requests.at(-1)?.text).toContain("kept");
     if (forgotten) {
@@ -568,3 +576,66 @@ for (const forgotten of [false, true])
     expect(!!ledger.objectives.read(id)?.isPaused).toBe(!forgotten);
     if (forgotten) expect(work.requests.at(-1)?.text).toContain("source_unavailable");
   });
+
+test("the bridge cannot answer the line's card directly or fetch its attachment", async () => {
+  const { ask, screen, phone, finished } = await setup();
+  await ask("Buy a poster.", [[PURCHASE_CARD_TOOL, order]]);
+  const card = await screen.sees();
+  const bridge = cardScreen(phone, sessionId, "desktop");
+  const answer = bridge.approval(card);
+  phone.send(answer);
+  await until(() => phone.errors.length > 0 || finished() > 0);
+  expect(phone.errors).toContain("No such card is available");
+  expect(finished()).toBe(0);
+  const files = spyOn(PluginApprovals.prototype, "file").mockReturnValue(Uint8Array.of(1));
+  try {
+    const read = {
+      type: "approval.file.request",
+      requestId: "file",
+      sessionId,
+      approvalId: card.cardId,
+      index: 0,
+      offset: 0,
+    };
+    phone.send(read);
+    await until(() => phone.messages.some((m) => m.type === "approval.file.response"));
+    expect(files).not.toHaveBeenCalled();
+    expect(phone.messages.find((m) => m.type === "approval.file.response")).toMatchObject({
+      reason: "This file is no longer waiting for approval.",
+    });
+  } finally {
+    files.mockRestore();
+  }
+  const decline = screen.approval(card, "deny");
+  screen.elsewhere(decline);
+  expect(await screen.reply(decline)).toMatchObject({ type: "command" });
+});
+
+test("a request handed over at hang-up shows its card only in the owner's app", async () => {
+  const { work, say, hear, hang, finished, screen, phone, errors } = await incoming();
+  await say(passphrase);
+  work.follow([[PURCHASE_CARD_TOOL, order]]);
+  hear("Buy a poster.", 2000);
+  await hang();
+  const shownOnBridge = () =>
+    phone.messages.some((m) => m.type === "action.approval" && m.approval);
+  await until(
+    () => screen.shown().open.length > 0 || shownOnBridge() || finished() > 0 || errors.length > 0,
+  );
+  expect(errors).toEqual([]);
+  const card = screen.shown().open[0]!;
+  expect(card?.sessionId).toBe(sessionId);
+  expect(shownOnBridge()).toBe(false);
+  const answer = screen.approval(card);
+  screen.elsewhere(answer);
+  expect(await screen.reply(answer)).toMatchObject({ type: "command" });
+  await until(() => finished() === 1);
+});
+
+test("only a currently unlocked phone line qualifies to read shared context", async () => {
+  const { work, say } = await setup({ unlock: false });
+  expect(work.runtime.canPeekContext(sessionId, true)).toBe(false);
+  await say(passphrase);
+  expect(work.runtime.canPeekContext(sessionId, true)).toBe(true);
+  expect(work.runtime.canPeekContext(sessionId)).toBe(false);
+});

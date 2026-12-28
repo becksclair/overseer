@@ -285,7 +285,9 @@ async function everything(from: From) {
           : undefined,
       {
         progress: () => progress,
-        previousTask: { learn: noted("learn"), isCorrectable: noted("correct", true) },
+        ...(from === "computer" && {
+          previousTask: { learn: noted("learn"), isCorrectable: noted("correct", true) },
+        }),
         ...((from === "computer" || from === "unlocked") && {
           objectives: new ObjectiveTool(
             service.ledger,
@@ -420,8 +422,11 @@ test("an unlocked owner can reach the tools of chat and its selected lookups", a
     ...(await names("drive")),
     ...(await names("contact")),
   ]);
-  // These open a link or map in the app holding the session. A bridge is not that app.
   expect([...chat].filter((name) => !line.includes(name)).toSorted()).toEqual([
+    // The line has no preceding typed dispatch in the owner's desktop session.
+    "learn_from_previous_task",
+    "mark_owner_correction",
+    // These open a link or map in the app holding the session.
     "open_link",
     "open_map",
     "walk_to_place",
@@ -432,11 +437,19 @@ test("an unlocked owner can reach the tools of chat and its selected lookups", a
     "contacts_find_name",
     "delegate_coding",
     "coding_status",
+    "coding_cancel",
+    "coding_steer",
     "js",
+    "js_reset",
+    "js_add_node_module_dir",
+    "op_list_items",
     "op_resolve_secret",
     "draft_message",
     "find_procedures",
+    "read_procedure",
     "get_call_weather",
+    "find_nearby_place",
+    "send_walking_directions_to_phone",
   ])
     expect(chat.has(name)).toBe(true);
 });
