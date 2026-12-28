@@ -141,6 +141,7 @@ async function shop(
     now: () => time,
     offers,
     rules: () => "Use metric units.",
+    postsInChat: () => true,
     deliver: (delivery) => {
       expect(ledger.database.inTransaction).toBe(true);
       return () => deliveries.push(delivery);
@@ -667,4 +668,24 @@ test("a changed objective comes back in the refusal for the same check to recons
   expect(result.latest?.text).toBe("Updated plan");
   expect(result.goal).toBe("Watch only size 42");
   expect(result.failedChecks).toBeUndefined();
+});
+
+test("a one-off can move its next look without reposting the same open question", async () => {
+  const question = "Station or €220?";
+  const w = await shop(
+    [1, 2, 3].flatMap((hour) =>
+      finish({
+        observation: "Over budget",
+        next: { kind: "waiting", for: "owner", text: question, at: at(hour) },
+      }),
+    ),
+    { once: true },
+  );
+  const first = await w.check(0);
+  await w.check(1);
+  const last = await w.check(2);
+  expect(w.deliveries.map((d) => d.message)).toEqual([question]);
+  expect(first.waitingFor?.eventId).toBe(w.deliveries[0]!.eventId);
+  expect(last.waitingFor?.eventId).toBe(first.waitingFor?.eventId);
+  expect(last.nextWakeAt).toBe(at(3));
 });

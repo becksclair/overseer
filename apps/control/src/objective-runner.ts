@@ -305,14 +305,9 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
             const waiting = objective.waitingFor;
             const next = input.next;
             if (next?.kind === "waiting" && next.for === "owner") {
-              if (
-                !input.message &&
-                waiting?.kind === "owner" &&
-                waiting.text === next.text &&
-                !next.at
-              )
-                delete input.next;
-              else {
+              if (!input.message && waiting?.kind === "owner" && waiting.text === next.text) {
+                if (!next.at && !next.evidence) delete input.next;
+              } else {
                 input.message ??= next.text;
                 next.text = input.message;
               }

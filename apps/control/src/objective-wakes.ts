@@ -474,13 +474,15 @@ export class ObjectiveWakes {
           (!!message || !!current.failedChecks || !!current.unfinished);
         const eventId = `own-post:objective:${id}:${record.runId}`;
         const next = decision.progress?.next;
-        if (
-          next?.kind === "waiting" &&
-          next.for === "owner" &&
-          message &&
-          this.#runner.postsInChat?.()
-        )
-          record.questionEventId = eventId;
+        if (next?.kind === "waiting" && next.for === "owner") {
+          if (message && this.#runner.postsInChat?.()) record.questionEventId = eventId;
+          else if (
+            !message &&
+            current.waitingFor?.kind === "owner" &&
+            current.waitingFor.text === next.text
+          )
+            record.questionEventId = current.waitingFor.eventId;
+        }
         this.#store.recordCheck(id, record);
         const objective = this.#store.readable(id);
         if (!objective || objective.lastCheck?.isRemoved) return;
