@@ -263,7 +263,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
         }
         if (name === EVIDENCE) {
           const { id } = z.object({ id: words }).parse(args);
-            const fact = (opened ?? objective).evidence.find((item) => item.id === id);
+          const fact = (opened ?? objective).evidence.find((item) => item.id === id);
           if (!fact) return denied("No such evidence");
           lookups++;
           read.push(fact.sources);
@@ -277,12 +277,12 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
         if (name === OPEN) {
           lookups++;
           read.push("kept-out");
-            opened = run.openKeptOut();
+          opened = run.openKeptOut();
           return {
             kind: "untrusted",
             source: "objective",
             sourceLabels: "kept-out",
-              data: opened && previewLookups(opened),
+            data: opened && previewLookups(opened),
           };
         }
         if (name === FINISH) {
@@ -290,65 +290,65 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
           const parsed = finishSchema.safeParse(args);
           if (!parsed.success) return denied(z.prettifyError(parsed.error));
           const input = parsed.data;
-            const waiting = objective.waitingFor;
-            const next = input.next;
-            if (next?.kind === "waiting" && next.for === "owner") {
-              if (
-                !input.message &&
-                waiting?.kind === "owner" &&
-                waiting.text === next.text &&
-                !next.at
-              )
-                delete input.next;
-              else {
-                input.message ??= next.text;
-                next.text = input.message;
-              }
-          }
-            if (input.end && input.next)
-              return denied("A finished objective cannot have a next look.");
-            if (isLastLook()) {
-              if (!input.message)
-                return denied("The end date has arrived. Tell the owner where things stand.");
-              if (!input.end && !input.next)
-                input.next = { kind: "waiting", for: "owner", text: input.message };
+          const waiting = objective.waitingFor;
+          const next = input.next;
+          if (next?.kind === "waiting" && next.for === "owner") {
+            if (
+              !input.message &&
+              waiting?.kind === "owner" &&
+              waiting.text === next.text &&
+              !next.at
+            )
+              delete input.next;
+            else {
+              input.message ??= next.text;
+              next.text = input.message;
             }
-            if (input.outcome === "completed") {
+          }
+          if (input.end && input.next)
+            return denied("A finished objective cannot have a next look.");
+          if (isLastLook()) {
+            if (!input.message)
+              return denied("The end date has arrived. Tell the owner where things stand.");
+            if (!input.end && !input.next)
+              input.next = { kind: "waiting", for: "owner", text: input.message };
+          }
+          if (input.outcome === "completed") {
             if (!input.end && !input.next && !objective.every && !objective.waitingFor)
               return denied(
                 "Choose the next look, say what you're waiting for or give the result.",
               );
-            } else if (
-              input.end ||
-              (input.next &&
-                !(isLastLook() && input.next.kind === "waiting" && input.next.for === "owner"))
-            )
+          } else if (
+            input.end ||
+            (input.next &&
+              !(isLastLook() && input.next.kind === "waiting" && input.next.for === "owner"))
+          )
             return denied(
               "Keep useful findings and steps. A failed look retries automatically, without next or end.",
             );
           const proposal = answer(objective, input, joinSources([...read, call.sources ?? []]));
           const refusal = run.refusal(proposal.decision!, proposal);
-            if (refusal === "conflict") {
-              const current = run.read();
-              if (current && current.nextWakeAt === dueAt) {
-                objective = current;
-                opened = undefined;
-                const sources = objectiveSources(current);
-                read.push(sources);
-                return {
-                  kind: "untrusted",
-                  source: "objective",
-                  sourceLabels: sources,
-                  data: {
-                    submitted: false,
-                    reason:
-                      "The objective changed. Reconsider using the updated objective and submit again.",
-                    objective: previewLookups(current),
-                    isLastLook: isLastLook(),
-                  },
-                };
-              }
+          if (refusal === "conflict") {
+            const current = run.read();
+            if (current && current.nextWakeAt === dueAt) {
+              objective = current;
+              opened = undefined;
+              const sources = objectiveSources(current);
+              read.push(sources);
+              return {
+                kind: "untrusted",
+                source: "objective",
+                sourceLabels: sources,
+                data: {
+                  submitted: false,
+                  reason:
+                    "The objective changed. Reconsider using the updated objective and submit again.",
+                  objective: previewLookups(current),
+                  isLastLook: isLastLook(),
+                },
+              };
             }
+          }
           if (refusal) return denied(refusal);
           decision = proposal;
           accept(decision);
@@ -397,7 +397,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
         now: new Date(now()).toISOString(),
         dueAt,
         objective: previewLookups(objective),
-            isLastLook: isLastLook(),
+        isLastLook: isLastLook(),
         lookupsLeft: CALLS - calls,
         origin,
         lastReply: run.lastReply,
