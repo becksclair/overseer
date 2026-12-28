@@ -140,14 +140,17 @@ function workers(
   const dir = mkdtempSync(join(tmpdir(), "overseer-worker-results-"));
   const pluginsRoot = join(dir, "plugins");
   mkdirSync(join(pluginsRoot, "notes"), { recursive: true });
-  writeFileSync(
-    join(pluginsRoot, "notes/plugin.json"),
-    JSON.stringify({
-      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-      name: "notes",
-      description: "Notes fixture",
-    }),
-  );
+  const installNotes = (phoneOnly = false) =>
+    writeFileSync(
+      join(pluginsRoot, "notes/plugin.json"),
+      JSON.stringify({
+        $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        name: "notes",
+        description: "Notes fixture",
+        ...(phoneOnly && { extensions: { overseer: { sessionScope: "phone-call-only" } } }),
+      }),
+    );
+  installNotes();
   const ledger = new Ledger(options.path ?? join(dir, "ledger.sqlite"));
   ledger.operatorDriver = "brain";
   ledger.plugins.upsertInstallation({ plugin: "notes", enabled: true });
@@ -227,7 +230,18 @@ function workers(
       permissionTier: "allow_low_risk",
     });
   }
-  return { ledger, coordinator, brain, call, spawn, results, disable, installChats };
+  return {
+    ledger,
+    coordinator,
+    brain,
+    call,
+    spawn,
+    results,
+    disable,
+    installChats,
+    phoneOnly: () => installNotes(true),
+    pool,
+  };
 }
 
 /** Like `workers`, with the session the runtime would have started. */
@@ -777,6 +791,150 @@ const free = {
 } as const;
 
 describe("a source still preparing the answer", () => {
+  const notesJob = { ...schedule, plugins: ["notes"] };
+  const lookupHandler: Handler = async (_id, prompt, _turn, tools) => {
+    await report(tools, prompt === schedule.message ? unfinished : free);
+    return "filed";
+  };
+
+  test("a full session resumes the read when a place opens", async () => {
+    using clock = stoppedClock();
+    const made = session(lookupHandler);
+    const original = await made.call("spawn_agent", schedule, 1, "kiln");
+    // All six places are taken, including the original worker.
+    for (let i = 1; i < 6; i++) await made.spawn("Other work");
+    await clock.pass(100);
+    expect(made.coordinator.results.pendingLookups()).toHaveLength(1);
+    expect(made.brain.created).toHaveLength(6);
+    await made.call("close_agent", { target: original.data.agentId });
+    await clock.pass(1);
+    await until(() => !made.coordinator.jobWorkers(SESSION, 1, "kiln").running);
+    expect(made.coordinator.jobWorkers(SESSION, 1, "kiln").finished.at(-1)?.text).toBe(
+      free.decision,
+    );
+  });
+
+  test("a failed reopen uses the worker's last delay within the same deadline", async () => {
+    using clock = stoppedClock();
+    const made = session(lookupHandler);
+    await made.call("spawn_agent", schedule, 1, "kiln");
+    const [before] = made.coordinator.results.pendingLookups();
+    const create = made.brain.createSubagent.bind(made.brain);
+    let attempts = 0;
+    made.brain.createSubagent = async (...args) => {
+      if (++attempts === 1) throw new Error("Temporarily offline");
+      return create(...args);
+    };
+    await clock.pass(100);
+    await until(() => made.coordinator.results.pendingLookups()[0]?.due !== before!.due);
+    expect(made.coordinator.results.pendingLookups()).toEqual([
+      { ...before!, due: before!.due + 100 },
+    ]);
+    await clock.pass(99);
+    expect(attempts).toBe(1);
+    await clock.pass(1);
+    await until(() => !made.coordinator.jobWorkers(SESSION, 1, "kiln").running);
+    expect(made.results()!.at(-1)).toMatchObject(free);
+  });
+
+  test("a replacement outlasting the deadline gives way to a final failure", async () => {
+    using clock = stoppedClock();
+    const made = session(lookupHandler);
+    await made.call("spawn_agent", notesJob, 1, "kiln");
+    const release = made.pool.beginReplacement("notes")!;
+    try {
+      await clock.pass(500);
+      expect(made.results()!.at(-1)).toMatchObject({
+        outcome: "failed",
+        error: expect.stringContaining("in time"),
+      });
+    } finally {
+      release();
+    }
+    await clock.pass(1);
+    expect(made.brain.created).toHaveLength(1);
+  });
+
+  test("the phone line cannot lend a call-only plugin to an owner lookup", async () => {
+    const offered: string[][] = [];
+    const made = session((_id, _prompt, _turn, tools) => {
+      offered.push(tools?.tools.map(({ name }) => name) ?? []);
+      return "done";
+    });
+    made.phoneOnly();
+    expect((await made.call("spawn_agent", notesJob, 1, "kiln")).kind).toBe("denied");
+    const phone = made.coordinator.bind({
+      sessionId: SESSION,
+      threadGeneration: 1,
+      sessionChannel: "phone_call",
+      taskId: "kiln",
+      isCurrent: () => true,
+    });
+    await phone.invoke("spawn_agent", notesJob, { toolCallId: "on-line" });
+    expect(offered).toHaveLength(1);
+    expect(offered[0]).not.toContain(REPORT_RESULT_TOOL_NAME);
+    expect(made.coordinator.results.pendingLookups()).toEqual([]);
+  });
+
+  test("a source that became call-only gives the owner a reason without its private words", async () => {
+    using clock = stoppedClock();
+    const made = session(lookupHandler);
+    await made.call("spawn_agent", notesJob, 1, "kiln");
+    made.phoneOnly();
+    await made.call("list_agents", {});
+    await clock.pass(100);
+    await until(() => !made.coordinator.jobWorkers(SESSION, 1, "kiln").running);
+    const { finished } = made.coordinator.jobWorkers(SESSION, 1, "kiln");
+    expect(finished).toMatchObject([{ failed: true, text: expect.stringContaining("phone call") }]);
+    expect(JSON.stringify(finished)).not.toContain("kiln");
+    expect(made.brain.created).toHaveLength(1);
+  });
+
+  test.each(["opening", "reading"])(
+    "a plugin replacement while %s retries after the swap",
+    async (when) => {
+      using clock = stoppedClock();
+      const reached = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      let reads = 0;
+      const made = session(async (id, prompt, turn, tools, signal) => {
+        if (prompt !== schedule.message && ++reads === 1 && when === "reading") {
+          reached.resolve();
+          await new Promise<void>((done) => signal!.addEventListener("abort", () => done()));
+          return "interrupted";
+        }
+        return lookupHandler(id, prompt, turn, tools, signal);
+      });
+      await made.call("spawn_agent", notesJob, 1, "kiln");
+      const create = made.brain.createSubagent.bind(made.brain);
+      if (when === "opening") {
+        made.brain.createSubagent = async (...args) => {
+          reached.resolve();
+          await resume.promise;
+          return create(...args);
+        };
+      }
+      const [before] = made.coordinator.results.pendingLookups();
+      await clock.pass(100);
+      await reached.promise;
+      const release = made.pool.beginReplacement("notes")!;
+      try {
+        await made.coordinator.closeForPlugin("notes");
+        resume.resolve();
+        await until(() => made.brain.discarded.includes(`subagent:${before!.agentId}`));
+        await clock.pass(1);
+        expect(made.coordinator.results.pendingLookups()).toEqual([before!]);
+        expect(made.brain.created).toHaveLength(2);
+      } finally {
+        release();
+      }
+      await clock.pass(1);
+      await until(() => !made.coordinator.jobWorkers(SESSION, 1, "kiln").running);
+      expect(made.results()!.at(-1)).toMatchObject(free);
+      expect(made.brain.replayed).toEqual([]);
+    },
+  );
+
   test("a restart leaves a read pending, then the read alone runs", async () => {
     using clock = stoppedClock();
     const path = ledgerPath();
@@ -936,6 +1094,7 @@ describe("a source still preparing the answer", () => {
     });
     await made.call("spawn_agent", { ...schedule, plugins: ["notes"] }, 1, "kiln");
     await made.disable();
+    expect(made.coordinator.results.pendingLookups()).toEqual([]);
     await clock.pass(100);
     const { finished } = made.coordinator.jobWorkers(SESSION, 1, "kiln");
     expect(finished).toMatchObject([

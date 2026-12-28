@@ -163,6 +163,7 @@ const MAX_ACTIVE_AGENTS_PER_SESSION = 6;
 /** What a worker's message card means for the request that waits for the worker. */
 const MESSAGE_CARD_STAYS =
   "The card stays up after your answer, other requests can go on from then, and the owner is told by itself whether the message went out. But your answer ends this request: you are not called back for it when they tap, and nothing of it is done later. With wait_agent on this worker you are still at the request when they answer the card, however long they take, and learn how it went. What the owner wants done once the message has gone out can be done then, without their asking again. If nothing of this request comes after the message, there is nothing to wait for.";
+const LOOKUP_CALL_ONLY = "The source can now be read only during a phone call.";
 const LOOKUP_EXPIRED = "The source did not return the requested information in time.";
 const LOOKUP_UNAVAILABLE =
   "The delayed lookup could not finish because its source became unavailable.";
@@ -501,6 +502,8 @@ type EndOfTurn = [
   details?: Parameters<BrainSubagentStore["updateStatus"]>[2],
 ];
 type AwaitedCall = Parameters<PortableMcpCallAuthorization>[0];
+type ResumeDenied = { denied: string; cause?: "full" | "invalidated" | "call-only" | "reopen" };
+
 type LiveSubagent = {
   agentId: string;
   voiceSessionId: string;
@@ -731,7 +734,7 @@ export class BrainSubagentCoordinator {
   #allPluginsCloseEpoch = 0;
   readonly #seenFingerprintBySession = new Map<string, string>();
   /** Cold resumes in flight, so concurrent `send_input` calls open one thread per subagent. */
-  readonly #rehydrating = new Map<string, Promise<LiveSubagent | { denied: string }>>();
+  readonly #rehydrating = new Map<string, Promise<LiveSubagent | ResumeDenied>>();
   /** Discovered phone-call-only plugin names, for hiding persisted phone-call subagents. */
   readonly #phoneCallOnlyPlugins = new Set<string>();
   /**
@@ -856,7 +859,8 @@ export class BrainSubagentCoordinator {
     this.results.defer(seq, plan);
   }
 
-  readonly #checkingLookups = new Map<number, Promise<void>>();
+  readonly #checkingLookups = new Map<number, { done: Promise<void>; abort: AbortController }>();
+  readonly #slotWaiters = new Set<(session: string) => void>();
   #lookupTimer?: ReturnType<typeof setTimeout>;
 
   /** The row stays due throughout a read. After a crash the next daemon can safely repeat it. */
@@ -884,13 +888,16 @@ export class BrainSubagentCoordinator {
           if (Date.now() >= run.deadline) {
             this.#endLookup(run, LOOKUP_EXPIRED);
           } else if (Date.now() >= run.due && !this.#checkingLookups.has(run.seq)) {
-            const check = this.#checkLookup(run)
-              .catch(() => this.#endLookup(run, "The later lookup failed."))
+            const abort = new AbortController();
+            const done = this.#checkLookup(run, abort.signal)
+              .catch(() => {
+                if (!abort.signal.aborted) this.#endLookup(run, "The later lookup failed.");
+              })
               .finally(() => {
                 this.#checkingLookups.delete(run.seq);
                 this.#scheduleLookups();
               });
-            this.#checkingLookups.set(run.seq, check);
+            this.#checkingLookups.set(run.seq, { done, abort });
           }
         }
         this.#scheduleLookups();
@@ -924,12 +931,13 @@ export class BrainSubagentCoordinator {
       if (this.results.settle(seq, status, reason))
         store.updateStatus(agentId, status, { lastError: reason ?? null });
     })();
+    this.#checkingLookups.get(seq)?.abort.abort();
     const live = this.#live.get(agentId);
     if (live?.activeRun) void this.#abortTurn(live);
     this.#notifyChanged(record.voiceSessionId);
   }
 
-  async #checkLookup(run: LookupRun) {
+  async #checkLookup(run: LookupRun, signal: AbortSignal) {
     const { store } = this.#options;
     const { agentId, taskId, deadline, question } = run;
     const worker = store.get(agentId);
@@ -951,7 +959,7 @@ export class BrainSubagentCoordinator {
       }
       return true;
     };
-    if (!needed()) return;
+    if (!(await this.#whenReplaced(session, worker.plugins, signal)) || !needed()) return;
     const tier = this.results.tiers(agentId).at(-1);
     const refused =
       (this.#withheld(worker, {}) && LOOKUP_UNAVAILABLE) ||
@@ -959,10 +967,21 @@ export class BrainSubagentCoordinator {
       (await this.#unavailable(model));
     if (!needed()) return;
     if (refused) return this.#endLookup(run, refused);
-    const live = await this.#rehydrate(session, generation, agentId, undefined, undefined, {});
-    if ("denied" in live) return this.#endLookup(run, live.denied);
+    // Only the owner's ordinary session can file a report. A telephony session has no report tool.
+    const live = await this.#rehydrate(session, generation, agentId, undefined, signal, {});
+    if ("denied" in live) {
+      // Leave the due row in place. The next check waits for the replacement or the free slot.
+      if (live.cause === "invalidated") return;
+      if (live.cause === "full") return this.#waitForSlot(session, signal);
+      if (live.cause === "reopen") {
+        const { delayMs } = run;
+        this.results.defer(run.seq, { question, delayMs, due: Date.now() + delayMs, deadline });
+        return;
+      }
+      return this.#endLookup(run, live.cause === "call-only" ? LOOKUP_CALL_ONLY : live.denied);
+    }
     try {
-      if (!needed()) return;
+      if (live.closing || !needed()) return;
       const left = Math.ceil((deadline - Date.now()) / 1000);
       await this.#startTurn(
         live,
@@ -1103,8 +1122,7 @@ export class BrainSubagentCoordinator {
       .map((result): WorkerResult => {
         if (
           result.outcome !== "failed" ||
-          result.error !== LOOKUP_UNAVAILABLE ||
-          !this.#revokedPlugin(result)
+          (result.error !== LOOKUP_CALL_ONLY && result.error !== LOOKUP_UNAVAILABLE)
         )
           return result;
         // Only the fact of failure can cross a withdrawal, not even the name of the lookup.
@@ -1926,7 +1944,7 @@ export class BrainSubagentCoordinator {
       const sessionId = this.#options.store.get(jobId)!.voiceSessionId;
       if (!mayStopIn(sessionId)) return;
       this.#endLookup(lookup);
-      const done = this.#checkingLookups.get(lookup.seq) ?? Promise.resolve();
+      const done = this.#checkingLookups.get(lookup.seq)?.done ?? Promise.resolve();
       return { agentId: jobId, taskId: lookup.taskId, sessionId, done };
     }
     const live = [...this.#live.values()].find((entry) => entry.jobId === jobId);
@@ -1998,6 +2016,11 @@ export class BrainSubagentCoordinator {
   async closeForPlugin(pluginName: string): Promise<void> {
     void this.invalidatePluginInventory();
     this.#pluginCloseEpoch.set(pluginName, (this.#pluginCloseEpoch.get(pluginName) ?? 0) + 1);
+    if (!this.#options.stateStore.getInstallation(pluginName)?.enabled) {
+      for (const run of this.results.pendingLookups())
+        if (this.#options.store.get(run.agentId)?.plugins.includes(pluginName))
+          this.#endLookup(run, LOOKUP_UNAVAILABLE);
+    }
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.includes(pluginName));
     await Promise.all(matching.map((entry) => this.#breakOff(entry)));
     for (const session of this.results.sessionsWithPlugin(pluginName)) this.#notifyChanged(session);
@@ -2015,12 +2038,13 @@ export class BrainSubagentCoordinator {
     if (this.#closed) return;
     this.#closed = true;
     clearTimeout(this.#lookupTimer);
+    for (const { abort } of this.#checkingLookups.values()) abort.abort();
     this.#unsubscribe();
     void this.invalidatePluginInventory();
     const all = [...this.#live.values()];
     // The daemon stops, not the workers' jobs. After a restart their handles open again.
     await Promise.all(all.map((entry) => this.#breakOff(entry, true)));
-    await Promise.allSettled(this.#checkingLookups.values());
+    await Promise.allSettled([...this.#checkingLookups.values()].map(({ done }) => done));
   }
 
   /** Bind the Codex-style subagent tools + `list_plugins` to one Brain dispatch turn. */
@@ -2476,6 +2500,41 @@ export class BrainSubagentCoordinator {
     ).length;
   }
 
+  #full(sessionId: string) {
+    return (
+      this.#activeCount(sessionId) + (this.#reservedSpawnsBySession.get(sessionId) ?? 0) >=
+      MAX_ACTIVE_AGENTS_PER_SESSION
+    );
+  }
+
+  #reserveSlot(sessionId: string) {
+    const reserved = this.#reservedSpawnsBySession;
+    reserved.set(sessionId, (reserved.get(sessionId) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = reserved.get(sessionId)! - 1;
+      if (left) reserved.set(sessionId, left);
+      else reserved.delete(sessionId);
+      for (const wake of this.#slotWaiters) wake(sessionId);
+    };
+  }
+
+  async #waitForSlot(sessionId: string, signal: AbortSignal) {
+    if (!this.#full(sessionId)) return;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const wake = (id: string) => {
+      if (id === sessionId && !this.#full(sessionId)) resolve();
+    };
+    this.#slotWaiters.add(wake);
+    try {
+      await awaitWithAbort(promise, signal);
+    } finally {
+      this.#slotWaiters.delete(wake);
+    }
+  }
+
   async #handleSpawn(
     sessionId: string,
     threadGeneration: number,
@@ -2487,9 +2546,7 @@ export class BrainSubagentCoordinator {
     taskId: string | undefined,
     ownerAdded?: () => boolean,
   ) {
-    const activeCount = this.#activeCount(sessionId);
-    const reservedCount = this.#reservedSpawnsBySession.get(sessionId) ?? 0;
-    if (activeCount + reservedCount >= MAX_ACTIVE_AGENTS_PER_SESSION) {
+    if (this.#full(sessionId)) {
       return {
         kind: "denied" as const,
         reason: `Active subagent limit (${MAX_ACTIVE_AGENTS_PER_SESSION}) reached for this session. Close an existing agent with close_agent or reuse one with send_input.`,
@@ -2554,7 +2611,7 @@ export class BrainSubagentCoordinator {
     let undoLook = look?.begin();
 
     // Reserve slot synchronously before any async work to bound parallel spawn_agent calls.
-    this.#reservedSpawnsBySession.set(sessionId, reservedCount + 1);
+    const releaseReservation = this.#reserveSlot(sessionId);
     const sessionEpoch = this.#sessionCloseEpoch.get(sessionId) ?? 0;
     const allPluginsEpoch = this.#allPluginsCloseEpoch;
     const pluginEpochs = new Map(
@@ -2573,14 +2630,6 @@ export class BrainSubagentCoordinator {
     let pluginRuntime: PluginSubagentRuntime | undefined;
     let operator: OperatorContract | undefined;
     let liveRef: LiveSubagent | undefined;
-    let reservationReleased = false;
-    const releaseReservation = () => {
-      if (reservationReleased) return;
-      reservationReleased = true;
-      const cur = this.#reservedSpawnsBySession.get(sessionId) ?? 0;
-      if (cur <= 1) this.#reservedSpawnsBySession.delete(sessionId);
-      else this.#reservedSpawnsBySession.set(sessionId, cur - 1);
-    };
 
     try {
       const model = chosen?.model ?? this.#options.resolveModel(agentType);
@@ -2808,6 +2857,7 @@ export class BrainSubagentCoordinator {
       if (operator) await this.#options.brain.discard(operator).catch(() => undefined);
       if (agentId) {
         this.#live.delete(agentId);
+        for (const wake of this.#slotWaiters) wake(sessionId);
         const safeErr = sanitizeText(error instanceof Error ? error.message : String(error));
         if (this.#options.store.get(agentId)) {
           this.#options.store.updateStatus(agentId, "failed", { lastError: safeErr });
@@ -3034,7 +3084,7 @@ export class BrainSubagentCoordinator {
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
-  ): Promise<LiveSubagent | { denied: string }> {
+  ): Promise<LiveSubagent | ResumeDenied> {
     const pending = this.#rehydrating.get(agentId);
     if (pending) {
       await pending;
@@ -3064,7 +3114,7 @@ export class BrainSubagentCoordinator {
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
-  ): Promise<LiveSubagent | { denied: string }> {
+  ): Promise<LiveSubagent | ResumeDenied> {
     const existing = this.#live.get(agentId);
     if (existing) return existing;
     const record = this.#options.store.get(agentId);
@@ -3088,23 +3138,14 @@ export class BrainSubagentCoordinator {
     }
     if (this.#closed) return { denied: `Subagent "${agentId}" is no longer active.` };
 
-    const activeCount = this.#activeCount(sessionId);
-    const reservedCount = this.#reservedSpawnsBySession.get(sessionId) ?? 0;
-    if (activeCount + reservedCount >= MAX_ACTIVE_AGENTS_PER_SESSION) {
+    if (this.#full(sessionId)) {
       return {
+        cause: "full",
         denied: `Active subagent limit (${MAX_ACTIVE_AGENTS_PER_SESSION}) reached for this session. Close an existing agent with close_agent before resuming "${agentId}".`,
       };
     }
     // Reserve the slot synchronously, before any async work, exactly as spawn_agent does.
-    this.#reservedSpawnsBySession.set(sessionId, reservedCount + 1);
-    let reservationReleased = false;
-    const releaseReservation = () => {
-      if (reservationReleased) return;
-      reservationReleased = true;
-      const cur = this.#reservedSpawnsBySession.get(sessionId) ?? 0;
-      if (cur <= 1) this.#reservedSpawnsBySession.delete(sessionId);
-      else this.#reservedSpawnsBySession.set(sessionId, cur - 1);
-    };
+    const releaseReservation = this.#reserveSlot(sessionId);
     const sessionEpoch = this.#sessionCloseEpoch.get(sessionId) ?? 0;
     const allPluginsEpoch = this.#allPluginsCloseEpoch;
     const pluginEpochs = new Map(
@@ -3118,7 +3159,10 @@ export class BrainSubagentCoordinator {
       record.plugins.some(
         (name) => (this.#pluginCloseEpoch.get(name) ?? 0) !== pluginEpochs.get(name),
       );
-    const cancelled = { denied: `Resuming subagent "${agentId}" was cancelled.` };
+    const cancelled: ResumeDenied = {
+      cause: "invalidated",
+      denied: `Resuming subagent "${agentId}" was cancelled.`,
+    };
 
     let pluginRuntime: PluginSubagentRuntime | undefined;
     let operator: OperatorContract | undefined;
@@ -3147,6 +3191,7 @@ export class BrainSubagentCoordinator {
           }
           if (!portablePluginAvailableInSession(pkg, sessionContext)) {
             return {
+              cause: "call-only",
               denied: `Subagent "${agentId}" cannot be resumed: plugin "${name}" is only available in phone-call sessions.`,
             };
           }
@@ -3241,7 +3286,8 @@ export class BrainSubagentCoordinator {
     } catch (error) {
       await discard();
       const safeErr = sanitizeText(error instanceof Error ? error.message : String(error));
-      return { denied: `Could not resume subagent "${agentId}": ${safeErr}` };
+      if (invalidated()) return cancelled;
+      return { cause: "reopen", denied: `Could not resume subagent "${agentId}": ${safeErr}` };
     } finally {
       releaseReservation();
     }
@@ -3396,7 +3442,8 @@ export class BrainSubagentCoordinator {
               if (!live.taskId || live.look || approvalId || result.outcome !== "unknown")
                 return "Only an unfinished lookup for an owner request can use lookAgain. File unknown without a purchase handover.";
               const now = Date.now();
-              const due = now + Math.ceil(plan.afterSeconds * 1000);
+              const delayMs = Math.ceil(plan.afterSeconds * 1000);
+              const due = now + delayMs;
               const deadline = lookup?.deadline ?? now + Math.ceil(plan.withinSeconds * 1000);
               if (
                 !Number.isSafeInteger(due) ||
@@ -3405,7 +3452,7 @@ export class BrainSubagentCoordinator {
               )
                 return "Give a delay and a finite deadline that leaves time to read after that delay.";
               if (lookup) {
-                this.results.defer(runId, { question: lookup.question, deadline, due });
+                this.results.defer(runId, { question: lookup.question, delayMs, deadline, due });
                 deferred = true;
                 return;
               }
@@ -3416,7 +3463,7 @@ export class BrainSubagentCoordinator {
                     live,
                     runId,
                     plan.about,
-                    { question: plan.question, due, deadline },
+                    { question: plan.question, delayMs, due, deadline },
                     sources,
                   );
                 return reason;
@@ -3442,11 +3489,15 @@ export class BrainSubagentCoordinator {
       let isRunSettled = false;
       const settleRun = () => {
         if (lookup && this.#closed) return;
-        if (lookup && live.isBrokenOff) {
+        if (lookup && live.isBrokenOff && this.#revokedPlugin(live)) {
           this.results.settle(lookup.seq, "failed", LOOKUP_UNAVAILABLE);
           return;
         }
-        if (lookup && deferred && this.results.pendingLookups(live.agentId).length) {
+        if (
+          lookup &&
+          (deferred || live.isBrokenOff) &&
+          this.results.pendingLookups(live.agentId).length
+        ) {
           this.#options.store.updateStatus(live.agentId, "running");
           return;
         }
@@ -3684,7 +3735,8 @@ export class BrainSubagentCoordinator {
   /** Closes a worker although nobody has called its job off. */
   #breakOff(live: LiveSubagent, resumable = false): Promise<void> {
     live.isBrokenOff = true;
-    return this.#closeLive(live, resumable);
+    // Invalidation closes the old runtime. An interrupted read can reopen on the new one.
+    return this.#closeLive(live, resumable || this.results.pendingLookups(live.agentId).length > 0);
   }
 
   async #closeLive(live: LiveSubagent, resumable = false): Promise<void> {
@@ -3715,6 +3767,7 @@ export class BrainSubagentCoordinator {
       } finally {
         if (this.#live.get(live.agentId) === live) {
           this.#live.delete(live.agentId);
+          for (const wake of this.#slotWaiters) wake(live.voiceSessionId);
         }
       }
     })();

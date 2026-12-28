@@ -190,6 +190,7 @@ export type Interim = {
 
 export type PendingLookup = {
   question: string;
+  delayMs: number;
   due: number;
   deadline: number;
 };
@@ -630,7 +631,7 @@ export class WorkerResultStore {
     return this.#db()
       .query<LookupRun, string[]>(`
       SELECT seq, agent_id AS agentId, task_id AS taskId, about,
-        lookup ->> 'question' AS question,
+        lookup ->> 'question' AS question, lookup ->> 'delayMs' AS delayMs,
         lookup ->> 'due' AS due, lookup ->> 'deadline' AS deadline
       FROM brain_worker_runs WHERE lookup IS NOT NULL ${agentId ? "AND agent_id = ?" : ""}`)
       .all(...(agentId ? [agentId] : []));

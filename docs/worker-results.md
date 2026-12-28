@@ -91,10 +91,15 @@ Filing again after the card does not start another read. The new worker gets the
 same sources. It cannot send or order anything.
 
 The read stays in open work between checks. After a restart a due read can safely run again, even if
-the daemon stopped mid-read. The worker can choose a fresh delay while the source is still getting
-ready. Its first deadline stands. A stop or an answer to the same part of this request ends the
-wait. Kate can also close the handle when the owner has the answer another way. The call, or the
-usual job alert after it, brings the result or a final failure when time runs out.
+the daemon stopped mid-read. A full session waits for a free place. A plugin update lets the read
+resume after the swap. If the worker cannot reopen, the last delay it chose applies again. A disabled
+source or one now limited to a phone line ends the read with a reason the owner can hear. A phone
+line itself cannot file a report or schedule a read. The worker can choose a fresh delay while the
+source is still getting ready. Its first deadline stands.
+
+A stop or an answer to the same part of this request ends the wait. Kate can also close the handle
+when the owner has the answer another way. The call, or the usual job alert after it, brings the
+result or a final failure when time runs out.
 
 ## A later look at a purchase
 
