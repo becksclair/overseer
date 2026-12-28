@@ -7,6 +7,7 @@ import {
   outcomes,
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
+import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { task } from "./brain-driver-fixture.ts";
@@ -17,7 +18,9 @@ import {
   putPhoneLineSettings,
   settledTurn,
 } from "./phone-runtime-fixture.ts";
-import { startTypedWork, type Step, write } from "./typed-work-fixture.ts";
+import { PhoneReadings } from "./phone-readings.ts";
+import { AndroidHandoffs } from "./android-handoffs.ts";
+import { codingLane, startTypedWork, type Step, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -28,12 +31,28 @@ const line = {
   callerNumber: "+12025550129",
   callDirection: "inbound" as const,
 };
-async function setup({ unlock = true } = {}) {
+async function setup({
+  unlock = true,
+  gateway,
+  extra,
+}: {
+  unlock?: boolean;
+  gateway?: OpenAiLiveGateway;
+  extra?: Parameters<typeof startTypedWork>[0];
+} = {}) {
   const calls = new FakePhoneRealtime();
-  const work = await startTypedWork({ openAiRealtime: calls }, { isOn: true });
+  const work = await startTypedWork(
+    (ledger) => ({
+      openAiRealtime: gateway ?? calls,
+      ...(typeof extra === "function" ? extra(ledger) : extra),
+    }),
+    { isOn: true },
+  );
   const { runtime, ledger } = work;
   enrollPhone(ledger, "pocket");
   const { socket } = await work.owner("chat", "pocket", {
+    codingApprovalCards: 1,
+    draftCards: 1,
     actionApprovalCards: 1,
     pluginApprovalCards: 1,
     messageApprovalCards: 1,
@@ -49,6 +68,8 @@ async function setup({ unlock = true } = {}) {
   const phone = await connect(runtime.port!, sessionId, {
     type: "start",
     owner: "desktop",
+    codingApprovalCards: 1,
+    draftCards: 1,
     actionApprovalCards: 1,
     pluginApprovalCards: 1,
     messageApprovalCards: 1,
@@ -189,6 +210,8 @@ test("an owner who opens their app later gets the pending card", async () => {
   await until(() => work.runtime.waitingCards(sessionId).length > 0 || finished() > 0);
   expect(finished()).toBe(0);
   const owner = await work.owner("chat", "pocket", {
+    codingApprovalCards: 1,
+    draftCards: 1,
     actionApprovalCards: 1,
     pluginApprovalCards: 1,
     messageApprovalCards: 1,
@@ -251,4 +274,189 @@ test("no request notice for a failed attempt or just the passphrase", async () =
     });
   expect(work.runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
   expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toEqual([]);
+});
+
+async function incoming() {
+  let receive!: (data: string) => void;
+  let runtime!: Awaited<ReturnType<typeof startTypedWork>>["runtime"];
+  const judged: string[] = [];
+  const diagnostics: unknown[] = [];
+  const errors: unknown[] = [];
+  const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    timing: { userTurnGapMs: 1, missedDelegationMs: 1 },
+    fetch: async () =>
+      Response.json({ session: { id: "rtc_" + sessionId }, transport: { sdp: "v=0\r\nanswer" } }),
+    socketFactory: async () => ({
+      on(event, callback) {
+        if (event === "open") queueMicrotask(callback);
+        if (event === "message") receive = callback;
+      },
+      send() {},
+      close() {},
+    }),
+    classify: async ({ dialogue }) => {
+      judged.push(dialogue.at(-1)!.text);
+      return "delegate";
+    },
+    isPhoneAuthLocked: (id) => runtime?.sessionAuthState(id) === "owner_locked",
+    isExternalPhoneSession: (id) => runtime?.sessionTrustTier(id) === "external_phone",
+    onTurn: (turn) => runtime.recordVoiceTurn(turn),
+    onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+    onDiagnostic: (event) => diagnostics.push(event),
+    onError: (error) => errors.push(error),
+  });
+  const result = await setup({ unlock: false, gateway });
+  runtime = result.work.runtime;
+  const hear = (delta: string, start_ms = 1000) =>
+    receive(
+      JSON.stringify({
+        type: "session.input_transcript.delta",
+        event_id: crypto.randomUUID(),
+        delta,
+        start_ms,
+        end_ms: start_ms + 500,
+      }),
+    );
+  const hang = async () =>
+    expect(
+      (await openAiCall(runtime, "DELETE", { sessionId, connectionEpoch: result.phone.epoch })).ok,
+    ).toBe(true);
+  return { ...result, hear, hang, judged, diagnostics, errors };
+}
+
+for (const kind of ["coding", "draft"] as const)
+  test(`the owner's app can approve ${kind} work from a call`, async () => {
+    const jobs: string[] = [];
+    const { ask, phone, screen, finished } = await setup({
+      extra: (ledger) => ({
+        codingWorkers: codingLane(ledger, jobs),
+        draftTransport: {
+          channel: "Post",
+          async send(message) {
+            jobs.push(message.body);
+            return { status: "sent", messageRef: "post" };
+          },
+        },
+      }),
+    });
+    const body = "Check the window.";
+    await ask("Pass this on.", [
+      kind === "coding"
+        ? ["delegate_coding", { task: body }]
+        : [
+            "draft_message",
+            { recipient: { name: "Pat", address: "pat@example.test" }, subject: "Hi", body },
+          ],
+    ]);
+    await until(() => screen.shown().open.length > 0 || finished() > 0);
+    const card = screen.shown().open[0]!;
+    expect(card?.sessionId).toBe(sessionId);
+    expect(jobs).toEqual([]);
+    expect(
+      phone.messages.filter(
+        (m) => (m.type === "action.approval" && m.approval) || (m.type === "draft.card" && m.draft),
+      ),
+    ).toEqual([]);
+    const answer =
+      card.kind === "draft" && card.card.state === "pending"
+        ? screen.respond(
+            card,
+            "DraftRespond",
+            {
+              action: "send",
+              draftId: card.cardId,
+              revision: card.card.revision,
+              revisionHash: card.card.revisionHash,
+            },
+            "send",
+          )
+        : screen.approval(card);
+    screen.elsewhere(answer);
+    expect(await screen.reply(answer)).toMatchObject({ type: "command" });
+    await until(() => finished() === 1);
+    expect(jobs).toEqual([body]);
+  });
+
+test("nearby places and weather use the owner's paired phone, and a place can go back to it", async () => {
+  const here = { latitude: 35, longitude: 10 },
+    there = { latitude: 51, longitude: 7 };
+  const fixes: unknown[] = [],
+    weather: unknown[] = [];
+  const now = Date.now();
+  let readings!: PhoneReadings;
+  const { work, ledger, ask, finished, phone } = await setup({
+    extra: (store) => ({
+      phoneReadings: (readings = new PhoneReadings(
+        store.database,
+        (id) => id === "pocket",
+        async () => {
+          readings.accept("pocket", {
+            kind: "location",
+            revision: 2,
+            canRefresh: true,
+            requested: true,
+            reading: { ...here, observedAt: new Date(now).toISOString() },
+          });
+        },
+        () => now,
+      )),
+      findPlaces: async (_query, center) => {
+        fixes.push(center);
+        return [{ ...center, name: "Blue Pharmacy", address: "19 Quay" }];
+      },
+      resolveArea: async () => there,
+      fetchLocalWeather: async (point) => {
+        weather.push(point);
+        return {
+          brief: "Fair",
+          observedAt: now,
+          readings: { temperatureC: 27, apparentTemperatureC: 26, wmoCode: 1 },
+        };
+      },
+    }),
+  });
+  const handoffs = new AndroidHandoffs(ledger.database);
+  handoffs.register("pocket", "fixture");
+  readings.accept("pocket", { kind: "location", revision: 1, canRefresh: true });
+  await ask("Find a pharmacy and check the weather.", [
+    ["find_nearby_place", { query: "Pharmacy" }],
+    ["get_call_weather", {}],
+  ]);
+  await until(() => finished() === 1);
+  expect(fixes).toEqual([here]);
+  expect(weather).toEqual([here]);
+  const answer = JSON.parse(work.requests[1]!.text).at(-1).content;
+  const placeId = answer.match(/"placeId":"([^"]+)"/)?.[1];
+  expect(placeId).toBeTruthy();
+  await ask("Send directions, then check there.", [
+    ["send_walking_directions_to_phone", { placeId }],
+    ["find_nearby_place", { query: "Pharmacy", center: there }],
+    ["get_call_weather", { area: "Winding Quay" }],
+  ]);
+  await until(() => finished() === 2);
+  expect(fixes).toEqual([here, there]);
+  expect(weather).toEqual([here, there]);
+  expect(handoffs.pending("pocket")).toHaveLength(1);
+  expect(phone.messages.filter((m) => m.type === "phone.action")).toEqual([]);
+});
+
+test("without a paired location the owner can still name a center", async () => {
+  const center = { latitude: 45, longitude: 10 };
+  const calls: unknown[] = [];
+  const { work, ask, finished } = await setup({
+    extra: {
+      findPlaces: async (_query, point) => {
+        calls.push(point);
+        return [];
+      },
+    },
+  });
+  await ask("Is there a chemist nearby?", [
+    ["find_nearby_place", { query: "Pharmacy" }],
+    ["find_nearby_place", { query: "Pharmacy", center }],
+  ]);
+  await until(() => finished() === 1);
+  expect(work.requests[1]!.text).toContain("No fresh location");
+  expect(calls).toEqual([center]);
 });

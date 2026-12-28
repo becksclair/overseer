@@ -57,7 +57,14 @@ afterEach(async () => {
 });
 
 /** Where a request comes from, which decides the tools that it gets. */
-type From = "computer" | "phone app" | "voice call" | "phone call" | "contact" | "drive";
+type From =
+  | "computer"
+  | "phone app"
+  | "voice call"
+  | "phone call"
+  | "unlocked"
+  | "contact"
+  | "drive";
 
 /** Everything the service can bind, with the owner's plugins and phone line at full access. */
 async function everything(from: From) {
@@ -216,7 +223,7 @@ async function everything(from: From) {
       canPeekContext: () => true,
       isVoiceCallActive: () => from === "voice call",
       requestVoiceCallEnd: noted("end_voice_call"),
-      isPhoneCallSession: () => from === "phone call",
+      isPhoneCallSession: () => from === "phone call" || from === "unlocked",
       phoneCallBinding: (sessionId) =>
         recorded(
           bindPhoneCallTools({
@@ -259,7 +266,7 @@ async function everything(from: From) {
       : from === "drive"
         ? { kind: from }
         : undefined;
-  const isSpoken = from === "voice call";
+  const isSpoken = from === "voice call" || from === "unlocked";
   /** The tools of a request, as the runtime binds them. */
   const bind = () =>
     service.service.bindOperatorTools(
@@ -271,11 +278,15 @@ async function everything(from: From) {
       lookup,
       false,
       isSpoken,
-      from === "phone call" ? { trustTier: "owner" } : undefined,
+      from === "phone call"
+        ? { trustTier: "owner" }
+        : from === "unlocked"
+          ? { trustTier: "owner", authState: "owner_unlocked" }
+          : undefined,
       {
         progress: () => progress,
         previousTask: { learn: noted("learn"), isCorrectable: noted("correct", true) },
-        ...(from === "computer" && {
+        ...((from === "computer" || from === "unlocked") && {
           objectives: new ObjectiveTool(
             service.ledger,
             { sessionId: "owner", lane: "work" },
@@ -394,4 +405,38 @@ test("a tool that nobody has judged asks, and binding it is an error", async () 
   );
   await other.connect("owner", "desktop", CARDS);
   expect(() => other.offered("owner")).toThrow(UnjudgedToolError);
+});
+
+const names = async (from: From) => {
+  const at = await everything(from);
+  at.progress.isOwnerSilent = false;
+  return at.bind().tools.map(({ name }) => name);
+};
+
+test("an unlocked owner can reach the tools of chat and its selected lookups", async () => {
+  const line = await names("unlocked");
+  const chat = new Set([
+    ...(await names("computer")),
+    ...(await names("drive")),
+    ...(await names("contact")),
+  ]);
+  // These open a link or map in the app holding the session. A bridge is not that app.
+  expect([...chat].filter((name) => !line.includes(name)).toSorted()).toEqual([
+    "open_link",
+    "open_map",
+    "walk_to_place",
+  ]);
+  expect(line.length).toBe(new Set(line).size);
+  for (const name of [
+    "drive_doc_modified_time",
+    "contacts_find_name",
+    "delegate_coding",
+    "coding_status",
+    "js",
+    "op_resolve_secret",
+    "draft_message",
+    "find_procedures",
+    "get_call_weather",
+  ])
+    expect(chat.has(name)).toBe(true);
 });
