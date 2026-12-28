@@ -222,6 +222,14 @@ public class MainActivity extends BridgeActivity {
         pendingPhoneInboxAction = null;
     }
 
+    void showUpdateStatus() {
+        if (!pageReady || bridge == null) return;
+        String status = getSharedPreferences("release-updates", 0).getString("status", "");
+        JSObject data = new JSObject();
+        data.put("status", status);
+        bridge.triggerWindowJSEvent("overseer-update", data.toString());
+    }
+
     void firstScreenReady() {
         if (pageReady || bridge == null) return;
         WebView view = bridge.getWebView();
@@ -256,6 +264,7 @@ public class MainActivity extends BridgeActivity {
     private void finishLaunch(boolean animate) {
         if (pageReady) return;
         pageReady = true;
+        if (!BuildConfig.DEBUG) showUpdateStatus();
         cancelSystemSplashExit();
         if (bridge != null) {
             WebView view = bridge.getWebView();
@@ -325,10 +334,7 @@ public class MainActivity extends BridgeActivity {
         SecureCredentialPlugin.foregroundChanged(true, outcome.autoStart(), outcome.autoStart() ? outcome.id() : 0L);
         phoneActions.resumeLocationIfReady();
         phoneActions.resumeMotionIfReady();
-        if (!BuildConfig.DEBUG) {
-            if (outcome.invoked()) ReleaseUpdates.resumeDeferred(this);
-            else ReleaseUpdates.resume(this);
-        }
+        if (!BuildConfig.DEBUG) ReleaseUpdates.resume(this, outcome.invoked());
     }
 
     @Override

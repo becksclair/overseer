@@ -2328,7 +2328,7 @@ final class PhoneLineCallController {
     }
 
     @SuppressLint("MissingPermission")
-    private boolean isCellularCallLiveForCompanion() {
+    boolean isCellularCallLive() {
         if (companionGuard.isCellularCallCurrentlyLive()) {
             return true;
         }
@@ -2362,7 +2362,7 @@ final class PhoneLineCallController {
         if (companionGuard.hasActiveOrTakenOverCall()) {
             return CommandOutcome.failure("An Overseer companion outbound call is already active or taken over");
         }
-        if (isCellularCallLiveForCompanion()) {
+        if (isCellularCallLive()) {
             return CommandOutcome.failure("Cannot place companion outbound call while another cellular call is active");
         }
         String pairing = SecureCredentialPlugin.pairing(appContext);

@@ -916,3 +916,19 @@ button:active:not(:disabled) {
 .chat-drawer[data-open="false"] #phone-choice {
   display: none;
 }
+
+.release-update {
+  flex: none;
+  align-self: center;
+  margin: 0 0.75rem 0.5rem;
+  padding: 0.25rem 0.75rem;
+  border-radius: 1rem;
+  color: var(--t3-primary-text);
+  background: var(--t3-card);
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.chat-drawer[data-open="false"] .release-update {
+  display: none;
+}

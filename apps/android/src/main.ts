@@ -1536,6 +1536,13 @@ document.addEventListener("overseer-appearance-change", () => {
 });
 document.addEventListener("overseer-panel-change", () => syncSystemBars(callField));
 syncNativeAppearance();
+window.addEventListener("overseer-update", (event) => {
+  const { status } = event as Event & { status: string };
+  for (const label of document.querySelectorAll<HTMLElement>(".release-update")) {
+    label.textContent = status;
+    label.hidden = !status;
+  }
+});
 window.addEventListener("overseer-system-bars-reset", () => {
   lastBarStyles = undefined;
   syncSystemBars(callField);

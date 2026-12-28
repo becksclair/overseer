@@ -1,0 +1,144 @@
+package com.heliasar.overseer;
+
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.util.Log;
+import androidx.annotation.NonNull;
+import androidx.core.app.NotificationCompat;
+import androidx.work.Constraints;
+import androidx.work.ExistingPeriodicWorkPolicy;
+import androidx.work.ExistingWorkPolicy;
+import androidx.work.NetworkType;
+import androidx.work.OneTimeWorkRequest;
+import androidx.work.PeriodicWorkRequest;
+import androidx.work.WorkManager;
+import androidx.work.Worker;
+import androidx.work.WorkerParameters;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
+import okhttp3.Call;
+import okhttp3.HttpUrl;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+
+/** Interruptible work: Android can stop a transfer at any point and resume it in another job. */
+public final class ReleaseUpdateWorker extends Worker {
+    private static final String CHANNEL = "release-updates";
+    private static final int NOTICE = 7301;
+    private static final OkHttpClient HTTP = new OkHttpClient.Builder()
+        .followRedirects(false).readTimeout(2, TimeUnit.MINUTES).build();
+    private static final ReentrantLock TRANSFER = new ReentrantLock();
+    private volatile Call call;
+    private NotificationCompat.Builder notification;
+    private int lastPercent = -2;
+
+    public ReleaseUpdateWorker(@NonNull Context context, @NonNull WorkerParameters params) {
+        super(context, params);
+    }
+
+    static void schedule(Context context) {
+        WorkManager manager = WorkManager.getInstance(context);
+        Constraints network = new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build();
+        manager.enqueueUniquePeriodicWork(CHANNEL + "-poll", ExistingPeriodicWorkPolicy.KEEP,
+            new PeriodicWorkRequest.Builder(ReleaseUpdateWorker.class, 1, TimeUnit.HOURS)
+                .setInitialDelay(1, TimeUnit.HOURS).setConstraints(network).build());
+        manager.enqueueUniqueWork(CHANNEL, ExistingWorkPolicy.KEEP,
+            new OneTimeWorkRequest.Builder(ReleaseUpdateWorker.class).setConstraints(network).build());
+    }
+
+    @Override public void onStopped() {
+        Call active = call;
+        if (active != null) active.cancel();
+    }
+
+    private Response get(Request request) throws IOException {
+        call = HTTP.newCall(request);
+        if (isStopped()) throw new IOException("Update stopped");
+        return call.execute();
+    }
+
+    @Override @NonNull public Result doWork() {
+        HttpUrl root = ReleaseUpdates.ROOT;
+        if (root == null || !TRANSFER.tryLock()) return Result.success();
+        Context context = getApplicationContext();
+        File directory = ReleaseUpdates.directory(context);
+        ReleaseApk next = null;
+        try {
+            File[] legacy = context.getCacheDir().listFiles((dir, name) ->
+                name.equals("overseer-system-update.apk") || (name.startsWith("overseer-update-") && name.endsWith(".apk")));
+            if (legacy != null) for (File file : legacy) file.delete();
+
+            ReleaseApk ready = ReleaseApk.ready(directory, root, BuildConfig.VERSION_CODE);
+            try (Response response = get(new Request.Builder().url(root.resolve("stable/android.json")).build())) {
+                if (response.code() != 200) throw new IOException("Release server returned " + response.code());
+                next = ReleaseApk.parse(root, response.peekBody(16 * 1024).string());
+            }
+            if (next.version() <= BuildConfig.VERSION_CODE || (ready != null && ready.version() >= next.version())) {
+                ReleaseApk.clean(directory, ready, null);
+                if (ready == null) clear(context);
+                return Result.success();
+            }
+
+            Files.createDirectories(directory.toPath());
+            ReleaseApk.clean(directory, ready, next);
+            File apk = next.file(directory);
+            progress(apk.length(), -1);
+            try (Response response = get(next.request(apk.length()))) {
+                next.append(apk, response, this::progress);
+            }
+            show("Verifying update…", -1, true);
+            next.publish(directory, (file, version, name) -> ReleaseUpdates.verifyPackage(context, file, version, name));
+            ReleaseApk.clean(directory, next, null);
+            show("Update ready", -1, false);
+            ReleaseUpdates.downloaded();
+            return Result.success();
+        } catch (Exception e) {
+            Log.w("OverseerUpdates", "Will retry update", e);
+            if (next != null) {
+                String saved = lastPercent > 0 && lastPercent < 100 ? " at " + lastPercent + "%" : "";
+                show("Update paused" + saved + " · Will retry", lastPercent, false);
+            }
+            return Result.retry();
+        } finally {
+            TRANSFER.unlock();
+        }
+    }
+
+    private void progress(long bytes, long total) throws IOException {
+        if (isStopped()) throw new IOException("Update stopped");
+        int percent = total > 0 ? (int) (bytes * 100 / total) : -1;
+        if (lastPercent == percent) return;
+        lastPercent = percent;
+        show("Downloading update" + (percent < 0 ? "…" : " · " + percent + "%"), percent, true);
+    }
+
+    static void clear(Context context) {
+        context.getSystemService(NotificationManager.class).cancel(NOTICE);
+        ReleaseUpdates.status(context, "");
+    }
+
+    private void show(String text, int percent, boolean ongoing) {
+        Context context = getApplicationContext();
+        ReleaseUpdates.status(context, text);
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (!manager.areNotificationsEnabled()) return;
+        if (notification == null) {
+            manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Updates", NotificationManager.IMPORTANCE_LOW));
+            PendingIntent open = PendingIntent.getActivity(context, 0,
+                new Intent(context, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+            notification = new NotificationCompat.Builder(context, CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle("Overseer").setContentIntent(open).setOnlyAlertOnce(true);
+        }
+        manager.notify(NOTICE, notification.setContentText(text).setOngoing(ongoing)
+            .setProgress(percent >= 0 ? 100 : 0, Math.max(0, percent), ongoing && percent < 0)
+            .build());
+    }
+}
