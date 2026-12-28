@@ -1326,14 +1326,14 @@ The daemon rechecks the file during each lookup. Removing it, making it public o
 selection or Google grant withholds the result, even during a lookup. A Calendar lookup then says
 that the calendar is unknown, not empty, and that Overseer needs a restart. The next lookup uses a
 rotated Fastmail token. Restart the daemon to change a selection or Google grant. Until then,
-restore the original file to resume reads, except for Drive as described below. Kate can search
-Fastmail again in the same request. The selected Google tools each allow one read per request.
+restore the original file to resume reads, except for Drive as described below. Kate can repeat a
+Fastmail or Google lookup while the request and its selection remain active.
 
 For Contacts, set `groupResourceName` to the group's resource name, such as `contactGroups/abc123`.
 Each lookup also needs a name you choose for that request. In the packaged Mac app running its own
 daemon, with no task running and no attachments, send `/contact` by itself and enter the start of a
 name in the dialog. **Find** sends one generic task, with the name kept out of the prompt and
-memory capture. The selection is used once and never reused after a reconnect or restart. A name
+memory capture. The selection lasts for that request and expires on reconnect or restart. A name
 typed after `/contact` is refused. The prefix can match the start of the display name, given name
 or family name. Matching is case-sensitive. The model receives matching display names and they
 can remain in the conversation.
@@ -1342,8 +1342,8 @@ For Drive, enable the Drive and Picker APIs. During the separate OAuth grant, us
 [desktop picker](https://developers.google.com/workspace/drive/picker/guides/desktop-mobile-picker)
 to choose one Google Doc. Save the single returned `picked_file_ids` value as `fileId` alongside
 the grant fields. Google's [`drive.file` scope](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
-also permits creating files and editing files shared with the app. Overseer makes one metadata
-GET for the configured ID, checks that the file is a Google Doc outside the trash and returns
+also permits creating files and editing files shared with the app. On each lookup, Overseer
+requests metadata for the configured ID, checks that it is a Google Doc outside the trash and returns
 only `modifiedTime`. It never lists files or fetches document text. Restart after rewriting or
 replacing the config file, even if you pick the same document again.
 

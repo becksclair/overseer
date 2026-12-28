@@ -110,7 +110,7 @@ test("the owner's prefix finds names in the selected group with only a contacts.
   ]);
 });
 
-test("each dispatch gets one read however often it is bound, and malformed calls keep it", async () => {
+test("repeat lookups keep the selected prefix and reject a different one", async () => {
   const { configure, people } = await fixture();
   const read = configure()!;
   const first = read.bind(scopeOf("a"), () => true, "Ada")!;
@@ -121,13 +121,11 @@ test("each dispatch gets one read however often it is bound, and malformed calls
   expect(await again.invoke(googleContactsReadToolName, {}, call)).toMatchObject({
     kind: "untrusted",
   });
-  expect(await first.invoke(googleContactsReadToolName, {}, call)).toEqual({
-    kind: "denied",
-    reason: "Contacts read already attempted",
+  expect(await first.invoke(googleContactsReadToolName, {}, call)).toMatchObject({
+    kind: "untrusted",
   });
-  expect(read.bind(scopeOf("a"), () => true, "Ada")).toBeUndefined();
-  expect(read.bind(scopeOf("b"), () => true, "Ada")).toBeDefined();
-  expect(people).toHaveLength(2);
+  expect(read.bind(scopeOf("a"), () => true, "Ada")).toBeDefined();
+  expect(people).toHaveLength(4);
 });
 
 test.each([
@@ -206,34 +204,15 @@ test.each([
   rejection(() => configure());
 });
 
-test("two bindings of one dispatch invoked together make one read", async () => {
+test("two bindings of one dispatch can read concurrently", async () => {
   const { configure, people } = await fixture();
   const read = configure()!;
   const bindings = [0, 1].map(() => read.bind(scopeOf("a"), () => true, "Ada")!);
   const results = await Promise.all(
     bindings.map((binding) => binding.invoke(googleContactsReadToolName, {}, call)),
   );
-  expect(results.map((result) => (result as { kind: string }).kind).toSorted()).toEqual([
-    "denied",
-    "untrusted",
-  ]);
-  expect(people).toHaveLength(2);
-});
-
-test("only dispatches that are no longer authorized are forgotten past the cap", async () => {
-  const { configure, state } = await fixture();
-  state.peopleFail = true;
-  const read = configure()!;
-  const live = { current: true };
-  await read
-    .bind(scopeOf("held"), () => live.current, "Ada")!
-    .invoke(googleContactsReadToolName, {}, call);
-  for (let index = 0; index < 1100; index++)
-    await read
-      .bind(scopeOf(`done-${index}`), () => false, "Ada")!
-      .invoke(googleContactsReadToolName, {}, call);
-  expect(read.bind(scopeOf("held"), () => live.current, "Ada")).toBeUndefined();
-  expect(read.bind(scopeOf("done-0"), () => true, "Ada")).toBeDefined();
+  for (const result of results) expect(result).toMatchObject({ kind: "untrusted" });
+  expect(people).toHaveLength(4);
 });
 
 test("a config rewritten during the exchange discards the token", async () => {
@@ -269,19 +248,22 @@ test("the owner's prefix appears in no denial or failure", async () => {
   for (const result of results) expect(JSON.stringify(result)).not.toContain(prefix);
 });
 
-test("a requeued run keeps a spent dispatch closed past the cap", async () => {
-  const { configure, state } = await fixture();
-  state.peopleFail = true;
+test("retry uses the live prefix binding and cannot revive an expired run", async () => {
+  const { configure, state, people } = await fixture();
   const read = configure()!;
-  const firstRun = { current: true };
-  await read
-    .bind(scopeOf("held"), () => firstRun.current, "Ada")!
-    .invoke(googleContactsReadToolName, {}, call);
-  firstRun.current = false;
-  expect(read.bind(scopeOf("held"), () => true, "Ada")).toBeUndefined();
-  for (let index = 0; index < 1100; index++)
-    await read
-      .bind(scopeOf(`done-${index}`), () => false, "Ada")!
-      .invoke(googleContactsReadToolName, {}, call);
-  expect(read.bind(scopeOf("held"), () => true, "Ada")).toBeUndefined();
+  let live = true;
+  const first = read.bind(scopeOf("held"), () => live, "Ada")!;
+  const lookup = () => first.invoke(googleContactsReadToolName, {}, call);
+  state.peopleFail = true;
+  expect(await lookup()).toEqual(unavailable);
+  state.peopleFail = false;
+  expect(await lookup()).toMatchObject({ kind: "untrusted" });
+  live = false;
+  const next = read.bind(scopeOf("held"), () => true, "Ada")!;
+  const before = people.length;
+  expect(await lookup()).toEqual(revoked);
+  expect(people).toHaveLength(before);
+  expect(await next.invoke(googleContactsReadToolName, {}, call)).toMatchObject({
+    kind: "untrusted",
+  });
 });

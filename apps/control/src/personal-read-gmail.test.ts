@@ -104,7 +104,7 @@ test("the selected label's counts come back with only a gmail.metadata token", a
   expect(gmail).toEqual([{ url: labelUrl, authorization: `Bearer ${accessToken}` }]);
 });
 
-test("each dispatch gets one read however often it is bound, and malformed calls keep it", async () => {
+test("repeat Gmail reads keep the selected label and reject a different one", async () => {
   const { configure, gmail } = await fixture();
   const read = configure()!;
   expect(await invoke(read, "a", { labelId: "INBOX" })).toMatchObject({ kind: "denied" });
@@ -113,29 +113,9 @@ test("each dispatch gets one read however often it is bound, and malformed calls
   const results = await Promise.all(
     [first, again].map((binding) => binding.invoke(gmailLabelReadToolName, {}, call)),
   );
-  expect(results).toContainEqual(counts);
-  expect(results).toContainEqual({ kind: "denied", reason: "Gmail read already attempted" });
-  expect(read.bind(scopeOf("a"), () => true)).toBeUndefined();
-  expect(await invoke(read, "b")).toEqual(counts);
-  expect(gmail).toHaveLength(2);
-});
-
-test("past the cap, only dispatches no longer authorized by any run regain a read", async () => {
-  const { configure } = await fixture();
-  const read = configure()!;
-  const firstRun = { current: true };
-  await read
-    .bind(scopeOf("held"), () => firstRun.current)!
-    .invoke(gmailLabelReadToolName, {}, call);
-  await read.bind(scopeOf("done"), () => false)!.invoke(gmailLabelReadToolName, {}, call);
-  // A requeued run binds the same scope after the first run's check has gone false.
-  firstRun.current = false;
-  expect(read.bind(scopeOf("held"), () => true)).toBeUndefined();
-  // A late bind from the finished run must not hide the live one.
-  expect(read.bind(scopeOf("held"), () => firstRun.current)).toBeUndefined();
-  for (let index = 0; index < 1100; index++) read.bind(scopeOf(`other-${index}`), () => false);
-  expect(read.bind(scopeOf("held"), () => true)).toBeUndefined();
-  expect(read.bind(scopeOf("done"), () => true)).toBeDefined();
+  expect(results).toEqual([counts, counts]);
+  expect(await invoke(read, "a")).toEqual(counts);
+  expect(gmail).toHaveLength(3);
 });
 
 test("a config that becomes unusable while binding offers nothing instead of throwing", async () => {
@@ -218,7 +198,7 @@ test.each([
   rejection(() => configure());
 });
 
-test("two independent runs of one session can each read the label once", async () => {
+test("independent runs can refresh Gmail counts until cancelled", async () => {
   const { configure, gmail } = await fixture();
   const ledger = new Ledger(":memory:");
   using _ = { [Symbol.dispose]: () => ledger.close() };
@@ -227,8 +207,9 @@ test("two independent runs of one session can each read the label once", async (
     const run = new AbortController();
     const reads = ownerReads(options, ledger, { sessionId: "ongoing", signal: run.signal });
     expect(await reads.invoke(gmailLabelReadToolName, {}, call)).toEqual(counts);
-    expect(await reads.invoke(gmailLabelReadToolName, {}, call)).toMatchObject({ kind: "denied" });
+    expect(await reads.invoke(gmailLabelReadToolName, {}, call)).toEqual(counts);
     run.abort();
+    expect(await reads.invoke(gmailLabelReadToolName, {}, call)).toMatchObject({ kind: "denied" });
   }
-  expect(gmail).toHaveLength(2);
+  expect(gmail).toHaveLength(4);
 });
