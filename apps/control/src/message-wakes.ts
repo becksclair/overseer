@@ -32,7 +32,6 @@ export class MessageWakes {
 
   /** Inside recordWhatsApp, after a new direct message has been accepted. */
   offer({ key, title, summary, time, chatKey, whatsappMessage }: WhatsAppUpdate) {
-    // Only search_messages on a confirmed incoming direct message supplies both.
     if (!chatKey || !whatsappMessage || this.#closed || !this.options.available()) return;
     this.database
       .query("INSERT INTO pending_message_wakes VALUES (?, ?, ?, ?, ?)")

@@ -1,5 +1,6 @@
 import { expect, jest, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { assistantMessageSequence, inboxForDisplay } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { z } from "zod";
@@ -164,11 +165,11 @@ async function setup() {
 }
 
 test("no app is needed, only reads are offered, and the next wake sees her own words", async () => {
-  using _clock = stoppedClock();
+  using clock = stoppedClock();
   const f = await setup();
   try {
     await f.receive();
-    jest.advanceTimersByTime(5000);
+    await clock.pass(5000);
     const { tools } = await until(() => f.turns[0]);
     expect(tools.tools.map((tool) => tool.name)).toContain("write_to_owner");
     for (const name of [
@@ -186,7 +187,18 @@ test("no app is needed, only reads are offered, and the next wake sees her own w
     const text = "Try Tollan Market.";
     expect(await f.finish(0, text)).toMatchObject({ submitted: true });
     await until(() => f.posts().length);
-    expect(f.posts()).toMatchObject([{ summary: text }]);
+    const title = f.ledger.personaSnapshot("owner").displayName + " wrote to you.";
+    expect(f.posts()).toMatchObject([{ title, lockScreenSummary: title, summary: text }]);
+    const legacy = f.posts()[0]!;
+    expect(legacy.job).toBeUndefined();
+    const item = inboxForDisplay(f.ledger.phoneErrands.getInboxSnapshot()).items.find(
+      (entry) => entry.itemId === legacy.itemId,
+    )!;
+    expect(item.kind).toBe("assistant_message");
+    const post = f.ledger
+      .replay("owner", 0)
+      .events.find((event) => event.type === "AssistantTurnFinal")!;
+    expect(assistantMessageSequence(item)).toBe(post.sequence);
     expect(
       await tools.invoke(
         "write_to_owner",
@@ -200,7 +212,7 @@ test("no app is needed, only reads are offered, and the next wake sees her own w
     });
     f.next("second");
     await f.receive();
-    jest.advanceTimersByTime(5000);
+    await clock.pass(5000);
     const next = await until(() => f.turns[1]);
     expect(JSON.stringify(next.operator.actions)).toContain(text);
     await f.finish(1);
@@ -259,7 +271,7 @@ test("switch off, own messages, self chats, excluded delivery and group mentions
 });
 
 test("a typed owner turn takes priority while she is deciding", async () => {
-  using _clock = stoppedClock();
+  using clock = stoppedClock();
   const f = await setup();
   const app = await Inbox.open(`ws://127.0.0.1:${f.runtime.port}/v1/control`);
   try {
@@ -268,7 +280,7 @@ test("a typed owner turn takes priority while she is deciding", async () => {
     );
     const { connectionEpoch } = await app.type("session");
     await f.receive();
-    jest.advanceTimersByTime(5000);
+    await clock.pass(5000);
     await until(() => f.turns[0]);
     app.socket.send(JSON.stringify(task("owner", connectionEpoch, "owner-asks", "Hello")));
     await until(() => f.discarded.length);
@@ -287,7 +299,7 @@ test("a call interrupts the wake, and a message during the call does not start a
   try {
     const app = await call.begin();
     await call.runtime.whatsappActivity(dm, now());
-    jest.advanceTimersByTime(5000);
+    await clock.pass(5000);
     await until(() => f.turns[0]);
     expect((await app.signal("POST")).ok).toBeTrue();
     await until(() => f.discarded.length);
@@ -299,6 +311,26 @@ test("a call interrupts the wake, and a message during the call does not start a
     await clock.pass(1);
     expect(f.turns).toHaveLength(1);
     expect(call.ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toBeEmpty();
+  } finally {
+    await call.close();
+  }
+});
+
+test("the next call starts with the message she wrote while the owner was away", async () => {
+  using clock = stoppedClock();
+  const f = fixture();
+  const call = await localCallFixture(f.options, "brain");
+  try {
+    const app = await call.begin();
+    await call.runtime.whatsappActivity(dm, now());
+    await clock.pass(5000);
+    await until(() => f.turns[0]);
+    const text = "Try Tollan Market after lunch.";
+    await f.finish(0, text);
+    await until(() => call.ledger.phoneErrands.listInboxItems({ kind: "job_result" }).length);
+    expect((await clock.through(app.signal("POST"))).ok).toBeTrue();
+    expect(JSON.stringify(call.gateway.created[0])).toContain(text);
+    await clock.through(app.signal("DELETE"));
   } finally {
     await call.close();
   }

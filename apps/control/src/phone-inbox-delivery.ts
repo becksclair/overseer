@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
   alertedCard,
+  assistantMessageSequence,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   type PhoneInboxItem,
   type ReminderItem,
@@ -103,15 +104,21 @@ export class PhoneInboxDelivery {
       ],
       items: results
         .filter((item) => !posted.has(itemKey(item)))
-        .map(({ itemId, errandId, job, state, priority, expiresAt, actions }) => ({
-          itemId,
-          errandId,
-          job: job?.status,
-          state,
-          priority,
-          expiresAt,
-          actions: actions.map(({ kind }) => ({ kind })),
-        })),
+        .map((item) => {
+          const { itemId, errandId, job, state, priority, expiresAt, actions } = item;
+          const message = assistantMessageSequence(item);
+          return {
+            kind: message ? "assistant_message" : undefined,
+            lockScreenSummary: message ? item.lockScreenSummary : undefined,
+            itemId,
+            errandId,
+            job: job?.status,
+            state,
+            priority,
+            expiresAt,
+            actions: actions.map(({ kind }) => ({ kind })),
+          };
+        }),
       pendingDecisions: pendingDecisions
         .filter((card) => !posted.has(cardKey(card)))
         .map(({ cardId, revision, state, expiresAt, options }) => ({

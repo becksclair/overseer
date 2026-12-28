@@ -6843,7 +6843,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     sessionId: string,
     text: string,
     sources: Sources,
-    works: readonly Pick<EndedWork, "about" | "status">[],
+    works: readonly Pick<EndedWork, "about" | "status">[] | undefined,
     turnId = `own-post:${crypto.randomUUID()}` as string,
     objectives?: EventEnvelope["objectives"],
   ) {
@@ -6888,14 +6888,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ? "needs_decision"
                 : "finished";
           if (message && ledger.ownWriting().enabled)
-            return postToOwner(
-              sessionId,
-              message,
-              check.author.sources ?? [],
-              [{ about: title, status }],
-              eventId,
-              [{ id, title }],
-            );
+            return postToOwner(sessionId, message, check.author.sources ?? [], undefined, eventId, [
+              { id, title },
+            ]);
           // A provider outage cannot write a chat message. Leave one durable service alert instead.
           saveJobItem(ledger.phoneErrands, {
             sessionId,
@@ -6951,13 +6946,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         )
           return;
         const publish = ledger.database.transaction(() =>
-          postToOwner(
-            sessionId,
-            text,
-            answer.sources,
-            [{ about: "WhatsApp", status: "finished" }],
-            `own-post:${runId}`,
-          ),
+          postToOwner(sessionId, text, answer.sources, undefined, `own-post:${runId}`),
         )();
         publish();
       },

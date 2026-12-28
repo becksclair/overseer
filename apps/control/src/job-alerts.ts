@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import {
+  assistantMessageSequence,
   type EventEnvelope,
   joinSources,
   type PhoneErrandRecord,
@@ -228,23 +229,42 @@ export class JobAlerts {
     sessionId: string,
     { eventId, sequence }: Pick<EventEnvelope, "eventId" | "sequence">,
     text: string,
-    works: readonly Pick<EndedWork, "about" | "status">[],
+    works?: readonly Pick<EndedWork, "about" | "status">[],
   ): () => void {
     const key = `${POST}${eventId}`;
     const status = (["needs_decision", "failed"] as const).find((worst) =>
-      works.some((work) => work.status === worst),
+      works?.some((work) => work.status === worst),
     );
     saveJobItem(this.options.ledger.phoneErrands, {
       sessionId,
       dedupeKey: key,
-      title: works.map(({ about }) => about).join("; "),
       text,
-      status: status ?? "finished",
-      eventSequence: sequence,
+      ...(works
+        ? {
+            title: works.map(({ about }) => about).join("; "),
+            status: status ?? "finished",
+            eventSequence: sequence,
+          }
+        : {
+            title: this.#messageTitle(sessionId),
+            message: { sequence },
+          }),
       priority: "normal",
     });
     this.track(sessionId, key);
     return () => this.changed(sessionId, key);
+  }
+
+  #messageTitle(sessionId: string) {
+    try {
+      const persona = this.options.ledger.personaSnapshot(sessionId);
+      const name = persona.id === "base" ? "Overseer" : persona.displayName;
+      if (name.trim() && name.length <= 145 && !/\p{Cc}/u.test(name))
+        return name + " wrote to you.";
+    } catch {
+      // A conversation can predate persona snapshots.
+    }
+    return "Your assistant wrote to you.";
   }
 
   /** The owner had this conversation open in front of them, up to this event. */
@@ -254,9 +274,11 @@ export class JobAlerts {
       [throughSequence, sessionId],
     );
     this.#wake();
-    for (const item of this.#unread(sessionId))
-      if (item.job?.eventSequence && item.job.eventSequence <= throughSequence)
+    for (const item of this.#unread(sessionId)) {
+      const sequence = item.job?.eventSequence ?? assistantMessageSequence(item);
+      if (sequence && sequence <= throughSequence)
         this.options.ledger.phoneErrands.markInboxItemReviewed(item.itemId, "read");
+    }
   }
 
   /**
@@ -639,7 +661,8 @@ export class JobAlerts {
     const { task_id: key, session_id: sessionId } = row;
     if (this.options.callActive(sessionId)) return;
     const find = () => this.options.ledger.phoneErrands.unreadInboxItem(key);
-    const sequence = find()?.job?.eventSequence;
+    const post = find();
+    const sequence = post && (post.job?.eventSequence ?? assistantMessageSequence(post));
     const wasSeen = !sequence || (await this.#wasSeen(row, sequence));
     if (this.#closed || this.options.callActive(sessionId)) return;
     const item = wasSeen ? undefined : find();

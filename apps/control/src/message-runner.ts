@@ -4,13 +4,12 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { joinSources, type Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { note } from "./diagnostic-note.ts";
+import { messageWakeInstructions } from "./message-wake-instructions.ts";
 import type { Incoming } from "./message-wakes.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
 import { runUnattended, lookupResult, type ObjectiveBrain } from "./objective-runner.ts";
 import { clockIn } from "./owner-clock.ts";
-
-import { messageWakeInstructions } from "./message-wake-instructions.ts";
 
 const decision = z.strictObject({
   reason: z
@@ -26,7 +25,6 @@ const decision = z.strictObject({
     .describe("Your message to the owner. Omit for silence."),
 });
 
-// Only a local observer (the synthetic lab) subscribes. No private text in diagnostics.
 const trace = channel("overseer.message-wake");
 
 export async function considerMessages(options: {

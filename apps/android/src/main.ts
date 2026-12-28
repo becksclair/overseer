@@ -35,6 +35,7 @@ import {
   voiceCallEndedControlMessageSchema,
   OPENAI_OUT_OF_CREDITS,
   alertedCard,
+  assistantMessageSequence,
   type CallConnectLatencySample,
   type CallConnectSurface,
   type ConversationLeg,
@@ -616,6 +617,7 @@ phoneInboxHost = createAndroidPhoneInboxHost({
     }),
   checkEligibility: phoneInboxEligible,
   showCard: showWaitingCard,
+  showMessage: showInChat,
   ...(phoneInboxNotifications ? { notifications: phoneInboxNotifications } : {}),
   onRefreshed: () => void phoneInboxOpener.refreshed(),
 });
@@ -1614,7 +1616,7 @@ async function showInChat(sessionId: string, item: PhoneInboxItem) {
   const found = await chat.find({
     sessionId,
     at: Date.parse(item.createdAt),
-    sequence: item.job?.eventSequence,
+    sequence: item.job?.eventSequence ?? assistantMessageSequence(item),
   });
   if (found === "gone") setResult("This is no longer in your conversation.");
   if (found === "unreachable")

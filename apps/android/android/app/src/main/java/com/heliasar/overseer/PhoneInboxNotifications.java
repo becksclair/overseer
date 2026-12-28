@@ -503,8 +503,10 @@ public final class PhoneInboxNotifications {
                 if (expiresAtMs <= nowMs) continue;
                 String key = "item:" + itemId;
                 if (selected.containsKey(key) || selected.size() >= MAX_TRACKED_ENTRIES) continue;
+                Kind kind = itemKind(item);
+                String notice = kind == Kind.MESSAGE ? item.optString("lockScreenSummary", null) : null;
                 selected.put(key, new Candidate(
-                    key, itemKind(item), null, itemId, null, 0, expiresAtMs,
+                    key, kind, notice, itemId, null, 0, expiresAtMs,
                     actionKinds(item.optJSONArray("actions"))
                 ));
             }
@@ -550,6 +552,7 @@ public final class PhoneInboxNotifications {
 
     /** The open app has the whole item, and the worker only how the job stands. */
     private static Kind itemKind(JSONObject item) {
+        if ("assistant_message".equals(item.optString("kind"))) return Kind.MESSAGE;
         JSONObject job = item.optJSONObject("job");
         String status = job == null ? item.optString("job") : job.optString("status");
         return switch (status) {
@@ -644,6 +647,7 @@ public final class PhoneInboxNotifications {
         UPDATE(NOTIFICATION_BODY),
         ERRAND("A phone errand has a result for you."),
         DECISION("A phone errand needs your decision."),
+        MESSAGE("New message"),
         JOB_FINISHED("A job you handed over is finished."),
         JOB_FAILED("A job you handed over could not be finished."),
         JOB_DECISION("A job you handed over needs your decision."),
