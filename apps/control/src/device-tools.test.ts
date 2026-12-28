@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { deviceTools, createDeviceActions, type PhoneAction } from "./device-tools.ts";
-import { googlePlaceSearch, photonPlaceSearch } from "./phone-places.ts";
+import { googlePlaceHours, googlePlaceSearch, photonPlaceSearch } from "./phone-places.ts";
 
 const session = "caller";
 const coords = { latitude: 40.421, longitude: -3.701 };
@@ -391,6 +391,32 @@ describe("operator phone tools", () => {
       ["/reverse", "amenity:pharmacy", null],
       ["/api", null, "Shop A"],
     ]);
+  });
+
+  test("the next seven days can differ from regular hours even without special dates", () => {
+    const regularOpeningHours = { weekdayDescriptions: ["Monday: 9 AM – 6 PM"] };
+    for (const hours of ["Closed", "Open 24 hours", "6 PM – 2 AM"]) {
+      expect(
+        googlePlaceHours({
+          regularOpeningHours,
+          currentOpeningHours: { weekdayDescriptions: [`Monday: ${hours}`] },
+        }),
+      ).toBe(`Next seven days, Monday: ${hours}; Monday: 9 AM – 6 PM`);
+    }
+  });
+
+  test("a special date without listed hours is not an ordinary Monday", () => {
+    expect(
+      googlePlaceHours({
+        regularOpeningHours: { weekdayDescriptions: ["Monday: 9 AM – 6 PM"] },
+        currentOpeningHours: {
+          weekdayDescriptions: ["Tuesday: Open 24 hours"],
+          specialDays: [{ date: { year: 2026, month: 12, day: 28 } }],
+        },
+      }),
+    ).toBe(
+      "Monday 2026-12-28: special hours unknown; Next seven days, Tuesday: Open 24 hours; Monday: 9 AM – 6 PM",
+    );
   });
 
   test("only a request for hours asks Google for regular and special hours", async () => {

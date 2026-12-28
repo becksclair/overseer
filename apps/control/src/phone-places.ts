@@ -42,16 +42,26 @@ export function googlePlaceHours(place: GooglePlaceHours): string | undefined {
   if (place.businessStatus === "FUTURE_OPENING") parts.push("Not open yet");
 
   const upcoming = (place.currentOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
+  const dated = new Set<string>();
   for (const { date } of place.currentOpeningHours?.specialDays ?? []) {
     if (!date?.year || !date.month || !date.day) continue;
     const at = new Date(Date.UTC(date.year, date.month - 1, date.day));
     const weekday = at.toLocaleDateString("en", { weekday: "long", timeZone: "UTC" });
     const hours = upcoming.find(([day]) => day === weekday)?.[1];
-    if (hours) parts.push(`${weekday} ${at.toISOString().slice(0, 10)}: ${hours}`);
+    dated.add(weekday);
+    parts.push(`${weekday} ${at.toISOString().slice(0, 10)}: ${hours || "special hours unknown"}`);
   }
 
   const usual = (place.regularOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
-  if (!usual.length && upcoming.length) parts.push("Next seven days only");
+  // Google can return a different schedule without marking the day as special.
+  if (usual.length) {
+    for (const [day, hours] of upcoming) {
+      if (day && dated.has(day)) continue;
+      if (usual.some(([weekday, regular]) => weekday === day && regular === hours)) continue;
+      parts.push(`Next seven days, ${day ? `${day}: ` : ""}${hours}`);
+    }
+  } else if (upcoming.length) parts.push("Next seven days only");
+
   const week: { from?: string; to?: string; hours: string }[] = [];
   for (const [day, hours] of usual.length ? usual : upcoming) {
     const previous = week.at(-1);

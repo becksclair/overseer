@@ -7707,10 +7707,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       ...(isOutsideCaller
                         ? { hostNote: known }
                         : {
-                            deviceContext: [
-                              [cued.deviceContext, visitHours].filter(Boolean).join(" "),
-                              known,
-                            ]
+                            deviceContext: [cued.deviceContext, visitHours, known]
                               .filter(Boolean)
                               .join("\n\n"),
                           }),
