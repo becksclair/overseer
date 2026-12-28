@@ -6958,7 +6958,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const purchases = ledger.objectives.purchases;
   const objectiveMessages =
     options.objectiveBrain && options.whatsappRead && options.whatsappCall
-      ? new ObjectiveMessages(ledger, options.whatsappRead, options.whatsappCall, whatsappAvailable)
+      ? new ObjectiveMessages(
+          ledger,
+          options.whatsappRead,
+          options.whatsappCall,
+          whatsappAvailable,
+          bookings,
+        )
       : undefined;
   const objectiveRunner =
     options.objectiveRunner ??

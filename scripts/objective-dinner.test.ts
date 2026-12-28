@@ -1,5 +1,6 @@
 import { expect, test, afterEach } from "bun:test";
 import { chooseObjectiveTools } from "../apps/control/src/objective-authority.ts";
+import { exchange } from "../apps/control/src/main-conversation-fixture.ts";
 import { dinner, dinnerGrant } from "./objective-dinner-fixture.ts";
 
 const cleanup: (() => Promise<void>)[] = [];
@@ -200,5 +201,145 @@ test("the goal sees the actual send, and an unrelated reply keeps its original d
     expect(w.ordinary).toEqual(["How was your trip?"]);
   } finally {
     restart.close();
+  }
+});
+
+async function together() {
+  const w = await ready();
+  const turn = {
+    sessionId: "owner",
+    id: exchange(w.ledger, "owner", "You can also call to arrange this table.", "I will."),
+  };
+  const result = w.ledger.objectives.allowGrant(
+    w.id,
+    {
+      expectedRevision: w.current().revision,
+      grant: { ...dinnerGrant, actions: ["message", "call", "book"] },
+    },
+    { by: "kate", turn, sources: [] },
+  );
+  if (!result.ok) throw Error(result.reason);
+  const bindings = () => {
+    const goal = w.current();
+    const tools = chooseObjectiveTools(
+      [w.messages.offer(goal), w.messages.bookings.offer(goal)],
+      goal,
+    );
+    return (name: string, args: unknown) =>
+      tools.invoke(name, args, { toolCallId: crypto.randomUUID() });
+  };
+  const reserve = (kind: "site" | "phone", via = w.messages) =>
+    via.bookings.claim(
+      w.current(),
+      {
+        attempt: crypto.randomUUID(),
+        booking: true,
+        contact: 1,
+        destination:
+          kind === "site"
+            ? { kind, origin: "https://lime.example" }
+            : { kind, number: "+12025550173" },
+      },
+      new AbortController().signal,
+    );
+  return { ...w, bindings, reserve };
+}
+const venue = { contact: 1, chatId: "lime" };
+const request = { ...venue, booking: "free", text: "Please reserve a table for two on Friday." };
+test("an unanswered reservation message blocks a call and a checkout, including after a restart", async () => {
+  const w = await together();
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  expect(await run("objective_message", request)).toMatchObject({ data: { state: "sent" } });
+  const again = w.reconnect();
+  try {
+    for (const kind of ["phone", "site"] as const)
+      expect(w.reserve(kind, again.messages)).toMatchObject({ kind: "denied" });
+    const row = again.messages.bookings.history(w.id)[0]!;
+    expect(
+      await run("booking_outcome", {
+        attempt: row.attempt,
+        outcome: "booked",
+        verifiedBy: "message",
+        evidence: "Venue confirmed a table for two.",
+      }),
+    ).toMatchObject({ recorded: "booked" });
+    expect(w.reserve("phone", again.messages)).toMatchObject({ kind: "denied" });
+  } finally {
+    again.close();
+  }
+});
+test("a call in progress blocks a reservation message and still allows questions", async () => {
+  const w = await together();
+  expect(w.reserve("phone")).toMatchObject({ kind: "claimed" });
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  expect(await run("objective_message", request)).toMatchObject({ kind: "denied" });
+  expect(w.lines).toHaveLength(0);
+  expect(
+    await run("objective_message", { ...venue, text: "Are you open on the 31st?" }),
+  ).toMatchObject({ data: { state: "sent" } });
+  expect(w.messages.bookings.history(w.id)).toHaveLength(1);
+});
+test("a free unanswered request can be withdrawn before calling", async () => {
+  const w = await together();
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  await run("objective_message", request);
+  const withdraw = w.messages.bookings.history(w.id)[0]!.attempt;
+  const text = "Please disregard my request. I'll call instead.";
+  await run("objective_chat", venue);
+  expect(await run("objective_message", { ...venue, withdraw, text })).toMatchObject({
+    data: { state: "sent" },
+  });
+  expect(w.reserve("phone")).toMatchObject({ kind: "claimed" });
+});
+test("an opening hours question does not claim a booking", async () => {
+  const w = await together();
+  const chat = w.open();
+  await chat("lime", undefined, 1);
+  expect(await chat("lime", "Are you open on the 31st?", 1)).toMatchObject({
+    data: { state: "sent" },
+  });
+  expect(w.messages.bookings.history(w.id)).toEqual([]);
+  expect(w.reserve("site")).toMatchObject({ kind: "claimed" });
+});
+
+test("an unanswered message follows its goal on merge and cannot be withdrawn in another chat", async () => {
+  const w = await together();
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  await run("objective_message", request);
+  const attempt = w.messages.bookings.history(w.id)[0]!.attempt;
+  const other = { contact: 1, chatId: "casper" };
+  await run("objective_chat", other);
+  expect(
+    await run("objective_message", {
+      ...other,
+      withdraw: attempt,
+      text: "Please disregard the request.",
+    }),
+  ).toMatchObject({ kind: "denied" });
+  const store = w.ledger.objectives;
+  const current = w.current();
+  const created = store.create(
+    { title: "Friday", goal: w.request, seenOpen: [w.id], next: { kind: "wake" } },
+    { by: "kate", turn: current.origin!, sources: [] },
+  );
+  if (!created.ok) throw Error(created.reason);
+  const merged = store.merge(
+    {
+      from: { id: w.id, expectedRevision: current.revision },
+      into: { id: created.objective.id, expectedRevision: created.objective.revision },
+    },
+    { by: "user" },
+  );
+  if (!merged.ok) throw Error(merged.reason);
+  const again = w.reconnect();
+  try {
+    expect(again.messages.bookings.history(merged.objective.id)[0]?.attempt).toBe(attempt);
+    expect(again.messages.history(merged.objective.id)[0]?.text).toBe(request.text);
+  } finally {
+    again.close();
   }
 });

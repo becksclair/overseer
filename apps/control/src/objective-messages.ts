@@ -1,5 +1,6 @@
 import type { Objective } from "@overseer/protocol";
 import { z } from "zod";
+import { ObjectiveBookings, another } from "./objective-bookings.ts";
 import type { Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
@@ -47,10 +48,19 @@ const sendInput = target.extend({
     .pick({ total: true, currency: true })
     .optional()
     .describe("Known all-in cost, even if a table itself is free to reserve."),
+  additional: another,
+  withdraw: z
+    .string()
+    .optional()
+    .describe(
+      "For a message withdrawing an unanswered free reservation request before acceptance, identify its attempt. Check the conversation first. / Si retiras una solicitud gratuita aún sin aceptar, identifica el intento.",
+    ),
   booking: z
     .union([z.literal("free"), objectiveOrder])
     .optional()
-    .describe("If this message books, use free or the complete order for a paid commitment."),
+    .describe(
+      "For a reservation request, use free or the complete order for a paid commitment. Omit for an ordinary question, status inquiry or withdrawal. / Solo para pedir una reserva. Omite al preguntar, consultar o retirar la petición.",
+    ),
 });
 const conversation = z.object({
   chats: z.array(
@@ -97,11 +107,16 @@ export class ObjectiveMessages {
     private readonly read: WhatsAppRead,
     private readonly call: PortableMcpPool["callTool"],
     private readonly enabled: () => boolean,
+    readonly bookings = new ObjectiveBookings(ledger.database, ledger.objectives),
   ) {
     ledger.database.exec(`CREATE TABLE IF NOT EXISTS objective_messages (
       attempt TEXT PRIMARY KEY, request TEXT NOT NULL, objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
       grant_id TEXT NOT NULL, chat_id TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, after_id TEXT,
       payment TEXT, state TEXT NOT NULL CHECK(state IN ('checking','sent','failed'))
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS objective_booking_withdrawals (
+      message TEXT PRIMARY KEY REFERENCES objective_messages(attempt) ON DELETE CASCADE,
+      request TEXT NOT NULL REFERENCES objective_bookings(attempt) ON DELETE CASCADE
     ) STRICT;
     CREATE INDEX IF NOT EXISTS messages_by_contact ON objective_messages(chat_id);
     CREATE INDEX IF NOT EXISTS requests_by_goal ON objective_messages(objective_id,request)`);
@@ -229,6 +244,27 @@ export class ObjectiveMessages {
         return;
       if (state === "failed" && attempt.payment)
         objectives.purchases.settle(id, attempt.payment, "failed");
+      if (state === "failed") {
+        database
+          .query(
+            "UPDATE objective_bookings SET state='absent' WHERE attempt=? AND state='checking'",
+          )
+          .run(attempt.attempt);
+      }
+      if (state === "sent") {
+        const withdrawal = database
+          .query<{ request: string }, [string]>(
+            "SELECT request FROM objective_booking_withdrawals WHERE message=?",
+          )
+          .get(attempt.attempt);
+        const row = withdrawal && this.bookings.get(withdrawal.request);
+        if (row?.state === "checking")
+          this.bookings.settle(
+            row,
+            "absent",
+            "Withdrew the unanswered reservation request by message.",
+          );
+      }
       if (!objectives.grants.current(id)) {
         const outcome =
           state === "sent"
@@ -250,9 +286,9 @@ export class ObjectiveMessages {
   #payment(id: string) {
     return this.ledger.database
       .query<
-        { attempt: string; chatId: string },
+        { attempt: string; chatId: string; booking: string },
         [string]
-      >(`SELECT payment AS attempt,chat_id AS chatId
+      >(`SELECT payment AS attempt,chat_id AS chatId, m.attempt AS booking
       FROM objective_messages m JOIN objective_purchase_attempts p ON p.attempt=m.payment
       WHERE m.objective_id=? AND p.state='checking'`)
       .get(id);
@@ -289,7 +325,7 @@ export class ObjectiveMessages {
             inputSchema: sendInput,
             validateRawArguments: true,
             description:
-              "Write or reply within this grant after reading the chat. Include the known total in price and a commitment in booking. The owner’s budget covers the whole arrangement, including costs payable later. Escribe o responde dentro del encargo tras leer el chat. Indica el coste total en price y en booking si el mensaje compromete una reserva.",
+              "Write or reply within this grant after reading the chat. Include the known total in price and a reservation request in booking. Record a confirmed reservation with booking_outcome. A sent message alone confirms nothing. The owner’s budget covers the whole arrangement, including costs payable later. Escribe o responde dentro del encargo tras leer el chat. Indica el coste total en price y en booking si el mensaje compromete una reserva.",
           },
         ],
         invoke: async (name, args, call) => {
@@ -302,7 +338,20 @@ export class ObjectiveMessages {
             signal.throwIfAborted();
             const receipt = fingerprint([payment.attempt, page]);
             if (outcome && observedPayment === receipt) {
-              const saved = this.ledger.objectives.purchases.settle(id, payment.attempt, outcome);
+              const saved = inOneTransaction(this.ledger.database, () => {
+                if (!this.ledger.objectives.purchases.settle(id, payment.attempt, outcome))
+                  return false;
+                const row = this.bookings.get(payment.booking);
+                if (row)
+                  this.bookings.settle(
+                    row,
+                    outcome === "bought" ? "booked" : "absent",
+                    outcome === "bought"
+                      ? "Booking and payment confirmed in chat."
+                      : "Venue confirmed no booking or charge in chat.",
+                  );
+                return true;
+              });
               return saved ? reply({ outcome }) : denied("The payment has changed.");
             }
             observedPayment = receipt;
@@ -352,16 +401,28 @@ export class ObjectiveMessages {
     page: Awaited<ReturnType<ObjectiveMessages["readCurrent"]>>,
     signal: AbortSignal,
   ) {
-    const { chatId, text, contact, booking, price } = input;
+    const { chatId, text, contact, booking, price, withdraw, additional } = input;
     const { id } = objective;
     const { database, objectives } = this.ledger;
-    const { grants, purchases } = objectives;
+    const { grants } = objectives;
     const live = grants.permission(objective, "message");
     const current = () =>
       !signal.aborted && this.enabled() && !!grants.permission(objective, "message");
     if (this.pending(id)) return reply(await this.reconcile(id, signal));
     if (!live || !current() || (booking && !live.terms.actions.includes("book")))
       return denied("Outside the grant.");
+    const withdrawing = () => {
+      const row = withdraw && this.bookings.get(withdraw);
+      return (
+        row &&
+        !booking &&
+        row.objective === id &&
+        !row.payment &&
+        row.state === "checking" &&
+        Bun.deepEquals(JSON.parse(row.destination), { kind: "whatsapp", chatId })
+      );
+    };
+    if (withdraw && !withdrawing()) return denied("Identify an unanswered request in this chat.");
     const limit = live.terms.spend;
     if (limit && price && (price.currency !== limit.currency || price.total > limit.max))
       return denied("This price is outside the owner’s limit.");
@@ -388,6 +449,7 @@ export class ObjectiveMessages {
       return denied("WhatsApp could not prepare the message. Nothing sent.");
     const { proposal_id, proof } = parsed.data;
     let recorded: Attempt | undefined;
+    let refused: string | undefined;
     let outcome: Promise<AllowedCallOutcome> | undefined;
     const authorize: PortableMcpCallAuthorization = async (review) => {
       if (!current() || recorded || review.requestChanged) return false;
@@ -408,7 +470,9 @@ export class ObjectiveMessages {
         if (
           !current() ||
           this.pending(id) ||
-          !grants.bind(objective, "message", contact, { kind: "whatsapp", chatId }, signal)
+          (withdraw && !withdrawing()) ||
+          (!booking &&
+            !grants.bind(objective, "message", contact, { kind: "whatsapp", chatId }, signal))
         )
           return false;
         const row = database
@@ -427,17 +491,34 @@ export class ObjectiveMessages {
             request,
           );
         if (!row.changes) return false;
-        if (booking && booking !== "free") {
-          const claim = purchases.claim(objective, booking, signal);
+        if (withdraw)
+          database
+            .query("INSERT INTO objective_booking_withdrawals VALUES(?,?)")
+            .run(attempt, withdraw);
+        if (booking) {
+          const claim = this.bookings.claim(
+            objective,
+            {
+              attempt,
+              contact,
+              destination: { kind: "whatsapp", chatId },
+              booking: true,
+              additional,
+              order: booking === "free" ? undefined : booking,
+            },
+            signal,
+          );
           if (claim.kind !== "claimed") {
+            refused = claim.reason;
             database
               .query("UPDATE objective_messages SET state='failed' WHERE attempt=?")
               .run(attempt);
             return false;
           }
-          database
-            .query("UPDATE objective_messages SET payment=? WHERE attempt=?")
-            .run(claim.attempt, attempt);
+          if (claim.payment)
+            database
+              .query("UPDATE objective_messages SET payment=? WHERE attempt=?")
+              .run(claim.payment, attempt);
         }
         recorded = this.pending(id)!;
         outcome = review.outcome;
@@ -461,7 +542,8 @@ export class ObjectiveMessages {
     }
     if (!recorded)
       return denied(
-        "Nothing sent. Check the current chat, permission and any price before continuing.",
+        refused ??
+          "Nothing sent. Check the current chat, permission and any price before continuing.",
       );
     if (state === "checking") {
       const delivery = await this.reconcile(
@@ -472,6 +554,13 @@ export class ObjectiveMessages {
       return reply(delivery);
     }
     this.#settle(id, recorded, state);
-    return reply({ state, recipient: page.chat.name, chatId, text, payment: recorded.payment });
+    return reply({
+      state,
+      recipient: page.chat.name,
+      chatId,
+      text,
+      payment: recorded.payment,
+      ...(booking && { attempt }),
+    });
   }
 }

@@ -7,7 +7,6 @@ import type { ObjectiveStore } from "./objective-store.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
 
 export type BookingGoal = Pick<Objective, "id" | "limits" | "revision">;
-type Destination = Exclude<ObjectiveDestination, { kind: "whatsapp" }>;
 type Attempt = {
   attempt: string;
   objective: string;
@@ -100,7 +99,7 @@ export class ObjectiveBookings {
     input: {
       attempt: string;
       contact: number;
-      destination: Destination;
+      destination: ObjectiveDestination;
       booking: boolean;
       additional?: string[] | undefined;
       order?: unknown;
@@ -111,7 +110,8 @@ export class ObjectiveBookings {
       const { attempt, contact, destination, booking, additional, order } = input;
       const phone = destination.kind === "phone";
       const { grants, purchases } = this.store;
-      const live = grants.bind(goal, phone ? "call" : "book", contact, destination, signal);
+      const action = phone ? "call" : destination.kind === "whatsapp" ? "message" : "book";
+      const live = grants.bind(goal, action, contact, destination, signal);
       if (!live || (booking && !live.terms.actions.includes("book")))
         return denied("Check the current goal, contact and permission again.");
       if (booking) {
@@ -135,7 +135,7 @@ export class ObjectiveBookings {
           phone ? "working" : "checking",
           payment?.attempt ?? null,
         );
-      return { kind: "claimed" as const, attempt };
+      return { kind: "claimed" as const, attempt, payment: payment?.attempt };
     });
   }
 
@@ -159,7 +159,8 @@ export class ObjectiveBookings {
 
   offer(goal: BookingGoal): ObjectiveToolOffer {
     const { id } = goal;
-    const attempts = this.history(id).map(({ attempt, state, payment }) => ({
+    const attempts = this.history(id).map(({ attempt, state, payment, destination }) => ({
+      destination: JSON.parse(destination),
       attempt,
       state,
       payment,
