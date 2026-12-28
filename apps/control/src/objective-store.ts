@@ -226,6 +226,7 @@ function readObjective(database: Database, id: string): Objective | undefined {
 
 export class ObjectiveStore {
   readonly #database: Database;
+  readonly #onMerge = new Set<(fromId: string, intoId: string) => void>();
   readonly purchases: ObjectivePurchases;
   readonly grants: ObjectiveGrants;
   readonly #now: () => Date;
@@ -545,6 +546,14 @@ export class ObjectiveStore {
     });
   }
 
+  /** Move durable effects along with a merged goal, inside the same transaction. */
+  onMerge(move: (fromId: string, intoId: string) => void) {
+    this.#onMerge.add(move);
+    return () => {
+      this.#onMerge.delete(move);
+    };
+  }
+
   /** Moves the work of one objective into another. The first one ends and names the other. */
   merge(input: ObjectiveMerge, author: ObjectiveAuthor): ObjectiveResult {
     return this.#change(author, undefined, (now) => {
@@ -569,6 +578,7 @@ export class ObjectiveStore {
       const objective = this.#save(
         merged.nextWakeAt === target.nextWakeAt ? merged : this.#wakes(merged, now),
       );
+      for (const move of this.#onMerge) move(source.id, target.id);
       this.#save({ ...ended(source, "stopped", author, now), mergedInto: target.id });
       return { objective };
     });
