@@ -1378,6 +1378,36 @@ describe("during a call on another device", () => {
 });
 
 describe("the owner comes first while she writes", () => {
+  test("a typed answer that tells a part leaves the rest to her and to the phone", async () => {
+    const { work, desk, finish, turns, posts, items, open } = await asked({
+      judgeJob: async ({ said }) => ({
+        told: false,
+        stands: "done",
+        // Her answer says "Done" once more, and nothing of the bakery.
+        ...(said.length > 0 && { open: [0] }),
+      }),
+    });
+    fileReport(work.ledger);
+    const goOn = work.keepBusy();
+    work.follow([writes("Too late.")]);
+    finish();
+    await until(() => turns().length === 1);
+    expect(lastBlock(turns()[0]!.text)).toContain("your own answer");
+    desk.socket.send(task("mac", desk.socket.epoch, "next", "Is it done?"));
+    await until(() => work.state("next") !== undefined);
+    work.follow([{ says: "Yes, done." }, { says: "I leave that out." }]);
+    goOn();
+    await until(() => work.state("next") === "completed" && open().length === 0);
+    const block = lastBlock(turns()[1]!.text);
+    expect(block).toMatch(/that they know this: \[\\+"The bakery opens at nine\.\\+"\]/u);
+    expect(block).not.toContain("your own answer");
+    expect(posts()).toEqual([]);
+    expect(items().find(({ dedupeKey }) => dedupeKey === "job:task-ask-0:workers")).toMatchObject({
+      priority: "high",
+      summary: "The bakery opens at nine.",
+    });
+  });
+
   test.each(["told", "unsure", "error"] as const)(
     "a typed answer while the worker's result waits, judged %s",
     async (verdict) => {
@@ -1402,7 +1432,11 @@ describe("the owner comes first while she writes", () => {
       goOn();
       await until(() => work.state("next") === "completed" && open().length === 0);
       expect(judged).toMatchObject([
-        { result: "The bakery opens at nine.", said: ["It opens at nine."], asked: [] },
+        {
+          parts: ["The bakery opens at nine.", "Done"],
+          said: ["It opens at nine."],
+          asked: [],
+        },
       ]);
       if (verdict === "told") {
         expect(turns()).toHaveLength(1);
@@ -1453,7 +1487,7 @@ describe("the owner comes first while she writes", () => {
         decision ? question : "The lookup failed because the worker broke off.",
       );
       expect(judged).toEqual([]);
-      if (decision) expect(results).toContain(question + "\n\nThe bakery opens at nine.");
+      if (decision) expect(results).toContain("The bakery opens at nine.\n\n" + question);
       expect(posted).toBe(decision ? "needs_decision" : "finished");
     },
   );
@@ -1583,7 +1617,8 @@ describe("the owner comes first while she writes", () => {
     work.follow([writes("The bakery opens at nine.")]);
     finish();
     await clock.until(() => turns().length === 1);
-    expect(lastBlock(turns()[0]!.text)).not.toContain("heardBefore");
+    const known = "You may already have told the owner there";
+    expect(lastBlock(turns()[0]!.text)).not.toContain(known);
     work.follow([
       { says: "The bakery opens at nine." },
       (request) => ["write_to_owner", { already_known: given(request) }],
@@ -1598,8 +1633,7 @@ describe("the owner comes first while she writes", () => {
     await clock.until(() => work.state("next") === "completed" && open().length === 0);
     expect(posts()).toEqual([]);
     const resumed = lastBlock(turns()[1]!.text);
-    expect(resumed).toContain("heardBefore");
-    expect(resumed).toContain("chat");
+    expect(resumed).toContain(known);
     expect(resumed).toContain(String.raw`\"answersSince\":[\"The bakery opens at nine.\"]`);
   });
 

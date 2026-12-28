@@ -532,11 +532,14 @@ app can also start behind the lock screen, as after an update. So the Mac app as
 start whether the screen is locked, and again each time it needs to know, until macOS says no or the
 owner unlocks it. It may have missed the unlock, and a Mac that slept without a lock screen counts as
 locked and reports none. Without an answer within five seconds the screen counts as not locked. If no app reports it, a judge compares the result with what was said
-on the call. A question is settled once they answer it on the call. If they only heard it, it still
-alerts them. If a result has several parts, the judge is asked about each of them, because one that
-gives the outcome can stand beside a friend's message that she never got to. When the rest counts as
-told, the owner is alerted to the parts that were not, and to these alone. What was left for the voice
-alone is no such part. The judge also says whether the result asks the owner something. It is not asked about a
+on the call, part by part, because one that gives the outcome can stand beside a friend's message that
+she never got to. A part is settled only if the judge can quote the words from which they know it, and
+the quote is found in what was said. One that asks them something is settled once they have answered
+it. Whatever is unknown, unsure or missing from the verdict stays open, as an alert too many costs
+less than lost news. If a part cannot be understood by itself, the one before it comes with it. What is open is kept in one place, and all
+that tells the owner of it reads that: the alert, Kate as she writes, a later call, and the check of
+what they were told in the chat since, which can settle more of it. What was left for the voice counts
+as a part of its own. The judge also says whether the result asks the owner something. It is not asked about a
 job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in
 the phone inbox. `CardAlerts` brings it to the device they are at, as it does with a card: the Mac
 or iPad in use at once, and the companion phone if the item is still unread 20 seconds later, or if
@@ -595,7 +598,8 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **An answer while a result waits.** Before a writing turn, the job judge checks any new visible
   answers to typed requests after the result arrived, across the owner's devices in the same
   conversation. Only if they clearly convey every outstanding outcome does the job go straight to
-  the quiet unread inbox. Decisions and failures, including a worker's failure on a completed job,
+  the quiet unread inbox. What they convey of it is otherwise no longer open, for her, for the alert and
+  for a call. Decisions and failures, including a worker's failure on a completed job,
   skip this check. In doubt or on an error, she still gets the writing turn. The check leaves the
   operator free for another request or a call.
 - **Told once.** Whether each outcome is still untold is asked again in the transaction that posts. If

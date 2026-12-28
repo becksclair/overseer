@@ -42,7 +42,7 @@ export type EndedWork = {
   /** What a call is told of it, which can be one on another device. */
   forCall: string;
   /** That they may know a part of it. */
-  heardBefore?: string;
+  heardBefore?: string | undefined;
   /** Left out if no model may read it. */
   sources?: Sources;
   /** Whether the owner still has to be told exactly this. Asked again right before it is recorded. */

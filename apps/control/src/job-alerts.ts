@@ -10,7 +10,13 @@ import { type JobJudge, partsOf } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
 import { readRepliesSince } from "./said-elsewhere.ts";
 import { saveJobItem } from "./job-items.ts";
-import { isHiddenReply, isHiddenTask, recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import {
+  isHiddenReply,
+  isHiddenTask,
+  recordedSources,
+  recordSources,
+  REPLY_NOT_SHOWN,
+} from "./source-labels.ts";
 import type { Ledger } from "./ledger.ts";
 import type { EndedWork } from "./own-posts.ts";
 import { wholeReply } from "./voice-note.ts";
@@ -90,6 +96,17 @@ const statusOf = (errand: PhoneErrandRecord | undefined): EndedWork["status"] =>
     : errand?.state === "failed" || errand?.state === "unanswered"
       ? "failed"
       : "finished";
+
+/** One thing that came of a job, which they can know without the rest. */
+type Part = {
+  text: string;
+  /** What the owner reads for it, if that is not the same. */
+  shown?: string;
+  /** The worker's result that it is from. Without one she answered it herself. */
+  of?: JobWorkers["finished"][number];
+};
+const joined = (texts: readonly (string | false | undefined)[]) =>
+  texts.filter(Boolean).join("\n\n");
 
 /** The words, their sources and what the owner heard can change before delivery.
  * Accepting the report changes toldAt without changing any of those facts. */
@@ -372,9 +389,17 @@ export class JobAlerts {
         (terminal.type === "TaskCompleted" ? terminal.payload.summary : undefined);
     const forVoice =
       !isAnswerTold && "forVoice" in terminal.payload ? terminal.payload.forVoice : undefined;
-    const updates = later.map(({ text }) => text);
-    // One job can hold several answers, and they can have heard one and not the next.
-    const parts = [...updates, answer ?? ""].flatMap(partsOf);
+    // One job can hold several answers, and they can have heard one and not the next. What came in
+    // since the reply goes first, because they may have read that already.
+    const parts: Part[] = [
+      ...later.flatMap((of) => partsOf(of.text).map((text) => ({ text, of }))),
+      ...partsOf(answer ?? "").map((text) => ({ text })),
+      ...(forVoice
+        ? [{ text: forVoice, shown: this.options.leftForCall(sessionId, forVoice) }]
+        : []),
+    ];
+    if (!parts.length)
+      parts.push({ text: "", shown: "The job finished without a written result." });
 
     if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();
     const cleared = readCleared(this.#database, sessionId);
@@ -397,8 +422,8 @@ export class JobAlerts {
         : await this.options.judge?.(
             {
               request: this.#request(row),
-              result: [wholeReply(answer, forVoice), ...updates].filter(Boolean).join("\n\n"),
-              ...(parts.length > 1 && { parts }),
+              result: joined(parts.map(({ text }) => text)),
+              ...(parts.length > 1 && { parts: parts.map(({ text }) => text) }),
               said,
               asked,
               callPlaced: ledger.phoneErrands
@@ -408,59 +433,68 @@ export class JobAlerts {
             },
             commandId,
           );
-    // On the call it was found that they have perhaps heard it, and that is not enough for this.
-    const isLeftOpen = isOutcome && later.some((result) => result.said === "partly");
     // A new call can tell them, so the job is checked again when that one ends.
     if (this.#closed || callActive(sessionId)) return;
     // That it did not work out is no news to them then, but why is.
     const isReasonOwed = hasFailed && ledger.wasToldWithoutReason(terminal);
-    // What they heard need not reach their phone again.
-    const untold = isReasonOwed || isLeftOpen ? undefined : verdict?.untold;
-    // An errand reports its own outcome.
-    if (
-      (verdict?.told && !isReasonOwed && !isLeftOpen) ||
-      (verdict?.stands === "calling" && !untold)
-    )
-      return settle();
-    // They may have read it meanwhile.
-    if (!later.length && this.#seenThrough(key) >= terminalSequence) return settle();
-    // Once only a part is missing, they have answered what it asked.
-    const isUndecided = verdict?.stands === "needs_decision" && !untold;
+    const wasRead = () => this.#seenThrough(key) >= terminalSequence;
+    const isJudgedOpen = (part: Part) =>
+      !verdict?.told && (verdict?.open?.includes(parts.indexOf(part)) ?? true);
+    /**
+     * The one record of what they still need word of. It goes to the phone, to her as she writes, to
+     * another call and to the check of the chat, which can take from it.
+     */
+    let open = parts.filter((part) => {
+      // The chat shows only what she answered.
+      if (!part.of) return !wasRead() && (isReasonOwed || isJudgedOpen(part));
+      // On the call it was found that they have perhaps heard it, which is not enough for an outcome.
+      return (isOutcome && part.of.said === "partly") || isJudgedOpen(part);
+    });
+    if (!open.length) return settle();
+    const isUndecided = verdict?.stands === "needs_decision";
     const status = isUndecided ? "needs_decision" : hasFailed ? "failed" : "finished";
+    const news = later.filter((result) => open.some(({ of }) => of === result));
+    const isAnswerOpen = open.some(({ of }) => !of);
+    const sources = joinSources([
+      ...news.map((result) => result.sources),
+      ...(isAnswerOpen ? [recordedSources(this.#database, sessionId, key)] : []),
+    ]);
     const save = (priority?: "normal") =>
       this.#save(
         this.#subject(row),
         status,
-        // Lead with what came in since the reply, which they may already have read.
-        (
-          untold?.map((index) => parts[index]) ?? [
-            ...updates,
-            wholeReply(answer, forVoice && this.options.leftForCall(sessionId, forVoice)),
-          ]
-        )
-          .filter(Boolean)
-          .join("\n\n") || "The job finished without a written result.",
-        later.length ? undefined : terminalSequence,
+        joined(open.map(({ text, shown }) => shown ?? text)),
+        news.length ? undefined : terminalSequence,
         priority,
         toldThrough,
-        later.length ? workerSources : undefined,
+        news.length ? sources : undefined,
       );
     // The chat does not show what came in after her answer. After a Reset no model may read it.
-    if (!later.length || !this.options.tell || this.#isCleared(row)) return settle(save);
+    const last = news.at(-1);
+    if (!last || !this.options.tell || this.#isCleared(row)) return settle(save);
     const about = this.#request(row);
-    // Her answer is in the chat already. Why a job stopped or failed she may not have been told.
-    const outcome = (reports: string[]) =>
-      [hasFailed && wholeReply(answer, forVoice), ...reports].filter(Boolean).join("\n\n");
     const stillOpen = workers.onCard
       ? "Another part of it waits for the owner to answer a card."
       : workers.running
         ? "A worker still looks at what became of the purchase, and tells what it finds by itself."
         : undefined;
-    const isDone = status === "finished" && !later.some(({ failed }) => failed);
+    const isDone = status === "finished" && !news.some(({ failed }) => failed);
+    // She gets each result whole, to understand what is open of it.
+    const offeredParts = parts.filter((part) => (part.of ? news.includes(part.of) : isAnswerOpen));
+    const readHeardBefore = () => {
+      const isInPart =
+        news.some(({ said: onCall }) => onCall === "partly") || open.length < offeredParts.length;
+      return joined([
+        isInPart &&
+          `They may know some of this already, from a call or the chat. Nothing clearly shows that they know this: ${JSON.stringify(open.map(({ text }) => text))}`,
+        open.some(({ of }) => !of) &&
+          "What stands last is your own answer, which the chat shows them. Nothing shows that they have read it.",
+      ]);
+    };
     // Only for what is done does a judge read the answers that they were given in the chat since.
     const mayHaveRead = () =>
       !(isDone && this.options.judge) &&
-      this.#repliesSince(sessionId, later.at(-1)!.at, terminalSequence).length > 0;
+      this.#repliesSince(sessionId, last.at, terminalSequence).length > 0;
     const readable = isReadable();
     const offered = stateOf(workers.finished);
     this.options.tell({
@@ -470,15 +504,21 @@ export class JobAlerts {
       taskId: key,
       about,
       status,
-      outcome: outcome(later.map(({ text, report }) => report?.text ?? text)),
-      endedAt: later.at(-1)!.at,
+      outcome: joined([
+        ...news.map(({ text, report }) => report?.text ?? text),
+        isAnswerOpen && wholeReply(answer, forVoice),
+      ]),
+      endedAt: last.at,
       ...(isOutcome && { approved: { isDone, mayHaveRead } }),
-      forCall: [`${about}: ${outcome(updates)}`, stillOpen].filter(Boolean).join("\n\n"),
+      // Read when it is told, because an answer in the chat can have settled some of it by then.
+      get forCall() {
+        return joined([`${about}: ${joined(open.map(({ text }) => text))}`, stillOpen]);
+      },
       ...(stillOpen && { stillOpen }),
-      ...((untold || later.some((result) => result.said === "partly")) && {
-        heardBefore: "They may have heard some of this on a call already, but perhaps not all.",
-      }),
-      ...(readable && { sources: workerSources }),
+      get heardBefore() {
+        return readHeardBefore() || undefined;
+      },
+      ...(readable && { sources }),
       isUntold: () => {
         const now = readWorkers();
         return (
@@ -490,27 +530,25 @@ export class JobAlerts {
           stateOf(now.finished) === offered &&
           // What was said on a call since then may have told it, which the next check finds out.
           readSaid().length === said.length &&
+          (!isAnswerOpen || !wasRead()) &&
           this.#isOpen(row)
         );
       },
       // Hearing a result leaves open a decision or the reason for a failure.
       ...(isDone && {
-        toldInChat: this.#chatCheck(
-          row,
-          about,
-          updates,
-          later.at(-1)!.at,
-          terminalSequence,
-          commandId,
+        toldInChat: this.#chatCheck(row, about, () => open, last.at, terminalSequence, commandId, {
           isOutcome,
-        ),
+          onRead: (left) => {
+            open = open.filter((part) => left.includes(part));
+          },
+        }),
       }),
       forThread: () => {
         const known = this.options.knownReports?.(sessionId);
-        const given = later.flatMap(({ report }) =>
+        const given = news.flatMap(({ report }) =>
           report && known?.get(report.key)?.text !== report.text ? [report] : [],
         );
-        const chatKnows = later.some(
+        const chatKnows = news.some(
           ({ report }) =>
             report && this.options.givenToChatSince?.(sessionId, report, terminal.createdAt),
         );
@@ -577,7 +615,7 @@ export class JobAlerts {
       about,
       status,
       ...(status === "finished" && {
-        toldInChat: this.#chatCheck(row, about, [outcome], item.updatedAt, 0, key),
+        toldInChat: this.#chatCheck(row, about, () => [{ text: outcome }], item.updatedAt, 0, key),
       }),
       outcome,
       endedAt: item.updatedAt,
@@ -613,38 +651,41 @@ export class JobAlerts {
   #chatCheck(
     row: JobRow,
     request: string,
-    results: string[],
+    /** What of it is open now. */
+    readOpen: () => readonly Part[],
     finishedAt: string,
     after: number,
     commandId: string,
-    isOutcome = false,
+    {
+      isOutcome = false,
+      onRead,
+    }: { isOutcome?: boolean; onRead?: (left: readonly Part[]) => void } = {},
   ) {
     const { judge } = this.options;
     const { session_id: sessionId } = row;
     const checked = new Set<string>();
     return () => {
-      if (!judge || results.some((result) => !result) || !this.#isOpen(row)) return;
+      const parts = readOpen();
+      const texts = parts.map(({ text }) => text);
+      if (!judge || texts.includes("") || !this.#isOpen(row)) return;
       const answers = this.#repliesSince(sessionId, finishedAt, after);
       if (!answers.some(({ eventId }) => !checked.has(eventId))) return;
       for (const { eventId } of answers) checked.add(eventId);
-      const said = answers.map(({ text }) => text);
-      // One answer about one worker cannot settle the rest of the job.
-      return Promise.all(
-        results.map(async (result) => {
-          const verdict = await judge(
-            {
-              request,
-              result,
-              said,
-              asked: [],
-              callPlaced: false,
-              ...(isOutcome && { isOutcome }),
-            },
-            commandId,
-          );
-          return verdict.told;
-        }),
-      ).then((told) => told.every(Boolean));
+      return judge(
+        {
+          request,
+          result: joined(texts),
+          ...(texts.length > 1 && { parts: texts }),
+          said: answers.map(({ text }) => text),
+          asked: [],
+          callPlaced: false,
+          ...(isOutcome && { isOutcome }),
+        },
+        commandId,
+      ).then(({ told, open }) => {
+        if (!told && open) onRead?.(parts.filter((_, index) => open.includes(index)));
+        return told;
+      });
     };
   }
 

@@ -303,11 +303,15 @@ describe("a delegated job", () => {
   });
 
   test.each([
-    ["when she told them the rest", "done"],
-    ["when they answered what it asks", "needs_decision"],
-  ] as const)("brings only what they did not hear, %s", async (_, stands) => {
+    ["the message", "finished"],
+    ["what waits for them", "needs_decision"],
+  ] as const)("brings only what they did not hear: %s", async (what, status) => {
     const letter = "Ilse wrote: “The spare key is with Mrs Pellworm at the kiosk.”";
-    const job = await delegated(({ parts }) => ({ stands, untold: [parts!.indexOf(letter)] }));
+    const missing = what === "the message" ? letter : RESULT;
+    const job = await delegated(({ parts }) => ({
+      open: [parts!.indexOf(missing)],
+      stands: status === "finished" ? "done" : status,
+    }));
     operatorReply(job.operator, "reply", `${RESULT}\n\n${letter}`);
     operatorFinish(job.operator, "done");
     await until(() => job.types().includes("TaskCompleted"));
@@ -316,7 +320,7 @@ describe("a delegated job", () => {
     await job.settled();
     expect(job.judged).toMatchObject([{ parts: [RESULT, letter] }]);
     expect(jobs(job.runtime.ledger)).toMatchObject([
-      { priority: "high", summary: letter, job: { status: "finished" } },
+      { priority: "high", summary: missing, job: { status } },
     ]);
   });
 
@@ -438,7 +442,7 @@ describe("a delegated job", () => {
   });
 
   test("leaves a call it placed to the errand's own report", async () => {
-    const job = await delegated(({ callPlaced }) => ({ stands: callPlaced ? "calling" : "done" }));
+    const job = await delegated(({ callPlaced }) => ({ told: callPlaced }));
     job.runtime.ledger.phoneErrands.createErrand({
       errandId: "errand-1",
       originatingSessionId: "voice-1",
@@ -578,12 +582,12 @@ function withWorkers(
   const received: string[] = [];
   const known = new Map<string, ResultItem>();
   /** What the judge finds, and since when it was known what came of what they approved. */
-  const about: { told: boolean; knownAt?: number; untold?: number[] } = { told: false };
+  const about: { told: boolean; knownAt?: number; open?: number[] } = { told: false };
   const alerts = new JobAlerts({
     ledger,
     judge: async (input) => {
       said.push([input.result]);
-      return { told: about.told, stands: "done", ...(about.untold && { untold: about.untold }) };
+      return { told: about.told, stands: "done", ...(about.open && { open: about.open }) };
     },
     callActive: () => false,
     mayBeSeen,
@@ -712,7 +716,7 @@ describe("a job that left work to background workers", () => {
     alerts.changed("voice-1");
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
-    expect(said.flat()).toEqual([`${RESULT}\n\nHotel Luna has no rooms.`]);
+    expect(said.flat()).toEqual([`Hotel Luna has no rooms.\n\n${RESULT}`]);
     const items: PhoneInboxItem[] = jobs(ledger);
     expect(items.map(({ summary }) => summary)).toEqual([`Hotel Luna has no rooms.\n\n${RESULT}`]);
     // The conversation does not show what the workers found, so having it open settles nothing.
@@ -747,26 +751,79 @@ describe("a job that left work to background workers", () => {
     workers.finished = [
       { at: later(-8), text: `Luna is full.\n\n${letter}`, said: "no", sources: [] },
     ];
-    about.untold = [1];
+    about.open = [1];
     alerts.changed("voice-1");
     await until(() => offered.length > 0);
+    // She gets it whole, to understand what is open. Another call is given that alone.
     expect(offered[0]).toMatchObject({
-      outcome: expect.stringContaining(letter),
-      heardBefore: expect.stringContaining("heard some of this"),
+      outcome: `Luna is full.\n\n${letter}`,
+      heardBefore: expect.stringContaining(JSON.stringify([letter])),
+      forCall: `Count the files and name the branch: ${letter}`,
     });
     offered[0]!.settle("alert");
     expect(jobs(ledger).map(({ summary }) => summary)).toEqual([letter]);
   });
 
-  test("what came of an approval is told whole while it may have been missed", async () => {
+  test("only her answer is left to tell, and nobody closes it with what they heard", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, about } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    workers.running = false;
+    workers.finished = ["Luna is full.", "Mar is closed."].map((text, index) => ({
+      at: later(index - 9),
+      text,
+      said: "no" as const,
+      sources: [],
+    }));
+    about.open = [2];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    // The chat shows it, so it needs no message of hers but an alert.
+    expect(offered).toEqual([]);
+    expect(jobs(ledger)).toMatchObject([
+      { priority: "high", summary: RESULT, job: { eventSequence: expect.any(Number) } },
+    ]);
+  });
+
+  test("she gets her own answer beside what came in later, until they have read it", async () => {
+    const offered: EndedWork[] = [];
+    const { workers, alerts, about } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    workers.running = false;
+    workers.finished = ["Luna is full.", "Mar is closed."].map((text, index) => ({
+      at: later(index - 9),
+      text,
+      said: "no" as const,
+      sources: [],
+    }));
+    about.open = [1, 2];
+    alerts.changed("voice-1");
+    await until(() => offered.length === 1);
+    expect(offered[0]).toMatchObject({
+      outcome: `Mar is closed.\n\n${RESULT}`,
+      heardBefore: expect.stringContaining("your own answer"),
+    });
+    alerts.seen("voice-1", 10_000);
+    expect(offered[0]!.isUntold()).toBeFalse();
+    alerts.changed("voice-1");
+    await until(() => offered.length === 2);
+    expect(offered[1]!.outcome).toBe("Mar is closed.");
+    expect(offered[1]!.heardBefore).toBeUndefined();
+  });
+
+  test("what came of an approval is told whole while it may have been missed, and nothing else that they heard", async () => {
     const { ledger, workers, alerts, about } = await handedOn();
     const text = "Nora did not get it.\n\nHer number is not on WhatsApp.";
-    Object.assign(about, { untold: [1], knownAt: 1 });
+    Object.assign(about, { open: [1], knownAt: 1 });
     workers.running = false;
     workers.finished = [{ at: later(-8), text, said: "partly", sources: [] }];
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
-    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([`${text}\n\n${RESULT}`]);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([text]);
   });
 
   test("tells the result while the last worker waits for a card, and only what follows after it", async () => {
@@ -933,7 +990,9 @@ describe("a job that left work to background workers", () => {
       known.set(String(index), { key: String(index), number: 1, text });
     const work = offered[0]!;
     const turn = work.forThread!();
-    expect(work.outcome).toBe("As before.\n\nFinished.\nHer last words.\n\nA correction.");
+    expect(work.outcome).toBe(
+      `As before.\n\nFinished.\nHer last words.\n\nA correction.\n\n${RESULT}`,
+    );
     expect(received).toEqual([]);
     turn.given();
     expect(received).toEqual(["1", "2"]);
@@ -968,15 +1027,16 @@ describe("a job that left work to background workers", () => {
     const first = await offer(1);
     first.forThread!().given();
     expect(received).toEqual(["1", "2"]);
-    expect(first.outcome).toBe("Hotel Sol has two.\n\nHotel Mar is closed.");
-    expect(first.heardBefore).toContain("may have heard some of this on a call");
+    expect(first.outcome).toBe(`Hotel Sol has two.\n\nHotel Mar is closed.\n\n${RESULT}`);
+    expect(first.heardBefore).toContain("may know some of this already");
     expect(said.flat().join()).not.toContain("Luna");
 
     // A verdict on her last words comes in after the call.
     hear("yes", "yes", "no");
     expect(first.isUntold()).toBeFalse();
     const second = await offer(2);
-    expect([second.outcome, second.heardBefore]).toEqual(["Hotel Mar is closed.", undefined]);
+    expect(second.outcome).toBe(`Hotel Mar is closed.\n\n${RESULT}`);
+    expect(second.heardBefore).not.toContain("may know some of this already");
 
     // Nothing is left but her answer, which she does not write once more.
     hear("yes", "yes", "yes");
@@ -998,7 +1058,10 @@ describe("a job that left work to background workers", () => {
       alerts.changed("voice-1");
       await until(() => offered.length === 1);
       const [work] = offered;
-      expect(work).toMatchObject({ outcome: "Hotel Luna has no rooms.", status: "finished" });
+      expect(work).toMatchObject({
+        outcome: `Hotel Luna has no rooms.\n\n${RESULT}`,
+        status: "finished",
+      });
       expect(work!.isUntold()).toBeTrue();
 
       if (what === "a Reset") reset(ledger, "voice-1");
