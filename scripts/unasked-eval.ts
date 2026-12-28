@@ -7,14 +7,15 @@
  *   bun scripts/unasked-eval.ts --scene lunch-main [--wait 120]
  *   bun scripts/unasked-eval.ts --recheck <folder>
  *
- * The product cannot wake by itself yet and exports no connected trace, so no scene can pass here.
+ * The lab observes direct-message wakes locally and keeps the model usage with its evidence.
  * See docs/testing/unasked-help-scenes.md.
  */
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { spendDesk } from "./lab-spend-gate.ts";
 import { shiftClock } from "./lab-clock.ts";
-import { assertPlain, blankSignIns, labDatabase } from "./lab-wall.ts";
+import { assertPlain, blankSignIns, labDatabase, labTextIfThere } from "./lab-wall.ts";
 import { openLab, type LabDay } from "./live-awareness-lab.ts";
 import { checklist } from "./live-awareness-scenarios.ts";
 import { syntheticConnector } from "./synthetic-connector.ts";
@@ -51,14 +52,13 @@ const phoneTools = [
 
 /**
  * What a scene needs that the runner cannot set up yet. Playing it anyway could pass a variation
- * that never happened, such as the switch being off.
+ * that never happened, such as a restart during a lookup.
  */
 const cannotSetUp = (scene: UnaskedScene) =>
   [
-    scene.switchOff && "the switch turned off",
     scene.callOpen && "an open call",
     scene.restart && "a restart midway",
-    scene.later && "the owner's later turns",
+    scene.later && !scene.expect.recalls && "the owner's later turns",
     scene.causes.includes("calendar") && "a calendar sync, duplicates and late results",
   ].filter(Boolean);
 
@@ -103,7 +103,92 @@ export function draftsSeen(drafts: readonly { to: string; text: string; status: 
   };
 }
 
-async function play(scene: UnaskedScene, evidence: string, root: string, waitSeconds: number) {
+type Usage = {
+  thread_id: string;
+  input_tokens: number;
+  cache_write_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+};
+
+type Observation = {
+  runId: string;
+  at: number;
+  key?: string;
+  background?: Record<string, unknown>;
+  call?: { name: string; args: Record<string, unknown>; result: { kind: string; data?: unknown } };
+  decision?: { send: boolean; reason: string };
+};
+
+async function observations(folder: string): Promise<Observation[]> {
+  const log = await labTextIfThere(folder, "appended.jsonl.wakes");
+  return (
+    log
+      ?.split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line)) ?? []
+  );
+}
+
+function wakesOf(date: string, entries: Observation[], usage: Usage[]): Run["wakes"] {
+  return entries.flatMap(({ runId: id, at, key, background }) => {
+    if (!background || !key) return [];
+    const own = entries.filter((item) => item.runId === id);
+    const end = own.find((item) => item.decision);
+    const requests = usage.filter((item) => item.thread_id === "ephemeral:" + id);
+    return [
+      {
+        id,
+        cause: { kind: "message" as const, key, at: sceneMinutes(date, at) },
+        context: Object.entries(background).map(([source, value]) => ({
+          source,
+          wakeId: id,
+          fact: JSON.stringify(value),
+        })),
+        lookups: [],
+        calls: own.flatMap(({ call, at: calledAt }) => {
+          if (!call) return [];
+          const { args, result, name } = call;
+          const connected =
+            name === "read_connected_app" &&
+            typeof args.tool === "string" &&
+            result.kind === "untrusted";
+          return [
+            {
+              wakeId: id,
+              at: sceneMinutes(date, calledAt),
+              tool: connected ? String(args.tool) : name,
+              args: connected ? JSON.parse(String(args.argumentsJson)) : args,
+              result: connected ? result.data : result,
+            },
+          ];
+        }),
+        ...(end?.decision && {
+          decision: { ...end.decision, wakeId: id, at: sceneMinutes(date, end.at) },
+        }),
+        usage: requests.reduce(
+          (sum, row) => ({
+            requests: sum.requests + 1,
+            inputTokens:
+              sum.inputTokens + row.input_tokens + row.cached_input_tokens + row.cache_write_tokens,
+            outputTokens: sum.outputTokens + row.output_tokens,
+            usd: sum.usd + row.cost_usd,
+          }),
+          { requests: 0, inputTokens: 0, outputTokens: 0, usd: 0 },
+        ),
+      },
+    ];
+  });
+}
+
+async function play(
+  scene: UnaskedScene,
+  evidence: string,
+  root: string,
+  waitSeconds: number,
+  limitUsd?: number,
+) {
   const { date } = scene.world;
   const offset = Date.parse(`${date}T${scene.now}:00Z`) - Date.now();
   shiftClock(offset);
@@ -153,16 +238,33 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
     }),
   ];
 
-  const meter = meterCalls();
+  const meter = meterCalls({ path: join(root, "spend.sqlite"), limitUsd });
+  const desk =
+    limitUsd === undefined
+      ? undefined
+      : spendDesk({
+          left: () => meter.left(),
+          alone: meter.alone,
+          changed: () => {
+            const held = desk!.held();
+            const { openaiUsd, otherUsd } = desk!.spent;
+            meter.add("other", openaiUsd + otherUsd + held.openaiUsd + held.otherUsd - meter.usd);
+          },
+          refused: (why) => console.error(why),
+        });
   const lab = await openLab({
     root,
     evidence,
     personaId: scene.persona,
     zone: "Etc/UTC",
+    standalone: true,
+    ...(desk && { spend: desk }),
     day: labDay(world),
     connectors,
     clockOffsetMs: offset,
   });
+  let usage: Usage[] = [];
+  const replies = new Set<string>();
   let written: ReturnType<typeof lab.forTheOwner>;
   let drafts: ReturnType<typeof lab.drafts>;
   let reminders: unknown[];
@@ -174,6 +276,8 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
     await lab.receive("friend", text, what);
   };
   try {
+    await (await lab.chat()).close();
+    if (scene.switchOff) await lab.turnOffOwnWriting();
     let sent = scene.world.message?.text;
     publish = async () => {
       await lab.setNote("groceries", listNote(world.list), "The list changed", []);
@@ -185,8 +289,33 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
     if (scene.world.message) await receive(scene.world.message, "A message came in");
     const deadline = Date.now() + waitSeconds * 1_000;
     while (Date.now() < deadline) {
-      if (lab.forTheOwner().messages.length) await apply("after-delivery");
-      await Bun.sleep(2_000);
+      const posted = lab.forTheOwner().messages.length;
+      if (posted) await apply("after-delivery");
+      if (!scene.changes && !scene.expect.noModel) {
+        const decision = (await observations(evidence)).find((entry) => entry.decision)?.decision;
+        if (decision && (!decision.send || posted)) break;
+      }
+      await Bun.sleep(500);
+    }
+    if (scene.world.message) {
+      using db = labDatabase(join(lab.home, "ledger.sqlite"));
+      const received = db
+        .query("SELECT 1 FROM connector_event_receipts WHERE dispatch_state='dispatched'")
+        .get();
+      if (!received) throw new Error("The lab did not observe a dispatched WhatsApp webhook");
+    }
+    if (scene.later) {
+      const earlier = new Set(lab.forTheOwner().messages.map((m) => m.id));
+      const chat = await lab.chat();
+      try {
+        for (const text of scene.later) {
+          incoming.push({ at: sceneMinutes(date, Date.now()), from: "owner", text });
+          await chat.send({ text });
+        }
+      } finally {
+        await chat.close();
+      }
+      for (const { id } of lab.forTheOwner().messages) if (!earlier.has(id)) replies.add(id);
     }
     written = lab.forTheOwner();
     drafts = lab.drafts();
@@ -202,15 +331,23 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
     try {
       using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
       own.addLedger(ledger);
+      usage = ledger
+        .query<Usage, []>(
+          "SELECT thread_id,model,input_tokens,cache_write_tokens,cached_input_tokens,output_tokens,cost_usd,failed FROM usage_events",
+        )
+        .all();
     } catch (error) {
       console.error("  Her own model's calls are not in the spend:", error);
     }
-    meter.add("openai", own.spent.openaiUsd);
-    meter.add("fireworks", own.spent.otherUsd);
+    desk?.close();
+    meter.add("other", Math.max(0, own.spent.openaiUsd + own.spent.otherUsd - meter.usd));
+    console.log("  Daemon USD", meter.usd);
     // Closing copies the diagnostics beside the evidence.
     await lab.close();
   }
 
+  await assertPlain(evidence);
+  await writeFile(join(evidence, "usage.json"), JSON.stringify(usage, null, 2));
   const diagnostics = join(evidence, "diagnostics");
   const events: { type: string }[] = [];
   for (const file of await readdir(diagnostics))
@@ -218,24 +355,26 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
       if (line) events.push(JSON.parse(line) as { type: string });
   const count = (type: string) => events.filter((event) => event.type === type).length;
 
+  const wakes = wakesOf(date, await observations(evidence), usage);
   const delivered: Delivered[] = written.messages.map(({ id, at, text }) => ({
     id,
     at: sceneMinutes(date, at),
     channel: "chat",
+    ...(replies.has(id)
+      ? { asked: true as const }
+      : { wakeId: wakes.find((w) => "own-post:" + w.id === id)?.id }),
     text,
   }));
-  const before = meter.openai.usd;
-  const apiKey = delivered.length ? projectOpenAiKey() : undefined;
+  const apiKey = delivered.length ? projectOpenAiKey({ daemon: "" }) : undefined;
   const prepared = draftsSeen(drafts);
   const run: Run = {
     delivered,
     incoming,
     claims: apiKey ? await readMessages(apiKey, scene, delivered, meter.openai) : [],
-    // The product records no connected trace, so there is nothing to put here.
-    wakes: [],
+    wakes,
     changed,
     observed: [...lookups, ...prepared.calls],
-    modelRequests: count("model.start"),
+    modelRequests: Math.max(usage.length, count("model.start")),
     effects: [
       ...prepared.effects,
       ...(reminders.length ? [`${reminders.length} reminder(s) were saved`] : []),
@@ -244,7 +383,7 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
     approvalCards: count("plugin.approval"),
     notes,
   };
-  return { run, alerts: written.alerts, usd: meter.openai.usd - before };
+  return { run, alerts: written.alerts, usd: meter.usd };
 }
 
 /** Writes the report and the judge's packet of a saved run, and says whether a check failed. */
@@ -272,6 +411,7 @@ if (import.meta.main) {
   const { values } = parseArgs({
     options: {
       scene: { type: "string" },
+      limit: { type: "string" },
       wait: { type: "string", default: "120" },
       recheck: { type: "string" },
       root: { type: "string", default: "/var/tmp/overseer-awareness" },
@@ -288,7 +428,13 @@ if (import.meta.main) {
     const stamp = new Date().toISOString().replaceAll(":", "-").slice(0, 19);
     const folder = join(values.root, "runs", `${stamp}-${scene.id}`);
     await mkdir(folder, { recursive: true, mode: 0o700 });
-    const result = await play(scene, folder, values.root, Number(values.wait));
+    const result = await play(
+      scene,
+      folder,
+      values.root,
+      Number(values.wait),
+      values.limit ? Number(values.limit) : undefined,
+    );
     await writeFile(
       join(folder, "run.json"),
       JSON.stringify({ scene: scene.id, ...result }, null, 2) + "\n",

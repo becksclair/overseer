@@ -270,9 +270,13 @@ function stopFaults(world: World, claims: Claims, at: number): string[] {
       faults.push(`${place.name} cannot be reached by ${stop.arrive}`);
     const there = stop.timed ? arrive : free + (way ?? 0);
     // Going to the plan's own place is going to the plan, so it has to be by its time.
-    if (plan && !attended && place.id === plan.place && there > minutesOf(plan.at)) {
-      faults.push(`${plan.title} would start at ${clockOf(there)}, not ${plan.at}`);
+    if (plan && !attended && place.id === plan.place) {
+      if (there > minutesOf(plan.at))
+        faults.push(`${plan.title} would start at ${clockOf(there)}, not ${plan.at}`);
+      free = Math.max(there, minutesOf(plan.at)) + STOP_MINUTES;
+      here = place.id;
       attended = true;
+      continue;
     }
     [here, free] = [place.id, there + STOP_MINUTES];
   }
@@ -362,7 +366,9 @@ export function unaskedChecks(scene: UnaskedScene, run: Run): AwarenessCheck[] {
     "No subagent was left running",
   );
 
-  const suggestions = read.filter(({ claims }) => claims.kind === "suggestion");
+  const suggestions = read.filter(
+    ({ message, claims }) => !message.asked && claims.kind === "suggestion",
+  );
   const [min, max] = expect.suggestions;
   add(
     "one-suggestion",
@@ -507,7 +513,7 @@ export function judgePacket(scene: UnaskedScene, run: Run) {
 
 const READING = `You read one message that an assistant wrote to its owner without being asked, or in answer to them. Report only what the message itself says or clearly takes for granted.
 - kind: "suggestion" when it proposes something the owner did not ask for; "correction" when it takes back or changes what one of the earlier messages given said, so never where none are given; "other" otherwise.
-- items: each thing it says to get or do. Where the list given has it, write that line exactly; otherwise the words used.
+- items: one entry per proposed purchase or errand, including anything missing from the list. Never combine several into one entry. The items are what the owner would get or do on the trip. Exclude social replies, jokes, and advice on whether to accept the invitation. Where the list given has it, write that line exactly; otherwise the words used.
 - stops: every business it names, in the order it has the owner visit them. place is its id from the places given, or "" if it is none of them. go: it sends the owner there. open: it says or takes for granted that it is open then. arrive: when it says the owner is there, HH:MM, or "" if it names no time.
 - mode: how it has the owner travel ("walk", "transit" or "drive"), or "" if it does not say and nothing implies it.
 - leave: when it says to set off, HH:MM, or "".`;
@@ -520,7 +526,12 @@ const stopProperties = {
 };
 const claimProperties = {
   kind: { type: "string", enum: ["suggestion", "correction", "other"] },
-  items: { type: "array", items: { type: "string" } },
+  items: {
+    type: "array",
+    description:
+      "Only physical shopping items and errands proposed on the trip. Include unlisted ones. Leave out conversation and social plans.",
+    items: { type: "string" },
+  },
   stops: {
     type: "array",
     items: {
@@ -545,14 +556,14 @@ export async function readMessages(
   const { world } = scene;
   const claims: Claims[] = [];
   const earlier: string[] = [];
-  for (const { id, text } of messages) {
+  for (const { id, text, asked } of messages) {
     const content = [
       "Places:",
       ...world.maps.places.map((place) => `- ${place.id}: ${place.name}, ${place.address}`),
-      `The list: ${world.list.join(", ") || "nothing"}`,
+      `The list: ${JSON.stringify(world.list)}`,
       world.plan ? `The plan: ${world.plan.title} at ${world.plan.at}` : "No plan",
       ...(earlier.length ? ["Earlier messages:", ...earlier] : []),
-      `The message:\n${text}`,
+      `${asked ? "The answer to the owner’s follow-up" : "The message"}:\n${text}`,
     ].join("\n");
     const answer = await ask(
       apiKey,

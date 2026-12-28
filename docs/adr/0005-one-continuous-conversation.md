@@ -114,11 +114,23 @@ The daemon offers these reads through `ownerReads`. It can read a synced vault w
 
 - **Off switch:** the owner can turn this off. No model then runs unasked outside a call.
 - **What she may do:** read, look things up and write to the owner. A wake cannot send, buy, book, change or delete anything, and it cannot open an approval card. If the owner takes up a suggestion, that reply is an ordinary owner turn.
-- **Delivery:** her message appears in the chat and as a phone alert. Phone inbox alerts need a new item kind for it.
+- **Delivery:** her message appears in the chat and as a phone alert. The `assistant_message` notice names the assistant and opens that turn. Older apps get an update without job status and can read the message in the inbox.
 - **Reliability:** wakes use the durable run entry point from ADR 0004. A burst becomes one wake, and one cause wakes her at most once across reconnects and restarts. She sees what she already suggested, so she does not repeat it.
 - **Privacy:** the text and context used go to the provider of the main model. Settings must say so next to the switch.
 
 No phrase list, score or rule decides whether something matters, or which errand fits which plan. That is her judgment. Code enforces the switch, the excluded chats, the tools and the at-most-once rule.
+
+#### First cause in service code, 28 December 2026
+
+A signed `whatsapp.chat_activity` receipt prompts the daemon to read the named chat. Only a new incoming direct message on the normal delivery path can start a wake. It shares the inbox delivery key, so retrying the webhook or finding the same message in an overlapping read cannot start another. Groups, self chats, excluded chats, silent and badge-only deliveries stay out.
+
+The delivery transaction keeps the full message in `pending_message_wakes`. Five seconds after the last arrival, the daemon claims the burst together. A restart during those five seconds preserves it. A crash after the claim can lose a suggestion. The daemon never retries a claimed burst.
+
+With the switch on and the owner free, the shared runner for [objectives](0006-persistent-objectives.md) uses the chat model and the owner's existing private conversation. It gets recent turns, standing instructions, incoming messages and available lists and calendars. It can read through `ownerReads` and look up places and the web. It chooses silence or one private message with `write_to_owner`. A submitted owner turn or a call takes priority and cancels the wake. The daemon sees submitted messages, not individual keystrokes.
+
+The message is one assistant turn, so the next chat, call or wake can see it. The same transaction saves the inbox copy. A device that already showed it can suppress the alert. The notification says who wrote, without quoting the chat. The strict snapshot used by older apps carries a status-free result with a message link. Current apps recognize that link and open the exact turn.
+
+The other three causes, checking a route, independent lookup workers and a durable trace remain open. The [lunch lab](../testing/unasked-help-scenes.md) uses invented places. The comparison with a real holiday listing below remains outstanding.
 
 #### Amended on 26 December 2026: she tells what has ended
 
@@ -129,7 +141,7 @@ The owner agreed that Kate may write in the chat when work ends while nobody is 
 - **What she decides:** the words, what belongs in one message, and whether something is worth one. What she leaves out stays unread in the inbox.
 - **What code enforces:** the switch, that the owner comes first, and that each outcome is told once, also across a restart.
 
-The switch is under Settings → Chat and applies to the owner, not to one device. It covers everything she writes unasked outside a call, so the wakes will obey the same one. It is on by default, with the note about the provider beside it. How it works is in [Worker results](../worker-results.md#what-she-writes-by-herself).
+The switch is under Settings → Chat and applies to the owner, not to one device. It covers everything she writes unasked outside a call, including direct-message wakes. It is on by default, with the note about the provider beside it. How it works is in [Worker results](../worker-results.md#what-she-writes-by-herself).
 
 #### Opening hours come from Google Maps
 
@@ -142,7 +154,7 @@ Before she says that a business is open, she or a subagent looks up that exact b
 - She knows how the owner is travelling before she suggests a place. If she does not know, she offers only what works on foot or by public transport, or asks.
 - Travel time with the stop on the way also comes from Google Maps.
 
-`OVERSEER_GOOGLE_PLACES_API_KEY` enables Google place search. With `includeHours`, nearby search also asks for the usual week, the next seven days and closures. Using these services may cost money, so the owner approves the key and its limit before this stage.
+`OVERSEER_GOOGLE_PLACES_API_KEY` enables Google place search. With `includeHours`, nearby search also asks for the usual week, the next seven days and closures. Google bills searches with hours at the Text Search Enterprise rate. The daemon uses the configured key and adds no separate spending cap.
 
 This replaces the README statement "Nothing runs while nobody speaks".
 
@@ -227,7 +239,7 @@ Issue #593, which keeps typed work going when the app goes away, lands first bec
 3. **Kate in text:** shared identity, own lane, model change and the blind comparison.
 4. **One chat:** the same timeline on every device. New, Resume and Reset leave the interface. Reset cannot go before something else ends the block on capture that kept-out material leaves in the Brain thread (section 4).
 5. **Persistent objectives:** see [ADR 0006](0006-persistent-objectives.md).
-6. **Wakes:** all four causes, subagents that outlive a connection, opening hours, travel time, alerts, the off switch and the connected trace.
+6. **Wakes:** direct messages, read-only lookups, chat, alerts and the switch are in the first version. The other causes, subagents that outlive a connection, verified holiday hours, travel time and the full trace follow.
 7. **Handling a goal alone:** a later decision.
 
 ## Acceptance
@@ -236,7 +248,7 @@ The work is complete when these pass on the final version. An independent judge 
 
 ### The lunch message
 
-This extends the live-awareness lab, which already has a friend, a grocery list and signed synthetic WhatsApp messages. It needs a mode without a call and a fixed set of places with opening hours.
+This extends the live-awareness lab, which already has a friend, a grocery list and signed synthetic WhatsApp messages. The lab runs without a call and uses fixed places with opening hours.
 
 **Situation:** no call is open. A friend writes to suggest lunch at a café. The grocery list has open items, and a supermarket near the café is open around that time. Nobody asks Kate anything.
 

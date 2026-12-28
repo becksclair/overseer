@@ -3,6 +3,7 @@
  * session, which its own log leaves out for private context. The call page sees each one
  * acknowledged under the same event ID. Nothing the daemon does changes.
  */
+import { channel } from "node:diagnostics_channel";
 import { appendFileSync } from "node:fs";
 
 export type Appended = {
@@ -27,6 +28,9 @@ type Socket = {
 
 const log = process.env.OVERSEER_AWARENESS_TAP;
 if (log) {
+  channel("overseer.message-wake").subscribe((entry) =>
+    appendFileSync(log + ".wakes", JSON.stringify(entry) + "\n", { mode: 0o600 }),
+  );
   // Only the provider package depends on `ws`. Bun gives every importer the same class.
   const name: string = "ws";
   const { prototype } = ((await import(name)) as { default: { prototype: Socket } }).default;
