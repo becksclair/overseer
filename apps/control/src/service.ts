@@ -137,6 +137,7 @@ import {
   LEARNING_ROUTINE_TITLE,
   learningRoutineAction,
 } from "./learning-routine.ts";
+import { objectiveTool, type ObjectiveTool } from "./objective-tool.ts";
 import { ObjectiveWakes, type ObjectiveRunner } from "./objective-wakes.ts";
 import {
   OBJECTIVE_EXECUTOR,
@@ -3277,6 +3278,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           request,
           match: objectiveRoute,
           store: ledger.objectives,
+          enabled: !!objectiveWakes,
           readBody: readBoundedRequestBody,
         });
       const conversationRoute = matchConversationRoute(url.pathname);
@@ -7628,6 +7630,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ownsDesktopBrain(expected: DaemonToolScope, localOnly = false): boolean {
       return heldByAsker(expected) && hasDesktopBrainOwner(expected.sessionId, localOnly);
     },
+    checkingObjective: (id: string) => objectiveWakes?.isChecking(id) ?? false,
     bindOperatorTools(
       bound: DaemonToolScope,
       trigger: DaemonToolTrigger,
@@ -7639,6 +7642,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       allowVoicePlugins = false,
       phoneTrust?: ExternalPhoneBindOptions,
       bindOptions?: {
+        objectives?: ObjectiveTool;
         skipDeferredWrap?: boolean;
         /**
          * Told every tool the request got, also those that wait behind the tool search, and how to
@@ -8016,6 +8020,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * The owner's words that the request has by now. More can be added while a call waits. A turn
        * without a record stays among them, so that nobody takes the rest for all of them.
        */
+      const objectives =
+        ownerToolsAllowed && !effectivePhoneTrust ? bindOptions?.objectives : undefined;
       const requestWords = (): RuleWord[] => {
         const {
           isTyped,
@@ -8664,6 +8670,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               store: ledger.contextPointers,
               currentSessionId: sessionId,
               lane: ledger.laneOf(expected.dispatchId),
+              objectives: !!objectives,
               trustTier: "owner",
               resolvers: createSqliteContextPointerResolvers({
                 database: ledger.database,
@@ -8785,6 +8792,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           changeTools.some((tool) => tool.name === name) ||
           [
             standing,
+            objectives,
             callReminders,
             threadWatches,
             ownerWeb,
@@ -8813,6 +8821,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         tools: [
           ...binding.tools,
           ...standing.tools,
+          ...(objectives?.tools ?? []),
           ...(draftTool ? [draftTool] : []),
           ...(buyTool ? [buyTool] : []),
           ...(saveTool ? [saveTool] : []),
@@ -8886,6 +8895,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = await callReminders.invoke(name, args, call);
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
+          }
+          if (objectives && name === objectiveTool.name) {
+            if (!jobContinues()) return denied;
+            turnTainted = true;
+            return objectives.invoke(
+              args,
+              joinSources([drawnOn(), call.sources ?? []]),
+              progress?.().isOwnerSilent === true,
+            );
           }
           if (otherWork?.tools.some((tool) => tool.name === name))
             return otherWork.invoke(name, args, call);

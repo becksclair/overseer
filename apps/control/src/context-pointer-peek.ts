@@ -97,7 +97,6 @@ export const peekContextArgsSchema = z.strictObject({
   from: z.number().int().min(0).optional(),
 });
 
-/** Kate has no tool for objectives yet, so nothing tells her of them. */
 const searchedKindSchema = contextPointerKindSchema.exclude(["objective"]);
 
 export const searchPointersArgsSchema = z.strictObject({
@@ -105,6 +104,14 @@ export const searchPointersArgsSchema = z.strictObject({
   kinds: z.array(searchedKindSchema).min(1).max(searchedKindSchema.options.length).optional(),
   includeFaded: z.boolean().optional(),
   limit: z.number().int().min(1).max(20).optional(),
+});
+
+const withObjectives = searchPointersArgsSchema.extend({
+  kinds: z
+    .array(contextPointerKindSchema)
+    .min(1)
+    .max(contextPointerKindSchema.options.length)
+    .optional(),
 });
 
 export type PeekContextArgs = z.infer<typeof peekContextArgsSchema>;
@@ -273,6 +280,7 @@ export type PhoneCallOnlyPluginsSource =
       | Promise<ReadonlySet<string> | readonly string[]>);
 
 export type ContextPointerToolBindingOptions = {
+  objectives?: boolean;
   store: ContextPointerStore;
   currentSessionId: string;
   /** The lane of the request that asks, whose thread is told what is read. */
@@ -1843,6 +1851,7 @@ export function createContextPointerToolBinding(
   };
 
   type Helper = { meta?: PeekSubagentMetadata; isPhoneCallOnly: boolean };
+  const searchSchema = options.objectives ? withObjectives : searchPointersArgsSchema;
   /** What the trust in a helper depends on. It never changes, and may take a while to look up. */
   const inspectHelper = async (pointer: ContextPointer): Promise<Helper | undefined> => {
     if (pointer.kind !== "subagent") return undefined;
@@ -1863,6 +1872,7 @@ export function createContextPointerToolBinding(
     pointer: ContextPointer,
     helper: Helper | undefined,
   ): ContextPointerTrust | "foreign" | "phone-call-only" => {
+    if (pointer.kind === "objective" && options.objectives === false) return "foreign";
     const trust = effectiveTrustOf(pointer);
     if (pointer.kind !== "subagent") return trust;
     const meta = helper?.meta;
@@ -1893,7 +1903,7 @@ export function createContextPointerToolBinding(
           "Search all context pointers of this session and of earlier ones with the owner (including " +
           "older faded pointers omitted from the prompt index) by keywords, topic, or pointer ID. " +
           "A match on `transcript` has the words somewhere in that session: peek with them as focus.",
-        inputSchema: searchPointersArgsSchema,
+        inputSchema: searchSchema,
         validateRawArguments: true,
       },
     ],
@@ -2126,7 +2136,7 @@ export function createContextPointerToolBinding(
       }
 
       if (name === SEARCH_POINTERS_TOOL_NAME) {
-        const parsed = searchPointersArgsSchema.safeParse(rawArgs);
+        const parsed = searchSchema.safeParse(rawArgs);
         if (!parsed.success) {
           return {
             kind: "denied",

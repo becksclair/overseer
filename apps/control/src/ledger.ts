@@ -230,6 +230,7 @@ import {
   migrateObjectiveTurns,
   ObjectiveStore,
 } from "./objective-store.ts";
+import { readEvent, storeEvent } from "./objective-refs.ts";
 import { purgeObjectiveWake } from "./objective-wakes.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
@@ -339,6 +340,7 @@ type SessionSettingsRow = {
 };
 
 export type EventDraft = Event & {
+  objectives?: EventEnvelope["objectives"];
   eventId: string;
   source: EventEnvelope["source"];
   ingestionPolicy: EventEnvelope["ingestionPolicy"];
@@ -5639,7 +5641,7 @@ export class Ledger {
         "SELECT envelope_json FROM session_events WHERE session_id = ? AND sequence = ?",
       )
       .get(sessionId, sequence);
-    return row ? parseEventEnvelope(JSON.parse(row.envelope_json)) : undefined;
+    return row ? parseEventEnvelope(readEvent(this.database, row.envelope_json)) : undefined;
   }
 
   /** Whether the owner asked to cancel this task. */
@@ -8399,7 +8401,7 @@ export class Ledger {
       .all(sessionId, afterSequence);
     return {
       resetThrough: null,
-      events: rows.map((row) => parseEventEnvelope(JSON.parse(row.envelope_json))),
+      events: rows.map((row) => parseEventEnvelope(readEvent(this.database, row.envelope_json))),
     };
   }
 
@@ -9913,6 +9915,7 @@ export class Ledger {
       connectionEpoch,
       sequence: allocated.last_event_sequence,
       eventId: draft.eventId,
+      ...(draft.objectives?.length && { objectives: draft.objectives }),
       causationId: draft.causationId,
       commandId,
       taskId: draft.taskId,
@@ -9949,7 +9952,7 @@ export class Ledger {
         eventClass,
         event.type,
         event.commandId ?? null,
-        JSON.stringify(event),
+        storeEvent(event),
         event.createdAt,
       );
     if (event.ingestionPolicy === "exclude" && this.conversation.id)

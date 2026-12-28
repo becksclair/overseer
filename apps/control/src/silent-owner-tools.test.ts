@@ -24,6 +24,7 @@ import { googleDriveRead } from "./google-drive-read.ts";
 import { HindsightIntegration } from "./hindsight-capture.ts";
 import { procedureDiscovery } from "./learning/discovery.ts";
 import { NodeReplWorkerPool } from "./node-repl-worker.ts";
+import { ObjectiveTool } from "./objective-tool.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { bindPhoneCallTools } from "./phone-call-tools.ts";
@@ -267,6 +268,12 @@ async function everything(from: From) {
         progress: () => progress,
         previousTask: { learn: noted("learn"), isCorrectable: noted("correct", true) },
         ...(from === "computer" && {
+          objectives: new ObjectiveTool(
+            service.ledger,
+            { sessionId: "owner", lane: "work" },
+            () => undefined,
+            () => false,
+          ),
           otherWork: { add: noted("add_to_other_work"), stop: noted("stop_other_work") },
           callCalendar: callCalendarRead(() => undefined),
         }),
