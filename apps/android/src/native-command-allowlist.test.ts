@@ -23,7 +23,7 @@ test("the app sends nothing past the list", async () => {
 test("revoking tells the daemon, unless it does not know this device any more", async () => {
   const source = await read(android);
   expect(source).toMatch(
-    /getBoolean\("local"\)\)\) \{[\s\S]*?\} else revokeEnrollment\(config\(\)\);/u,
+    /getBoolean\("local"\)\);[\s\S]*?if \(local\) \{[\s\S]*?\} else revokeEnrollment\(context, config\(context\), reply\);/u,
   );
   expect(source).toContain("requestRevocation(Clients.REQUEST, device)");
   expect(source).toContain('authenticated(device, "/v1/android/devices/self").delete()');

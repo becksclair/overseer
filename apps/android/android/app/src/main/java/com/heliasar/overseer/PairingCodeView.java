@@ -88,6 +88,10 @@ final class PairingCodeView extends LinearLayout {
             : new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
     }
 
+    void focusCode() {
+        input.requestFocus();
+    }
+
     private String takeCode() {
         String code = input.getText().toString();
         clear();
