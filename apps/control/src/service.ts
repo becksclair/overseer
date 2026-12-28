@@ -3276,7 +3276,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             action !== "undo")
         )
           return errorResponse("invalid_request", "Unknown call import action", 400);
-        const result = options.hindsight?.olderCalls?.command(action);
+        const exclude = url.searchParams.getAll("exclude");
+        if (exclude.some((id) => !/^[a-f0-9]{64}$/.test(id)))
+          return errorResponse("invalid_request", "Invalid call ID", 400);
+        const result = options.hindsight?.olderCalls?.command(action, exclude);
         return result
           ? json(result)
           : errorResponse("unavailable", "Call import unavailable or busy", 503);

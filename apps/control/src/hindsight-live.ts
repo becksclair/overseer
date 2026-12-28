@@ -70,6 +70,8 @@ export type SpeechTurn = {
   leg: string;
   role: Turn["role"];
   bytes: number;
+  occurredAt: string;
+  text: string;
   kept?: MemorableTurn & { occurredAt: string };
   reason?: string;
 };
@@ -80,7 +82,37 @@ export type Speech = MemorableTurn & {
   occurredAt: string;
   /** Where the session stands once this is saved. */
   position: Position;
+  sequences: number[];
 };
+
+/** Whether a turn starts another stretch. The first turn always fits, even if split for storage. */
+export function stretchBoundary() {
+  let leg: string | undefined;
+  let bytes = { user: 0, assistant: 0 };
+  return (turn: SpeechTurn) => {
+    const { role, kept } = turn;
+    const next =
+      leg !== undefined &&
+      (leg !== turn.leg || (!!kept && bytes[role] + turn.bytes > STRETCH_BYTES));
+    if (next) bytes = { user: 0, assistant: 0 };
+    leg = turn.leg;
+    if (kept) bytes[role] += turn.bytes;
+    return next;
+  };
+}
+
+export function speechRecord(turns: SpeechTurn[], role: Turn["role"]) {
+  const said = turns.filter((turn) => turn.kept?.role === role);
+  const sources = joinSources(said.map(({ kept }) => kept!.sources));
+  if (!said.length || !areNamed(sources)) return;
+  return {
+    role,
+    text: said.map(({ text }) => text).join("\n"),
+    sources,
+    occurredAt: said[0]!.occurredAt,
+    sequences: said.map(({ sequence }) => sequence),
+  };
+}
 
 /**
  * Saves what was said on calls, from the committed turns of the ledger. Each turn is judged by what
@@ -140,19 +172,8 @@ export class HindsightSpeech {
       if (role === "assistant") assistant = through;
       else user = through;
 
-      const said = [...this.turns(sessionId, from, through)].flatMap(({ kept }) =>
-        kept?.role === role ? kept : [],
-      );
-      const sources = joinSources(said.map((turn) => turn.sources));
-      if (said.length > 0 && areNamed(sources))
-        return {
-          id: speechId(role, from),
-          role,
-          text: said.map(({ text }) => text).join("\n"),
-          sources,
-          occurredAt: said[0]!.occurredAt,
-          position: { user, assistant },
-        };
+      const record = speechRecord([...this.turns(sessionId, from, through)], role);
+      if (record) return { ...record, id: speechId(role, from), position: { user, assistant } };
     }
   }
 
@@ -163,6 +184,16 @@ export class HindsightSpeech {
       .transaction(() => {
         if (!Bun.deepEquals(this.next(request.scope, open), speech)) return false;
         if (!this.receipts.reserve(request)) throw new Error("Speech already has a retain receipt");
+        // A later withdrawal can make it impossible to reconstruct membership from the digest.
+        database.exec(`
+          CREATE TABLE IF NOT EXISTS hindsight_speech_turns (
+            request_id TEXT PRIMARY KEY REFERENCES hindsight_retain_receipts(request_id) ON DELETE CASCADE,
+            sequences TEXT NOT NULL
+          ) STRICT
+        `);
+        database
+          .query("INSERT INTO hindsight_speech_turns VALUES (?, ?)")
+          .run(request.id, JSON.stringify(speech.sequences));
         const { user, assistant } = speech.position;
         database
           .query(`
@@ -176,23 +207,25 @@ export class HindsightSpeech {
       .immediate();
   }
 
+  savedSequences(requestId: string): number[] | undefined {
+    if (!tableExists(this.database, "hindsight_speech_turns")) return;
+    const saved = this.database
+      .query<{ sequences: string }, [string]>(
+        "SELECT sequences FROM hindsight_speech_turns WHERE request_id = ?",
+      )
+      .get(requestId);
+    if (saved) return JSON.parse(saved.sequences);
+  }
+
   /** The last event of the stretch that begins after `from`, or undefined while it can still grow. */
   #stretchEnd(sessionId: string, from: number, open?: OpenCall) {
-    const bytes = { user: 0, assistant: 0 };
+    const next = stretchBoundary();
     let first: string | undefined;
     let end: number | undefined;
-    for (const { sequence, leg, kept, role, bytes: size } of this.turns(
-      sessionId,
-      from,
-      Infinity,
-    )) {
-      first ??= leg;
-      if (leg !== first) return end;
-      if (kept) {
-        bytes[role] += size;
-        if (end !== undefined && bytes[role] > STRETCH_BYTES) return end;
-      }
-      end = sequence;
+    for (const turn of this.turns(sessionId, from, Infinity)) {
+      if (next(turn)) return end;
+      first ??= turn.leg;
+      end = turn.sequence;
     }
     return open?.providerSessionId === first ? undefined : end;
   }
@@ -215,7 +248,7 @@ export class HindsightSpeech {
       all[role] += bytes;
       if (leg !== first || (isLater && turn.kept && kept[role] > STRETCH_BYTES)) return;
       if (isLater && all[role] > STRETCH_BYTES) isSure = false;
-      yield { sequence, isSure, role, text: turn.kept?.text };
+      yield { sequence, isSure, role, text: turn.text, kept: !!turn.kept };
     }
   }
 
@@ -281,6 +314,8 @@ export class HindsightSpeech {
         leg,
         role: turn.role,
         bytes: Buffer.byteLength(turn.text) + 1,
+        text: turn.text,
+        occurredAt: turn.occurredAt,
         kept,
         reason: kept ? undefined : (reason ?? "text"),
       };

@@ -68,8 +68,7 @@ const recalled = z.object({
           z
             .object({
               author: z.string().optional().catch(undefined),
-              original_id: z.string().optional().catch(undefined),
-              turn_id: z.string().optional().catch(undefined),
+              document_id: z.string().optional().catch(undefined),
             })
             .catch({}),
         )
@@ -476,11 +475,15 @@ export class CollectiveMemory {
       const hidden = this.receipts.database.query(
         "SELECT 1 FROM hindsight_imports WHERE request_id = ? AND hidden = 1",
       );
-      const gone = (id?: string) => !!id && !!hidden.get(id);
+      const document = this.receipts.database.query(`
+        SELECT 1 FROM hindsight_import_documents JOIN hindsight_imports USING(request_id)
+        WHERE document_id = ? AND hidden = 1
+      `);
       const removed = new Set(
         shown.filter(
           ({ saved, found }) =>
-            gone(saved?.id) || found.provenance.some((p) => gone(p.turn_id ?? p.original_id)),
+            (saved && hidden.get(saved.id)) ||
+            found.provenance.some((p) => p.document_id && document.get(p.document_id)),
         ),
       );
       for (;;) {
@@ -648,6 +651,7 @@ export class CollectiveMemory {
         metadata: { record, fingerprint: digest(record) },
       };
     });
+    if (options.operation) options.operation.documents = items.map((item) => item.document_id);
     if (signal.aborted || !options.canDispatch()) throw unavailable();
     try {
       const submit = async () => {
@@ -657,7 +661,10 @@ export class CollectiveMemory {
             "/retain",
             signal,
             { bank_id: peer, async: true, items },
-            id,
+            // The grant and key identify one operation, even after a terminal failure.
+            options.operation?.attempt
+              ? digest(JSON.stringify([id, options.operation.attempt]))
+              : id,
           ),
         ).data;
         if (operation && operation.bank_id !== bank) throw invalid();
@@ -684,7 +691,10 @@ export class CollectiveMemory {
         )
           throw unavailable();
         if (status.terminal) {
-          if (status.status !== "completed") throw unavailable();
+          if (status.status !== "completed") {
+            options.operation?.failed();
+            throw unavailable();
+          }
           return;
         }
         await delay(1000, undefined, { signal });

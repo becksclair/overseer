@@ -133,13 +133,13 @@ const recordsOf = (thread: HindsightScope, from: number) =>
 function stretchOf(speech: HindsightSpeech, { id, scope, at }: SavedIn): Holds | undefined {
   const { sessionId } = scope;
   if (hasImports(speech.database)) {
-    const turn = speech.database
+    const turns = speech.database
       .query<{ sequence: number }, [string]>(`
-      SELECT sequence FROM hindsight_imports JOIN session_events USING(event_id)
+      SELECT sequence FROM hindsight_import_turns JOIN session_events USING(event_id)
       WHERE request_id = ?
     `)
-      .get(id);
-    if (turn) return (sequence) => sequence === turn.sequence;
+      .all(id);
+    if (turns.length) return (sequence) => turns.some((turn) => turn.sequence === sequence);
   }
   type Turn = { sequence: number; eventId: string };
   const TURNS = `
