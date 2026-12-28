@@ -58,6 +58,7 @@ function fixture(
     onClick: () => unknown;
     connected: boolean;
     loseAnswer: boolean;
+    navigating?: number;
     whenReady: () => void;
   } = {
     page: "Order was placed",
@@ -94,6 +95,8 @@ function fixture(
           if (bridge.loseAnswer) throw new Error("After paying");
           return response;
         }
+        if (name === "snapshot" && bridge.navigating && bridge.navigating === args.tab)
+          throw Error("The new tab navigated during the snapshot.");
         if (name === "snapshot") return bridge.page;
         return {};
       }, "chosen");
@@ -1506,4 +1509,30 @@ test("a purchase without a separate purpose still respects a message goal's ceil
   });
   expect(f.actions).not.toContain("click");
   expect(f.purchases.attempt(goal.id)).toBeNull();
+});
+
+test("a popup still navigating keeps its name but does not count as a read of the confirmation", async () => {
+  const f = reservation();
+  const use = f.run();
+  await use("browser_page", checkout);
+  f.bridge.onClick = () => {
+    f.bridge.navigating = 95;
+    f.tabs.push({ group: f.tabs[0]!.group, tab: 95, url, browser: "chosen" });
+    return { newTabs: [{ tab: 95 }] };
+  };
+  const tab = "checkout-95";
+  expect(await use("book_on_page", free)).toMatchObject({
+    data: { pages: [{ tab, error: expect.stringContaining("navigated") }] },
+  });
+  const result = {
+    attempt: f.history()[0]!.attempt,
+    outcome: "booked",
+    evidence: "Plum confirmed Friday",
+  };
+  expect(await use("booking_outcome", result)).toMatchObject({ kind: "denied" });
+  f.bridge.navigating = undefined;
+  f.bridge.page = result.evidence;
+  await use("browser_page", { tab });
+  expect(await use("booking_outcome", result)).toEqual({ recorded: "booked" });
+  expect(f.clickCount()).toBe(1);
 });

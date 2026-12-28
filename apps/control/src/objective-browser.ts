@@ -309,16 +309,30 @@ export function objectiveBrowser(
             const openedPages = async (click: unknown) => {
               const opened = popup.safeParse(click).data?.newTabs;
               if (!opened?.length || signal.aborted) return;
+              lastRead = undefined;
               const observedPage = bookings?.pageRead(objective);
               const pages = await Promise.all(
-                opened.map(async ({ tab: popupTab, url }) => ({
-                  tab: "checkout-" + popupTab,
-                  url,
-                  page: await send("snapshot", { tab: popupTab, mode: "aria" }),
-                })),
+                opened.map(async ({ tab: popupTab, url }) => {
+                  const label = "checkout-" + popupTab;
+                  try {
+                    const view = await send("snapshot", { tab: popupTab, mode: "aria" });
+                    return { tab: label, url, page: view };
+                  } catch (error) {
+                    // A newly opened window can still be navigating. Keep its name for a fresh read.
+                    if (!(error instanceof ActionFailed)) throw error;
+                    return {
+                      tab: label,
+                      url,
+                      error: error.message,
+                      next: "Read this tab with browser_page.",
+                    };
+                  }
+                }),
               );
-              observedPage?.();
-              observed = purchases.history(id).map((row) => row.attempt);
+              if (pages.some((p) => p.page !== undefined)) {
+                observedPage?.();
+                observed = purchases.history(id).map((row) => row.attempt);
+              }
               return pages;
             };
             const sheet = async (
