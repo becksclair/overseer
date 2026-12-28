@@ -89,7 +89,11 @@ export const objectiveLimitSchema = objectiveStampSchema.extend({ id, ...limitFi
 export type ObjectiveLimit = z.infer<typeof objectiveLimitSchema>;
 
 export const objectiveWaitKindSchema = z.enum(["event", "person", "owner"]);
-const waitingForSchema = learnedSchema.extend({ kind: objectiveWaitKindSchema });
+const waitingForSchema = learnedSchema.extend({
+  kind: objectiveWaitKindSchema,
+  /** The conversation event that asked the owner. Later updates can mention the same objective. */
+  eventId: z.string().min(1).optional(),
+});
 
 const cronSchema = z.strictObject({ cron: text, timezone: text });
 /** How often the owner asked for a look: every so many minutes from an instant, or by the calendar. */
@@ -170,6 +174,10 @@ export const objectiveSchema = z
     lastCheck: objectiveCheckSchema.optional(),
     /** How many looks failed since the last one that worked. */
     failedChecks: z.number().int().positive().optional(),
+    /** The owner already heard about this outage, through chat or the service alert. */
+    failureReported: z.literal(true).optional(),
+    /** The last stretch saved lookups but did not settle the check. */
+    unfinished: z.literal(true).optional(),
     result: learnedSchema.optional(),
     /** The objective that has its work now. It stands for a result. */
     mergedInto: id.optional(),
@@ -203,20 +211,21 @@ export const needsOwnerWords = ({ waitingFor }: Pick<Objective, "waitingFor">) =
 export const isObjectiveResultCorrected = ({ result, evidence }: Objective) =>
   evidence.some((fact) => fact.correctedBy && result?.evidence.includes(fact.id));
 
-export const objectiveSummarySchema = z.strictObject({
+/** Older apps read summaries from newer daemons. Ignore fields they do not know. */
+export const objectiveSummarySchema = z.object({
   id,
   state: objectiveStateSchema,
   title: z.string(),
   /** The newest thing to say about it: its result once it has one. */
   latest: z.string().optional(),
-  waitingFor: z.strictObject({ kind: objectiveWaitKindSchema, text: z.string() }).optional(),
+  waitingFor: waitingForSchema.pick({ kind: true, text: true, eventId: true }).strip().optional(),
   isPaused: z.literal(true).optional(),
   mergedInto: id.optional(),
   /** Its result rests on a fact that was corrected later. */
   isResultCorrected: z.literal(true).optional(),
   nextWakeAt: z.string().optional(),
-  lastCheck: objectiveCheckSchema.pick({ at: true, outcome: true }).optional(),
-  progress: z.strictObject({ done: z.number().int(), total: z.number().int() }),
+  lastCheck: objectiveCheckSchema.pick({ at: true, outcome: true }).strip().optional(),
+  progress: z.object({ done: z.number().int(), total: z.number().int() }),
   updatedAt: z.string(),
   endedAt: z.string().optional(),
 });

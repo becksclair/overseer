@@ -688,7 +688,13 @@ export function summarize(objective: Objective): ObjectiveSummary {
     state,
     title,
     ...(latest && { latest }),
-    ...(waitingFor && { waitingFor: { kind: waitingFor.kind, text: waitingFor.text } }),
+    ...(waitingFor && {
+      waitingFor: {
+        kind: waitingFor.kind,
+        text: waitingFor.text,
+        ...(waitingFor.eventId && { eventId: waitingFor.eventId }),
+      },
+    }),
     ...(isPaused && { isPaused }),
     ...(mergedInto && { mergedInto }),
     ...(isObjectiveResultCorrected(objective) && { isResultCorrected: true }),

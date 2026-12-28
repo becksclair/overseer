@@ -39,8 +39,8 @@ test("both bridges pass on that a connection is only a visit", async () => {
 test("the iPadOS bridge keeps the status of a refused page, which the chat decides by", async () => {
   const source = await read("../ios/App/App/DeviceAPI.swift");
   expect(source).toContain('"HTTP_\\(http.statusCode)"');
-  // Only a plan that changed meanwhile passes with 409, as an answer of its own.
+  // Plans and objectives return the latest revision on a conflict.
   expect(source.match(/statusCode == 409\s*&& \(([^)]*)\)/u)![1]).toBe(
-    'operation == "replaceSessionPlan" || operation == "patchSessionPlanItem"',
+    'operation == "replaceSessionPlan" || operation == "patchSessionPlanItem" || operation == "objectives"',
   );
 });

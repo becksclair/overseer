@@ -147,6 +147,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "getConversationPage", "getConversationUpdates", "requestScene",
     "getSessionCatalogStatus", "getSessionCatalogPage", "getSessionCatalogItem",
     "previewHistoryDeletion", "retryHistoryDeletion",
+    "objectives",
     "getSessionPlan", "replaceSessionPlan", "patchSessionPlanItem",
     "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings", "previewVoice",
     "getOwnWriting", "putOwnWriting", "getStandingInstructions", "changeStandingInstruction",
@@ -357,6 +358,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func getSessionCatalogItem(_ call: CAPPluginCall) { execute(call) }
   @objc func previewHistoryDeletion(_ call: CAPPluginCall) { execute(call) }
   @objc func retryHistoryDeletion(_ call: CAPPluginCall) { execute(call) }
+  @objc func objectives(_ call: CAPPluginCall) { execute(call) }
   @objc func getSessionPlan(_ call: CAPPluginCall) { execute(call) }
   @objc func replaceSessionPlan(_ call: CAPPluginCall) { execute(call) }
   @objc func patchSessionPlanItem(_ call: CAPPluginCall) { execute(call) }

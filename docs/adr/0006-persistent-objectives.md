@@ -101,7 +101,7 @@ The owner can ask for something like "check this page every two hours and tell m
 
 ### Authority
 
-An objective grants nothing by itself. While it works alone, it can read, look things up and write to the owner, like any wake in ADR 0005. The later "handle this entirely on your end" grant attaches to one objective.
+An objective grants nothing by itself. While it works alone, Kate can read what she can read in chat or on a call, look things up and write to the owner. This includes connected mail, messages, calendar, notes, lists, files and location. A run cannot send to anyone else, call, book, delete or buy, including through a helper or plugin. The later "handle this entirely on your end" grant attaches to one objective.
 
 **A permission to buy.** Decided by the owner on 28 December 2026 and not built yet. One kind of permission can be attached to an objective: to buy a named thing, such as concert tickets, once it is available. The owner confirms once, when the goal is set, that this is what they want. Kate then buys without asking again before the last click. Without that confirmation, finding something does not authorize buying it.
 
@@ -139,11 +139,9 @@ After the shared history and the one chat of ADR 0005, and before the unprompted
 
 ### Before it is switched on
 
-Step 1 and the timed wakes of step 2 are built but switched off. Reading is settled as described under [What others read of it](#what-others-read-of-it). Three things are missing:
+The daemon setting `OVERSEER_OBJECTIVES=1` enables timed wakes, Kate's tool and the open objectives in the owner's conversation. It is off by default. Kate sees the title, latest state and next look, and can open a record for the steps and evidence behind it. The tool reads and changes objectives through `ThreadObjectives` and passes on the sources with the text.
 
-- **Kate's tool for objectives.** It has to read and change them through `ThreadObjectives`, and pass the sources that this returns on with the text. Until then her search does not name objectives.
-- **The runner** that thinks when one wakes. It reports the sources that a run drew on and the turns whose words it was given.
-- **The view** in the apps.
+Each wake gives the Brain one objective and the read tools available to it. Public web, place search and memory recall are wired first. The remaining connected reads follow through the shared owner tools. The progress, next look or result and any message are saved in one transaction. A message follows the ordinary chat and background job notification paths. Three minutes or 24 tool calls end one stretch of work. Unfinished evidence stays with the objective for the next stretch.
 
 One limit stays. What a thread knows from its own earlier turns, or was told in some other way, is not recorded as read. If it reports that in an objective later, only the turn in which it does so stands behind the text.
 

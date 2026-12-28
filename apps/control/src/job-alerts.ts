@@ -228,7 +228,7 @@ export class JobAlerts {
     sessionId: string,
     { eventId, sequence }: Pick<EventEnvelope, "eventId" | "sequence">,
     text: string,
-    works: readonly EndedWork[],
+    works: readonly Pick<EndedWork, "about" | "status">[],
   ): () => void {
     const key = `${POST}${eventId}`;
     const status = (["needs_decision", "failed"] as const).find((worst) =>
