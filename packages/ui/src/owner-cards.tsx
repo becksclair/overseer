@@ -14,6 +14,8 @@ import type { ApprovalFiles } from "./approval-files.ts";
 import { Button } from "./button.tsx";
 import { placeOf } from "./chat/conversation.ts";
 import { DraftCard } from "./draft-card.tsx";
+import type { ObjectiveLinksSource } from "./objectives-api.ts";
+import { ObjectiveLinks } from "./objectives.tsx";
 import { PromptApprovalCard, QuestionCard } from "./prompt-cards.tsx";
 import { ReminderCreateCard } from "./reminder-create-card.tsx";
 
@@ -138,6 +140,7 @@ function CardBody({
 export function mountOwnerCards(
   host: HTMLElement,
   options: {
+    objectives?: ObjectiveLinksSource;
     source: Extract<CommandEnvelope["source"], "android" | "desktop">;
     files: ApprovalFiles;
     /** An answer that was not sent for certain says so with `uncertain`. */
@@ -329,6 +332,9 @@ export function mountOwnerCards(
               files={options.files}
               onEdit={onEdit}
             />
+            {card.objectives && options.objectives && (
+              <ObjectiveLinks source={options.objectives} references={card.objectives} />
+            )}
             {isClosed && !unsaved.has(card.cardId) && (
               <Button
                 type="button"

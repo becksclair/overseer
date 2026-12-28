@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, jest } from "bun:test";
 import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { z } from "zod";
@@ -14,7 +14,7 @@ import {
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
 import { reviewProvider } from "./learning-executor-fixture.ts";
-import { exchange, startSession } from "./main-conversation-fixture.ts";
+import { beginDeletion, exchange, startSession } from "./main-conversation-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
 import { brainObjectiveRunner } from "./objective-runner.ts";
@@ -43,7 +43,10 @@ const found = finish({
   message: posted,
 });
 
-async function shop(turns: Parameters<typeof reviewProvider>[0]) {
+async function shop(
+  turns: Parameters<typeof reviewProvider>[0],
+  options: { until?: string; stall?: boolean; once?: boolean } = {},
+) {
   const provider = reviewProvider(turns);
   onCleanup(provider.stop);
   const ledger = new Ledger(":memory:");
@@ -57,7 +60,8 @@ async function shop(turns: Parameters<typeof reviewProvider>[0]) {
       title: "Vale shoes",
       goal: request,
       next: { kind: "wake" },
-      every: { minutes: 120 },
+      ...(!options.once && { every: { minutes: 120 } }),
+      until: options.until,
       seenOpen: [],
       steps: [{ op: "add", id: "watch", text: "Check the public price" }],
     },
@@ -66,7 +70,7 @@ async function shop(turns: Parameters<typeof reviewProvider>[0]) {
       sources: [],
       turn: {
         sessionId: "owner",
-        id: exchange(ledger, "owner", request, "I'll keep an eye on them."),
+        id: exchange(ledger, "owner", "Every two hours, please.", "I'll keep an eye on them."),
       },
     },
   );
@@ -94,9 +98,10 @@ async function shop(turns: Parameters<typeof reviewProvider>[0]) {
     "memory_retain",
   ];
   const offers = objectiveLookups({
-    web: (addresses) => {
+    web: (addresses, maxLookupsPerCall) => {
       const web = createPublicWebVerifyBinding({
         addresses,
+        maxLookupsPerCall,
         ownerResearch: true,
         dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
         fetch: (async (input) => {
@@ -124,7 +129,15 @@ async function shop(turns: Parameters<typeof reviewProvider>[0]) {
     },
   });
   const runner = brainObjectiveRunner({
-    brain: brain.manager,
+    brain: options.stall
+      ? {
+          createEphemeral: () => {
+            jest.advanceTimersByTime(180000);
+            return new Promise<never>(() => {});
+          },
+          discard: async () => {},
+        }
+      : brain.manager,
     model: { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
     now: () => time,
     offers,
@@ -198,7 +211,7 @@ test("a private offer and an announcement are quiet, a public sale ends the watc
   const result = await w.check(8, "<p>Public sale, €64</p>");
   expect(result).toMatchObject({
     state: "done",
-    steps: [{ status: "done", evidence: ["open"] }],
+    steps: [{ status: "done", evidence: [result.evidence[0]!.id] }],
     result: { text: "Public sale" },
   });
   expect(result.evidence[0]?.sources).toContainEqual({ kind: "web" });
@@ -230,6 +243,7 @@ test("even attempted calls to helpers, plugins, purchases, bookings and messages
   const offered = request.input.flatMap((item) => item.tools?.map((tool) => tool.name) ?? []);
   expect(offered.toSorted()).toEqual([
     "finish_check",
+    "open_evidence",
     "open_kept_out",
     "public_web_fetch",
     "public_web_search",
@@ -238,7 +252,7 @@ test("even attempted calls to helpers, plugins, purchases, bookings and messages
 
 test("a fetch failure cannot settle the watch, and repeated trouble is reported once", async () => {
   const outage = [look, ...finish({ outcome: "failed", observation: "The page did not load" })];
-  const w = await shop([look, ...found, ...outage, ...outage]);
+  const w = await shop([...outage, ...outage, ...outage]);
   expect(await w.check(0)).toMatchObject({ failedChecks: 1, nextWakeAt: at(2) });
   expect(w.deliveries).toHaveLength(0);
   expect(await w.check(2)).toMatchObject({ failedChecks: 2, nextWakeAt: at(4) });
@@ -254,8 +268,7 @@ test("an over-budget quote reaches the conversation and main phone once and the 
     ...finish({
       observation: "Cheapest at the quay is €215.",
       findings: [{ id: "rate", text: "€215 at Larch Quay" }],
-      next: { kind: "waiting", for: "owner", text: "Station or higher limit?" },
-      message,
+      next: { kind: "waiting", for: "owner", text: message },
     }),
   ]);
   onCleanup(provider.stop);
@@ -271,6 +284,7 @@ test("an over-budget quote reaches the conversation and main phone once and the 
     if (!stopped) ledger.close();
   });
   const sessionId = "yesterday";
+  startSession(ledger, "first");
   startSession(ledger, sessionId);
   enrollPhone(ledger, deviceId);
   const line = ledger.phoneLineSettings();
@@ -320,18 +334,29 @@ test("an over-budget quote reaches the conversation and main phone once and the 
     },
     {
       by: "kate",
-      turn: { sessionId, id: exchange(ledger, sessionId, goal, "I'll keep looking.") },
+      turn: { sessionId: "first", id: exchange(ledger, "first", goal, "I'll keep looking.") },
       sources: [],
     },
   );
   if (!made.ok) throw new Error(made.reason);
   const { id } = made.objective;
+  beginDeletion(ledger, sessionId, "first")();
+  const paused = ledger.objectives.read(id)!;
+  expect(paused.origin).toBeNull();
+  expect(
+    ledger.objectives.update(
+      id,
+      { expectedRevision: paused.revision, next: { kind: "wake" } },
+      { by: "user" },
+    ).ok,
+  ).toBe(true);
   await until(
     () => pushes.length > 0 || errors.length > 0 || !!ledger.objectives.read(id)?.failedChecks,
   );
   expect(errors).toEqual([]);
   const waiting = ledger.objectives.read(id)!;
   expect(waiting.waitingFor?.text).toBe(message);
+  expect(ledger.objectives.lastReply(id)?.text).toBe(message);
   const posts = ledger
     .replay(sessionId, 0)
     .events.filter((event) => event.objectives?.some((ref) => ref.id === id));
@@ -385,4 +410,146 @@ test("an over-budget quote reaches the conversation and main phone once and the 
   expect(next.objectives.read(id)?.waitingFor).toBeUndefined();
   expect(next.objectives.read(id)?.limits).toMatchObject([{ text: "Up to €220" }]);
   expect(next.phoneErrands.listInboxItems({ kind: "job_result" })).toHaveLength(1);
+});
+
+test("an unfinished stretch keeps its evidence for the next look without a failed check", async () => {
+  const turns: { calls?: { name: string; args?: object }[]; text?: string }[] = Array.from(
+    { length: 25 },
+    () => look,
+  );
+  const w = await shop(() => turns.shift());
+  const part = await w.check(0, "<p>Some progress on the first look</p>");
+  expect(part.lastCheck?.text).toContain("Unfinished");
+  expect(part.failedChecks).toBeUndefined();
+  expect(part.nextWakeAt).toBe(new Date(opening + 1).toISOString());
+  expect(part.evidence).toHaveLength(24);
+  expect(part.evidence[0]?.text).toContain("Some progress");
+  expect(w.deliveries).toEqual([]);
+  const before = w.provider.requests.length;
+  turns.push(
+    { calls: [{ name: "open_evidence", args: { id: part.evidence[0]!.id } }] },
+    ...finish({ observation: "Rates reviewed." }),
+  );
+  const next = await w.check(1);
+  expect(JSON.stringify(w.provider.requests[before])).not.toContain("Some progress");
+  expect(JSON.stringify(w.provider.requests[before + 1])).toContain("Some progress");
+  expect(next.lastCheck?.text).toBe("Rates reviewed.");
+});
+
+test("the last lookup still leaves room for a decision, even if the closing stream fails", async () => {
+  const w = await shop([...Array.from({ length: 24 }, () => look), found[0]!]);
+  expect((await w.check(0, "<p>Public sale, €64</p>")).state).toBe("done");
+  expect(w.opened).toHaveLength(24);
+  expect(w.deliveries.map((item) => item.message)).toEqual([posted]);
+});
+
+test("a refusal can be corrected in place and the same finding name can be used again", async () => {
+  const w = await shop([
+    look,
+    ...finish({
+      observation: "Not available yet",
+      findings: [{ id: "open", text: "Members only." }],
+    }),
+    look,
+    finish({ observation: "Public sale", next: { kind: "wake", at: at(6) } })[0]!,
+    ...found,
+  ]);
+  const first = await w.check(0, "<p>Members only.</p>");
+  const last = await w.check(2, "<p>Sale</p>");
+  expect(JSON.stringify(w.provider.requests)).toContain("Only the owner sets how often");
+  expect(last.evidence).toHaveLength(2);
+  expect(last.result?.evidence).toEqual([last.evidence[1]!.id]);
+  expect(last.result?.evidence).not.toEqual([first.evidence[0]!.id]);
+  expect(w.deliveries.map((item) => item.message)).toEqual([posted]);
+});
+
+test("a failed page does not erase another source or prevent a useful message", async () => {
+  const w = await shop([
+    look,
+    ...finish({
+      observation: "A separate listing has a quote.",
+      findings: [{ id: "rate", text: "€180 from the directory." }],
+      message: "I found a quote of €180.",
+    }),
+    look,
+    ...finish({
+      outcome: "failed",
+      observation: "Still no direct price.",
+      findings: [{ id: "rate", text: "Directory price is now €185." }],
+    }),
+  ]);
+  const first = await w.check(0);
+  expect(first.lastCheck?.outcome).toBe("completed");
+  expect(w.deliveries.map((d) => d.message)).toEqual(["I found a quote of €180."]);
+  const second = await w.check(2);
+  expect(second.evidence.map((e) => e.text)).toEqual([
+    "€180 from the directory.",
+    "Directory price is now €185.",
+  ]);
+  expect(second.failedChecks).toBe(1);
+});
+
+test("a provider that stalls before doing any work backs off and alerts once", async () => {
+  const w = await shop([], { stall: true, once: true });
+  jest.useFakeTimers();
+  try {
+    expect(await w.check(0)).toMatchObject({ failedChecks: 1, nextWakeAt: at(0.25) });
+    expect(await w.check(0.25)).toMatchObject({ failedChecks: 2, nextWakeAt: at(0.75) });
+    await w.check(0.75);
+    expect(w.deliveries).toHaveLength(1);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test("one warning covers the outage, even with an interruption, until a successful check", async () => {
+  const failure = { outcome: "failed", observation: "The page is down" };
+  const warn = finish({ ...failure, message: "The shop is offline." });
+  const w = await shop([
+    ...warn,
+    ...finish(failure),
+    ...finish({ observation: "Still private" }),
+    ...finish(failure),
+    ...finish(failure),
+  ]);
+  await w.check(0);
+  await w.check(2);
+  expect(w.deliveries).toHaveLength(1);
+  await w.check(4);
+  await w.check(6);
+  w.store.recordCheck(w.id, {
+    runId: "crash",
+    dueAt: at(8),
+    claimedAt: at(8),
+    at: at(8),
+    outcome: "failed",
+    text: "Restart",
+    author: { by: "overseer" },
+    isInterrupted: true,
+  });
+  await w.check(10);
+  expect(w.deliveries).toHaveLength(2);
+});
+
+test("unfinished work continues on the end date, then the owner hears the final question", async () => {
+  const question = "Still members only. Should I keep looking?";
+  const w = await shop(
+    [
+      ...finish({ observation: "Nothing yet" }),
+      ...Array.from({ length: 25 }, () => look),
+      finish({ observation: "Members only" })[0]!,
+      ...finish({
+        observation: "Members only",
+        next: { kind: "waiting", for: "owner", text: question },
+      }),
+    ],
+    { until: at(2) },
+  );
+  await w.check(0);
+  const part = await w.check(2, "<p>Members only</p>");
+  expect(part.nextWakeAt).toBe(new Date(Date.parse(at(2)) + 1).toISOString());
+  const last = await w.check(3);
+  expect(last.nextWakeAt).toBeUndefined();
+  expect(last.waitingFor?.text).toBe(question);
+  expect(w.deliveries.map((d) => d.message)).toEqual([question]);
 });

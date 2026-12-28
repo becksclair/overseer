@@ -218,6 +218,7 @@ interface Window {
       list(): Promise<SettingsResponse>;
       revoke(deviceId: string): Promise<SettingsResponse>;
     };
+    objectives(request: import("@overseer/ui").ObjectiveRequest): Promise<SettingsResponse>;
     sessionPlan: {
       get(sessionId: string): Promise<SettingsResponse>;
       replace(sessionId: string, body: unknown): Promise<SettingsResponse>;

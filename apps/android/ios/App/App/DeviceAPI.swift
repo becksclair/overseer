@@ -57,7 +57,7 @@ enum DeviceAPI {
       throw DeviceError("Invalid service response")
     }
     if http.statusCode == 409
-      && (operation == "replaceSessionPlan" || operation == "patchSessionPlanItem")
+      && (operation == "replaceSessionPlan" || operation == "patchSessionPlanItem" || operation == "objectives")
     {
       return (data, http)
     }
@@ -113,6 +113,22 @@ enum DeviceAPI {
       path = try "/v1/history/deletion-operations/" + key("deletionOperationId") + "/retry"
       method = "POST"
       body = [:]
+    case "objectives":
+      let action = try call.required("action")
+      if action == "list" {
+        path = "/v1/objectives"
+        break
+      }
+      let id = try call.required("id")
+      guard id.range(of: "[^a-zA-Z0-9_-]", options: .regularExpression) == nil,
+        ["read", "pause", "end", "update"].contains(action)
+      else { throw DeviceError("Invalid objective request") }
+      path = "/v1/objectives/" + id + (action == "pause" || action == "end" ? "/" + action : "")
+      if action != "read" {
+        guard let changes = body["body"] as? [String: Any] else { throw DeviceError("Missing changes") }
+        body = changes
+        method = action == "update" ? "PATCH" : "POST"
+      }
     case "getSessionPlan":
       path = try thread() + "/plan"
     case "replaceSessionPlan":

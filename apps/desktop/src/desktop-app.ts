@@ -104,6 +104,7 @@ import {
   mountBtwDrawer,
   mountDraftCard,
   type StillUp,
+  mountObjectives,
   mountOwnerCards,
   type OwnCard,
   mountHistoryPanel,
@@ -341,7 +342,16 @@ function showWaitingCard(cardId: string): boolean {
   setChatDrawer(true);
   return true;
 }
+const objectives = mountObjectives(element("#objectives-root"), {
+  async request(request) {
+    const result = await window.overseer.objectives(request);
+    if (result.available || result.status === 409) return result.body;
+    throw new Error(result.reason);
+  },
+  showMessage: (id, eventId) => conversation.findObjective(id, eventId),
+});
 const ownerCards = mountOwnerCards(ownerCardsRoot, {
+  objectives,
   source: "desktop",
   files: approvalFiles,
   send: (message) => window.overseer.control.send(message),
@@ -1637,6 +1647,7 @@ window.overseer.screen.onLockChange((isLocked) => {
 for (const eventName of ["pointerdown", "pointermove", "wheel", "keydown"] as const)
   window.addEventListener(eventName, noteInput, { passive: true });
 const chatTimeline = mountChatTimeline(timeline, {
+  objectives,
   // With its cards. One level above the chat's view, so that the chat hears of both in one frame.
   composer: element(".composer"),
   searchButton: element("#search-chat"),
@@ -2875,6 +2886,7 @@ function dropCards() {
   reminderPauseCard.show(null);
   reminderCreateCard.show(null);
   reminderMoveCard.show(null);
+  objectives.disconnected();
   ownerCards.disconnected();
   attention.disconnected();
 }
@@ -3255,6 +3267,7 @@ window.overseer.control.onMessage((raw) => {
       identity = connected;
       if (visiting) return connecting.resolve(connected);
       lastIdentity = connected;
+      objectives.connected();
       ownerCards.connected(connected.sessionId);
       attention.connected();
       void conversation

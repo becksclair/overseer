@@ -694,7 +694,7 @@
     max-width: 12rem;
   }
   /* The plan leaves the row while it is open, so what would move is first and nothing else does. */
-  .shell :is(#search-chat, #phone-inbox-root) {
+  .shell :is(#search-chat, #objectives-root, #phone-inbox-root) {
     order: 1;
   }
   .shell .chat-drawer__content {

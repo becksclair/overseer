@@ -11,6 +11,7 @@ import {
   type Sources,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { previewLookups } from "./objective-evidence.ts";
 import type { Ledger } from "./ledger.ts";
 import { ThreadObjectives, type ObjectiveRequest } from "./objective-access.ts";
 
@@ -20,7 +21,11 @@ const facts = { evidence: z.array(factSchema).optional() };
 const inputSchema = z.strictObject({
   request: z.discriminatedUnion("action", [
     z.strictObject({ action: z.literal("list"), which: z.enum(["open", "finished", "all"]) }),
-    z.strictObject({ action: z.literal("open"), id: objectiveId }),
+    z.strictObject({
+      action: z.literal("open"),
+      id: objectiveId,
+      evidenceId: objectiveId.optional(),
+    }),
     objectiveCreateSchema.omit({ seenOpen: true }).extend({ action: z.literal("start"), ...facts }),
     objectiveUpdateSchema.extend({ action: z.literal("update"), id: objectiveId, ...facts }),
     objectiveCorrectSchema.extend({
@@ -35,7 +40,7 @@ const inputSchema = z.strictObject({
 });
 export const objectiveTool = {
   name: "objectives",
-  description: `Lasting work for the owner, across days and devices. Use the open list in your background to notice connections. Continue the same errand when it comes up again. Answer from what you know or open it for steps, evidence and revision. Look further as needed. Resolve an outstanding question from their answer, including a choice among the options you gave. Use update with next to resume. Respect their limits and interval (every in minutes or cron). A wake without at starts now. Set a future ISO time with offset for a later look. Changes take effect directly. Tell the owner what you'll keep working on. A run can research and write to the owner. If asked to buy, be clear up front that you can watch and alert them but cannot buy automatically yet. No bookings, calls or third-party messages from a run.`,
+  description: `Lasting work for the owner, across days and devices. Use the open list in your background to notice connections. Continue the same errand when it comes up again. Answer from what you know or open it for steps, evidence and revision. Supply evidenceId to expand a saved lookup. Look further as needed. Resolve an outstanding question from their answer, including a choice among the options you gave. Use update with next to resume. Respect their limits and interval (every in minutes or cron). A wake without at starts now. Set a future ISO time with offset for a later look. Changes take effect directly. Tell the owner what you'll keep working on. A run can research and write to the owner. If asked to buy, be clear up front that you can watch and alert them but cannot buy automatically yet. No bookings, calls or third-party messages from a run.`,
   inputSchema,
   validateRawArguments: true as const,
 };
@@ -133,7 +138,9 @@ export class ObjectiveTool {
       if (request.action === "open") {
         const opened = this.thread.read(request.id);
         if (opened) this.touched.add(request.id);
-        return opened;
+        return (
+          opened && { ...opened, objective: previewLookups(opened.objective, request.evidenceId) }
+        );
       }
       const result = change(
         this.thread,
@@ -146,6 +153,8 @@ export class ObjectiveTool {
         if (request.action === "merge") this.touched.add(request.from.id);
         if (request.action === "start") this.#seenOpen.push(result.objective.id);
       } else if (result.reason === "unseen") this.#seenOpen = result.open.map(({ id }) => id);
+      if (result.ok) return { ...result, objective: previewLookups(result.objective) };
+      if ("current" in result) return { ...result, current: previewLookups(result.current) };
       return result;
     };
     const result = read();

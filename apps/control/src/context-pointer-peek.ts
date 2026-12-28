@@ -1851,8 +1851,8 @@ export function createContextPointerToolBinding(
   };
 
   type Helper = { meta?: PeekSubagentMetadata; isPhoneCallOnly: boolean };
-  /** What the trust in a helper depends on. It never changes, and may take a while to look up. */
   const searchSchema = options.objectives ? withObjectives : searchPointersArgsSchema;
+  /** What the trust in a helper depends on. It never changes, and may take a while to look up. */
   const inspectHelper = async (pointer: ContextPointer): Promise<Helper | undefined> => {
     if (pointer.kind !== "subagent") return undefined;
     const meta = await options.resolvers?.inspectSubagent?.(pointer);

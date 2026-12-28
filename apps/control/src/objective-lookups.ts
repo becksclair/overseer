@@ -4,12 +4,9 @@ import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
 import type { PlaceSearch } from "./phone-places.ts";
-import {
-  isTypedIn,
-  PUBLIC_WEB_FETCH_TOOL_NAME,
-  PUBLIC_WEB_TOOL_NAMES,
-  WebAddresses,
-} from "./public-web-verify.ts";
+import { PUBLIC_WEB_TOOL_NAMES, WebAddresses } from "./public-web-verify.ts";
+
+export const OBJECTIVE_LOOKUPS = 24;
 
 const place = z.strictObject({
   query: z.string().trim().min(1),
@@ -72,7 +69,7 @@ function recall(
 
 /** Only these host bindings have been reviewed for unattended use. No device or plugin dispatch. */
 export function objectiveLookups(options: {
-  web: (addresses: WebAddresses) => OperatorToolBinding;
+  web: (addresses: WebAddresses, maxLookups: number) => OperatorToolBinding;
   search?: PlaceSearch;
   memory?: Pick<HindsightIntegration, "bind">;
 }): (
@@ -80,30 +77,12 @@ export function objectiveLookups(options: {
   signal: AbortSignal,
   origin: { text: string } | null,
 ) => readonly ObjectiveToolOffer[] {
-  return ({ id }, signal, origin) => {
+  return ({ id }, signal) => {
     const addresses = new WebAddresses();
-    const web = options.web(addresses);
-    const words = origin?.text ?? "";
+    const web = options.web(addresses, OBJECTIVE_LOOKUPS);
     const offers: ObjectiveToolOffer[] = [
       {
-        binding: {
-          tools: web.tools,
-          async invoke(name, args, call) {
-            // As in the owner's other unattended checks, a private document cannot supply an
-            // action link. Continuations read the page already here, with no network request.
-            if (name === PUBLIC_WEB_FETCH_TOOL_NAME) {
-              const { url, offset } = z
-                .object({ url: z.string(), offset: z.number().optional() })
-                .parse(args);
-              if (!offset && !(addresses.isOffered(url) || isTypedIn(words, url)))
-                return {
-                  kind: "denied",
-                  reason: "Open only an address the owner gave or a public search found.",
-                };
-            }
-            return web.invoke(name, args, call);
-          },
-        },
+        binding: web,
         effectOf: (name) =>
           PUBLIC_WEB_TOOL_NAMES.some((tool) => tool === name) ? "read" : undefined,
       },

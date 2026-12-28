@@ -6868,6 +6868,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
   }
 
+  function ownerSession(preferred?: string) {
+    if (preferred && ledger.conversation.isWithheld(preferred) === false && isOwnerThere(preferred))
+      return preferred;
+    const sessions = ledger.database.query<{ id: string }, []>(
+      "SELECT session_id AS id FROM conversation_legs WHERE kind='session' AND withheld=0 ORDER BY joined_at DESC, rowid DESC",
+    );
+    for (const { id } of sessions.iterate()) if (isOwnerThere(id)) return id;
+  }
+
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
@@ -6878,9 +6887,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         postsInChat: () => ledger.ownWriting().enabled,
         deliver({ objective, check, message, eventId }) {
           const { id, title, origin } = objective;
-          const sessionId = origin?.sessionId;
-          if (!sessionId || !ledger.conversation.has(sessionId) || !isOwnerThere(sessionId))
-            throw new Error("No private conversation for this objective");
+          const sessionId = ownerSession(origin?.sessionId);
+          if (!sessionId) throw new Error("No private conversation for this objective");
           const status =
             check.outcome === "failed"
               ? "failed"
@@ -6917,12 +6925,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       available: canWake,
       onError: (error) => options.onError?.(error),
       async run(messages, signal) {
-        const sessionId = ledger.database
-          .query<{ id: string }, []>(
-            "SELECT session_id AS id FROM conversation_legs WHERE kind='session' AND withheld=0 ORDER BY joined_at DESC, rowid DESC",
-          )
-          .all()
-          .find(({ id }) => isOwnerThere(id))?.id;
+        const sessionId = ownerSession();
         if (!sessionId) return;
         const runId = "message-" + crypto.randomUUID();
         const conversation = readConversation(ledger.database, sessionId);
@@ -6942,7 +6945,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           signal.aborted ||
           !canWake() ||
           !isOwnerThere(sessionId) ||
-          !ledger.conversation.has(sessionId)
+          ledger.conversation.isWithheld(sessionId) !== false
         )
           return;
         const publish = ledger.database.transaction(() =>

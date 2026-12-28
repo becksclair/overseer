@@ -119,7 +119,12 @@ export function createChatProjection() {
       review = undefined;
       activeTaskId = started;
     }
-    const key = { id: event.eventId, taskId: event.taskId, createdAt: event.createdAt };
+    const key = {
+      id: event.eventId,
+      taskId: event.taskId,
+      createdAt: event.createdAt,
+      ...(event.objectives?.length && { objectives: event.objectives }),
+    };
     const voiceLeg = voiceTurnLeg(event.eventId);
     const spoken = voiceLeg === undefined ? {} : { voiceLeg };
     const activity = (text: string): ChatTimelineRow => ({ ...key, role: "activity", text });

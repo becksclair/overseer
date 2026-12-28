@@ -17,6 +17,7 @@ import type { SessionCall } from "@overseer/protocol";
 import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { ArrowDown, ChevronRight, Minimize2 } from "lucide-react";
+import { ObjectiveLinks } from "../objectives.tsx";
 import { CallBar, CallCard, OutsideCallCard } from "./call.tsx";
 import { CopyButton } from "./copy-button.tsx";
 import {
@@ -290,6 +291,9 @@ export const Message = memo(function Message({
     >
       {row.speaker && <div className="chat-speaker">{row.speaker}</div>}
       {row.role === "user" ? <div className="chat-bubble">{prose}</div> : prose}
+      {row.objectives && options.objectives && (
+        <ObjectiveLinks source={options.objectives} references={row.objectives} />
+      )}
       {again && (
         <div className="chat-send-again">
           {again.checkFirst && (
@@ -1010,6 +1014,10 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     reportPinned();
     render();
   }
+  function visiblePlace(row: IdentifiedRow) {
+    cards ??= Array.from(calls.values());
+    return shownIn(entriesSince(withCallCards(records.rows(), cards, outsideCalls), since), row);
+  }
   function goTo({ id, call, inTranscript }: Findable, terms: readonly string[]) {
     leaveSearch();
     found = { id, terms };
@@ -1324,19 +1332,34 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       return call ? Math.min(Date.parse(call.startedAt), topSince() ?? Infinity) : topSince();
     },
     /** Goes to a row, or to the call it was part of. Returns whether the chat shows it. */
-    show(id: string): boolean {
-      cards ??= Array.from(calls.values());
+    show(id: string, { openTranscript = false } = {}): boolean {
       const row = records.get(id);
-      const at =
-        row &&
-        shownIn(entriesSince(withCallCards(records.rows(), cards, outsideCalls), since), row);
+      if (!row) return false;
+      const at = visiblePlace(row);
       if (at === undefined) return false;
       closeSearch();
       closeCall();
+      if (openTranscript && at !== id) {
+        const call = cards?.find((candidate) => cardId(candidate) === at);
+        if (call) {
+          goTo({ id, source: row, call, inTranscript: true }, []);
+          return true;
+        }
+      }
       range.around((item) => showsRow(item, at));
       found = { id: at, terms: [] };
       render();
       return true;
+    },
+    objectiveMessage(id: string, eventId?: string) {
+      // A newer update can mention the same objective while the original question still waits.
+      const question = readable(records.rows()).findLast(
+        (row) =>
+          row.role === "assistant" &&
+          (eventId ? row.id === eventId : row.objectives?.some((ref) => ref.id === id)),
+      );
+      // Open requests arrive with the newest page, even when their messages are still further back.
+      return question && visiblePlace(question) !== undefined ? question.id : undefined;
     },
     /** The row that an event of a leg made, or else the one closest to that time. */
     rowAt(said: Parameters<typeof records.at>[0]) {

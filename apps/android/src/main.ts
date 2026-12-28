@@ -155,6 +155,7 @@ import {
   mountBtwDrawer,
   mountDraftCard,
   mountHistoryPanel,
+  mountObjectives,
   mountOwnerCards,
   mountPhoneCallPanel,
   mountPhoneInbox,
@@ -256,6 +257,8 @@ type NativeBridge = {
   ackReminderItem(options: { itemId: string }): Promise<unknown>;
   resumeReminder(options: { reminderId: string; revision: number }): Promise<unknown>;
   sendProblemReport(report: ProblemReportRequest): Promise<unknown>;
+  objectives(request: import("@overseer/ui").ObjectiveRequest): Promise<unknown>;
+  setObjectivesOpen(options: { open: boolean }): Promise<void>;
   getSessionPlan(options: { sessionId: string }): Promise<unknown>;
   replaceSessionPlan(options: { sessionId: string } & Record<string, unknown>): Promise<unknown>;
   patchSessionPlanItem(
@@ -486,6 +489,7 @@ const thread = new AndroidThreadConnection({
     sceneActivity.update();
     isCaughtUp = false;
     chat.lost();
+    objectives.disconnected();
     ownerCards.disconnected();
     attention.disconnected();
   },
@@ -1222,9 +1226,11 @@ const presentCaption = createCaptionPresenter((label) => {
 const assetOrigin = isIPad ? "overseer-asset://chat" : "https://overseer-assets.invalid";
 const assetUrl = (id: string, sessionId?: string) =>
   `${assetOrigin}/${encodeURIComponent(sessionId ?? "")}/${encodeURIComponent(id)}`;
-/** Settings covers the chat. */
+/** The owner cannot see new messages behind settings or a dialog. */
 const isChatInView = () =>
-  chatDrawer.dataset.open === "true" && !document.documentElement.dataset.panel;
+  chatDrawer.dataset.open === "true" &&
+  !document.documentElement.dataset.panel &&
+  !document.querySelector("dialog[open]");
 const seenReporter = createSeenReporter({
   showing: () => document.visibilityState === "visible" && isChatInView() && chatTimeline.isRead(),
   async report(sessionId, throughSequence) {
@@ -1245,12 +1251,22 @@ const sceneActivity = deviceSceneActivity(() => ({
   covered: !!document.documentElement.dataset.panel,
   onCall: voiceCall.phase === "active",
 }));
-document.addEventListener("overseer-panel-change", () => {
+function checkView() {
   sceneActivity.update();
   seenReporter.check();
   attention.check();
+}
+document.addEventListener("overseer-panel-change", checkView);
+document.addEventListener("toggle", checkView, true);
+const objectives = mountObjectives($("#objectives-root"), {
+  request: (request) => Native.objectives(request),
+  showMessage: (id, eventId) => chat.findObjective(id, eventId),
+  onOpenChange(open) {
+    if (Capacitor.getPlatform() === "android") void Native.setObjectivesOpen({ open });
+  },
 });
 const chatTimeline = mountChatTimeline(conversation, {
+  objectives,
   assistantName: "Kate",
   composer: taskForm,
   searchButton: $("#search-chat"),
@@ -1396,6 +1412,7 @@ function forgetChat() {
   visiting = undefined;
   ownWork.clear();
   seenReporter.clear();
+  objectives.reset();
   ownerCards.reset();
   draftCard.forget();
   leaveLeg();
@@ -1918,6 +1935,7 @@ function showsOwn(card: OwnCard & { kind: keyof typeof ownWaiting }) {
 }
 /** The cards of the owner's other devices, and what they decided there about one of this one. */
 const ownerCards = mountOwnerCards($("#owner-cards-root"), {
+  objectives,
   source: "android",
   files: approvalFiles,
   send: sendControl,
@@ -2566,6 +2584,7 @@ function connectedVoiceLabel() {
 function onConnected(session: OwningClientSession) {
   sceneActivity.update();
   // An answer names its own part, so any connection will do.
+  objectives.connected();
   ownerCards.connected(session.sessionId);
   attention.connected();
   if (visiting) return;

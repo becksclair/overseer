@@ -74,7 +74,7 @@ import {
   createPhoneSafeObsidianBinding,
   type PersonalLookupSourceBindings,
 } from "./personal-lookup-subagent.ts";
-import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
+import { createPublicWebVerifyBinding, type WebAddresses } from "./public-web-verify.ts";
 import {
   createFixtureLookupRunner,
   createFixtureLookupSources,
@@ -1479,24 +1479,39 @@ async function startDaemon(
     enabled: () => ledger.plugins.getInstallation(whatsappServer.plugin)?.enabled === true,
     onError: (error) => console.error("WhatsApp audio read failed:", errorMessage(error)),
   });
+  const ownerWeb = (
+    sessionId: string | undefined,
+    addresses: WebAddresses,
+    maxLookupsPerCall?: number,
+  ) => {
+    if (memoryProfile !== "production" && phoneToolsFixture?.publicWeb)
+      return createFixturePublicWebVerifyBinding(
+        phoneToolsFixture,
+        ledger.phoneLineSettings().ownerPhoneNumbers,
+        true,
+        addresses,
+        maxLookupsPerCall,
+      );
+    const providerSessionId = sessionId && voice?.activeOpenAiProviderSessionId(sessionId);
+    return createPublicWebVerifyBinding({
+      ownerResearch: true,
+      addresses,
+      maxLookupsPerCall,
+      voiceRequest: !!sessionId,
+      openAiApiKey,
+      onUsage: onAuxiliaryUsage,
+      usageOwner:
+        sessionId && providerSessionId
+          ? { voiceSessionId: sessionId, providerSessionId }
+          : undefined,
+      braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
+      ownerPhoneNumbers: ledger.phoneLineSettings().ownerPhoneNumbers,
+    });
+  };
   const unattended: import("./objective-runner.ts").ObjectiveBrain = {
     brain: brain.manager,
     model: chatLane.model ?? defaultGeneralSubagentModel,
-    web: (addresses) =>
-      phoneToolsFixture?.publicWeb && memoryProfile !== "production"
-        ? createFixturePublicWebVerifyBinding(
-            phoneToolsFixture,
-            ledger.phoneLineSettings().ownerPhoneNumbers,
-            true,
-          )
-        : createPublicWebVerifyBinding({
-            ownerResearch: true,
-            addresses,
-            openAiApiKey,
-            onUsage: onAuxiliaryUsage,
-            braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
-            ownerPhoneNumbers: ledger.phoneLineSettings().ownerPhoneNumbers,
-          }),
+    web: (addresses, limit) => ownerWeb(undefined, addresses, limit),
     ...(!phoneToolsFixture && {
       search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
         ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
@@ -1774,28 +1789,7 @@ async function startDaemon(
         },
       };
     },
-    ownerWeb: (sessionId, addresses) => {
-      if (sessionId && memoryProfile !== "production" && phoneToolsFixture?.publicWeb)
-        return createFixturePublicWebVerifyBinding(
-          phoneToolsFixture,
-          ledger.phoneLineSettings().ownerPhoneNumbers,
-          true,
-        );
-      const providerSessionId = sessionId && voice?.activeOpenAiProviderSessionId(sessionId);
-      return createPublicWebVerifyBinding({
-        ownerResearch: true,
-        addresses,
-        voiceRequest: !!sessionId,
-        openAiApiKey,
-        onUsage: onAuxiliaryUsage,
-        usageOwner:
-          sessionId && providerSessionId
-            ? { voiceSessionId: sessionId, providerSessionId }
-            : undefined,
-        braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
-        ownerPhoneNumbers: ledger.phoneLineSettings().ownerPhoneNumbers,
-      });
-    },
+    ownerWeb,
     // Security invariant (PR #264): NEVER pass PhoneLinePassphraseStore into public-web-verify!
     // Cached per active phone call (`callId`) so the 8-lookup-per-call cap holds across turns.
     publicWebVerify: (sessionId) => {
