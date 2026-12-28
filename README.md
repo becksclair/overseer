@@ -10,7 +10,7 @@ See the [Halo design reference](docs/design/halo.md), [ADRs](docs/adr/README.md)
 
 The macOS and Android apps share one release on Vesper. Bump **major** for a substantial new capability, **minor** for a smaller feature, and **patch** for bug fixes, dependency updates, or minor tweaks. For a mixed release, use the largest applicable bump.
 
-On Svartal, run `bun run release:publish vX.Y.Z` from the clean checkout at that tag. The update channel's addresses come from `~/.overseer/release.env`, not the repository. See [Publishing Overseer to Vesper](docs/vesper-updates.md) for that file, version examples, tagging, and update verification.
+On Svartal, run `bun run release:publish vX.Y.Z` from the clean checkout at that tag. The update channel's addresses come from `~/.overseer/release.env`, not the repository. See [Publishing Overseer to Vesper](docs/vesper-updates.md) for that file, version examples, tagging, and update verification. [Publishing from Linux](docs/vesper-updates.md#publish-from-linux-without-a-mac) adds `--without-mac` to update Android and Linux while keeping the last Mac build.
 
 ## First workable slice
 
