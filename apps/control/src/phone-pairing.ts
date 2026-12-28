@@ -27,12 +27,15 @@ export function pairingRouting(
   settings: PhoneLineSettingsRecord,
   environmentFullLineDeviceId: string | null,
   caller?: string,
-  resolved = false,
+  resolvedDeviceId?: string,
 ): Routing | undefined {
   const active = phones(ledger);
-  const pending = resolved
-    ? undefined
-    : active.find((phone) => phone.pending && (caller === undefined || phone.deviceId === caller));
+  const pending = active.find(
+    (phone) =>
+      phone.pending &&
+      phone.deviceId !== resolvedDeviceId &&
+      (caller === undefined || phone.deviceId === caller),
+  );
   const unavailable = [
     settings.fullLineDeviceId,
     settings.outboundCompanionDeviceId,
@@ -42,14 +45,14 @@ export function pairingRouting(
   // Only an administrator can explicitly replace a legacy full-line phone.
   const fullLine = settings.fullLineDeviceId ?? environmentFullLineDeviceId;
   const companion = settings.outboundCompanionDeviceId;
-  const legacy = active.filter(({ deviceId, canCall }) => {
-    if (canCall !== null || (companion && deviceId !== companion)) return false;
+  const legacy = active.find(({ deviceId, canCall }) => {
+    if (canCall !== null || deviceId !== (companion ?? fullLine)) return false;
     if (deviceId === fullLine) return caller === undefined;
     return deviceId !== environmentFullLineDeviceId;
   });
   return {
     pendingDeviceId: pending?.deviceId,
-    replaceableDeviceId: pending && legacy.length === 1 ? legacy[0]?.deviceId : undefined,
+    replaceableDeviceId: pending ? legacy?.deviceId : undefined,
     environmentFullLineDeviceId,
     unavailable,
     choices: pending
@@ -127,23 +130,40 @@ export function reportPhoneCapabilities(
   ledger: Ledger,
   deviceId: string,
   { canCall, phoneKey }: { canCall: boolean; phoneKey?: string },
+  environmentId: string | null,
 ) {
-  const key = canCall ? (phoneKey ?? null) : null;
-  const result = ledger.database
-    .query(`
-      INSERT INTO phone_pairings(device_id, can_call, phone_key)
-      SELECT device_id, ?, ? FROM android_devices WHERE status = 'active' AND device_id = ?
-        AND NOT EXISTS (
-          SELECT 1 FROM phone_pairings JOIN android_devices USING (device_id)
-          WHERE phone_key = ? AND device_id <> ? AND status = 'active'
+  return ledger.database
+    .transaction(() => {
+      const previous = ledger.phoneLineSettings();
+      const key = canCall ? (phoneKey ?? null) : null;
+      const result = ledger.database
+        .query(`
+          INSERT INTO phone_pairings(device_id, can_call, phone_key)
+          SELECT device_id, ?, ? FROM android_devices WHERE status = 'active' AND device_id = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM phone_pairings JOIN android_devices USING (device_id)
+              WHERE phone_key = ? AND device_id <> ? AND status = 'active'
+            )
+          ON CONFLICT(device_id) DO UPDATE SET can_call = excluded.can_call,
+            phone_key = COALESCE(phone_pairings.phone_key, excluded.phone_key)
+          WHERE phone_pairings.phone_key IS NULL OR excluded.phone_key IS NULL
+            OR phone_pairings.phone_key = excluded.phone_key
+        `)
+        .run(canCall ? 1 : 0, key, deviceId, key, deviceId);
+      if (!result.changes) return;
+      if (!canCall) {
+        const active = phones(ledger);
+        const sole = active[0];
+        if (
+          active.length === 1 &&
+          sole?.pending &&
+          assignOnlyPhone(ledger, previous, environmentId, sole.deviceId)
         )
-      ON CONFLICT(device_id) DO UPDATE SET can_call = excluded.can_call,
-        phone_key = COALESCE(phone_pairings.phone_key, excluded.phone_key)
-      WHERE phone_pairings.phone_key IS NULL OR excluded.phone_key IS NULL
-        OR phone_pairings.phone_key = excluded.phone_key
-    `)
-    .run(canCall ? 1 : 0, key, deviceId, key, deviceId);
-  return result.changes === 1;
+          clearPhoneChoice(ledger, sole.deviceId);
+      }
+      return { previous, saved: ledger.phoneLineSettings() };
+    })
+    .immediate();
 }
 
 export function pairPhone(
@@ -189,21 +209,30 @@ export function pairPhone(
     return retirePhone(ledger, old, deviceId, now);
   }
   clearPhoneChoice(ledger);
-  const revoked =
-    companion &&
-    db.query("SELECT 1 FROM android_devices WHERE device_id=? AND status='revoked'").get(companion);
-  if (
-    (!companion || revoked) &&
-    fullLine !== deviceId &&
-    settings.defaultOutboundDeviceRole !== "full_line" &&
-    phones(ledger).length === 1
-  ) {
-    ledger.setPhoneLineSettings(settings.revision, {
-      ...settings,
-      outboundCompanionDeviceId: deviceId,
-      defaultOutboundDeviceRole: "outbound_companion",
-    });
-  } else {
+  if (phones(ledger).length !== 1 || !assignOnlyPhone(ledger, settings, environmentId, deviceId))
     db.query("UPDATE phone_pairings SET pending = 1 WHERE device_id = ?").run(deviceId);
-  }
+}
+
+function assignOnlyPhone(
+  ledger: Ledger,
+  settings: PhoneLineSettingsRecord,
+  environmentId: string | null,
+  deviceId: string,
+) {
+  const companion = settings.outboundCompanionDeviceId;
+  if (
+    (settings.fullLineDeviceId ?? environmentId) === deviceId ||
+    settings.defaultOutboundDeviceRole === "full_line" ||
+    (companion &&
+      !ledger.database
+        .query("SELECT 1 FROM android_devices WHERE device_id=? AND status='revoked'")
+        .get(companion))
+  )
+    return false;
+  ledger.setPhoneLineSettings(settings.revision, {
+    ...settings,
+    outboundCompanionDeviceId: deviceId,
+    defaultOutboundDeviceRole: "outbound_companion",
+  });
+  return true;
 }

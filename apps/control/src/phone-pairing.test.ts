@@ -311,6 +311,11 @@ test("in-place upgrades report only their own capability and cannot take an acti
 test("explicit replacement retires just the offered legacy entry and keeps its conversation", async () => {
   const { ledger, enroll, settings, send, revoked } = fixture();
   const old = await enroll("Mobile");
+  const saved = ledger.phoneLineSettings();
+  ledger.setPhoneLineSettings(saved.revision, {
+    ...saved,
+    outboundCompanionDeviceId: old.deviceId,
+  });
   ledger.startSessionConnection("chat", "openai", "android", undefined, old.deviceId);
   ledger.database
     .query("INSERT INTO android_handoff_tokens(device_id,token) VALUES (?,?)")
@@ -398,7 +403,7 @@ test("only desktop can explicitly move and retire a legacy full line", async () 
   expect(revoked).toEqual([old.deviceId]);
 });
 
-test("an admin save cannot dismiss a question that arrives during its snapshot", async () => {
+function delayedSnapshot() {
   const store = new PhoneLinePassphraseStore(":memory:");
   const reading = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<boolean>();
@@ -406,7 +411,15 @@ test("an admin save cannot dismiss a question that arrives during its snapshot",
     reading.resolve();
     return resume.promise;
   };
-  const { ledger, enroll, settings, send } = fixture(undefined, store);
+  return {
+    ...fixture(undefined, store),
+    reading: reading.promise,
+    resume: () => resume.resolve(false),
+  };
+}
+
+test("an admin save cannot dismiss a question that arrives during its snapshot", async () => {
+  const { ledger, enroll, settings, send, reading, resume } = delayedSnapshot();
   await enroll("First", { canCall: true });
   const second = await enroll("Second", { canCall: true });
   const { revision, ...record } = ledger.phoneLineSettings();
@@ -415,9 +428,56 @@ test("an admin save cannot dismiss a question that arrives during its snapshot",
     { ...record, expectedRevision: revision, outboundCompanionDeviceId: second.deviceId },
     "PUT",
   );
-  await reading.promise;
+  await reading;
   const third = await enroll("Third", { canCall: true });
-  resume.resolve(false);
+  resume();
   expect((await saving).status).toBe(200);
   expect((await settings(third.credential)).routing?.pendingDeviceId).toBe(third.deviceId);
+});
+
+test("an unassigned legacy tablet cannot be retired and reporting it resolves the sole phone", async () => {
+  const { bridge, enroll, report, settings, send, revoked } = fixture();
+  const tablet = await enroll("Tablet");
+  const phone = await enroll("Phone", { canCall: true });
+  const question = await settings(phone.credential);
+  expect(question.routing?.choices).toHaveLength(2);
+  expect(question.routing?.replaceableDeviceId).toBeUndefined();
+  expect((await settings()).routing?.replaceableDeviceId).toBeUndefined();
+  expect(
+    (
+      await send(phone.credential, {
+        deviceId: phone.deviceId,
+        expectedRevision: question.revision,
+        replaceDeviceId: tablet.deviceId,
+      })
+    ).status,
+  ).toBe(403);
+  expect((await report(tablet.credential, { canCall: false })).status).toBe(200);
+  const resolved = await settings(phone.credential);
+  expect(resolved.routing).toBeUndefined();
+  expect(resolved.outboundCompanionDeviceId).toBe(phone.deviceId);
+  expect(bridge.outboundCompanionDeviceId()).toBe(phone.deviceId);
+  expect(revoked).toEqual([]);
+});
+
+test("a settings save publishes the current phone after a re-pair during its snapshot", async () => {
+  const { ledger, bridge, enroll, send, reading, resume } = delayedSnapshot();
+  const key = { phoneKey: "d".repeat(64), canCall: true };
+  await enroll("First", key);
+  const { revision, ...record } = ledger.phoneLineSettings();
+  const saving = send(
+    "admin",
+    { ...record, expectedRevision: revision, answerRingDelay: 6 },
+    "PUT",
+  );
+  await reading;
+  const next = await enroll("Again", key);
+  resume();
+  const response = await saving;
+  expect(response.status).toBe(200);
+  expect(bridge.outboundCompanionDeviceId()).toBe(next.deviceId);
+  expect(await response.json()).toMatchObject({
+    outboundCompanionDeviceId: next.deviceId,
+    answerRingDelay: 6,
+  });
 });

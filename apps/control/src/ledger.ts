@@ -1808,6 +1808,21 @@ export class Ledger {
     if (version < 90) this.transaction(() => addOperatorLanes(this.database));
     if (version < 91) this.transaction(() => addCodingStopId(this.database));
     if (version < 93) this.transaction(() => StandingInstructionStore.migrate(this.database));
+    if (version < 94)
+      this.transaction(() => {
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS phone_pairings (
+            device_id TEXT PRIMARY KEY REFERENCES android_devices(device_id),
+            phone_key TEXT,
+            can_call INTEGER NOT NULL,
+            pending INTEGER NOT NULL DEFAULT 0
+          ) STRICT;
+          CREATE TABLE IF NOT EXISTS phone_work_owners (
+            session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+            work_owner_id TEXT NOT NULL
+          ) STRICT;
+        `);
+      });
     if (version < 81 && !this.moveToMainConversation(version)) return;
     // Add later versions below. They never run on a ledger whose move failed.
     if (version < 82)
@@ -1852,22 +1867,7 @@ export class Ledger {
         settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
-    if (version < 94)
-      this.transaction(() => {
-        this.database.exec(`
-          CREATE TABLE IF NOT EXISTS phone_pairings (
-            device_id TEXT PRIMARY KEY REFERENCES android_devices(device_id),
-            phone_key TEXT,
-            can_call INTEGER NOT NULL,
-            pending INTEGER NOT NULL DEFAULT 0
-          ) STRICT;
-          CREATE TABLE IF NOT EXISTS phone_work_owners (
-            session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
-            work_owner_id TEXT NOT NULL
-          ) STRICT;
-          PRAGMA user_version = 94;
-        `);
-      });
+    if (version < 94) this.database.exec("PRAGMA user_version = 94");
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */

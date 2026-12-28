@@ -4721,8 +4721,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const capabilities = phoneCapabilitiesSchema.parse(
             JSON.parse(await readBoundedRequestBody(request, 1024)),
           );
-          if (!reportPhoneCapabilities(ledger, authenticated.deviceId, capabilities))
-            return errorResponse("conflict", "Device identity unavailable", 409);
+          const change = reportPhoneCapabilities(
+            ledger,
+            authenticated.deviceId,
+            capabilities,
+            phoneLineControl.environmentFullLineDeviceId?.() ?? null,
+          );
+          if (!change) return errorResponse("conflict", "Device identity unavailable", 409);
+          if (change.previous.revision !== change.saved.revision)
+            publishPhoneSettings(change.previous, change.saved);
           return json({ ok: true });
         } catch (error) {
           return requestFailure(error, "invalid_request", 400);
@@ -5180,18 +5187,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (url.pathname === "/v1/settings/phone-line") {
         const caller = authenticated.kind === "device" ? authenticated.deviceId : undefined;
         const environmentId = phoneLineControl.environmentFullLineDeviceId?.() ?? null;
-        const snapshot = async (
-          record = ledger.phoneLineSettings(),
-          resolved = false,
-        ): Promise<PhoneLineSettings> =>
-          phoneLineSettingsSchema.parse({
+        const snapshot = async (resolved?: string): Promise<PhoneLineSettings> => {
+          const hasOwnerPassphrase = await phoneLinePassphrase.hasPassphrase();
+          const record = ledger.phoneLineSettings();
+          return phoneLineSettingsSchema.parse({
             ...record,
             routing:
               url.searchParams.has("pairing") || request.method === "POST"
                 ? pairingRouting(ledger, record, environmentId, caller, resolved)
                 : undefined,
-            hasOwnerPassphrase: await phoneLinePassphrase.hasPassphrase(),
+            hasOwnerPassphrase,
           });
+        };
         if (request.method === "POST") {
           try {
             const choice = phoneLineChoiceSchema.parse(
@@ -5207,7 +5214,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const { previous, saved, replaced } = change;
             publishPhoneSettings(previous, saved);
             if (replaced) await disconnectAndroidDevice(replaced.deviceId, replaced.sessionIds);
-            return json(await snapshot(saved));
+            return json(await snapshot());
           } catch (error) {
             if (errorCode(error) === "revision_conflict")
               return settingsErrorResponse(
@@ -5306,8 +5313,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             } else if (typeof ownerPassphrase === "string") {
               await phoneLinePassphrase.setPassphrase(ownerPassphrase);
             }
-            const response = json(await snapshot(saved, resolved));
-            publishPhoneSettings(previous, saved);
+            const response = json(await snapshot(pending));
+            publishPhoneSettings(previous, ledger.phoneLineSettings());
             if (pending) clearPhoneChoice(ledger, pending);
             return response;
           } catch (error) {
