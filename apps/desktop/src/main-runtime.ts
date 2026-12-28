@@ -47,7 +47,7 @@ import WebSocketClient from "ws";
 import {
   installDesktopDisplayMediaHandler,
   isCurrentControlRecord,
-  permitsDesktopMedia,
+  permitsDesktopPermission,
 } from "./desktop-host-policy.ts";
 import { createMainDisplayMediaCoordinator } from "./display-media-picker.ts";
 import { isAppearance, readAppearance, writeAppearance } from "./appearance-preference.ts";
@@ -956,17 +956,26 @@ function createWindow() {
   app.once("will-quit", disposeAutoUpdater);
   window.once("closed", disposeAutoUpdater);
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) =>
-    permitsDesktopMedia(ownerWebContentsId, webContents?.id, permission, requestingOrigin),
+  session.defaultSession.setPermissionCheckHandler(
+    (webContents, permission, requestingOrigin, details) =>
+      permitsDesktopPermission(
+        ownerWebContentsId,
+        webContents?.id,
+        permission,
+        details.requestingUrl ?? requestingOrigin,
+        undefined,
+        details.isMainFrame ? rendererPage : undefined,
+      ),
   );
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) =>
     callback(
-      permitsDesktopMedia(
+      permitsDesktopPermission(
         ownerWebContentsId,
         webContents.id,
         permission,
         details.requestingUrl,
         "mediaTypes" in details ? details.mediaTypes : undefined,
+        details.isMainFrame ? rendererPage : undefined,
       ),
     ),
   );

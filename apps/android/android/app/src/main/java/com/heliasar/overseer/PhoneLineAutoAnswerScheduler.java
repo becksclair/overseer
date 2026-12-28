@@ -136,6 +136,17 @@ final class PhoneLineAutoAnswerScheduler {
         );
     }
 
+    void forgetPairing() {
+        synchronized (lock) {
+            clearPendingLocked();
+            enabled = false;
+            answerRingDelay = 0;
+            callStates.clear();
+            stateEnteredAt.clear();
+            suppressedCallIds.clear();
+        }
+    }
+
     Snapshot configure(boolean newEnabled, int newAnswerRingDelay) {
         int clampedRings = clampRingDelay(newAnswerRingDelay);
         Snapshot snap;

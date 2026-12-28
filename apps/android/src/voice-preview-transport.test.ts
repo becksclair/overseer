@@ -24,7 +24,7 @@ describe("voice preview transport", () => {
     const source = await read(`${native}SecureCredentialPlugin.java`);
     expect(source).toContain("runHttp(call, previewIo,");
     expect(source).toContain(
-      'executeRequest(Clients.PREVIEW, config(), "/v1/settings/voice-preview", "POST", body, null)',
+      'executeRequest(Clients.PREVIEW, device, "/v1/settings/voice-preview", "POST", body, null)',
     );
     expect(source).toContain("PREVIEW = REQUEST.newBuilder()");
     expect(source).toContain(

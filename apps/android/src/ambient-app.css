@@ -79,6 +79,10 @@ h2 {
   padding: 2rem 1.25rem 5rem;
   text-align: center;
 }
+.enrollment button {
+  min-width: 13rem;
+  margin-top: 0.65rem;
+}
 .enrollment h2 {
   font-size: 1.35rem;
   letter-spacing: -0.025em;

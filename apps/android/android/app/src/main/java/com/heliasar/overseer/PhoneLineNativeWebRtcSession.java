@@ -27,6 +27,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import livekit.org.webrtc.AudioTrack;
 import livekit.org.webrtc.AudioTrackSink;
 import livekit.org.webrtc.MediaStream;
@@ -528,7 +529,7 @@ final class PhoneLineNativeWebRtcSession {
             byte[] frame,
             long timeoutMs,
             AtomicBoolean closed,
-            java.util.function.BooleanSupplier aborted
+            BooleanSupplier aborted
         ) throws InterruptedException {
             if (closed.get() || aborted.getAsBoolean()) return false;
             while (!queue.offer(frame, timeoutMs, TimeUnit.MILLISECONDS)) {
@@ -585,6 +586,7 @@ final class PhoneLineNativeWebRtcSession {
 
     private volatile boolean duplexPipesStarted;
 
+    private final String pairing;
     private volatile SecureCredentialPlugin.DeviceConfig prewarmedConfig;
     private volatile NativePhoneRtcPeer prewarmedPeer;
 
@@ -625,6 +627,7 @@ final class PhoneLineNativeWebRtcSession {
         Listener listener
     ) {
         this.appContext = appContext.getApplicationContext();
+        pairing = SecureCredentialPlugin.pairing(this.appContext);
         this.callId = callId;
         this.mode = mode;
         this.callerNumber = callerNumber;
@@ -661,9 +664,13 @@ final class PhoneLineNativeWebRtcSession {
      * Synthesizes ITU-T Q.23 dual-tone DTMF PCM16 frames directly into the native cellular TX
      * uplink stream while temporarily suppressing AI TTS frames so IVR receivers decode cleanly.
      */
-    PhoneLineDtmfPlayer.Result sendInBandDtmf(String digits, int toneDurationMs, int pauseMs) {
+    PhoneLineDtmfPlayer.Result sendInBandDtmf(
+        String digits, int toneDurationMs, int pauseMs, BooleanSupplier cancelled
+    ) {
+        BooleanSupplier aborted = () -> cancelled.getAsBoolean() || txOutputStream == null;
         return txGate.runSerializedDtmf(
             () -> {
+                if (cancelled.getAsBoolean()) return "Call or pairing ended";
                 if (closed.get()) return "Native cellular duplex session is closed";
                 if (txOutputStream == null) return "Native cellular TX uplink is not active yet";
                 return null;
@@ -677,9 +684,9 @@ final class PhoneLineNativeWebRtcSession {
                     SAMPLE_RATE,
                     toneDurationMs,
                     pauseMs,
-                    () -> closed.get() || txOutputStream == null,
+                    () -> closed.get() || aborted.getAsBoolean(),
                     frame -> {
-                        if (!txGate.offerDtmfFrame(frame, 50L, closed, () -> txOutputStream == null)) {
+                        if (!txGate.offerDtmfFrame(frame, 50L, closed, aborted)) {
                             return false;
                         }
                         nextFrameDeadlineNs[0] += frameNs;
@@ -936,7 +943,7 @@ final class PhoneLineNativeWebRtcSession {
                 stop("enrollment_required");
                 return;
             }
-            SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
+            SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext, pairing);
 
             // 1. Open /v1/control WS and allocate the phone_call session BEFORE starting cellular
             //    VOICE_DOWNLINK pumping so pipes never accumulate ~680 ms of stale audio during
@@ -1657,7 +1664,7 @@ final class PhoneLineNativeWebRtcSession {
 
     private void deleteOpenAiCallQuietly(String sid, int epoch) {
         try {
-            SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
+            SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext, pairing);
             JSONObject body = new JSONObject();
             body.put("sessionId", sid);
             body.put("connectionEpoch", epoch);

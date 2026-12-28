@@ -73,3 +73,18 @@ export function createSignOut(options: {
     },
   };
 }
+
+/** Only the DELETE request can establish that the computer couldn't be reached. */
+export async function requestRevocation(
+  revoke: () => Promise<unknown>,
+  confirmForget?: () => boolean,
+): Promise<boolean> {
+  try {
+    await revoke();
+    return true;
+  } catch (error) {
+    if (confirmForget && (error as { code?: string } | null)?.code === "COMPUTER_UNREACHABLE")
+      return confirmForget();
+    throw error;
+  }
+}

@@ -22,7 +22,7 @@ The first release checkpoint is deliberately narrow:
 - The first operator task binds a Brain thread to the session. A saved session resumes its own history.
 - A deterministic `overseerd` control service for authentication, ordering, replay, persistence, approvals, and task correlation.
 - Durable finalized dialogue and normalized task history until explicit per-session or delete-all removal.
-- Tailnet access and one-time QR enrollment for Android, with revocable credentials stored in Android Keystore.
+- Tailnet access and [one-time Android pairing by QR or text](docs/architecture/desktop-interaction-and-enrollment.md#enrollment-qr-and-device-management), with revocable credentials stored in Android Keystore.
 
 The first slice does not include additional consult sessions, generic worker swarms, CUA, generated presentation surfaces, distributed orchestration, wake words, push-to-talk, general-purpose offline action queues, or automatic provider failover. The only automatic failover is the opt-in quiet-prep [static fallback](#static-fallback), which moves one background check to a configured second provider when the first refuses before sending because its credential is missing or expired. Possible future delegation to OpenClaw Hermes is explicitly deferred and does not shape this vertical.
 

@@ -73,6 +73,10 @@ describe("desktop T3 Chat theme", () => {
     expect(ambientCss).toContain(".qr-frame");
     expect(ambientCss).toContain(".device-row");
     expect(shell).toContain("androidEnrollmentQrResponseSchema.safeParse");
+    expect(shell).toContain("const text = JSON.stringify(issued)");
+    expect(shell).toContain("QRCode.toDataURL(text,");
+    expect(shell).toContain("navigator.clipboard.writeText(qr.text)");
+    expect(shell).toContain("!expired ? <CopyPairingCode");
     expect(shell).toContain("AlertDialogContent");
     expect(shell).toContain("window.overseer.devices.revoke");
     expect(shell).toContain("secondsUntilExpiration(qr.expiresAt) <= 0");

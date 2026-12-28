@@ -10,10 +10,14 @@ final class EnrollmentPayload {
         "version", "origin", "displayName", "ticket", "expiresAt"
     );
 
+    static final class Expired extends IllegalArgumentException {}
+
     record Value(String origin, String displayName, String ticket, long expiresAtMs) {}
 
     static Value parse(String raw, long nowMs) throws Exception {
-        JSONObject value = new JSONObject(raw);
+        // The QR is one line. A literal line wrap is never part of a JSON string
+        // (a newline in a field is escaped). Validate the same input for scans and pastes.
+        JSONObject value = new JSONObject(raw.replace("\r", "").replace("\n", ""));
         if (value.length() != KEYS.size() || KEYS.stream().anyMatch(key -> !value.has(key))
             || value.getInt("version") != 1)
             throw new IllegalArgumentException("Unsupported enrollment QR");
@@ -27,7 +31,7 @@ final class EnrollmentPayload {
         long expiresAtMs = Instant.parse(value.getString("expiresAt")).toEpochMilli();
         if (displayName.isEmpty() || displayName.length() > 80 || ticket.length() < 32 || ticket.length() > 256)
             throw new IllegalArgumentException("Enrollment QR fields are invalid");
-        if (nowMs >= expiresAtMs) throw new IllegalArgumentException("Enrollment QR has expired");
+        if (nowMs >= expiresAtMs) throw new Expired();
         return new Value(origin.toString(), displayName, ticket, expiresAtMs);
     }
 

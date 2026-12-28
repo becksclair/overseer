@@ -8,7 +8,7 @@ import {
   isDesktopRendererUrl,
   MACOS_SCREEN_RECORDING_DENIED_REASON,
   normalizeDisplayMediaPickerSources,
-  permitsDesktopMedia,
+  permitsDesktopPermission,
   resolveIntendedDisplayMediaOutcome,
   resolveIntendedDisplayMediaSource,
   type DisplayMediaFrameLike,
@@ -20,43 +20,64 @@ import {
 } from "./desktop-host-policy.ts";
 
 describe("desktop host policy", () => {
-  test("allows media only to the local renderer owned by the window", () => {
-    expect(permitsDesktopMedia(7, 7, "media", "file:///opt/overseer/renderer.html")).toBe(true);
-    expect(permitsDesktopMedia(7, 8, "media", "file:///opt/overseer/renderer.html")).toBe(false);
-    expect(permitsDesktopMedia(7, 7, "media", "https://example.test/")).toBe(false);
-    expect(permitsDesktopMedia(7, 7, "geolocation", "file:///opt/overseer/renderer.html")).toBe(
+  test("allows clipboard writes only from the main renderer in its own window", () => {
+    const page = "file:///opt/overseer/renderer.html";
+    const write = "clipboard-sanitized-write";
+    expect(permitsDesktopPermission(7, 7, write, page + "#devices", undefined, page)).toBe(true);
+    expect(permitsDesktopPermission(7, 8, write, page, undefined, page)).toBe(false);
+    expect(permitsDesktopPermission(7, 7, write, page)).toBe(false);
+    expect(permitsDesktopPermission(7, 7, write, "file:///other.html", undefined, page)).toBe(
       false,
     );
+    expect(permitsDesktopPermission(7, 7, write, "https://example.test/", undefined, page)).toBe(
+      false,
+    );
+    expect(permitsDesktopPermission(7, 7, "clipboard-read", page, undefined, page)).toBe(false);
+  });
+
+  test("allows media only to the local renderer owned by the window", () => {
+    expect(permitsDesktopPermission(7, 7, "media", "file:///opt/overseer/renderer.html")).toBe(
+      true,
+    );
+    expect(permitsDesktopPermission(7, 8, "media", "file:///opt/overseer/renderer.html")).toBe(
+      false,
+    );
+    expect(permitsDesktopPermission(7, 7, "media", "https://example.test/")).toBe(false);
+    expect(
+      permitsDesktopPermission(7, 7, "geolocation", "file:///opt/overseer/renderer.html"),
+    ).toBe(false);
   });
 
   test("allows the camera and the microphone to the desktop page and to no other window", () => {
     const page = "file:///opt/overseer/renderer.html";
     for (const mediaTypes of [["video"], ["audio"], ["audio", "video"]]) {
-      expect(permitsDesktopMedia(7, 7, "media", page, mediaTypes)).toBe(true);
-      expect(permitsDesktopMedia(7, 8, "media", page, mediaTypes)).toBe(false);
-      expect(permitsDesktopMedia(7, undefined, "media", page, mediaTypes)).toBe(false);
-      expect(permitsDesktopMedia(7, 7, "media", "https://example.test/", mediaTypes)).toBe(false);
+      expect(permitsDesktopPermission(7, 7, "media", page, mediaTypes)).toBe(true);
+      expect(permitsDesktopPermission(7, 8, "media", page, mediaTypes)).toBe(false);
+      expect(permitsDesktopPermission(7, undefined, "media", page, mediaTypes)).toBe(false);
+      expect(permitsDesktopPermission(7, 7, "media", "https://example.test/", mediaTypes)).toBe(
+        false,
+      );
     }
   });
 
   test("refuses a media request for anything but audio and video, and scopes display-capture to view-only desktop page", () => {
     const page = "file:///opt/overseer/renderer.html";
-    expect(permitsDesktopMedia(7, 7, "media", page, [])).toBe(false);
-    expect(permitsDesktopMedia(7, 7, "media", page, ["video", "screen"])).toBe(false);
-    expect(permitsDesktopMedia(7, 7, "media", page, ["unknown"])).toBe(false);
-    expect(permitsDesktopMedia(7, 7, "notifications", page)).toBe(false);
+    expect(permitsDesktopPermission(7, 7, "media", page, [])).toBe(false);
+    expect(permitsDesktopPermission(7, 7, "media", page, ["video", "screen"])).toBe(false);
+    expect(permitsDesktopPermission(7, 7, "media", page, ["unknown"])).toBe(false);
+    expect(permitsDesktopPermission(7, 7, "notifications", page)).toBe(false);
 
     // View-only display-capture is allowed strictly for the owning desktop renderer window.
-    expect(permitsDesktopMedia(7, 7, "display-capture", page)).toBe(true);
-    expect(permitsDesktopMedia(7, 7, "display-capture", page, ["video"])).toBe(true);
-    expect(permitsDesktopMedia(7, 7, "display-capture", page, [])).toBe(false);
-    expect(permitsDesktopMedia(7, 7, "display-capture", page, ["audio"])).toBe(false);
-    expect(permitsDesktopMedia(7, 7, "display-capture", page, ["audio", "video"])).toBe(false);
-    expect(permitsDesktopMedia(7, 8, "display-capture", page, ["video"])).toBe(false);
-    expect(permitsDesktopMedia(7, undefined, "display-capture", page, ["video"])).toBe(false);
-    expect(permitsDesktopMedia(7, 7, "display-capture", "https://example.test/", ["video"])).toBe(
-      false,
-    );
+    expect(permitsDesktopPermission(7, 7, "display-capture", page)).toBe(true);
+    expect(permitsDesktopPermission(7, 7, "display-capture", page, ["video"])).toBe(true);
+    expect(permitsDesktopPermission(7, 7, "display-capture", page, [])).toBe(false);
+    expect(permitsDesktopPermission(7, 7, "display-capture", page, ["audio"])).toBe(false);
+    expect(permitsDesktopPermission(7, 7, "display-capture", page, ["audio", "video"])).toBe(false);
+    expect(permitsDesktopPermission(7, 8, "display-capture", page, ["video"])).toBe(false);
+    expect(permitsDesktopPermission(7, undefined, "display-capture", page, ["video"])).toBe(false);
+    expect(
+      permitsDesktopPermission(7, 7, "display-capture", "https://example.test/", ["video"]),
+    ).toBe(false);
   });
 
   test("publishes a control close only for the current socket record", () => {

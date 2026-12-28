@@ -19,6 +19,8 @@ import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -318,42 +320,42 @@ public final class PhoneLineControlPlugin extends Plugin {
         call.resolve(new JSObject().put("allowBluetoothListenIn", applied));
     }
 
+    private BooleanSupplier currentPairing() {
+        String pairing = SecureCredentialPlugin.pairing(getContext());
+        return () -> controller.daemonTransport().current(pairing);
+    }
+
+    private Runnable pairedCommand(PluginCall call, Supplier<PhoneLineCallController.CommandOutcome> command) {
+        BooleanSupplier current = currentPairing();
+        return () -> resolveOutcome(call, current.getAsBoolean()
+            ? command.get()
+            : PhoneLineCallController.CommandOutcome.failure("Pairing changed"));
+    }
+
     @PluginMethod
     public void takeOverCall(PluginCall call) {
         String callId = call.getString("callId");
         String reason = call.getString("reason");
-        controller.executeControlAsync(() -> {
-            PhoneLineCallController.CommandOutcome outcome = controller.takeOverCall(callId, reason);
-            resolveOutcome(call, outcome);
-        });
+        controller.executeControlAsync(pairedCommand(call, () -> controller.takeOverCall(callId, reason)));
     }
 
     @PluginMethod
     public void answer(PluginCall call) {
         String callId = call.getString("callId");
-        controller.executeControlAsync(() -> {
-            PhoneLineCallController.CommandOutcome outcome = controller.answerCall(callId, false);
-            resolveOutcome(call, outcome);
-        });
+        controller.executeControlAsync(pairedCommand(call, () -> controller.answerCall(callId, false)));
     }
 
     @PluginMethod
     public void endCall(PluginCall call) {
         String callId = call.getString("callId");
         String reason = call.getString("reason");
-        controller.executeControlAsync(() -> {
-            PhoneLineCallController.CommandOutcome outcome = controller.endCall(callId, reason, false);
-            resolveOutcome(call, outcome);
-        });
+        controller.executeControlAsync(pairedCommand(call, () -> controller.endCall(callId, reason, false)));
     }
 
     @PluginMethod
     public void placeCall(PluginCall call) {
         String phoneNumber = call.getString("phoneNumber");
-        controller.executeControlAsync(() -> {
-            PhoneLineCallController.CommandOutcome outcome = controller.placeCall(phoneNumber, false);
-            resolveOutcome(call, outcome);
-        });
+        controller.executeControlAsync(pairedCommand(call, () -> controller.placeCall(phoneNumber, false)));
     }
 
     @PluginMethod
@@ -362,7 +364,7 @@ public final class PhoneLineControlPlugin extends Plugin {
         String digits = call.getString("digits");
         Integer pauseMs = call.getInt("pauseMs", PhoneLineDtmfPlayer.DEFAULT_PAUSE_MS);
         int resolvedPause = pauseMs != null ? pauseMs : PhoneLineDtmfPlayer.DEFAULT_PAUSE_MS;
-        controller.executeDtmfAsync(callId, digits, resolvedPause, result -> {
+        controller.executeDtmfAsync(callId, digits, resolvedPause, currentPairing(), result -> {
             JSObject out = new JSObject();
             out.put("ok", result.ok());
             if (!result.digitsSent().isEmpty()) {
@@ -380,18 +382,16 @@ public final class PhoneLineControlPlugin extends Plugin {
     public void routeAudioToUsbHeadset(PluginCall call) {
         String route = call.getString("route", PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET);
         // Dedicated audio-route executor so 3 s CallEndpoint waits never block endCall/answer.
-        controller.executeAudioRouteAsync(() -> {
-            PhoneLineCallController.CommandOutcome outcome = controller.routeAudio(route, false);
-            resolveOutcome(call, outcome);
-        });
+        controller.executeAudioRouteAsync(pairedCommand(call, () -> controller.routeAudio(route, false)));
     }
 
     @PluginMethod
     public void postCallStateToDaemon(PluginCall call) {
+        String pairing = SecureCredentialPlugin.pairing(getContext());
         JSObject data = call.getData();
         stateUploadExecutor.execute(() -> {
             try {
-                JSONObject response = controller.daemonTransport().postCallStateSync(new JSONObject(data.toString()));
+                JSONObject response = controller.daemonTransport().postCallStateSync(pairing, new JSONObject(data.toString()));
                 call.resolve(JSObject.fromJSONObject(response));
             } catch (Exception error) {
                 call.reject("Failed to post call state to daemon", "TRANSPORT_ERROR", error);
@@ -401,10 +401,11 @@ public final class PhoneLineControlPlugin extends Plugin {
 
     @PluginMethod
     public void postCommandAckToDaemon(PluginCall call) {
+        String pairing = SecureCredentialPlugin.pairing(getContext());
         JSObject data = call.getData();
         ackUploadExecutor.execute(() -> {
             try {
-                JSONObject response = controller.daemonTransport().postCommandAckSync(new JSONObject(data.toString()));
+                JSONObject response = controller.daemonTransport().postCommandAckSync(pairing, new JSONObject(data.toString()));
                 call.resolve(JSObject.fromJSONObject(response));
             } catch (Exception error) {
                 call.reject("Failed to post command ack to daemon", "TRANSPORT_ERROR", error);

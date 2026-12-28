@@ -49,6 +49,10 @@ All three generic management operations require the admin principal. Android kee
 
 Electron main owns the admin token and exposes only typed issue/list/revoke IPC. Voice settings opens a responsive Devices slide-over, automatically issues a QR, renders it in-process as a black-on-white data URL, shows the generated label and expiry countdown, and lists active devices with localized enrollment dates. The panel refreshes on entry, manually, and every two seconds while a QR remains active. Request sequence and panel-activation fences prevent stale responses from replacing a newer list. Closing the panel clears QR, countdown, polling, and in-flight result ownership.
 
+On Android, use **Scan QR code** or **Enter pairing code**. The desktop’s **Settings → Paired devices → Copy pairing code** copies the same one-use JSON string encoded in the QR. Paste or type the complete string and tap **Connect**. The Android password field stays outside the WebView, excludes autofill and saved state, and clears on submit, cancel or leaving the app. Both routes use the same validation, expiration check and credential exchange. iPad uses the scanner.
+
+On Android, **Settings → Pairing → Revoke this phone** first attempts authenticated self-revocation. If the request gets no response, a second confirmation offers to forget the computer locally. The previous computer still lists the phone until the owner removes it there. Both paths discard unsent work and old phone-line settings while keeping Android permissions and roles. Pair again with a fresh code.
+
 Revocation uses the shared Radix AlertDialog with explicit Cancel and destructive Remove device actions. Success removes the row; failure retains it and exposes an inline error. Revocation is durable audit state rather than deletion of device history, and reconnect requires a new enrollment.
 
 ## Shared presentation controls

@@ -15,20 +15,24 @@ export function isDesktopRendererUrl(
 }
 
 /**
+ * Only the main renderer may write text to the clipboard. Clipboard reads are never granted.
  * Microphone, camera, and view-only display capture access go to the desktop window's own page and
  * nowhere else. A `media` request that lists `mediaTypes` may ask only for audio and video; a
  * `display-capture` request may ask only for video (never display/system audio).
  */
-export function permitsDesktopMedia(
+export function permitsDesktopPermission(
   windowWebContentsId: number,
   requesterWebContentsId: number | undefined,
   permission: string,
   requestingUrl: string,
   mediaTypes?: readonly string[],
+  mainRendererUrl?: string,
 ): boolean {
-  if (requesterWebContentsId !== windowWebContentsId || !isDesktopRendererUrl(requestingUrl)) {
-    return false;
+  if (requesterWebContentsId !== windowWebContentsId) return false;
+  if (permission === "clipboard-sanitized-write") {
+    return mainRendererUrl !== undefined && isDesktopRendererUrl(requestingUrl, mainRendererUrl);
   }
+  if (!isDesktopRendererUrl(requestingUrl)) return false;
   if (permission === "display-capture") {
     return (
       mediaTypes === undefined ||
