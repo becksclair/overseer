@@ -410,7 +410,7 @@ export class ObjectiveWakes {
         sources: [],
         // Preparation can fail before the runner has a chance to return a decision.
         // Count that outage and warn the owner through the same transaction as any failed check.
-        decision: { revision: objective.revision, failureSummary: reason },
+        decision: { revision: objective.revision },
       };
     } finally {
       this.#open.delete(id);

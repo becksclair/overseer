@@ -539,7 +539,7 @@ describe("a look that fails", () => {
   });
 
   test("a repeated failure to build the tools alerts once without exposing the error", async () => {
-    const alerts: string[] = [];
+    const alerts: (string | undefined)[] = [];
     const { create, at, read, runs, errors } = world({
       offers: () => {
         throw new Error("Private connector details");
@@ -547,13 +547,14 @@ describe("a look that fails", () => {
       deliver:
         ({ failureSummary }) =>
         () =>
-          alerts.push(failureSummary!),
+          alerts.push(failureSummary),
     });
     const id = await create(hourly);
     expect(read(id).failedChecks).toBe(1);
     expect(alerts).toEqual([]);
     await at(60);
-    expect(alerts).toEqual(["The check broke off"]);
+    // With no reliable observation the runtime supplies its standard outage and retry notice.
+    expect(alerts).toEqual([undefined]);
     await at(120);
     expect(read(id)).toMatchObject({
       failedChecks: 3,
