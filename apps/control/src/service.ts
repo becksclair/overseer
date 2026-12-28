@@ -9347,7 +9347,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const ended = Promise.withResolvers<OwnCallOutcome>();
         outcomes.set(call, ended.promise);
         const records = {
-          reminders,
+          reminders: ledger.reminders,
           rules: ledger.standingInstructions,
           watcher: options.t3Watcher,
         };
