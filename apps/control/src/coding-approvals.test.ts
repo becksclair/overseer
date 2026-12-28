@@ -3,6 +3,8 @@ import { until } from "@overseer/test-support";
 import type { CodingApproval } from "@overseer/protocol";
 import type { ToolIntentJudge } from "@overseer/provider-openai";
 import { type CodingWorkerBinding, T3McpError } from "@overseer/t3-operator";
+import { z } from "zod";
+import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { ownerSilent, readOutside } from "./card-reasons.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
@@ -10,6 +12,9 @@ import type { RequestProgress } from "./request-progress.ts";
 import { createControlService } from "./service.ts";
 import { createCodingWorkerLane } from "./worker-lane.ts";
 import { codingTask } from "./purchase.ts";
+import { CARDS, codingLane, startTypedWork, type Step } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
 
 const instruction = "Delegate a coding job to fix the synthetic formatter.";
 const tainted = { toolCallId: "call", untrustedSources: ["gmail", "private label"] };
@@ -571,4 +576,43 @@ test("the card for a follow-up goes away once its job is stopped, and nothing is
   });
   expect((await f.decide(approvalId)).type).toBe("error");
   expect(f.effects).toEqual(["launch", proposal.task, "stop"]);
+});
+
+test.each([
+  ["starts at once", false],
+  ["asks first once the Brain has looked in long-term memory", true],
+])("a coding job %s", async (_, looksUp) => {
+  const jobs: string[] = [];
+  const work = await startTypedWork((ledger) => ({
+    codingWorkers: codingLane(ledger, jobs),
+    hindsight: {
+      bind: () => ({
+        tools: [{ name: "memory_recall", description: "Recall.", inputSchema: z.object({}) }],
+        invoke: async () => ({
+          kind: "recall",
+          value: {
+            source: "hindsight",
+            trust: "untrusted",
+            results: [{ text: "It is a parser." }],
+          },
+        }),
+      }),
+      spoke() {},
+    } as never,
+  }));
+  const mac = await work.owner("mac", undefined, { ...CARDS, codingApprovalCards: 1 });
+  const lookup: Step[] = looksUp ? [["memory_recall", {}]] : [];
+  const job: Step = ["delegate_coding", { task: "Fix the parser" }];
+  const said = mac.say("fix", "Fix the parser.", [], [...lookup, job, { says: "Started." }]);
+  if (looksUp) {
+    const card = await mac.card();
+    expect(jobs).toEqual([]);
+    mac.approve(card);
+  }
+  await said;
+  await until(() => jobs.length > 0);
+  expect(jobs).toEqual(["Fix the parser"]);
+  expect(
+    mac.socket.messages.some(({ type, approval }) => type === "action.approval" && approval),
+  ).toBe(looksUp);
 });
