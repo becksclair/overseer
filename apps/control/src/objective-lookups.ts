@@ -1,4 +1,5 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { BOOKING_RESULT, type ObjectiveBookings } from "./objective-bookings.ts";
 import type { Browse } from "./objective-browse.ts";
 import { objectiveBrowser, OBJECTIVE_BROWSER_TOOLS } from "./objective-browser.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
@@ -47,6 +48,7 @@ function places(search: PlaceSearch): OperatorToolBinding {
 const reserved = new Set<string>([
   ...PUBLIC_WEB_TOOL_NAMES,
   ...OBJECTIVE_BROWSER_TOOLS,
+  BOOKING_RESULT,
   "find_nearby_place",
   "open_evidence",
   "open_kept_out",
@@ -60,6 +62,7 @@ export function objectiveLookups(options: {
   search?: PlaceSearch;
   browse?: Browse | undefined;
   purchases?: ObjectivePurchases | undefined;
+  bookings?: ObjectiveBookings;
   reads?: (id: string, signal: AbortSignal) => OperatorToolBinding;
 }) {
   return (
@@ -83,6 +86,9 @@ export function objectiveLookups(options: {
         binding: places(options.search),
         effectOf: (name) => (name === "find_nearby_place" ? "read" : undefined),
       });
+    if ("limits" in objective && options.bookings) {
+      offers.push(options.bookings.offer(objective));
+    }
     if ("limits" in objective && options.browse && options.purchases)
       offers.push(
         objectiveBrowser(options.browse, options.purchases, objective, undefined, onSeen),
