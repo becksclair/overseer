@@ -10,7 +10,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { collectiveSettings, type CollectiveFetch } from "./hindsight-collective.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
-import { hindsightProfile } from "./hindsight-profile.ts";
+import { hindsightProfile, linuxHindsightProfile } from "./hindsight-profile.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { claimLine } from "./claim-line.ts";
 import { formatHindsightMemories, noteTold, type ToldTimes } from "./live-context-briefing.ts";
@@ -81,6 +81,41 @@ test("only the installed app and its own canonical profile may open the producti
     linkSync(ledger, alias);
     expect(() => hindsightProfile(alias, "owned", host)).toThrow("owning desktop");
     expect(hindsightProfile(join(home, "scratch.sqlite"), undefined, host)).toBe("development");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a Linux host opens the production queue only when set up on purpose as the main one", () => {
+  const home = mkdtempSync(join(tmpdir(), "overseer-primary-"));
+  try {
+    const ledger = join(home, ".local/share/overseer/overseer.sqlite");
+    const host = { home, cwd: join(home, ".overseer"), environment: {} };
+    const profile = (primary?: string, change = {}, path = ledger) =>
+      linuxHindsightProfile(path, "owned", primary, { ...host, ...change });
+
+    expect(profile()).toBe("development");
+    expect(() => profile("1")).toThrow("needs an existing ledger");
+    mkdirSync(dirname(ledger), { recursive: true });
+    writeFileSync(ledger, "");
+
+    const elsewhere = join(home, "session-data/overseer/overseer.sqlite");
+    mkdirSync(dirname(elsewhere), { recursive: true });
+    writeFileSync(elsewhere, "");
+    for (const run of [
+      () => profile("true"),
+      () => profile("1", { cwd: home }),
+      () => profile("1", { environment: { XDG_DATA_HOME: join(home, "session-data") } }, elsewhere),
+      () => linuxHindsightProfile(ledger, undefined, "1", host),
+    ])
+      expect(run).toThrow("OVERSEER_PRIMARY_HOST=1 needs");
+    expect(() => profile("1", { environment: development })).toThrow("OVERSEER_HINDSIGHT_DEV_");
+    expect(profile()).toBe("development");
+
+    expect(profile("1")).toBe("production");
+    expect(profile("1")).toBe("production");
+    expect(() => profile()).toThrow("main host's ledger");
+    expect(profile(undefined, {}, elsewhere)).toBe("development");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
