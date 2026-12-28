@@ -327,6 +327,59 @@ test("an answer passed over is with her before she replies to the next words, un
   expect(c.cues()).toEqual([]);
 });
 
+describe("the words in which they asked for it cannot show that they have heard it", () => {
+  const PRICE = "What do the tulips cost?";
+  const ALL = "And how is everything that I asked for?";
+  /** They ask, she tells them the price, and they ask again. Then a result comes. */
+  const askedTwice = async (request: string) => {
+    const c = await call(() => "awaited");
+    c.owner(0, 500, "Hi there.");
+    await turnEnds();
+    c.owner(4_000, 4_500, PRICE);
+    await turnEnds();
+    c.she(6_000, 6_500, "Four euros.");
+    await turnEnds();
+    c.owner(8_000, 8_500, ALL);
+    await turnEnds();
+    c.she(10_000, 10_500, "I will sum it up.");
+    await turnEnds();
+    await c.result(TULIPS, 11_000, { request });
+    c.owner(12_000, 12_500, "Lovely.");
+    await turnEnds();
+    return { ...c, isNew: () => newTo(TULIPS, c.asked.at(-1)!) };
+  };
+
+  test("nor can anything from before that", async () => {
+    const c = await askedTwice(ALL);
+    expect(c.isNew()).toEqual(["I will sum it up."]);
+  });
+
+  test("of several requests none does, but what she told between them can", async () => {
+    const c = await askedTwice(`${PRICE}\n${ALL}`);
+    expect(c.isNew()).toEqual(["Four euros.", "I will sum it up."]);
+  });
+
+  test("the same words said again after it came can", async () => {
+    const c = await call(() => "awaited");
+    c.owner(0, 500, "Thank you.");
+    await turnEnds();
+    await c.result(TULIPS, 1_000, { request: "Thank you." });
+    c.she(3_000, 3_500, "They cost four euros.");
+    await turnEnds();
+    c.owner(5_000, 5_500, "Thank you.");
+    await turnEnds();
+    c.owner(8_000, 8_500, "Bye.");
+    await verdict();
+    const offered = c.asked.flatMap((asked) => newTo(TULIPS, asked));
+    expect(offered).toEqual(["They cost four euros.", "Thank you."]);
+  });
+
+  test("a request that nobody can find among the turns rules none out", async () => {
+    const c = await askedTwice("The price of tulips");
+    expect(c.isNew()).toEqual(["Hi there.", PRICE, "Four euros.", ALL, "I will sum it up."]);
+  });
+});
+
 test("a long answer is given in full once, and then in short", async () => {
   const c = await call(() => "awaited");
   const long = `Four shops have tulips. ${"One of them is far away. ".repeat(40)}${TULIPS}`;

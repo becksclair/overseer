@@ -2061,6 +2061,24 @@ const isOutcome = ({ outcomeKnownAt, isForHer }: UnheardAnswer) =>
 const cameAfter = ({ atMs = -Infinity }: UnheardAnswer, turn?: DialogueTurn) =>
   (turn?.endMs ?? Infinity) <= atMs;
 
+/**
+ * Which turns came too early to settle it. They cannot have heard an answer by the words in which
+ * they asked for it, nor before these. If it can answer several requests, none of these does either,
+ * but she may have told what came of one before they asked for the next.
+ */
+function beforeRequest(answer: UnheardAnswer, turns: readonly DialogueTurn[]) {
+  const { isAsked, isForHer, about, atMs = Infinity } = answer;
+  const request = answer.answers ?? answer.request;
+  if (isForHer || !(isAsked || request)) return () => false;
+  // The same words can come again after it, as with a "thank you".
+  const isIn = ({ role, text, startMs = -Infinity }: DialogueTurn, words: string) =>
+    role === "user" && text === words && (isAsked || startMs < atMs);
+  const requests = isAsked ? [about] : request!.split("\n");
+  const places = requests.map((words) => turns.findLastIndex((turn) => isIn(turn, words)));
+  const first = Math.min(...places);
+  return (index: number) => index < first || places.includes(index);
+}
+
 const wordsIn = (turn: DialogueTurn) => () => (isKept(turn) ? turn.text : undefined);
 
 /** The turns in which it is looked for whether she has told an answer. */
@@ -5566,17 +5584,15 @@ export class OpenAiLiveGateway {
     const started = Date.now();
     const readToMs = recent.findLast(({ role }) => role === "assistant")?.endMs;
     const read = recent.filter(isKept);
-    // Where what they asked ends. Nothing from before it can answer it.
-    const askedAt = (answer: UnheardAnswer) =>
-      answer.isAsked
-        ? read.findLastIndex(({ role, text }) => role === "user" && text === answer.about)
-        : -1;
+    const isBeforeRequest = asked.map(({ answer }) => beforeRequest(answer, read));
     // Each turn is read once for an answer, unless the judge was unsure of it. So what they go on to
     // speak of settles nothing that nobody has told. The words that they are finishing count only
     // if they settle it, and are read again as a turn.
-    const unread = asked.map(({ answer }) => [
+    const unread = asked.map(({ answer }, place) => [
       ...read.flatMap((turn, index) =>
-        answer.read?.has(turn) || index <= askedAt(answer) || !this.canTell(call, turn, answer)
+        answer.read?.has(turn) ||
+        isBeforeRequest[place]!(index) ||
+        !this.canTell(call, turn, answer)
           ? []
           : [index],
       ),
