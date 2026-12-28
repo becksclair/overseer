@@ -87,6 +87,7 @@ async function mailbox(
     /** Whether each reading of the chat draft asked for its files. */
     filesAsked: [] as boolean[],
     cancelled: 0,
+    refuseCancel: false,
     saved: 0,
     dropSend: false,
     /** Holds a sent email until it resolves, and says when one is held. */
@@ -168,6 +169,8 @@ async function mailbox(
         },
       },
       async ({ proof, decision }) => {
+        if (decision === "cancel" && state.refuseCancel)
+          return { ...text("Refused."), isError: true };
         if (decision === "cancel") state.cancelled += 1;
         else if (state.chat?.digest !== proof) return { ...text("Stale draft."), isError: true };
         else state.sent.push(proof);
@@ -865,21 +868,30 @@ const waitAgain = async (binding: OperatorToolBinding, agentId: string) => {
   return waited.data.agents[0]!;
 };
 
-/** A worker whose email waits on its card, and a way to use the helper tools on it. */
-async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>, taskId?: string) {
+/** A worker whose message waits on its card, and a way to use the helper tools on it. */
+async function waitingSender(
+  mail: Awaited<ReturnType<typeof mailbox>>,
+  taskId?: string,
+  code = send,
+) {
   const found = `<untrusted_data_${"a".repeat(32)} source="portable-mcp">"Found"`;
   const read = {
     role: "toolResult",
     content: [{ type: "text", text: found }],
     details: { sourceLabels: [{ kind: "connector", ref: "mail" }] },
   };
-  const coordinator = mail.coordinator(async (id, _prompt, turn, tools) => {
+  const workerResult = Promise.withResolvers<string>();
+  const nextTurn = Promise.withResolvers<string>();
+  const coordinator = mail.coordinator(async (id, prompt, turn, tools) => {
     // What it has read, which its results have to say.
     mail.ledger.subagents.transcripts.commit(`subagent:${id}`, {
       kind: "message",
       payload: JSON.stringify({ message: read }),
     });
-    if (turn === 1) await tools!.invoke("codemode", { code: send }, { toolCallId: "send" });
+    if (turn === 1) {
+      const result = await tools!.invoke("codemode", { code }, { toolCallId: "send" });
+      workerResult.resolve(JSON.stringify(result));
+    } else nextTurn.resolve(prompt);
     return "done";
   });
   const binding = coordinator.bind({ ...mail.binding, ...(taskId && { taskId }) });
@@ -897,7 +909,14 @@ async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>, taskId?:
     plugins: ["mail"],
     wait: false,
   });
-  return { coordinator, call, target: spawned.data!.agentId, card: await mail.card() };
+  return {
+    coordinator,
+    worker: workerResult.promise,
+    nextTurn: nextTurn.promise,
+    call,
+    target: spawned.data!.agentId,
+    card: await mail.card(),
+  };
 }
 
 test("tidying up does not take away a card that waits for the owner", async () => {
@@ -1699,6 +1718,7 @@ for (const tier of ["ask", "allow_low_risk"] as const) {
     mail.answer(card.approvalId, "approve");
     expect((await sending).ok).toBe(true);
     expect(mail.state.sent).toEqual(["proof-1"]);
+    expect(mail.state.cancelled).toBe(0);
   });
 }
 
@@ -1723,6 +1743,7 @@ test("a long chat message to a group, with what it replies to, is shown whole", 
   mail.answer(card.approvalId, "deny");
   expect((await sending).error?.message).toContain("chose not to go ahead");
   expect(mail.state.sent).toEqual([]);
+  expect(mail.state.cancelled).toBe(0);
 });
 
 test("a chat draft that changes after approval is not sent", async () => {
@@ -1745,6 +1766,64 @@ test.each<[string, Record<string, unknown> | undefined, string]>([
   expect((await mail.run(sendChat)).error?.message).toContain(reason);
   expect(mail.changes).toEqual([]);
   expect(mail.state.sent).toEqual([]);
+});
+
+test.each(["close_agent", "send_input"])(
+  "withdrawing a chat card cancels its connector draft (%s)",
+  async (name) => {
+    await using mail = await mailbox();
+    const { coordinator, worker, nextTurn, call, target } = await waitingSender(
+      mail,
+      undefined,
+      sendChat,
+    );
+    try {
+      const result = await call(
+        name,
+        name === "close_agent"
+          ? { target, withdraw_card: true }
+          : { target, interrupt: true, message: "Change the date to Friday" },
+      );
+      expect(result.data?.card).toContain("Overseer automatically cancelled");
+      expect(await (name === "close_agent" ? worker : nextTurn)).toContain(
+        "without an owner decision",
+      );
+      expect(mail.changes.map(({ state }) => state)).toEqual(["waiting", "withdrawn"]);
+      expect(mail.state.cancelled).toBe(1);
+      expect(mail.state.sent).toEqual([]);
+    } finally {
+      await coordinator.close();
+    }
+  },
+);
+
+test("withdrawal cannot cancel through a permission that needs the owner", async () => {
+  await using mail = await mailbox({ tier: "ask" });
+  const { coordinator, worker, call, target } = await waitingSender(mail, undefined, sendChat);
+  try {
+    const result = await call("close_agent", { target, withdraw_card: true });
+    expect(result.data?.card).toContain("left the draft in the app");
+    expect(await worker).toContain("left the draft in the app");
+    expect(mail.changes.map(({ state }) => state)).toEqual(["waiting", "withdrawn"]);
+    expect(mail.state.cancelled).toBe(0);
+    expect(mail.state.sent).toEqual([]);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("the worker and operator learn when the app refuses cancellation", async () => {
+  await using mail = await mailbox();
+  mail.state.refuseCancel = true;
+  const { coordinator, worker, call, target } = await waitingSender(mail, undefined, sendChat);
+  try {
+    const result = await call("close_agent", { target, withdraw_card: true });
+    expect(result.data?.card).toContain("could not cancel the draft");
+    expect(await worker).toContain("could not cancel the draft");
+    expect(mail.state.sent).toEqual([]);
+  } finally {
+    await coordinator.close();
+  }
 });
 
 test("cancelling a chat draft is not a send", async () => {

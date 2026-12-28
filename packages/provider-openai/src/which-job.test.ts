@@ -1311,6 +1311,28 @@ describe("while only the work of the call can be meant", () => {
   const QUIET: Verdicts = { intent: ["cancel"], stops: ["nothing"], about_talk: ["quiet"] };
   const DOUBTFUL: Verdicts = { ...QUIET, about_talk: ["neither"] };
 
+  test.each(["item", undefined])(
+    "a request to end a watch reaches the worker editing it once (%p)",
+    async (handoff) => {
+      const edit = "Raise the car limit to €210";
+      const instruction = "My sister can lend me hers. Drop the search.";
+      const c = await call(
+        [{ ...FERNS, what: edit, job: { id: "edit", request: edit, isCalls: true } }],
+        {
+          kept: () => ["Ongoing objective: car under €200, every morning."],
+        },
+      );
+      await c.hears(
+        instruction,
+        { intent: ["cancel"], stops: ["job_1"], changes_kept: ["work"] },
+        handoff,
+      );
+      expect(c.calls).toMatchObject([{ name: "steer_operator", instruction }]);
+      expect(c.calls).toHaveLength(1);
+      expect(c.given().join()).not.toContain(stopUnclear);
+    },
+  );
+
   test("what is no stop is asked nothing more about, and no job is listed", async () => {
     const c = await call(own);
     await c.hears("And the cactus.", { intent: ["steer"], stops: ["job_1"] }, "item");

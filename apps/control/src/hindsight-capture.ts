@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import type { SourceLabel } from "@overseer/protocol";
 import { z } from "zod";
 import { CollectiveMemory } from "./hindsight-collective.ts";
+import type { ImportOperation } from "./hindsight-imports.ts";
+import { OlderCalls } from "./hindsight-older-calls.ts";
+import type { Ledger } from "./ledger.ts";
 import { HindsightSpeech, type OpenCall } from "./hindsight-live.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
 import { type HindsightMemory, memoryRecallInput, memoryRetainInput } from "./hindsight-memory.ts";
@@ -85,9 +88,26 @@ export class HindsightIntegration {
   /** Memories saved since the daemon started, so that no earlier lookup hides a new one. */
   savedMemories = 0;
 
-  /** Changes when the service refuses this daemon, so nothing recalled before is used again. */
+  /** Changes when memory is withdrawn or the service refuses this daemon, so nothing recalled before is used again. */
   get recallGrant() {
-    return this.memory instanceof CollectiveMemory ? this.memory.rejections : 0;
+    return this.memory instanceof CollectiveMemory
+      ? this.memory.rejections + this.memory.withdrawals
+      : 0;
+  }
+
+  olderCalls?: OlderCalls;
+
+  enableOlderCalls(ledger: Ledger, busy: () => boolean) {
+    if (!(this.memory instanceof CollectiveMemory) || !ledger.conversation.id) return;
+    this.olderCalls = new OlderCalls(
+      ledger,
+      this.#speech,
+      this.memory.destination,
+      this.memory.documentId,
+      (request, turn, reserve, operation) =>
+        this.retain(request, turn.text, () => this.captureEnabled, { ...turn, reserve, operation }),
+      busy,
+    );
   }
 
   #onSpeech?: (scope: HindsightScope) => void;
@@ -376,7 +396,9 @@ export class HindsightIntegration {
   }
 
   close() {
+    this.olderCalls?.stop();
     return (this.#closing ??= Promise.all([
+      this.olderCalls?.finished,
       this.memory.close(),
       Promise.allSettled(this.#pendingRetains),
     ]).then(() => undefined));
@@ -404,6 +426,7 @@ export class HindsightIntegration {
     canDispatch: () => boolean,
     capture?: Pick<MemorableTurn, "role" | "sources"> & {
       occurredAt?: string;
+      operation?: ImportOperation;
       reserve: () => boolean;
     },
   ): Promise<RetainResult | undefined> {
@@ -417,6 +440,7 @@ export class HindsightIntegration {
           sources: capture?.sources,
           session: createHash("sha256").update(JSON.stringify(request.scope)).digest("hex"),
           occurredAt: capture?.occurredAt,
+          operation: capture?.operation,
           canDispatch() {
             if (!canDispatch()) return false;
             if (capture) reserved = capture.reserve();

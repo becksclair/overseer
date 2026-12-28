@@ -146,10 +146,10 @@ test.each(["added", "pendingAdditions"])(
   "an addition beside a partial reply cannot settle it in either reading (%s)",
   async (field) => {
     const c = await asked();
-    const addition = "Wait, the kettle.";
+    const addition = "Wait,  the kettle.";
     c.owner(4_500, 6_500, addition);
     await handedOver();
-    await c.answer({ status: "partial", summary: RESULT, [field]: [addition] });
+    await c.answer({ status: "partial", summary: RESULT, [field]: ["Wait, the kettle."] });
     expect(c.spoken()).toEqual([]);
     c.owner(30_000, 31_000, "So?");
     await turnEnds();

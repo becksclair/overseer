@@ -150,10 +150,13 @@ public class SecureCredentialPlugin extends Plugin {
     private CallCalendarWatch callCalendar;
     private final ConnectivityManager.NetworkCallback networkChanges = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(@NonNull Network network) {
+            boolean changed;
             synchronized (SecureCredentialPlugin.this) {
+                changed = !network.equals(defaultNetwork);
                 defaultNetwork = network;
                 scheduleResume(true);
             }
+            if (!BuildConfig.DEBUG && changed) ReleaseUpdateWorker.wake(getContext());
         }
         @Override public void onLost(@NonNull Network network) {
             synchronized (SecureCredentialPlugin.this) {
@@ -936,6 +939,8 @@ public class SecureCredentialPlugin extends Plugin {
 
     private static void resolveEnrollment(Context context, PairingQueue.Reply reply, DeviceConfig config) {
         HandoffWorker.sync(context);
+        CalendarChanges.sync(context);
+        PhoneReading.syncLocation(context);
         JSObject result = new JSObject();
         result.put("enrolled", true);
         result.put("deviceId", config.deviceId());
@@ -948,6 +953,13 @@ public class SecureCredentialPlugin extends Plugin {
     public void firstScreenReady(PluginCall call) {
         MainActivity activity = (MainActivity) getActivity();
         activity.runOnUiThread(activity::firstScreenReady);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void installUpdate(PluginCall call) {
+        if (!BuildConfig.DEBUG && getActivity() instanceof MainActivity activity)
+            activity.runOnUiThread(() -> ReleaseUpdates.installNow(activity));
         call.resolve();
     }
 
@@ -1100,7 +1112,10 @@ public class SecureCredentialPlugin extends Plugin {
 
     @PermissionCallback private void calendarDecision(PluginCall call) {
         Boolean enabled = call.getBoolean("enabled");
-        if (enabled != null) CallCalendar.enable(getContext(), enabled);
+        if (enabled != null) {
+            CallCalendar.enable(getContext(), enabled);
+            CalendarChanges.sync(getContext());
+        }
         call.resolve(new JSObject().put("enabled", CallCalendar.enabled(getContext()))
             .put("permission", CallCalendar.permitted(getContext()) ? "allowed" : "off"));
     }

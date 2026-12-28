@@ -20,7 +20,7 @@ import type { ObjectiveStore } from "./objective-store.ts";
 import { lentSources } from "./source-labels.ts";
 
 /** The request that is answered, and what the thread drew on by now. The host says so. */
-export type ObjectiveRequest = { turn?: TurnRef; sources: Sources };
+export type ObjectiveRequest = { turn?: TurnRef; earlier?: TurnRef[]; sources: Sources };
 
 /** What the reader is given, with what it draws on. Both go into the thread together. */
 export type Drawn<T> = T & { sources: Sources };
@@ -129,7 +129,7 @@ export class ThreadObjectives {
   }
 
   /** Undefined once something that this request was given was taken back, or its thread is over. */
-  #author({ turn, sources }: ObjectiveRequest): ObjectiveAuthor | undefined {
+  #author({ turn, sources, earlier = [] }: ObjectiveRequest): ObjectiveAuthor | undefined {
     if (!this.#isCurrent) return undefined;
     const read = this.#database
       .query<{ id: string }, [string]>(`
@@ -143,7 +143,7 @@ export class ThreadObjectives {
       by: "kate",
       ...(turn && { turn }),
       sources: joinSources([sources, ...this.#given.values()]),
-      read: read.map(everythingBehind),
+      read: [...read.map(everythingBehind), ...earlier],
     };
   }
 }

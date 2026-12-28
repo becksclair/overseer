@@ -1,4 +1,5 @@
 import {
+  inboxForDisplay,
   PhoneDecisionReplyRequestSchema,
   PhoneDecisionReplyResponseSchema,
   PhoneInboxSnapshotSchema,
@@ -44,7 +45,7 @@ export function createDesktopPhoneInboxApi(bridge: DesktopPhoneInboxBridge): Des
       }
       const parsed = PhoneInboxSnapshotSchema.safeParse(response.body);
       if (!parsed.success) throw new Error("Invalid phone inbox snapshot from daemon.");
-      return parsed.data;
+      return inboxForDisplay(parsed.data);
     },
 
     async reply(request): Promise<PhoneDecisionReplyResponse> {

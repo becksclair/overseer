@@ -19,7 +19,7 @@
  * ledger refuse to save new reminders, as a full disk would. A preload
  * (`live-awareness-tap.ts`) only copies out what it sends to the live session.
  */
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import { cp, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { chromium, type Page } from "playwright-core";
@@ -61,6 +61,7 @@ import { projectOpenAiKey } from "./project-env.ts";
 import type { RehearsalLine } from "./voice-rehearsal.ts";
 import type { Turn } from "./voice-takes.ts";
 import type { SyntheticConnector } from "./synthetic-connector.ts";
+import { projectSessionChatMessages } from "../apps/control/src/ledger-projections.ts";
 import { syntheticWhatsApp, type SendFault, type SyntheticChat } from "./synthetic-whatsapp.ts";
 import {
   brainRecord,
@@ -282,9 +283,29 @@ export function heldSearch(
 }
 
 /**
- * Collective memory on loopback. It gives back all it holds, whatever is asked, and what was saved
- * word for word: it sums nothing up and ranks nothing.
+ * Collective also ranks semantic neighbours without a literal match, even for punctuation.
+ * The lab has no embeddings. Rank the words without provenance, keeping the remaining
+ * candidates in bank order. As in Collective, another eligible row means truncation.
  */
+function rankMemories(texts: string[], query: string) {
+  const terms = new Set(query.normalize("NFC").match(/[\p{L}\p{N}]+/gu));
+  const order = texts.map((_, index) => index);
+  if (!terms.size || !texts.length) return order;
+  using db = new Database(":memory:");
+  db.run("CREATE VIRTUAL TABLE memories USING fts5(words)");
+  const insert = db.query("INSERT INTO memories(words) VALUES (?)");
+  for (const text of texts) insert.run(text);
+  const match = [...terms].map((term) => `"${term}"`).join(" OR ");
+  const hits = db
+    .query<{ id: number }, [string]>(
+      "SELECT rowid - 1 AS id FROM memories WHERE memories MATCH ? ORDER BY rank, rowid",
+    )
+    .all(match);
+  const ranked = new Set(hits.map((hit) => hit.id));
+  return [...ranked, ...order.filter((index) => !ranked.has(index))];
+}
+
+/** Collective memory on loopback. What was saved stays word for word. */
 export async function collective(home: string, memories: readonly LabMemory[], keeps = false) {
   const [key, cert] = [join(home, "tls.key"), join(home, "tls.pem")];
   const made = Bun.spawnSync(
@@ -348,6 +369,7 @@ export async function collective(home: string, memories: readonly LabMemory[], k
       if (role !== "companion" || !pathname.endsWith("/recall"))
         return new Response(null, { status: 404 });
       const { query, limit } = (await request.json()) as { query: string; limit: number };
+      if (!query.trim()) return new Response(null, { status: 422 });
       queries.push({ at: Date.now(), query });
       const items = [
         ...kept.map(({ id, content, record }) => ({
@@ -359,8 +381,21 @@ export async function collective(home: string, memories: readonly LabMemory[], k
           owner: peer,
         })),
         ...memories.map(({ text, domain }) => ({ text, domain: `${domain}:${peer}`, owner: peer })),
-      ].slice(0, limit);
-      return Response.json({ bank_id: bank, viewer: peer, domains, items });
+      ];
+      const order = rankMemories(
+        [
+          ...kept.map(({ content }) => readClaimLine(content).text),
+          ...memories.map(({ text }) => text),
+        ],
+        query,
+      );
+      return Response.json({
+        bank_id: bank,
+        viewer: peer,
+        domains,
+        items: order.slice(0, limit).map((index) => items[index]),
+        truncated: items.length > limit,
+      });
     },
   });
   return {
@@ -689,6 +724,8 @@ export async function openLab(options: {
   personaId: string;
   zone: string;
   day: LabDay;
+  /** A lab with its own model selection need not read the installed daemon’s settings. */
+  standalone?: boolean;
   /** Both voices come from here instead of GPT-Live. Such a call has no recording. */
   rehearsal?: RehearsalLine;
   /** Claude refuses every key, so that the usual model answers what is typed. Nothing is sent. */
@@ -794,8 +831,8 @@ export async function openLab(options: {
     }
     const webFixture = day.publicWeb && join(home, "webFixture.json");
     if (webFixture) await writeFile(webFixture, JSON.stringify({ publicWeb: day.publicWeb }));
-    const credentials = await loadSelftestBrainEnv({ walled: true });
-    const apiKey = projectOpenAiKey();
+    const credentials = options.standalone ? {} : await loadSelftestBrainEnv({ walled: true });
+    const apiKey = projectOpenAiKey(options.standalone ? { daemon: "" } : {});
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
     const environment = daemonEnvironment(process.env, credentials, apiKey);
     console.log(`  Her model: ${environment.OVERSEER_BRAIN_MODEL ?? "the daemon's default"}`);
@@ -1287,13 +1324,11 @@ export async function openLab(options: {
         using ledger = labDatabase(database);
         const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
         return {
-          messages: all(
-            "SELECT event_id, created_at, json_extract(envelope_json, '$.payload.text') AS text, json_extract(envelope_json, '$.payload.summary') AS summary FROM session_events WHERE event_type IN ('AssistantTurnFinal', 'TaskCompleted') ORDER BY created_at",
-          ).map((row) => ({
-            id: String(row.event_id),
-            at: Date.parse(String(row.created_at)),
-            text: String(row.text ?? row.summary ?? ""),
-          })),
+          messages: all("SELECT session_id FROM sessions")
+            .flatMap((row) => projectSessionChatMessages(ledger, String(row.session_id)))
+            .filter((message) => message.role === "assistant")
+            .map(({ id, createdAt, text }) => ({ id, at: Date.parse(createdAt), text }))
+            .toSorted((a, b) => a.at - b.at),
           alerts: all("SELECT payload_json FROM phone_inbox_items").map(
             ({ payload_json }) => JSON.parse(String(payload_json)) as Record<string, unknown>,
           ),
@@ -1432,6 +1467,11 @@ export async function openLab(options: {
 
       /** The owner types to her, with no call up. */
       chat: openChat,
+      async turnOffOwnWriting() {
+        const path = "/v1/settings/own-writing";
+        const { revision: expectedRevision } = await request<{ revision: number }>(path, "GET");
+        await request(path, "PUT", { expectedRevision, enabled: false });
+      },
 
       /**
        * Sets her to work from the computer and does not wait, so that the work can still be running

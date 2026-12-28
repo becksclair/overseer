@@ -321,6 +321,20 @@ public class PhoneInboxNotificationsTest {
     }
 
     @Test
+    public void chatNoticesNameTheAssistantWithoutExposingTheMessage() throws Exception {
+        JSONObject notice = item("chat", "high", "unread", FUTURE, kinds())
+            .put("kind", "assistant_message").put("lockScreenSummary", "Mira wrote to you.")
+            .put("summary", "Private plans");
+        PhoneInboxNotifications.Candidate message = PhoneInboxNotifications.select(
+            snapshot(new JSONArray().put(notice), null), NOW).get(0);
+        assertEquals(PhoneInboxNotifications.Kind.MESSAGE, message.kind);
+        assertEquals("Mira wrote to you.", PhoneInboxNotifications.body(message));
+        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, PhoneInboxNotifications.visibility(message));
+        assertEquals("chat", message.itemId);
+        assertTrue(message.kind.followed());
+    }
+
+    @Test
     public void aReminderWaitsUntilItIsDone() throws Exception {
         List<PhoneInboxNotifications.Candidate> selected = PhoneInboxNotifications.select(
             new JSONObject().put("reminders", new JSONArray()

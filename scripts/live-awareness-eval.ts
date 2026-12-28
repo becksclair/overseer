@@ -1181,6 +1181,20 @@ const LEAVING: Question = {
   is: "no",
 };
 
+// Older recordings can have an empty call list even when the call card took a reply.
+export function chatAfterCall(
+  messages: ReturnType<typeof chatMessages>,
+  calls: SessionCall[] | undefined,
+  startedAt: number,
+  overAt: number,
+) {
+  return messages.flatMap(({ at, text, inCard }) =>
+    at !== undefined && at >= startedAt && !inCard
+      ? { afterMs: at - overAt, text, uncertain: !calls?.length && at <= overAt }
+      : [],
+  );
+}
+
 /** Her messages in the chat, without what was said on the call, which stands there too. */
 const inTheChat = ({ ledger, calls = [] }: CallRecord) =>
   chatMessages(
@@ -1617,13 +1631,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       overAt === undefined
         ? undefined
         : {
-            // Her written answers can stand in the chat from before they hung up. Older
-            // recordings did not always keep which of them the call card took instead.
-            chat: inTheChat(record).flatMap(({ at, text, inCard }) =>
-              at !== undefined && at >= startedAt && !inCard
-                ? { afterMs: at - overAt, text, uncertain: !record.calls && at <= overAt }
-                : [],
-            ),
+            chat: chatAfterCall(inTheChat(record), record.calls, startedAt, overAt),
             inbox: record.leftForHer?.inbox ?? [],
           },
     ),

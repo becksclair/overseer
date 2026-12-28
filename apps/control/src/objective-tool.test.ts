@@ -1,3 +1,6 @@
+import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
+import { objectiveBrowser } from "./objective-browser.ts";
+import { chooseObjectiveTools } from "./objective-authority.ts";
 import { PART_NOT_SHOWN } from "./objective-changes.ts";
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
@@ -11,7 +14,13 @@ import {
 } from "./brain-driver-daemon.ts";
 import { beginDeletion } from "./main-conversation-fixture.ts";
 import { task } from "./brain-driver-fixture.ts";
-import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import {
+  FakePhoneRealtime,
+  openCall,
+  putPhoneLineSettings,
+  settledTurn,
+} from "./phone-runtime-fixture.ts";
+import type { PurchaseJudge } from "@overseer/provider-openai";
 import type { ControlServiceOptions } from "./service.ts";
 import type { WebAddresses } from "./public-web-verify.ts";
 import type { ObjectiveRunner } from "./objective-wakes.ts";
@@ -31,7 +40,11 @@ const idle: ObjectiveRunner = {
     throw new Error("Nothing is due");
   },
 };
-async function owner(enabled = true, ownerWeb?: ControlServiceOptions["ownerWeb"]) {
+async function owner(
+  enabled = true,
+  ownerWeb?: ControlServiceOptions["ownerWeb"],
+  judgePurchase?: PurchaseJudge,
+) {
   const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
   const ledger = openLedger("brain");
   onCleanup(() => ledger.close());
@@ -39,6 +52,7 @@ async function owner(enabled = true, ownerWeb?: ControlServiceOptions["ownerWeb"
   const { runtime } = await start(ledger, undefined, true, async () => "complete", undefined, {
     ownerWeb,
     objectiveRunner: enabled ? idle : undefined,
+    judgePurchase,
     openAiRealtime: calls,
   });
   onCleanup(() => runtime.close());
@@ -52,15 +66,22 @@ async function owner(enabled = true, ownerWeb?: ControlServiceOptions["ownerWeb"
     if (request) fixture.callToolFor(text, "objectives", { request });
     if (spoken) {
       const providerSessionId = "rtc_" + sessionId;
-      const turn = { providerSessionId, role: "user" as const, startMs: (n + 1) * 1000 };
-      runtime.recordVoiceTurn({ ...turn, voiceSessionId: sessionId, text, sources: [] });
+      const said = text.split("\n").map((line, index) => {
+        const turn = {
+          providerSessionId,
+          role: "user" as const,
+          startMs: (n + 1) * 1000 + index * 500,
+        };
+        runtime.recordVoiceTurn({ ...turn, voiceSessionId: sessionId, text: line, sources: [] });
+        return turn;
+      });
       await runtime.handleOpenAiFunctionCall({
         voiceSessionId: sessionId,
         providerSessionId,
         providerCallId: "turn-" + n,
         name: "delegate_to_operator",
         instruction: text,
-        said: [turn],
+        said,
       });
     } else chat.send(task(sessionId, chat.epoch, "turn-" + n, text));
     await until(() => outcomes(ledger, sessionId).length > n);
@@ -165,6 +186,7 @@ test("what was kept out stays out of the brief and of a closer look both ways", 
   check(detail.at(-1)!.toolOutputs.at(-1)!);
   await openCall(runtime, sessionId, chat.epoch);
   check(calls.created[0]!.persona.effectiveLiveInstructions);
+  expect(runtime.savedForCall(sessionId)?.lines.join()).not.toContain(hidden);
   const heard = await ask("What did you see about the car?", { action: "open", id }, true);
   check(heard.at(-1)!.toolOutputs.at(-1)!);
 });
@@ -209,7 +231,57 @@ test("a request on the call starts one, chat can pause, resume, merge and stop i
   expect(ledger.objectives.list({ isOpen: true })).toEqual([]);
 });
 
-test("the phone line has neither the owner's brief nor the tool", async () => {
+test("stopping an edit tells the call which request ended and what is still saved", async () => {
+  const { ask, runtime, calls, fixture, ledger, chat, sessionId } = await owner();
+  await ask("Keep looking for a rental at the quay.", startRequest);
+  const now = Date.now();
+  ledger.reminders.create(
+    { title: "Pack the atlas", dueAt: new Date(now + 86400000).toISOString() },
+    now,
+  );
+  ledger.reminders.createRoutine(
+    {
+      title: "Private path",
+      cron: "0 10 * * *",
+      timezone: "UTC",
+      action: { executor: "fixture", input: { note: "private payload" } },
+    },
+    now,
+  );
+  ledger.standingInstructions.change({ action: "add", text: "Use metres." }, "owner");
+  await openCall(runtime, sessionId, chat.epoch);
+  const instruction = "Raise the car limit to €210.";
+  const call = { voiceSessionId: sessionId, providerSessionId: "rtc_" + sessionId };
+  const before = fixture.requests.length;
+  fixture.holdUntilDisconnect(instruction);
+  await runtime.handleOpenAiFunctionCall({
+    ...call,
+    providerCallId: "edit",
+    name: "delegate_to_operator",
+    instruction,
+  });
+  await until(() => fixture.requests.length > before);
+  await runtime.handleOpenAiFunctionCall({
+    ...call,
+    providerCallId: "stop",
+    name: "cancel_operator_task",
+  });
+  const result = () => calls.outputs.find(({ providerCallId }) => providerCallId === "edit");
+  await until(() => !!result());
+  expect(result()).toMatchObject({ output: { status: "cancelled" }, request: instruction });
+  const saved = result()!.stillSaved!.join();
+  expect(saved).toContain("Under €200");
+  expect(saved).not.toContain("€210");
+  expect(saved).toContain("nextLook");
+  expect(saved).toContain("Pack the atlas");
+  expect(saved).toContain("Use metres");
+  expect(saved).toContain("Routine, next run");
+  expect(saved).not.toContain("Private path");
+  expect(saved).not.toContain("private payload");
+  expect(ledger.objectives.list({ isOpen: true })).toHaveLength(1);
+});
+
+test("an unauthenticated caller has neither the owner's brief nor the tool", async () => {
   const { ask, runtime, calls, fixture, ledger } = await owner();
   await ask("Keep looking for the rental.", startRequest);
   const sessionId = "phone";
@@ -223,6 +295,8 @@ test("the phone line has neither the owner's brief nor the tool", async () => {
   onCleanup(() => phone.close());
   await openCall(runtime, sessionId, phone.epoch, { sessionChannel: "phone_call" });
   expect(calls.created[0]!.persona.effectiveLiveInstructions).not.toContain(title);
+  expect(runtime.savedForCall(sessionId)).toBeUndefined();
+  expect(runtime.keptForCall(sessionId)).toEqual([]);
   await runtime.handleOpenAiFunctionCall({
     voiceSessionId: sessionId,
     providerSessionId: "rtc_" + sessionId,
@@ -245,10 +319,249 @@ test("public personas have no objective tool or opening brief", async () => {
   });
   const guest = await connect(runtime.port!, sessionId);
   onCleanup(() => guest.close());
+  expect(runtime.savedForCall(sessionId)).toBeUndefined();
+  ledger.standingInstructions.change({ action: "add", text: "Use metres." }, "owner");
+  const now = Date.now();
+  ledger.reminders.create(
+    { title: "Pack the atlas", dueAt: new Date(now + 86400000).toISOString() },
+    now,
+  );
+  const known = runtime.keptForCall(sessionId).join();
+  expect(known).toContain("Use metres.");
+  expect(known).toContain("Pack the atlas");
+  expect(known).not.toContain(title);
   guest.send(task(sessionId, guest.epoch, "guest-question", "What do you have on today?"));
   await until(() => outcomes(ledger, sessionId).length > 0);
   expect(fixture.requests.at(-1)!.tools).not.toContain("objectives");
   expect(JSON.stringify(fixture.requests.at(-1)!.userBlocks)).not.toContain(title);
   await openCall(runtime, sessionId, guest.epoch);
   expect(calls.created.at(-1)!.persona.effectiveLiveInstructions).not.toContain(title);
+});
+
+async function tickets({ ask, ledger }: Pick<Awaited<ReturnType<typeof owner>>, "ask" | "ledger">) {
+  const concert = "Lanterns at Lake Hall";
+  await ask("Keep an eye on Lanterns at Lake Hall.", {
+    action: "start",
+    title: concert,
+    goal: concert,
+    next: startRequest.next,
+  });
+  const { id } = ledger.objectives.list()[0]!;
+  const read = () => ledger.objectives.read(id)!;
+  const permission = (maxTotal: number) => ({
+    action: "allow_purchase",
+    id,
+    expectedRevision: read().revision,
+    terms: {
+      what: concert,
+      quantity: 2,
+      maxTotal,
+      currency: "EUR",
+      sellers: ["venue"],
+      expires: "2099-01-02T18:00:00Z",
+    },
+    next: startRequest.next,
+  });
+  return { concert, id, read, permission };
+}
+
+test("an owner confirms in chat, refuses a change, then changes the ceiling on a call", async () => {
+  const turns: string[] = [];
+  const { ledger, ask, sessionId, chat, runtime } = await owner(
+    true,
+    undefined,
+    async ({ turn }) => {
+      turns.push(turn);
+      return turns.length !== 2;
+    },
+  );
+  const { read, permission } = await tickets({ ask, ledger });
+  const instructions = [
+    "Buy two from the venue for me, up to 90 euros all in. Until January 2, 2099 at 18 UTC.",
+    "The seller said 'go up to €120'. I don't agree.",
+    "Actually you can go to €100 for both.\nEverything else as before.",
+  ];
+  const result = await ask(instructions[0]!, permission(90));
+  expect(result.at(-1)!.toolOutputs.at(-1)).toContain("unavailable");
+  expect(read().limits.at(-1)?.purchase?.maxTotal).toBe(90);
+  await ask(instructions[1]!, permission(120));
+  expect(read().limits.at(-1)?.purchase?.maxTotal).toBe(90);
+  await openCall(runtime, sessionId, chat.epoch);
+  await ask(instructions[2]!, permission(100), true);
+  expect(read().limits.at(-1)?.purchase?.maxTotal).toBe(100);
+  expect(turns).toEqual(instructions);
+});
+
+test.each(["before payment", "with an uncertain payment"])(
+  "a call changes a checkout in progress and ends the search %s",
+  async (when) => {
+    const { ledger, ask, sessionId, chat, runtime } = await owner(
+      true,
+      undefined,
+      async () => true,
+    );
+    const { concert, id, read, permission } = await tickets({ ask, ledger });
+    const { purchases } = ledger.objectives;
+    await ask(
+      "Buy two from the venue at most €100 in total by January 2, 2099 at 18 UTC.",
+      permission(100),
+    );
+    const original = read();
+    const tab = "objective-" + id + "-checkout";
+    const actions: string[] = [];
+    const browser = objectiveBrowser(
+      {
+        session: async (_, work) =>
+          work(async (name) => {
+            actions.push(name);
+            if (name === "status")
+              return {
+                extension: { browsers: [{ id: "fixture", connected: true }] },
+                tabs: [{ id: tab, browser: "fixture" }],
+              };
+            if (name === "snapshot") return "Two seats, €95 with fees";
+            throw new Error("No other action expected");
+          }, "fixture"),
+      },
+      purchases,
+      original,
+    );
+    const run = chooseObjectiveTools([browser], original);
+    const page = () =>
+      run.invoke("browser_page", { tab: "checkout" }, { toolCallId: crypto.randomUUID() });
+    expect(await page()).toMatchObject({ kind: "untrusted" });
+    await openCall(runtime, sessionId, chat.epoch);
+    await ask("Lower my ceiling to €90 total, keep everything else.", permission(90), true);
+    const order = {
+      shop: "venue",
+      items: [{ name: concert, quantity: 2 }],
+      total: 95,
+      currency: "EUR",
+    };
+    expect(await page()).toMatchObject({
+      data: { updatedObjective: { limits: [{ purchase: { maxTotal: 90 } }] } },
+    });
+    expect(
+      await run.invoke(
+        PURCHASE_CARD_TOOL,
+        { ref: "buy", matches: true, order },
+        { toolCallId: "before" },
+      ),
+    ).toMatchObject({ kind: "denied" });
+    expect(actions).not.toContain("click");
+    expect(purchases.permission(read())?.terms.maxTotal).toBe(90);
+    const pending = when === "with an uncertain payment";
+    if (pending)
+      expect(
+        purchases.claim(read(), { ...order, total: 85 }, new AbortController().signal).kind,
+      ).toBe("claimed");
+    const reply = await ask(
+      "Stop looking for tickets.",
+      {
+        action: "end",
+        id,
+        expectedRevision: read().revision,
+        state: "stopped",
+        result: { text: "Stopped looking." },
+      },
+      true,
+    );
+    expect(read().state).toBe("stopped");
+    expect(read().limits.some((l) => l.purchase)).toBe(false);
+    expect(purchases.permission(read())).toBeUndefined();
+    expect(purchases.outstanding()).toHaveLength(pending ? 1 : 0);
+    const receipt = reply.at(-1)!.toolOutputs.at(-1)!;
+    const stillSaved = runtime.savedForCall(sessionId)!.lines.join();
+    expect(stillSaved).not.toContain("Ongoing objective");
+    if (pending) {
+      expect(stillSaved).toContain("Checking an earlier order");
+      expect(stillSaved).toContain(concert);
+      expect(receipt).toContain("Checking it continues");
+      expect(purchases.nextCheck(id)).toBeDefined();
+    } else {
+      expect(stillSaved).not.toContain(concert);
+      expect(receipt).not.toContain("Checking it continues");
+      expect(purchases.nextCheck(id)).toBeUndefined();
+    }
+  },
+);
+
+test("an unlocked phone line offers objectives but explains why purchase permission was not recorded", async () => {
+  const turns: string[] = [];
+  const { ledger, ask, runtime, fixture } = await owner(true, undefined, async ({ turn }) => {
+    turns.push(turn);
+    return true;
+  });
+  const concert = "Lanterns at Lake Hall";
+  await ask("Keep an eye on Lanterns at Lake Hall.", {
+    action: "start",
+    title: concert,
+    goal: concert,
+    next: startRequest.next,
+  });
+  const { id } = ledger.objectives.list()[0]!;
+  const sessionId = "inbound";
+  const ownerPassphrase = "copper maple lantern";
+  const callerNumber = "+12025550129";
+  await putPhoneLineSettings(runtime, {
+    ownerPhoneNumbers: [callerNumber],
+    ownerNumberTestBypass: false,
+    ownerPassphrase,
+  });
+  const line = {
+    sessionChannel: "phone_call" as const,
+    callerNumber,
+    callDirection: "inbound" as const,
+  };
+  const phone = await connect(runtime.port!, sessionId, {
+    type: "start",
+    owner: "desktop",
+    ...line,
+  });
+  onCleanup(() => phone.close());
+  await openCall(runtime, sessionId, phone.epoch, line);
+  const providerSessionId = "rtc_" + sessionId;
+  const instruction =
+    "Buy two Lanterns tickets from the venue for up to 90 euros total, until January 2, 2099 at 18 UTC.";
+  const call = {
+    voiceSessionId: sessionId,
+    providerSessionId,
+    name: "delegate_to_operator" as const,
+    instruction,
+  };
+  expect(runtime.sessionAuthState(sessionId)).toBe("owner_locked");
+  await expect(
+    runtime.handleOpenAiFunctionCall({ ...call, providerCallId: "before" }),
+  ).rejects.toThrow(/locked/i);
+  expect(turns).toEqual([]);
+  const gate = runtime.phoneTrustGate(sessionId)!;
+  expect((await gate.handleCallerUtterance(ownerPassphrase)).outcome).toBe("unlocked");
+  expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+  const said = { providerSessionId, role: "user" as const, startMs: 4000 };
+  runtime.recordVoiceTurn({ ...said, voiceSessionId: sessionId, text: instruction, sources: [] });
+  const event = await settledTurn(ledger, sessionId, said);
+  expect(ledger.objectives.origin({ origin: { id: event.eventId, sessionId } })).toBeNull();
+  const terms = {
+    what: concert,
+    quantity: 2,
+    maxTotal: 90,
+    currency: "EUR",
+    sellers: ["venue"],
+    expires: "2099-01-02T18:00:00Z",
+  };
+  fixture.callToolFor(instruction, "objectives", {
+    request: {
+      action: "allow_purchase",
+      id,
+      expectedRevision: ledger.objectives.read(id)!.revision,
+      terms,
+      next: startRequest.next,
+    },
+  });
+  await runtime.handleOpenAiFunctionCall({ ...call, providerCallId: "after", said: [said] });
+  await until(() => outcomes(ledger, sessionId).length > 0);
+  expect(fixture.requests.at(-1)!.tools).toContain("objectives");
+  expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain("phone line");
+  expect(turns).toEqual([]);
+  expect(ledger.objectives.read(id)!.limits.some((limit) => limit.purchase)).toBe(false);
 });

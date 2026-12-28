@@ -51,11 +51,26 @@ public class MainActivity extends BridgeActivity {
     final PhoneActions phoneActions = new PhoneActions(this);
     private final ActivityResultLauncher<String[]> locationGrant = registerForActivityResult(
         new ActivityResultContracts.RequestMultiplePermissions(), result -> phoneActions.permissionResult());
+    private final ActivityResultLauncher<String> backgroundLocationGrant = registerForActivityResult(
+        new ActivityResultContracts.RequestPermission(), result -> phoneActions.permissionResult());
     private final ActivityResultLauncher<String> activityRecognitionGrant = registerForActivityResult(
         new ActivityResultContracts.RequestPermission(), result -> phoneActions.motionPermissionResult());
 
     void requestPhoneLocation() {
         locationGrant.launch(new String[] {Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION});
+    }
+
+    void offerBackgroundLocation() {
+        CharSequence option = getPackageManager().getBackgroundPermissionOptionLabel();
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("Location when Overseer is closed")
+            .setMessage("To let your assistant check your location when you ask or a task needs it, choose "
+                + option + ". Otherwise it can use the last location your phone shared.")
+            .setPositiveButton("Open settings", (dialog, which) ->
+                backgroundLocationGrant.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION))
+            .setNegativeButton("No thanks", (dialog, which) -> phoneActions.permissionResult())
+            .setOnCancelListener(dialog -> phoneActions.permissionResult())
+            .show();
     }
 
     void requestActivityRecognition() {
@@ -146,11 +161,7 @@ public class MainActivity extends BridgeActivity {
             // manual dial/in-call confirmation UI (never silently discarding the phone number).
             PhoneLineCallController phoneLine = PhoneLineCallController.getInstance(getApplicationContext());
             boolean roleHeld = PhoneLineCallController.isDialerRoleHeld(getApplicationContext());
-            String state = phoneLine.currentCallState().state();
-            boolean callLive = phoneLine.isInCallServiceBound()
-                && (PhoneLineCallState.STATE_RINGING.equals(state)
-                    || PhoneLineCallState.STATE_DIALING.equals(state)
-                    || PhoneLineCallState.STATE_ACTIVE.equals(state));
+            boolean callLive = phoneLine.hasBoundCall();
             if (callLive || roleHeld) {
                 Intent dialUi = new Intent(this, PhoneLineInCallActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -222,6 +233,15 @@ public class MainActivity extends BridgeActivity {
         pendingPhoneInboxAction = null;
     }
 
+    void showUpdateStatus() {
+        if (!pageReady || bridge == null) return;
+        String status = getSharedPreferences("release-updates", 0).getString("status", "");
+        JSObject data = new JSObject();
+        data.put("status", status);
+        data.put("ready", ReleaseUpdates.READY.equals(status));
+        bridge.triggerWindowJSEvent("overseer-update", data.toString());
+    }
+
     void firstScreenReady() {
         if (pageReady || bridge == null) return;
         WebView view = bridge.getWebView();
@@ -256,6 +276,7 @@ public class MainActivity extends BridgeActivity {
     private void finishLaunch(boolean animate) {
         if (pageReady) return;
         pageReady = true;
+        if (!BuildConfig.DEBUG) showUpdateStatus();
         cancelSystemSplashExit();
         if (bridge != null) {
             WebView view = bridge.getWebView();
@@ -321,14 +342,15 @@ public class MainActivity extends BridgeActivity {
         deferredBackground = false;
         AssistantLaunchState.Outcome outcome = assistantLaunch.validateForResume(
             () -> assistantPreconditions(false), SystemClock.elapsedRealtime());
-        if (SecureCredentialPlugin.hasStoredEnrollment(this)) HandoffWorker.sync(this);
+        if (SecureCredentialPlugin.hasStoredEnrollment(this)) {
+            HandoffWorker.sync(this);
+            CalendarChanges.sync(this);
+            PhoneReading.syncLocation(this);
+        }
         SecureCredentialPlugin.foregroundChanged(true, outcome.autoStart(), outcome.autoStart() ? outcome.id() : 0L);
         phoneActions.resumeLocationIfReady();
         phoneActions.resumeMotionIfReady();
-        if (!BuildConfig.DEBUG) {
-            if (outcome.invoked()) ReleaseUpdates.resumeDeferred(this);
-            else ReleaseUpdates.resume(this);
-        }
+        if (!BuildConfig.DEBUG) ReleaseUpdates.resume(this, outcome.invoked());
     }
 
     @Override

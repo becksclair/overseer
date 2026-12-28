@@ -1,10 +1,10 @@
 /**
  * Counts, with the real classifier and no call, where corrections go while she may use the Mac: those
  * of something that is kept have to reach the work that can save them, and those of what she does on
- * the screen the Mac. A run costs about two cents. The classifier gives the same answers each time,
+ * the screen the Mac. A run costs about five cents. The classifier gives the same answers each time,
  * so one run is enough.
  *
- * Usage: OVERSEER_VOICE_PURPOSE="…" bun scripts/screen-corrections-eval.ts [--group tuning|held|later]
+ * Usage: OVERSEER_VOICE_PURPOSE="…" bun scripts/screen-corrections-eval.ts [--group tuning|held|later|search]
  *   --others   ordinary requests, looks and talk instead, none of which corrects what is kept
  *   --call     in another kind of call, such as "Mac", where she may only look at the screen
  *   --verbose, --answers, --limit and --classifier as in `scripts/which-job-eval.ts`
@@ -74,7 +74,9 @@ const counted: Record<string, Record<string, number>> = {};
 for (const { turn, intent, answer } of results) {
   const { group, goes, said, onMac, activeTask } = turn;
   const isCorrection =
-    answer?.changesKept?.choice === "yes" || answer?.putsRight?.choice === "arrangement";
+    answer?.changesKept?.choice === "yes" ||
+    answer?.changesKept?.choice === "work" ||
+    answer?.putsRight?.choice === "arrangement";
   const got = goes || !isCorrection ? goesTo(intent) : "taken for a correction";
   const of = (counted[`${group}, for ${goes ?? "anybody"}`] ??= { all: 0 });
   of["all"]! += 1;

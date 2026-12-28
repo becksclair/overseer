@@ -198,6 +198,7 @@ export type ObjectiveDecision = {
   progress?: Pick<ObjectiveUpdate, "steps" | "evidence" | "latest" | "next">;
   end?: Omit<ObjectiveEnd, "expectedRevision">;
   message?: string;
+  paymentQuestion?: boolean;
   reportsFailure?: boolean;
   failureSummary?: string;
   unfinished?: Objective["unfinished"];
@@ -358,7 +359,10 @@ export class ObjectiveStore {
   /** Only the conversation can supply the owner turn, never an app edit or a wake. */
   allowPurchase(
     id: string,
-    input: Pick<ObjectiveUpdate, "expectedRevision" | "next"> & { terms: PurchaseTerms },
+    input: Pick<ObjectiveUpdate, "expectedRevision" | "next"> & {
+      terms: PurchaseTerms;
+      afterOrders?: string[];
+    },
     author: ObjectiveAuthor,
   ): ObjectiveResult {
     return this.#change(author, id, (now) => {
@@ -378,7 +382,10 @@ export class ObjectiveStore {
       const changed = this.#apply(current, next ? { next } : {}, author, now);
       return {
         objective: this.#save(
-          withoutTellingIds(this.purchases.allow(changed, input.terms, author, now), current),
+          withoutTellingIds(
+            this.purchases.allow(changed, input.terms, author, now, input.afterOrders),
+            current,
+          ),
         ),
       };
     });
@@ -480,6 +487,29 @@ export class ObjectiveStore {
     });
   }
 
+  /** A receipt answers only the question about that payment. Keep the owner's interval intact. */
+  paymentAnswered(id: string, revision: number, attempt: string) {
+    return this.#change(DAEMON, id, (now) => {
+      const current = this.#current(DAEMON, id, revision);
+      const { waitingFor, ...rest } = current;
+      if (isHeld(current) || waitingFor?.paymentAttempt !== attempt) return { objective: current };
+      return {
+        objective: this.#save(
+          this.#wakes(
+            {
+              ...rest,
+              state: "active",
+              nextWakeAt: current.nextWakeAt ?? now,
+              updatedAt: now,
+              updatedBy: "overseer",
+            },
+            now,
+          ),
+        ),
+      };
+    });
+  }
+
   /**
    * Records what became of a look, once for each run, and when the next one is. Whatever was decided
    * meanwhile about how it goes on stands, and one that ended keeps what it ended with. A failed look
@@ -510,9 +540,14 @@ export class ObjectiveStore {
         outcome === "failed" ? failedChecks + 1 : check.unfinished ? failedChecks : 0;
       const checked: Objective = {
         ...rest,
-        ...(check.questionEventId &&
+        ...((check.questionEventId || check.paymentAttempt || check.revisitAt) &&
           rest.waitingFor?.kind === "owner" && {
-            waitingFor: { ...rest.waitingFor, eventId: check.questionEventId },
+            waitingFor: {
+              ...rest.waitingFor,
+              ...(check.questionEventId && { eventId: check.questionEventId }),
+              ...(check.paymentAttempt && { paymentAttempt: check.paymentAttempt }),
+              ...(check.revisitAt && { revisitAt: check.revisitAt }),
+            },
           }),
         lastCheck: { ...saw, ...(!text && isRemoved && { isRemoved: true }), runId, outcome },
         ...(check.unfinished && { unfinished: check.unfinished }),
@@ -529,7 +564,8 @@ export class ObjectiveStore {
         return this.#save(this.#wakes({ ...checked, nextWakeAt }, now));
       }
       if (isLastCheck(current, check)) return this.#save(afterLastCheck(checked, now));
-      if (!isDue(checked, check.dueAt)) return this.#save(checked);
+      if (!isDue(checked, check.dueAt))
+        return this.#save(check.revisitAt ? this.#wakes(checked, now) : checked);
       // The clock can have been set back since the claim. That does not bring back what was due.
       const from = now > check.claimedAt ? now : check.claimedAt;
       return this.#save(this.#wakes(afterCheck(checked, check, from), from));
@@ -651,6 +687,8 @@ export class ObjectiveStore {
     const alarm = alarms.get(this.#database);
     const isSpent = (at: string | undefined) => !!at && !!alarm?.isSpent(objective.id, at);
     let { nextWakeAt } = objective;
+    const revisit = objective.waitingFor?.revisitAt;
+    if (revisit && revisit > now && (!nextWakeAt || revisit < nextWakeAt)) nextWakeAt = revisit;
     while (nextWakeAt && isSpent(nextWakeAt)) nextWakeAt = afterSpent(objective.every, nextWakeAt);
     const moved = { ...objective, ...(nextWakeAt && { nextWakeAt }) };
     const due = dueBy(moved, now);
@@ -728,6 +766,8 @@ export type CheckRecord = {
   evidence?: string[];
   author: ObjectiveAuthor;
   questionEventId?: string;
+  paymentAttempt?: string;
+  revisitAt?: string;
   reported?: boolean;
   unfinished?: Objective["unfinished"];
   /** It was cut off rather than tried, so the first time it is made up for at once. */

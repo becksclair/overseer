@@ -649,7 +649,9 @@ function openCards(live: LiveSubagent | undefined) {
   if (!cards.length) return undefined;
   const asks = (isNamed: boolean) => cards.map((card) => callAsks(card, isNamed)).join(" and ");
   // The worker chose the names. They go only where the result also says what it had read.
-  return { named: asks(true), unnamed: asks(false) };
+  const drafts = () =>
+    cards.map((card) => (card.draftStatus ? ` ${card.draftStatus()}` : "")).join("");
+  return { named: asks(true), unnamed: asks(false), drafts };
 }
 
 /** The job as the worker gets it, and what it may do without asking. */
@@ -2073,7 +2075,7 @@ export class BrainSubagentCoordinator {
               agentId: record.agentId,
               status: "closed",
               ...(open && {
-                card: `The card for ${open.named} was withdrawn before the owner answered. Nothing was sent or done for it.`,
+                card: `The card for ${open.named} was withdrawn before the owner answered. Nothing was sent or done for it.${open.drafts()}`,
               }),
             },
           };
@@ -2683,7 +2685,7 @@ export class BrainSubagentCoordinator {
     // It goes on after this call, and may put up a card like the one taken away.
     const withdrawn = () =>
       open && {
-        card: `This call took away the card for ${open.named} that was open when it was made, before the owner answered it. Nothing was sent or done on that earlier card. This says nothing about what the subagent has done since, a new card included.`,
+        card: `This call took away the card for ${open.named} that was open when it was made, before the owner answered it. Nothing was sent or done on that earlier card.${open.drafts()} This says nothing about what the subagent has done since, a new card included.`,
       };
     try {
       if (
@@ -2735,9 +2737,13 @@ export class BrainSubagentCoordinator {
       const kept = approvalId && handClick(live, approvalId);
       if (kept) return { kind: "denied" as const, reason: `Not delivered. ${kept}${gone()}` };
       const project = this.results.project(live.agentId);
+      const draftStatus = open?.drafts();
       runPromise = this.#startTurn(
         live,
-        withClick(input),
+        withClick(input) +
+          (draftStatus
+            ? `\n\nEarlier card withdrawn before the owner answered.${draftStatus}`
+            : ""),
         {
           ...(project &&
             input.source_revision && { source: { project, revision: input.source_revision } }),
@@ -3354,11 +3360,11 @@ export class BrainSubagentCoordinator {
    * approved finishes sending first, because a worker stopped halfway could not say whether it
    * went out.
    */
-  async #abortTurn(live: LiveSubagent): Promise<void> {
+  async #abortTurn(live: LiveSubagent, resumable = false): Promise<void> {
     const run = live.activeRun;
     if (!run) return;
     this.#stoppedRuns.add(run);
-    await live.pluginRuntime?.stopAsking();
+    await live.pluginRuntime?.stopAsking(resumable);
     if (live.activeRun !== run) return;
     await live.operator
       .dispatch({
@@ -3404,7 +3410,7 @@ export class BrainSubagentCoordinator {
     const stopped = resumable && live.activeRun;
     live.closingPromise = (async () => {
       try {
-        await this.#abortTurn(live);
+        await this.#abortTurn(live, resumable);
         live.activeAbort?.abort();
         await live.activeRun?.catch(() => undefined);
         await live.pluginRuntime?.close().catch(() => undefined);

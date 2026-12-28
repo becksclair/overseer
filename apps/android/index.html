@@ -50,6 +50,7 @@
       </div>
 
       <section id="enrollment" class="panel enrollment" hidden>
+        <button type="button" class="release-update" hidden disabled></button>
         <h2>Connect this phone</h2>
         <p role="status">Get a one-time code from Overseer on your computer.</p>
         <button id="scan" class="button--primary" type="button">
@@ -71,6 +72,7 @@
         </button>
         <span id="call-attention" class="call-sr-only" role="status"></span>
         <div class="reminder-stack">
+          <button type="button" class="release-update" hidden disabled></button>
           <div id="reminders-root"></div>
           <div id="paused-reminders-root" hidden></div>
         </div>
@@ -234,6 +236,7 @@
           <div id="objectives-root" hidden></div>
           <div id="phone-inbox-root" hidden></div>
         </div>
+        <button type="button" class="release-update" hidden disabled></button>
         <div class="phone-choice" id="phone-choice" hidden></div>
         <button id="unlock-phone-call" type="button" hidden>Verify my call</button>
         <div id="chat-drawer-content" class="chat-drawer__content">
@@ -388,19 +391,23 @@
         <div data-settings-page="access">
           <div class="call-location-setting" id="call-location-setting">
             <label
-              ><input id="call-location-enabled" type="checkbox" /> Use my location during
-              calls</label
+              ><input id="call-location-enabled" type="checkbox" />
+              <span id="location-label">Share my location with my assistant</span></label
+            >
+            <small id="location-help"
+              >Your paired computer keeps the last shared position and its time. Allow location all
+              the time to refresh it on request when the app is closed.</small
             >
             <button type="button" id="location-permission">Android location permission</button>
           </div>
           <div class="call-location-setting" id="call-calendar-setting">
             <label
               ><input id="call-calendar-enabled" type="checkbox" aria-describedby="calendar-help" />
-              Share calendar in private OpenAI calls</label
+              <span id="calendar-label">Share my calendar with my assistant</span></label
             >
             <small id="calendar-help"
-              >During private calls, share event titles and times from visible calendars for the
-              past two days, today and the next three days, including changes, your answers to
+              >Keep a copy of titles and times from visible calendars on your paired computer for
+              the past two days, today and the next three days, including changes, your answers to
               invitations and whether an event is marked as free. Overseer only reads events.</small
             >
             <button type="button" id="calendar-selection" hidden>Choose calendars</button>

@@ -23,6 +23,8 @@ const OWNER_SOURCES = Object.keys(READERS) as OwnerSource[];
  */
 const OTHER_READERS: Readonly<Record<string, string>> = {
   [callCalendarTool.name]: "calendar shared with the call",
+  read_phone_calendar: "calendar shared by phone",
+  read_phone_location: "phone location",
   read_errand_lists: "errand lists",
   find_files: "files",
   find_vault_notes: "notes",
@@ -134,6 +136,8 @@ export const HEARD =
   "The owner said this on a call and speech recognition wrote it down, so a name in it is spelled by its sound. A spelling that they typed, or that a contact, a chat, a note or a place's own page has, is how it is written. Only the letters are in doubt: what the owner wants is as sure as they said it, also in what you save. There, a word beside a name that it was heard tells whoever reads it later to look it up. Without one, it passes for written. Other people know nothing of speech recognition, so in a message to them a doubt about a name reads as the owner's own doubt about what they want.";
 /** For what is added to a request that already said the rest. */
 export const HEARD_TOO = "This was said on the call too.";
+export const STOPPED_MAC =
+  "These same words already stopped further work on the Mac. The owner may have meant only that. Use the conversation and what is saved to judge whether they also wanted anything else changed.";
 /** For what the owner typed in the chat and the thread there passed on. */
 export const TYPED_TOO =
   "The owner typed this in the chat while you were at work, and it is passed on to you word for word. The thread of the chat answers there what in it is not about this work.";
@@ -196,7 +200,7 @@ export function toolFacts({
 function withinReach({ tools, workerReads, usablePlugins, listsInNotes }: TurnSources) {
   const own = [...new Set([...tools].flatMap((tool) => placeOf(tool) ?? []))].toSorted();
   const seen = new Set(own);
-  if (tools.has(callCalendarTool.name)) seen.add("calendar");
+  if (tools.has(callCalendarTool.name) || tools.has("read_phone_calendar")) seen.add("calendar");
   const files: string[] = [];
   const plugins: string[] = [];
   let hasUnknown = false;
@@ -268,7 +272,7 @@ export function sourceFacts(turn: TurnSources): string | undefined {
 
   if (!connected.calendar && unseen.includes("calendar"))
     facts.push(
-      'No Google Calendar is connected to Overseer. A phone or tablet shares its own calendar only during a private call, while "Share calendar in private OpenAI calls" is on in its app.',
+      "No Google Calendar is connected to Overseer. A paired Android phone can share its calendar through the app’s calendar setting. An iPad can share its calendar during a private call.",
     );
   // The voice knows only the days around the call, so where the rest can be read still counts.
   const elsewhere = lacking.filter((source) => connected[source]);

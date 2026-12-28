@@ -207,7 +207,6 @@ class ObsidianRead {
   ): OperatorToolBinding | undefined {
     if (!this.#directory) return;
     const candidates = this.candidates;
-    let discoveryStarted = false;
     return {
       tools: [
         {
@@ -224,7 +223,7 @@ class ObsidianRead {
                 description:
                   `Find configured Obsidian notes containing an exact ${bindOptions?.ignoreCase ? "" : "case-sensitive "}phrase. ` +
                   "Returns only relative paths. Covers the configured list, with incomplete results possible. " +
-                  "Each request gets one search, and what the other notes hold is unknown, not absent.",
+                  "What the other notes hold is unknown, not absent.",
                 inputSchema: findInput,
                 validateRawArguments: true as const,
               },
@@ -237,9 +236,6 @@ class ObsidianRead {
         if (name === obsidianFindNotesToolName && candidates) {
           const input = findInput.safeParse(args);
           if (!input.success) return invalid;
-          if (discoveryStarted)
-            return { kind: "denied", reason: "Obsidian discovery already attempted" };
-          discoveryStarted = true;
           return await this.#findNotes(candidates, input.data.query, current, bindOptions);
         }
         if (name !== obsidianReadNoteToolName) return invalid;

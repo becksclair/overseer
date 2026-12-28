@@ -104,9 +104,6 @@ export const unreadCalendar = (what: string) => ({
   reason: `The read of the selected Google calendar ${what}. What is on it is unknown, not empty.`,
 });
 const unavailable = unreadCalendar("failed");
-export const calendarReadOnce = denied(
-  "Each request gets one calendar read, and this request already had it",
-);
 
 function boundedTitle(value: string) {
   let bytes = 0;

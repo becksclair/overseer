@@ -2,6 +2,7 @@ import { expect, test, jest } from "bun:test";
 import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { z } from "zod";
+import { assistantMessageSequence } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { task } from "./brain-driver-fixture.ts";
 import {
@@ -44,7 +45,13 @@ const found = finish({
 
 async function shop(
   turns: Parameters<typeof reviewProvider>[0],
-  options: { until?: string; stall?: boolean; once?: boolean; places?: boolean } = {},
+  options: {
+    until?: string;
+    stall?: boolean;
+    once?: boolean;
+    places?: boolean;
+    failFirstPost?: boolean;
+  } = {},
 ) {
   const provider = reviewProvider(turns);
   onCleanup(provider.stop);
@@ -132,7 +139,10 @@ async function shop(
       };
     },
   });
+  const deliveryFailure = new Error("Cannot save the first post");
+  let rejectPost = options.failFirstPost;
   const runner = brainObjectiveRunner({
+    purchases: store.purchases,
     brain: options.stall
       ? {
           createEphemeral: () => {
@@ -149,6 +159,10 @@ async function shop(
     postsInChat: () => true,
     deliver: (delivery) => {
       expect(ledger.database.inTransaction).toBe(true);
+      if (rejectPost) {
+        rejectPost = false;
+        throw deliveryFailure;
+      }
       return () => deliveries.push(delivery);
     },
   });
@@ -171,10 +185,9 @@ async function shop(
     opened,
     read,
     errors,
-    async check(hour: number, content?: string) {
+    async check(hour: number, content?: string, dueAt = read().nextWakeAt!) {
       time = Date.parse(at(hour));
       html = content;
-      const dueAt = read().nextWakeAt!;
       const { settled } = await wakes.executor.start(
         {
           action: { objectiveId: id },
@@ -188,7 +201,7 @@ async function shop(
         { admitted: Promise.resolve(true) },
       );
       await settled;
-      expect(errors).toEqual([]);
+      expect(errors).toEqual(options.failFirstPost ? [deliveryFailure] : []);
       return read();
     },
   };
@@ -374,7 +387,10 @@ test("an over-budget quote reaches the conversation and main phone once and the 
     objectives: [{ id, title }],
   });
   expect(pushes).toEqual(["fixture-main"]);
-  expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toHaveLength(1);
+  const items = ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+  expect(items).toHaveLength(1);
+  expect(assistantMessageSequence(items[0]!)).toBe(posts[0]!.sequence);
+  expect(items[0]!.job).toEqual({ status: "needs_decision", eventSequence: posts[0]!.sequence });
   await runtime.close();
   ledger.close();
   stopped = true;
@@ -783,4 +799,95 @@ test("an owner edit that reschedules a look keeps the observations and the new t
   expect(result.evidence).toHaveLength(24);
   expect(result.failedChecks).toBeUndefined();
   expect(w.deliveries).toEqual([]);
+});
+
+test("an unsaved purchase question returns a failed submission and the same check can retry", async () => {
+  const login = "Please sign in again.";
+  const ask = finish({
+    observation: "Shop signed out",
+    next: { kind: "waiting", for: "owner", text: login },
+  });
+  const w = await shop([...ask.slice(0, 1), ...ask], { once: true, failFirstPost: true });
+  const current = w.read();
+  const allowed = w.store.allowPurchase(
+    w.id,
+    {
+      expectedRevision: current.revision,
+      terms: {
+        what: "Vale shoes",
+        quantity: 1,
+        sellers: ["Vale"],
+        currency: "EUR",
+        maxTotal: 70,
+        expires: at(6),
+      },
+    },
+    { by: "kate", sources: [], turn: current.origin! },
+  );
+  expect(allowed.ok).toBe(true);
+  const result = await w.check(0);
+  expect(JSON.stringify(w.provider.requests[1])).toContain("Message not sent");
+  expect(JSON.stringify(w.provider.requests[1])).toContain('submitted\\":false');
+  expect(w.deliveries.map((d) => d.message)).toEqual([login]);
+  expect(result.waitingFor).toMatchObject({ text: login, eventId: w.deliveries[0]!.eventId });
+});
+
+test("an order check can end a repeating goal citing the receipt it just found", async () => {
+  const question = "Please confirm in your bank app.";
+  const receipt = "Receipt 123 for €64";
+  const turns = [
+    ...finish({
+      observation: "Pending",
+      paymentQuestion: true,
+      next: { kind: "waiting", for: "owner", text: question },
+    }),
+    ...finish({
+      observation: "Confirmed",
+      findings: [{ id: "receipt", text: receipt }],
+      end: { state: "done", result: { text: "Paid", evidence: ["receipt"] } },
+      message: "Bought them.",
+    }),
+  ];
+  let step = 0;
+  let confirm: () => void;
+  const w = await shop(() => {
+    if (step === 2) confirm();
+    return turns[step++];
+  });
+  const current = w.read();
+  const allowed = w.store.allowPurchase(
+    w.id,
+    {
+      expectedRevision: current.revision,
+      terms: {
+        what: "Vale shoes",
+        quantity: 1,
+        sellers: ["Vale"],
+        currency: "EUR",
+        maxTotal: 70,
+        expires: at(6),
+      },
+    },
+    { by: "kate", sources: [], turn: current.origin! },
+  );
+  if (!allowed.ok) throw new Error(allowed.reason);
+  const purchases = w.store.purchases;
+  const order = purchases.claim(
+    allowed.objective,
+    { shop: "Vale", items: [{ name: "Shoes", quantity: 1 }], total: 64, currency: "EUR" },
+    new AbortController().signal,
+  );
+  if (order.kind !== "claimed") throw new Error(order.reason);
+  const first = await w.check(0);
+  expect(first.waitingFor?.paymentAttempt).toBe(order.attempt);
+  confirm = () => {
+    expect(purchases.settle(w.id, order.attempt, "bought")).toBe(true);
+  };
+  const due = purchases.nextCheck(w.id)!;
+  const done = await w.check(0.1, undefined, new Date(due).toISOString());
+  expect(done.state).toBe("done");
+  expect(done.waitingFor).toBeUndefined();
+  expect(done.evidence.at(-1)?.text).toBe(receipt);
+  expect(done.result?.evidence).toEqual([done.evidence.at(-1)!.id]);
+  expect(w.deliveries.map((item) => item.message)).toEqual([question, "Bought them."]);
 });

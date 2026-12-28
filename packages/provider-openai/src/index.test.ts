@@ -60,6 +60,8 @@ const firstBusyCue =
 function harness(
   options: {
     language?: "en" | "es-ES";
+    judgeHeard?: LiveGatewayOptions["judgeHeard"];
+    openWork?: LiveGatewayOptions["openWork"];
     onPhoneSceneCommand?: LiveGatewayOptions["onPhoneSceneCommand"];
     onSceneSpeechStarted?: LiveGatewayOptions["onSceneSpeechStarted"];
     recordCalls?: boolean;
@@ -168,6 +170,8 @@ function harness(
     onTurn: (turn) => turns.push(turn),
     ...(options.inspection && { onVisualQuestion: () => undefined }),
     ...(options.desktopMode && { desktopMode: () => options.desktopMode }),
+    judgeHeard: options.judgeHeard,
+    openWork: options.openWork,
     onStandby: (change) => standby.push(change),
     onUsage: (sample) => usage.push(sample),
     onProviderClosed: providerClosed,
@@ -1195,6 +1199,123 @@ describe("OpenAiLiveGateway", () => {
       output,
     });
     expect(live.appends("commentary")).toMatchObject([{ delegation_id: "item_1" }]);
+  });
+
+  test("the cancelled request and current saved state go to the voice separately from the result", async () => {
+    const live = dialogueHarness({
+      intent: "delegate",
+      openWork: () => [{ what: "Water the hedge", sources: [], state: "running" }],
+      judgeHeard: async () => ({ verdicts: [], mayBegin: false }),
+    });
+    await live.start();
+    live.say("Tell me about the options.");
+    live.delegate("item_1");
+    await until(() => live.calls.length === 1);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      request: "Raise it to €210.",
+      stillSaved: ["Use metres. ".repeat(80), "Automatic under €200, next check at 09:00."],
+      sources: [],
+      output: { status: "cancelled" },
+    });
+    const data = live
+      .appends("thinking")
+      .map((frame) => frame.content)
+      .join("");
+    expect(data).toContain("Raise it to €210.");
+    expect(data).toContain("Water the hedge");
+    expect(data).toContain("Automatic under €200, next check at 09:00.");
+    expect(live.appends("commentary").at(-1)?.content).toContain("Only the current request");
+  });
+
+  test("unrelated replies and a different list never become the order of the bike options", async () => {
+    let told = false;
+    const live = dialogueHarness({
+      inspection: true,
+      intent: "delegate",
+      judgeHeard: async ({ dialogue, results }) => {
+        const index = dialogue.findIndex(({ role }) => role === "assistant");
+        return index < 0
+          ? { verdicts: [], mayBegin: false }
+          : {
+              verdicts: results.map(() => "told" as const),
+              settledIn: results.map(() => index),
+              mayBegin: false,
+            };
+      },
+    });
+    await live.start();
+    live.say("Which bikes could I get?");
+    live.delegate("item_1");
+    await until(() => live.calls.length === 1);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      onTold: () => {
+        told = true;
+      },
+      request: "What are the rates?",
+      output: { status: "completed", summary: "Harbour €52, Westgate €38." },
+      sources: [],
+    });
+    live.push({
+      type: "session.commentary.appended",
+      client_event_id: live.appends("commentary").at(-1)!.event_id,
+      start_ms: 100,
+      end_ms: 200,
+    });
+    const spoken = "Westgate’s €38, or Harbour’s €52. Which works?";
+    live.speak("assistant", 400, 1900, spoken);
+    await until(() => live.turns.some((turn) => turn.role === "assistant"));
+    live.state.intent = "none";
+    live.speak("user", 2500, 2650, "I dropped my pen.");
+    await until(() => live.turns.some((turn) => turn.text === "I dropped my pen."));
+    live.speak("assistant", 3000, 3500, "Under the table?");
+    await until(() => live.turns.some((turn) => turn.text === "Under the table?"));
+    live.speak("user", 4000, 4500, "And the car options?");
+    await until(() => live.turns.some((turn) => turn.text === "And the car options?"));
+    live.speak("assistant", 5000, 5900, "Quay €215 or station €185.");
+    await until(() => live.turns.some((turn) => turn.text === "Quay €215 or station €185."));
+    expect(told).toBe(true);
+    live.speak("user", 6300, 6700, "Put the Harbour bike first this time?");
+    await until(() =>
+      live.turns.some(
+        (turn) => turn.text === "Put the Harbour bike first this time?" && !turn.visual,
+      ),
+    );
+    live.speak("assistant", 7000, 7400, "Harbour €52, then Westgate €38.");
+    await until(() => live.turns.some((turn) => turn.text === "Harbour €52, then Westgate €38."));
+    const gate = Promise.withResolvers<void>();
+    live.state.classifyGate = gate.promise;
+    live.state.intent = "visual";
+    live.speak("user", 8000, 8200, "What is in this private photo?");
+    live.speak("assistant", 8500, 8900, "A green label.");
+    await Bun.sleep(98);
+    const quoted = () =>
+      live
+        .appends("thinking")
+        .map((frame) => frame.content)
+        .join("");
+    expect(quoted()).not.toContain("private photo");
+    expect(quoted()).not.toContain("green label");
+    gate.resolve();
+    await Bun.sleep(98);
+    const speech = live.appends("thinking").flatMap(({ content }) => {
+      const quote = content.split("<<<speech\n")[1]?.split("\nspeech>>>")[0];
+      return quote ? [JSON.parse(quote)] : [];
+    });
+    expect(speech).toEqual([
+      { precedingOwner: "Which bikes could I get?", assistant: spoken },
+      { precedingOwner: "I dropped my pen.", assistant: "Under the table?" },
+      { precedingOwner: "And the car options?", assistant: "Quay €215 or station €185." },
+      {
+        precedingOwner: "Put the Harbour bike first this time?",
+        assistant: "Harbour €52, then Westgate €38.",
+      },
+    ]);
   });
 
   test("work that stopped by itself says why, and is not called cancelled", async () => {

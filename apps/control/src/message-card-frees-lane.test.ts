@@ -819,6 +819,108 @@ test("a request holds if the worker has another action to ask for besides the me
 /** The worker that a request names last. */
 const lastWorker = (request: string) => request.match(/.*agentId[\\": ]+(ag_\w+)/su)![1]!;
 
+const draftWorker = (c: Awaited<ReturnType<typeof at>>) => {
+  c.work.helpWith(async (tools, given) => {
+    if (!given.startsWith("Write ")) return "Stopped.";
+    const args = { text: given.slice(6).split("\n\n")[0], proof: "v1", decision: "send" };
+    const code = `return await tools.messenger.confirm_draft(${JSON.stringify(args)});`;
+    await tools.invoke("codemode", { code }, { toolCallId: "draft" });
+    return "Done.";
+  });
+};
+
+test.each(["late", "never"])(
+  "a restart reports both unsent drafts if cancellation answers %s",
+  async (response) => {
+    const c = await at();
+    draftWorker(c);
+    c.type("nora", "Tell Nora about eight", [write("See you at eight"), { says: "It waits." }]);
+    await c.desk.card();
+    await c.isOver("nora");
+    c.type("tulips", "Tell Nora about the tulips", [
+      write("The tulips bloom"),
+      { says: "It waits too." },
+    ]);
+    await c.isOver("tulips");
+    await until(() => c.queued() === 1);
+    const release = c.work.holdAnswers();
+    onTestFinished(release);
+    await c.work.restart(() => {
+      if (response === "late") release();
+    });
+    await until(() => c.inbox().filter((item) => item.includes(UNSENT)).length === 2);
+    expect(c.work.notes).toEqual([]);
+  },
+);
+
+test.each(["close_agent", "send_input"])(
+  "withdrawing a queued draft with %s leaves the first card alone",
+  async (name) => {
+    const c = await cardIsUp();
+    draftWorker(c);
+    c.type("tulips", "Tell Nora about the tulips", [
+      write("The tulips bloom"),
+      (request) => [
+        name,
+        {
+          target: lastWorker(request),
+          ...(name === "close_agent"
+            ? { withdraw_card: true }
+            : { interrupt: true, message: "Forget that." }),
+        },
+      ],
+      { says: "Withdrawn." },
+    ]);
+    await c.isOver("tulips");
+    expect(c.queued()).toBe(1);
+    expect((await c.desk.card()).approvalId).toBe(c.card.approvalId);
+    expect(c.work.notes.filter((note) => note.startsWith("cancel "))).toEqual([
+      "cancel The tulips bloom",
+    ]);
+    c.desk.approve(c.card);
+    await until(() => c.sent().length === 1);
+    expect(c.sent()).toEqual(["send_message See you at eight"]);
+  },
+);
+
+test("withdrawing a duplicate does not cancel the draft still awaiting approval", async () => {
+  const c = await at();
+  draftWorker(c);
+  c.type("first", "Tell Nora about eight", [write("See you at eight"), { says: "It waits." }]);
+  const first = await c.desk.card();
+  await c.isOver("first");
+  c.type("again", "Check the message", [
+    write("See you at eight"),
+    (request) => ["close_agent", { target: lastWorker(request), withdraw_card: true }],
+    { says: "Only the first is waiting." },
+  ]);
+  await c.isOver("again");
+  expect(c.queued()).toBe(1);
+  expect(c.work.notes).toEqual([]);
+  c.desk.approve(first);
+  await until(() => c.work.notes.length > 0);
+  expect(c.work.notes).toEqual(["send See you at eight"]);
+});
+
+test("withdrawing the first card keeps the queued copy of its draft sendable", async () => {
+  const c = await at();
+  draftWorker(c);
+  c.type("first", "Tell Nora about eight", [write("See you at eight"), { says: "It waits." }]);
+  const first = await c.desk.card();
+  await c.isOver("first");
+  const target = c.helpers()[0]!.id;
+  c.type("again", "Check the message", [
+    write("See you at eight"),
+    ["close_agent", { target, withdraw_card: true }],
+    { says: "Only the second is waiting." },
+  ]);
+  await c.isOver("again");
+  expect(c.queued()).toBe(1);
+  c.desk.approve(await c.desk.card(first));
+  await until(() => c.work.notes.some((note) => !note.startsWith("cancel ")));
+  expect(c.work.notes).toEqual(["send See you at eight"]);
+});
+
 test("a card that waits its turn is not taken away in passing", async () => {
   const c = await cardIsUp();
   c.type("tulips", "Tell Nora about the tulips", [

@@ -193,7 +193,20 @@ const wishes = (
   ...said: string[]
 ): WishTurn[] => said.map((text) => ({ group, wish, kept, before, said: text }));
 
+const newUsual = {
+  kept: [],
+  before: ["El pan blanco ya no me gusta.", "Ajá."],
+};
+
 export const WISH_TURNS: readonly WishTurn[] = [
+  ...wishes(
+    "tuning",
+    "lasting",
+    newUsual,
+    "Y eso, de la panadería ahora me apetece siempre el de centeno.",
+  ),
+  ...wishes("tuning", "once", newUsual, "Hoy me apetece el de centeno, solo por probar."),
+  ...wishes("tuning", "none", newUsual, "A mi hermana le apetece siempre el de centeno."),
   ...wishes(
     "tuning",
     "lasting",

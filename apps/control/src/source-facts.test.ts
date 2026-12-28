@@ -77,7 +77,7 @@ const reach = (own: string, files: string, ...plugins: string[]) =>
   ].join(", ") + ".";
 const beyond = (sources: string) => `Out of reach: ${sources}, ${NOT_EMPTY}`;
 const NO_CALENDAR =
-  'No Google Calendar is connected to Overseer. A phone or tablet shares its own calendar only during a private call, while "Share calendar in private OpenAI calls" is on in its app.';
+  "No Google Calendar is connected to Overseer. A paired Android phone can share its calendar through the app’s calendar setting. An iPad can share its calendar during a private call.";
 /** With all the sources there, for a request that has them and one that has only workers. */
 const ALL_OWN = "calendar, errand lists, mail, notes, past conversations, reminders";
 const ALL = reach(ALL_OWN, `${FILES}, notes`);

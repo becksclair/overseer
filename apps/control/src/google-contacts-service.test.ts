@@ -50,7 +50,6 @@ function contactsFixture() {
       },
     },
   );
-  // Each binding gets one lookup attempt; per-dispatch limits belong to the startup adapter.
   const binding: GoogleContactsReadBinding = {
     bind: (_expected, isAuthorized, prefix) =>
       prefix ? adapter.bind(prefix, isAuthorized) : undefined,
@@ -129,9 +128,9 @@ test("Control offers the selected Contacts read only to the current admin deskto
     source: "google-contacts",
     data: { matches: [{ displayName: "Ada Fixture" }], incomplete: false },
   });
-  expect(await read(binding)).toMatchObject({ kind: "denied" });
-  expect(contacts.tokenReads()).toBe(1);
-  expect(contacts.requests).toHaveLength(2);
+  expect(await read(binding)).toMatchObject({ kind: "untrusted", source: "google-contacts" });
+  expect(contacts.tokenReads()).toBe(2);
+  expect(contacts.requests).toHaveLength(4);
 
   // A resume that lands while the provider reply is in flight discards the late names.
   const reply = contacts.holdReply();
@@ -142,7 +141,7 @@ test("Control offers the selected Contacts read only to the current admin deskto
   });
   reply.release();
   expect(await late).toMatchObject({ kind: "denied" });
-  expect(contacts.tokenReads()).toBe(2);
+  expect(contacts.tokenReads()).toBe(3);
   finish("fixture-admin");
 
   // An owner that disconnects while the token is pending never has the token sent.
@@ -158,6 +157,6 @@ test("Control offers the selected Contacts read only to the current admin deskto
   token.release();
   expect(await pending).toMatchObject({ kind: "denied" });
   expect(contacts.requests).toHaveLength(sentBefore);
-  expect(contacts.tokenReads()).toBe(3);
+  expect(contacts.tokenReads()).toBe(4);
   expect(plugin.invocations()).toBe(0);
 });

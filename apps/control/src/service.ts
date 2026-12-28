@@ -123,6 +123,7 @@ import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
 import { bindOtherWorkTools, type OtherWork } from "./other-work.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
+import { phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { AndroidHandoffs, type HandoffPush, type PhoneLineWakePush } from "./android-handoffs.ts";
 import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { PhoneInboxDelivery, type PhoneInboxPush } from "./phone-inbox-delivery.ts";
@@ -210,6 +211,7 @@ import {
 } from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import {
+  type PurchaseJudge,
   type RuleChangeJudge,
   TOOL_INTENT_LIMITS,
   type ToolIntentJudge,
@@ -759,9 +761,10 @@ export type ControlServiceOptions = {
   /** Look up the installed client at request time. It can be installed after the Mac app starts. */
   resolveWindowCapture?: () => CaptureWindow | undefined;
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
-  hindsight?: Pick<HindsightIntegration, "bind" | "spoke">;
+  hindsight?: Pick<HindsightIntegration, "bind" | "spoke" | "olderCalls">;
   obsidianRead?: () => ObsidianReadBinding | undefined;
   dashboardRead?: () => ObsidianReadBinding | undefined;
+  phoneReadings?: PhoneReadings;
   ownerConnections?: (current: () => boolean) => OperatorToolBinding[];
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;
@@ -919,6 +922,7 @@ export type ControlServiceOptions = {
   judgeToolIntent?: ToolIntentJudge;
   /** Whether the owner's own words call for a change to a standing rule. */
   judgeRuleChange?: RuleChangeJudge;
+  judgePurchase?: PurchaseJudge;
   /** Holds a message that the owner is said to have asked for against their own words. */
   judgeAskedMessage?: ToolIntentJudge;
   ownerSpeechPending?: (sessionId: string) => boolean;
@@ -3259,6 +3263,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (!authenticated) return errorResponse("unauthorized", "Unauthorized", 401);
       // oxlint-disable-next-line no-unused-vars -- Scope exit records completion, so await async handlers below.
       using activity = trackDeviceHttp(authenticated, request.method, url.pathname);
+      if (url.pathname === "/v1/memory/older-calls") {
+        const peer = bunServer.requestIP(request)?.address;
+        if (
+          authenticated.kind !== "admin" ||
+          !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(peer ?? "")
+        )
+          return errorResponse("forbidden", "Local admin access required", 403);
+        const action = url.searchParams.get("action");
+        if (
+          request.method !== "POST" ||
+          (action !== "dry-run" &&
+            action !== "run" &&
+            action !== "report" &&
+            action !== "stop" &&
+            action !== "undo")
+        )
+          return errorResponse("invalid_request", "Unknown call import action", 400);
+        const exclude = url.searchParams.getAll("exclude");
+        if (exclude.some((id) => !/^[a-f0-9]{64}$/.test(id)))
+          return errorResponse("invalid_request", "Invalid call ID", 400);
+        const result = options.hindsight?.olderCalls?.command(action, exclude);
+        return result
+          ? json(result)
+          : errorResponse("unavailable", "Call import unavailable or busy", 503);
+      }
       const sessionPlanRoute = matchSessionPlanRoute(url.pathname);
       if (sessionPlanRoute) {
         return await handleSessionPlanRoute({
@@ -4623,6 +4652,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
             openCards(sessionId).some(({ card }) => "expiresAt" in card),
           );
         return json({ nowMs, devices: [...byId.values()], losesWork });
+      }
+      if (
+        request.method === "PUT" &&
+        url.pathname === "/v1/android/devices/self/reading" &&
+        options.phoneReadings
+      ) {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        let update;
+        try {
+          update = phoneUpdate.parse(await request.json());
+        } catch {
+          return errorResponse("invalid_request", "Invalid phone reading", 400);
+        }
+        if (
+          !handoffs.active(authenticated.deviceId) ||
+          !options.phoneReadings.accept(authenticated.deviceId, update)
+        )
+          return errorResponse("forbidden", "Active owner device required", 403);
+        return new Response(null, { status: 204 });
       }
       const handoffMatch =
         /^\/v1\/android\/devices\/self\/handoffs(?:\/([a-f0-9-]{36})(\/ack)?)?$/.exec(url.pathname);
@@ -7633,6 +7682,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ownsDesktopBrain(expected: DaemonToolScope, localOnly = false): boolean {
       return heldByAsker(expected) && hasDesktopBrainOwner(expected.sessionId, localOnly);
     },
+    checkingNow: () => objectiveWakes?.checkingNow() ?? [],
     checkingObjective: (id: string) => objectiveWakes?.isChecking(id) ?? false,
     bindOperatorTools(
       bound: DaemonToolScope,
@@ -8028,8 +8078,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * The owner's words that the request has by now. More can be added while a call waits. A turn
        * without a record stays among them, so that nobody takes the rest for all of them.
        */
-      const objectives =
-        ownerToolsAllowed && !effectivePhoneTrust ? bindOptions?.objectives : undefined;
       const requestWords = (): RuleWord[] => {
         const {
           isTyped,
@@ -8044,6 +8092,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...passedOn,
         ];
       };
+      const objectives =
+        unlocked || (ownerToolsAllowed && !effectivePhoneTrust)
+          ? bindOptions?.objectives
+          : undefined;
       const standing = {
         tools: ownerToolsAllowed
           ? standingTools
@@ -8340,6 +8392,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === callCalendarTool.name ||
+          phoneReadNames.has(name) ||
           name === googleDriveReadToolName ||
           name === googleContactsReadToolName ||
           name === skyCuaObserveToolName ||
@@ -8906,16 +8959,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return result;
           }
           if (objectives && name === objectiveTool.name) {
-            if (!jobContinues()) return denied;
+            if (unlocked ? !stillUnlocked() : !jobContinues()) return denied;
             turnTainted = true;
-            const result = objectives.invoke(
+            const result = await objectives.invoke(
               args,
               joinSources([drawnOn(), call.sources ?? []]),
               progress?.().isOwnerSilent === true,
+              options.judgePurchase,
+              call.signal,
+              ownerClock.timeZone,
             );
             // An earlier owner turn can have supplied the page. Only the tracked read can tell
             // us what is still visible to this request. A write cannot vouch for its own URL.
-            if (result.data && "origin" in result.data) webAddresses.read(result.data);
+            if ("data" in result && result.data && "origin" in result.data)
+              webAddresses.read(result.data);
             return result;
           }
           if (otherWork?.tools.some((tool) => tool.name === name))

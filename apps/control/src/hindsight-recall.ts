@@ -48,6 +48,7 @@ type Snapshot = {
 type Cursor = {
   query: string;
   snapshot: Snapshot;
+  withdrawals: number;
   index: number;
   offset: number;
   reading?: boolean;
@@ -129,6 +130,8 @@ export class RecallPages {
     current: () => boolean,
     signal?: AbortSignal,
   ): Promise<RecallPage | undefined> {
+    const withdrawals = () =>
+      this.memory instanceof CollectiveMemory ? this.memory.withdrawals : 0;
     let snapshot: Snapshot;
     let index = 0;
     let offset = 0;
@@ -144,7 +147,7 @@ export class RecallPages {
           (await this.memory.verifyContinuation(signal)) !== cursor.snapshot.privateOnly
         )
           return;
-        if (!current()) return;
+        if (!current() || cursor.withdrawals !== withdrawals()) return;
         this.#pending.delete(continuation);
       } finally {
         cursor.reading = false;
@@ -184,7 +187,7 @@ export class RecallPages {
     }
     const value: RecallPage = { source: "hindsight", trust: "untrusted", results };
     if (index < claims.length) {
-      this.#pending.set(next, { query, snapshot, index, offset });
+      this.#pending.set(next, { query, snapshot, index, offset, withdrawals: withdrawals() });
       const left = claims.slice(index);
       const isCorrectable = results.some((claim) => left.some((later) => saidLater(later, claim)));
       value.page = { ...page, ...(isCorrectable && { ownerSaidLater: true }) };

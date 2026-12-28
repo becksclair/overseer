@@ -47,7 +47,7 @@ function fixture(reply = () => Response.json(label), token?: Dependencies["acces
   return { live, tokens: () => tokens, requests, bind, binding, invoke };
 }
 
-test("one fixed label request and only the selected label's untrusted counts across rebinds", async () => {
+test("repeat reads return only the selected label's untrusted counts across rebinds", async () => {
   let tokenSignal: AbortSignal | undefined;
   const { bind, invoke, tokens, requests, binding } = fixture(undefined, async (signal) => {
     tokenSignal = signal;
@@ -56,10 +56,7 @@ test("one fixed label request and only the selected label's untrusted counts acr
   expect(binding.tools.map((tool) => tool.name)).toEqual([name]);
   expect(binding.tools[0]?.validateRawArguments).toBe(true);
   const duplicate = bind()!;
-  const first = invoke();
-  expect(await duplicate.invoke(name, {}, call)).toMatchObject({ kind: "denied" });
-  expect(await first).toEqual(projected);
-  expect(bind()).toBeUndefined();
+  expect(await invoke()).toEqual(projected);
   expect(tokens()).toBe(1);
   expect(requests[0]![1].signal).toBe(tokenSignal);
   expect(requests).toEqual([
@@ -76,6 +73,9 @@ test("one fixed label request and only the selected label's untrusted counts acr
       },
     ],
   ]);
+  expect(await duplicate.invoke(name, {}, call)).toEqual(projected);
+  expect(await bind()!.invoke(name, {}, call)).toEqual(projected);
+  expect(requests.map(([url]) => url)).toEqual(Array(3).fill(requests[0]![0]));
 });
 
 test("no token for mismatched scope, nonempty arguments, stale bindings or cancellation", async () => {
@@ -104,7 +104,6 @@ test("no token for mismatched scope, nonempty arguments, stale bindings or cance
   }
   expect(tokens()).toBe(0);
   expect(requests).toEqual([]);
-  // Refused calls do not use up the dispatch's one attempt.
   live.selection = { ...selection };
   expect(await invoke()).toEqual(projected);
   expect(requests).toHaveLength(1);
@@ -168,8 +167,8 @@ test("the reply must be the exact user label with both counts", async () => {
   ]) {
     const f = fixture(() => Response.json({ ...label, ...change }));
     expect(await f.invoke()).toEqual(unavailable);
-    expect(await f.invoke()).toMatchObject({ kind: "denied" });
-    expect(f.requests).toHaveLength(1);
+    expect(await f.invoke()).toEqual(unavailable);
+    expect(f.requests).toHaveLength(2);
   }
 });
 

@@ -10,7 +10,7 @@ import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 
-/** One bounded foreground sample. Consumers own their requests and can cancel them independently. */
+/** One bounded sample. Consumers own their requests and can cancel them independently. */
 final class PhoneLocationFix {
     private final Handler main;
     private final BiConsumer<Location, String> complete;

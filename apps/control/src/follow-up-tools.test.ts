@@ -808,7 +808,7 @@ describe("while the owner has said nothing since the reply", () => {
     const [, check, again] = await at.over();
     for (const request of [check!, again!]) {
       const told = request.text.slice(request.text.lastIndexOf('"role":"user"'));
-      expect(told).toContain("Nobody has said anything to you since");
+      expect(told).toContain("This check brings no new answer or approval");
       expect(told).toContain(NOTHING_TO_ADD);
       expect(told).not.toContain("left out part");
     }
@@ -822,7 +822,7 @@ describe("while the owner has said nothing since the reply", () => {
     const again = (await at.over()).at(-1)!.text;
     const told = again.slice(again.lastIndexOf('"role":"user"'));
     expect(told).toContain("Your last attempt at this ended before it finished");
-    expect(told).not.toContain("Nobody has said anything");
+    expect(told).not.toContain("This check brings no new answer or approval");
   });
 
   test("a verdict on a reply is noted without its words", async () => {

@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
 import { fastmailRead, fastmailReadToolName } from "./fastmail-read.ts";
+import { toolService } from "./control-service-fixture.ts";
+import { ownerReads } from "./owner-reads.ts";
+import { chooseObjectiveTools } from "./objective-authority.ts";
+import { objectiveLookups } from "./objective-lookups.ts";
 import { atDeadline } from "./test-support.ts";
 
 const core = "urn:ietf:params:jmap:core";
@@ -72,9 +76,6 @@ test("requests only subject and time metadata and correlates it within the selec
   expect(await binding.invoke(fastmailReadToolName, { subject: "Synthetic" }, call)).toEqual(
     expected,
   );
-  expect(
-    await binding.invoke(fastmailReadToolName, { subject: "Another search" }, call),
-  ).toMatchObject({ kind: "denied" });
   expect(result.tokenReads()).toBe(1);
   expect(
     result.requests.map(({ url, init }) => [url, init.method, init.redirect, init.proxy]),
@@ -109,6 +110,82 @@ test("requests only subject and time metadata and correlates it within the selec
       ],
     ],
   });
+});
+
+test.each(["typed", "call", "objective", "independent"])(
+  "a request can search two subjects in the same mailbox (%s)",
+  async (where) => {
+    const result = fixture([
+      () => Response.json(session),
+      () => Response.json(reply()),
+      () => Response.json(session),
+      () => Response.json(reply({}, { list: [{ ...row, subject: "Workshop opening" }] })),
+    ]);
+    const options = { fastmailRead: result.read };
+    await using control = toolService(options, "Find both messages");
+    const reads = (sessionId: string, signal: AbortSignal) =>
+      ownerReads(options, control.ledger, { sessionId, signal });
+    const offers = objectiveLookups({
+      web: () => ({ tools: [], invoke: async () => ({ kind: "denied" }) }),
+      reads,
+    });
+    const signal = new AbortController().signal;
+    if (where === "typed" || where === "call") await control.connect("private", "android");
+    const binding =
+      where === "typed"
+        ? control.offered("private")
+        : where === "call"
+          ? control.service.bindOperatorTools(
+              control.scope("private"),
+              "read-only",
+              Promise.resolve(true),
+              () => true,
+              undefined,
+              undefined,
+              false,
+              true,
+            )!
+          : where === "objective"
+            ? chooseObjectiveTools(offers({ id: "run" }, signal))
+            : reads("run", signal);
+    expect(await binding.invoke(fastmailReadToolName, { subject: "Synthetic" }, call)).toEqual(
+      expected,
+    );
+    expect(
+      await binding.invoke(fastmailReadToolName, { subject: "Workshop" }, { toolCallId: "second" }),
+    ).toMatchObject({
+      kind: "untrusted",
+      source: "fastmail",
+      data: { matches: [{ subject: "Workshop opening" }] },
+    });
+    expect(result.tokenReads()).toBe(2);
+    expect(
+      result.requests
+        .filter(({ init }) => init.method === "POST")
+        .map(({ init }) => JSON.parse(String(init.body)).methodCalls[0][1].filter),
+    ).toEqual([
+      { inMailbox: selection.mailboxId, subject: "Synthetic" },
+      { inMailbox: selection.mailboxId, subject: "Workshop" },
+    ]);
+  },
+);
+
+test("a failed search can be repeated while authorized, but a revoked request reads no more", async () => {
+  const result = fixture([
+    () => new Response(null, { status: 503 }),
+    () => Response.json(session),
+    () => Response.json(reply()),
+  ]);
+  let active = true;
+  const binding = result.read.bind(() => active);
+  const search = (toolCallId: string) =>
+    binding.invoke(fastmailReadToolName, { subject: "Synthetic" }, { toolCallId });
+  expect(await search("first")).toEqual(unavailable);
+  expect(await search("retry")).toEqual(expected);
+  active = false;
+  expect(await search("after")).toMatchObject({ kind: "denied" });
+  expect(result.tokenReads()).toBe(2);
+  expect(result.requests).toHaveLength(3);
 });
 
 test("reports incomplete coverage for full pages, truncated subjects and missing queried rows", async () => {
