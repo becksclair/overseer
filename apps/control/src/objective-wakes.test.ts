@@ -539,6 +539,34 @@ describe("a look that fails", () => {
     expect(pauses).toEqual([15, 30, 60, 120, 240, 480, 960, 1440, 1440]);
   });
 
+  test("a repeated failure to build the tools alerts once without exposing the error", async () => {
+    const alerts: (string | undefined)[] = [];
+    const { create, at, read, runs, errors } = world({
+      offers: () => {
+        throw new Error("Private connector details");
+      },
+      deliver:
+        ({ failureSummary }) =>
+        () =>
+          alerts.push(failureSummary),
+    });
+    const id = await create(hourly);
+    expect(read(id).failedChecks).toBe(1);
+    expect(alerts).toEqual([]);
+    await at(60);
+    // With no reliable observation the runtime supplies its standard outage and retry notice.
+    expect(alerts).toEqual([undefined]);
+    await at(120);
+    expect(read(id)).toMatchObject({
+      failedChecks: 3,
+      failureReported: true,
+      nextWakeAt: iso(180),
+    });
+    expect(alerts).toHaveLength(1);
+    expect(runs).toHaveLength(0);
+    expect(errors).toHaveLength(3);
+  });
+
   test("an error of the runner is one, and its words stay out of the objective", async () => {
     const { create, runs, read, errors, ledger } = world();
     const id = await create({});

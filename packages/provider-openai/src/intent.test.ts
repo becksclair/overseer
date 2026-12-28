@@ -1331,6 +1331,98 @@ const judgeChangesKept = (
   return { verdict, bodies };
 };
 
+test.each([
+  // Mac busy, saved, then routes for a stop and an action. Scores below, at and above the Mac's.
+  [false, false, ["cancel", "delegate", "delegate"], ["delegate", "delegate", "delegate"]],
+  [false, true, ["delegate", "delegate", "delegate"], ["delegate", "delegate", "delegate"]],
+  [true, false, ["cancel", "cancel", "cancel"], ["mac", "mac", "mac"]],
+  [true, true, ["both", "both", "delegate"], ["mac", "mac", "delegate"]],
+] as const)(
+  "a Mac intent beside a saved change, Mac busy %s, something saved %s",
+  async (busy, saved, stops, actions) => {
+    const kept = saved ? ["Every morning, check the car."] : [];
+    for (const [index, confidence] of [0.35, 0.6, 0.95].entries()) {
+      let alsoStops = false;
+      const input = {
+        kept,
+        desktopMode: "on" as const,
+        allowVisual: true,
+        desktopActive: busy,
+        desktopReference: busy,
+        onStopMacToo: () => {
+          alsoStops = true;
+        },
+      };
+      const intent = await judgeChangesKept("cancel", { choice: "work", confidence }, input)
+        .verdict;
+      const route = stops[index]!;
+      expect(intent).toBe(route === "both" ? "delegate" : route);
+      expect(alsoStops).toBe(route === "both");
+      expect(
+        await judgeChangesKept("cancel", { choice: "work", confidence: 0.1 }, input).verdict,
+      ).toBe("cancel");
+      // Without a saved-work verdict, the original Mac route stands. On an idle Mac the
+      // separate screen judge here has said the correction needs no screen.
+      const unchanged = { choice: "no", confidence };
+      expect(await judgeChangesKept("cancel", unchanged, input).verdict).toBe("cancel");
+      for (const mac of ["desktop", "desktop_followup"] as const) {
+        if (!busy && mac === "desktop_followup") continue;
+        alsoStops = false;
+        const baseline = await judgeChangesKept(mac, unchanged, input).verdict;
+        expect(baseline).toBe(mac);
+        const action = await judgeChangesKept(mac, { choice: "work", confidence }, input).verdict;
+        expect(action).toBe(actions[index] === "mac" ? baseline : "delegate");
+        expect(alsoStops).toBe(false);
+      }
+    }
+  },
+);
+
+test("ending a saved watch is work even beside a stop, but withdrawing only an edit is a stop", async () => {
+  const kept = ["Ongoing objective: automatic car under €200, every morning."];
+  const activeTask = "Raise the car limit to €210.";
+  const heard = (text: string, choice: string, editing = true) =>
+    judgeChangesKept(
+      editing ? "cancel" : "none",
+      { choice, confidence: 0.9 },
+      {
+        kept,
+        ...(editing && { activeTask }),
+        dialogue: [{ role: "user", text }],
+        onLasting: () => {
+          throw new Error("Not a new standing rule");
+        },
+      },
+    ).verdict;
+  expect(await heard("My sister can lend me hers. Drop the search.", "work")).toBe("steer");
+  expect(await heard("Call it off altogether.", "work", false)).toBe("delegate");
+  expect(await heard("Never mind that change.", "no")).toBe("cancel");
+  expect(
+    await judgeChangesKept(
+      "cancel",
+      { choice: "work", confidence: 0.35 },
+      { kept: [], activeTask: "Find the blue vase." },
+    ).verdict,
+  ).toBe("cancel");
+  let lasting = false;
+  expect(
+    await judgeChangesKept(
+      "delegate",
+      { choice: "work", confidence: 0.9 },
+      {
+        kept,
+        onLasting: () => {
+          lasting = true;
+        },
+      },
+      undefined,
+      undefined,
+      { choice: "yes", confidence: 0.5 },
+    ).verdict,
+  ).toBe("delegate");
+  expect(lasting).toBe(false);
+});
+
 test("what changes something that is saved for the owner is work, however it was taken", async () => {
   const kept = ["Order the Heron on Fridays."];
   const yes = { choice: "yes", confidence: 0.5 };

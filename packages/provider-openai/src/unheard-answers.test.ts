@@ -19,9 +19,24 @@ import {
 } from "./index.ts";
 import { createHeardJudge, type HeardJudge, type HeardVerdict } from "./intent.ts";
 import { splitText } from "./prompts/en.ts";
-import { type KeptResult, partsOf, type UnheardAnswer, UnheardAnswers } from "./unheard-answers.ts";
+import {
+  precedingOwner,
+  type KeptResult,
+  partsOf,
+  type UnheardAnswer,
+  UnheardAnswers,
+} from "./unheard-answers.ts";
 
 ownClock();
+
+test("a reply cannot bring back adjacent owner words that were hidden or still awaiting a decision", () => {
+  const ready = { role: "user" as const, recorded: true, text: "The bike choices again?" };
+  expect(precedingOwner(ready)).toBe(ready);
+  expect(precedingOwner({ ...ready, recorded: false })).toBeUndefined();
+  expect(precedingOwner({ ...ready, visual: true })).toBeUndefined();
+  expect(precedingOwner({ ...ready, withheld: true })).toBeUndefined();
+  expect(precedingOwner({ ...ready, role: "assistant" })).toBeUndefined();
+});
 
 const TULIPS = "The tulips cost four euros.";
 const ROSES = "The roses are sold out.";

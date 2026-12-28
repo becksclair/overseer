@@ -933,7 +933,7 @@ test("onset holds before words, unrelated speech resumes, correction supersedes 
 });
 
 /** Decides every turn by these answers. What is not in them is answered with "nothing". */
-const answeredWith = (answers: Record<string, string>, confidence = 0.6) =>
+const answeredWith = (answers: Record<string, string>, confidence = 0.6, correction = confidence) =>
   createDecisionsClassifier({
     apiKey: "dummy",
     fetch: (async (_input: string, init: RequestInit) => {
@@ -941,7 +941,7 @@ const answeredWith = (answers: Record<string, string>, confidence = 0.6) =>
       return Response.json({
         answers: questions.map(({ name }) => ({
           choice: answers[name] ?? "nothing",
-          confidence,
+          confidence: name === "changes_kept" ? correction : confidence,
           probabilities: [],
         })),
       });
@@ -981,6 +981,8 @@ test("a rule put right while the Mac is at work goes to the work, and the Mac go
 const TERRACE = "When you book a table, ask for the terrace.";
 test.each([
   ["puts_right", { needs_screen: "no", puts_right: "arrangement" }, [TERRACE]],
+  ["work", { needs_screen: "yes", changes_kept: "work" }, [TERRACE]],
+  ["work with nothing saved", { needs_screen: "yes", changes_kept: "work" }, []],
   ["changes_kept", { needs_screen: "yes", changes_kept: "yes" }, [TERRACE]],
   ["changes_kept, with nothing saved", { needs_screen: "yes", changes_kept: "yes" }, []],
 ])(
@@ -996,6 +998,72 @@ test.each([
     expectOnlyOwnerSpeech(f);
   },
 );
+
+test.each([
+  ["work", "Drop the car search. My sister is lending me hers."],
+  ["yes", "Forget the terrace rule."],
+] as const)(
+  "a saved %s correction beside a stop on the Mac reaches the worker",
+  async (change, words) => {
+    for (const score of [0.95, 0.9, 0.8]) {
+      const f = await fixture();
+      f.state.intent = "desktop";
+      f.speak("Open the harbour photo.", "photo");
+      await Bun.sleep(30);
+      expect(f.actions).toHaveLength(1);
+      const classify = answeredWith({ intent: "cancel", changes_kept: change }, 0.9, score);
+      f.state.classify = (request) =>
+        classify({ ...request, kept: [TERRACE, "Every morning check the car."] });
+      f.speak(words, "change");
+      await Bun.sleep(45);
+      expect(f.work).toMatchObject([{ name: "delegate_to_operator", instruction: words }]);
+      expect(f.phases.at(-1)?.phase).toBe(score > 0.9 ? "resume" : "cancel");
+      expect(f.work[0]?.stoppedMac).toBe(score <= 0.9 ? true : undefined);
+      if (score <= 0.9) expect(JSON.stringify(f.sent)).toContain("stopped further Mac work");
+    }
+  },
+);
+
+test.each(["desktop", "desktop_followup"])(
+  "a busy Mac receives %s unless a saved search is the stronger reading",
+  async (intent) => {
+    for (const kept of [[], ["Check car prices daily."]]) {
+      for (const score of [0.35, 0.9, 0.95]) {
+        const f = await fixture();
+        f.state.intent = "desktop";
+        f.speak("Search for blue shoes in this shop.", "blue");
+        await Bun.sleep(30);
+        const classify = answeredWith({ intent, changes_kept: "work" }, 0.9, score);
+        f.state.classify = (request) => classify({ ...request, kept });
+        const saved = kept.length > 0 && score > 0.9;
+        const words = saved
+          ? "Change the car limit to €210."
+          : intent === "desktop"
+            ? "Search for hats too."
+            : "Search for red ones instead.";
+        f.speak(words, "change");
+        await Bun.sleep(45);
+        expect(f.actions).toHaveLength(saved ? 1 : 2);
+        expect(f.phases.at(-1)?.phase).toBe(saved ? "resume" : "replace");
+        expect(f.work).toHaveLength(saved ? 1 : 0);
+      }
+    }
+  },
+);
+
+test("a stop on the Mac reaches its search even when it sounds like a saved watch", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Search for blue shoes in this window.", "find");
+  await Bun.sleep(30);
+  expect(f.actions).toHaveLength(1);
+  const classify = answeredWith({ intent: "cancel", changes_kept: "work" });
+  f.state.classify = (request) => classify({ ...request, kept: [] });
+  f.speak("Stop the search.");
+  await Bun.sleep(45);
+  expect(f.phases.at(-1)?.phase).toBe("cancel");
+  expect(f.work).toEqual([]);
+});
 
 test("ordinary work and unrelated providers keep their existing routes", async () => {
   const f = await fixture();
