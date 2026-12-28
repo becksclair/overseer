@@ -205,7 +205,12 @@ export type WorkState = {
 };
 
 export type OpenAiLivePrompts = {
+  /** For a handoff that started nothing, and is no part of work that ends now. */
   readonly folded: string;
+  /** For one that went into work which ends now. What came of that work is told right after. */
+  readonly foldedInto: Record<"completed" | "failed" | "cancelled" | "not_started", string>;
+  /** The same for an addition of which nobody knows yet whether the work still got it. */
+  readonly additionOpen: string;
   /** `said` is her transcript, which has the `code` right, in her words. `heard` is what the line carried. */
   readonly codeSlip: (slip: { said: string; code: string; heard: string }) => string;
   readonly visualArmedNote: string;
@@ -491,7 +496,19 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     `A code or number you just said came out wrong, though you meant it right. What you meant: "${said}" What they heard: "${heard}" The one to put right: "${code}" They may be writing down the wrong one, so correct it now in your own words, the way you would catch any slip of the tongue. If they already have it right, leave it.`,
 
   folded:
-    "This handoff concerned the same work as the earlier request. Do not assume it reached the operator or was completed without a receipt. No separate reply.",
+    "This handoff started nothing of its own. What you were last told about these words stands. No separate reply.",
+  foldedInto: {
+    completed:
+      "This was taken up together with the earlier request, and that work is done. What came of it follows. No separate reply.",
+    failed:
+      "This was taken up together with the earlier request, and that work has failed. What went wrong follows. No separate reply.",
+    cancelled:
+      "This was taken up together with the earlier request, and that work was stopped. What is known of it follows. No separate reply.",
+    not_started:
+      "This was taken up together with the earlier request, and that work was not started. The reason follows. No separate reply.",
+  },
+  additionOpen:
+    "The work that this was to be added to has ended. Whether this still got there is not known yet, and you will be told if it did not. How the work ended follows. No separate reply.",
   visualArmedNote:
     "A screen capture is armed for her next question. Acknowledge briefly and wait for the visual result; do not answer blind or claim you cannot see her screen.",
   androidScreenOfferNote:

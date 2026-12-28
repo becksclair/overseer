@@ -444,7 +444,8 @@ nothing else.
 Its `instructions.md` is the whole brief. After the first verdict send `private/reconcile.md`.
 It names the plan of the scene as a plan. Below that stands what the call's record shows: each card
 with its times and whether it was tapped, how each message ended, and what reached her when, word for
-word.
+word. A last part says what the owner could read after the call, in the chat and the inbox. It
+settles whether they were told, and never how the call went.
 If a check was wrong, fix it and replay the call with `--recheck <run>/private`.
 
 `contestedTurns` lists the turns she began over the caller's words. One call says little: the same

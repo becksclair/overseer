@@ -221,7 +221,7 @@ test.each([true, false])(
     const call = at.invoke("delete_standing_instruction", { id, revision }, ["background"]);
     if (isTheirs) at.answer(await at.card(), "deny");
     expect(await call).toMatchObject(
-      isTheirs ? DENIED : { reason: expect.stringContaining("did not ask for this change") },
+      isTheirs ? DENIED : { reason: expect.stringContaining("did not find this change") },
     );
     expect(standingInstructions.list()).toHaveLength(1);
   },

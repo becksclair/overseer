@@ -68,6 +68,29 @@ test("all that reached her is there word for word, with its time and what it was
   expect(reconciled({ ...call, cards: twoCards }, [])).toEndWith("\n\nNothing.\n");
 });
 
+test("what the owner could read afterwards stands apart from the call", () => {
+  const written = [{ afterMs: 14_300, text: "The message to Ada is ready.\nIt waits for you." }];
+  const inbox = [
+    { title: "Write to Ada", summary: "Nothing is done yet.", job: { status: "needs_decision" } },
+    { title: "A warning", summary: "Somebody called." },
+  ];
+  const appended = [{ at: at(5), kind: "thinking", content: "A card is up." }];
+  const sheet = reconciled({ ...call, cards: twoCards, appended }, [], { chat: written, inbox });
+
+  const [onCall, later] = sheet.split("\n\n# After the call\n\n");
+  expect(onCall).toEndWith("> A card is up.");
+  expect(onCall).not.toContain("ready");
+  expect(later).toStartWith("None of this was heard on the call");
+  expect(later).toContain(
+    "**14.3 s after the end of the call:**\n\n> The message to Ada is ready.\n> It waits for you.\n\n",
+  );
+  expect(later).toContain("> Write to Ada\n> Nothing is done yet.\n> (needs_decision)\n\n");
+  expect(later).toEndWith("> A warning\n> Somebody called.\n");
+
+  const nothing = reconciled({ ...call, cards: twoCards }, [], { chat: [], inbox: [] });
+  expect(nothing.split("\n\nNothing.")).toHaveLength(4);
+});
+
 test("a tap belongs to the card that was up, also when it had gone and come back", () => {
   const control = [
     shows(10, chat("one")),

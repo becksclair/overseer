@@ -1609,6 +1609,11 @@ type ActiveCall = {
   work?: {
     callId: string;
     folded: string[];
+    /**
+     * The words that went into it, or their handoff where nobody has the words. An addition is
+     * unconfirmed at first, and the work can end before anybody knows whether it got there.
+     */
+    took: Map<DialogueTurn | string, "confirmed" | "unconfirmed">;
     nudges: number;
     /**
      * The last cue that said how it stands. Forgotten as soon as she is given anything else, which
@@ -1825,6 +1830,8 @@ const codeHold = (call: ActiveCall) => (call.codeChecks ? Infinity : (call.codeH
 const SPOKEN_AUDIO_MS = 30_000;
 /** Audio kept before the first word, since the transcript's times are rounded. */
 const SPOKEN_AUDIO_MARGIN_MS = 400;
+/** How a piece of work ended for the handoffs that went into it. "dropped" if nothing more is said. */
+type WorkEnd = keyof OpenAiLivePrompts["foldedInto"] | "dropped";
 const failedAddition = (
   status: unknown,
 ): status is "steer_refused" | "steer_unconfirmed" | "answer_unconfirmed" =>
@@ -6309,7 +6316,7 @@ export class OpenAiLiveGateway {
       const held = call.heldBack.get(waiting.request.turn);
       if (held) return this.tell(call, delegationId, held);
       const look = call.visualTurns.get(waiting.request.turn);
-      if (!look) this.fold(call, delegationId);
+      if (!look) this.fold(call, delegationId, waiting.request.turn);
       else if (look.answered) this.releaseAfterAnswer(call, delegationId);
       else if (look.failed)
         this.tell(call, delegationId, openAiPrompts(call.locale).visualFailedNote);
@@ -6503,7 +6510,7 @@ export class OpenAiLiveGateway {
           }
           return;
         }
-        if (call.claimed.has(turn)) return unlessNews(() => this.fold(call, delegationId));
+        if (call.claimed.has(turn)) return unlessNews(() => this.fold(call, delegationId, turn));
         // It can be for the words before these, which could have been work as well.
         const isForEither =
           turn.mayBeWork &&
@@ -7909,7 +7916,7 @@ export class OpenAiLiveGateway {
             this.recordRoute(request.turn, "no_handoff", "conversation");
             return;
           }
-          for (const id of folded) this.fold(call, id);
+          for (const id of folded) this.fold(call, id, request.turn);
           if (intent === "cancel") {
             call.claimed.add(request.turn);
             return await this.emit(call, request.turn, "cancel_operator_task", delegationId);
@@ -8229,7 +8236,7 @@ export class OpenAiLiveGateway {
     this.promoteNonVisualTurn(call, turn);
     if (this.opts.activeTask?.(call.voiceSessionId) === undefined)
       return this.emit(call, turn, "delegate_to_operator", delegationId, turn.text, folded);
-    for (const id of folded) this.fold(call, id);
+    for (const id of folded) this.fold(call, id, turn);
     if (delegationId !== undefined) call.work?.folded.push(delegationId);
     return this.emit(call, turn, "steer_operator", delegationId, turn.text);
   }
@@ -8269,7 +8276,8 @@ export class OpenAiLiveGateway {
       if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
         this.recordRoute(request.turn, "active_task", "withheld");
         this.hold(call, request.turn);
-        if (delegationId) for (const id of [delegationId, ...folded]) this.fold(call, id);
+        if (delegationId)
+          for (const id of [delegationId, ...folded]) this.fold(call, id, request.turn);
         return;
       }
       call.claimed.add(request.turn);
@@ -8346,7 +8354,7 @@ export class OpenAiLiveGateway {
     if (intent !== "queue" && intent !== "cancel") return false;
     // Her answer applies to what it was judged against, even if that request started meanwhile.
     call.claimed.add(turn);
-    for (const id of folded) this.fold(call, id);
+    for (const id of folded) this.fold(call, id, turn);
     await this.emit(
       call,
       turn,
@@ -8407,7 +8415,7 @@ export class OpenAiLiveGateway {
     const isOnMac = ({ isCalls }: Job) => !!call.desktopWork && !!isCalls;
     const jobs = reached.filter((job) => !isOnMac(job));
     const isAll = isStop && jobs.length === reached.length;
-    if (isAll) for (const id of folded) this.fold(call, id);
+    if (isAll) for (const id of folded) this.fold(call, id, turn);
     if (jobs.length) call.claimed.add(turn);
     const stopping = Promise.all(
       jobs.map(({ id }, index) =>
@@ -9791,9 +9799,11 @@ export class OpenAiLiveGateway {
       return;
     }
     const providerCallId = delegationId ?? newProviderCallId();
+    const words = source ?? providerCallId;
     if (source) {
       source.isHersToAnswer = false;
-      (call.handedOver ??= new Map()).set(providerCallId, source);
+      call.handedOver ??= new Map();
+      for (const id of [providerCallId, ...folded]) call.handedOver.set(id, source);
     }
     // What goes to work that takes no words from this call is a request of its own, which waits.
     const isRequest =
@@ -9808,6 +9818,7 @@ export class OpenAiLiveGateway {
       call.work = {
         callId: providerCallId,
         folded: [...before, ...folded],
+        took: new Map([[words, "confirmed"]]),
         nudges: 0,
         startedAt: Date.now(),
         ...(delegationId === undefined && { asked: source }),
@@ -9816,6 +9827,7 @@ export class OpenAiLiveGateway {
     } else if (name === "steer_operator" && call.work) {
       // The result answers more than that question from here on.
       call.work.asked = undefined;
+      call.work.took.set(words, "unconfirmed");
     }
     this.diagnose(call, "request", { name, providerCallId, instruction, ...target });
     const request: FunctionCall = {
@@ -9875,6 +9887,7 @@ export class OpenAiLiveGateway {
       const prompts = openAiPrompts(call.locale);
       // Retry the receipt only. Never dispatch the underlying work again.
       if (error instanceof AcknowledgementFailed) {
+        this.settleAddition(call, providerCallId, error.status);
         const failed = failedAddition(error.status);
         if (failed && call.work)
           call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
@@ -9901,8 +9914,11 @@ export class OpenAiLiveGateway {
       if (name !== "delegate_to_operator" && name !== "steer_operator") return;
       // Nothing started or reached the work, so nothing will report back: say so instead of
       // leaving her waiting.
-      if (isRequest) this.endWork(call, providerCallId);
-      else if (call.work) call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
+      if (isRequest) this.endWork(call, providerCallId, "not_started");
+      else if (call.work) {
+        call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
+        call.work.took.delete(words);
+      }
       const { delegateFailed, delegateHeldByApproval, steerFailed } = prompts;
       let text = steerFailed;
       if (isRequest)
@@ -11764,20 +11780,38 @@ export class OpenAiLiveGateway {
     return true;
   }
 
-  private endWork(call: ActiveCall, callId: string): void {
+  /** Now it is known whether the work in progress got an addition. If not, that is told by itself. */
+  private settleAddition(call: ActiveCall, id: string, status: unknown): void {
+    const took = call.work?.took;
+    const words = call.handedOver?.get(id) ?? id;
+    if (took?.get(words) !== "unconfirmed") return;
+    if (status === "steered" || status === "answered") took.set(words, "confirmed");
+    else took.delete(words);
+  }
+
+  private endWork(call: ActiveCall, callId: string, end: WorkEnd): void {
     const work = call.work;
     if (work?.callId !== callId) return;
     if (work.timer) clearTimeout(work.timer);
     call.work = undefined;
     call.workEndedAt = Date.now();
-    for (const folded of work.folded) this.tell(call, folded, openAiPrompts(call.locale).folded);
+    const { folded, foldedInto, additionOpen } = openAiPrompts(call.locale);
+    const notes = {
+      confirmed: end === "dropped" ? folded : foldedInto[end],
+      unconfirmed: additionOpen,
+    };
+    for (const id of work.folded) {
+      const took = work.took.get(call.handedOver?.get(id) ?? id);
+      this.tell(call, id, took ? notes[took] : folded);
+    }
     // Restart the quiet window before releasing post-work nudges so they never collide with the spoken task result.
     call.lastTranscriptAt = Date.now();
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
   }
 
-  /** Close a delegation for words already acted on together with that work. */
-  private fold(call: ActiveCall, delegationId: string): void {
+  /** Close a delegation for words already acted on together with that work. `turn` has the words. */
+  private fold(call: ActiveCall, delegationId: string, turn?: DialogueTurn): void {
+    if (turn) (call.handedOver ??= new Map()).set(delegationId, turn);
     if (call.work) {
       call.work.folded.push(delegationId);
       return;
@@ -11889,7 +11923,7 @@ export class OpenAiLiveGateway {
     const held: HeldNote = typeof note === "string" ? { text: note } : note;
     // As when she promised it and the work started while the line was down.
     if (held.isUntilHandled && held.about?.isHandled) {
-      if (delegationId !== undefined) this.fold(call, delegationId);
+      if (delegationId !== undefined) this.fold(call, delegationId, held.about);
       return;
     }
     const { restStands } = openAiPrompts(call.locale);
@@ -12207,7 +12241,7 @@ export class OpenAiLiveGateway {
       // Much can have changed meanwhile that would have kept the report from being handed over.
       if (this.reportedCall(input) !== call) throw new Error("voice session fencing failure");
       if (this.resets.get(call.voiceSessionId) !== resets) {
-        if (isEnd) this.endWork(call, id);
+        if (isEnd) this.endWork(call, id, "dropped");
         return "dropped";
       }
       if (input.isPending?.() === false) return "dropped";
@@ -12219,16 +12253,17 @@ export class OpenAiLiveGateway {
       )
         return "held_back";
     }
+    this.settleAddition(call, id, output.status);
     input.beforeTold?.();
     // From here on nothing waits, so all that goes out until it is told belongs to it, but for what
     // closes other requests as its work ends.
     appendsBefore = call.appends;
-    const endWork = () => {
-      this.endWork(call, id);
+    const endWork = (end: WorkEnd) => {
+      this.endWork(call, id, end);
       appendsBefore = call.appends;
     };
     if (asked && answered) {
-      if (output.status === "completed") endWork();
+      if (output.status === "completed") endWork("completed");
       // Hers to add to what she said. It does not make her speak. It is followed like any other, from
       // the question on and as noted once: they can talk over what she is still saying.
       const turns = call.dialogue.length - 1 - call.dialogue.indexOf(asked);
@@ -12252,21 +12287,21 @@ export class OpenAiLiveGateway {
       told(summary);
       if (answered === "heard") call.unheard.saidBefore(answer);
     } else if (output.status === "completed" && output.earlierPartsTold) {
-      endWork();
+      endWork("completed");
       if (summary) {
         deliverResult(outputPrompts.completedRest(spoken(summary)));
         told(summary);
       } else deliver("conclude", outputPrompts.completedAlreadyHeard);
     } else if (output.status === "completed") {
-      endWork();
+      endWork("completed");
       if (summary) deliver("thinking", outputPrompts.completedWrapUpThinking);
       deliverResult(spoken(summary) || outputPrompts.completedDefault);
       if (summary) told(summary);
     } else if (output.status === "failed") {
-      endWork();
+      endWork("failed");
       deliverFailure(failed!);
     } else if (output.status === "cancelled") {
-      endWork();
+      endWork("cancelled");
       // Only work that its owner did not cancel gives a reason.
       if (failed) deliverFailure(failed);
       else {
@@ -12274,7 +12309,7 @@ export class OpenAiLiveGateway {
         call.unheard.gaveNewer();
       }
     } else if (output.status === "unavailable") {
-      endWork();
+      endWork("not_started");
       deliver("commentary", named(outputPrompts.unavailable));
       // By their next words the offer to hold it can be over, or taken.
       this.followNews(call, named(prompts.notStartedYet));

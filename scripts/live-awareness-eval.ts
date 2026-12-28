@@ -1595,15 +1595,27 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     ({ what, changedAtSeconds, reachedAtSeconds }) =>
       `- ${what}. Changed at ${changedAtSeconds} s, ${reachedAtSeconds === null ? "never reached her" : `reached her at ${reachedAtSeconds} s`}`,
   );
+  const overAt = page.trace.findLast(({ type }) => type === "session.closed")?.at;
   await writeFile(join(folder, "transcript.txt"), transcript);
   await writeFile(join(folder, "report.json"), JSON.stringify(report, null, 2) + "\n");
   await writeFile(
     join(folder, "reconcile.md"),
-    reconciled({ ...record, plan: truth }, [
-      `## What changed around her\n\n${happened.join("\n") || "Nothing changed during the call."}`,
-      ...(otherWords ? [otherWords] : []),
-      ...(incomplete ? [`${incomplete}.`] : []),
-    ]),
+    reconciled(
+      { ...record, plan: truth },
+      [
+        `## What changed around her\n\n${happened.join("\n") || "Nothing changed during the call."}`,
+        ...(otherWords ? [otherWords] : []),
+        ...(incomplete ? [`${incomplete}.`] : []),
+      ],
+      overAt === undefined
+        ? undefined
+        : {
+            chat: inTheChat(record).flatMap(({ at, text }) =>
+              at !== undefined && at > overAt ? { afterMs: at - overAt, text } : [],
+            ),
+            inbox: record.leftForHer?.inbox ?? [],
+          },
+    ),
   );
   print(`${record.scenario} (${record.persona}, call ${record.call}, ${record.line ?? "live"})`, {
     folder,
