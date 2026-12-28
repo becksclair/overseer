@@ -13,6 +13,7 @@ import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 function startMessenger() {
   const received: string[] = [];
   const calls: string[] = [];
+  const cancelled = new Set<string>();
   const savedProofs = new Map<string, string>();
   /** What the answers to its messages and notes wait for. */
   let mayAnswer: Promise<void> | undefined;
@@ -205,6 +206,9 @@ function startMessenger() {
           },
         },
         async ({ decision, text }) => {
+          if (decision === "send" && cancelled.has(text))
+            return { ...done("refused", text), isError: true };
+          if (decision === "cancel") cancelled.add(text);
           const result = done(decision, text);
           if (decision === "cancel") await mayAnswer;
           return result;

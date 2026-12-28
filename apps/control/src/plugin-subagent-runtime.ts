@@ -971,6 +971,13 @@ export async function createPluginSubagentRuntime(
                         store.noteOwnerCard(agentId, voiceSessionId, { ...card, state });
                         if (requested) options.draftsChanged?.();
                       });
+                    else if (
+                      invocation.draftStatus &&
+                      (outcome === "withdrawn" || (unanswered && outcome === "over"))
+                    )
+                      cameTo = invocation.outcome?.then(() => {
+                        approval.cameTo = invocation.draftStatus!();
+                      });
                   }
                   if (requested) options.draftsChanged?.();
                   if (approved && !asks) cardFree = invocation.outcome;

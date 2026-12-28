@@ -452,6 +452,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   answered?: (answer: OwnerAnswer) => void;
   /** A worker retiring its queued or displayed card, before the owner answered. */
   withdrawDraft?: () => void;
+  /** Read after withdrawal, once the connector has replied or its grace period has run out. */
+  draftStatus?: () => string;
   /** Says that no card was shown, because this is exactly what the owner had asked for. */
   goesAsAsked?: (stillCurrent?: () => boolean) => void;
   /** A change after the last check invalidated permission to send without a card. */
@@ -1463,6 +1465,7 @@ export class PortableMcpPool {
           const cleanup =
             card.reviewed && !options.readOnlyOnly ? cancelledDraft(rawTool, args.sent) : undefined;
           let withdrawn = false;
+          let draftStatus = "Overseer left the draft in the app.";
           const approved = await options.authorize!({
             plugin: id.plugin,
             server: id.server,
@@ -1478,6 +1481,7 @@ export class PortableMcpPool {
             refuse: (reason) => {
               refusal = reason;
             },
+            ...(card.reviewed?.subject && { draftStatus: () => draftStatus }),
             ...(cleanup && {
               withdrawDraft: () => {
                 withdrawn = true;
@@ -1506,16 +1510,16 @@ export class PortableMcpPool {
               evaluatePluginToolPermission(current.permissionTier, cleanup.hints) === "allow" &&
               validator.getValidator(rawTool.inputSchema)(cleanup.cancel).valid
             ) {
+              draftStatus = "Overseer could not confirm cancellation of the draft.";
               const cancelled = await this.#callOnServer(
                 conn,
                 { name: rawTool.name, arguments: cleanup.cancel },
                 limitMs,
                 {},
               );
-              if (cancelled.isError)
-                throw new PortableMcpError(
-                  "The card was withdrawn but the connector refused to cancel the draft.",
-                );
+              draftStatus = cancelled.isError
+                ? "Overseer could not cancel the draft in the app."
+                : "Overseer automatically cancelled the draft when the card was withdrawn, without an owner decision.";
             }
           }
           // Calls that got no answer meanwhile may mean that this one would not get one either.

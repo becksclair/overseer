@@ -902,6 +902,25 @@ test("withdrawing a duplicate does not cancel the draft still awaiting approval"
   expect(c.work.notes).toEqual(["send See you at eight"]);
 });
 
+test("withdrawing the first card keeps the queued copy of its draft sendable", async () => {
+  const c = await at();
+  draftWorker(c);
+  c.type("first", "Tell Nora about eight", [write("See you at eight"), { says: "It waits." }]);
+  const first = await c.desk.card();
+  await c.isOver("first");
+  const target = c.helpers()[0]!.id;
+  c.type("again", "Check the message", [
+    write("See you at eight"),
+    ["close_agent", { target, withdraw_card: true }],
+    { says: "Only the second is waiting." },
+  ]);
+  await c.isOver("again");
+  expect(c.queued()).toBe(1);
+  c.desk.approve(await c.desk.card(first));
+  await until(() => c.work.notes.some((note) => !note.startsWith("cancel ")));
+  expect(c.work.notes).toEqual(["send See you at eight"]);
+});
+
 test("a card that waits its turn is not taken away in passing", async () => {
   const c = await cardIsUp();
   c.type("tulips", "Tell Nora about the tulips", [
