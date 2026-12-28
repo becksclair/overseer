@@ -36,10 +36,12 @@ const line = {
 };
 async function setup({
   unlock = true,
+  hangBeforeWork = false,
   gateway,
   extra,
 }: {
   unlock?: boolean;
+  hangBeforeWork?: boolean;
   gateway?: OpenAiLiveGateway;
   extra?: Parameters<typeof startTypedWork>[0];
 } = {}) {
@@ -93,19 +95,38 @@ async function setup({
     await say(passphrase);
     expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
   }
+  const hang = async () =>
+    expect(
+      (await openAiCall(runtime, "DELETE", { sessionId, connectionEpoch: phone.epoch })).ok,
+    ).toBe(true);
   const ask = async (instruction: string, steps: Step[], follow = work.follow) => {
     follow(steps);
+    const said = [await say(instruction)];
+    if (hangBeforeWork) await hang();
     await runtime.handleOpenAiFunctionCall({
       voiceSessionId: sessionId,
       providerSessionId,
       providerCallId: crypto.randomUUID(),
       name: "delegate_to_operator",
       instruction,
-      said: [await say(instruction)],
+      said,
+      ...(hangBeforeWork && { afterHangUp: true }),
     });
   };
   const finished = () => outcomes(ledger, sessionId).length;
-  return { work, ledger, say, ask, finished, socket, screen, phone, calls, providerSessionId };
+  return {
+    work,
+    ledger,
+    say,
+    ask,
+    hang,
+    finished,
+    socket,
+    screen,
+    phone,
+    calls,
+    providerSessionId,
+  };
 }
 
 function resultOf(work: Awaited<ReturnType<typeof startTypedWork>>, tool: string) {
@@ -212,12 +233,13 @@ for (const decision of ["approve", "deny"] as const)
   );
 
 test("the app can answer after the line has hung up", async () => {
-  const { work, screen, ask, finished, phone } = await setup();
-  await ask("Send the directions.", [write("Take the ferry")]);
+  const { work, screen, ask, hang, finished, phone } = await setup();
+  await ask("Send the directions and check the plan.", [
+    write("Take the ferry"),
+    ["session_plan_read", {}],
+  ]);
   const card = await screen.sees();
-  expect(
-    (await openAiCall(work.runtime, "DELETE", { sessionId, connectionEpoch: phone.epoch })).ok,
-  ).toBe(true);
+  await hang();
   phone.close();
   await until(() => !work.runtime.appConnected(sessionId));
   const reply = screen.approval(card);
@@ -225,6 +247,7 @@ test("the app can answer after the line has hung up", async () => {
   expect(await screen.reply(reply)).toMatchObject({ type: "command" });
   await until(() => finished() === 1);
   expect(work.notes).toEqual(["send_message Take the ferry"]);
+  expect(resultOf(work, "session_plan_read")).toContain("session-plan");
 });
 
 test("an owner who opens their app later gets the pending card", async () => {
@@ -301,7 +324,7 @@ test("no request notice for a failed attempt or just the passphrase", async () =
   expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toEqual([]);
 });
 
-async function incoming() {
+async function incoming(extra?: Parameters<typeof startTypedWork>[0]) {
   let receive!: (data: string) => void;
   let created = 0;
   let runtime!: Awaited<ReturnType<typeof startTypedWork>>["runtime"];
@@ -330,7 +353,7 @@ async function incoming() {
     onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
     onError: (error) => errors.push(error),
   });
-  const result = await setup({ unlock: false, gateway });
+  const result = await setup({ unlock: false, gateway, extra });
   runtime = result.work.runtime;
   const hear = (delta: string, start_ms = 1000) =>
     receive(
@@ -342,17 +365,19 @@ async function incoming() {
         end_ms: start_ms + 500,
       }),
     );
-  const hang = async () =>
-    expect(
-      (await openAiCall(runtime, "DELETE", { sessionId, connectionEpoch: result.phone.epoch })).ok,
-    ).toBe(true);
-  return { ...result, hear, hang, errors };
+  return { ...result, hear, errors };
 }
 
-for (const kind of ["coding", "draft"] as const)
-  test(`the owner's app can approve ${kind} work from a call`, async () => {
+for (const [kind, hangBeforeWork] of [
+  ["coding", false],
+  ["draft", false],
+  ["coding", true],
+  ["draft", true],
+] as const)
+  test(`the owner's app can approve ${kind} work from a call (ended: ${hangBeforeWork})`, async () => {
     const jobs: string[] = [];
     const { ask, phone, screen, finished } = await setup({
+      hangBeforeWork,
       extra: (ledger) => ({
         codingWorkers: codingLane(ledger, jobs),
         draftTransport: {
@@ -463,6 +488,39 @@ test("nearby places and weather use the owner's paired phone, and a place can go
   expect(weather).toEqual([here, there]);
   expect(handoffs.pending("pocket")).toHaveLength(1);
   expect(phone.messages.filter((m) => m.type === "phone.action")).toEqual([]);
+});
+
+test("after hang-up a verified request can still use places, weather and the session plan", async () => {
+  const center = { latitude: 45, longitude: 10 };
+  const calls: unknown[] = [];
+  const { work, say, hear, hang, finished, errors } = await incoming({
+    resolveArea: async () => center,
+    findPlaces: async (_query, point) => {
+      calls.push(point);
+      return [];
+    },
+    fetchLocalWeather: async (point) => {
+      calls.push(point);
+      return {
+        brief: "Fair",
+        observedAt: Date.now(),
+        readings: { temperatureC: 27, apparentTemperatureC: 26, wmoCode: 1 },
+      };
+    },
+  });
+  work.follow([
+    ["find_nearby_place", { query: "Pharmacy", center }],
+    ["get_call_weather", { area: "Winding Quay" }],
+    ["session_plan_read", {}],
+  ]);
+  await say(passphrase);
+  hear("Check the pharmacy and weather.", 2000);
+  await hang();
+  await until(() => finished() === 1 || errors.length > 0);
+  expect(errors).toEqual([]);
+  expect(calls).toEqual([center, center]);
+  expect(resultOf(work, "session_plan_read")).toContain("session-plan");
+  expect(work.requests[0]!.tools).toContain("search_pointers");
 });
 
 test("without a paired location the owner can still name a center", async () => {
