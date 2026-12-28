@@ -23,7 +23,9 @@ async function call(
     lateHangUpMs = 60_000,
     judgeLastWords,
     starts,
+    phone,
   }: {
+    phone?: () => "owner" | "locked" | "caller";
     activeTask?: string | (() => string | undefined);
     waitingTask?: WaitingTask;
     turnGapMs?: number;
@@ -48,6 +50,8 @@ async function call(
   const errors: unknown[] = [];
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
+    isExternalPhoneSession: () => !!phone && phone() !== "owner",
+    isPhoneAuthLocked: () => phone?.() === "locked",
     timing: {
       userTurnGapMs: turnGapMs,
       delegatedTurnGapMs: turnGapMs,
@@ -80,6 +84,7 @@ async function call(
     voiceSessionId: "session",
     sdp: "v=0\r\n",
     isMediaReconnect: false,
+    ...(phone && { sessionChannel: "phone_call" as const }),
     persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
   });
   const emit = (type: string, data: object) =>
@@ -323,3 +328,38 @@ test.each([
       { name: "steer_operator", instruction: "Oh, this evening, actually. Bye!" },
     ]);
 });
+
+test.each([true, false])(
+  "the unlocked owner's last phone request survives hang-up, already handed off %p",
+  async (handed) => {
+    const c = await call(() => "delegate", { phone: () => "owner" });
+    const text = "Don't buy them. Bye.";
+    c.say(text);
+    if (handed) c.handOff();
+    c.hangUp();
+    await until(() => c.requests.length > 0);
+    expect(c.requests).toMatchObject([
+      {
+        name: "delegate_to_operator",
+        instruction: text,
+        afterHangUp: true,
+        said: [{ role: "user", startMs: 1000, providerSessionId: "provider" }],
+      },
+    ]);
+    expect(c.errors).toEqual([]);
+  },
+);
+
+test.each(["locked", "caller"] as const)(
+  "a %s turn cannot become the owner's last request at hang-up",
+  async (kind) => {
+    let unlocked = false;
+    const c = await call(() => "delegate", { phone: () => (unlocked ? "owner" : kind) });
+    c.say("Buy them now.");
+    unlocked = true;
+    await c.hangUp();
+    expect(c.judged).toEqual([]);
+    expect(c.requests).toEqual([]);
+    expect(c.errors).toEqual([]);
+  },
+);

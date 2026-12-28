@@ -47,6 +47,7 @@ async function owner(
   ownerWeb?: ControlServiceOptions["ownerWeb"],
   judgePurchase?: PurchaseJudge,
   beforeThread?: (sessionId: string) => Promise<void>,
+  beforeTool?: () => Promise<void>,
 ) {
   const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
   const ledger = openLedger("brain");
@@ -58,11 +59,25 @@ async function owner(
     true,
     async () => "complete",
     (manager) => {
-      if (!beforeThread) return;
+      if (!beforeThread && !beforeTool) return;
       const create = manager.create.bind(manager);
       manager.create = async (...args) => {
-        await beforeThread(args[0]);
-        return create(...args);
+        await beforeThread?.(args[0]);
+        const operator = await create(...args);
+        if (beforeTool && args[0] === "inbound") {
+          const dispatch = operator.dispatch.bind(operator);
+          operator.dispatch = (action, context) => {
+            if (context?.tools) {
+              const invoke = context.tools.invoke.bind(context.tools);
+              context.tools.invoke = async (...input) => {
+                await beforeTool();
+                return invoke(...input);
+              };
+            }
+            return dispatch(action, context);
+          };
+        }
+        return operator;
       };
     },
     {
@@ -852,9 +867,13 @@ test.each([
   },
 );
 
-/** Queue a second request behind work already accepted by the operator. */
-async function unlockedLine(enabled: boolean, judge?: PurchaseJudge) {
-  const agent = await owner(enabled, undefined, judge);
+/** An actual service and operator on an unlocked incoming call. */
+async function unlockedLine(
+  enabled: boolean,
+  judge?: PurchaseJudge,
+  beforeTool?: () => Promise<void>,
+) {
+  const agent = await owner(enabled, undefined, judge, undefined, beforeTool);
   const { runtime, ledger, fixture } = agent;
   const sessionId = "inbound";
   const providerSessionId = "rtc_" + sessionId;
@@ -880,10 +899,10 @@ async function unlockedLine(enabled: boolean, judge?: PurchaseJudge) {
     (await runtime.phoneTrustGate(sessionId)!.handleCallerUtterance(ownerPassphrase)).outcome,
   ).toBe("unlocked");
   let time = 2000;
-  async function say(instruction: string) {
+  async function say(instruction: string, wait = true) {
     const turn = { providerSessionId, role: "user" as const, startMs: (time += 1000) };
     runtime.recordVoiceTurn({ ...turn, voiceSessionId: sessionId, text: instruction, sources: [] });
-    await settledTurn(ledger, sessionId, turn);
+    if (wait) await settledTurn(ledger, sessionId, turn);
     return {
       voiceSessionId: sessionId,
       providerSessionId,
@@ -910,13 +929,41 @@ async function unlockedLine(enabled: boolean, judge?: PurchaseJudge) {
 }
 
 for (const goals of [false, true]) {
-  for (const phase of ["queued", "thinking", "after"] as const)
-    test.each(["reminder", "rule"] as const)(
+  for (const phase of ["before handover", "queued", "thinking", "checking", "after"] as const)
+    test.each(["reminder", "rule", "grant", "withdraw"] as const)(
       `the unlocked line keeps a %s, ${phase}, goals ${goals}`,
       async (kind) => {
-        const { fixture, ledger, runtime, say, hangUp, busy, done } = await unlockedLine(goals);
-        const text =
-          kind === "reminder" ? "Remind me tomorrow to call the vet." : "From now on use Celsius.";
+        const purchase = kind === "grant" || kind === "withdraw";
+        // When goals are disabled, the tool is absent and no check can start.
+        const checking = phase === "checking" && (!purchase || goals);
+        const reached = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const check = async () => {
+          reached.resolve();
+          await release.promise;
+        };
+        const line = await unlockedLine(
+          goals,
+          async () => {
+            if (checking && kind === "grant") await check();
+            return true;
+          },
+          checking && kind !== "grant" ? check : undefined,
+        );
+        const { fixture, ledger, runtime, say, hangUp, busy, done } = line;
+        const goal = purchase && goals ? await tickets(line) : undefined;
+        const grant =
+          "Buy two Lanterns tickets from the venue for at most 90 euros with fees until January 2, 2099 at 18 UTC.";
+        const text = {
+          reminder: "Remind me tomorrow to call the vet.",
+          rule: "From now on use Celsius.",
+          grant,
+          withdraw: "Don't buy them. Bye.",
+        }[kind];
+        if (kind === "withdraw" && goal) {
+          await line.ask(grant, goal.permission(90));
+          expect(ledger.objectives.purchases.permission(goal.read())).toBeDefined();
+        }
         if (phase === "queued") await busy();
         if (kind === "reminder")
           fixture.callToolFor(text, "save_reminder", {
@@ -926,21 +973,83 @@ for (const goals of [false, true]) {
             asksFor: "new",
             settledBy: "tomorrow",
           });
-        else fixture.callToolFor(text, "add_standing_instruction", { text: "Use Celsius." });
-        if (phase === "thinking") fixture.pause();
-        const seen = phase === "thinking" ? fixture.nextRequest() : undefined;
+        else if (kind === "rule")
+          fixture.callToolFor(text, "add_standing_instruction", { text: "Use Celsius." });
+        else if (goal)
+          fixture.callToolFor(text, "objectives", {
+            request:
+              kind === "grant"
+                ? goal.permission(90)
+                : { action: "pause", id: goal.id, expectedRevision: goal.read().revision },
+          });
+        const before = fixture.requests.length;
+        const thinking = phase === "thinking" || (phase === "checking" && !checking);
+        if (thinking) fixture.pause();
+        const seen = thinking ? fixture.nextRequest() : undefined;
+        const request = await say(text, phase !== "before handover");
         try {
-          await runtime.handleOpenAiFunctionCall({ ...(await say(text)), isLasting: true });
+          if (phase === "before handover") await hangUp();
+          await runtime.handleOpenAiFunctionCall({
+            ...request,
+            isLasting: true,
+            ...(phase === "before handover" && { afterHangUp: true }),
+          });
+          if (checking) await reached.promise;
           await seen;
           if (phase === "after") await done(1);
-          await hangUp();
+          if (phase !== "before handover") await hangUp();
         } finally {
+          release.resolve();
           fixture.resume();
         }
         await done(phase === "queued" ? 2 : 1);
         if (kind === "reminder")
           expect(ledger.reminders.scheduled()).toMatchObject([{ title: "Call the vet" }]);
-        else expect(ledger.standingInstructions.list()).toMatchObject([{ text: "Use Celsius." }]);
+        else if (kind === "rule")
+          expect(ledger.standingInstructions.list()).toMatchObject([{ text: "Use Celsius." }]);
+        else if (goal) {
+          const permission = ledger.objectives.purchases.permission(goal.read());
+          if (kind === "withdraw") {
+            expect(goal.read().isPaused).toBe(true);
+            expect(permission).toBeUndefined();
+          } else expect(permission?.terms.maxTotal).toBe(90);
+        } else {
+          expect(fixture.requests[before]!.tools).not.toContain("objectives");
+          expect(ledger.objectives.list()).toEqual([]);
+        }
       },
     );
 }
+
+test("a request that cannot be carried out after the unlocked caller hangs up reaches the inbox", async () => {
+  const { runtime, ledger, say, hangUp } = await unlockedLine(false);
+  const request = await say("Check what's on my screen.");
+  await hangUp();
+  runtime.handleLastWordsDropped({ ...request, text: request.instruction });
+  await until(() => ledger.phoneErrands.listInboxItems({ kind: "job_result" }).length > 0);
+  expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toMatchObject([
+    { title: request.instruction, job: { status: "failed" }, state: "unread" },
+  ]);
+});
+
+test("if the owner's words were lost, tell them after hang-up instead of waiting for a transcript", async () => {
+  const agent = await unlockedLine(true);
+  const { runtime, fixture, hangUp, say, done } = agent;
+  const goal = await tickets(agent);
+  const request = await say("Stop looking for tickets.");
+  fixture.callToolFor(request.instruction, "objectives", {
+    request: { action: "pause", id: goal.id, expectedRevision: goal.read().revision },
+  });
+  await hangUp();
+  await runtime.handleOpenAiFunctionCall({
+    ...request,
+    afterHangUp: true,
+    isLasting: true,
+    said: [{ ...request.said[0]!, startMs: 9000 }],
+  });
+  await done(1);
+  const result = fixture.requests.at(-1)!.toolOutputs.at(-1);
+  expect(result).toContain("Tell the owner in chat");
+  expect(result).not.toContain("Retry");
+  expect(goal.read().isPaused).toBeFalsy();
+});

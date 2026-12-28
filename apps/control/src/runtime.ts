@@ -406,6 +406,7 @@ import {
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
+import type { ObjectiveLine } from "./objective-purchase.ts";
 import { ObjectiveTool, objectiveBrief } from "./objective-tool.ts";
 import { ThreadObjectives } from "./objective-access.ts";
 import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts";
@@ -1821,10 +1822,7 @@ type DispatchStart = {
     /** Whether the owner who delegated this by voice still holds the conversation. */
     ownerHolds?: () => boolean;
     /** A saved owner turn can still change an objective after this unlocked call ends. */
-    phoneObjectives?: {
-      line: () => Promise<string | undefined>;
-      afterHangUp: () => boolean;
-    };
+    phoneObjectives?: ObjectiveLine;
     scope: DaemonToolScope;
     trigger: DaemonToolTrigger;
     allowVoicePlugins?: boolean;
@@ -4013,6 +4011,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     unlockNotified?: boolean;
     /** Identifies only the turns recorded after this particular line was unlocked. */
     purchaseCall?: string;
+    /** A final scrub can finish after the phone session has been unregistered. */
+    saving?: Promise<void>;
     /** True once the permanent lockout update + broadcast have been emitted. */
     lockoutNotified?: boolean;
     /** Regular owner persona ID activated upon `owner_locked` -> `owner_unlocked`. */
@@ -4420,7 +4420,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
   const purchaseLine = (sessionId: string, entry: RegisteredPhoneTrustSession) => {
     return async () => {
-      await phoneTurnQueues.get(sessionId);
+      await entry.saving;
       // Hanging up does not retract a saved turn. A new call cannot lend this one its words.
       const current = phoneTrustSessions.get(sessionId);
       if (
@@ -4779,11 +4779,33 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const hungUpCalls = new Map<
     string,
-    { sessionId: string; connection: OpenAiConnection; goesOn: boolean }
+    {
+      sessionId: string;
+      connection: OpenAiConnection;
+      goesOn: boolean;
+      line?: RegisteredPhoneTrustSession;
+    }
   >();
+  const unlockedLine = (sessionId: string) => {
+    const line = phoneTrustSessions.get(sessionId);
+    const meta = phoneCallMeta.get(sessionId);
+    return line?.gate.authState === "owner_unlocked" &&
+      line.gate.trustTier === "owner" &&
+      meta?.callDirection !== "outbound" &&
+      !meta?.errandId
+      ? line
+      : undefined;
+  };
+  const lastLine = (sessionId: string, providerSessionId: string) => {
+    const ended = hungUpCalls.get(providerSessionId);
+    return ended?.sessionId === sessionId && !phoneTrustSessions.has(sessionId)
+      ? ended.line
+      : undefined;
+  };
   const keepHungUpCall = (sessionId: string, connection: OpenAiConnection, goesOn = false) => {
     const { providerSessionId } = connection;
-    hungUpCalls.set(providerSessionId, { sessionId, connection, goesOn });
+    const line = unlockedLine(sessionId);
+    hungUpCalls.set(providerSessionId, { sessionId, connection, goesOn, ...(line && { line }) });
     setTimeout(() => hungUpCalls.delete(providerSessionId), 120_000).unref();
   };
   /** The owner hung up while the call waited for new media. What it left to do starts now. */
@@ -4798,7 +4820,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     voiceSessionId,
     providerSessionId,
   }: Pick<FunctionCall, "voiceSessionId" | "providerSessionId">) => {
-    const connection = hungUpCalls.get(providerSessionId)?.connection;
+    const ended = hungUpCalls.get(providerSessionId);
+    if (ended?.sessionId !== voiceSessionId || (ended.connection.isPhoneCall && !ended.line))
+      return;
+    const connection = ended.connection;
     const current = ledger.currentSessionConnection(voiceSessionId);
     if (
       closing ||
@@ -7151,7 +7176,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     closedOpenAiCalls.set(connection.providerSessionId, closed);
     // Keep the original epoch for result delivery, and flush speech on the current control epoch.
     connection.connectionEpoch = transcriptEpoch;
-    const hungUp = !recovering && !closing && isPrivateConversation(sessionId);
+    const hungUp =
+      !recovering &&
+      !closing &&
+      (connection.isPhoneCall ? !!unlockedLine(sessionId) : isPrivateConversation(sessionId));
     if (hungUp) keepHungUpCall(sessionId, connection);
     const settled = options.openAiRealtime!.closeCall(sessionId, { hungUp });
     if (!recovering) endCallCard(sessionId, connection, wasOwnerStandardCall && !closing);
@@ -7749,7 +7777,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     },
                     service.checkingObjective,
                     options.objectiveBrain?.browse,
-                    phoneObjectives?.line,
+                    phoneObjectives,
                   )
                 : undefined;
             claimed.objectives = objectives;
@@ -16480,6 +16508,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     drainSoon();
   };
 
+  // The gateway can drop a request before the call's transcript has been scrubbed.
+  const alertLastRequest = (
+    sessionId: string,
+    providerId: string,
+    callId: string,
+    text: string,
+  ) => {
+    const line = hungUpCalls.get(providerId)?.line;
+    if (!line) return jobAlerts.notStarted(sessionId, text, callId);
+    void line.gate.sanitizeTranscript(text).then(
+      (title) => jobAlerts.notStarted(sessionId, title, callId),
+      () => jobAlerts.notStarted(sessionId, "Your last phone request", callId),
+    );
+  };
+
   /** Her last words. Nobody is on the call to hear that they could not be acted on. */
   const handleLastWords = async (call: FunctionCall, comesAfter = false): Promise<void> => {
     const providerCall = [
@@ -16515,14 +16558,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? NOT_DONE.has(untold)
       : failure !== undefined && !ledger.delegationForProviderCall(...providerCall);
     if (lost || ledger.delegationSteerForProviderCall(...providerCall)?.state === "failed")
-      jobAlerts.notStarted(call.voiceSessionId, call.instruction ?? "", call.providerCallId);
+      alertLastRequest(...providerCall, call.instruction ?? "");
     if (failure && !untold) throw failure;
   };
 
   /** She asked for something on her screen as she hung up. That ended with the call. */
   const handleLastWordsDropped: NonNullable<LiveGatewayOptions["onRequestDropped"]> = (request) => {
     if (resumeHungUpCall(request))
-      jobAlerts.notStarted(request.voiceSessionId, request.text, request.providerCallId);
+      alertLastRequest(
+        request.voiceSessionId,
+        request.providerSessionId,
+        request.providerCallId,
+        request.text,
+      );
   };
 
   const handleOpenAiFunctionCall = async (request: FunctionCall): Promise<void> => {
@@ -16613,7 +16661,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     /** A new request waits for the work that is under way, and does not fail because of it. */
     comesAfter = false,
   ): Promise<void> => {
-    const phoneEntry = phoneTrustSessions.get(call.voiceSessionId);
+    const phoneEntry = call.afterHangUp
+      ? lastLine(call.voiceSessionId, call.providerSessionId)
+      : phoneTrustSessions.get(call.voiceSessionId);
     const externalPhoneSession = sessionTrustTier(call.voiceSessionId) === "external_phone";
     const ownerLockedPhone = sessionAuthState(call.voiceSessionId) === "owner_locked";
     if (call.name === "prepare_context") {
@@ -16987,7 +17037,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // owner first, and hears nothing of it: their request goes to the owner as a message.
     const isCaller = externalPhoneSession && connection.callerNumber !== undefined;
     const ownerLine =
-      phoneEntry?.gate.authState === "owner_unlocked" && !externalPhoneSession
+      phoneEntry &&
+      !externalPhoneSession &&
+      (call.afterHangUp || phoneEntry === unlockedLine(voiceSessionId))
         ? purchaseLine(voiceSessionId, phoneEntry)
         : undefined;
     let sanitizedDelegateInstruction = call.instruction;
@@ -17022,7 +17074,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       );
     };
     const phoneObjectives = ownerLine && {
-      line: ownerLine,
+      callId: ownerLine,
       afterHangUp: () =>
         !phoneTrustSessions.has(voiceSessionId) &&
         !isPhoneCallSessionId(voiceSessionId) &&
@@ -17106,7 +17158,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }),
       );
     // The caller can have hung up by now, and the session then no longer says that it was theirs.
-    if (!externalPhoneSession && isPrivateConversation(voiceSessionId))
+    if (!externalPhoneSession && (ownerLine || isPrivateConversation(voiceSessionId)))
       jobAlerts.track(voiceSessionId, delegatedTaskId);
     turnLedger?.linkRequest(call, delegatedTaskId, commandId);
     const pending = ledger.taskDispatchForCommand(commandId);
@@ -17304,11 +17356,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (
           phoneEntry &&
           optionsOverride?.preSanitized &&
-          phoneTrustSessions.get(turn.voiceSessionId) === phoneEntry &&
-          phoneEntry.gate.authState === "owner_unlocked" &&
-          connection.providerSessionIds?.has(turn.providerSessionId) &&
-          phoneCallMeta.get(turn.voiceSessionId)?.callDirection !== "outbound" &&
-          !phoneCallMeta.get(turn.voiceSessionId)?.errandId
+          (unlockedLine(turn.voiceSessionId) ??
+            lastLine(turn.voiceSessionId, turn.providerSessionId)) === phoneEntry &&
+          connection.providerSessionIds?.has(turn.providerSessionId)
         )
           ledger.objectives.purchases.notePhoneTurn(
             turn.voiceSessionId,
@@ -17353,10 +17403,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (turn.analysis) return Promise.resolve();
     // Snapshot the gate and locked state synchronously at enqueue time so unregister or unlock
     // races before the async callback runs can NEVER leak raw passphrases or mark them eligible.
-    const capturedEntry = phoneTrustSessions.get(turn.voiceSessionId);
+    const capturedEntry =
+      phoneTrustSessions.get(turn.voiceSessionId) ??
+      lastLine(turn.voiceSessionId, turn.providerSessionId);
     const lockedAtEnqueue = sessionAuthState(turn.voiceSessionId) === "owner_locked";
     const externalAtEnqueue = sessionTrustTier(turn.voiceSessionId) !== "owner";
-    const prior = phoneTurnQueues.get(turn.voiceSessionId) ?? Promise.resolve();
+    const prior =
+      phoneTurnQueues.get(turn.voiceSessionId) ?? capturedEntry?.saving ?? Promise.resolve();
     const next = prior.then(async () => {
       const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
       // The passphrase opens the call it was said on, never the next one on this session. A call
@@ -17456,6 +17509,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const tracked = next.catch((error: unknown) => {
       options.onError?.(error);
     });
+    if (capturedEntry) capturedEntry.saving = tracked;
     phoneTurnQueues.set(turn.voiceSessionId, tracked);
     awaitLastWords(turn.voiceSessionId, turn.providerSessionId, tracked);
     return next;

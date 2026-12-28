@@ -14,7 +14,12 @@ import { z } from "zod";
 import { previewLookups } from "./objective-evidence.ts";
 import type { PurchaseJudge } from "@overseer/provider-openai";
 import { phonePurchaseSource } from "./objective-purchase-store.ts";
-import { allowPurchase, allowPurchaseSchema, missingPhoneTurn } from "./objective-purchase.ts";
+import {
+  allowPurchase,
+  allowPurchaseSchema,
+  missingPhoneTurn,
+  type ObjectiveLine,
+} from "./objective-purchase.ts";
 import type { Browse } from "./objective-browse.ts";
 import type { Ledger } from "./ledger.ts";
 import { ThreadObjectives, type ObjectiveRequest } from "./objective-access.ts";
@@ -125,7 +130,7 @@ export class ObjectiveTool {
     private readonly turn: () => TurnRef | TurnRef[] | undefined,
     private readonly running: (id: string) => boolean,
     private readonly browse?: Browse,
-    private readonly purchaseLine?: () => Promise<string | undefined>,
+    private readonly phone?: ObjectiveLine,
   ) {}
   // The thread may first be bound during dispatch.
   get thread() {
@@ -159,14 +164,14 @@ export class ObjectiveTool {
         judge,
         signal,
         timeZone,
-        this.purchaseLine,
+        this.phone,
       );
       if ("data" in result && result.data.ok) this.touched.add(request.id);
       return result;
     }
     const changing = request.action !== "open" && request.action !== "list";
-    const line = changing ? this.purchaseLine : undefined;
-    const phoneCall = line && (await line());
+    const line = changing ? this.phone : undefined;
+    const phoneCall = line && (await line.callId());
     const words = changing && !silent ? this.turn() : undefined;
     const turn = Array.isArray(words) ? words.at(-1) : words;
     if (
@@ -176,7 +181,7 @@ export class ObjectiveTool {
         !turn ||
         !phonePurchaseSource(this.ledger.database, turn, phoneCall))
     )
-      return missingPhoneTurn;
+      return missingPhoneTurn(line);
     const read = () => {
       if (request.action === "list") {
         const listed = this.thread.list({
