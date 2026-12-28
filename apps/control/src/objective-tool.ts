@@ -13,6 +13,7 @@ import {
 import { z } from "zod";
 import { previewLookups } from "./objective-evidence.ts";
 import type { PurchaseJudge } from "@overseer/provider-openai";
+import { phonePurchaseSource } from "./objective-purchase-store.ts";
 import { allowPurchase, allowPurchaseSchema, missingPhoneTurn } from "./objective-purchase.ts";
 import type { Browse } from "./objective-browse.ts";
 import type { Ledger } from "./ledger.ts";
@@ -163,11 +164,19 @@ export class ObjectiveTool {
       if ("data" in result && result.data.ok) this.touched.add(request.id);
       return result;
     }
-    let phoneCall: string | undefined;
-    if (this.purchaseLine && request.action !== "open" && request.action !== "list") {
-      phoneCall = await this.purchaseLine();
-      if (!phoneCall || signal.aborted) return missingPhoneTurn;
-    }
+    const changing = request.action !== "open" && request.action !== "list";
+    const line = changing ? this.purchaseLine : undefined;
+    const phoneCall = line && (await line());
+    const words = changing && !silent ? this.turn() : undefined;
+    const turn = Array.isArray(words) ? words.at(-1) : words;
+    if (
+      line &&
+      (!phoneCall ||
+        signal.aborted ||
+        !turn ||
+        !phonePurchaseSource(this.ledger.database, turn, phoneCall))
+    )
+      return missingPhoneTurn;
     const read = () => {
       if (request.action === "list") {
         const listed = this.thread.list({
@@ -201,14 +210,9 @@ export class ObjectiveTool {
           }
         );
       }
-      const words = silent ? undefined : this.turn();
       const result = change(
         this.thread,
-        {
-          turn: Array.isArray(words) ? words.at(-1) : words,
-          sources,
-          ...(phoneCall && { phoneCall }),
-        },
+        { turn, sources, ...(phoneCall && { phoneCall }) },
         this.#seenOpen,
         request,
       );

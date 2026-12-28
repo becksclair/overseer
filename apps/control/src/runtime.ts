@@ -1820,6 +1820,11 @@ type DispatchStart = {
   foregroundTools?: {
     /** Whether the owner who delegated this by voice still holds the conversation. */
     ownerHolds?: () => boolean;
+    /** A saved owner turn can still change an objective after this unlocked call ends. */
+    phoneObjectives?: {
+      line: () => Promise<string | undefined>;
+      afterHangUp: () => boolean;
+    };
     scope: DaemonToolScope;
     trigger: DaemonToolTrigger;
     allowVoicePlugins?: boolean;
@@ -4413,14 +4418,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
       return { trustTier: "owner" };
     };
-  const purchaseLine = (sessionId: string) => {
-    const entry = phoneTrustSessions.get(sessionId);
+  const purchaseLine = (sessionId: string, entry: RegisteredPhoneTrustSession) => {
     return async () => {
       await phoneTurnQueues.get(sessionId);
       // Hanging up does not retract a saved turn. A new call cannot lend this one its words.
       const current = phoneTrustSessions.get(sessionId);
       if (
-        entry &&
         (!current || current === entry) &&
         entry.gate.authState === "owner_unlocked" &&
         entry.gate.trustTier === "owner"
@@ -7716,14 +7719,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               foregroundTools?.allowVoicePlugins &&
               !attachments.length,
             );
+            const phoneObjectives = foregroundTools?.phoneObjectives;
             const objectives =
               objectiveRunner &&
               isTold &&
               foregroundTools &&
               !inline &&
-              (currentPhoneTrust
-                ? currentPhoneTrust.authState === "owner_unlocked"
-                : (effectiveTrigger === "user" || allowVoicePlugins) &&
+              (phoneObjectives
+                ? currentPhoneTrust?.authState === "owner_unlocked" || phoneObjectives.afterHangUp()
+                : !currentPhoneTrust &&
+                  (effectiveTrigger === "user" || allowVoicePlugins) &&
                   isPrivateTask(claimed) &&
                   isOwnerThere(claimed.sessionId))
                 ? new ObjectiveTool(
@@ -7744,7 +7749,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     },
                     service.checkingObjective,
                     options.objectiveBrain?.browse,
-                    currentPhoneTrust ? purchaseLine(claimed.sessionId) : undefined,
+                    phoneObjectives?.line,
                   )
                 : undefined;
             claimed.objectives = objectives;
@@ -7777,6 +7782,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     currentPhoneTrust,
                     {
                       objectives,
+                      ...(phoneObjectives && {
+                        phoneObjectiveRuns: () => runs() && phoneObjectives.afterHangUp(),
+                      }),
                       onBound: (names, left) => {
                         bound = names;
                         rights = left;
@@ -16981,6 +16989,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // There is one operator for everybody. A caller does not wait for other work, which may need the
     // owner first, and hears nothing of it: their request goes to the owner as a message.
     const isCaller = externalPhoneSession && connection.callerNumber !== undefined;
+    const ownerLine =
+      phoneEntry?.gate.authState === "owner_unlocked" && !externalPhoneSession
+        ? purchaseLine(voiceSessionId, phoneEntry)
+        : undefined;
     let sanitizedDelegateInstruction = call.instruction;
     let goodbye: Awaited<ReturnType<typeof endsCall>> | undefined;
     const prepare = async () => {
@@ -17011,6 +17023,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ownsSessionSince(ledger.database, voiceSessionId, connection.ownerEventId) &&
         ledger.actionSession(voiceSessionId) !== null
       );
+    };
+    const phoneObjectives = ownerLine && {
+      line: ownerLine,
+      afterHangUp: () =>
+        !phoneTrustSessions.has(voiceSessionId) &&
+        !isPhoneCallSessionId(voiceSessionId) &&
+        ownerHolds(),
     };
     const delegationId = crypto.randomUUID();
     const delegatedTaskId = crypto.randomUUID();
@@ -17129,7 +17148,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
         : undefined,
       foregroundTools:
-        toolContext && (isCurrentCall() || ((call.afterHangUp || isHeld) && ownerHolds()))
+        toolContext &&
+        (isCurrentCall() || ((ownerLine || call.afterHangUp || isHeld) && ownerHolds()))
           ? {
               scope: {
                 ...toolContext,
@@ -17140,7 +17160,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               trigger: "read-only",
               allowVoicePlugins: !externalPhoneSession,
               isCurrent: isCurrentCall,
-              ...(isPrivateConversation(voiceSessionId) && { ownerHolds }),
+              ...(phoneObjectives
+                ? { phoneObjectives }
+                : isPrivateConversation(voiceSessionId) && { ownerHolds }),
             }
           : undefined,
     });

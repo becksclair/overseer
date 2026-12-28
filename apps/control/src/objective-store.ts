@@ -291,7 +291,7 @@ export class ObjectiveStore {
   create(input: ObjectiveCreate, author: ObjectiveAuthor): ObjectiveResult {
     return this.#change(author, undefined, (now) => {
       const { title, goal, seenOpen, until, ...changes } = objectiveCreateSchema.parse(input);
-      if (!author.turn || !ownerWords(this.#database, author.turn))
+      if (!author.turn || !this.#ownerTurn(author))
         throw new Refused({
           ok: false,
           reason: "needs_owner",

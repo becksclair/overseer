@@ -7671,6 +7671,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       phoneTrust?: ExternalPhoneBindOptions,
       bindOptions?: {
         objectives?: ObjectiveTool;
+        /** Only the objective tool outlives an unlocked phone line. */
+        phoneObjectiveRuns?: () => boolean;
         skipDeferredWrap?: boolean;
         /**
          * Told every tool the request got, also those that wait behind the tool search, and how to
@@ -7708,8 +7710,40 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const scopeKey = daemonToolScopeKey(expected);
       const { progress } = bindOptions ?? {};
       const sameOwner = () => sameDispatchOwner(expected);
-      // The owner may hang up between handing the job over and this.
-      if (!(isCurrentRun() && sameOwner()) && !bindOptions?.afterCall?.jobRuns()) return;
+      const invokeObjective = (
+        objectives: ObjectiveTool,
+        args: unknown,
+        call: Parameters<OperatorToolBinding["invoke"]>[2],
+        sources: Sources,
+      ) =>
+        objectives.invoke(
+          args,
+          joinSources([sources, call.sources ?? []]),
+          progress?.().isOwnerSilent === true,
+          options.judgePurchase,
+          call.signal,
+          ownerClock.timeZone,
+        );
+      // A phone request can be between delegation and binding when the owner hangs up.
+      const phoneObjectiveRuns = () =>
+        !!bindOptions?.objectives && bindOptions.phoneObjectiveRuns?.() === true;
+      if (!(isCurrentRun() && sameOwner()) && !bindOptions?.afterCall?.jobRuns()) {
+        const objectives = bindOptions?.objectives;
+        if (!objectives || !phoneObjectiveRuns()) return;
+        return {
+          tools: objectives.tools,
+          async invoke(name, args, call) {
+            if (
+              name !== objectiveTool.name ||
+              !(await admissionAccepted) ||
+              call.signal?.aborted ||
+              !phoneObjectiveRuns()
+            )
+              return REQUEST_OVER;
+            return invokeObjective(objectives, args, call, bindOptions.givenSources?.() ?? []);
+          },
+        };
+      }
       const requestLives = () => {
         if (!isCurrentRun()) return false;
         if (ephemeralReplay) return sameOwner();
@@ -8886,7 +8920,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ],
         async invoke(name, args, call) {
           const words = requestWords();
-          const runs = () => (isCurrentRun() && sameOwner()) || outlivesCall(name);
+          const continuingObjective = () => name === objectiveTool.name && phoneObjectiveRuns();
+          const runs = () =>
+            (isCurrentRun() && sameOwner()) || outlivesCall(name) || continuingObjective();
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
           const refusal = refusedAddress(name, args);
@@ -8934,16 +8970,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return result;
           }
           if (objectives && name === objectiveTool.name) {
-            if (unlocked ? !stillUnlocked() : !jobContinues()) return denied;
+            if (unlocked ? !stillUnlocked() && !continuingObjective() : !jobContinues())
+              return denied;
             turnTainted = true;
-            const result = await objectives.invoke(
-              args,
-              joinSources([drawnOn(), call.sources ?? []]),
-              progress?.().isOwnerSilent === true,
-              options.judgePurchase,
-              call.signal,
-              ownerClock.timeZone,
-            );
+            const result = await invokeObjective(objectives, args, call, drawnOn());
             // An earlier owner turn can have supplied the page. Only the tracked read can tell
             // us what is still visible to this request. A write cannot vouch for its own URL.
             if ("data" in result && result.data && "origin" in result.data)

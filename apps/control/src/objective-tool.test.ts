@@ -12,6 +12,7 @@ import {
   onCleanup,
   outcomes,
 } from "./brain-driver-daemon.ts";
+import { openAiCall } from "./runtime-fixture.ts";
 import { readConversation } from "./said-elsewhere.ts";
 import { beginDeletion, reset } from "./main-conversation-fixture.ts";
 import { task } from "./brain-driver-fixture.ts";
@@ -45,17 +46,32 @@ async function owner(
   enabled = true,
   ownerWeb?: ControlServiceOptions["ownerWeb"],
   judgePurchase?: PurchaseJudge,
+  beforeThread?: (sessionId: string) => Promise<void>,
 ) {
   const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
   const ledger = openLedger("brain");
   onCleanup(() => ledger.close());
   const calls = new FakePhoneRealtime();
-  const { runtime } = await start(ledger, undefined, true, async () => "complete", undefined, {
-    ownerWeb,
-    objectiveRunner: enabled ? idle : undefined,
-    judgePurchase,
-    openAiRealtime: calls,
-  });
+  const { runtime } = await start(
+    ledger,
+    undefined,
+    true,
+    async () => "complete",
+    (manager) => {
+      if (!beforeThread) return;
+      const create = manager.create.bind(manager);
+      manager.create = async (...args) => {
+        await beforeThread(args[0]);
+        return create(...args);
+      };
+    },
+    {
+      ownerWeb,
+      objectiveRunner: enabled ? idle : undefined,
+      judgePurchase,
+      openAiRealtime: calls,
+    },
+  );
   onCleanup(() => runtime.close());
   const sessionId = "owner";
   const chat = await connect(runtime.port!, sessionId, { type: "start", owner: "desktop" });
@@ -515,6 +531,12 @@ test.each(["before payment", "with an uncertain payment"])(
 test.each([
   "pause",
   "pause chat grant",
+  "withdraw before tools",
+  "withdraw before invoke",
+  "buy before tools",
+  "buy before invoke",
+  "start on phone",
+  "late withdrawal",
   "lower chat grant",
   "pause on call",
   "end on call",
@@ -530,6 +552,11 @@ test.each([
 ] as const)(
   "an unlocked owner manages a purchase without sharing the phone call, %s",
   async (action) => {
+    const beforeTools = action === "withdraw before tools" || action === "buy before tools";
+    const beforeInvoke = action === "withdraw before invoke" || action === "buy before invoke";
+    const reached = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    onCleanup(() => release.resolve());
     const turns: Parameters<PurchaseJudge>[0][] = [];
     const {
       ledger,
@@ -550,6 +577,12 @@ test.each([
             }
             return action !== "disagree";
           },
+      async (id) => {
+        if (id === "inbound" && beforeTools) {
+          reached.resolve();
+          await release.promise;
+        }
+      },
     );
     const concert = "Lanterns at Lake Hall";
     await ask("Keep an eye on Lanterns at Lake Hall.", {
@@ -569,7 +602,11 @@ test.each([
       expires: "2099-01-02T18:00:00Z",
     };
     const read = () => ledger.objectives.read(id)!;
-    const chatGrant = action === "lower chat grant" || action === "pause chat grant";
+    const withdrawChat =
+      action === "pause chat grant" ||
+      action === "withdraw before tools" ||
+      action === "withdraw before invoke";
+    const chatGrant = action === "lower chat grant" || withdrawChat;
     if (chatGrant) {
       await ask(
         "Buy two Lanterns tickets from the venue for up to 100 euros total, until January 2, 2099 at 18 UTC.",
@@ -629,25 +666,72 @@ test.each([
     const gate = runtime.phoneTrustGate(sessionId)!;
     expect((await gate.handleCallerUtterance(ownerPassphrase)).outcome).toBe("unlocked");
     expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+    const request = async (
+      fields: Pick<
+        Parameters<typeof runtime.handleOpenAiFunctionCall>[0],
+        "providerCallId" | "said" | "instruction"
+      >,
+    ) => {
+      const n = outcomes(ledger, sessionId).length;
+      const before = fixture.requests.length;
+      const ready = beforeInvoke ? fixture.nextRequest() : reached.promise;
+      if (beforeInvoke) fixture.pause();
+      const sent = runtime.handleOpenAiFunctionCall({ ...call, ...fields });
+      if (beforeTools || beforeInvoke) {
+        try {
+          await ready;
+          expect(
+            (await openAiCall(runtime, "DELETE", { sessionId, connectionEpoch: phone.epoch })).ok,
+          ).toBe(true);
+          phone.close();
+        } finally {
+          release.resolve();
+          if (beforeInvoke) fixture.resume();
+        }
+      }
+      await sent;
+      await until(() => outcomes(ledger, sessionId).length > n);
+      expect(fixture.requests[before]!.tools).toContain("objectives");
+      if (beforeTools) expect(fixture.requests[before]!.tools).toEqual(["objectives"]);
+    };
+    if (action === "start on phone") {
+      const said = { ...locked, startMs: 2300 };
+      const text = "Keep checking for my rental car too.";
+      runtime.recordVoiceTurn({ ...said, voiceSessionId: sessionId, text, sources: [] });
+      const event = await settledTurn(ledger, sessionId, said);
+      fixture.callToolFor(text, "objectives", { request: startRequest });
+      await request({ providerCallId: "new", instruction: text, said: [said] });
+      const fresh = ledger.objectives.list().find((row) => row.title === title)!;
+      expect(ledger.objectives.read(fresh.id)?.origin).toEqual({ id: event.eventId, sessionId });
+      expect(ledger.objectives.origin(ledger.objectives.read(fresh.id)!)).toBeNull();
+      expect(ledger.conversation.has(sessionId)).toBe(false);
+      expect(JSON.stringify(readConversation(ledger.database, chatId).lines)).not.toContain(text);
+      reset(ledger, sessionId);
+      expect(ledger.objectives.read(fresh.id)?.isUnconfirmed).toBe(true);
+      return;
+    }
     const withdraw = async (change: object) => {
       const withdrawal = { providerSessionId, role: "user" as const, startMs: 5000 };
       const text = "Actually don't buy them after all.";
+      if (action === "late withdrawal") {
+        fixture.callToolFor(text, "objectives", {
+          request: { ...change, id, expectedRevision: read().revision },
+        });
+        await request({ instruction: text, providerCallId: "early", said: [withdrawal] });
+        expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain(
+          "Retry when the transcript arrives",
+        );
+        expect(ledger.objectives.purchases.permission(read())).toBeDefined();
+      }
       runtime.recordVoiceTurn({ ...withdrawal, voiceSessionId: sessionId, text, sources: [] });
       await settledTurn(ledger, sessionId, withdrawal);
       fixture.callToolFor(text, "objectives", {
         request: { ...change, id, expectedRevision: read().revision },
       });
-      const n = outcomes(ledger, sessionId).length;
-      await runtime.handleOpenAiFunctionCall({
-        ...call,
-        instruction: text,
-        providerCallId: "withdraw",
-        said: [withdrawal],
-      });
-      await until(() => outcomes(ledger, sessionId).length > n);
+      await request({ instruction: text, providerCallId: "withdraw", said: [withdrawal] });
       expect(ledger.objectives.purchases.permission(read())).toBeUndefined();
     };
-    if (action === "pause chat grant") {
+    if (withdrawChat) {
       await withdraw({ action: "pause" });
       expect(read().isPaused).toBe(true);
       return;
@@ -662,7 +746,6 @@ test.each([
     runtime.recordVoiceTurn({ ...said, voiceSessionId: sessionId, text: spoken, sources: [] });
     const event = await settledTurn(ledger, sessionId, said);
     expect(ledger.objectives.origin({ origin: { id: event.eventId, sessionId } })).toBeNull();
-    const before = fixture.requests.length;
     fixture.callToolFor(instruction, "objectives", {
       request: {
         action: "allow_purchase",
@@ -672,13 +755,11 @@ test.each([
         next: startRequest.next,
       },
     });
-    await runtime.handleOpenAiFunctionCall({
-      ...call,
+    await request({
+      instruction,
       providerCallId: "after",
       said: [action === "locked" ? locked : said],
     });
-    await until(() => outcomes(ledger, sessionId).length > 0);
-    expect(fixture.requests[before]!.tools).toContain("objectives");
     if (action === "locked") {
       expect(turns).toEqual([]);
       expect(ledger.objectives.purchases.permission(read())).toBeUndefined();
@@ -709,7 +790,9 @@ test.each([
     expect(read().limits.at(-1)?.from).not.toContainEqual({ id: lockedEvent.eventId, sessionId });
     expect(ledger.objectives.purchases.permission(read())?.terms.maxTotal).toBe(90);
     expect(ledger.objectives.origin({ origin: { id: event.eventId, sessionId } })).toBeNull();
-    if (action === "hang up" || action === "lower chat grant") return;
+    if (action === "hang up" || action === "lower chat grant" || beforeTools || beforeInvoke)
+      return;
+    if (action === "late withdrawal") return withdraw({ action: "pause" });
     if (action === "pause on call" || action === "end on call" || action === "remove on call") {
       const change =
         action === "pause on call"
