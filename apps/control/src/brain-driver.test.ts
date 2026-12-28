@@ -1242,6 +1242,9 @@ describe("brain driver", () => {
           expect(history).not.toContain(target.bundleId);
           expect(history).not.toContain("image_url");
           expect(history).not.toContain("windowLookup");
+          expect(
+            ledger.replay(id, 0).events.find((e) => e.type === "TaskAccepted")?.payload,
+          ).toMatchObject({ submission: { text: "/look" } });
           expect(history).not.toContain("Unverified screenshot.");
         } else expect(outcome?.type).toBe("TaskFailed");
       }
@@ -2439,11 +2442,11 @@ describe("brain driver", () => {
           delegation: { id: "visual-1", type: "delegation", target: "client" },
         });
         await timers.until(() => calls.length > 0);
+        const correction =
+          scenario !== "independent"
+            ? "No, use Ready instead."
+            : "Create a diagram with an arrow in the drawing window.";
         if (isReplacement) {
-          const correction =
-            scenario !== "independent"
-              ? "No, use Ready instead."
-              : "Create a diagram with an arrow in the drawing window.";
           if (delivered) {
             if (resumed) {
               await timers.until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial));
@@ -2749,7 +2752,11 @@ describe("brain driver", () => {
           ).toEqual(
             [
               ...replies.map((t) => t.text),
-              "My favourite fruit is a peach.",
+              [
+                "My favourite fruit is a peach.",
+                question,
+                ...(isReplacement ? [correction] : []),
+              ].join("\n"),
               "Synthetic private reply",
             ].toSorted(),
           );
@@ -3327,7 +3334,7 @@ describe("brain driver", () => {
                 .replay(sessionId, 0)
                 .events.find((e) => e.eventId === "voice:synthetic-provider:user:200")
                 ?.ingestionPolicy,
-            ).toBe("exclude");
+            ).toBe("eligible");
           }
           fixture.answer(() => "Synthetic work result");
           say("input", 300, "Run the fixture");
@@ -3374,7 +3381,9 @@ describe("brain driver", () => {
           ).toEqual(
             [
               ...captured(ledger, sessionId).map((row) => row.text),
-              "Synthetic question\nRun the fixture\nMore caller speech",
+              scenario === "named"
+                ? "Synthetic question\nInspect the fixture\nRun the fixture\nMore caller speech"
+                : "Synthetic question\nRun the fixture\nMore caller speech",
               scenario === "named"
                 ? "Synthetic answer\nSynthetic visual detail\nSpoken work result"
                 : "Synthetic answer\nSpoken work result",

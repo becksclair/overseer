@@ -666,11 +666,7 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
       const c = await noted(kind);
       c.gateway.clearVisualSnapshot({ voiceSessionId: SESSION });
       c.she(35_500, 37_000, REPEATED);
-      if (kind === "Mac window") {
-        // Clearing the window cut off a pending question before it could be judged.
-        await turnEnds();
-        expect(c.turns.filter((t) => t.text === REPEATED)).toEqual([]);
-      } else await c.isShown(REPEATED);
+      await c.isShown(REPEATED);
     });
 
     test("what she says after a long silence is published", async () => {

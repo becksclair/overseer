@@ -406,7 +406,7 @@ export type LiveTurn = {
   endMs: number;
   /** Visual Q&A stays separate in the live dialogue used to judge requests. */
   visual?: boolean;
-  /** A resolved visual answer. Keep its words with their sources. */
+  /** A resolved visual exchange. The owner's speech remains their own. */
   shown?: true;
   /** True for Analysis Mode turns, which stay excluded from Hindsight capture and context snapshots. */
   analysis?: boolean;
@@ -948,7 +948,7 @@ type DialogueTurn = {
   visual?: boolean;
   /** True while an unclassified user turn is provisionally excluded on a screen-capable call. */
   provisionalVisual?: boolean;
-  /** A resolved look stays separate in the live dialogue, but its answer can be saved. */
+  /** A resolved look stays separate in live dialogue. Both speakers’ words can be saved. */
   shown?: true;
   /** Why a provisional turn still needs to be judged for the screen, or stayed out. */
   unsettled?: "unsure" | "failed" | "aside" | "hang_up" | "screen" | "desktop";
@@ -1025,6 +1025,8 @@ type DialogueTurn = {
   sendsMessage?: true;
   /** The judge heard only a listening sound or brief acknowledgement. */
   acknowledgement?: true;
+  /** The classifier identified speech to someone else. */
+  ambient?: true;
   startMs?: number;
   endMs?: number;
   /** Wall-clock timestamp (`Date.now()`) when this turn finished. */
@@ -2448,10 +2450,6 @@ export type LiveCallStart = {
 export type MemoryObserver = {
   /** The call now holds something that may not be named, so none of her replies may be kept. */
   contextUnnamed(call: SessionIds): void;
-  /** This turn of the owner may be about the screen. Hold capture until it is resolved. */
-  turnUndecided(call: SessionIds, startMs: number): void;
-  /** The question was settled as ordinary speech or a look with a known source. */
-  turnResolved(call: SessionIds, startMs: number): void;
   /** Nothing is open any more about whether a turn belongs in the conversation. */
   turnsSettled(call: SessionIds): void;
   /** The call ended before its last turns were settled, and not because the owner hung up. */
@@ -2497,7 +2495,10 @@ export class OpenAiLiveGateway {
 
   /** What a call left open when it ended is settled by `settleLastWords`. */
   private noteSettled(call: ActiveCall) {
-    if (!call.closed && !this.hasUnsettledTurns(call)) this.settleTurns(call);
+    // A Mac answer can be waiting for its question to be recorded. Settle that question
+    // before waiting for the answer, or both would be held until hang-up.
+    if (!call.closed && !call.unrouted?.size && !call.settling.size && !call.screenRetries.size)
+      this.settleTurns(call);
   }
 
   /**
@@ -2586,10 +2587,13 @@ export class OpenAiLiveGateway {
     return (turn.resets ?? 0) < (this.resets.get(call.voiceSessionId) ?? 0);
   }
 
-  /** Only unresolved visual turns still limit the rest of the call. */
+  /** A routing doubt can leave a turn out of live dialogue, but both outcomes can be saved. */
   private settleTurns(call: ActiveCall) {
-    if (call.provisional.some((turn) => turn.visual && !turn.shown)) call.sources.add("kept-out");
-    this.memoryObserver?.turnsSettled(call);
+    for (const turn of call.provisional)
+      if (turn.visual && !turn.shown) this.resolveLook(call, turn);
+    // At hang-up, publish any remaining answers after the questions they belong to.
+    if (call.closed) for (const answer of call.heldAnswers) this.recordAnswer(call, answer, true);
+    if (!call.heldAnswers.size) this.memoryObserver?.turnsSettled(call);
   }
 
   private judging(turn: DialogueTurn): Promise<unknown>[] {
@@ -6007,10 +6011,7 @@ export class OpenAiLiveGateway {
       sources: role === "user" ? [] : call.sources.current,
     };
     if (role === "assistant") call.sources.carry();
-    if (provisionalVisual) {
-      call.provisional.push(finished);
-      this.memoryObserver?.turnUndecided(call, turn.startMs);
-    }
+    if (provisionalVisual) call.provisional.push(finished);
     const exchanges =
       role === "user" || !(isVisualAssistant || isAnalysisTurn || turn.analysisForgotten)
         ? (turn.exchanges ?? [])
@@ -6847,6 +6848,7 @@ export class OpenAiLiveGateway {
       !turn.knownPlans &&
       !turn.offeredScreen &&
       (!input.onAsksNoState || answer?.asksState?.choice === "no");
+    if (intent === "desktop_comment" && answer?.choice === "ambient") turn.ambient = true;
     if (intent === "desktop_comment" && answer?.choice === "acknowledge")
       turn.acknowledgement = true;
     // Claiming the turn as a simple command retires every other handoff for these words.
@@ -7572,8 +7574,7 @@ export class OpenAiLiveGateway {
 
   /**
    * Being unsure what the caller wants does not mean that it was about the screen. Ask only that,
-   * so ordinary speech keeps its place in the conversation. Anything short of a confident answer
-   * leaves the turn out, along with what she said to it.
+   * so ordinary speech keeps its place in the conversation. A doubtful answer stays out of live routing.
    */
   private settleScreen(
     call: ActiveCall,
@@ -7654,8 +7655,6 @@ export class OpenAiLiveGateway {
         ...[...call.screenRetries.values()].map(({ again }) => again()),
       ]);
     if (isReplaced()) return;
-    // Nothing more can settle the words these answered.
-    for (const answer of call.heldAnswers) this.recordAnswer(call, answer, true);
     this.settleTurns(call);
     if (!call.provisional.length) return;
     const counts = { ordinary: 0, screen: 0, unsure: 0, failed: 0, unjudged: 0 };
@@ -7688,10 +7687,17 @@ export class OpenAiLiveGateway {
   }
 
   private resolveLook(call: ActiveCall, turn: DialogueTurn) {
-    if (turn.shown || turn.analysis || this.isForgotten(call, turn)) return;
+    if (
+      turn.shown ||
+      turn.ambient ||
+      turn.desktopSpeech?.unconfirmed ||
+      turn.analysis ||
+      this.isForgotten(call, turn)
+    )
+      return;
     turn.shown = true;
     call.sources.add(SHOWN);
-    if (turn.startMs !== undefined) this.memoryObserver?.turnResolved(call, turn.startMs);
+    this.publish(call, turn, true);
     this.recordAnswers(call, turn);
   }
 
@@ -7804,7 +7810,7 @@ export class OpenAiLiveGateway {
       startMs: turn.startMs,
       endMs: turn.endMs ?? turn.startMs,
       visual: visual || turn.isNotShown === true,
-      ...(turn.role === "assistant" && turn.shown && { shown: true }),
+      ...(turn.shown && !turn.analysis && { shown: true }),
       ...(turn.isNotShown && { isNotShown: true }),
       ...(this.isTalkedOver(call, turn) && { spokenOver: true }),
       ...recordedAfterHidden(turn, call.providerSessionId),
@@ -8272,8 +8278,8 @@ export class OpenAiLiveGateway {
     // The request belongs to Analysis Mode, so the conversation it returns to never holds it, and
     // memory holds neither it nor what she already said to it.
     call.sources.add("kept-out");
-    if (turn.recorded) this.publish(call, turn, true);
     turn.analysis = true;
+    if (turn.recorded) this.publish(call, turn, true);
     this.recordAnswers(call, turn);
     this.applyAnalysisMode(call, true, { forget: false, source: "voice", delegationId, folded });
   }
@@ -8739,7 +8745,6 @@ export class OpenAiLiveGateway {
     }
     if (isPlaced(turn)) return this.resolveLook(call, turn);
     turn.visual = false;
-    if (turn.startMs !== undefined) this.memoryObserver?.turnResolved(call, turn.startMs);
     this.publish(call, turn, false);
     this.recordAnswers(call, turn);
   }
@@ -8770,7 +8775,6 @@ export class OpenAiLiveGateway {
     const snapshotGeneration = armedCapture?.generation;
     const connectionEpoch =
       androidScreen?.connectionEpoch ?? armedCapture?.connectionEpoch ?? turn.screenConnectionEpoch;
-    const wasVisual = Boolean(turn.visual);
     turn.provisionalVisual = false;
     this.settleEligibility(turn);
     turn.visual = true;
@@ -8780,7 +8784,6 @@ export class OpenAiLiveGateway {
       route === "desktop" ? "desktop" : "visual",
     );
     call.claimed.add(turn);
-    if (!wasVisual) this.publish(call, turn, true);
     this.recordAnswers(call, turn);
     const turnId = turn.desktopSpeech?.turnId ?? crypto.randomUUID();
     const desktopMode = turn.desktopSpeech?.mode;
@@ -9158,7 +9161,6 @@ export class OpenAiLiveGateway {
       if (user?.desktopSpeech && !user.armedCapture) {
         // Drop unfinished words with the revoked grant, before a fresh onset.
         clearTimeout(user.timer);
-        call.sources.add("kept-out");
         call.open.user = undefined;
         this.discardOverlap(call, user);
         this.closeExchange(call, user, "dropped");

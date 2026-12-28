@@ -35,10 +35,9 @@ function randomness(seed: number) {
 const VERDICTS = ["ordinary", "screen", "unsure", "failed"] as const;
 type Verdict = (typeof VERDICTS)[number] | "open" | "never";
 type Judged = { verdict: Verdict };
-const resolved = ({ verdict }: Judged) => verdict === "ordinary" || verdict === "screen";
 type Spoken = { text: string; isOwner: boolean; call: Call; asked?: Judged; isCleared?: true };
 /** Something the call got, or may have got, before the turn at `at` was said. */
-type Limit = { at: number; cause: "source" | "reset" | Judged };
+type Limit = { at: number; cause: "source" | "reset" };
 type Call = { limits: Limit[] };
 
 /** What memory may keep, said as directly as possible. */
@@ -49,18 +48,11 @@ class Model {
   #asked: Judged | undefined;
 
   isKept({ call, isOwner, asked }: Spoken, at: number): boolean {
-    // A resolved look keeps the answer. The visual question itself stays out.
-    if (asked && (isOwner ? asked.verdict !== "ordinary" : !resolved(asked))) return false;
-    return !call.limits.some(
-      (limit) =>
-        limit.at <= at &&
-        (limit.cause === "reset" ||
-          (!isOwner && (limit.cause === "source" || !resolved(limit.cause)))),
-    );
+    if (asked && (asked.verdict === "open" || asked.verdict === "never")) return false;
+    return !call.limits.some((limit) => limit.at <= at && (limit.cause === "reset" || !isOwner));
   }
 
   owner(text: string, asked?: Judged) {
-    if (asked) this.limit(asked);
     this.#asked = asked;
     this.turns.push({ text, isOwner: true, call: this.call, asked });
   }
@@ -86,13 +78,9 @@ class Model {
     );
   }
 
-  /** Another connection goes on with the call. It counts what is still open as a limit. */
+  /** A pending screen judgment on the old connection doesn't limit the next one. */
   takeOver() {
     this.#asked = undefined;
-    const isLimited = this.call.limits.some(
-      ({ cause }) => typeof cause === "string" || !resolved(cause),
-    );
-    if (isLimited) this.limit("source");
   }
 
   /** A new call gets the last turns, without what was cleared or is kept out. */

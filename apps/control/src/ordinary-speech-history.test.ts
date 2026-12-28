@@ -3,13 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
+import { REDACTED_PASSPHRASE_MARKER, voiceTurnId } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { HIDDEN_QUESTION } from "@overseer/provider-openai";
 import { readBtwContextSnapshot } from "./btw-mode.ts";
 import { buildOwnerUncheckedAttemptPrompt } from "./phone-call-prompt.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { ControlSocket } from "./phone-runtime-fixture.ts";
+import { recordedSources } from "./source-labels.ts";
 import { conversation } from "./spoken-conversation-fixture.ts";
 
 const texts = (turns: readonly { text: string }[]) => turns.map(({ text }) => text);
@@ -44,6 +45,7 @@ test("a new call remembers ordinary speech and the answer to a resolved look", a
     const remembered = [
       "My sister lands on Friday.",
       "I bet you've missed her.",
+      "What does COBALT mean there?",
       "Which COBALT?",
       "And tell her that",
     ];
@@ -53,7 +55,7 @@ test("a new call remembers ordinary speech and the answer to a resolved look", a
     const places = remembered.map((text) => second!.lastIndexOf(text));
     expect(places).not.toContain(-1);
     expect(places).toEqual(places.toSorted((a, b) => a - b));
-    expect(second).not.toContain("What does COBALT mean there?");
+    expect(second).toContain("What does COBALT mean there?");
   } finally {
     lastWords.resolve();
     await close();
@@ -823,6 +825,67 @@ test("a daemon stops at once when no words are open", async () => {
   ledger.close();
 });
 
+for (const mode of ["Mac", "camera", "screen"] as const)
+  test.each(["unsure", "failed"] as const)(
+    `a ${mode} look and the owner's budget survive a prior %s judgment`,
+    async (verdict) => {
+      using timers = stoppedClock();
+      const camera = mode === "camera" ? { on: false } : undefined;
+      const first = "I talked to my sister today.";
+      const budget = "What does this offer say? My limit is 400 euros.";
+      const offer = "North Quay wants €425 from 8 to 11 June.";
+      const later = "Your dentist appointment is on Friday.";
+      let judgments = 0;
+      const host = await conversation({
+        ...(camera && { camera }),
+        mayUseComputer: mode === "Mac",
+        classify: async ({ dialogue }) => {
+          const words = dialogue.at(-1)!.text;
+          return words === first ? "unsure" : words === budget ? "visual" : "none";
+        },
+        judgeScreen: async ({ dialogue }) => {
+          if (dialogue.at(-1)!.text !== first) return "ordinary";
+          judgments++;
+          if (verdict === "failed") throw new Error("No verdict");
+          return "unsure";
+        },
+      });
+      try {
+        expect((await timers.through(host.call("POST"))).ok).toBe(true);
+        if (camera) camera.on = true;
+        for (const [at, role, words] of [
+          [100, "input", first],
+          [500, "input", budget],
+          [700, "output", offer],
+          [1000, "input", "When is my dentist appointment?"],
+          [1200, "output", later],
+        ] as const) {
+          host.say(role, words, at);
+          await timers.pass(100);
+        }
+        await timers.through(host.call("DELETE"));
+        expect(judgments).toBeGreaterThan(0);
+        const { voiceSessionId, providerSessionId } = host.ids();
+        const sources = (role: "user" | "assistant", at: number) =>
+          recordedSources(
+            host.ledger.database,
+            voiceSessionId,
+            voiceTurnId(providerSessionId, role, at),
+          );
+        expect(sources("user", 500)).toEqual([]);
+        expect(sources("assistant", 700)).toMatchObject([{ kind: "shown" }]);
+        const saved = host.remember();
+        expect((await timers.through(host.call("POST"))).ok).toBe(true);
+        for (const words of [first, budget, offer, later]) {
+          expect(saved).toContain(words);
+          expect(host.created[1]).toContain(words);
+        }
+      } finally {
+        await host.close();
+      }
+    },
+  );
+
 test.each(["screen", "ordinary"] as const)(
   "the next call hears the answer after either verdict on a camera call (%s)",
   async (verdict) => {
@@ -840,14 +903,9 @@ test.each(["screen", "ordinary"] as const)(
       expect((await timers.through(call("DELETE"))).ok).toBe(true);
       expect(camera.on).toBe(false);
       expect((await timers.through(call("POST"))).ok).toBe(true);
-      const ordinary = verdict === "ordinary";
-      expect(kept()).toEqual(
-        ordinary
-          ? ["What does COBALT mean there?", "COBALT is the blue one."]
-          : ["COBALT is the blue one."],
-      );
+      expect(kept()).toEqual(["What does COBALT mean there?", "COBALT is the blue one."]);
       expect(created[1]).toContain("COBALT is the blue one.");
-      expect(created[1]!.includes("What does COBALT mean there?")).toBe(ordinary);
+      expect(created[1]).toContain("What does COBALT mean there?");
     } finally {
       await close();
     }
@@ -878,12 +936,9 @@ describe("a call that goes on", () => {
     // Only a lost connection ends Analysis Mode here.
     if (what === "analysis" && lost === "nothing") return before;
     if (what === "nothing") return [...before, ...after];
-    if (what === "screen" || what === "a screen verdict") return [...before, look[1], ...after];
-    if (what === "an ordinary verdict") return [...before, ...look, ...after];
-    if (what !== "no verdict yet") return [...before, after[0]];
-    // The verdict comes just before the hangup, and is that the words were ordinary.
-    if (lost === "nothing") return [...before, ...look, ...after];
-    return lost === "media" ? [...before, ...look, after[0]] : [...before, after[0]];
+    if (what === "no verdict yet" && lost === "daemon") return [...before, ...after];
+    if (what === "screen" || what.includes("verdict")) return [...before, ...look, ...after];
+    return [...before, after[0]];
   };
 
   test.each(
@@ -964,7 +1019,7 @@ describe("a call that goes on", () => {
   });
 });
 
-test("words that the daemon's stop cut short count as about the screen for the call that goes on", async () => {
+test("a daemon stop during judgment leaves later replies eligible", async () => {
   using timers = stoppedClock();
   const options: Parameters<typeof conversation>[0] = {
     judgeScreen: ({ dialogue }) =>
@@ -986,7 +1041,7 @@ test("words that the daemon's stop cut short count as about the screen for the c
     host.say("output", "It opens at ten.", 300);
     await timers.pass(80);
     expect((await timers.through(host.call("DELETE", attempt))).ok).toBe(true);
-    expect(host.remember()).toEqual(["Is the fair on?"]);
+    expect(host.remember()).toEqual(["Is the fair on?", "It opens at ten."]);
   } finally {
     await host.close();
   }
@@ -1031,10 +1086,12 @@ test.each(["ordinary", "screen", "unsure"] as const)(
       await timers.pass(80);
       expect((await timers.through(call("DELETE"))).ok).toBe(true);
       expect(remember()).toEqual([
-        ...(verdict === "ordinary" ? ["What about COBALT?"] : []),
+        "What about COBALT?",
         "When does the ferry leave?",
         "Thanks.",
-        ...(verdict === "unsure" ? [] : ["It is blue.", "At nine, by the blue sign.", "Any time."]),
+        "It is blue.",
+        "At nine, by the blue sign.",
+        "Any time.",
       ]);
     } finally {
       judged.resolve();

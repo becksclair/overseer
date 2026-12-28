@@ -5092,7 +5092,7 @@ export class Ledger {
         return Object.assign({}, draft, {
           payload: Object.assign({}, draft.payload, {
             submission: {
-              text: command.payload.instruction,
+              text: command.payload.windowLookup ? "/look" : command.payload.instruction,
               attachments: taskAttachments,
             },
             ...(repeats !== undefined && { repeats }),

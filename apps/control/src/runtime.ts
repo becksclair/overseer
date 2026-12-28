@@ -377,7 +377,6 @@ import {
   ambientSources,
   eventSources,
   lentSources,
-  clearTurn,
   recordedSources,
   recordSources,
   snapshotSources,
@@ -3090,14 +3089,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   options.openAiRealtime?.setMemoryObserver?.({
     contextUnnamed({ voiceSessionId, providerSessionId }) {
       setLimit(() => limitCall(ledger.database, voiceSessionId, providerSessionId, "context"));
-    },
-    turnUndecided({ voiceSessionId, providerSessionId }, startMs) {
-      const turnId = voiceTurnId(providerSessionId, "user", startMs);
-      setLimit(() => limitCall(ledger.database, voiceSessionId, providerSessionId, { turnId }));
-    },
-    turnResolved({ voiceSessionId, providerSessionId }, startMs) {
-      const turnId = voiceTurnId(providerSessionId, "user", startMs);
-      setLimit(() => clearTurn(ledger.database, voiceSessionId, providerSessionId, turnId));
     },
     turnsSettled: ({ voiceSessionId }) => options.hindsight?.spoke(voiceSessionId),
     lastWords({ voiceSessionId, providerSessionId }, settled) {
@@ -16954,11 +16945,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ? redactLockedPhoneTranscriptSync(words, phoneEntry.gate.authState)
         : words;
     const shown =
-      turn.role === "assistant" &&
       turn.shown &&
       turn.sources &&
       areNamed(turn.sources) &&
-      turn.sources.some(({ kind }) => kind === "shown");
+      (turn.role === "user" || turn.sources.some(({ kind }) => kind === "shown"));
     const mustExclude =
       Boolean((turn.visual && !shown) || optionsOverride?.forceExclude) ||
       sessionTrustTier(turn.voiceSessionId) !== "owner" ||
