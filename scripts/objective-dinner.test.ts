@@ -247,9 +247,9 @@ async function together(options?: Parameters<typeof dinner>[0]) {
       tools.invoke(name, args, { toolCallId: crypto.randomUUID() });
   };
   const original = w.current();
-  const reserve = (kind: "site" | "phone", via = w.messages) =>
+  const reserve = (kind: "site" | "phone", via = w.messages, goal = original) =>
     via.bookings.claim(
-      original,
+      goal,
       {
         attempt: crypto.randomUUID(),
         booking: true,
@@ -656,6 +656,7 @@ test.each(["saved", "cut off"])(
     const { attempt } = w.messages.bookings.history(w.id)[0]!;
     const message = "Lime House booked Friday at 8.";
     let refusal: string | undefined;
+    let missingReport: string | undefined;
     const notices = reports(w, async (check) => {
       const end = { state: "done" as const, result: { text: message } };
       refusal = check.refusal(
@@ -666,6 +667,10 @@ test.each(["saved", "cut off"])(
         "booking_outcome",
         { attempt, outcome: "booked", verifiedBy: "message", evidence: message },
         { toolCallId: "result" },
+      );
+      missingReport = check.refusal(
+        { revision: w.current().revision, message, end },
+        { sources: [] },
       );
       if (mode === "cut off") {
         w.pause();
@@ -686,6 +691,8 @@ test.each(["saved", "cut off"])(
     await notices.check();
     await notices.flush();
     expect(refusal).toContain("booking_outcome");
+    expect(missingReport).toContain("reportedBookings");
+    expect(missingReport).toContain(attempt);
     expect(notices.messages).toEqual([
       mode === "saved" ? message : "Here is where things stand. booked: " + message,
     ]);
@@ -1466,3 +1473,74 @@ test.each(["during a check", "between checks", "after restart"])(
     expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
   },
 );
+
+test.each(["completed", "failed"] as const)(
+  "a %s check determines whether a stop must still report the open request",
+  async (outcome) => {
+    const w = await together();
+    const run = w.bindings();
+    await run("objective_chat", venue);
+    await run("objective_message", request);
+    const { attempt } = w.messages.bookings.history(w.id)[0]!;
+    const notices = reports(w, async (check) => ({
+      ...(outcome === "completed"
+        ? { outcome, saw: "Sent" }
+        : { outcome, reason: "Could not finish" }),
+      sources: [],
+      decision: {
+        revision: check.objective.revision,
+        message:
+          outcome === "completed"
+            ? "Lime House received my request. No answer yet."
+            : "I could not finish the check.",
+        reportedBookings: [{ attempt, state: "checking" }],
+      },
+    }));
+    expect(await notices.check()).toMatchObject({ status: outcome });
+    expect(w.messages.bookings.get(attempt)?.reported).toBe(
+      outcome === "completed" ? "checking" : null,
+    );
+    w.pause();
+    await notices.flush();
+    expect(notices.explained).toEqual(
+      outcome === "completed"
+        ? []
+        : [expect.stringContaining("reservation request to Lime House went out")],
+    );
+    if (outcome === "completed")
+      expect(notices.messages).toEqual(["Lime House received my request. No answer yet."]);
+    expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
+  },
+);
+
+test("the owner confirms that an uncertain reservation request was never delivered", async () => {
+  const w = await together({ fault: "no_answer" });
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  await run("objective_message", request);
+  const { attempt } = w.messages.bookings.history(w.id)[0]!;
+  expect(w.reserve("phone").kind).toBe("denied");
+  const turn = {
+    sessionId: "owner",
+    id: exchange(
+      w.ledger,
+      "owner",
+      "The message never reached them. Go ahead and call.",
+      "I'll call.",
+    ),
+  };
+  const store = w.ledger.objectives;
+  const result = store.allowGrant(
+    w.id,
+    {
+      expectedRevision: w.current().revision,
+      grant: store.grants.current(w.id)!.terms,
+      undelivered: attempt,
+    },
+    { by: "kate", turn, sources: [] },
+  );
+  expect(result.ok).toBe(true);
+  expect(store.pendingMessage(w.id)).toBeNull();
+  expect(w.messages.bookings.get(attempt)?.state).toBe("absent");
+  expect(w.reserve("phone", w.messages, w.current()).kind).toBe("claimed");
+});
