@@ -132,6 +132,29 @@ test("a silent note informs her without making her speak, and a commentary makes
   await assistant.seen("session.output_transcript.delta");
 });
 
+test("what comes in while the other side is speaking stands after their words, in its order", async () => {
+  let read: string[] = [];
+  const { line, connect } = await openLine(async (_, history) => {
+    read = history.map(({ content }) => content);
+    return says("");
+  });
+  const assistant = await connect("assistant");
+  assistant.pickUp();
+  await settled();
+  const words = line.callerSays("I am off to the harbour now");
+  await assistant.seen("session.input_transcript.delta");
+  assistant.send({ type: "session.thinking.append", content: "Ilse wrote" });
+  assistant.send({ type: "session.commentary.append", content: "The key is under the pot" });
+  await assistant.seen("session.commentary.appended");
+  await words;
+  await until(() => read.length > 0);
+  expect(read).toEqual([
+    "I am off to the harbour now",
+    expect.stringContaining("Ilse wrote"),
+    expect.stringContaining("The key is under the pot"),
+  ]);
+});
+
 test("both sides hear each other, and a muted caller is not heard", async () => {
   const { line, connect } = await openLine(async (instructions, history) => {
     if (instructions.startsWith("caller"))
