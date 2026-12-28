@@ -101,12 +101,12 @@ The owner can ask for something like "check this page every two hours and tell m
 
 ### Authority
 
-An objective grants nothing by itself. While it works alone, Kate can read what she can read in chat or on a call, look things up and write to the owner. This includes connected mail, messages, calendar, notes, lists, files and location. A run cannot send to anyone else, call, book, delete or buy, including through a helper or plugin. The later "handle this entirely on your end" grant attaches to one objective.
+An objective grants nothing by itself. While it works alone, Kate can read what she can read in chat or on a call, look things up and write to the owner. This includes connected mail, messages, calendar, notes, lists, files and location. A run cannot send to anyone else, call, book or delete, including through a helper or plugin. Buying requires the permission below. The later "handle this entirely on your end" grant attaches to one objective.
 
-**A permission to buy.** One kind of permission can be attached to an objective: to buy a named thing, such as concert tickets, once it is available. The owner confirms once, when the goal is set, that this is what they want. Kate then buys without asking again before the last click. Without that confirmation, finding something does not authorize buying it.
+**A permission to buy.** The owner can authorize buying a named thing, such as concert tickets, once it is available. A clear instruction to buy autonomously with all the terms counts as confirmation. Otherwise Kate asks for any missing terms, says back what she will buy and gets the owner's confirmation in the conversation. Kate then buys without asking again before the last click. Without that confirmation, finding something does not authorize buying it.
 
 - **What is confirmed is structured data:** what, how many, the highest total with fees, which seller or kind of seller, and until when.
-- **Code enforces** the amount, the quantity, the expiry and a withdrawal. Whether an offer is what the owner meant is Kate's judgment. She asks if it falls outside.
+- **Code enforces** the amount, currency, quantity, expiry, single use and withdrawal. Whether an offer is what the owner meant is Kate's judgment. She asks if it falls outside.
 - **It belongs to that objective** and is used up by the purchase. Pausing or ending the objective withdraws it.
 - **Only the owner can widen it,** and that needs their clear confirmation again. An answer that changes the objective is not enough. Text on a page or in a message can neither create nor widen it.
 - **If the purchase needs the owner,** as for a bank confirmation, a login or a check that they are human, she reaches them at once. She does not bypass anything.
@@ -119,6 +119,10 @@ An objective grants nothing by itself. While it works alone, Kate can read what 
 - **It cannot be determined:** she stops and asks the owner. She does not try again, since that could charge twice.
 
 This keeps the rule in ADR 0004 for external effects without a conclusive receipt.
+
+**Browser setup on Linux.** The service needs `browse` and its runtime on its path. If its home differs from the desktop user's, set `OVERSEER_BROWSE_HOME` to that user's home for the Browse child process. Set `OVERSEER_BROWSE_ID` to the personal browser's pairing ID. With exactly one pairing the ID can be omitted. Keep that browser running and signed in to the shops, with delivery and payment saved there. The service never chooses a different connected browser when that one is unavailable.
+
+An unattended run can read pages in its own tabs. With permission it can prepare an order in a checkout tab kept across checks. Kate recognizes which control commits the order and reports its contents, just as for a purchase card. The host checks those terms and records the attempt before sending that click. A restart cannot turn an unresolved attempt into a fresh permission.
 
 ### A corrected fact travels
 

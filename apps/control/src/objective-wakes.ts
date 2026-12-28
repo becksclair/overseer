@@ -64,7 +64,7 @@ export type PreparedObjectiveRun = {
   lastReply?: string;
   claimedAt: string;
   refusal: (proposal: ObjectiveDecision, drawnOn: RunSources) => string | undefined;
-  /** These read or write to the owner. There are no others. */
+  /** Only tools admitted for this objective, with any live purchase permission. */
   tools: ObjectiveTools;
   /**
    * This objective as it is now, or another one. What another one says may only reach the run through
@@ -566,7 +566,7 @@ export class ObjectiveWakes {
     if (this.#open.get(id)?.claim.runId === claim.runId) return { status: "running" };
     if (owner && !ownerLost(owner, this.#owner)) return { status: "unknown" };
     if (this.#unsaved.has(claim.runId)) this.#saveAgain(claim.runId);
-    // It can only read and write to the owner, so it can go again.
+    // Any unresolved payment remains claimed across restarts. A new check can inspect it.
     else this.#recordInterruption(id, claim, "It was cut off before its result was saved");
     const last = this.#store.read(id)?.lastCheck;
     return last?.runId === claim.runId && last.outcome === "completed"

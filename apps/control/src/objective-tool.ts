@@ -12,6 +12,9 @@ import {
 } from "@overseer/protocol";
 import { z } from "zod";
 import { previewLookups } from "./objective-evidence.ts";
+import type { PurchaseJudge } from "@overseer/provider-openai";
+import { allowPurchase, allowPurchaseSchema } from "./objective-purchase.ts";
+import type { Browse } from "./objective-browse.ts";
 import type { Ledger } from "./ledger.ts";
 import { ThreadObjectives, type ObjectiveRequest } from "./objective-access.ts";
 
@@ -20,6 +23,7 @@ const factSchema = objectiveCorrectSchema.shape.evidence.omit({ sources: true })
 const facts = { evidence: z.array(factSchema).optional() };
 const inputSchema = z.strictObject({
   request: z.discriminatedUnion("action", [
+    allowPurchaseSchema,
     z.strictObject({ action: z.literal("list"), which: z.enum(["open", "finished", "all"]) }),
     z.strictObject({
       action: z.literal("open"),
@@ -49,7 +53,10 @@ function change(
   thread: ThreadObjectives,
   by: ObjectiveRequest,
   seenOpen: string[],
-  request: Exclude<z.output<typeof inputSchema>["request"], { action: "list" | "open" }>,
+  request: Exclude<
+    z.output<typeof inputSchema>["request"],
+    { action: "list" | "open" | "allow_purchase" }
+  >,
 ) {
   switch (request.action) {
     case "start": {
@@ -72,7 +79,11 @@ function change(
       return thread.change("correct", by, id, { ...input, evidence: { ...evidence, sources: [] } });
     }
     case "merge":
-      return thread.change("merge", by, { from: request.from, into: request.into });
+      return thread.change("merge", by, {
+        from: request.from,
+        into: request.into,
+        differentPurchases: request.differentPurchases,
+      });
     case "pause":
       return thread.change("pause", by, request.id, { expectedRevision: request.expectedRevision });
     case "end": {
@@ -112,6 +123,7 @@ export class ObjectiveTool {
     private readonly task: { sessionId: string; lane: OperatorLane },
     private readonly turn: () => TurnRef | undefined,
     private readonly running: (id: string) => boolean,
+    private readonly browse?: Browse,
   ) {}
   // The thread may first be bound during dispatch.
   get thread() {
@@ -123,10 +135,33 @@ export class ObjectiveTool {
     const text = objectiveBrief(objectives, this.running);
     return text ? { text, sources } : undefined;
   }
-  invoke(args: unknown, sources: Sources, silent: boolean) {
+  invoke(
+    args: unknown,
+    sources: Sources,
+    silent: boolean,
+    judge?: PurchaseJudge,
+    signal = new AbortController().signal,
+    timeZone?: string,
+  ) {
     const parsed = inputSchema.safeParse(args);
     if (!parsed.success) return { kind: "denied", reason: z.prettifyError(parsed.error) };
     const { request } = parsed.data;
+    if (request.action === "allow_purchase") {
+      return allowPurchase(
+        this.ledger,
+        this.thread,
+        request,
+        sources,
+        () => (silent ? undefined : this.turn()),
+        this.browse,
+        judge,
+        signal,
+        timeZone,
+      ).then((result) => {
+        if ("data" in result && result.data.ok) this.touched.add(request.id);
+        return result;
+      });
+    }
     const read = () => {
       if (request.action === "list") {
         const listed = this.thread.list({
@@ -139,7 +174,15 @@ export class ObjectiveTool {
         const opened = this.thread.read(request.id);
         if (opened) this.touched.add(request.id);
         return (
-          opened && { ...opened, objective: previewLookups(opened.objective, request.evidenceId) }
+          opened && {
+            ...opened,
+            objective: {
+              ...previewLookups(opened.objective, request.evidenceId),
+              ...(!opened.objective.isUnconfirmed && {
+                orders: this.ledger.objectives.purchases.orders(request.id),
+              }),
+            },
+          }
         );
       }
       const result = change(

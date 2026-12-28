@@ -6859,12 +6859,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
   }
 
+  const purchases = ledger.objectives.purchases;
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
       brainObjectiveRunner({
         ...options.objectiveBrain,
-        offers: objectiveLookups({ ...options.objectiveBrain, memory: options.hindsight }),
+        purchases,
+        offers: objectiveLookups({
+          ...options.objectiveBrain,
+          purchases,
+          memory: options.hindsight,
+        }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
         postsInChat: () => ledger.ownWriting().enabled,
         deliver({ objective, check, message, eventId }) {
@@ -7640,6 +7646,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       return id ? { sessionId: claimed.sessionId, id } : undefined;
                     },
                     service.checkingObjective,
+                    options.objectiveBrain?.browse,
                   )
                 : undefined;
             claimed.objectives = objectives;

@@ -356,7 +356,10 @@ export class ObjectiveStore {
   /** Only the conversation can supply the owner turn, never an app edit or a wake. */
   allowPurchase(
     id: string,
-    input: Pick<ObjectiveUpdate, "expectedRevision" | "next"> & { terms: PurchaseTerms },
+    input: Pick<ObjectiveUpdate, "expectedRevision" | "next"> & {
+      terms: PurchaseTerms;
+      afterOrders?: string[];
+    },
     author: ObjectiveAuthor,
   ): ObjectiveResult {
     return this.#change(author, id, (now) => {
@@ -376,7 +379,10 @@ export class ObjectiveStore {
       const changed = this.#apply(current, next ? { next } : {}, author, now);
       return {
         objective: this.#save(
-          withoutTellingIds(this.purchases.allow(changed, input.terms, author, now), current),
+          withoutTellingIds(
+            this.purchases.allow(changed, input.terms, author, now, input.afterOrders),
+            current,
+          ),
         ),
       };
     });

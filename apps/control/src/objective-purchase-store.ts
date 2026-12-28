@@ -54,6 +54,12 @@ type Attempt = {
   state: "checking" | "failed" | "bought";
   attempt: string;
 };
+type RecordedOrder = Attempt & {
+  quantity: number;
+  total: number;
+  currency: string;
+  submittedAt: string;
+};
 const denied = (reason: string) => ({ kind: "denied" as const, reason });
 
 /** An attempt outlives the grant, the wake and a crash while the shop was answering. */
@@ -76,10 +82,21 @@ export class ObjectivePurchases {
       covers TEXT REFERENCES objectives(objective_id) ON DELETE SET NULL,
       state TEXT NOT NULL CHECK(state IN ('checking','failed','bought'))
     ) STRICT;
-    CREATE INDEX IF NOT EXISTS purchases_covered ON objective_purchase_attempts(covers)`);
+    CREATE INDEX IF NOT EXISTS purchases_covered ON objective_purchase_attempts(covers);
+    CREATE TABLE IF NOT EXISTS objective_order_totals (
+      attempt TEXT PRIMARY KEY REFERENCES objective_purchase_attempts(attempt) ON DELETE CASCADE,
+      started_on TEXT NOT NULL, quantity INTEGER NOT NULL, total REAL NOT NULL,
+      currency TEXT NOT NULL, submitted_at TEXT NOT NULL
+    ) STRICT`);
   }
 
-  allow(objective: Objective, terms: PurchaseTerms, author: ObjectiveAuthor, now: string) {
+  allow(
+    objective: Objective,
+    terms: PurchaseTerms,
+    author: ObjectiveAuthor,
+    now: string,
+    afterOrders?: string[],
+  ) {
     const changed = withPurchase(objective, terms, author, now);
     if (!author.turn)
       throw new InvalidObjectiveChange("This purchase requires the owner's confirmation.");
@@ -110,8 +127,14 @@ export class ObjectivePurchases {
 
     // Only an explicit fresh order after success starts a different purchase. A change of ceiling
     // still covers the same order, including any receipt that arrives late.
-    if (state === "bought")
+    if (state === "bought") {
+      const paid = this.attempts(id).filter((row) => row.state === "bought");
+      if (!paid.every((row) => afterOrders?.includes(row.attempt)))
+        throw new InvalidObjectiveChange(
+          "This purchase already went through. Check the order with the owner before treating this as another purchase.",
+        );
       this.db.query("UPDATE objective_purchase_attempts SET covers=NULL WHERE covers=?").run(id);
+    }
     this.db.query("UPDATE objective_purchases SET active=0 WHERE objective_id=?").run(id);
     this.db
       .query("INSERT INTO objective_purchases(objective_id,confirmation) VALUES (?,?)")
@@ -133,9 +156,20 @@ export class ObjectivePurchases {
       return combined;
     }
     this.db
-      .query("UPDATE objective_purchase_attempts SET covers=? WHERE covers=?")
-      .run(combined.id, source.id);
+      .query(
+        "UPDATE objective_purchase_attempts SET original=?,covers=CASE WHEN covers IS NULL THEN NULL ELSE ? END WHERE original=?",
+      )
+      .run(combined.id, combined.id, source.id);
     return state === "bought" ? withoutPurchase(combined) : combined;
+  }
+
+  /** Keep completed totals visible after a fresh order, without addresses, payment details or page text. */
+  orders(id: string) {
+    return this.db
+      .query<RecordedOrder, [string]>(
+        "SELECT attempt,state,quantity,total,currency,submitted_at AS submittedAt FROM objective_purchase_attempts a JOIN objective_order_totals USING(attempt) WHERE a.original=? AND state='bought' ORDER BY a.rowid DESC",
+      )
+      .all(id);
   }
 
   attempts(id: string) {
@@ -216,6 +250,18 @@ export class ObjectivePurchases {
           "INSERT INTO objective_purchase_attempts(attempt,original,covers,state) VALUES (?,?,?,'checking')",
         )
         .run(attempt, objective.id, objective.id);
+      this.db
+        .query(
+          "INSERT INTO objective_order_totals(attempt,started_on,quantity,total,currency,submitted_at) VALUES (?,?,?,?,?,?)",
+        )
+        .run(
+          attempt,
+          objective.id,
+          units,
+          order.total,
+          order.currency,
+          new Date(this.now()).toISOString(),
+        );
       return { kind: "claimed" as const, attempt };
     });
   }
@@ -224,7 +270,9 @@ export class ObjectivePurchases {
     return (
       this.db
         .query(
-          "UPDATE objective_purchase_attempts SET state=? WHERE (original=? OR covers=?) AND attempt=? AND (state='checking' OR (state='failed' AND ?='bought'))",
+          `UPDATE objective_purchase_attempts SET state=?
+            WHERE (original=? OR attempt IN (SELECT attempt FROM objective_order_totals WHERE started_on=?))
+              AND attempt=? AND (state='checking' OR (state='failed' AND ?='bought'))`,
         )
         .run(state, id, id, attempt, state).changes === 1
     );

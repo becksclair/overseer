@@ -210,6 +210,7 @@ import {
 } from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import {
+  type PurchaseJudge,
   type RuleChangeJudge,
   TOOL_INTENT_LIMITS,
   type ToolIntentJudge,
@@ -919,6 +920,7 @@ export type ControlServiceOptions = {
   judgeToolIntent?: ToolIntentJudge;
   /** Whether the owner's own words call for a change to a standing rule. */
   judgeRuleChange?: RuleChangeJudge;
+  judgePurchase?: PurchaseJudge;
   /** Holds a message that the owner is said to have asked for against their own words. */
   judgeAskedMessage?: ToolIntentJudge;
   ownerSpeechPending?: (sessionId: string) => boolean;
@@ -8912,6 +8914,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               args,
               joinSources([drawnOn(), call.sources ?? []]),
               progress?.().isOwnerSilent === true,
+              options.judgePurchase,
+              call.signal,
+              ownerClock.timeZone,
             );
           }
           if (otherWork?.tools.some((tool) => tool.name === name))

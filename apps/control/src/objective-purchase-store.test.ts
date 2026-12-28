@@ -202,7 +202,10 @@ test("a lost answer stays open across connections until certain failure or succe
   expect(next.settle(id, second.attempt, "bought")).toBe(true);
   expect(next.claim(objective, order, signal).kind).toBe("denied");
   expect(store.allowPurchase(id, grant, author).ok).toBe(false);
-  expect(next.claim(allow(objective.revision), order, signal).kind).toBe("claimed");
+  expect(store.allowPurchase(id, grant, fresh()).ok).toBe(false);
+  const again = ok(store.allowPurchase(id, { ...grant, afterOrders: [second.attempt] }, fresh()));
+  expect(next.orders(id)).toMatchObject([{ attempt: second.attempt, total: 80, quantity: 2 }]);
+  expect(next.claim(again, order, signal).kind).toBe("claimed");
 });
 
 test("the permission is never copied when objectives merge", () => {
@@ -367,7 +370,7 @@ test("the last permission check and claim share the write transaction", () => {
 });
 
 test.each(["raise", "retry", "merge", "also bought"])("a late receipt survives %s", (scenario) => {
-  const { store, purchases, allow, author, fresh } = setup();
+  const { store, purchases, allow, author, fresh, ledger } = setup();
   const original = allow();
   const first = purchases.claim(original, order, signal);
   if (first.kind !== "claimed") throw new Error(first.reason);
@@ -410,6 +413,8 @@ test.each(["raise", "retry", "merge", "also bought"])("a late receipt survives %
       purchases.settle(original.id, next.attempt, scenario === "retry" ? "failed" : "bought"),
     ).toBe(true);
   }
+  if (scenario === "merge")
+    ledger.database.query("DELETE FROM objectives WHERE objective_id=?").run(original.id);
   expect(purchases.settle(original.id, first.attempt, "bought")).toBe(true);
   expect(purchases.claim(current, order, signal).kind).toBe("denied");
   expect(purchases.attempts(current.id).filter((row) => row.state === "bought")).toHaveLength(
@@ -452,4 +457,31 @@ test("merging a separate completed purchase leaves the other permission in place
     ),
   );
   expect(purchases.permission(combined)?.terms.what).toBe("Another concert");
+});
+
+test("a merge of unrelated purchases must keep the active permission on the surviving objective", () => {
+  const { store, allow, author, fresh } = setup();
+  const active = allow();
+  const other = ok(
+    store.create(
+      {
+        title: "Another show",
+        goal: "Another concert",
+        next: { kind: "wake" },
+        seenOpen: [active.id],
+      },
+      fresh(),
+    ),
+  );
+  expect(
+    store.merge(
+      {
+        from: { id: active.id, expectedRevision: active.revision },
+        into: { id: other.id, expectedRevision: other.revision },
+        differentPurchases: true,
+      },
+      author,
+    ),
+  ).toMatchObject({ ok: false, reason: "invalid" });
+  expect(store.purchases.permission(active)).toBeDefined();
 });

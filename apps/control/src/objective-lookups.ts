@@ -1,4 +1,7 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import type { Browse } from "./objective-browse.ts";
+import { objectiveBrowser } from "./objective-browser.ts";
+import type { ObjectivePurchases } from "./objective-purchase-store.ts";
 import { z } from "zod";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { recalledSources } from "./hindsight-recall.ts";
@@ -72,9 +75,12 @@ function recall(
 export function objectiveLookups(options: {
   web: (addresses: WebAddresses, maxLookups: number) => OperatorToolBinding;
   search?: PlaceSearch;
+  browse?: Browse | undefined;
+  purchases?: ObjectivePurchases | undefined;
   memory?: Pick<HindsightIntegration, "bind">;
 }): ObjectiveRunner["offers"] {
-  return ({ id }, signal) => {
+  return (objective, signal) => {
+    const { id } = objective;
     const addresses = new WebAddresses();
     const web = options.web(addresses, OBJECTIVE_LOOKUPS);
     const offers: ObjectiveToolOffer[] = [
@@ -94,6 +100,8 @@ export function objectiveLookups(options: {
         binding: places(options.search),
         effectOf: (name) => (name === "find_nearby_place" ? "read" : undefined),
       });
+    if (options.browse && options.purchases)
+      offers.push(objectiveBrowser(options.browse, options.purchases, objective));
     return offers;
   };
 }

@@ -20,6 +20,8 @@ import type {
 import { lookupEvidence, previewLookups } from "./objective-evidence.ts";
 import { OBJECTIVE_LOOKUPS as CALLS, type objectiveLookups } from "./objective-lookups.ts";
 import { PUBLIC_WEB_FETCH_TOOL_NAME, publicPageFingerprint } from "./public-web-verify.ts";
+import type { Browse } from "./objective-browse.ts";
+import type { ObjectivePurchases } from "./objective-purchase-store.ts";
 import { note } from "./diagnostic-note.ts";
 
 // A wake gets a bounded slice of work even when a provider stalls or calls tools in parallel.
@@ -61,9 +63,11 @@ Use open_kept_out only if the hidden part of this objective is indispensable. Fo
 export type ObjectiveBrain = Pick<Parameters<typeof objectiveLookups>[0], "web" | "search"> & {
   brain: Pick<BrainOperatorManager, "createEphemeral" | "discard">;
   model: OperatorModelSelection;
+  browse?: Browse | undefined;
 };
 
 type Options = Pick<ObjectiveBrain, "brain" | "model"> & {
+  purchases?: ObjectivePurchases | undefined;
   offers: ObjectiveRunner["offers"];
   deliver: ObjectiveDelivery;
   postsInChat?: () => boolean;
@@ -178,7 +182,9 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
     let opened: Objective | undefined;
     const isLastLook = () => !!objective.until && objective.until <= run.claimedAt;
     const admit = () => !signal.aborted;
-    const before = pages.get(objective.id);
+    const purchase = options.purchases?.attempt(objective.id)?.state;
+    const shopping = !!purchase || objective.limits.some((limit) => limit.purchase);
+    const before = !shopping && pages.get(objective.id);
     pages.delete(objective.id);
     let candidate: Page | undefined;
     let freshPage: unknown;
@@ -189,7 +195,8 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
       const parsed = lookupResult.safeParse(result);
       if (parsed.success) {
         read.push(outsideSources(parsed.data));
-        evidence.push(lookupEvidence(name, args, parsed.data.data));
+        if (parsed.data.source !== "objective-browser")
+          evidence.push(lookupEvidence(name, args, parsed.data.data));
       }
       if (name === PUBLIC_WEB_FETCH_TOOL_NAME) {
         const hash = publicPageFingerprint(result);
@@ -317,6 +324,17 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
                 next.text = input.message;
               }
             }
+            if (
+              shopping &&
+              !input.message &&
+              (options.purchases?.attempts(objective.id).filter((row) => row.state === "bought")
+                .length ?? 0) > 1
+            )
+              return denied("Tell the owner about both confirmed orders.");
+            if (input.end && options.purchases?.attempt(objective.id)?.state === "checking")
+              return denied(
+                "This order is unresolved. Read and record its outcome or leave the question open with the owner.",
+              );
             if (input.end && input.next)
               return denied("A finished objective cannot have a next look.");
             if (isLastLook()) {
@@ -365,6 +383,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
             decision = proposal;
             accept(decision);
             const canReuse = !!(
+              !shopping &&
               input.unchangedMeansWait &&
               input.outcome === "completed" &&
               !input.next &&
@@ -413,6 +432,8 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
             origin,
             lastReply: run.lastReply,
             freshPage,
+            purchase,
+            ...(shopping && { previousOrders: options.purchases?.orders(objective.id) }),
           }),
           backgroundSources: joinSources([objectiveSources(objective), ...read]),
         },
