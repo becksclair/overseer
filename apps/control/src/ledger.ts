@@ -224,7 +224,12 @@ import {
   purgeDaemonReminderCreates,
 } from "./daemon-reminder-creates.ts";
 import { migrateQuietPrepFailovers, purgeQuietPrepFailovers } from "./quiet-prep-failover.ts";
-import { forgetInObjectives, migrateObjectives, ObjectiveStore } from "./objective-store.ts";
+import {
+  forgetInObjectives,
+  migrateObjectives,
+  migrateObjectiveTurns,
+  ObjectiveStore,
+} from "./objective-store.ts";
 import { purgeObjectiveWake } from "./objective-wakes.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
@@ -1846,6 +1851,8 @@ export class Ledger {
         createCallTold(this.database);
         if (version < 88 && !hasSearch) restoreArchiveSearch(this.database);
       });
+    // They ask for the turns behind each objective too, once there are any.
+    if (version < 96) this.transaction(() => migrateObjectiveTurns(this.database));
     if (version < 85)
       this.transaction(() => {
         restoreShownWork(this.database);
@@ -1867,7 +1874,7 @@ export class Ledger {
         settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
-    if (version < 95) this.database.exec("PRAGMA user_version = 95");
+    if (version < 96) this.database.exec("PRAGMA user_version = 96");
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */
