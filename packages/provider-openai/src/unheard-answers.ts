@@ -118,13 +118,15 @@ export type UnheardAnswer = {
    * them. It names an answer whose own words no judge may read.
    */
   request?: string | undefined;
-  /** Requests passed to this work too late for this partial answer to cover them. */
+  /** Requests this partial answer is too early to cover, including those still pending. */
   addedAfter?: readonly string[];
-  /**
-   * The turns in which they asked for it or added to it, by their words. Empty for words that
-   * were in none when it entered the call.
-   */
-  requestedIn?: ReadonlyMap<string, readonly object[]> | undefined;
+  /** Turns on this connection, bound once when the answer comes. An addition can repeat a request. */
+  requestedIn?:
+    | {
+        requests: ReadonlyMap<string, readonly object[]>;
+        additions?: ReadonlySet<object>;
+      }
+    | undefined;
   /**
    * It is no answer, but what they asked her in these words. No work was started on it, so nothing
    * else brings it back. She gets it once silently and once as a cue, and in doubt it is let go.
@@ -609,7 +611,7 @@ export class UnheardAnswers {
       atMs,
       turns: 0,
       isPending,
-      requestedIn,
+      requestedIn: { requests: requestedIn },
     });
   }
 

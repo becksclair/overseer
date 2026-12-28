@@ -12841,7 +12841,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             }
           : output;
       const newest = output.status === "partial" ? replies.at(-1) : undefined;
-      const open = newest ? addedSince(task, newest) : [];
+      const additions = newest ? additionsTo(task) : [];
+      const open = newest ? addedSince(task, newest, additions) : [];
+      // Pending words cannot settle this reply either, but the work has not taken them yet.
+      const pendingAdditions = additions
+        .flatMap(({ state, instruction }) => (state === "pending" ? [inOneLine(instruction)] : []))
+        .filter(Boolean);
       // One that was typed on a device that is withheld or was Reset since is blank.
       const added = open.map(({ instruction }) => inOneLine(instruction)).filter(Boolean);
       const kept = await options.openAiRealtime.sendFunctionOutput({
@@ -12849,7 +12854,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         providerCallId: delegation.providerCallId,
         ...withNotesToHer(
           task.sessionId,
-          { ...spoken, ...(added.length > 0 && { added }) },
+          {
+            ...spoken,
+            ...(added.length > 0 && { added }),
+            ...(pendingAdditions.length > 0 && { pendingAdditions }),
+          },
           repliesOf(task),
         ),
         createResponse: false,
@@ -13533,11 +13542,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /** What the owner added that a reply came too early to answer. */
-  const addedSince = (task: ActiveTask, reply: Reply) => {
+  const addedSince = (task: ActiveTask, reply: Reply, additions: DurableDelegationSteer[]) => {
     const until = answersUntil.get(reply);
     // Nobody knows which of them were lost, and those are not with the work.
     if (until === undefined || task.hasLostAddition) return [];
-    const additions = additionsTo(task);
     const last = additions.findIndex(({ steerId }) => steerId === until);
     const isTheirs = last >= 0 || until === task.commandId;
     // The daemon prompted that itself, and it is in no list but the one of what was accepted. After a
