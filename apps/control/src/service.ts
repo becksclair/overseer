@@ -7883,6 +7883,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (RECEIPTS.has(tool)) hasReceipt = true;
         else turnTainted = true;
       };
+      // The line starts with a public persona. Only the live gate can switch to the owner.
+      const unlocked =
+        initialPhoneContext?.authState === "owner_unlocked" && !lookup && !ephemeralReplay;
+      const stillUnlocked = () =>
+        unlocked && isOwnerCurrent() && readPhoneContext?.().authState === "owner_unlocked";
       const ownerToolsAllowed =
         !lookup &&
         !ephemeralReplay &&
@@ -8034,13 +8039,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ];
       };
       const standing = {
-        tools: ownerToolsAllowed ? standingTools : [],
+        tools: ownerToolsAllowed
+          ? standingTools
+          : unlocked
+            ? standingTools.filter((tool) => tool.name === "list_standing_instructions")
+            : [],
         async invoke(
           name: string,
           args: unknown,
           call: Parameters<OperatorToolBinding["invoke"]>[2],
           words: readonly RuleWord[],
         ) {
+          if (name === "list_standing_instructions" && stillUnlocked())
+            return runStandingTool(name, args, words);
           if (
             !ownerToolsAllowed ||
             !(await admissionAccepted) ||
@@ -8247,11 +8258,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
               progress,
             )
           : undefined;
-      const readsCurrent = () => jobContinues() && mayUsePrivateMemory(ledger, sessionId, false);
+      const readsCurrent = () =>
+        unlocked
+          ? stillUnlocked()
+          : jobContinues() && mayUsePrivateMemory(ledger, sessionId, false);
       const personal =
-        (ownerToolsAllowed || (desktopBrain && !effectivePhoneTrust)) &&
-        ledger.operatorGeneration(sessionId)?.driver === "brain" &&
-        mayUsePrivateMemory(ledger, sessionId, false)
+        unlocked ||
+        ((ownerToolsAllowed || (desktopBrain && !effectivePhoneTrust)) &&
+          ledger.operatorGeneration(sessionId)?.driver === "brain" &&
+          mayUsePrivateMemory(ledger, sessionId, false))
           ? ownerReads(options, ledger, {
               sessionId,
               scope: expected,
@@ -8767,7 +8782,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? bindOtherWorkTools(bindOptions.otherWork, cardsLive)
           : undefined;
       const callReminders =
-        ownCall && trigger === "read-only" ? daemonTools.bindReminderRead() : undefined;
+        (ownCall || unlocked) && !binding.tools.some((tool) => tool.name === "list_reminders")
+          ? daemonTools.bindReminderRead()
+          : undefined;
       const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
       const outlivesCall = (name: string) =>
         jobContinues() &&
