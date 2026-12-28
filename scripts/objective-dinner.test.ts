@@ -1250,8 +1250,9 @@ test("if both goals stop before taking a shared reply, ordinary handling gets it
   expect(w.ordinary).toEqual(["Friday for both."]);
 });
 
-test("the paused goal delivers Kate's own confirmation once for a paid table", async () => {
-  const w = await ready({
+function paidDinner(fault?: "no_answer") {
+  return ready({
+    fault,
     purchase: {
       what: "Dinner",
       quantity: 1,
@@ -1261,6 +1262,57 @@ test("the paused goal delivers Kate's own confirmation once for a paid table", a
       expires: "2099-01-01T00:00:00Z",
     },
   });
+}
+
+async function paidRequest(w: Awaited<ReturnType<typeof paidDinner>>) {
+  const chat = w.open();
+  await chat("lime", undefined, 1);
+  await chat("lime", "Please reserve at €55", 1, {
+    shop: "Lime House",
+    items: [{ name: "Dinner", quantity: 1 }],
+    currency: "EUR",
+    total: 55,
+  });
+  const { attempt } = w.messages.bookings.history(w.id)[0]!;
+  const record = (outcome: "booked" | "absent") =>
+    chooseObjectiveTools([w.messages.bookings.offer(w.current())], w.current()).invoke(
+      "booking_outcome",
+      {
+        attempt,
+        outcome,
+        verifiedBy: "venue",
+        payment: outcome === "booked" ? "bought" : "failed",
+        evidence:
+          outcome === "booked" ? "Table and €55 charge confirmed." : "No reservation or charge.",
+      },
+      { toolCallId: "verify" },
+    );
+  return { attempt, record };
+}
+
+test("a late sent receipt reopens a paid request even after the venue found no booking or charge", async () => {
+  const w = await paidDinner("no_answer");
+  const { attempt, record } = await paidRequest(w);
+  expect(await record("absent")).toMatchObject({ recorded: "absent" });
+  w.ledger.objectives.purchases.reported(w.id);
+  w.add("lime", "Please reserve at €55", "connector");
+  expect(await w.messages.reconcile(w.id, new AbortController().signal)).toMatchObject({
+    state: "sent",
+  });
+  const receipt = w.ledger.objectives.nextReceipt(w.id)!;
+  expect(receipt.receiptId).toBe("message-late:" + attempt);
+  w.ledger.objectives.received(w.id, receipt.evidenceId);
+  const notices = reports(w);
+  w.pause();
+  await notices.flush();
+  expect(notices.messages).toEqual([
+    expect.stringContaining("reservation request to Lime House went out"),
+  ]);
+  expect(w.messages.bookings.get(attempt)?.reported).toBe("checking");
+});
+
+test("the paused goal delivers Kate's own confirmation once for a paid table", async () => {
+  const w = await paidDinner();
   const message = "Lime House has confirmed your table and the €55 payment.";
   const notices = reports(w, async (check) => {
     const invoke = () =>
@@ -1283,14 +1335,7 @@ test("the paused goal delivers Kate's own confirmation once for a paid table", a
     if (reason) throw Error(reason);
     return result;
   });
-  const chat = w.open();
-  await chat("lime", undefined, 1);
-  await chat("lime", "Please reserve at €55", 1, {
-    shop: "Lime House",
-    items: [{ name: "Dinner", quantity: 1 }],
-    currency: "EUR",
-    total: 55,
-  });
+  await paidRequest(w);
   w.pause();
   await notices.flush();
   w.add("lime", "Confirmed and paid.");

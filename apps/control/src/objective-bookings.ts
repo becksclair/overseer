@@ -109,7 +109,8 @@ export class ObjectiveBookings {
       .query<{ attempt: string; recipient: string; chatId: string; state: string }, [string]>(`
       SELECT m.attempt,m.recipient,m.chat_id AS chatId,m.state FROM objective_messages m
       JOIN objective_bookings b USING(attempt)
-      WHERE m.objective_id=? AND m.state IN ('sent','checking') AND b.state='checking' AND b.reported IS NOT b.state AND m.payment IS NULL`)
+      WHERE m.objective_id=? AND m.state IN ('sent','checking') AND b.state='checking' AND b.reported IS NOT b.state
+        AND (m.payment IS NULL OR EXISTS (SELECT 1 FROM objective_purchase_attempts p WHERE p.attempt=m.payment AND p.state='failed'))`)
       .all(id);
     for (const row of pending) {
       if (this.sending.has(row.attempt)) continue;
