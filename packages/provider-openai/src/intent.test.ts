@@ -2379,7 +2379,7 @@ test("purchase permission is judged against the owner's turn and terms, and stay
       expected,
     );
     expect(JSON.stringify(mock.bodies)).toContain(question.turn);
-    expect(JSON.stringify(mock.bodies)).toContain(question.terms.expires);
+    expect(JSON.stringify(mock.bodies)).toContain("Friday, 2 January 2099 at 18:00:00 UTC");
   }
   expect(
     await createPurchaseJudge({ apiKey: "dummy-key", fetch: answering([], 503).fetcher })(question),
@@ -2446,4 +2446,37 @@ test("the owner entrusted the task, but each changed term still needs correcting
   expect(
     await createPurchaseJudge({ apiKey: "fixture", fetch: missing.fetcher })(question),
   ).toBeUndefined();
+});
+
+test("an earlier yes stays before a later withdrawal and purchase conditions use local time", async () => {
+  const mock = permissionAnswers("no", ...Array(4).fill("match"));
+  const turn = "Sí, pídelo.";
+  const stop = "Espera, no compres nada.";
+  const what = "Blue lamp, in stock for pickup at the main shop";
+  const answer = await createPurchaseJudge({ apiKey: "fixture", fetch: mock.fetcher })({
+    dialogue: [
+      { role: "assistant", text: "¿Pido la lámpara azul para recogerla mañana?" },
+      { role: "user", text: turn },
+      { role: "user", text: stop },
+    ],
+    turn,
+    terms: {
+      what,
+      quantity: 1,
+      maxTotal: 40,
+      currency: "EUR",
+      sellers: ["Lime House"],
+      expires: "2026-03-29T22:00:00Z",
+    },
+    timeZone: "Europe/Madrid",
+    at: "2026-03-28T22:00:00Z",
+  });
+  expect(answer).toBe(false);
+  const input = JSON.stringify(mock.bodies);
+  expect(input).toContain(turn);
+  expect(input.indexOf(stop)).toBeGreaterThan(input.lastIndexOf(turn));
+  expect(input).toContain("Saturday, 28 March 2026 at 23:00:00");
+  expect(input).toContain("Monday, 30 March 2026 at 00:00:00");
+  expect(input).toContain("Europe/Madrid");
+  expect(input).toContain(what);
 });
