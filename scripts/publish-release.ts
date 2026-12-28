@@ -285,12 +285,18 @@ export async function readFirebaseClient(
 ): Promise<{ path: string; projectId: string }> {
   const path = expandHome(configuredPath, home);
   if (!existsSync(path)) throw new Error(`Firebase configuration is missing at ${path}`);
-  const file = JSON.parse(await readFile(path, "utf8")) as {
+  let file: {
     project_info?: { project_id?: string };
     client?: { client_info?: { android_client_info?: { package_name?: string } } }[];
-  };
-  const projectId = file.project_info?.project_id;
-  const packages = file.client?.map((c) => c.client_info?.android_client_info?.package_name);
+  } | null;
+  try {
+    file = JSON.parse(await readFile(path, "utf8"));
+  } catch {
+    // The parser quotes the text it stopped at, which can be the API key.
+    throw new Error(`Firebase configuration at ${path} is not readable JSON`);
+  }
+  const projectId = file?.project_info?.project_id;
+  const packages = file?.client?.map((c) => c.client_info?.android_client_info?.package_name);
   if (!projectId || !packages?.includes("com.heliasar.overseer"))
     throw new Error(`Firebase configuration at ${path} is not for com.heliasar.overseer`);
   return { path, projectId };
@@ -497,10 +503,10 @@ async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
       )
     )
       throw new Error("APK package or version differs from the tagged release");
-    requireApkPushConfig(
-      (await $`${tool("aapt2")} dump resources ${apk}`.quiet()).text(),
-      config.firebase.projectId,
-    );
+    // A shell error would print the captured output, which holds the app's API keys.
+    const resources = await $`${tool("aapt2")} dump resources ${apk}`.quiet().nothrow();
+    if (resources.exitCode !== 0) throw new Error("Cannot read the resources of the release APK");
+    requireApkPushConfig(resources.text(), config.firebase.projectId);
     const zipName = `Overseer-${versionName}-mac-${arch}.zip`;
     await copyFile(join(mac, zipName), join(files, zipName));
     return { macRequirement, androidSigner, apkName, zipName };

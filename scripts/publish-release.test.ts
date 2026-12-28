@@ -120,6 +120,12 @@ test("accepts only a Firebase file for the released app", async () => {
 
     await write("com.example.other");
     await expect(readFirebaseClient("~/google-services.json", home)).rejects.toThrow("is not for");
+
+    const key = "synthetic-api-key-value";
+    await writeFile(join(home, "google-services.json"), `{"current_key": ${key}}`);
+    const error = await readFirebaseClient("~/google-services.json", home).catch(String);
+    expect(error).toContain("is not readable JSON");
+    expect(error).not.toContain(key);
   } finally {
     await rm(home, { recursive: true, force: true });
   }
