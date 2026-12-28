@@ -2057,6 +2057,8 @@ type OpenAnswer = Pick<
   | "isAsked"
 >;
 
+const isSaid = (verdict?: HeardVerdict) => verdict === "told" || verdict === "likely_told";
+
 /** She has probably told it, or may have. */
 const isPerhapsTold = (answer: UnheardAnswer) => isProbablyTold(answer) || isDoubted(answer);
 
@@ -5772,12 +5774,14 @@ export class OpenAiLiveGateway {
       });
       if (at === "leaving" && !isLeaving) return NOTHING_JUDGED;
       // What they asked for where she has probably said by now that a rule was saved.
-      const saidRules = new Set<string | undefined>(
-        asked.flatMap(({ answer: { changesRule, isSaidRule, request } }, index) => {
-          const said = verdicts[index];
-          const isSaid = isSaidRule || said === "told" || said === "likely_told";
-          return changesRule && isSaid && request ? [request] : [];
-        }),
+      const saidNow = asked.filter(
+        ({ answer }, index) =>
+          answer.changesRule && isSaid(verdicts[index]) && corrects?.[index] === undefined,
+      );
+      const saidRules = new Set(
+        [...saidNow.map(({ answer }) => answer), ...call.unheard.saidRules()].flatMap(
+          ({ request }) => request || [],
+        ),
       );
       const unheard = asked.flatMap(({ answer, turns }, index): Judged["unheard"] => {
         const said = verdicts[index];
@@ -5849,8 +5853,8 @@ export class OpenAiLiveGateway {
         if (verdict === "likely_told" && !wrong && !isTalkedOver && !isOpenEnded)
           call.unheard.leansTold(answer);
         // Their words over hers are no reason to have a rule told twice, nor what only confirms it.
-        const isRule = answer.changesRule || (!isMissed && saidRules.has(answer.request));
-        if (verdict === "likely_told" && !wrong && !isOpenEnded && isRule) answer.isSaidRule = true;
+        const isRule = answer.changesRule || (!isMissed && saidRules.has(answer.request ?? ""));
+        if (isSaid(verdict) && !wrong && !isOpenEnded && isRule) answer.isSaidRule = true;
         // Their thanks and goodbye sound as if they would miss nothing.
         if (isMissed || !words) answer.isMissed = isMissed;
         if (isProbablyTold(answer)) {

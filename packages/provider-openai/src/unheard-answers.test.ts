@@ -5717,6 +5717,86 @@ describe("a standing rule that she has probably told", () => {
     expect(broughtUp(SAVED)).toEqual([]);
   });
 
+  test.each([
+    ["had no verdict", "likely_told", undefined, "silence"],
+    ["seemed to be missed", "likely_told", "likely_told", "silence"],
+    ["had none, though the rule was surely told", "told", undefined, "silence"],
+    ["had none, on a new connection", "likely_told", undefined, "reconnect"],
+    ["had none until they spoke again", "likely_told", undefined, "turn"],
+  ] as const)(
+    "is not repeated from her answer either, if that %s at first",
+    async (_, ofRule, ofAnswer, next) => {
+      let isFirst = true;
+      const c = await call(
+        (result) => {
+          if (result === SAVED) return isFirst ? ofAnswer : "likely_told";
+          return isFirst ? ofRule : "awaited";
+        },
+        { isMissed: (result) => result !== SAVED || isFirst },
+      );
+      c.gateway.followResult(
+        { voiceSessionId: "session", providerSessionId: "provider" },
+        { ...late().result, about: KEPT_RULE.text, changesRule: true, request: REQUEST },
+      );
+      await c.result(SAVED, 1_000, { request: REQUEST });
+      c.she(1_500, 3_500, "I will keep the whole grain in mind for you.");
+      c.owner(2_000, 3_600, "Oh, look at that!");
+      await turnEnds();
+      await turnEnds();
+      isFirst = false;
+      const start = c.sent().length;
+      if (next === "turn") c.owner(8_000, 8_500, "And so on.");
+      if (next === "reconnect") {
+        await c.reconnect(snapshot("I will keep the whole grain in mind for you."));
+        c.owner(500, 900, "Hello?");
+      }
+      await longSilence();
+      await longSilence();
+      const sent = next === "reconnect" ? c.sent() : c.sent().slice(start);
+      const isNote = /not have heard|not heard/u;
+      expect(sent.filter(({ content }) => isNote.test(content))).toEqual([]);
+    },
+  );
+
+  test("comes back once what she said of it was proved wrong", async () => {
+    let time = 0;
+    const c = await call((result) => (result === SAVED || time === 1 ? "likely_told" : "awaited"), {
+      isMissed: (result) => result !== SAVED,
+      corrects: (result, { dialogue }) =>
+        result === KEPT_RULE.text && time === 2
+          ? dialogue.findIndex(({ role }) => role === "assistant")
+          : undefined,
+    });
+    c.gateway.followResult(
+      { voiceSessionId: "session", providerSessionId: "provider" },
+      { ...late().result, about: KEPT_RULE.text, changesRule: true, request: REQUEST },
+    );
+    const says = async (now: number) => {
+      time = now;
+      c.owner(now * 5_000, now * 5_000 + 500, "And so on.");
+      await turnEnds();
+    };
+    c.she(1_500, 3_500, "White bread it is, for good.");
+    c.owner(2_000, 3_600, "Oh, look at that!");
+    await says(1);
+    const start = c.sent().length;
+    await says(2);
+    // So her answer does not lean on it any more either.
+    await c.result(SAVED, 12_000, { request: REQUEST });
+    c.she(12_500, 14_000, "Saved, then.");
+    c.owner(13_000, 14_100, "Look at that, too!");
+    await says(3);
+    const back = (text: string) =>
+      c
+        .sent()
+        .slice(start)
+        .filter(
+          ({ content }) => content.includes(text) && /not have heard|not heard/u.test(content),
+        );
+    expect(back(KEPT_RULE.text)).not.toEqual([]);
+    expect(back(SAVED)).not.toEqual([]);
+  });
+
   test("comes back as before if she has not said it", async () => {
     const { c, broughtUp } = await told([SAVED], { isSaid: false });
     await c.talk(30, 60_000);

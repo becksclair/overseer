@@ -793,6 +793,11 @@ export class UnheardAnswers {
     );
   }
 
+  /** Open word of a standing rule that she has probably said. No reading may have it again. */
+  saidRules(): UnheardAnswer[] {
+    return [...this.#answers].filter(({ changesRule, isSaidRule }) => changesRule && isSaidRule);
+  }
+
   letGo(answer: UnheardAnswer): void {
     this.#answers.delete(answer);
     answer.whole?.open.delete(answer);
