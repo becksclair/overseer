@@ -576,12 +576,8 @@ export class JobAlerts {
       const isInPart =
         news.some(({ said: onCall }) => onCall === "partly") ||
         offeredParts.some((part) => !open.includes(part));
-      return joined([
-        isInPart &&
-          `They may know some of this already, from a call or the chat. Nothing clearly shows that they know this: ${JSON.stringify(open.map(({ text }) => text))}`,
-        open.some(isAnswer) &&
-          "What stands last is your own answer, which the chat shows them. Nothing shows that they have read it.",
-      ]);
+      if (isInPart)
+        return `They may know some of this already, from a call or the chat. Nothing clearly shows that they know this: ${JSON.stringify(open.map(({ text }) => text))}`;
     };
     // Only for what is done does a judge read the answers that they were given in the chat since.
     const mayHaveRead = () =>
@@ -609,7 +605,11 @@ export class JobAlerts {
       },
       ...(stillOpen && { stillOpen }),
       get heardBefore() {
-        return readHeardBefore() || undefined;
+        return readHeardBefore();
+      },
+      get ownAnswer() {
+        if (open.some(isAnswer))
+          return "What stands last is your own answer, which the chat shows them. Nothing shows that they have read it.";
       },
       ...(readable && { sources }),
       isUntold: () => {

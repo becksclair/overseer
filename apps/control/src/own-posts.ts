@@ -43,6 +43,8 @@ export type EndedWork = {
   forCall: string;
   /** That they may know a part of it. */
   heardBefore?: string | undefined;
+  /** That her own answer is in it, which they have not read yet. */
+  ownAnswer?: string | undefined;
   /** Left out if no model may read it. */
   sources?: Sources;
   /** Whether the owner still has to be told exactly this. Asked again right before it is recorded. */
@@ -487,6 +489,7 @@ export class OwnPosts {
           ]
             .filter(Boolean)
             .join(" ") || undefined,
+        ownAnswer: work.ownAnswer,
         answersSince: answers?.texts.length ? answers.texts : undefined,
       });
     });

@@ -852,7 +852,8 @@ describe("a job that left work to background workers", () => {
     await until(() => offered.length === 1);
     expect(offered[0]).toMatchObject({
       outcome: `Mar is closed.\n\n${RESULT}`,
-      heardBefore: expect.stringContaining("your own answer"),
+      heardBefore: undefined,
+      ownAnswer: expect.stringContaining("your own answer"),
     });
     alerts.seen("voice-1", 10_000);
     expect(offered[0]!.isUntold()).toBeFalse();
@@ -860,6 +861,7 @@ describe("a job that left work to background workers", () => {
     await until(() => offered.length === 2);
     expect(offered[1]!.outcome).toBe("Mar is closed.");
     expect(offered[1]!.heardBefore).toBeUndefined();
+    expect(offered[1]!.ownAnswer).toBeUndefined();
   });
 
   test("she gets what became of a rule beside what came in later, and the chat settles none of it", async () => {
@@ -1206,7 +1208,7 @@ describe("a job that left work to background workers", () => {
     expect(first.isUntold()).toBeFalse();
     const second = await offer(2);
     expect(second.outcome).toBe(`Hotel Mar is closed.\n\n${RESULT}`);
-    expect(second.heardBefore).not.toContain("may know some of this already");
+    expect(second.heardBefore).toBeUndefined();
 
     // Nothing is left but her answer, which she does not write once more.
     hear("yes", "yes", "yes");
