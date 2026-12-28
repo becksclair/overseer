@@ -279,6 +279,8 @@ async function capped(
   asks?: (desk: string | undefined) => Promise<void>,
   /** Each time the call is noted with the spend, and each time that note is changed. */
   books?: (path: string) => void,
+  /** For how many seconds of the call she speaks. */
+  speaks = 0,
 ) {
   const home = await freshTestDirectory("awareness-capped-");
   const path = join(home, "spend.sqlite");
@@ -291,6 +293,7 @@ async function capped(
   );
   const done: string[] = [];
   let evidence = "";
+  let upFor = 0;
   const lab = {
     home,
     changes: [],
@@ -311,11 +314,19 @@ async function capped(
         ],
         pageErrors: [],
         tapped: new Map([["card", at + 800]]),
-        evidence: async () => ({ events: [], assistantSpeech: [], callerSpeech: [] }),
+        evidence: async () => ({
+          trace: [],
+          events: [],
+          assistantSpeech: speaks
+            ? [{ startAt: at, endAt: Math.min(Date.now(), at + speaks * 1_000) }]
+            : [],
+          callerSpeech: [],
+        }),
         tellCaller: async () => {},
         muteCaller: async () => {},
         hangUp: async () => {
           done.push("hung up");
+          upFor = (Date.now() - at) / 1_000;
           if (fails === "hanging up") throw new Error("Still up");
           writeFileSync(join(evidence, "called-1.wav"), silence());
           const said = { type: "partner.session.output_transcript.delta", transcript: "Hello?" };
@@ -389,7 +400,7 @@ async function capped(
       apiKey: () => "invented",
     },
   );
-  return { ran, done, home, path };
+  return { ran, done, home, path, upFor: () => upFor };
 }
 
 test("what a run takes of the limit is booked while no other run can write the record", async () => {
@@ -438,8 +449,8 @@ recordedTest(
     judges = readings();
     // The call's end is a limit, which only a clock of the test's own reaches.
     using clock = stoppedClock();
-    // What is left pays for 2 s and the 30 s to hang up, far sooner than the end the plan asks for.
-    const spentUsd = 1.3 - 0.1 - liveUsd(2, 32) - 0.0005;
+    // What is left pays for 2 s, 20 s for her last turn and 30 s to hang up, far sooner than the end the plan asks for.
+    const spentUsd = 1.3 - 0.1 - liveUsd(2, 52) - 0.0005;
     const { ran, done, home } = await capped(spentUsd, { endsAfter: 570, endsNoSoonerThan: 1 });
     await clock.until(() => done.includes("hung up"), "the call to be hung up");
     // Cut short says nothing about her: the run is not a pass, and nothing in it failed.
@@ -474,15 +485,38 @@ recordedTest(
   },
 );
 
+recordedTest("the limit does not hang up in the middle of what she says", async () => {
+  using clock = stoppedClock();
+  const plan = { endsAfter: 30 };
+  const nothing = [undefined, undefined, undefined] as const;
+  // The scene ends after 30 s, and she speaks on for longer than that.
+  for (const [speaks, upFor, midTurn] of [
+    [40, 41.5, undefined],
+    [600, 50, true],
+  ] as const) {
+    judges = readings();
+    const call = await capped(0, plan, [{ do: "talk", seconds: 60 }], ...nothing, speaks);
+    expect(await clock.over(call.ran)).toEqual([2]);
+
+    expect(call.upFor()).toBeGreaterThanOrEqual(upFor);
+    expect(call.upFor()).toBeLessThan(upFor + 2);
+    const kept = await saved(call.home, "runs/*/private/call.json");
+    expect([kept.cutAfter, kept.midTurn]).toEqual([30, midTurn]);
+    const { incomplete } = await saved(call.home, "runs/*/private/report.json");
+    expect(incomplete.includes("still speaking")).toBe(!!midTurn);
+    expect(booked(call.path)).toBeLessThanOrEqual(liveUsd(2, 30 + 20 + 30));
+  }
+});
+
 test("a call with a set end dials only if its highest price fits under the limit", async () => {
-  // Two voices for 570 s and the 30 s to hang up, and what is allowed beside them: $1.10.
+  // Two voices for 570 s, her last turn and the hang-up, and what is allowed beside them: $1.13.
   // No steps: should it dial after all, the test fails at once and not after a sitting of steps.
   const refused = spyOn(console, "error");
   const { ran, done, path } = await capped(0.25, { endsAfter: 570 }, []);
 
   // Neither passed nor failed: it never ran.
   expect(await ran).toEqual([2]);
-  expect(refused).toHaveBeenCalledWith(expect.stringContaining("this call can cost $1.10"));
+  expect(refused).toHaveBeenCalledWith(expect.stringContaining("this call can cost $1.13"));
   expect(done).toEqual([]);
   expect(spendByDay({ path }).map(({ of }) => of)).toEqual(["earlier"]);
   refused.mockRestore();
@@ -491,17 +525,17 @@ test("a call with a set end dials only if its highest price fits under the limit
 recordedTest(
   "a call that has less to spend is given a sooner end, and none below its shortest",
   async () => {
-    const plan = { endsAfter: 570, endsNoSoonerThan: 390 };
+    const plan = { endsAfter: 570, endsNoSoonerThan: 370 };
     const said = spyOn(console, "log");
     using clock = stoppedClock();
 
-    // What fits under $1.30 beside the 30 s to hang up and the $0.10 for what is not the voices.
+    // What fits under $1.30 beside the 50 s for her last turn and the hang-up, and the $0.10 for what is not the voices.
     for (const [spentUsd, end] of [
       [0, 570],
       // The sum of its prices misses the limit by what floats add.
-      [0.275, 525],
-      [0.4, 450],
-      [0.5, 390],
+      [0.275, 505],
+      [0.4, 430],
+      [0.5, 370],
     ] as const) {
       judges = readings();
       await clock.through((await capped(spentUsd, plan, [])).ran);
@@ -534,7 +568,7 @@ test("a call with a set end that broke off is booked at what it can at most have
   judges = readings();
   const open = await capped(0, plan, [], "closing");
   await expect(clock.through(open.ran)).rejects.toThrow("It would not close");
-  expect(booked(open.path)).toBeCloseTo(liveUsd(2, 600));
+  expect(booked(open.path)).toBeCloseTo(liveUsd(2, 620));
 
   // One that nobody could hang up went on for longer than was set aside, and that counts whole.
   const up = await capped(0, { endsAfter: 30 }, [], "hanging up");
@@ -605,9 +639,9 @@ recordedTest("a booking that holds up a call says so, and no other does", async 
 
 test("her daemon cannot take what the voices of a live call may cost", async () => {
   let answered: number | undefined;
-  // The voices of 570 s and the hang-up hold $1.00 of the $1.30.
+  // The voices of 570 s, her last turn and the hang-up hold $1.03 of the $1.30.
   const { ran, done, path } = await capped(0, { endsAfter: 570 }, [], undefined, async (desk) => {
-    answered = (await atDesk(desk, "/hold", request(0.31))).status;
+    answered = (await atDesk(desk, "/hold", request(0.27))).status;
   });
 
   expect(await ran).toEqual([2]);

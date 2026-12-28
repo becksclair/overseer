@@ -10,6 +10,7 @@ import {
   chatAfterCall,
   converse,
   cutter,
+  lastTurn,
   runFolder,
   spokenLines,
   typeIt,
@@ -152,6 +153,52 @@ test("a caller is not silenced before what she says has crossed the line", async
   };
   await converse({} as never, call as never, [{ do: "quiet", seconds: 5 }], []);
   expect(mutedAt - began).toBeGreaterThanOrEqual(9_500);
+});
+
+type Line = {
+  /** From when to when each of them speaks. */
+  her?: [number, number];
+  caller?: [number, number];
+  /** When she ends the call. */
+  ended?: number;
+  stuck?: true;
+};
+
+test.each<[string, Line, number, boolean]>([
+  ["she finishes her sentence", { her: [0, 6] }, 7.5, true],
+  ["she answers what the caller is still saying", { caller: [0, 4], her: [7, 10] }, 11.5, true],
+  ["she never stops", { her: [0, 600] }, 20, false],
+  ["she has ended the call herself", { caller: [0, 1], ended: 3 }, 3, true],
+  ["the call no longer answers", { her: [0, 6], stuck: true }, 20, false],
+])("before a live call is hung up, %s", async (_, line, seconds, finished) => {
+  const said = spyOn(console, "warn").mockImplementation(() => {});
+  const began = Date.now();
+  const { her, caller, ended = Infinity, stuck } = line;
+  const passed = () => (Date.now() - began) / 1_000;
+  /** What has been heard of it until now. */
+  const speech = ([from, to]: Line["her"] = [Infinity, Infinity]) =>
+    passed() < from
+      ? []
+      : [{ startAt: began + from * 1_000, endAt: Math.min(Date.now(), began + to * 1_000) }];
+  const muted: number[] = [];
+  const call = {
+    get control() {
+      return passed() < ended ? [] : [{ at: Date.now(), message: { type: "voice_call_ended" } }];
+    },
+    muteCaller: async () => void muted.push(passed()),
+    evidence: async () =>
+      stuck
+        ? new Promise(() => {})
+        : { trace: [], events: [], assistantSpeech: speech(her), callerSpeech: speech(caller) },
+  };
+
+  expect(await lastTurn(call as never)).toBe(finished);
+  expect(passed()).toBeGreaterThanOrEqual(seconds);
+  expect(passed()).toBeLessThan(seconds + 1);
+  // The caller is not cut off either, and starts nothing new.
+  expect(muted).toHaveLength(stuck ? 0 : 1);
+  for (const at of muted) expect(at).toBeGreaterThanOrEqual(caller?.[1] ?? 0);
+  said.mockRestore();
 });
 
 test("the card call keeps quiet until she has told which paper", () => {
