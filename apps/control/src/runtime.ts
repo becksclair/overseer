@@ -2860,17 +2860,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? "chat"
       : "work";
   };
-  /** For a request that the owner typed: what was said on other devices and on calls meanwhile. */
+  /** Work from a call needs the same conversation as the chat, including other devices. */
   const saidElsewhere = (
     { sessionId, taskId: asked, lane }: TaskDispatch,
     signed: readonly number[] = [],
-    isPromise = false,
   ) => {
     const generation = ledger.operatorGeneration(sessionId, lane)?.threadGeneration;
     if (!generation) return;
-    // The voice says what else a request from a call has to know, but not what the chat has done. A
-    // promise can come long after the call.
-    const isFromCall = !isPromise && ledger.delegationForTask(sessionId, asked) !== null;
     const mayTell = canPeekContext(sessionId);
 
     return (told: readonly unknown[], failed: ReturnType<typeof readFailedRequests>) => {
@@ -2882,7 +2878,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             sessionId,
             lane,
             threadId: `${sessionId}/${generation}`,
-            onlyOtherLane: isFromCall || !mayTell,
+            onlyOtherLane: !mayTell,
             isWithheld: !mayTell,
             // A request of the call brings what is said on it. The chat has none of that.
             withoutOwnCalls: lane === "work" && liveCallId(sessionId) !== undefined,
@@ -7522,9 +7518,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ) =>
                   (news = newsForOperator(claimed, currentTrustTier === "owner", told, ...beside))
               : undefined;
-          const readSaid = isTold
-            ? saidElsewhere(claimed, wait?.hidden, promised !== undefined)
-            : undefined;
+          const readSaid = isTold ? saidElsewhere(claimed, wait?.hidden) : undefined;
           const readFailed = isTold ? failedRequests(claimed) : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
