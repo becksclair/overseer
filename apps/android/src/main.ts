@@ -192,6 +192,9 @@ import "@overseer/ui/voice-orb.css";
 
 type EnrollmentStatus = {
   enrolled: boolean;
+  pairingChanged?: boolean;
+  pairingError?: string;
+  pairingErrorCode?: string;
   deviceId?: string;
   displayName?: string;
   origin?: string;
@@ -230,7 +233,8 @@ type NativeBridge = {
   requestPermissions(options: { permissions: ["microphone"] }): Promise<{ microphone: string }>;
   enterPairingCode(options: { appearance: string }): Promise<EnrollmentStatus>;
   scanEnrollment(): Promise<EnrollmentStatus>;
-  status(): Promise<EnrollmentStatus>;
+  status(): Promise<EnrollmentStatus | { pending: true }>;
+  status(options: { wait: true }): Promise<EnrollmentStatus>;
   firstScreenReady(): Promise<void>;
   /** With `local` only on this device, because the daemon does not know it any more. */
   revoke(options?: { local: boolean }): Promise<{ revoked: boolean }>;
@@ -1441,19 +1445,23 @@ const signOut = createSignOut({
     else await Native.status().then(displayApp);
   },
 });
-async function leaveComputer(deviceId: string | undefined) {
-  if (!androidRemoval) return signOut.leave(deviceId);
+function pairingProgress(message: string) {
   const dialog = $<HTMLDialogElement>("#removing-phone");
-  const status = $("#removal-status");
-  const retry = $("#retry-removal");
-  status.textContent = "Disconnecting this phone…";
-  retry.hidden = true;
+  $("#removal-status").textContent = message;
+  $("#retry-removal").hidden = true;
   if (!dialog.open) dialog.showModal();
   finishInitialScreen();
+  return dialog;
+}
+
+async function leaveComputer(deviceId: string | undefined) {
+  if (!androidRemoval) return signOut.leave(deviceId);
+  pairingProgress("Disconnecting this phone…");
   try {
     await signOut.leave(deviceId);
   } catch {
-    status.textContent = "Couldn’t disconnect this phone.";
+    $("#removal-status").textContent = "Couldn’t disconnect this phone.";
+    const retry = $("#retry-removal");
     retry.hidden = false;
     retry.addEventListener("click", () => void leaveComputer(deviceId), { once: true });
   }
@@ -3321,11 +3329,31 @@ function openChat() {
   void legConnection.check();
 }
 
-async function displayApp(status: EnrollmentStatus, paired = false) {
+async function displayApp(status: EnrollmentStatus | { pending: true }, paired = false) {
+  if ("pending" in status) {
+    const progress = pairingProgress("Checking the connection…");
+    try {
+      status = await Native.status({ wait: true });
+    } finally {
+      progress.close();
+    }
+  }
   if (status.enrolled && signOut.hasLeft(status.deviceId)) {
     if (androidRemoval) return leaveComputer(status.deviceId);
     void Native.revoke({ local: true }).catch(() => undefined);
     status = { ...status, enrolled: false };
+  }
+  if (androidRemoval) {
+    const notices = [];
+    if (status.pairingChanged && !status.enrolled) notices.push("This phone was disconnected.");
+    if (status.pairingErrorCode === "COMPUTER_UNREACHABLE" && status.enrolled) {
+      if (confirmForget()) return leaveComputer(status.deviceId);
+    } else if (status.pairingError) notices.push(status.pairingError);
+    if (draft.hasUnsentForAnotherOwner(status.deviceId)) {
+      notices.push("Your draft wasn’t sent.");
+      if (status.enrolled) draft.forget();
+    }
+    if (notices.length) setResult(notices.join(" "));
   }
   renderAndroidAppVersion(status.appVersion);
   androidDeviceId = status.deviceId;
@@ -3347,7 +3375,8 @@ async function displayApp(status: EnrollmentStatus, paired = false) {
   if (!enrolled) syncSystemBars(callField);
   serviceOrigin = enrolled ? status.origin : undefined;
   if (enrolled && phoneLineController) {
-    if (paired && androidDeviceId) localStorage.setItem("phone-setup", androidDeviceId);
+    if ((paired || status.pairingChanged) && androidDeviceId)
+      localStorage.setItem("phone-setup", androidDeviceId);
     void refreshPhoneLineRoleAndSync();
   } else {
     $("#phone-choice").hidden = true;
@@ -3453,6 +3482,9 @@ enterButton.addEventListener("click", () =>
 
 function connectPhone(pair: () => Promise<EnrollmentStatus>) {
   setResult("");
+  const hint = $("#enrollment p");
+  const original = hint.textContent;
+  if (androidRemoval) hint.textContent = "Connecting…";
   scanButton.disabled = enterButton.disabled = true;
   void pair()
     .then(
@@ -3469,6 +3501,7 @@ function connectPhone(pair: () => Promise<EnrollmentStatus>) {
     )
     .catch(showError)
     .finally(() => {
+      hint.textContent = original;
       scanButton.disabled = enterButton.disabled = false;
     });
 }
@@ -3779,6 +3812,12 @@ questionForm.addEventListener("submit", (event) => {
     })
     .catch(showError);
 });
+function confirmForget() {
+  return confirm(
+    "Couldn’t connect to Overseer. Forget this computer on this phone? Unsent work will be lost. The computer will still list this phone until you remove it there.",
+  );
+}
+
 revokeButton.addEventListener("click", () => {
   if (lifecycleBusy) {
     showError(new Error("Wait until your history is changed, then try again."));
@@ -3795,14 +3834,7 @@ revokeButton.addEventListener("click", () => {
     .then(() =>
       requestRevocation(
         () => Native.revoke(),
-        isIPad
-          ? undefined
-          : () =>
-              enrolled &&
-              deviceId === androidDeviceId &&
-              confirm(
-                "Couldn’t connect to Overseer. Forget this computer on this phone? Unsent work will be lost. The computer will still list this phone until you remove it there.",
-              ),
+        isIPad ? undefined : () => enrolled && deviceId === androidDeviceId && confirmForget(),
       ),
     )
     .then((leave) => {

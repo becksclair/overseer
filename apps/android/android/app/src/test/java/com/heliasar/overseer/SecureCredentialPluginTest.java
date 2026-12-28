@@ -13,6 +13,7 @@ import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.InterruptedIOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.SocketException;
@@ -31,6 +32,46 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 public class SecureCredentialPluginTest {
+    @Test
+    public void slowDripCannotBlockRemovalOrPairingIndefinitely() {
+        var device = new SecureCredentialPlugin.DeviceConfig("https://example.invalid/", "test", "Phone", "test");
+        var client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            assertEquals(TimeUnit.SECONDS.toNanos(30), chain.call().timeout().timeoutNanos());
+            throw new InterruptedIOException("timeout");
+        }).build();
+        assertThrows(SecureCredentialPlugin.ComputerUnreachable.class,
+            () -> SecureCredentialPlugin.requestRevocation(client, device));
+        assertThrows(InterruptedIOException.class,
+            () -> SecureCredentialPlugin.requestEnrollment(client, device, new JSONObject()));
+    }
+
+    @Test
+    public void lostEnrollmentReplyCanOnlyBeRecoveredForThisActiveDevice() throws Exception {
+        var device = new SecureCredentialPlugin.DeviceConfig("https://example.invalid/", "test", "Phone", "test");
+        record Device(String id, String status) {}
+        for (var answer : List.of(new Device("test", "active"), new Device("another", "active"),
+                new Device("test", "revoked"))) {
+            var client = new OkHttpClient.Builder().addInterceptor(chain -> {
+                assertEquals(TimeUnit.SECONDS.toNanos(30), chain.call().timeout().timeoutNanos());
+                assertEquals("GET", chain.request().method());
+                assertEquals("/v1/android/devices/self", chain.request().url().encodedPath());
+                assertEquals("Bearer test", chain.request().header("Authorization"));
+                String body = new JSObject().put("deviceId", answer.id()).put("status", answer.status()).toString();
+                return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("Fixture").body(ResponseBody.create(body, null)).build();
+            }).build();
+            if (answer.equals(new Device("test", "active"))) SecureCredentialPlugin.confirmEnrollment(client, device);
+            else assertThrows(IOException.class, () -> SecureCredentialPlugin.confirmEnrollment(client, device));
+        }
+    }
+
+    @Test
+    public void anUnconfirmedExchangeWarnsThatTheCodeMayBeUsed() {
+        String message = SecureCredentialPlugin.pairingError(new InterruptedIOException("timeout"), true);
+        assertTrue(message.contains("may have been used"));
+        assertTrue(message.contains("new code"));
+    }
+
     @Test
     public void onlyAnUnansweredDeleteOffersLocalRemoval() throws Exception {
         var device = new SecureCredentialPlugin.DeviceConfig("https://example.invalid/", "test", "Phone", "test");
