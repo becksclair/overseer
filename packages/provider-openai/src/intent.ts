@@ -3749,9 +3749,9 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
       // A question they heard and left unanswered still holds up the job. To an outcome that they
       // have not heard, nothing they said is an answer.
       const needsNoWord = (hasHeard && !undecided) || (hasAnswered && (hasHeard || !isOutcome));
-      const untold = parts.flatMap((_, index) =>
-        needsNoWord && likely(ofParts[index], "not_told") ? [index] : [],
-      );
+      // What she never spoke of needs no judge.
+      const isUntold = (part: number) => !said.length || likely(ofParts[part], "not_told");
+      const untold = needsNoWord ? [...parts.keys()].filter(isUntold) : [];
       return {
         told: needsNoWord && !untold.length,
         ...(untold.length && { untold }),

@@ -74,6 +74,16 @@ test.each([
   expect(names[0]).toEqual(["stands", "told", "part_1", "part_2"]);
 });
 
+test("no part counts as told if she said nothing, also once they answered what it asks", async () => {
+  const { judge, names } = answering({ needs_decision: 0.9 }, { answered: 0.95 });
+  const parts = ["Shall I book the Alba?", "Ilse wrote that the key is under the pot."];
+  expect(await judge({ ...job, parts, said: [], asked: ["Book it."] })).toMatchObject({
+    told: false,
+    untold: [0, 1],
+  });
+  expect(names).toEqual([["stands"], ["answered"]]);
+});
+
 /** What came of an approval counts as told only by what would do on the call as well. */
 test.each([
   [{ done: 0.9 }, { told: 0.78, not_told: 0.22 }, { open: 1 }, false],
