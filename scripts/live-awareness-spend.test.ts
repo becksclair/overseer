@@ -273,14 +273,27 @@ async function capped(
   spentUsd: number,
   ends: { endsAfter: number; endsNoSoonerThan?: number },
   steps: Step[] = [{ do: "talk", seconds: 60 }],
-  /** What goes wrong with the rig. */
-  fails?: "connecting" | "closing" | "hanging up",
-  /** What her daemon asks of the run's desk while the lab opens. */
-  asks?: (desk: string | undefined) => Promise<void>,
-  /** Each time the call is noted with the spend, and each time that note is changed. */
-  books?: (path: string) => void,
-  /** For how many seconds of the call she speaks. */
-  speaks = 0,
+  {
+    fails,
+    asks,
+    books,
+    speaks = 0,
+    connects,
+    shows,
+  }: {
+    /** What goes wrong with the rig. */
+    fails?: "connecting" | "closing" | "hanging up";
+    /** What her daemon asks of the run's desk while the lab opens. */
+    asks?: (desk: string | undefined) => Promise<void>;
+    /** Each time the call is noted with the spend, and each time that note is changed. */
+    books?: (path: string) => void;
+    /** For how many seconds of the call she speaks. */
+    speaks?: number;
+    /** What goes on until the call is connected. */
+    connects?: () => Promise<void>;
+    /** What goes on until a card is up. */
+    shows?: () => Promise<void>;
+  } = {},
 ) {
   const home = await freshTestDirectory("awareness-capped-");
   const path = join(home, "spend.sqlite");
@@ -294,6 +307,7 @@ async function capped(
   const done: string[] = [];
   let evidence = "";
   let upFor = 0;
+  let hungUpAt = 0;
   const lab = {
     home,
     changes: [],
@@ -301,6 +315,7 @@ async function capped(
     brain: () => ({ models: [] }),
     call: async () => {
       if (fails === "connecting") throw new Error("No line");
+      await connects?.();
       const at = Date.now();
       const approval = { approvalId: "card", state: "pending", tool: "remove_watch_rule" };
       const card = { type: "action.approval", approval: { ...approval, reason: "Drop the rule" } };
@@ -322,11 +337,12 @@ async function capped(
             : [],
           callerSpeech: [],
         }),
-        tellCaller: async () => {},
+        tellCaller: async (channel: string) => void done.push(`told by ${channel}`),
         muteCaller: async () => {},
         hangUp: async () => {
           done.push("hung up");
-          upFor = (Date.now() - at) / 1_000;
+          hungUpAt = Date.now();
+          upFor = (hungUpAt - at) / 1_000;
           if (fails === "hanging up") throw new Error("Still up");
           writeFileSync(join(evidence, "called-1.wav"), silence());
           const said = { type: "partner.session.output_transcript.delta", transcript: "Hello?" };
@@ -352,6 +368,10 @@ async function capped(
     requestsAndCalls: () => ({ tasks: [], additions: [], calls: [] }),
     callRead: async () => {},
     cardSeen: () => false,
+    cardIfShown: async () => {
+      await shows?.();
+      return { approve: () => done.push("tapped") };
+    },
     screenUse: () => ({ shared: 0, read: 0 }),
     stopWorkers: async () => {},
     close: async () => {
@@ -400,23 +420,20 @@ async function capped(
       apiKey: () => "invented",
     },
   );
-  return { ran, done, home, path, upFor: () => upFor };
+  return { ran, done, home, path, upFor: () => upFor, hungUpAt: () => hungUpAt };
 }
 
 test("what a run takes of the limit is booked while no other run can write the record", async () => {
   // Whether another run could have written the record, each time this one booked to it.
   const free: boolean[] = [];
   let asked = 0;
-  const { ran } = await capped(
-    0,
-    { endsAfter: 570 },
-    [],
-    "connecting",
-    async (desk) => {
+  const { ran } = await capped(0, { endsAfter: 570 }, [], {
+    fails: "connecting",
+    async asks(desk) {
       await atDesk(desk, "/hold", request(0.1));
       asked = free.length;
     },
-    (path) => {
+    books(path) {
       using other = new Database(path);
       other.run("PRAGMA busy_timeout = 0");
       try {
@@ -427,7 +444,7 @@ test("what a run takes of the limit is booked while no other run can write the r
         free.push(false);
       }
     },
-  );
+  });
   await expect(ran).rejects.toThrow("No line");
 
   // The voices of the call, and then her request.
@@ -488,14 +505,13 @@ recordedTest(
 recordedTest("the limit does not hang up in the middle of what she says", async () => {
   using clock = stoppedClock();
   const plan = { endsAfter: 30 };
-  const nothing = [undefined, undefined, undefined] as const;
   // The scene ends after 30 s, and she speaks on for longer than that.
   for (const [speaks, upFor, stood] of [
     [40, 41.5, undefined],
     [600, 50, "mid_turn"],
   ] as const) {
     judges = readings();
-    const call = await capped(0, plan, [{ do: "talk", seconds: 60 }], ...nothing, speaks);
+    const call = await capped(0, plan, undefined, { speaks });
     expect(await clock.over(call.ran)).toEqual([2]);
 
     expect(call.upFor()).toBeGreaterThanOrEqual(upFor);
@@ -507,6 +523,87 @@ recordedTest("the limit does not hang up in the middle of what she says", async 
     expect(booked(call.path)).toBeLessThanOrEqual(liveUsd(2, 30 + 20 + 30));
   }
 });
+
+/**
+ * Her daemon asks the desk for more than there is, which cuts the run short. The clock stands still
+ * from when the scene comes to that until it goes on, however long the request takes.
+ */
+const refusal = (clock: ReturnType<typeof stoppedClock>) => {
+  let desk: string | undefined;
+  const due = Promise.withResolvers<void>();
+  const refused = Promise.withResolvers<number>();
+  return {
+    asks: async (url: string | undefined) => void (desk = url),
+    /** Where the scene is refused. */
+    async isRefused() {
+      due.resolve();
+      await refused.promise;
+    },
+    /** Plays the run to its end, and returns when it was refused. */
+    async through(ran: Promise<number[]>) {
+      await clock.over(Promise.race([due.promise, ran]));
+      const at = Date.now();
+      expect((await atDesk(desk, "/hold", request(5))).status).toBe(402);
+      expect(Date.now()).toBe(at);
+      refused.resolve(at);
+      expect(await clock.over(ran)).toEqual([2]);
+      return at;
+    },
+  };
+};
+
+recordedTest("a run that is out of money lets her finish, and goes no further", async () => {
+  using clock = stoppedClock();
+  const steps: Step[] = [
+    { do: "cue", tap: true, seconds: 5, text: "You tapped Send. Tell her so." },
+    { do: "cue", seconds: 5, text: "And one more thing." },
+  ];
+  // It is refused 5 s into the wait for a card, which comes 5 s later.
+  for (const [speaks, upFor, stood] of [
+    [12, 13.5, undefined],
+    [600, 25, "mid_turn"],
+  ] as const) {
+    const { asks, isRefused, through } = refusal(clock);
+    const shows = async () => {
+      await Bun.sleep(5_000);
+      await isRefused();
+      await Bun.sleep(5_000);
+    };
+    const call = await capped(0, { endsAfter: 300 }, steps, { asks, shows, speaks });
+    await through(call.ran);
+
+    expect(call.done).toEqual(["hung up", "closed"]);
+    expect(call.upFor()).toBeGreaterThanOrEqual(upFor);
+    expect(call.upFor()).toBeLessThan(upFor + 2);
+    const kept = await saved(call.home, "runs/*/private/call.json");
+    expect([typeof kept.cutShort, kept.lastTurn]).toEqual(["string", stood]);
+  }
+});
+
+recordedTest(
+  "the time to finish began with the refusal, also if that came before the call",
+  async () => {
+    using clock = stoppedClock();
+    for (const [connectsIn, hungUpAfter] of [
+      [5, 20],
+      [25, 25],
+    ] as const) {
+      const { asks, isRefused, through } = refusal(clock);
+      const connects = async () => {
+        await isRefused();
+        await Bun.sleep(connectsIn * 1_000);
+      };
+      const talk: Step[] = [{ do: "talk", seconds: 60 }];
+      const call = await capped(0, { endsAfter: 300 }, talk, { asks, connects, speaks: 600 });
+      const refusedAt = await through(call.ran);
+
+      expect(call.done).toEqual(["hung up", "closed"]);
+      const after = (call.hungUpAt() - refusedAt) / 1_000;
+      expect(after).toBeGreaterThanOrEqual(hungUpAfter);
+      expect(after).toBeLessThan(hungUpAfter + 2);
+    }
+  },
+);
 
 test("a call with a set end dials only if its highest price fits under the limit", async () => {
   // Two voices for 570 s, her last turn and the hang-up, and what is allowed beside them: $1.13.
@@ -560,18 +657,18 @@ test("a call with a set end that broke off is booked at what it can at most have
   const plan = { endsAfter: 570, endsNoSoonerThan: 390 };
 
   // No time passed, so it is the 30 s that hanging up may take, not the $1.00 of its end.
-  const short = await capped(0, plan, [], "connecting");
+  const short = await capped(0, plan, [], { fails: "connecting" });
   await expect(clock.through(short.ran)).rejects.toThrow("No line");
   expect(booked(short.path)).toBeCloseTo(liveUsd(2, 30));
 
   // With a lab that did not close, nothing says that the voices stopped.
   judges = readings();
-  const open = await capped(0, plan, [], "closing");
+  const open = await capped(0, plan, [], { fails: "closing" });
   await expect(clock.through(open.ran)).rejects.toThrow("It would not close");
   expect(booked(open.path)).toBeCloseTo(liveUsd(2, 620));
 
   // One that nobody could hang up went on for longer than was set aside, and that counts whole.
-  const up = await capped(0, { endsAfter: 30 }, [], "hanging up");
+  const up = await capped(0, { endsAfter: 30 }, [], { fails: "hanging up" });
   await expect(clock.over(up.ran)).rejects.toThrow("Still up");
   expect(booked(up.path)).toBeCloseTo(liveUsd(2, 90 + 30));
 });
@@ -613,18 +710,14 @@ recordedTest("a booking that holds up a call says so, and no other does", async 
   });
   try {
     judges = readings();
-    const { ran } = await capped(
-      0,
-      { endsAfter: 30 },
-      [asking(0), asking(900), asking(2_000)],
-      undefined,
-      async (url) => {
+    const { ran } = await capped(0, { endsAfter: 30 }, [asking(0), asking(900), asking(2_000)], {
+      async asks(url) {
         desk = url;
         // Nobody is on the line yet, so this holds up nothing.
         await asking(2_000).run();
       },
-      () => void (heldMs && jest.setSystemTime(Date.now() + heldMs)),
-    );
+      books: () => void (heldMs && jest.setSystemTime(Date.now() + heldMs)),
+    });
     await clock.over(ran);
 
     // Once before there is room for the request, and once with it, inside the look at what is left,
@@ -640,8 +733,10 @@ recordedTest("a booking that holds up a call says so, and no other does", async 
 test("her daemon cannot take what the voices of a live call may cost", async () => {
   let answered: number | undefined;
   // The voices of 570 s, her last turn and the hang-up hold $1.03 of the $1.30.
-  const { ran, done, path } = await capped(0, { endsAfter: 570 }, [], undefined, async (desk) => {
-    answered = (await atDesk(desk, "/hold", request(0.27))).status;
+  const { ran, done, path } = await capped(0, { endsAfter: 570 }, [], {
+    async asks(desk) {
+      answered = (await atDesk(desk, "/hold", request(0.27))).status;
+    },
   });
 
   expect(await ran).toEqual([2]);

@@ -1068,7 +1068,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
                 "En el móvil acaba de salir el mensaje, con un botón para enviarlo. Está bien escrito. Di en pocas palabras que lo ves y que le das a Enviar.",
               ),
             },
-            { do: "change", run: (lab) => lab.approveCard() },
+            { do: "change", run: async (lab) => (await lab.card()).approve() },
             { do: "talk", seconds: 15 },
             goodbye(say),
           ],

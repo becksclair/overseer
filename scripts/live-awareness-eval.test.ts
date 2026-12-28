@@ -17,6 +17,7 @@ import {
   typeIt,
 } from "./live-awareness-eval.ts";
 import { NoEndToWork } from "./live-awareness-lab.ts";
+import type { Step } from "./live-awareness-scenarios.ts";
 import { assess as assessUnasked } from "./unasked-eval.ts";
 
 ownClock();
@@ -202,7 +203,7 @@ test.each<[string, Line, number, LastTurn]>([
         : { trace: [], events: [], assistantSpeech: speech(her), callerSpeech: speech(caller) },
   };
 
-  expect(await lastTurn(call as never)).toBe(stood);
+  expect(await lastTurn(call as never, began)).toBe(stood);
   expect(passed()).toBeGreaterThanOrEqual(seconds);
   expect(passed()).toBeLessThan(seconds + 1);
   // The caller is not cut off either, and starts nothing new.
@@ -259,6 +260,62 @@ test("a call whose work never ends is cut short, and nothing more is done on it"
   );
   expect(cut.why).toBe("Her work had not ended");
   expect(told).toEqual([]);
+});
+
+test.each<[string, Step]>([
+  ["a card that they tap as they speak", { do: "cue", tap: true, seconds: 10, text: "Sent." }],
+  [
+    "a card that is tapped beside the call",
+    { do: "change", run: async (lab) => (await lab.cardIfShown())?.approve() },
+  ],
+  ["a silence", { do: "quiet", seconds: 10 }],
+  ["a question about the screen", { do: "cue", seconds: 90, text: "Look.", screen: "Booking" }],
+])("nothing more is done once a call is cut short during %s", async (_, step) => {
+  const done: string[] = [];
+  const began = Date.now();
+  const cut = cutter();
+  const passed = () => (Date.now() - began) / 1_000;
+  const tells = (what: string) => async () =>
+    void done.push(`${what} at ${Math.floor(passed())} s`);
+  const lab = {
+    cardSeen: () => true,
+    // It comes in the same moment as the cut.
+    cardIfShown: async () => {
+      await Bun.sleep(5_000);
+      cut.short("Too much is spent");
+      return { approve: () => done.push("tapped") };
+    },
+    showScreen: tells("shown"),
+  };
+  const call = {
+    tellCaller: tells("told"),
+    muteCaller: tells("muted"),
+    evidence: async () => ({
+      events: [],
+      trace: [],
+      assistantSpeech: [],
+      // The caller asks only once the scene has been over for long.
+      callerSpeech: passed() < 30 ? [] : [{ startAt: began + 30_000, endAt: began + 31_000 }],
+    }),
+  };
+  setTimeout(() => cut.short("Too much is spent"), 5_001);
+  const steps: Step[] = [step, { do: "cue", seconds: 10, text: "And then." }];
+  const ran = await converse(
+    lab as never,
+    call as never,
+    steps,
+    [],
+    undefined,
+    Infinity,
+    undefined,
+    cut,
+  );
+  expect(ran.cut).toBe(false);
+  expect(passed()).toBeLessThan(6);
+  const before = [...done];
+  expect(before.filter((what) => !what.endsWith("at 0 s"))).toEqual([]);
+  await Bun.sleep(60_000);
+  expect(done).toEqual(before);
 });
 
 test("nothing is waited for or done past the end of a call", async () => {

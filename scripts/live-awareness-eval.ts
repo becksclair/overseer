@@ -305,10 +305,11 @@ export type LastTurn = "finished" | "caller_last" | "mid_turn" | "unknown";
 
 /**
  * The scene is over: the caller finishes and says no more, and the assistant is let finish what she
- * says to that, within the time there is for it.
+ * says to that. The time there is for it began when the scene `stopped`, which can have been while
+ * the call was still connecting.
  */
-export async function lastTurn(call: LabCall): Promise<LastTurn> {
-  const longest = LAST_TURN_SECONDS * 1_000;
+export async function lastTurn(call: LabCall, stopped: number): Promise<LastTurn> {
+  const longest = Math.max(0, stopped + LAST_TURN_SECONDS * 1_000 - Date.now());
   let silenced = false;
   let atTheLimit: LastTurn = "unknown";
   const over = until("her last turn", longest, async (): Promise<LastTurn | undefined> => {
@@ -378,16 +379,22 @@ async function answered(call: LabCall, since: number, times: number, seconds: nu
 
 /** The call reached the end that its plan sets. */
 class Ended extends Error {}
+/** The run was cut short, so the scene goes no further. */
+class Stopped extends Error {}
 
 /** A run that is cut short says why, and stops waiting for whatever it waits for. */
 export function cutter() {
-  const { promise, resolve: give } = Promise.withResolvers<undefined>();
+  const { promise: made, resolve: give } = Promise.withResolvers<undefined>();
   const cut = {
     why: undefined as string | undefined,
+    at: undefined as number | undefined,
+    made,
     /** What is waited for, or nothing once the run is cut short. */
-    of: <T>(wait: Promise<T>) => Promise.race([wait, promise]),
+    of: <T>(wait: Promise<T>) => Promise.race([wait, made]),
+    /** What cut it first is why. */
     short(why: string) {
-      cut.why = why;
+      cut.why ??= why;
+      cut.at ??= Date.now();
       give(undefined);
     },
   };
@@ -415,10 +422,27 @@ export async function converse(
   const end = new Promise<never>((_, reject) => {
     if (endsAt < Infinity)
       timer = setTimeout(() => reject(new Ended()), Math.max(0, endsAt - Date.now()));
+    void cut.made.then(() => reject(new Stopped()));
   });
   end.catch(() => {});
-  /** Nothing is waited for past the end, so that nothing is done after it. */
-  const beforeEnd = <T>(work: T | Promise<T>) => Promise.race([end, work]);
+  /** Nothing is waited for past the end or a cut, so that nothing is done after it. */
+  const beforeEnd = async <T>(work: T | Promise<T>) => {
+    const came = await Promise.race([end, work]);
+    // Both can have come at once.
+    if (cut.why) throw new Stopped();
+    return came;
+  };
+  /** The same for a change of several steps, as one that taps a card once it is up. */
+  const labUntilEnd = new Proxy(lab, {
+    get(_, name) {
+      const own: unknown = Reflect.get(lab, name);
+      if (typeof own !== "function") return own;
+      return (...given: unknown[]) => {
+        const came: unknown = Reflect.apply(own, lab, given);
+        return came instanceof Promise ? beforeEnd(came) : came;
+      };
+    },
+  });
   const play = async (step: (typeof steps)[number]) => {
     // Ending the call must not cut off what she is still saying.
     if (step.do === "cue" && step.now) await beforeEnd(pause(call, 1_500));
@@ -435,7 +459,7 @@ export async function converse(
       quiet.at(-1)!.to = Date.now();
       muted = false;
     }
-    if (step.do === "change") await beforeEnd(step.run(lab));
+    if (step.do === "change") await beforeEnd(step.run(labUntilEnd));
     else if (step.do === "type")
       Object.assign(moments.at(-1)!, {
         step: `${TYPED}${step.text}`,
@@ -481,12 +505,14 @@ export async function converse(
       const shared =
         step.screen === undefined
           ? undefined
-          : until(
-              "the caller to start asking",
-              60_000,
-              async () =>
-                (await call.evidence()).callerSpeech.find(({ startAt }) => startAt > asked)
-                  ?.startAt,
+          : beforeEnd(
+              until(
+                "the caller to start asking",
+                60_000,
+                async () =>
+                  (await call.evidence()).callerSpeech.find(({ startAt }) => startAt > asked)
+                    ?.startAt,
+              ),
             ).then(async (opened) => {
               await lab.showScreen(step.screen!);
               return opened;
@@ -532,7 +558,7 @@ export async function converse(
     else if (error instanceof Ended) {
       hungUp = true;
       moments.push({ at: Date.now(), step: "the call's hard end" });
-    } else throw error;
+    } else if (!(error instanceof Stopped)) throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -2191,7 +2217,8 @@ export async function run(
         const ran = await cut.of(rehearsal ? Promise.race([talk, rehearsal.failure]) : talk);
         atItsEnd = ran?.cut ?? false;
         // What stops the run says nothing about her, so it does not take the words out of her mouth.
-        if (!rehearsal && (atItsEnd || cut.why)) ending = await lastTurn(call);
+        const stopped = atItsEnd ? endsAt : cut.at;
+        if (!rehearsal && stopped) ending = await lastTurn(call, stopped);
         endedByHer = call.control.find(({ message }) => message.type === "voice_call_ended")?.at;
       } finally {
         const hangingUp = call.hangUp();
