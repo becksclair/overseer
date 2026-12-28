@@ -2850,10 +2850,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * A look at a window goes through the computer-use route, which keeps its own prompt either way.
    */
   const isOwnerChat = (task: TaskDispatch) =>
-    task.lane === "chat" ||
-    (isPrivateConversation(task.sessionId) &&
-      !liveCallId(task.sessionId) &&
-      !ledger.isFromCall(task));
+    (task.lane === "chat" ||
+      (isPrivateConversation(task.sessionId) && !liveCallId(task.sessionId))) &&
+    !ledger.isFromCall(task);
   /**
    * What the owner types goes to the thread of the chat, once that has a model of its own. So it is
    * answered in writing also while a call is up, whatever the work of that call waits for. Control of
@@ -7783,7 +7782,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         if (!isTypedAddition(steer) || !claimed.additions?.includes(steer.steerId))
                           continue;
                         const extra = typedAt(steer);
-                        if (extra) turns.push({ sessionId: extra.sessionId, id: extra.taskId });
+                        if (!extra) continue;
+                        // A phone correction is handed over like a typed addition. Its request
+                        // title is not an owner turn. Keep the actual words that went with it.
+                        const heard = ledger.heardOnCall(extra.commandId);
+                        for (const id of heard?.turns ?? [extra.taskId])
+                          turns.push({ sessionId: extra.sessionId, id });
                       }
                       return turns;
                     },
@@ -16573,6 +16577,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   };
 
+  const canUseChatBesideWork = (sessionId: string) =>
+    !!options.operators.isChatLaneOn &&
+    lineOf.chat.slot.free &&
+    workSlot.task &&
+    workSlot.task.sessionId !== sessionId &&
+    isOwnersPart(workSlot.task.sessionId);
+
   /** Her last words. Nobody is on the call to hear that they could not be acted on. */
   const handleLastWords = async (call: FunctionCall, comesAfter = false): Promise<void> => {
     const providerCall = [
@@ -16588,6 +16599,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       call.name === "delegate_to_operator" &&
       !closing &&
       (!workSlot.free || isAwaited()) &&
+      !(
+        lastLine(call.voiceSessionId, call.providerSessionId) &&
+        canUseChatBesideWork(call.voiceSessionId)
+      ) &&
       Date.now() < end;
     // A line that was lost is over now, too, for what she promised on it.
     const last = openAiConnections.get(call.voiceSessionId);
@@ -17154,19 +17169,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         includeTranscriptTail: !externalPhoneSession,
       },
     };
+    const lane = ownerLine && canUseChatBesideWork(voiceSessionId) ? "chat" : "work";
+    const line = lineOf[lane];
     // What they stopped can still be ending, for example while an approved message goes out.
     const isEndingStopped =
-      !externalPhoneSession && (!workSlot.task || workSlot.task.cancelledBy !== undefined);
-    const holder = externalPhoneSession ? undefined : heldByApproval(lineOf.work);
+      !externalPhoneSession && (!line.slot.task || line.slot.task.cancelledBy !== undefined);
+    const holder = externalPhoneSession ? undefined : heldByApproval(line);
     // What they approved on its card is just being done. Nobody has to ask again for that.
     const isAfterCard =
       !externalPhoneSession &&
       !holder &&
       !comesAfter &&
       !isEndingStopped &&
-      service.isActingOnCard(workSlot.task!.sessionId, workSlot.task!.taskId);
-    const isHeld = !workSlot.free && (comesAfter || isEndingStopped || isAfterCard);
-    const runningNow = comesAfter && !holder && !isEndingStopped ? workSlot.task : undefined;
+      service.isActingOnCard(line.slot.task!.sessionId, line.slot.task!.taskId);
+    const isHeld = !line.slot.free && (comesAfter || isEndingStopped || isAfterCard);
+    const runningNow = comesAfter && !holder && !isEndingStopped ? line.slot.task : undefined;
     const isCardElsewhere =
       holder !== undefined &&
       holder.sessionId !== call.voiceSessionId &&
@@ -17174,7 +17191,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (holder && !isHeld) throw new HeldByApproval(holder.taskId, isCardElsewhere);
     // Once the line is gone, a free operator would answer nobody, and without the tools of the call.
     const isPassedOn =
-      goodbye?.hasEnded || (isCaller && (!workSlot.free || (goodbye && !isCurrentCall())));
+      goodbye?.hasEnded || (isCaller && (!line.slot.free || (goodbye && !isCurrentCall())));
     // The operator helps them now, so a later goodbye gives them its own time.
     if (isCaller && !isPassedOn) connection.leaveBy = undefined;
     ledger.commitCommand(
@@ -17182,8 +17199,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isPassedOn
         ? () => [taskAccepted(command)]
         : isHeld
-          ? () => itsTurnLater(command, lineOf.work)
-          : (asked) => decide(asked),
+          ? () => itsTurnLater(command, line)
+          : (asked) => decide(asked, lane),
       service.publish,
       {
         delegationId,
@@ -17195,6 +17212,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       undefined,
       {
+        lane,
         queued: isPassedOn || isHeld,
         afterHiddenQuestion: call.afterHiddenQuestion,
         heard: heardOn(call),
@@ -17231,6 +17249,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // The daemon keeps these cards itself, like the owner's reminders.
           scenes ? { text: scenes, sources: [] } : undefined,
         ].filter((part) => part !== undefined);
+    const chat = lane === "chat" ? ledger.operatorGeneration(voiceSessionId, lane) : undefined;
     const start = (): DispatchStart => ({
       promised: call.promised,
       stoppedMac: call.stoppedMac,
@@ -17252,6 +17271,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ? {
               scope: {
                 ...toolContext,
+                ...(chat && {
+                  threadGeneration: chat.threadGeneration,
+                  contextEpoch: chat.contextEpoch,
+                }),
                 taskId: delegatedTaskId,
                 dispatchId: commandId,
                 requestEpoch: service.keptRequestEpoch(voiceSessionId, commandId),
