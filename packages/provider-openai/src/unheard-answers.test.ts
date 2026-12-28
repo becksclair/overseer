@@ -428,6 +428,30 @@ describe("the words in which they asked for it cannot show that they have heard 
     expect(newTo(TULIPS, c.asked.at(-1)!)).toEqual(isNew);
   });
 
+  test.each([
+    ["on a new connection", [ALL, "Hi there."]],
+    ["on a new connection that never had the request", ["Hi there."]],
+    // They had typed it before the call.
+    ["for what she only knows of", undefined],
+  ])("and no later turn with the same words is taken for it, %s", async (_, kept) => {
+    const c = await call(() => "awaited");
+    const CALL = { voiceSessionId: "session", providerSessionId: "provider" };
+    if (kept) await c.result(TULIPS, 11_000, { request: ALL });
+    else c.gateway.followResult(CALL, { ...late().result, request: ALL });
+    // The newer ones are judged first, so nobody looks at the tulips before they have said it again.
+    for (let shop = 0; shop < 8; shop++) await c.result(`Shop ${shop} is shut.`, 11_100 + shop);
+    if (kept) await c.reconnect(snapshot(...kept));
+    c.she(20_000, 20_500, "They cost four euros.");
+    await turnEnds();
+    c.owner(22_000, 22_500, ALL);
+    await turnEnds();
+    expect(c.asked.flatMap(read)).not.toContain(TULIPS);
+    c.owner(25_000, 25_500, "So?");
+    await verdict();
+    const isNew = newTo(TULIPS, c.asked.at(-1)!);
+    expect(isNew.slice(-2)).toEqual(["They cost four euros.", ALL]);
+  });
+
   test("a request that nobody can find among the turns rules none out", async () => {
     const c = await askedTwice("The price of tulips");
     expect(c.isNew()).toEqual(["Hi there.", PRICE, "Four euros.", ALL, "I will sum it up."]);
