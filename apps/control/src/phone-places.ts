@@ -1,13 +1,78 @@
 export type Coordinates = { latitude: number; longitude: number };
-export type NearbyPlace = Coordinates & { name: string; address: string; googlePlaceId?: string };
+export type NearbyPlace = Coordinates & {
+  name: string;
+  address: string;
+  googlePlaceId?: string;
+  openingHours?: string;
+};
 export type PlaceSearch = (
   query: string,
   center: Coordinates,
   osmTag?: string,
   signal?: AbortSignal,
+  includeHours?: boolean,
 ) => Promise<NearbyPlace[]>;
 
 export const NEARBY_RADIUS_METERS = 10_000;
+
+/** Opening hours raise the Google Text Search billing tier. Request them only when needed. */
+export const GOOGLE_HOURS_FIELDS =
+  "places.businessStatus,places.regularOpeningHours,places.currentOpeningHours";
+
+export type GooglePlaceHours = {
+  businessStatus?: string;
+  regularOpeningHours?: { weekdayDescriptions?: string[] };
+  /** The next seven days, with holiday and other special hours applied. */
+  currentOpeningHours?: {
+    weekdayDescriptions?: string[];
+    specialDays?: { date?: { year?: number; month?: number; day?: number } }[];
+  };
+};
+
+const splitWeekday = (description: string): [day: string | undefined, hours: string] => {
+  const [, day, hours] = /^(\w+):\s+(.+)$/u.exec(description.trim()) ?? [];
+  return day && hours ? [day, hours] : [undefined, description.trim()];
+};
+
+/** The whole usual week, led by any closure and the special dates of the next seven days. */
+export function googlePlaceHours(place: GooglePlaceHours): string | undefined {
+  const parts: string[] = [];
+  if (place.businessStatus === "CLOSED_PERMANENTLY") return "Permanently closed";
+  if (place.businessStatus === "CLOSED_TEMPORARILY") parts.push("Temporarily closed");
+  if (place.businessStatus === "FUTURE_OPENING") parts.push("Not open yet");
+
+  const upcoming = (place.currentOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
+  const dated = new Set<string>();
+  for (const { date } of place.currentOpeningHours?.specialDays ?? []) {
+    if (!date?.year || !date.month || !date.day) continue;
+    const at = new Date(Date.UTC(date.year, date.month - 1, date.day));
+    const weekday = at.toLocaleDateString("en", { weekday: "long", timeZone: "UTC" });
+    const hours = upcoming.find(([day]) => day === weekday)?.[1];
+    dated.add(weekday);
+    parts.push(`${weekday} ${at.toISOString().slice(0, 10)}: ${hours || "special hours unknown"}`);
+  }
+
+  const usual = (place.regularOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
+  // Google can return a different schedule without marking the day as special.
+  if (usual.length) {
+    for (const [day, hours] of upcoming) {
+      if (day && dated.has(day)) continue;
+      if (usual.some(([weekday, regular]) => weekday === day && regular === hours)) continue;
+      parts.push(`Next seven days, ${day ? `${day}: ` : ""}${hours}`);
+    }
+  } else if (upcoming.length) parts.push("Next seven days only");
+
+  const week: { from?: string; to?: string; hours: string }[] = [];
+  for (const [day, hours] of usual.length ? usual : upcoming) {
+    const previous = week.at(-1);
+    if (day && previous?.from && previous.hours === hours) previous.to = day;
+    else week.push({ from: day, hours });
+  }
+  for (const { from, to, hours } of week)
+    parts.push(from ? `${to ? `${from}–${to}` : from}: ${hours}` : hours);
+
+  return parts.join("; ") || undefined;
+}
 
 export function isCoordinates<T extends { latitude?: unknown; longitude?: unknown }>(
   value: T,
@@ -36,16 +101,20 @@ function providerSignal(signal?: AbortSignal): AbortSignal {
 }
 
 export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): PlaceSearch {
-  return async (query, center, _osmTag, signal) => {
+  return async (query, center, _osmTag, signal, includeHours) => {
     const response = await fetcher("https://places.googleapis.com/v1/places:searchText", {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "x-goog-api-key": key,
-        "x-goog-fieldmask": "places.id,places.displayName,places.formattedAddress,places.location",
+        "x-goog-fieldmask":
+          "places.id,places.displayName,places.formattedAddress,places.location" +
+          (includeHours ? `,${GOOGLE_HOURS_FIELDS}` : ""),
       },
       body: JSON.stringify({
         textQuery: query,
+        // googlePlaceHours matches the weekday of each special date in English.
+        ...(includeHours && { languageCode: "en" }),
         pageSize: 5,
         rankPreference: "DISTANCE",
         locationBias: { circle: { center, radius: NEARBY_RADIUS_METERS } },
@@ -54,18 +123,19 @@ export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): P
     });
     if (!response.ok) throw new Error(`Places search returned HTTP ${response.status}.`);
     const { places = [] } = (await response.json()) as {
-      places?: {
+      places?: (GooglePlaceHours & {
         id?: string;
         displayName?: { text?: string };
         formattedAddress?: string;
         location?: Coordinates;
-      }[];
+      })[];
     };
-    return places.flatMap(({ id, displayName, formattedAddress, location }) =>
-      typeof displayName?.text === "string" &&
-      displayName.text.trim() &&
-      location &&
-      isCoordinates(location)
+    return places.flatMap(({ id, displayName, formattedAddress, location, ...hours }) => {
+      const openingHours = includeHours && googlePlaceHours(hours);
+      return typeof displayName?.text === "string" &&
+        displayName.text.trim() &&
+        location &&
+        isCoordinates(location)
         ? [
             {
               name: displayName.text,
@@ -73,10 +143,11 @@ export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): P
               address: formattedAddress ?? "",
               latitude: location.latitude,
               longitude: location.longitude,
+              ...(openingHours && { openingHours }),
             },
           ]
-        : [],
-    );
+        : [];
+    });
   };
 }
 
