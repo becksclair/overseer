@@ -395,3 +395,92 @@
   font-size: 1rem;
   resize: vertical;
 }
+
+.chat-timeline button.objective-link,
+.owner-card button.objective-link {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 44px;
+  max-width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: start;
+  font: 600 0.875rem/1.35 var(--t3-font-sans);
+  color: var(--t3-primary-text);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.objective-link svg {
+  flex: none;
+}
+.objective-link:hover {
+  text-decoration: underline;
+}
+.objective-link:focus-visible {
+  outline: 2px solid var(--t3-focus);
+}
+
+.objectives-dialog {
+  box-sizing: border-box;
+  width: min(38rem, 100%);
+  max-width: 100%;
+  max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 2rem);
+  margin: auto;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 1.25rem 1.25rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 1.25rem;
+  background: var(--t3-screen);
+  color: var(--t3-foreground);
+  font-family: var(--t3-font-sans);
+}
+.objectives-dialog::backdrop {
+  background: var(--t3-backdrop);
+}
+.objectives__heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.objectives-dialog .objectives__heading {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--t3-screen);
+  padding-block: 0.5rem;
+  border-bottom: 1px solid var(--t3-border-subtle);
+}
+.objectives-dialog .objectives__message {
+  top: calc(44px + 1.25rem);
+}
+.objectives__close {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  color: var(--t3-foreground);
+  background: transparent;
+  border-radius: 0.75rem;
+  cursor: pointer;
+}
+.objectives__close:hover {
+  background: var(--t3-row-hover);
+}
+.objectives-dialog :is(h2, button, textarea, summary) {
+  scroll-margin-top: 5rem;
+}
+@media (width < 38rem) {
+  .objectives-dialog {
+    height: 100dvh;
+    max-height: 100dvh;
+    border: 0;
+    border-radius: 0;
+    padding: max(0.25rem, env(safe-area-inset-top)) 1rem max(1rem, env(safe-area-inset-bottom));
+  }
+}

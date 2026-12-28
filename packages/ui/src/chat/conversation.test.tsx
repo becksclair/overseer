@@ -1071,3 +1071,51 @@ test("nor when the answer that came too late leaves open which one it is", async
   await expect(second).rejects.toThrow("Too late");
   expect(answers).toHaveLength(2);
 });
+
+test("an objective opens the original question across pages, never a later update in its place", async () => {
+  const { daemon, conversation, timeline } = setup();
+  const [, question] = daemon.ask("phone", "Lamp", "Refund or credit?");
+  for (let n = 0; n < 45; n++) daemon.ask("phone", `Ask ${n}`, `Reply ${n}`);
+  const [, update] = daemon.ask("phone", "Deadline", "Next Friday");
+  question!.objectives = update!.objectives = [{ id: "lamp", title: "Lamp return" }];
+  await conversation.open();
+  await calm();
+  expect(lines()).not.toContain("Refund or credit?");
+  expect(timeline.objectiveMessage("lamp")).toBe(update!.eventId);
+  const jump = await conversation.findObjective("lamp", question!.eventId);
+  expect(typeof jump).toBe("function");
+  if (typeof jump === "function") jump();
+  await calm();
+  expect(roots.lastElement().props.found.id).toBe(question!.eventId);
+  expect(await conversation.findObjective("lamp", "deleted")).toBe("gone");
+  const fallback = await conversation.findObjective("lamp");
+  if (typeof fallback === "function") fallback();
+  await calm();
+  expect(roots.lastElement().props.found.id).toBe(update!.eventId);
+  timeline.destroy();
+});
+
+test("an open request is known before the page that shows its question", async () => {
+  const { daemon, conversation, network } = setup();
+  daemon.ask("phone", "Refund");
+  const question = daemon.add(
+    "phone",
+    "AssistantTurnFinal",
+    { turnId: "choice", text: "Credit or refund?" },
+    { taskId: "Refund", objectives: [{ id: "lamp", title: "Lamp return" }] },
+  );
+  for (let n = 0; n < 60; n++) daemon.ask("mac", `Ask ${n}`, `Reply ${n}`);
+  await conversation.open();
+  await calm();
+  expect(lines()).not.toContain("Credit or refund?");
+  network.isUp = false;
+  expect(await conversation.findObjective("lamp", question.eventId)).toBe("unreachable");
+  network.isUp = true;
+  const jump = await conversation.findObjective("lamp", question.eventId);
+  expect(typeof jump === "function" && jump()).toBe(true);
+  await calm();
+  expect(lines()).toContain("Credit or refund?");
+  expect(roots.lastElement().props.found.id).toBe(question.eventId);
+  conversation.clear();
+  expect(typeof jump === "function" && jump()).toBe(false);
+});
