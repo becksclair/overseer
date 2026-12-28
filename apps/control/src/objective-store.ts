@@ -196,6 +196,7 @@ export type ObjectiveDecision = {
   progress?: Pick<ObjectiveUpdate, "steps" | "evidence" | "latest" | "next">;
   end?: Omit<ObjectiveEnd, "expectedRevision">;
   message?: string;
+  reportsFailure?: boolean;
   unfinished?: true;
 };
 type Changes = Omit<z.output<typeof objectiveUpdateSchema>, "expectedRevision">;

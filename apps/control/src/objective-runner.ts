@@ -41,6 +41,12 @@ const finishSchema = z.strictObject({
   message: words
     .optional()
     .describe("Only when there is news or something to discuss. Sent as you wrote it."),
+  reportsFailure: z
+    .boolean()
+    .optional()
+    .describe(
+      "True if your message tells the owner that checks are failing. Leave out for unrelated news.",
+    ),
   unchangedMeansWait: z
     .boolean()
     .optional()
@@ -101,6 +107,7 @@ function answer(
     progress: { steps, evidence, latest, next },
     end,
     message,
+    reportsFailure: input.reportsFailure,
   };
   return outcome === "failed"
     ? { outcome, reason: observation, sources, decision }
@@ -149,17 +156,21 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
       const unfinished = budget.signal.aborted;
       note("objective.unfinished", { runId, bound: budget.signal.reason, reads: evidence.length });
       const text = "Unfinished check. Continue from the recorded lookups.";
+      // Only raw observations survive here. No decision or message about an older goal carries over.
+      const current = prepared.read() ?? objective;
+      const previous = new Set(current.evidence.map((item) => item.text));
+      const progressed = evidence.some((item) => !previous.has(item.text));
       const cites = evidence.map((item) => item.id);
       const saved = {
         sources: joinSources(read),
         decision: {
-          revision: objective.revision,
+          revision: current.revision,
           ...(unfinished && { unfinished: true as const }),
           progress: { evidence },
         },
       };
-      // Allow one immediate continuation. A provider that stalls after a lookup must back off too.
-      return unfinished && !objective.unfinished
+      // A repeated stall with nothing new backs off. A productive search can span several stretches.
+      return unfinished && (!current.unfinished || progressed)
         ? { ...saved, outcome: "completed", saw: text, evidence: cites }
         : { ...saved, outcome: "failed", reason: text };
     },

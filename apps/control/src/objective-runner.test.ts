@@ -501,7 +501,7 @@ test("a provider that stalls before doing any work backs off and alerts once", a
 
 test("one warning covers the outage, even with an interruption, until a successful check", async () => {
   const failure = { outcome: "failed", observation: "The page is down" };
-  const warn = finish({ ...failure, message: "The shop is offline." });
+  const warn = finish({ ...failure, message: "The shop is offline.", reportsFailure: true });
   const w = await shop([
     ...warn,
     ...finish(failure),
@@ -605,7 +605,7 @@ test("a change of goal or resumption starts a fresh failure count", async () => 
   expect(w.read().failedChecks).toBeUndefined();
 });
 
-test("unfinished checks keep the last observation, back off after one continuation and retain the alert", async () => {
+test("repeated identical lookups keep the last observation, back off and retain the alert", async () => {
   const part = Array.from({ length: 25 }, () => look);
   const fail = finish({ outcome: "failed", observation: "Network offline" });
   const w = await shop(
@@ -623,12 +623,12 @@ test("unfinished checks keep the last observation, back off after one continuati
   const one = await w.check(1, "<p>First price</p>");
   expect(one.latest?.text).toBe("Members only");
   expect(one.nextWakeAt).toBe(new Date(Date.parse(at(1)) + 1).toISOString());
-  const two = await w.check(2, "<p>Second price</p>");
+  const two = await w.check(2, "<p>First price</p>");
   expect(two.nextWakeAt).toBe(at(2.25));
   expect(two.lastCheck?.outcome).toBe("failed");
   expect(two.failureReported).toBe(true);
   expect(two.evidence).toHaveLength(48);
-  const three = await w.check(2.25, "<p>Third price</p>");
+  const three = await w.check(2.25, "<p>First price</p>");
   expect(three.nextWakeAt).toBe(at(2.75));
   expect(three.failureReported).toBe(true);
   await w.check(2.75);
@@ -688,4 +688,45 @@ test("a one-off can move its next look without reposting the same open question"
   expect(first.waitingFor?.eventId).toBe(w.deliveries[0]!.eventId);
   expect(last.waitingFor?.eventId).toBe(first.waitingFor?.eventId);
   expect(last.nextWakeAt).toBe(at(3));
+});
+
+test("news on a failed look leaves an outage alert due if checks keep failing", async () => {
+  const message = "Fern has them for €60.";
+  const failure = finish({ outcome: "failed", observation: "Shop unreachable" });
+  const w = await shop([
+    ...finish({ outcome: "failed", observation: "Shop unreachable", message }),
+    ...failure,
+    ...failure,
+    ...failure,
+  ]);
+  expect((await w.check(0)).failureReported).toBeUndefined();
+  expect((await w.check(2)).failureReported).toBe(true);
+  await w.check(4);
+  await w.check(6);
+  expect(w.deliveries.map((item) => item.message)).toEqual([message, undefined]);
+});
+
+test("new evidence across stretches is progress and an owner edit keeps the raw lookups", async () => {
+  const part = Array.from({ length: 25 }, () => look);
+  const turns = [...part, ...part, ...part, ...found];
+  const w = await shop(() => {
+    if (turns.length === 28)
+      w.store.update(
+        w.id,
+        { expectedRevision: w.read().revision, goal: "Only size 42" },
+        { by: "user" },
+      );
+    return turns.shift();
+  });
+  for (const hour of [0, 1, 2]) {
+    const result = await w.check(hour, "<p>New offer " + hour + "</p>");
+    expect(result.failedChecks).toBeUndefined();
+    expect(result.nextWakeAt).toBe(hour === 0 ? new Date(opening + 1).toISOString() : at(hour));
+    expect(result.evidence).toHaveLength(24 * (hour + 1));
+  }
+  expect(w.read().goal).toBe("Only size 42");
+  expect(w.deliveries).toEqual([]);
+  const done = await w.check(3);
+  expect(done.state).toBe("done");
+  expect(w.deliveries.map((d) => d.message)).toEqual([posted]);
 });

@@ -6909,7 +6909,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             sessionId,
             dedupeKey: eventId,
             title,
-            text: message ?? `Repeated checks have failed. ${check.text}`,
+            text: message ?? "Several checks couldn’t finish. They’ll retry automatically.",
             status,
           });
           return () => service.resultSaved(sessionId, eventId);

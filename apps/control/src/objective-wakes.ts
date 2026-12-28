@@ -471,7 +471,7 @@ export class ObjectiveWakes {
           failed &&
           !!this.#runner.deliver &&
           !current.failureReported &&
-          (!!message || !!current.failedChecks || !!current.unfinished);
+          (message ? !!decision.reportsFailure : !!current.failedChecks || !!current.unfinished);
         const eventId = `own-post:objective:${id}:${record.runId}`;
         const next = decision.progress?.next;
         if (next?.kind === "waiting" && next.for === "owner") {
