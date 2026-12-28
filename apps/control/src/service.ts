@@ -91,7 +91,7 @@ import {
   googleCalendarReadToolName,
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
-import { googleContactsReadToolName } from "./google-contacts-read.ts";
+import { googleContactsReadToolName, spokenContactLookup } from "./google-contacts-read.ts";
 import { gmailLabelReadToolName, type GmailLabelReadBinding } from "./gmail-label-read.ts";
 import { googleDriveReadToolName, type GoogleDriveReadBinding } from "./google-drive-read.ts";
 import {
@@ -277,7 +277,7 @@ import {
   getCallWeather,
   type DaemonToolTrigger,
 } from "./daemon-tool-policy.ts";
-import type { callWeatherData } from "./local-weather.ts";
+import { callWeatherData, fetchLocalWeather } from "./local-weather.ts";
 import { bindBrainEvidence } from "./learning/brain-evidence.ts";
 import { bindBrainLearningTools, type PreviousTask } from "./learning/brain-learning-tools.ts";
 import {
@@ -765,6 +765,9 @@ export type ControlServiceOptions = {
   obsidianRead?: () => ObsidianReadBinding | undefined;
   dashboardRead?: () => ObsidianReadBinding | undefined;
   phoneReadings?: PhoneReadings;
+  fetchLocalWeather?: typeof fetchLocalWeather;
+  findPlaces?: Parameters<typeof createDeviceActions>[0]["search"];
+  resolveArea?: typeof resolveArea;
   ownerConnections?: (current: () => boolean) => OperatorToolBinding[];
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;
@@ -2464,10 +2467,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (listener) yield listener;
     }
   }
+  const lineCards = new Map<string, { scope: DaemonToolScope; id: string }>();
+  function ownerOnLine(sessionId: string, cardId?: string) {
+    const waiting = lineCards.get(sessionId);
+    return waiting && (cardId === undefined || waiting.id === cardId)
+      ? waiting.scope
+      : pluginApprovals.ownerOnLine(sessionId, cardId);
+  }
   const cardOwner = (sessionId: string) =>
-    daemonToolOwner(sessionId) ??
-    pluginApprovals.ownerOnLine(sessionId) ??
-    awayContext(sessionId, "work");
+    daemonToolOwner(sessionId) ?? ownerOnLine(sessionId) ?? awayContext(sessionId, "work");
   const codingCard = (scopes: readonly DaemonToolScope[]) =>
     cardIn(scopes, (scope) => scope && codingApprovals.currentCard(scope));
   /** The request that has a card up, also through a helper. Only one card is up at a time. */
@@ -2529,11 +2537,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
   /** The cards that wait in a session now, whether or not the device that holds it is connected. */
   function openCards(sessionId: string): ConversationCard[] {
-    const onLine = pluginApprovals.ownerOnLine(sessionId);
+    const onLine = ownerOnLine(sessionId);
     const owner = onLine || isOwnersSession(sessionId) ? cardOwner(sessionId) : undefined;
     if (!owner) return [];
     const { connectionEpoch } = owner;
-    const scopes = daemonToolScopes(sessionId);
+    const lineCard = lineCards.get(sessionId);
+    const scopes = lineCard ? [lineCard.scope] : daemonToolScopes(sessionId);
     // Every kind that can open is here, or the owner's other devices would not know that it waits.
     const kept = {
       coding: { kind: "action", card: codingCard(scopes) },
@@ -2552,8 +2561,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         card,
       } as ConversationCard;
     });
-    if (onLine)
-      return daemonCards.filter(({ cardId }) => pluginApprovals.ownerOnLine(sessionId, cardId));
+    if (onLine) return daemonCards.filter(({ cardId }) => ownerOnLine(sessionId, cardId));
     const requests = scopes.flatMap(({ taskId }) => {
       const request = ledger.projectedTaskRequest(sessionId, taskId);
       if (!request) return [];
@@ -2567,7 +2575,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     options.conversation &&
     new OwnerCards({
       ledger,
-      onOwnerLine: (id, cardId) => !!pluginApprovals.ownerOnLine(id, cardId),
+      onOwnerLine: (id, cardId) => !!ownerOnLine(id, cardId),
       conversation: options.conversation,
       read: openCards,
       isConnected: (sessionId) => !!targetFor(ledger.actionSession(sessionId), false)?.socket,
@@ -2596,9 +2604,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ledger,
     read: openCards,
     isShared: ({ sessionId, taskId, cardId }) =>
-      showsTask(sessionId, taskId) === true || !!pluginApprovals.ownerOnLine(sessionId, cardId),
+      showsTask(sessionId, taskId) === true || !!ownerOnLine(sessionId, cardId),
     isOnOlderApp(sessionId) {
-      if (pluginApprovals.ownerOnLine(sessionId)) return false;
+      if (ownerOnLine(sessionId)) return false;
       const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
       return !!socket && !socket.data.conversationCards;
     },
@@ -2722,7 +2730,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         answer,
         { ...cardOwner(sessionId)!, connectionEpoch },
         () => {
-          const scope = device() && scopeOfTask(command);
+          const scope = device() && (lineCards.get(sessionId)?.scope ?? scopeOfTask(command));
           return scope && { ...scope, connectionEpoch };
         },
         false,
@@ -2749,10 +2757,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return;
     try {
       const owner = daemonToolOwner(sessionId, socket);
-      const scopes = owner ? daemonToolScopes(sessionId, socket) : [];
+      const scopes = owner && !ownerOnLine(sessionId) ? daemonToolScopes(sessionId, socket) : [];
       if (actionApprovalCards) {
         const card =
-          socket.data.pluginApprovalCards && owner && !pluginApprovals.ownerOnLine(sessionId)
+          socket.data.pluginApprovalCards && owner && !ownerOnLine(sessionId)
             ? pluginApprovals.currentCard(owner)
             : undefined;
         const plugin =
@@ -2893,6 +2901,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ...(result.motion ? { motion: result.motion } : {}),
     };
   }
+  // Place handles on the public line belong to the verified caller's context. Neither
+  // a location request nor directions should ever go to the device carrying the call.
+  const lineAction = createDeviceActions({
+    search: options.findPlaces,
+    handoff: (_, action) =>
+      handoffs.send(action, (id) => phoneLineControl.deviceRole(id) !== "full_line"),
+    dispatch: async () => {
+      const point = await options.phoneReadings?.currentLocation();
+      return point
+        ? { status: "location", ...point }
+        : {
+            status: "unavailable",
+            message: "No fresh location from the owner's phone. Ask where they are.",
+          };
+    },
+  });
   const deviceAction = createDeviceActions({
     handoff: async (sessionId, action) => {
       const target = targetFor(ledger.actionSession(sessionId));
@@ -7253,7 +7277,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const reader = cardListener(socket);
             const owner =
               sessionId === data.sessionId
-                ? pluginApprovals.ownerOnLine(sessionId, approvalId)
+                ? ownerOnLine(sessionId, approvalId)
                   ? undefined
                   : daemonToolOwner(sessionId, socket)
                 : reader && ownerCards?.find(reader, sessionId, approvalId)?.state === "open"
@@ -7366,7 +7390,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             // Only an app that shows such a card can answer one.
             const shows =
               data[ANSWERED_BY[answer.kind]] === true &&
-              !pluginApprovals.ownerOnLine(command.sessionId, answeredCard(command));
+              !ownerOnLine(command.sessionId, answeredCard(command));
             if (!shows && (!lookup || isCoding)) throw new Error("No such card is available");
             const scope = () => scopeOfTask(command, socket);
             await settleAnswer(socket, command, () =>
@@ -7748,14 +7772,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const scopeKey = daemonToolScopeKey(expected);
       const { progress } = bindOptions ?? {};
       const sameOwner = () => sameDispatchOwner(expected);
+      const jobRuns = () => bindOptions?.afterCall?.jobRuns() === true;
+      const lineJobAfterHangUp = () =>
+        !lookup &&
+        !ephemeralReplay &&
+        bindOptions?.fromOwnerLine === true &&
+        !options.isPhoneCallSession?.(sessionId) &&
+        jobRuns();
+      const ownerRun = () => isCurrentRun() && sameOwner();
       // The owner may hang up between handing the job over and this.
-      if (!(isCurrentRun() && sameOwner()) && !bindOptions?.afterCall?.jobRuns()) return;
+      if (!ownerRun() && !jobRuns()) return;
       const requestLives = () => {
         if (!isCurrentRun()) return false;
         if (ephemeralReplay) return sameOwner();
         return daemonToolScopes(sessionId).some((scope) => daemonToolScopeKey(scope) === scopeKey);
       };
-      const isCurrent = () => requestLives() && heldByAsker(expected);
+      const isCurrent = () => (requestLives() && heldByAsker(expected)) || lineJobAfterHangUp();
       const effectivePhoneTrust: ExternalPhoneBindOptions | undefined =
         phoneTrust ??
         (options.isPhoneCallSession?.(sessionId) === true
@@ -7928,10 +7960,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
       const ownerTrusted = () => !readPhoneContext || !isSandboxedPhoneContext(readPhoneContext());
       const isOwnerCurrent = () => isCurrent() && ownerTrusted();
-      // Only what is checked with this outlives the call. Cards do, because any device of the owner
-      // can answer them. Screens, devices, phone errands and call controls stay bound to the live
-      // connection.
-      const jobRuns = () => bindOptions?.afterCall?.jobRuns() === true;
       const jobContinues = () => isOwnerCurrent() || jobRuns();
       const stillBound = () => isCurrent() || jobRuns();
       /** Also after another desktop app took over: what waits on a card, and what comes of it. */
@@ -7952,12 +7980,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (RECEIPTS.has(tool)) hasReceipt = true;
         else turnTainted = true;
       };
-      // The line starts with a public persona. Only the live gate can switch to the owner.
       const unlocked =
-        initialPhoneContext?.authState === "owner_unlocked" && !lookup && !ephemeralReplay;
+        (initialPhoneContext?.authState === "owner_unlocked" && !lookup && !ephemeralReplay) ||
+        lineJobAfterHangUp();
       const stillUnlocked = () =>
-        unlocked && isOwnerCurrent() && readPhoneContext?.().authState === "owner_unlocked";
+        unlocked &&
+        (lineJobAfterHangUp() ||
+          (isOwnerCurrent() && readPhoneContext?.().authState === "owner_unlocked"));
       const ownerApp =
+        !unlocked &&
         !lookup &&
         !ephemeralReplay &&
         !options.isPhoneCallSession?.(sessionId) &&
@@ -8149,23 +8180,30 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? deviceSupport.get(awayId) !== "actions"
         : !!device?.socket?.data.intentActions;
       const actions: OperatorToolBinding = {
-        tools:
-          device?.session && (device.socket || deviceAway)
+        tools: unlocked
+          ? deviceTools("desktop", false).filter(
+              ({ name }) =>
+                name === "find_nearby_place" || name === "send_walking_directions_to_phone",
+            )
+          : device?.session && (device.socket || deviceAway)
             ? deviceTools(device.session.owner, intents)
             : [],
         async invoke(name, args, call) {
-          if (!device?.session || !(device.socket || deviceAway) || !(await admissionAccepted))
-            return denied;
+          if (!unlocked && (!device?.session || !(device.socket || deviceAway))) return denied;
+          if (!(await admissionAccepted)) return denied;
           // Typed work outlives a connection. An action without one then says that it had none.
           const active = () =>
             isOwnerCurrent() &&
             !call.signal?.aborted &&
-            ((!!device.session.deviceId && ownerReturns(expected)) ||
-              targetFor(ledger.actionSession(sessionId))?.socket === device.socket);
+            (unlocked
+              ? stillUnlocked()
+              : !!device &&
+                ((!!device.session.deviceId && ownerReturns(expected)) ||
+                  targetFor(ledger.actionSession(sessionId))?.socket === device.socket));
           if (!active()) return denied;
-          const result = await deviceAction(
+          const result = await (unlocked ? lineAction : deviceAction)(
             sessionId,
-            device.session.owner,
+            device?.session.owner ?? "desktop",
             intents,
             name,
             args,
@@ -8256,7 +8294,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         dispatchId,
         unlocked ? "user" : trigger,
         expected,
-        ephemeralReplay ? () => (isCurrent() ? expected : undefined) : undefined,
+        ephemeralReplay || unlocked ? () => (isCurrent() ? expected : undefined) : undefined,
         initialTrustTier,
       );
       const binding = ephemeralReplay
@@ -8282,9 +8320,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           })
         : undefined;
       // A draft must be shown to be approved, so only an owner client that renders cards gets it.
-      const ownerShowsDrafts = () => cardsReachOwner(sessionId, dispatchId, "draftCards");
+      const lineShowsCards = () => !!ownerCards && !!ledger.conversation.id;
+      const ownerShowsDrafts = () =>
+        fromOwnerLine ? lineShowsCards() : cardsReachOwner(sessionId, dispatchId, "draftCards");
       const draftTool =
-        !ephemeralReplay && trigger === "user" && drafts.available && ownerShowsDrafts()
+        !ephemeralReplay &&
+        drafts.available &&
+        (unlocked || (trigger === "user" && ownerShowsDrafts()))
           ? {
               name: draftMessageToolName,
               description:
@@ -8294,29 +8336,36 @@ export function createControlService(options: ControlServiceOptions = {}) {
               validateRawArguments: true as const,
             }
           : undefined;
-      const desktopBrainCurrent = () => isCurrent() && hasDesktopBrainOwner(sessionId);
+      const ownerBrainCurrent = () =>
+        unlocked ? stillUnlocked() : isCurrent() && hasDesktopBrainOwner(sessionId);
       // Coding work and what waits on a card do not happen on the owner's Mac, so they go on without
       // it, and after they hung up.
       const cardsContinue = () =>
-        desktopBrainCurrent() ||
+        ownerBrainCurrent() ||
+        (fromOwnerLine && cardsLive() && lineShowsCards()) ||
         (cardsLive() &&
           ownerReturns(expected) &&
           ledger.operatorGeneration(sessionId)?.driver === "brain");
-      const desktopBrain = trigger === "user" && hasDesktopBrainOwner(sessionId);
+      const ownerBrain = unlocked || (trigger === "user" && hasDesktopBrainOwner(sessionId));
       // The owner's own voice call: not the phone line, another person's or a sandbox.
       const ownCall = ownerApp && allowVoicePlugins;
-      const localBrainCurrent = () => isCurrent() && hasDesktopBrainOwner(sessionId, true);
+      const localBrainCurrent = () =>
+        unlocked ? stillUnlocked() : isCurrent() && hasDesktopBrainOwner(sessionId, true);
       const procedures =
-        trigger === "user" && hasDesktopBrainOwner(sessionId, true)
+        unlocked || (trigger === "user" && hasDesktopBrainOwner(sessionId, true))
           ? options.procedureDiscovery
           : undefined;
-      const weather = desktopBrain && callWeather?.isCurrent() ? callWeather : undefined;
+      const weather = ownerBrain && callWeather?.isCurrent() ? callWeather : undefined;
+      const lineWeather = {
+        ...getCallWeather,
+        description:
+          "Get current weather for a public place the owner names (area), or where the owner's paired phone is now.",
+        inputSchema: voicePlaces.inputSchema.pick({ area: true }),
+      };
       // A coding call without a card needs the app that asked too, which may be away.
       const codesAlone = () => cardsContinue() && stillBound();
-      // Some bindings can act, including a full-access T3 coding job. Keep them behind
-      // the typed owner gate and recheck admission before any invocation.
       const coding =
-        desktopBrain && !ephemeralReplay
+        ownerBrain && !ephemeralReplay
           ? options.codingWorkers?.bind(
               expected,
               cardsContinue,
@@ -8324,7 +8373,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 expected,
                 cardsContinue,
                 () =>
-                  cardsReachOwner(sessionId, dispatchId, "codingApprovalCards") &&
+                  (fromOwnerLine
+                    ? lineShowsCards()
+                    : cardsReachOwner(sessionId, dispatchId, "codingApprovalCards")) &&
                   !pluginApprovals.currentCard(expected),
                 refreshCards,
                 codesAlone,
@@ -8340,7 +8391,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : jobContinues() && mayUsePrivateMemory(ledger, sessionId, false);
       const personal =
         unlocked ||
-        ((ownerApp || (desktopBrain && !effectivePhoneTrust)) &&
+        ((ownerApp || (ownerBrain && !effectivePhoneTrust)) &&
           ledger.operatorGeneration(sessionId)?.driver === "brain" &&
           mayUsePrivateMemory(ledger, sessionId, false))
           ? ownerReads(options, ledger, {
@@ -8350,22 +8401,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
               callCalendar: bindOptions?.callCalendar,
             })
           : undefined;
-      const ownerStatus =
-        desktopBrain || unlocked
-          ? [
-              daemonTools.bindRoutineRead(),
-              daemonTools.bindCurrentModelRead(),
-              daemonTools.bindSessionVoiceRead(sessionId),
-            ]
-          : [];
-      const ownerTools = desktopBrain
+      const ownerStatus = ownerBrain
+        ? [
+            daemonTools.bindRoutineRead(),
+            daemonTools.bindCurrentModelRead(),
+            daemonTools.bindSessionVoiceRead(sessionId),
+          ]
+        : [];
+      const ownerTools = ownerBrain
         ? [
             ...ownerStatus,
             personal,
-            lookup?.kind === "drive"
-              ? options.googleDriveRead?.bind(expected, desktopBrainCurrent)
+            unlocked || lookup?.kind === "drive"
+              ? options.googleDriveRead?.bind(expected, ownerBrainCurrent)
+              : undefined,
+            unlocked && options.googleContactsRead
+              ? spokenContactLookup((prefix) =>
+                  options.googleContactsRead?.bind(expected, ownerBrainCurrent, prefix),
+                )
               : lookup?.kind === "contact"
-                ? options.googleContactsRead?.bind(expected, desktopBrainCurrent, lookup.prefix)
+                ? options.googleContactsRead?.bind(expected, ownerBrainCurrent, lookup.prefix)
                 : undefined,
             procedures?.bind(localBrainCurrent),
             procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
@@ -8374,7 +8429,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ...(!ephemeralReplay && options.onePassword?.hasForegroundToolsConfigured()
               ? [
                   createOnePasswordToolBinding(options.onePassword, {
-                    isCurrent: desktopBrainCurrent,
+                    isCurrent: ownerBrainCurrent,
                     sessionId,
                     onExcludeFromHindsight: () => {
                       if (options.excludeSessionFromHindsight) {
@@ -8391,7 +8446,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : []),
             coding,
           ]
-        : [...ownerStatus, personal];
+        : [personal];
       const offered = options.portableRead?.bind({
         isCurrent: stillBound,
       });
@@ -8439,16 +8494,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
       /** The owner chose the portable reads one by one, and they cannot do anything else. */
       const ruleOf = (name: string) => (isPortable(name) ? "free" : silentOwnerRule(name));
       function refreshCards() {
+        if (fromOwnerLine) {
+          const draft = drafts.currentCard(expected, expected);
+          const id =
+            codingApprovals.currentCard(expected)?.approvalId ??
+            (draft?.state === "pending" ? draft.draftId : undefined);
+          if (id) lineCards.set(sessionId, { scope: expected, id });
+          else if (lineCards.get(sessionId)?.scope === expected) lineCards.delete(sessionId);
+        }
         cardsChanged(sessionId);
       }
-      // Privileged local Node REPL worker binds ONLY to direct owner desktop Brain turns,
-      // never to ephemeral Analysis Mode replays, read-only wakes, lookups, or plugin subagents.
       const nodeRepl = options.nodeRepl?.[ledger.laneOf(dispatchId)];
       const nodeReplBinding =
-        !ephemeralReplay && !lookup && desktopBrain && nodeRepl?.available
+        !ephemeralReplay && !lookup && ownerBrain && nodeRepl?.available
           ? nodeRepl.bind({
               sessionId,
-              isCurrent: desktopBrainCurrent,
+              isCurrent: ownerBrainCurrent,
               caller: { kind: "main-brain" },
               turnId: () => dispatchId,
             })
@@ -8870,7 +8931,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (ownCall || unlocked) && !binding.tools.some((tool) => tool.name === "list_reminders")
           ? daemonTools.bindReminderRead()
           : undefined;
-      const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
+      const maySearch = () => ownerRun() || jobContinues();
+      const hasFullTools = () => ownerRun() || lineJobAfterHangUp();
       const outlivesCall = (name: string) =>
         jobContinues() &&
         (name === saveTool?.name ||
@@ -8892,7 +8954,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const outcomes = new WeakMap<object, Promise<OwnCallOutcome>>();
       const registry: OperatorToolBinding = {
         getSkillOverride: () => {
-          if (!isCurrentRun() || !sameOwner()) return undefined;
+          if (!hasFullTools()) return undefined;
           for (const group of ownerTools) {
             if (
               group &&
@@ -8916,7 +8978,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(callReminders?.tools ?? []),
           ...(threadWatches?.tools ?? []),
           ...(otherWork?.tools ?? []),
-          ...(weather ? [getCallWeather] : []),
+          ...(unlocked ? [lineWeather] : weather ? [getCallWeather] : []),
           ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
           ...actions.tools,
           ...(ownerWeb?.tools ?? []),
@@ -8936,7 +8998,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ],
         async invoke(name, args, call) {
           const words = requestWords();
-          const runs = () => (isCurrentRun() && sameOwner()) || outlivesCall(name);
+          const runs = () => hasFullTools() || outlivesCall(name);
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
           const refusal = refusedAddress(name, args);
@@ -9079,8 +9141,32 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return { kind: "denied", reason: "Scene unavailable. Do not claim it was shown." };
             }
           }
+          if (name === getCallWeather.name && unlocked) {
+            const input = lineWeather.inputSchema.safeParse(args);
+            if (!input.success || !stillUnlocked()) return denied;
+            turnTainted = true;
+            const { area } = input.data;
+            const point = area
+              ? await (options.resolveArea ?? resolveArea)(area, call.signal).catch(() => undefined)
+              : await options.phoneReadings?.currentLocation();
+            if (!stillUnlocked() || call.signal?.aborted) return denied;
+            if (!point)
+              return {
+                kind: "unavailable",
+                reason: "No fresh location. Ask which place they mean.",
+              };
+            const measured = await (options.fetchLocalWeather ?? fetchLocalWeather)(point).catch(
+              () => undefined,
+            );
+            if (!stillUnlocked() || call.signal?.aborted) return denied;
+            return {
+              kind: "untrusted",
+              source: "weather",
+              data: callWeatherData(measured && { ...measured, fetchedAt: Date.now() }),
+            };
+          }
           if (name === getCallWeather.name) {
-            if (!weather || !desktopBrainCurrent() || !weather.isCurrent()) return denied;
+            if (!weather || !ownerBrainCurrent() || !weather.isCurrent()) return denied;
             if (!getCallWeather.inputSchema.safeParse(args).success)
               return { kind: "denied", reason: "Invalid weather arguments" };
             turnTainted = true;
@@ -9093,7 +9179,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const scope =
               cardsLive() &&
               ownerShowsDrafts() &&
-              daemonToolScopes(sessionId).find((each) => each.dispatchId === dispatchId);
+              (fromOwnerLine
+                ? expected
+                : daemonToolScopes(sessionId).find((each) => each.dispatchId === dispatchId));
             if (!scope) return denied;
             const draft = drafts.propose(scope, parsed.data, answeredDrafts.unasked());
             if (draft === "uncertain")
@@ -9136,9 +9224,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ? cardsContinue
                 : ownerTool === personal
                   ? readsCurrent
-                  : unlocked
-                    ? stillUnlocked
-                    : desktopBrainCurrent;
+                  : ownerBrainCurrent;
             if (!mayRun()) return denied;
             const result = await ownerTool.invoke(name, args, call);
             if (call.signal?.aborted || !mayRun()) return denied;
@@ -9220,9 +9306,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return !isCurrent() ? denied : result;
           }
           if (nodeReplBinding?.tools.some((tool) => tool.name === name)) {
-            if (!desktopBrainCurrent()) return denied;
+            if (!ownerBrainCurrent()) return denied;
             const result = await nodeReplBinding.invoke(name, args, call);
-            if (call.signal?.aborted || !desktopBrainCurrent()) return denied;
+            if (call.signal?.aborted || !ownerBrainCurrent()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }

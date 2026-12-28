@@ -80,15 +80,20 @@ const fromLine = `FROM objective_phone_turns t JOIN session_events e ON e.event_
       JOIN deletion_operations o USING(deletion_operation_id)
       WHERE d.session_id=e.session_id AND o.state <> 'finalized')`;
 
+/** Only a saved owner turn can identify the unlocked call that sent an addition. */
+export function phoneCallForTurn(db: Database, turn: TurnRef) {
+  if (!tableExists(db, "objective_phone_turns")) return;
+  return db
+    .query<{ call_id: string }, [string, string]>(
+      `SELECT t.call_id ${fromLine} AND t.event_id=?2 AND e.event_type='UserTurnFinal'`,
+    )
+    .get(turn.sessionId, turn.id)?.call_id;
+}
+
 /** Check a reference that is already in a purchase, without sharing the words with another leg. */
 export function phonePurchaseSource(db: Database, turn: TurnRef, call?: string) {
-  return (
-    tableExists(db, "objective_phone_turns") &&
-    !!db
-      .query(`SELECT 1 ${fromLine} AND t.event_id=?2 AND e.event_type='UserTurnFinal'
-            AND (?3 IS NULL OR t.call_id=?3)`)
-      .get(turn.sessionId, turn.id, call ?? null)
-  );
+  const saved = phoneCallForTurn(db, turn);
+  return saved !== undefined && (call === undefined || saved === call);
 }
 
 /** Called before the original words disappear, so their dependants are withdrawn too. */

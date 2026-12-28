@@ -61,3 +61,32 @@ test("an older app gets the card of a chat message without the warning that it w
     ledger.close();
   }
 });
+
+test("an owner app may answer only the particular card lent by the line", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    ledger.startSessionConnection("app", "openai", "desktop");
+    const reader = {
+      sessionId: "app",
+      connection: {},
+      showsLongCards: true,
+      showsRepeats: true,
+      send() {},
+    };
+    const cards = new OwnerCards({
+      ledger,
+      conversation: { isHolder: () => undefined } as never,
+      read: () => [{ cardId: "mine" } as ConversationCard],
+      onOwnerLine: (session, id) => session === "bridge" && id === "mine",
+      isConnected: () => true,
+      listeners: () => [],
+      onChange() {},
+    });
+    cards.tell(new Set(["bridge"]));
+    expect(cards.mayAnswerIn(reader, "bridge", "mine")).toBe(true);
+    expect(cards.mayAnswerIn(reader, "bridge", "another")).toBe(false);
+    expect(cards.mayAnswerIn(reader, "bridge")).toBe(false);
+  } finally {
+    ledger.close();
+  }
+});

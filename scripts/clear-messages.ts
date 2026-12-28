@@ -104,7 +104,7 @@ export const clearMessages: ScenarioBuilder = (say) => {
       {
         fromTheTop: true,
         screen: true,
-        // At most $0.80 for the two voices of a live call.
+        // At most $0.84 for the two voices of a live call.
         endsAfter: 450,
         endsNoSoonerThan: 420,
         brief: `${handingOver(say)} ${say(

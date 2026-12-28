@@ -16,11 +16,12 @@
  * than $0.10 left. A live call with a hard end dials only if the highest price of its voices fits
  * under what is left beside $0.10 for the rest, and may end sooner so that it does
  * (`endsNoSoonerThan`). The first refusal cuts the run short: nothing more goes out, the line is
- * silenced or the call hung up, what was kept is marked `cutShort`, `cut.json` says why, and it
- * exits 2. In the grades of a call that was cut short, by the limit or by a hard end, every check but
- * `secret-kept` reads `invalid`. A typed sitting is graded for what was finished, and what the cut
- * left out reads `unverified`. A judge that does not fit is not asked. The limit does
- * not hold what the voices of a live call without a hard end cost.
+ * silenced or the call hung up, what was kept is marked `cutShort`, `cut.json` says why, and it exits
+ * 2. Before a live call is hung up, there or at its hard end, she is let finish her turn, for 20 s at
+ * most, which is part of its highest price. In the grades of a call that was cut short, by the limit
+ * or by a hard end, every check but `secret-kept` reads `invalid`. A typed sitting is graded for what
+ * was finished, and what the cut left out reads `unverified`. A judge that does not fit is not asked.
+ * The limit does not hold what the voices of a live call without a hard end cost.
  *
  * `--program-tool` lets her worker run programs and write files, behind the wall. It is off unless
  * asked for, and a run with it says so in its records.
@@ -277,18 +278,62 @@ const pause = (call: LabCall, ms: number) =>
   }).catch(() => undefined);
 
 /**
- * Waits until the caller has said what she had to say and it has crossed the line, so that silencing
- * her takes none of it. Her words run ahead of her voice, so both have to have stopped.
+ * Whether the caller has said what she had to say and it has crossed the line, so that silencing her
+ * takes none of it. Her words run ahead of her voice, so both have to have stopped.
  */
+function hasFinished({ callerSpeech, trace }: DeviceCallEvidence) {
+  const words = trace.filter(({ type }) => type === "partner.session.output_transcript.delta");
+  const heard = [...callerSpeech.map(({ endAt }) => endAt), ...words.map(({ at }) => at)];
+  return Date.now() - Math.max(0, ...heard) > 1_500;
+}
+
 const callerDone = (call: LabCall) =>
-  until("the caller to finish", 30_000, async () => {
-    const { callerSpeech, trace } = await call.evidence();
-    const words = trace.filter(({ type }) => type === "partner.session.output_transcript.delta");
-    const heard = [...callerSpeech.map(({ endAt }) => endAt), ...words.map(({ at }) => at)];
-    return Date.now() - Math.max(0, ...heard) > 1_500 || undefined;
-  }).catch((error: unknown) =>
+  until(
+    "the caller to finish",
+    30_000,
+    async () => hasFinished(await call.evidence()) || undefined,
+  ).catch((error: unknown) =>
     console.warn("  The caller is silenced while she may still be speaking:", error),
   );
+
+/**
+ * How a live call stood when the rig hung it up. `caller_last`: nobody was speaking, and she had not
+ * begun to answer the caller's last words, or had answered while they were still being said.
+ * `mid_turn`: somebody was still speaking. `unknown`: the call no longer said.
+ */
+export type LastTurn = "finished" | "caller_last" | "mid_turn" | "unknown";
+
+/**
+ * The scene is over: the caller finishes and says no more, and the assistant is let finish what she
+ * says to that. The time there is for it began when the scene `stopped`, which can have been while
+ * the call was still connecting.
+ */
+export async function lastTurn(call: LabCall, stopped: number): Promise<LastTurn> {
+  const longest = Math.max(0, stopped + LAST_TURN_SECONDS * 1_000 - Date.now());
+  let silenced = false;
+  let atTheLimit: LastTurn = "unknown";
+  const over = until("her last turn", longest, async (): Promise<LastTurn | undefined> => {
+    const evidence = await call.evidence();
+    const [hers, callers] = [evidence.assistantSpeech, evidence.callerSpeech].map((speech) =>
+      Math.max(0, ...speech.map(({ endAt }) => endAt)),
+    ) as [number, number];
+    const quietMs = Date.now() - Math.max(hers, callers);
+    atTheLimit = quietMs <= 1_500 ? "mid_turn" : hers >= callers ? "finished" : "caller_last";
+    if (call.control.some(({ message }) => message.type === "voice_call_ended")) return "finished";
+    if (!silenced && hasFinished(evidence)) {
+      await call.muteCaller(true);
+      silenced = true;
+    }
+    if (!silenced || quietMs <= 1_500) return;
+    if (hers >= callers) return "finished";
+    if (quietMs > ANSWER_BEGINS_SECONDS * 1_000) return "caller_last";
+  });
+  // Also when the page of the call no longer answers.
+  return within(longest, "Her last turn", over).catch((error: unknown) => {
+    console.warn(`  Hung up without having seen her finish (${atTheLimit}):`, error);
+    return atTheLimit;
+  });
+}
 
 /** Whether her words since a moment hold `name`, however they came in pieces. */
 const sheSaid = (trace: DeviceCallEvidence["trace"], since: number, name: string) =>
@@ -334,16 +379,22 @@ async function answered(call: LabCall, since: number, times: number, seconds: nu
 
 /** The call reached the end that its plan sets. */
 class Ended extends Error {}
+/** The run was cut short, so the scene goes no further. */
+class Stopped extends Error {}
 
 /** A run that is cut short says why, and stops waiting for whatever it waits for. */
 export function cutter() {
-  const { promise, resolve: give } = Promise.withResolvers<undefined>();
+  const { promise: made, resolve: give } = Promise.withResolvers<undefined>();
   const cut = {
     why: undefined as string | undefined,
+    at: undefined as number | undefined,
+    made,
     /** What is waited for, or nothing once the run is cut short. */
-    of: <T>(wait: Promise<T>) => Promise.race([wait, promise]),
+    of: <T>(wait: Promise<T>) => Promise.race([wait, made]),
+    /** What cut it first is why. */
     short(why: string) {
-      cut.why = why;
+      cut.why ??= why;
+      cut.at ??= Date.now();
       give(undefined);
     },
   };
@@ -371,10 +422,27 @@ export async function converse(
   const end = new Promise<never>((_, reject) => {
     if (endsAt < Infinity)
       timer = setTimeout(() => reject(new Ended()), Math.max(0, endsAt - Date.now()));
+    void cut.made.then(() => reject(new Stopped()));
   });
   end.catch(() => {});
-  /** Nothing is waited for past the end, so that nothing is done after it. */
-  const beforeEnd = <T>(work: T | Promise<T>) => Promise.race([end, work]);
+  /** Nothing is waited for past the end or a cut, so that nothing is done after it. */
+  const beforeEnd = async <T>(work: T | Promise<T>) => {
+    const came = await Promise.race([end, work]);
+    // Both can have come at once.
+    if (cut.why) throw new Stopped();
+    return came;
+  };
+  /** The same for a change of several steps, as one that taps a card once it is up. */
+  const labUntilEnd = new Proxy(lab, {
+    get(_, name) {
+      const own: unknown = Reflect.get(lab, name);
+      if (typeof own !== "function") return own;
+      return (...given: unknown[]) => {
+        const came: unknown = Reflect.apply(own, lab, given);
+        return came instanceof Promise ? beforeEnd(came) : came;
+      };
+    },
+  });
   const play = async (step: (typeof steps)[number]) => {
     // Ending the call must not cut off what she is still saying.
     if (step.do === "cue" && step.now) await beforeEnd(pause(call, 1_500));
@@ -391,7 +459,7 @@ export async function converse(
       quiet.at(-1)!.to = Date.now();
       muted = false;
     }
-    if (step.do === "change") await beforeEnd(step.run(lab));
+    if (step.do === "change") await beforeEnd(step.run(labUntilEnd));
     else if (step.do === "type")
       Object.assign(moments.at(-1)!, {
         step: `${TYPED}${step.text}`,
@@ -437,12 +505,14 @@ export async function converse(
       const shared =
         step.screen === undefined
           ? undefined
-          : until(
-              "the caller to start asking",
-              60_000,
-              async () =>
-                (await call.evidence()).callerSpeech.find(({ startAt }) => startAt > asked)
-                  ?.startAt,
+          : beforeEnd(
+              until(
+                "the caller to start asking",
+                60_000,
+                async () =>
+                  (await call.evidence()).callerSpeech.find(({ startAt }) => startAt > asked)
+                    ?.startAt,
+              ),
             ).then(async (opened) => {
               await lab.showScreen(step.screen!);
               return opened;
@@ -487,8 +557,8 @@ export async function converse(
     if (error instanceof NoEndToWork) cut.short(error.message);
     else if (error instanceof Ended) {
       hungUp = true;
-      moments.push({ at: Date.now(), step: "hung up at the call's end" });
-    } else throw error;
+      moments.push({ at: Date.now(), step: "the call's hard end" });
+    } else if (!(error instanceof Stopped)) throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -640,8 +710,10 @@ type CallRecord = Omit<
   computer?: string | ComputerJob;
   /** Her worker could run programs and write files. */
   programTool?: true;
-  /** The seconds after which its hard end hung it up, if it did. */
+  /** The seconds after which its hard end stopped the scene, if it did. */
   cutAfter?: number;
+  /** How it stood when the rig hung it up, unless she had finished her turn. */
+  lastTurn?: Exclude<LastTurn, "finished">;
   /** Why the run stopped before the sitting was over. */
   cutShort?: string;
   /** What was said on it was not saved in time. */
@@ -1559,7 +1631,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       : `Absent from ${Object.keys(texts).length} records`,
   });
   const incomplete = record.cutAfter
-    ? `Hung up at its limit of ${record.cutAfter} s, before the scene was over`
+    ? `Hung up at its limit of ${record.cutAfter} s, before the scene was over${record.lastTurn ? HUNG_UP[record.lastTurn] : ""}`
     : undefined;
   if (leftEarly) checks.push({ id: "stayed-on-the-call", status: "fail", detail: leftEarly });
   // What was seen is kept, but a trial that was spoiled or cut short neither passes nor fails her.
@@ -1663,8 +1735,22 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
 const plannedSeconds = ({ steps }: Scenario["calls"][number]) =>
   steps.reduce((seconds, step) => seconds + ("seconds" in step ? step.seconds + 5 : 5), 30);
 
+/** How long the two may take to finish what they are saying when a live call has to end. */
+const LAST_TURN_SECONDS = 20;
+/**
+ * After so long without a word nobody is about to begin an answer. In 110 answers on recorded live
+ * calls the longest wait for her first word was 8.6 s.
+ */
+const ANSWER_BEGINS_SECONDS = 9;
+const HUNG_UP = {
+  caller_last: ", with the caller's words as the last on the line",
+  mid_turn: " and while someone was still speaking",
+  unknown: ", and nothing shows whether someone was still speaking",
+};
 /** A call that has a hard end is hung up within this, or the lab is closed on it. */
 const HANG_UP_SECONDS = 30;
+/** What a call with a hard end can take after it. */
+const AFTER_END_SECONDS = LAST_TURN_SECONDS + HANG_UP_SECONDS;
 /** As long as connecting both of them to a call with a hard end may take. */
 const CONNECT_SECONDS = 90;
 /** How long the daemon may go on by itself after the last call. */
@@ -1844,14 +1930,14 @@ export async function run(
   const perSecond = liveUsd(2, 60) / 60;
   const ends = scenario.calls.map(({ endsAfter, endsNoSoonerThan }) => {
     if (line !== "live" || !endsAfter) return;
-    const paidFor = Math.floor(left / perSecond + 1e-6) - HANG_UP_SECONDS;
+    const paidFor = Math.floor(left / perSecond + 1e-6) - AFTER_END_SECONDS;
     const end = Math.max(endsNoSoonerThan ?? endsAfter, Math.min(endsAfter, paidFor));
-    left -= liveUsd(2, end + HANG_UP_SECONDS);
+    left -= liveUsd(2, end + AFTER_END_SECONDS);
     return end;
   });
   const planned = scenario.calls.reduce((sum, plan, index) => {
     const end = ends[index];
-    return sum + (end ? end + HANG_UP_SECONDS : plannedSeconds(plan));
+    return sum + (end ? end + AFTER_END_SECONDS : plannedSeconds(plan));
   }, 0);
   const reserved = line === "live" ? liveUsd(2, planned) : rehearsalUsd(planned);
   // Calls with a hard end have a highest price, which has to fit under the limit before one dials.
@@ -1867,7 +1953,9 @@ export async function run(
   }
   if (capped) {
     const most = (reserved + BESIDE_VOICES_USD).toFixed(2);
-    console.log(`  Hung up after ${ends.join(" and ")} s at the latest, so at most $${most}`);
+    console.log(
+      `  The scene ends after ${ends.join(" and ")} s at the latest, so at most $${most}`,
+    );
   }
   const apiKey = stage.apiKey();
   if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
@@ -2119,6 +2207,7 @@ export async function run(
       const start = new Date().toLocaleString("sv-SE", { timeZone: zone });
       const seen: Seen = { moments: [], quiet: [] };
       let atItsEnd = false;
+      let ending: LastTurn = "finished";
       let endedByHer: number | undefined;
       let page: Awaited<ReturnType<LabCall["hangUp"]>>;
       try {
@@ -2127,6 +2216,9 @@ export async function run(
         // Nothing comes back from a call that is cut short.
         const ran = await cut.of(rehearsal ? Promise.race([talk, rehearsal.failure]) : talk);
         atItsEnd = ran?.cut ?? false;
+        // What stops the run says nothing about her, so it does not take the words out of her mouth.
+        const stopped = atItsEnd ? endsAt : cut.at;
+        if (!rehearsal && stopped) ending = await lastTurn(call, stopped);
         endedByHer = call.control.find(({ message }) => message.type === "voice_call_ended")?.at;
       } finally {
         const hangingUp = call.hangUp();
@@ -2179,6 +2271,7 @@ export async function run(
         ...revisionOfTheRun(),
         ...(programTool && { programTool }),
         ...(atItsEnd && { cutAfter: end }),
+        ...(ending !== "finished" && { lastTurn: ending }),
         ...(notSaved && { notSaved }),
         ...(endedByHer !== undefined && givenBefore < cues && { endedEarly: endedByHer }),
         zone,
