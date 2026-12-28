@@ -13,7 +13,7 @@ import {
 import { z } from "zod";
 import { previewLookups } from "./objective-evidence.ts";
 import type { PurchaseJudge } from "@overseer/provider-openai";
-import { phonePurchaseSource } from "./objective-purchase-store.ts";
+import { phoneCallForTurn, phonePurchaseSource } from "./objective-purchase-store.ts";
 import {
   allowPurchase,
   allowPurchaseSchema,
@@ -171,9 +171,14 @@ export class ObjectiveTool {
     }
     const changing = request.action !== "open" && request.action !== "list";
     const line = changing ? this.phone : undefined;
-    const phoneCall = line && (await line.callId());
+    const currentCall = line && (await line.callId());
     const words = changing && !silent ? this.turn() : undefined;
     const turn = Array.isArray(words) ? words.at(-1) : words;
+    // A correction passed to an app job can come from the verified owner on the line.
+    const phoneCall =
+      !line && turn && turn.sessionId !== this.task.sessionId
+        ? phoneCallForTurn(this.ledger.database, turn)
+        : currentCall;
     if (
       line &&
       (!phoneCall ||

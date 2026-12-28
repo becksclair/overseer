@@ -7782,7 +7782,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         if (!isTypedAddition(steer) || !claimed.additions?.includes(steer.steerId))
                           continue;
                         const extra = typedAt(steer);
-                        if (extra) turns.push({ sessionId: extra.sessionId, id: extra.taskId });
+                        if (!extra) continue;
+                        // A phone correction is handed over like a typed addition. Its request
+                        // title is not an owner turn. Keep the actual words that went with it.
+                        const heard = ledger.heardOnCall(extra.commandId);
+                        for (const id of heard?.turns ?? [extra.taskId])
+                          turns.push({ sessionId: extra.sessionId, id });
                       }
                       return turns;
                     },

@@ -10,6 +10,8 @@ import {
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { cardScreen } from "./card-screen-fixture.ts";
+import { working } from "./chat-lane-fixture.ts";
+import { exchange } from "./main-conversation-fixture.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import {
@@ -462,14 +464,23 @@ test("without a paired location the owner can still name a center", async () => 
 });
 
 async function whileDesktopCallWorks() {
-  const active = await setup();
+  const active = await setup({
+    extra: {
+      objectiveRunner: {
+        offers: () => [],
+        run: async () => {
+          throw new Error("Nothing is due");
+        },
+      },
+    },
+  });
   const { work } = active;
   const desktop = "studio";
   const { socket } = await work.owner(desktop);
   await openCall(work.runtime, desktop, socket.epoch);
   const release = work.holdWorkers();
   onCleanup(release);
-  work.follow([write("Check the tide"), waitsAgain]);
+  work.follow([working("Check the tide"), waitsAgain]);
   await work.runtime.handleOpenAiFunctionCall({
     voiceSessionId: desktop,
     providerSessionId: "rtc_" + desktop,
@@ -497,4 +508,63 @@ for (const tool of ["add_to_other_work", "stop_other_work"] as const)
     } finally {
       release();
     }
+  });
+
+for (const forgotten of [false, true])
+  test(`an owner correction from the line can pause an objective when the desktop job starts (forgotten: ${forgotten})`, async () => {
+    const { work, ledger, desktop, release, ask, finished } = await whileDesktopCallWorks();
+    const made = ledger.objectives.create(
+      {
+        title: "Ferry",
+        goal: "Watch the ferry",
+        next: { kind: "waiting", for: "person", text: "A sailing is announced" },
+        seenOpen: [],
+      },
+      {
+        by: "kate",
+        turn: { sessionId: "chat", id: exchange(ledger, "chat", "Watch the ferry", "I will.") },
+        sources: [],
+      },
+    );
+    if (!made.ok) throw new Error(made.reason);
+    const { id, revision } = made.objective;
+    const instruction = "Update my ferry objective.";
+    const said = { providerSessionId: "rtc_" + desktop, role: "user" as const, startMs: 8400 };
+    work.runtime.recordVoiceTurn({
+      ...said,
+      voiceSessionId: desktop,
+      text: instruction,
+      sources: [],
+    });
+    await work.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: desktop,
+      providerSessionId: said.providerSessionId,
+      providerCallId: crypto.randomUUID(),
+      name: "delegate_to_operator",
+      instruction,
+      isLasting: true,
+      said: [said],
+    });
+    const queued = ledger.queuedTaskDispatches().find((item) => item.sessionId === desktop)!;
+    expect(queued).toBeDefined();
+    const correction = "Pause the ferry objective instead.";
+    await ask(correction, [["add_to_other_work", { work_id: queued.taskId }]]);
+    await until(() => finished() === 1);
+    expect(work.requests.at(-1)?.text).toContain("kept");
+    if (forgotten) {
+      const event = ledger.replay(sessionId, 0).events.findLast((e) => e.type === "UserTurnFinal")!;
+      ledger.setEventIngestionPolicy(event.eventId, "exclude");
+    }
+    let action = false;
+    const pause: Step = (text) => {
+      if (action || !text.includes(correction)) return;
+      action = true;
+      return ["objectives", { request: { action: "pause", id, expectedRevision: revision } }];
+    };
+    work.follow([pause, pause, pause]);
+    release();
+    await until(() => outcomes(ledger, desktop).some((item) => item.taskId === queued.taskId));
+    expect(action).toBe(true);
+    expect(!!ledger.objectives.read(id)?.isPaused).toBe(!forgotten);
+    if (forgotten) expect(work.requests.at(-1)?.text).toContain("source_unavailable");
   });
