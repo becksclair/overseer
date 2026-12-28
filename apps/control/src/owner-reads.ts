@@ -9,6 +9,7 @@ import { recalledSources } from "./hindsight-recall.ts";
 import type { Ledger } from "./ledger.ts";
 import { errandNotes } from "./live-context-briefing.ts";
 import { obsidianReadNoteToolName } from "./obsidian-read.ts";
+import { phoneReadNames } from "./phone-readings.ts";
 import type { ControlServiceOptions } from "./service.ts";
 import { pluginSources } from "./source-labels.ts";
 import { workerFiles } from "./worker-files.ts";
@@ -132,7 +133,7 @@ function extraReads(
   return combineOperatorToolBindings([
     binding,
     {
-      tools: portable.tools.filter((tool) => !own.has(tool.name)),
+      tools: portable.tools.filter((tool) => !own.has(tool.name) && !phoneReadNames.has(tool.name)),
       async invoke(name, args, call) {
         const result = await portable.invoke(name, args, call);
         if (result.kind !== "result") return result;

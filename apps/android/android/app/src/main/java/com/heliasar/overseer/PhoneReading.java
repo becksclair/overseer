@@ -20,7 +20,7 @@ final class PhoneReading {
     static final String LAST = "lastLocation";
 
     private record Sample(String pairing, Location fix) {}
-    private static volatile Sample latest;
+    private static Sample latest;
 
     private static synchronized void remember(String pairing, Location fix) {
         if (latest == null || !pairing.equals(latest.pairing())
@@ -35,10 +35,13 @@ final class PhoneReading {
         HandoffWorker.enqueue(context, LAST, false);
     }
 
-    static void forget() { latest = null; }
+    static synchronized void forget() { latest = null; }
 
     static void syncLocation(Context context) {
-        if (!shared(context)) latest = null;
+        if (!shared(context)) {
+            forget();
+            HandoffWorker.cancelLocation(context);
+        }
         HandoffWorker.enqueue(context, LAST, false);
     }
 
@@ -64,7 +67,12 @@ final class PhoneReading {
         Handler main = new Handler(Looper.getMainLooper());
         var result = new CompletableFuture<Location>();
         var fix = new PhoneLocationFix(main, (location, error) -> result.complete(location));
+        Runnable changed = () -> {
+            if (!shared(context) || !granted(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION))
+                fix.unavailable();
+        };
         main.post(() -> {
+            CallLocality.observe(changed);
             if (shared(context) && granted(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION))
                 fix.start(context.getSystemService(LocationManager.class), 4_000);
             else result.complete(null);
@@ -72,7 +80,10 @@ final class PhoneReading {
         try {
             return result.get(5, TimeUnit.SECONDS);
         } finally {
-            main.post(fix::cancel);
+            main.post(() -> {
+                CallLocality.removeObserver(changed);
+                fix.cancel();
+            });
         }
     }
 
@@ -84,8 +95,8 @@ final class PhoneReading {
     }
 
     static JSONObject read(Context context, String pairing, String operation, boolean first) throws Exception {
-        long revision = revision(context);
         if (CALENDAR.equals(operation)) {
+            long revision = revision(context);
             JSONObject reading = null;
             if (CallCalendar.enabled(context)) {
                 Instant observed = Instant.now();
@@ -100,12 +111,21 @@ final class PhoneReading {
             return update("calendar", revision, CallCalendar.enabled(context), true, reading);
         }
 
+        boolean requested = LOCATION.equals(operation);
+        Location fix = requested && first && shared(context)
+            && granted(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION) ? locate(context) : null;
+        return snapshot(context, pairing, fix).put("requested", requested);
+    }
+
+    // Give each upload its revision together with the fix it represents. A resume while GPS
+    // is still looking cannot take the newer revision with an older fix.
+    private static synchronized JSONObject snapshot(Context context, String pairing, Location location)
+            throws JSONException {
+        boolean enabled = shared(context);
         boolean refresh = granted(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION);
-        if (LOCATION.equals(operation) && first && shared(context) && refresh) {
-            Location location = locate(context);
-            if (location != null && shared(context) && pairing.equals(SecureCredentialPlugin.pairing(context)))
-                remember(pairing, location);
-        }
+        if (location != null && enabled && pairing.equals(SecureCredentialPlugin.pairing(context)))
+            remember(pairing, location);
+        long revision = revision(context);
         Sample sample = latest;
         JSONObject reading = null;
         if (sample != null && pairing.equals(sample.pairing())) {
@@ -113,7 +133,7 @@ final class PhoneReading {
             reading = coordinates(fix.getTime(), fix.getLatitude(), fix.getLongitude(),
                 fix.hasAccuracy() ? (double) fix.getAccuracy() : null);
         }
-        return update("location", revision, shared(context), refresh, reading);
+        return update("location", revision, enabled, refresh, reading);
     }
 
     static JSONObject coordinates(long at, double latitude, double longitude, Double accuracy) throws JSONException {

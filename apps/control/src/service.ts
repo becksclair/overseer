@@ -123,7 +123,7 @@ import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
 import { bindOtherWorkTools, type OtherWork } from "./other-work.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
-import { phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
+import { phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { AndroidHandoffs, type HandoffPush, type PhoneLineWakePush } from "./android-handoffs.ts";
 import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { PhoneInboxDelivery, type PhoneInboxPush } from "./phone-inbox-delivery.ts";
@@ -8364,6 +8364,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === callCalendarTool.name ||
+          phoneReadNames.has(name) ||
           name === googleDriveReadToolName ||
           name === googleContactsReadToolName ||
           name === skyCuaObserveToolName ||

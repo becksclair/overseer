@@ -80,6 +80,19 @@ public class HandoffDeliveryTest {
         }
     }
 
+    @Test public void permanentRefusalsStopRetriesEvenForWithdrawals() throws Exception {
+        JSONObject withdrawal = PhoneReading.update("location", 7, false, false, null);
+        for (int code : List.of(400, 401, 403, 404, 405, 408, 429, 500)) {
+            OkHttpClient refusing = new OkHttpClient.Builder().addInterceptor(chain ->
+                new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(code).message("Refused").body(ResponseBody.create("", MediaType.get("application/json")))
+                    .build()).build();
+            assertEquals(code == 408 || code == 429 || code >= 500
+                ? HandoffWorker.Result.retry() : HandoffWorker.Result.success(),
+                HandoffWorker.share(refusing, device, withdrawal));
+        }
+    }
+
     @Test public void acknowledgesOnlyAfterPostingTheAuthenticatedWalkingDestination() throws Exception {
         HandoffWorker.deliver(client, device, ID, handoff -> {
             events.add("post " + handoff.action().label() + " " + handoff.action().mapsUri());

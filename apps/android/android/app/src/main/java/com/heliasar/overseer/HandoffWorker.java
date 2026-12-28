@@ -82,6 +82,16 @@ public final class HandoffWorker extends Worker {
         enqueue(context, operation, urgent, SecureCredentialPlugin.pairing(context));
     }
 
+    private static String workName(String pairing, String operation) {
+        return "walking-handoff-" + pairing + "-" + operation;
+    }
+
+    static void cancelLocation(Context context) {
+        String pairing = SecureCredentialPlugin.pairing(context);
+        if (pairing != null)
+            WorkManager.getInstance(context).cancelUniqueWork(workName(pairing, PhoneReading.LOCATION));
+    }
+
     private static void enqueue(Context context, String operation, boolean urgent, String pairing) {
         if (pairing == null) return;
         OneTimeWorkRequest.Builder work = new OneTimeWorkRequest.Builder(HandoffWorker.class)
@@ -92,7 +102,7 @@ public final class HandoffWorker extends Worker {
             work.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST);
         }
         WorkManager.getInstance(context).enqueueUniqueWork(
-            "walking-handoff-" + pairing + "-" + operation, ExistingWorkPolicy.REPLACE, work.build());
+            workName(pairing, operation), ExistingWorkPolicy.REPLACE, work.build());
     }
 
     @Override @NonNull public Result doWork() {
@@ -181,13 +191,14 @@ public final class HandoffWorker extends Worker {
         try {
             request(client, device, DEVICE + "/reading", "PUT", reading);
             return Result.success();
-        } catch (Exception failure) {
+        } catch (IOException | ExecutionException | TimeoutException failure) {
             // WorkManager persists this network-constrained job, with backoff, across process
             // death and reboot. Never exhaust the ordinary handoff attempts on a withdrawal.
             // Each attempt checks the pairing and reads today's sharing choice again.
             if (reading.has("reading") && reading.isNull("reading")) {
-                if (failure instanceof SecureCredentialPlugin.HttpStatusException status && status.code == 401)
-                    return Result.success(); // Revocation already removed both copies.
+                if (failure instanceof SecureCredentialPlugin.HttpStatusException status
+                        && status.code < 500 && status.code != 429 && status.code != 408)
+                    return Result.success(); // Permanent refusal, revoked pairing or older daemon.
                 return Result.retry();
             }
             throw failure;

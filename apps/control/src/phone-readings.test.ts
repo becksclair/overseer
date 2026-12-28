@@ -7,7 +7,7 @@ import { until } from "@overseer/test-support";
 import { task } from "./brain-driver-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { AndroidHandoffs } from "./android-handoffs.ts";
-import { toolService } from "./control-service-fixture.ts";
+import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { PhoneReadings, type PhoneRefresh } from "./phone-readings.ts";
 
@@ -304,3 +304,53 @@ test("an existing enrollment can share after upgrade and the copy survives a res
     db.close();
   }
 });
+
+test("a resume with an old fix cannot answer a pending location request and one caller can leave", async () => {
+  const asked = Promise.withResolvers<void>();
+  let pushes = 0;
+  await using f = fixture(async () => {
+    pushes++;
+    asked.resolve();
+  });
+  await f.put(location);
+  f.clock.now += 120_000;
+  const abort = new AbortController();
+  const first = f.bind().invoke("read_phone_location", {}, { ...call, signal: abort.signal });
+  const second = f.bind().invoke("read_phone_location", {}, call);
+  await asked.promise;
+  abort.abort();
+  expect(await first).toMatchObject({ kind: "denied" });
+  expect(await f.put({ ...location, revision: 2, requested: false })).toBe(204);
+  const fresh = {
+    ...location.reading,
+    observedAt: new Date(f.clock.now).toISOString(),
+    latitude: 15,
+  };
+  expect(await f.put({ ...location, reading: fresh, revision: 3, requested: true })).toBe(204);
+  expect(await second).toMatchObject({ data: { readings: [{ ...fresh, lastKnown: false }] } });
+  await f.put({ ...location, revision: 2, requested: false });
+  expect(await f.bind().invoke("read_phone_location", {}, call)).toMatchObject({
+    data: { readings: [{ ...fresh }] },
+  });
+  expect(pushes).toBe(1);
+});
+
+test.each(["read_phone_calendar", "read_phone_location"])(
+  "a plugin cannot claim %s before the phone shares",
+  async (name) => {
+    const plugin = shadowingPlugin(() => [name]);
+    await using control = toolService(plugin, "Read my plans");
+    await control.connect("private", "android");
+    for (const binding of [
+      control.offered("private"),
+      ownerReads(plugin, control.ledger, {
+        sessionId: "work",
+        signal: new AbortController().signal,
+      }),
+    ]) {
+      expect(binding.tools.map((t) => t.name)).not.toContain(name);
+      expect(await binding.invoke(name, {}, call)).toMatchObject({ kind: "denied" });
+    }
+    expect(plugin.invocations()).toBe(0);
+  },
+);

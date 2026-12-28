@@ -51,8 +51,8 @@ public class MainActivity extends BridgeActivity {
     final PhoneActions phoneActions = new PhoneActions(this);
     private final ActivityResultLauncher<String[]> locationGrant = registerForActivityResult(
         new ActivityResultContracts.RequestMultiplePermissions(), result -> phoneActions.permissionResult());
-    private final ActivityResultLauncher<Intent> locationSettings = registerForActivityResult(
-        new ActivityResultContracts.StartActivityForResult(), result -> phoneActions.permissionResult());
+    private final ActivityResultLauncher<String> backgroundLocationGrant = registerForActivityResult(
+        new ActivityResultContracts.RequestPermission(), result -> phoneActions.permissionResult());
     private final ActivityResultLauncher<String> activityRecognitionGrant = registerForActivityResult(
         new ActivityResultContracts.RequestPermission(), result -> phoneActions.motionPermissionResult());
 
@@ -64,11 +64,10 @@ public class MainActivity extends BridgeActivity {
         CharSequence option = getPackageManager().getBackgroundPermissionOptionLabel();
         new android.app.AlertDialog.Builder(this)
             .setTitle("Location when Overseer is closed")
-            .setMessage("To let your assistant check your location when you ask or a task needs it, choose Permissions → Location → "
+            .setMessage("To let your assistant check your location when you ask or a task needs it, choose "
                 + option + ". Otherwise it can use the last location your phone shared.")
-            .setPositiveButton("Open settings", (dialog, which) -> locationSettings.launch(
-                new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    android.net.Uri.fromParts("package", getPackageName(), null))))
+            .setPositiveButton("Open settings", (dialog, which) ->
+                backgroundLocationGrant.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION))
             .setNegativeButton("No thanks", (dialog, which) -> phoneActions.permissionResult())
             .setOnCancelListener(dialog -> phoneActions.permissionResult())
             .show();

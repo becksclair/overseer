@@ -1,6 +1,7 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
+import { untilAborted } from "./live-context-briefing.ts";
 import { deviceCalendar } from "./device-calendar.ts";
 
 const common = {
@@ -22,7 +23,12 @@ const calendar = z.strictObject({
 // null withdraws access. An absent observation means a failed fix or calendar query.
 export const phoneUpdate = z.discriminatedUnion("kind", [
   z.strictObject({ ...common, kind: z.literal("calendar"), reading: calendar.nullish() }),
-  z.strictObject({ ...common, kind: z.literal("location"), reading: location.nullish() }),
+  z.strictObject({
+    ...common,
+    kind: z.literal("location"),
+    reading: location.nullish(),
+    requested: z.boolean().optional(),
+  }),
 ]);
 type Update = z.infer<typeof phoneUpdate>;
 type Kind = Update["kind"];
@@ -53,6 +59,7 @@ export const phoneTools = {
     "Get the owner's phone location, including observation time and accuracy when known. Use its coordinates as the center for nearby places.",
   ),
 };
+export const phoneReadNames = new Set(Object.values(phoneTools).map((entry) => entry.name));
 const key = (id: string, kind: Kind) => `${kind}:${id}`;
 const recent = (age: number) => age >= 0 && age < 60_000;
 
@@ -67,7 +74,8 @@ export class PhoneReadings {
     private readonly deadline = () => AbortSignal.timeout(5_000),
   ) {}
 
-  accept(id: string, { kind, revision, reading, canRefresh }: Update) {
+  accept(id: string, update: Update) {
+    const { kind, revision, reading, canRefresh } = update;
     // A device moved to the phone line can still withdraw its own old copy.
     if (reading !== null && !this.isOwnerPhone(id)) return false;
     const updated = this.database
@@ -87,7 +95,16 @@ export class PhoneReadings {
         id,
         reading === undefined ? 1 : 0,
       );
-    if (updated.changes) this.#pending.get(key(id, kind))?.resolve();
+    // A resume can upload an old fix while the requested sample is still being taken.
+    if (
+      updated.changes &&
+      (update.kind === "calendar" ||
+        update.requested ||
+        !canRefresh ||
+        reading === null ||
+        (reading && recent(this.now() - Date.parse(reading.observedAt))))
+    )
+      this.#pending.get(key(id, kind))?.resolve();
     return true;
   }
 
@@ -143,7 +160,15 @@ export class PhoneReadings {
         const kind = kinds.find((source) => phoneTools[source].name === name);
         if (!kind || !phoneTools[kind].inputSchema.safeParse(args).success || signal?.aborted)
           return { kind: "denied", reason: "Invalid phone read." };
-        await Promise.all(this.#phones(kind).map((phone) => this.#refresh(kind, phone)));
+        const refresh = Promise.all(this.#phones(kind).map((phone) => this.#refresh(kind, phone)));
+        if (signal) {
+          try {
+            await untilAborted(refresh, signal);
+          } catch (error) {
+            if (!signal.aborted) throw error;
+            return { kind: "denied", reason: "The phone read ended." };
+          }
+        } else await refresh;
         // A revocation or a change of phone-line role during the wait takes effect here too.
         const readings = this.#phones(kind).flatMap(({ reading, displayName }) => {
           if (!reading) return [];

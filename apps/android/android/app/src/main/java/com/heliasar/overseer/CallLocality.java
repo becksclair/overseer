@@ -30,7 +30,7 @@ final class CallLocality {
     }
 
     static void setEnabled(Context context, boolean enabled) {
-        preferences(context).edit().putBoolean("during-calls", enabled).apply();
+        preferences(context).edit().putBoolean("during-calls", enabled).commit();
         notifyChanged();
     }
 
