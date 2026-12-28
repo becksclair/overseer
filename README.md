@@ -494,16 +494,16 @@ The phone that carries the public line stays silent, and so does the watch.
 
 ### Manage reminders
 
-On your own call or in a typed message, on any device, ask for a reminder, such as
-"remind me at six to call the vet". A one-off reminder is saved at once, without a
-card, and you are told what was saved (`save_reminder`). Phone-line calls can't create one.
+Ask for a reminder in chat, on your own call in the app or after you unlock the phone line.
+For example, "remind me at six to call the vet". A one-off reminder is saved at once,
+without a card, and you are told what was saved (`save_reminder`).
 When it is due, [your devices alert you](#get-alerts-on-every-device), whichever one you set it on.
 
-Ask on your own call or in a typed message to move, reword, pause, resume or delete a
-reminder, one-off or repeating. It happens at once, without a card, and you are told what
+In the same places, ask to move, reword, pause, resume or delete a reminder, one-off
+or repeating. It happens at once, without a card, and you are told what
 changed (`change_reminder`, `delete_reminder`). If something is wrong, say so or edit it
 yourself. Only your own request counts, not one in a mail, page or file that is read for
-you. Phone-line calls, public personas and routines can't change reminders, and routines
+you. Other callers, public personas and routines can't change reminders, and routines
 that run an action, including scheduled learning, can't be changed this way.
 
 On desktop or a paired Android phone, open **Paused reminders** to review schedules
@@ -514,16 +514,17 @@ has passed, create a new reminder.
 
 ### Hear when a T3 Code thread is done
 
-Ask in a typed message or on your own call, such as "tell me when the one about the calendar is
-done". Overseer looks for the thread in T3 Code, asks if several fit, and then watches it until its
-next run ends. Say so if you want it to go on after that. You also hear when the thread waits for
-your answer or approval. Overseer only reads there: it never writes to the thread or approves
-anything. If nothing runs in it, you are told so at once.
+Ask in chat, on your own call in the app or after you unlock the phone line. For example,
+"tell me when the one about the calendar is done". Overseer looks for the thread in T3 Code,
+asks if several fit, and then watches it until its next run ends. Say so if you want it to go
+on after that. You also hear when the thread waits for your answer or approval. Overseer
+only reads there. It never writes to the thread or approves anything. If nothing runs in it,
+you are told so at once.
 
 News comes on your call. Without one it goes to the inbox and
 [your devices alert you](#get-alerts-on-every-device). A watch outlives a restart. It ends if the
 thread moves to another machine, is archived or is deleted, and you hear about that too. Ask what is
-watched, or to stop. Phone-line calls, public personas and routines can't start or stop a watch.
+watched, or to stop. Other callers, public personas and routines can't start or stop a watch.
 
 ### Pick reasoning effort for a typed task (opt-in)
 
@@ -1467,9 +1468,10 @@ A plugin that saves a draft and shows it for review, such as WhatsApp or Fastmai
 without a card if you said who gets it and what it says: "Tell Ilse that Tuesday works." Kate then
 says what went to whom. "Tell Ilse Tuesday works and Oskar noon is fine" sends both. You see the exact
 message on a card first if she worded any of it, or if it is unclear who or what you meant. A group, a
-file, a copy, a quoted message or a reaction also shows the card. This works in what you type and on
-your own calls in the app, not on the phone line. If you choose **Ask every time** for the plugin,
-you get a card even for a clear message.
+file, a copy, a quoted message or a reaction also shows the card. Sending without a card works
+in chat and on your own calls in the app. On the unlocked phone line, review the card in your
+app before the message goes out. If you choose **Ask every time** for the plugin, you get a
+card even for a clear message.
 
 Overseer checks the recipient against the plugin's own data. It sends without a card to a phone number
 or email address you gave in full, to a person in your WhatsApp chats whose name you said, and to the
