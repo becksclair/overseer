@@ -46,6 +46,7 @@ import com.google.mlkit.vision.barcode.common.Barcode;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.net.URLEncoder;
@@ -177,6 +178,8 @@ public class SecureCredentialPlugin extends Plugin {
         connectivity = getContext().getSystemService(ConnectivityManager.class);
         defaultNetwork = connectivity.getActiveNetwork();
         connectivity.registerDefaultNetworkCallback(networkChanges);
+        SecureCredentialPlugin previous = current;
+        if (previous != null && previous != this) previous.pairingQueue.detach();
         current = this;
         WearPhoneService.recover(getContext());
     }
@@ -347,10 +350,13 @@ public class SecureCredentialPlugin extends Plugin {
 
     static final class ComputerUnreachable extends IOException {}
 
+    private static OkHttpClient pairingClient(OkHttpClient client) {
+        return client.newBuilder().callTimeout(30, TimeUnit.SECONDS).followRedirects(false).build();
+    }
+
     static void requestRevocation(OkHttpClient client, DeviceConfig device) throws IOException {
         Request request = authenticated(device, "/v1/android/devices/self").delete().build();
-        OkHttpClient direct = client.newBuilder().followRedirects(false).build();
-        try (Response response = direct.newCall(request).execute()) {
+        try (Response response = pairingClient(client).newCall(request).execute()) {
             int status = response.code();
             // A 401 means this phone was already removed elsewhere.
             if (status == 401) return;
@@ -884,19 +890,13 @@ public class SecureCredentialPlugin extends Plugin {
                 body.put("displayName", pending.displayName());
                 body.put("credential", pending.credential());
 
-                Request request = new Request.Builder()
-                    .url(endpoint(pending, "/v1/android/enroll"))
-                    .post(RequestBody.create(body.toString(), Clients.JSON))
-                    .build();
-                try (Response response = Clients.REQUEST.newCall(request).execute()) {
-                    if (!response.isSuccessful()) throw new IOException("HTTP_" + response.code());
-                }
+                requestEnrollment(Clients.REQUEST, pending, body);
                 resolveEnrollment(context, reply, pending);
             } catch (Exception error) {
                 if (pending != null) {
                     try {
-                        if (!pairingInForeground(reply)) throw new IllegalStateException("Open Overseer to confirm pairing");
-                        executeRequest(Clients.REQUEST, pending, "/v1/android/devices/self", "GET", null, null);
+                        // The POST may have succeeded even if its reply never arrived.
+                        confirmEnrollment(Clients.REQUEST, pending);
                         resolveEnrollment(context, reply, pending);
                         return;
                     } catch (Exception ignored) {
@@ -909,9 +909,27 @@ public class SecureCredentialPlugin extends Plugin {
         });
     }
 
+    static void requestEnrollment(OkHttpClient client, DeviceConfig pending, JSONObject body) throws IOException {
+        Request request = new Request.Builder()
+            .url(endpoint(pending, "/v1/android/enroll"))
+            .post(RequestBody.create(body.toString(), Clients.JSON))
+            .build();
+        try (Response response = pairingClient(client).newCall(request).execute()) {
+            if (!response.isSuccessful()) throw new IOException("HTTP_" + response.code());
+        }
+    }
+
+    static void confirmEnrollment(OkHttpClient client, DeviceConfig pending) throws Exception {
+        JSONObject result = executeRequest(pairingClient(client), pending, "/v1/android/devices/self", "GET", null, null);
+        if (!pending.deviceId().equals(result.opt("deviceId")) || !"active".equals(result.opt("status")))
+            throw new IOException("Pairing not confirmed");
+    }
+
     static String pairingError(Exception error, boolean parsed) {
         if (error instanceof EnrollmentPayload.Expired) return "This code has expired. Get a new one.";
         if (!parsed) return "Invalid pairing code. Copy the whole code and try again.";
+        if (error instanceof InterruptedIOException)
+            return "Couldn't confirm the connection. Check the computer, then get a new code in case this one was used.";
         if ("HTTP_400".equals(safeCode(error))) return "This code is no longer valid. Get a new one.";
         return "Couldn’t connect. Check the computer and try again.";
     }
@@ -944,28 +962,38 @@ public class SecureCredentialPlugin extends Plugin {
 
     @PluginMethod
     public void status(PluginCall call) {
+        Context context = getContext().getApplicationContext();
+        pairingQueue.status(call, () -> readStatus(context));
+    }
+
+    private static JSObject readStatus(Context context) {
         JSObject result = new JSObject();
         result.put("appVersion", currentAppVersion());
         try {
-            String pairing = pairing(getContext());
-            DeviceConfig config = config(getContext(), pairing);
+            String pairing = pairing(context);
+            DeviceConfig config = config(context, pairing);
             result.put("enrolled", true);
             result.put("deviceId", config.deviceId());
             result.put("displayName", config.displayName());
             result.put("origin", config.origin());
-            telemetryIo.execute(() -> {
-                try {
-                    JSONObject capabilities = phoneCapabilities(getContext());
-                    if (samePairing(pairing, pairing(getContext())))
-                        execute(config, "/v1/android/devices/self", "PUT", capabilities);
-                } catch (Exception ignored) {
-                    // Older daemons and offline startup still support the existing enrollment.
-                }
-            });
+            SecureCredentialPlugin plugin = current;
+            if (plugin != null) plugin.reportCapabilities(pairing, config);
         } catch (Exception error) {
             result.put("enrolled", false);
         }
-        call.resolve(result);
+        return result;
+    }
+
+    private void reportCapabilities(String pairing, DeviceConfig config) {
+        telemetryIo.execute(() -> {
+            try {
+                JSONObject capabilities = phoneCapabilities(getContext());
+                if (samePairing(pairing, pairing(getContext())))
+                    execute(config, "/v1/android/devices/self", "PUT", capabilities);
+            } catch (Exception ignored) {
+                // Older daemons and offline startup still support the existing enrollment.
+            }
+        });
     }
 
     @PluginMethod public void musicPlaybackAccess(PluginCall call) {

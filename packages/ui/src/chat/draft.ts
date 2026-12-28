@@ -48,10 +48,9 @@ export function createDraft(options: {
   /** What was typed before the app was closed, which can have been sent since. */
   let restored: string | undefined;
 
-  function read(enrolment: string): Kept | undefined {
+  function read(): Kept | null | undefined {
     try {
-      const kept = JSON.parse(options.storage.getItem(options.key) ?? "null") as Kept | null;
-      return kept?.owner === enrolment ? kept : undefined;
+      return JSON.parse(options.storage.getItem(options.key) ?? "null") as Kept | null;
     } catch {
       return undefined;
     }
@@ -63,12 +62,22 @@ export function createDraft(options: {
     ids = newMessageIds();
   }
   return {
+    /** Warn before forgetting a draft without showing another computer its contents. */
+    hasUnsentForAnotherOwner(enrolment: string | undefined): boolean {
+      const kept = read();
+      return (
+        !!kept &&
+        kept.owner !== enrolment &&
+        !!(kept.text || kept.files?.length || kept.messages?.length)
+      );
+    },
     /**
      * Returns what this enrolment left, with the names of the files that were with the text. What
      * another one left never shows.
      */
     open(enrolment: string): Unstored & { text: string; lostFiles: string[] } {
-      const kept = read(enrolment);
+      const saved = read();
+      const kept = saved?.owner === enrolment ? saved : undefined;
       owner = enrolment;
       ids = kept?.text ? { taskId: kept.taskId, commandId: kept.commandId } : newMessageIds();
       restored = kept?.text || undefined;

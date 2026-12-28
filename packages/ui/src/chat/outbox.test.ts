@@ -670,6 +670,9 @@ test("the names of files that were with a text are known after a restart", async
   before.phone.files = ["map.txt", "map.txt"];
   before.type("Is this the pier?");
   const draft = createDraft({ storage: texts, key: "draft", text: () => "", files: () => [] });
+  expect(draft.hasUnsentForAnotherOwner(OWNER)).toBe(false);
+  expect(draft.hasUnsentForAnotherOwner(undefined)).toBe(true);
+  expect(draft.hasUnsentForAnotherOwner("enrolment-2")).toBe(true);
   expect(draft.open(OWNER)).toMatchObject({
     text: "Is this the pier?",
     lostFiles: ["map.txt", "map.txt"],
