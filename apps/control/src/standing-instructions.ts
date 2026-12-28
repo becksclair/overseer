@@ -233,13 +233,13 @@ export class StandingInstructionStore {
     -- Where the owner said what was refused as a change of a rule, for as long as the rule stays as
     -- it is. Like above, never what they said, and the parts of one request go together.
     CREATE TABLE IF NOT EXISTS standing_instruction_refusals (
-      rule_id TEXT NOT NULL, at TEXT NOT NULL,
+      rule_id TEXT NOT NULL, request_id TEXT NOT NULL, at TEXT NOT NULL,
       session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
       event_id TEXT NOT NULL, PRIMARY KEY (rule_id, session_id, event_id)
     ) STRICT;
     CREATE TRIGGER IF NOT EXISTS standing_instruction_refusals_deleted
       AFTER DELETE ON standing_instruction_refusals
-      BEGIN DELETE FROM standing_instruction_refusals WHERE rule_id = OLD.rule_id AND at = OLD.at; END`);
+      BEGIN DELETE FROM standing_instruction_refusals WHERE request_id = OLD.request_id; END`);
   }
 
   get byHand(): ChangeByHand[] {
@@ -345,11 +345,12 @@ export class StandingInstructionStore {
         "DELETE FROM standing_instruction_refusals WHERE rule_id = ? AND session_id = ? AND event_id = ?",
       );
       for (const { sessionId, eventId } of words) again.run(ruleId, sessionId, eventId);
-      const now = new Date().toISOString();
+      const [request, now] = [crypto.randomUUID(), new Date().toISOString()];
+      // A request can name a turn twice, such as when two parts of it have no record.
       const add = this.db.query(
-        "INSERT INTO standing_instruction_refusals (rule_id, at, session_id, event_id) VALUES (?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO standing_instruction_refusals (rule_id, request_id, at, session_id, event_id) VALUES (?, ?, ?, ?, ?)",
       );
-      for (const { sessionId, eventId } of words) add.run(ruleId, now, sessionId, eventId);
+      for (const { sessionId, eventId } of words) add.run(ruleId, request, now, sessionId, eventId);
     });
   }
 
@@ -361,8 +362,8 @@ export class StandingInstructionStore {
           'sessionId', refusal.session_id, 'sequence', event.sequence)) AS words
         FROM standing_instruction_refusals refusal
         LEFT JOIN session_events event USING (session_id, event_id)
-        GROUP BY refusal.rule_id, refusal.at HAVING count(event.sequence) = count(*)
-        ORDER BY refusal.at
+        GROUP BY refusal.request_id HAVING count(event.sequence) = count(*)
+        ORDER BY refusal.at, min(refusal.rowid)
       `)
       .all()
       .map(({ ruleId, words }) => ({ ruleId, words: JSON.parse(words) as Word[] }));

@@ -3,7 +3,7 @@
  * runtime, ledger and threads with a scripted model. Whether the words take the rule back is for the
  * model to judge, so here they are only given, whatever they say.
  */
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -220,6 +220,39 @@ test("without all of their parts there are none of them", async () => {
   rules().refuse(target().id, words);
   expect(rules().refused).toEqual([]);
   expect(wordsIn(await next())).toEqual([]);
+});
+
+test("a request that names a turn twice has it once, and is not taken for complete without a record", async () => {
+  const { mac, wants, next, rules, target } = await start();
+  await mac.say("refused", DROP, [], wants());
+  const word = { sessionId: "mac", eventId: "accepted:refused" };
+  rules().refuse(target().id, [word, word]);
+  expect(wordsIn(await next())).toEqual([DROP]);
+  const unrecorded = { sessionId: "mac", eventId: "" };
+  rules().refuse(target().id, [word, unrecorded, unrecorded]);
+  expect(rules().refused).toEqual([]);
+  expect(wordsIn(await next())).toEqual([]);
+});
+
+test("two requests refused at the same moment stay two, also once the words of one are deleted", async () => {
+  setSystemTime(new Date());
+  try {
+    const work = await start();
+    const { mac, phone, wants, next, ledger } = work;
+    await mac.say("first", DROP, [], wants());
+    await phone.say("second", "No grind on the phone either.", [], wants());
+    expect(
+      ledger.database.query("SELECT DISTINCT at FROM standing_instruction_refusals").all(),
+    ).toHaveLength(1);
+    expect(wordsIn(await next())).toEqual([DROP, "No grind on the phone either."]);
+    await deleteHistory(work, { sessionId: "mac", socket: mac.socket });
+    expect(
+      ledger.database.query("SELECT event_id FROM standing_instruction_refusals").all(),
+    ).toEqual([{ event_id: "accepted:second" }]);
+    expect(wordsIn(await next())).toEqual(["No grind on the phone either."]);
+  } finally {
+    setSystemTime();
+  }
 });
 
 test("what they said on a call is there in its parts, and goes with a Reset too", async () => {
