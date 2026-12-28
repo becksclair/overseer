@@ -19,6 +19,7 @@ import {
   type ObjectiveEvery,
   type ObjectiveInterval,
   type ObjectiveGrant,
+  type Sources,
   type ObjectiveMerge,
   type PurchaseTerms,
   type ObjectiveOrigin,
@@ -232,6 +233,13 @@ export class ObjectiveStore {
   constructor(database: Database, { now = () => new Date() }: { now?: () => Date } = {}) {
     this.#database = database;
     this.#now = now;
+    database.exec(`CREATE TABLE IF NOT EXISTS objective_receipts (
+      objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      receipt_id TEXT NOT NULL, evidence_id TEXT NOT NULL, pending INTEGER NOT NULL DEFAULT 1,
+      chat_id TEXT, message_id TEXT,
+      PRIMARY KEY (objective_id, receipt_id)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS pending_objective_receipts ON objective_receipts(objective_id) WHERE pending=1`);
     this.grants = new ObjectiveGrants(database, this, () => now().getTime());
     this.purchases = new ObjectivePurchases(database, this, () => now().getTime());
   }
@@ -265,6 +273,75 @@ export class ObjectiveStore {
       `)
       .all(isOpen === undefined ? null : Number(isOpen))
       .map(({ body }) => objectiveSchema.parse(JSON.parse(body)));
+  }
+
+  /** The receipt, its evidence and the wake commit together. Even a stopped call can have booked. */
+  recordReceipt(
+    id: string,
+    receipt: {
+      receiptId: string;
+      text: string;
+      sources?: Sources;
+      at?: string;
+      reply?: { chatId: string; messageId: string };
+    },
+  ): boolean {
+    return inOneTransaction(this.#database, () => {
+      const current = this.readable(id);
+      if (!current) return false;
+      const now = this.#now().toISOString();
+      const { receiptId, text, sources = [{ kind: "outside" }], at, reply } = receipt;
+      const fact = newEvidence(
+        { text, sources: areNamed(sources) ? [...sources] : sources, ...(at && { at }) },
+        stamper(DAEMON, now),
+      );
+      const saved = this.#database
+        .query(
+          "INSERT OR IGNORE INTO objective_receipts(objective_id,receipt_id,evidence_id,chat_id,message_id) VALUES(?,?,?,?,?)",
+        )
+        .run(id, receiptId, fact.id, reply?.chatId ?? null, reply?.messageId ?? null);
+      if (!saved.changes) return false;
+      const changed: Objective = {
+        ...current,
+        evidence: [...current.evidence, fact],
+        updatedAt: now,
+        updatedBy: "overseer",
+      };
+      this.#save(this.#wakeForReceipt(changed, now));
+      return true;
+    });
+  }
+
+  #wakeForReceipt(current: Objective, now: string) {
+    if (
+      !isObjectiveOpen(current) ||
+      isHeld(current) ||
+      (current.nextWakeAt && current.nextWakeAt <= now)
+    )
+      return current;
+    return this.#wakes({ ...current, nextWakeAt: now }, now);
+  }
+
+  pendingReceipts() {
+    return this.#database
+      .query<{ id: string }, []>(
+        "SELECT DISTINCT objective_id AS id FROM objective_receipts WHERE pending=1",
+      )
+      .all();
+  }
+
+  nextReceipt(id: string) {
+    return this.#database
+      .query<{ evidenceId: string; chatId: string | null; messageId: string | null }, [string]>(
+        "SELECT evidence_id AS evidenceId,chat_id AS chatId,message_id AS messageId FROM objective_receipts WHERE objective_id=? AND pending=1 ORDER BY rowid LIMIT 1",
+      )
+      .get(id);
+  }
+
+  received(id: string, evidenceId: string) {
+    this.#database
+      .query("UPDATE objective_receipts SET pending=0 WHERE objective_id=? AND evidence_id=?")
+      .run(id, evidenceId);
   }
 
   /** The words that started it, as the conversation still has them. */
@@ -620,6 +697,17 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: "overseer",
       };
+      if (
+        check.receipt &&
+        outcome === "completed" &&
+        !check.unfinished &&
+        !isRemoved &&
+        !isDiscarded
+      ) {
+        this.received(id, check.receipt);
+        if (this.nextReceipt(id) && isObjectiveOpen(checked) && !isHeld(checked))
+          return this.#save(this.#wakes({ ...checked, nextWakeAt: now }, now));
+      }
       if (check.unfinished && outcome === "completed" && isDue(checked, check.dueAt)) {
         // This is still the same look, even on the end date. Preserve any question and cadence.
         const nextWakeAt = new Date(
@@ -838,6 +926,7 @@ const DAEMON: ObjectiveAuthor = { by: "overseer" };
 
 /** What a run hands back, in the words of whoever made it. */
 export type CheckRecord = {
+  receipt?: string;
   runId: string;
   /** The wake that it was for. */
   dueAt: string;

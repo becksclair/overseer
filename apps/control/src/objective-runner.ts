@@ -219,7 +219,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
     const purchase = options.purchases?.attempt(objective.id)?.state;
     const shopping = !!purchase || objective.limits.some((limit) => limit.purchase);
     const finish = shopping ? purchaseFinish : finishSchema;
-    const before = !shopping && pages.get(objective.id);
+    const before = !shopping && !run.receipt && pages.get(objective.id);
     pages.delete(objective.id);
     let candidate: Page | undefined;
     let freshPage: unknown;
@@ -497,6 +497,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
         lookupsLeft: CALLS - calls,
         origin,
         lastReply: run.lastReply,
+        receipt: run.receipt,
         freshPage,
         purchase,
         orderOnly: run.orderOnly,

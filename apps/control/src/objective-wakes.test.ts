@@ -2059,3 +2059,61 @@ test("a promised look after a decline survives an earlier interval with no new q
   }
   expect(w.errors).toEqual([]);
 });
+
+describe("receipts from an errand", () => {
+  const waiting = {
+    kind: "waiting" as const,
+    for: "person" as const,
+    text: "Waiting for the restaurant",
+  };
+  test("two receipts, in order, even after a restart, one check per delivery", async () => {
+    const w = world();
+    const id = await w.create({ next: waiting });
+    const first = { receiptId: "phone-one", text: "The bistro is full." };
+    expect(w.store.recordReceipt(id, first)).toBe(true);
+    expect(w.store.recordReceipt(id, first)).toBe(false);
+    expect(
+      w.store.recordReceipt(id, { receiptId: "phone-two", text: "A table just opened." }),
+    ).toBe(true);
+    await w.restart(2);
+    expect(w.runs).toHaveLength(1);
+    expect(w.runs[0]?.receipt?.evidenceId).toBe(w.read(id).evidence[0]?.id);
+    const finish = (run: Run) =>
+      run.finish({
+        ...saw("Heard"),
+        decision: { revision: run.objective.revision, progress: { next: waiting } },
+      });
+    await finish(w.runs[0]!);
+    await w.at(3);
+    expect(w.runs).toHaveLength(2);
+    expect(w.runs[1]?.receipt?.evidenceId).toBe(w.read(id).evidence[1]?.id);
+    await finish(w.runs[1]!);
+    await w.restart(4);
+    expect(w.store.recordReceipt(id, first)).toBe(false);
+    expect(w.runs).toHaveLength(2);
+    expect(w.errors).toEqual([]);
+  });
+
+  test("a late booking reaches the owner once without restarting a paused goal", async () => {
+    const messages: string[] = [];
+    const w = world({
+      deliver:
+        ({ message }) =>
+        () =>
+          void messages.push(message!),
+    });
+    const id = await w.create({ next: waiting });
+    w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+    const receipt = {
+      receiptId: "late",
+      text: "Lime House confirmed your table for two at 20:00.",
+    };
+    w.store.recordReceipt(id, receipt);
+    await settle();
+    await w.restart(1);
+    expect(w.read(id).evidence.at(-1)?.text).toBe(receipt.text);
+    expect(messages).toEqual([receipt.text]);
+    expect(w.runs).toHaveLength(0);
+    expect(w.errors).toEqual([]);
+  });
+});

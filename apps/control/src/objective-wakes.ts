@@ -53,6 +53,7 @@ type Bound<K extends "update" | "correct" | "end"> = (
 
 /** Everything that a run needs, up to the point where a model starts to think. */
 export type PreparedObjectiveRun = {
+  receipt?: NonNullable<ReturnType<ObjectiveStore["nextReceipt"]>>;
   /** Check only the outcome of an earlier click. Even a closed goal can owe the owner a receipt. */
   orderOnly?: boolean;
   runId: string;
@@ -243,6 +244,7 @@ export class ObjectiveWakes {
       changed: (id, isForgotten) => this.#attempt(() => this.#changed(id, isForgotten)),
     });
     for (const { id } of this.#store.list({ isOpen: true })) this.#behind.add(id);
+    for (const { id } of this.#store.pendingReceipts()) this.#behind.add(id);
     for (const { id } of this.#store.purchases.followUps()) this.#behind.add(id);
     this.catchUp();
   }
@@ -257,6 +259,7 @@ export class ObjectiveWakes {
       this.#attempt(() => {
         const objective = this.#store.readable(id);
         if (objective) {
+          this.#reportLateReceipts(id);
           this.#saveOrderReport(objective)?.();
           this.#settleQuestion(id);
           const current = this.#store.readable(id);
@@ -303,6 +306,12 @@ export class ObjectiveWakes {
       }
     }
     this.#onArmed();
+    try {
+      this.#reportLateReceipts(id);
+    } catch (error) {
+      this.#behind.add(id);
+      throw error;
+    }
   }
 
   /** Nothing that a run had read of this objective may come back through what it still writes. */
@@ -409,6 +418,45 @@ export class ObjectiveWakes {
     // The record decides on a new time, which is followed.
     this.#recordInterruption(id, { runId, dueAt, claimedAt }, "This check did not take place");
     return true;
+  }
+
+  /** A late receipt is news for the owner. It never gives a stopped errand another turn. */
+  #reportLateReceipts(id: string) {
+    const { deliver } = this.#runner;
+    if (!deliver || !this.#store.nextReceipt(id)) return;
+    const current = this.#store.readable(id);
+    if (!current || (isObjectiveOpen(current) && !isHeld(current))) return;
+    const publish = this.#database
+      .transaction(() => {
+        const saves: Array<() => void> = [];
+        for (let receipt; (receipt = this.#store.nextReceipt(id));) {
+          const { evidenceId, chatId } = receipt;
+          this.#store.received(id, evidenceId);
+          const fact = current.evidence.find((item) => item.id === evidenceId);
+          if (chatId || !fact || current.isUnconfirmed) continue;
+          const { text, at, sources } = fact;
+          const runId = `receipt-${evidenceId}`;
+          saves.push(
+            deliver({
+              objective: current,
+              check: {
+                runId,
+                at,
+                claimedAt: at,
+                dueAt: at,
+                text,
+                outcome: "completed",
+                author: { by: "overseer", sources },
+              },
+              message: text,
+              eventId: `own-post:objective:${id}:${runId}`,
+            }),
+          );
+        }
+        return saves;
+      })
+      .immediate();
+    for (const notify of publish) notify();
   }
 
   /** A cut-off run, a paused owner or a lost stream can leave no assistant message. A receipt
@@ -597,7 +645,9 @@ export class ObjectiveWakes {
 
     const run: OpenRun = { claim, abort: new AbortController(), seen: [objective], chosen: [] };
     this.#open.set(id, run);
+    const receipt = !order.only && this.#store.nextReceipt(id);
     const recordOf = (result: ObjectiveRunResult): CheckRecord => ({
+      ...(receipt && { receipt: receipt.evidenceId }),
       runId,
       dueAt,
       claimedAt,
@@ -614,6 +664,7 @@ export class ObjectiveWakes {
     try {
       const prepared = this.#prepare(run, objective, dueAt);
       if (order.only) prepared.orderOnly = true;
+      if (receipt) prepared.receipt = receipt;
       prepared.postPurchase = (proposal) => {
         const { decision } = proposal;
         const latest = this.#store.readable(id);
