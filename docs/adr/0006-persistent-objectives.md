@@ -120,6 +120,10 @@ An objective grants nothing by itself. While it works alone, Kate can read what 
 
 This keeps the rule in ADR 0004 for external effects without a conclusive receipt.
 
+**Booking by phone.** A call needs the goal’s call grant. Only a transaction with booking authority can reserve a table or appointment. Kate selects a contact or chooses a venue within an agreed role. The daemon binds the exact number and records the attempt before dialing. The caller judges the offer against the owner’s terms. The host checks the live grant and the amounts. A charge or guarantee also consumes a matching permission to buy. A venue cannot grant permission.
+
+The phone scheduler still handles opening hours, unanswered calls and callbacks. Withdrawal stops queued work and ends the matching call. The outcome goes to the goal as evidence, including agreements reached before a stop. A call interrupted before its outcome was recorded leaves a possible booking. Kate can ask about its status without authority to make another one on that call. Only evidence of no booking permits a retry.
+
 **Browser setup on Linux.** The service needs `browse` and its runtime on its path. If its home differs from the desktop user's, set `OVERSEER_BROWSE_HOME` to that user's home for the Browse child process. Set `OVERSEER_BROWSE_ID` to the personal browser's pairing ID. With exactly one pairing the ID can be omitted. Keep that browser running and signed in to the shops, with delivery and payment saved there. The service never chooses a different connected browser when that one is unavailable.
 
 An unattended run can read pages in its own tabs. With permission it can prepare an order in a checkout tab kept across checks. Kate recognizes which control commits the order and reports its contents, just as for a purchase card. The next page read includes changes to the goal, limits or notes. If anything changes again before the paying click, Kate gets the new version and judges the offer again. The host checks the version and those terms in the same transaction that records the attempt before sending that click. A restart cannot turn an unresolved attempt into a fresh permission.

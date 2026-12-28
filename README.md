@@ -1160,6 +1160,10 @@ be free of symlinks. Desktop imports allow 64 commands per package and a total o
 import is running before removing an empty `~/.overseer/plugins/.overseer-desktop-import`
 directory with `rmdir`.
 
+### Book by phone for a goal
+
+Once you agree that Kate can call and book for a goal, she can settle a table or appointment within those terms. If you leave the choice to her, she finds the venue and uses its number. A different time can work if it still fits. A deposit or card guarantee also needs permission to buy. If a call cuts out, she checks what the venue recorded before trying again. Stopping her ends further calls. A reservation already made can still stand.
+
 ### Use business notes and Now.md for phone errands only
 
 Set `OVERSEER_PHONE_ERRAND_VAULT_ROOT` to the absolute vault root in the

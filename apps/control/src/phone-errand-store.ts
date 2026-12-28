@@ -1,3 +1,4 @@
+import { isGoalCall } from "./phone-errand-goal.ts";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
@@ -1741,6 +1742,7 @@ export class PhoneErrandStore {
 
   /** An interrupted errand has no wrap-up to tell the owner how it ended. */
   #reportInterrupted(errand: PhoneErrandRecord, key: string, interrupted: "call" | "dial"): void {
+    if (isGoalCall(errand.errandId)) return;
     const itemId = `inbox_${randomUUID()}`;
     this.upsertInboxItem({
       itemId,

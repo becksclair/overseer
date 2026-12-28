@@ -1,5 +1,7 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { BOOKING_RESULT, type ObjectiveBookings } from "./objective-bookings.ts";
+import { GOAL_CALL } from "./phone-errand-goal.ts";
+import type { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import type { Browse } from "./objective-browse.ts";
 import { objectiveBrowser, OBJECTIVE_BROWSER_TOOLS } from "./objective-browser.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
@@ -49,6 +51,7 @@ const reserved = new Set<string>([
   ...PUBLIC_WEB_TOOL_NAMES,
   ...OBJECTIVE_BROWSER_TOOLS,
   BOOKING_RESULT,
+  GOAL_CALL,
   "find_nearby_place",
   "open_evidence",
   "open_kept_out",
@@ -63,6 +66,7 @@ export function objectiveLookups(options: {
   browse?: Browse | undefined;
   purchases?: ObjectivePurchases | undefined;
   bookings?: ObjectiveBookings;
+  phone?: () => OutboundErrandOrchestrator | undefined;
   reads?: (id: string, signal: AbortSignal) => OperatorToolBinding;
 }) {
   return (
@@ -88,6 +92,8 @@ export function objectiveLookups(options: {
       });
     if ("limits" in objective && options.bookings) {
       offers.push(options.bookings.offer(objective));
+      const call = options.phone?.()?.goalOffer(objective, signal);
+      if (call) offers.push(call);
     }
     if ("limits" in objective && options.browse && options.purchases)
       offers.push(

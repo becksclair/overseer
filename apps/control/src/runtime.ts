@@ -414,6 +414,7 @@ import { MessageWakes } from "./message-wakes.ts";
 import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { ObjectiveBookings } from "./objective-bookings.ts";
+import { GoalCalls } from "./phone-errand-goal.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
 import { saveJobItem } from "./job-items.ts";
 import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
@@ -6961,6 +6962,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         purchases,
         offers: objectiveLookups({
           bookings,
+          phone: () => outboundErrands,
           ...options.objectiveBrain,
           purchases,
           reads: (sessionId, signal) => ownerReads(options, ledger, { sessionId, signal }),
@@ -12530,6 +12532,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   outboundErrands =
     options.outboundErrands ??
     new OutboundErrandOrchestrator({
+      goalCalls: new GoalCalls(bookings, ledger.phoneErrands),
+      ownerSession,
+      stopGoalCall(sessionId) {
+        const creation = creatingOpenAiCalls.get(sessionId);
+        if (creation) {
+          creation.ended = true;
+          creation.abort.abort();
+        }
+        const connection = openAiConnections.get(sessionId);
+        if (connection) closeOpenAiConnection(sessionId, connection, false);
+      },
       sessionPlans: sharedSessionPlans,
       judgeCallback: options.judgeCallback,
       judgeErrand: options.judgeErrand,
