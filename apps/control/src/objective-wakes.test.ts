@@ -2121,38 +2121,43 @@ describe("receipts from an errand", () => {
     expect(w.errors).toEqual([]);
   });
 
-  test("a reply used to end the goal never also reaches the ordinary inbox", async () => {
-    const passed: string[] = [];
-    const delivered: string[] = [];
-    const w = world({
-      passReply: (_, receipt) => void passed.push(receipt.receiptId),
-      deliver:
-        ({ message }) =>
-        () => {
-          if (message) delivered.push(message);
+  test.each(["before", "during"])(
+    "a reply from %s the final check never also reaches the ordinary inbox",
+    async (when) => {
+      const passed: string[] = [];
+      const delivered: string[] = [];
+      const w = world({
+        passReply: (_, receipt) => void passed.push(receipt.receiptId),
+        deliver:
+          ({ message }) =>
+          () => {
+            if (message) delivered.push(message);
+          },
+      });
+      const id = await w.create(when === "before" ? { next: waiting } : {});
+      w.store.recordReceipt(id, {
+        receiptId: "table",
+        text: "Table confirmed",
+        reply: { chatId: "lime", messageId: "yes" },
+      });
+      if (when === "before") await w.restart(2);
+      const run = w.runs[0]!;
+      const goal = when === "before" ? run.objective : run.newFacts!(run.objective.revision)!;
+      expect(goal.evidence.at(-1)?.text).toBe("Table confirmed");
+      await run.finish({
+        ...saw("Booked"),
+        decision: {
+          revision: goal.revision,
+          end: { state: "done", result: { text: "Booked" } },
+          message: "Booked",
         },
-    });
-    const id = await w.create({ next: waiting });
-    w.store.recordReceipt(id, {
-      receiptId: "table",
-      text: "Table confirmed",
-      reply: { chatId: "lime", messageId: "yes" },
-    });
-    await w.restart(2);
-    const run = w.runs[0]!;
-    await run.finish({
-      ...saw("Booked"),
-      decision: {
-        revision: run.objective.revision,
-        end: { state: "done", result: { text: "Booked" } },
-        message: "Booked",
-      },
-    });
-    await w.restart(3);
-    expect(delivered).toEqual(["Booked"]);
-    expect(passed).toEqual([]);
-    expect(w.store.nextReceipt(id)).toBeNull();
-  });
+      });
+      await w.restart(3);
+      expect(delivered).toEqual(["Booked"]);
+      expect(passed).toEqual([]);
+      expect(w.store.nextReceipt(id)).toBeNull();
+    },
+  );
 
   test("an unrelated reply returns to ordinary handling exactly once across restart", async () => {
     const passed: string[] = [];

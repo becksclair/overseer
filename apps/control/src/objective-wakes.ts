@@ -690,7 +690,11 @@ export class ObjectiveWakes {
     this.#open.set(id, run);
     const receipt = !order.only && this.#store.nextReceipt(id);
     const recordOf = (result: ObjectiveRunResult): CheckRecord => ({
-      ...(receipt && { receipt: receipt.evidenceId }),
+      receipt: receipt
+        ? receipt.evidenceId
+        : !order.only && result.decision?.end
+          ? this.#store.nextReceipt(id)?.evidenceId
+          : undefined,
       runId,
       dueAt,
       claimedAt,

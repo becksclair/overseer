@@ -16215,6 +16215,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             calls.length ? whatsappSends : undefined,
           );
     if (closing || signal.aborted || !current() || !whatsappAvailable()) return;
+    if (data.chat_kind === "direct" && typeof data.chat_id === "string")
+      objectiveMessages?.activity(data.chat_id);
     const pending = unseenWhatsApp(ledger, updates);
     if (!pending.length) return;
     const plans = await Promise.all(

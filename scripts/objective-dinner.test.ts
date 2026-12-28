@@ -1,4 +1,6 @@
-import { expect, test, afterEach } from "bun:test";
+import { ObjectiveWakes } from "../apps/control/src/objective-wakes.ts";
+import { currentOwner } from "../apps/control/src/routine-transcripts.ts";
+import { expect, test, afterEach, setSystemTime } from "bun:test";
 import {
   createT3OperatorRuntime,
   FakeOperator,
@@ -849,7 +851,7 @@ test("shared chats progress independently, with failed routing returned to the i
     await tools.invoke("objective_chat", target, { toolCallId: "lookup" });
     await tools.invoke(
       "objective_message",
-      { ...target, text: "Are you open?" },
+      { ...target, text: goal.id === w.id ? "Are you open?" : "When do you open?" },
       { toolCallId: "send" },
     );
   }
@@ -871,7 +873,7 @@ test("shared chats progress independently, with failed routing returned to the i
     (e) => errors.push(e),
   );
   expect(seen).toContain("Open on Friday.");
-  expect(seen).not.toContain("Second");
+  expect(seen.filter((text) => text !== "Open on Friday.")).toEqual(["First"]);
   blocked.resolve();
   await drain;
   expect(w.ordinary).toEqual(["First", "Second"]);
@@ -1068,4 +1070,158 @@ test("a send_failed event reaches the goal once and frees its payment, while a g
   } finally {
     await runtime.close();
   }
+});
+
+test.each(["pause", "end", "expire"])(
+  "after %s a readable but unresolved send waits for chat activity",
+  async (state) => {
+    const start = Date.parse("2030-01-01T10:00:00Z");
+    setSystemTime(start);
+    try {
+      const w = await ready({
+        fault: "no_answer",
+        grant: { ...dinnerGrant, expires: new Date(start + 60000).toISOString() },
+      });
+      const chat = w.open();
+      await chat("ana");
+      await chat("ana", "Friday?");
+      const { database, objectives } = w.ledger;
+      if (state === "pause") expect(w.pause().ok).toBeTrue();
+      if (state === "end")
+        expect(
+          objectives.end(
+            w.id,
+            { expectedRevision: w.current().revision, state: "done", result: { text: "Finished" } },
+            { by: "user" },
+          ).ok,
+        ).toBeTrue();
+      const runner = brainObjectiveRunner({
+        ...noModel,
+        messages: w.messages,
+        offers: () => [],
+        deliver: () => () => {},
+        rules: () => undefined,
+      });
+      let done: Promise<void> | void;
+      const wakes = new ObjectiveWakes(
+        database,
+        objectives,
+        { ...runner, routeReplies: (...args) => (done = runner.routeReplies!(...args)) },
+        { owner: currentOwner(), onArmed: () => {} },
+      );
+      const tick = async (minute: number) => {
+        setSystemTime(start + minute * 60000);
+        wakes.catchUp();
+        await done;
+      };
+      const before = w.reads();
+      w.plugin.reach(false);
+      await tick(1);
+      expect(w.plugin.refused()).toBeGreaterThan(0);
+      w.plugin.reach(true);
+      for (let minute = 2; minute <= 180; minute++) await tick(minute);
+      expect(w.reads() - before).toBe(1);
+      expect(w.messages.pending(w.id)).toBeTruthy();
+      expect(w.current().evidence).toHaveLength(1);
+      w.messages.activity("casper");
+      await tick(181);
+      expect(w.reads() - before).toBe(1);
+      w.add("ana", "Friday?", "connector");
+      w.messages.activity("ana");
+      await tick(182);
+      expect(w.reads() - before).toBe(2);
+      expect(w.messages.pending(w.id)).toBeNull();
+      wakes.stop();
+    } finally {
+      setSystemTime();
+    }
+  },
+);
+
+const oneDinner = {
+  what: "Dinner",
+  quantity: 1,
+  maxTotal: 60,
+  currency: "EUR",
+  sellers: ["Lime House"],
+  expires: "2099-01-01T00:00:00.000Z",
+};
+test.each(["quantity", "not_run"])("the same draft can be corrected after %s", async (reason) => {
+  const w = await ready({ purchase: oneDinner, ...(reason === "not_run" && { fault: "not_run" }) });
+  const chat = w.open();
+  await chat("lime", undefined, 1);
+  const send = (quantity: number) =>
+    chat("lime", "I'll take the dinner.", 1, {
+      shop: "Lime House",
+      items: [{ name: "Dinner", quantity }],
+      currency: "EUR",
+      total: 40,
+    });
+  if (reason === "quantity") {
+    for (let i = 0; i < 4; i++)
+      expect(await send(2)).toMatchObject({
+        kind: "denied",
+        reason: expect.stringContaining("quantity"),
+      });
+  } else {
+    expect(await send(1)).toMatchObject({ data: { state: "failed" } });
+    w.plugin.restore();
+  }
+  expect(w.ledger.objectives.purchases.pending(w.id)).toEqual([]);
+  expect(w.plugin.drafts().every((d) => d.status === "changes_requested")).toBeTrue();
+  expect(await send(1)).toMatchObject({ data: { state: "sent" } });
+  expect(w.lines).toHaveLength(1);
+  expect(w.ledger.objectives.purchases.pending(w.id)).toHaveLength(1);
+});
+
+test("a purchase by message uses its own separately agreed budget", async () => {
+  const w = await ready({
+    grant: { ...dinnerGrant, contacts: [...dinnerGrant.contacts, { role: "florist" }] },
+  });
+  const terms = { ...oneDinner, what: "Flowers", sellers: ["Lime House"], maxTotal: 200 };
+  const turn = {
+    sessionId: "owner",
+    id: exchange(w.ledger, "owner", "Order the flowers too, up to €200.", "Understood."),
+  };
+  expect(
+    w.ledger.objectives.allowPurchase(
+      w.id,
+      { terms, expectedRevision: w.current().revision },
+      { by: "kate", turn, sources: [] },
+    ).ok,
+  ).toBeTrue();
+  const goal = w.current();
+  const tools = chooseObjectiveTools([w.messages.offer(goal)], goal);
+  const target = { contact: 2, chatId: "lime" };
+  await tools.invoke("objective_chat", target, { toolCallId: "lookup" });
+  const price = { currency: "EUR", total: 180 };
+  const order = { ...price, shop: "Lime House", items: [{ name: "Flowers", quantity: 1 }] };
+  expect(
+    await tools.invoke(
+      "objective_message",
+      { ...target, text: "Send the flowers for €180 please.", booking: order, price },
+      { toolCallId: "order" },
+    ),
+  ).toMatchObject({ data: { state: "sent" } });
+  expect(w.ledger.objectives.purchases.pending(w.id)).toMatchObject([{ total: 180 }]);
+});
+
+test("another goal can take the lead during draft review", async () => {
+  const w = await ready({
+    beforeSend: () => {
+      w.ledger.objectives.recordReceipt(w.id, {
+        receiptId: "late",
+        text: "Friday works",
+        reply: { chatId: "ana", messageId: "late" },
+        lead: "other",
+      });
+    },
+  });
+  const chat = w.open();
+  await chat("ana");
+  expect(await chat("ana", "Friday?")).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("other goal"),
+  });
+  expect(w.lines).toHaveLength(0);
 });

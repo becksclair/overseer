@@ -76,7 +76,7 @@ export async function allowPurchase(
   };
   const unavailable = {
     kind: "denied",
-    reason: `The confirmation service could not check this request. Retry ${request.action} yourself. Do not ask the owner to confirm again.`,
+    reason: `The confirmation service could not check this request. Retry ${request.action} yourself. If it stays unavailable, tell the owner the check failed and nothing was authorized. Do not ask the owner to confirm again.`,
   };
   if (!judge) return unavailable;
   const requestTurns = () => {

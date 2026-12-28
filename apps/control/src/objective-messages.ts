@@ -80,6 +80,8 @@ export const OBJECTIVE_MESSAGE_TOOLS = [readChat, sendMessage, paymentReceipt];
 
 export class ObjectiveMessages {
   readonly replies: ObjectiveReplies;
+  // A readable chat with no receipt tells us nothing more until the next activity.
+  readonly #checked = new Map<string, string>();
   readonly #sending = new Map<string, Set<Promise<unknown>>>();
 
   /** Cancelling a check stops further actions. Let an in-flight receipt reach the ledger. */
@@ -167,6 +169,7 @@ export class ObjectiveMessages {
       } while (!signal.aborted);
     } catch {
       signal.throwIfAborted();
+      return { ...attempt, state: "unknown", unread: true };
     }
     return { ...attempt, state: "unknown" };
   }
@@ -221,6 +224,7 @@ export class ObjectiveMessages {
         .get(proposal);
       if (!row) return false;
       if (row.state === "failed") return true;
+      this.activity(row.chatId);
       database.query("UPDATE objective_messages SET state='failed' WHERE proposal=?").run(proposal);
       if (row.payment) objectives.purchases.settle(row.id, row.payment, "failed");
       if (!objectives.readable(row.id)?.isUnconfirmed)
@@ -234,8 +238,13 @@ export class ObjectiveMessages {
     });
   }
 
+  activity(chatId: string) {
+    for (const [attempt, chat] of this.#checked) if (chat === chatId) this.#checked.delete(attempt);
+  }
+
   /** A stopped goal has no next run in which to inspect a send interrupted by a restart. */
   async recoverStopped(signal: AbortSignal) {
+    if (!this.enabled()) return this.#checked.clear();
     const { database, objectives } = this.ledger;
     const pending = database
       .query<{ id: string; chatId: string }, []>(
@@ -251,9 +260,19 @@ export class ObjectiveMessages {
       )
         continue;
       const attempt = objectives.pendingMessage(id, chatId);
-      if (!attempt) continue;
-      const delivery = await this.reconcile(id, signal, attempt);
-      if (delivery?.state === "unknown") this.#settle(id, attempt, "checking");
+      if (!attempt || this.#checked.has(attempt.attempt)) continue;
+      // Activity during the read invalidates it too.
+      this.#checked.set(attempt.attempt, chatId);
+      let checked = false;
+      try {
+        const delivery = await this.reconcile(id, signal, attempt);
+        if (delivery?.state === "unknown") {
+          this.#settle(id, attempt, "checking");
+          checked = !("unread" in delivery);
+        }
+      } finally {
+        if (!checked) this.#checked.delete(attempt.attempt);
+      }
     }
   }
 
@@ -384,7 +403,9 @@ export class ObjectiveMessages {
     if (!live || !current()) return denied(withdrawn);
     if (booking && !live.terms.actions.includes("book"))
       return denied("This grant covers messaging but not a booking.");
-    const limit = live.terms.spend;
+    const paid = booking && booking !== "free";
+    const purchase = paid && objective.limits.find((item) => item.purchase);
+    const limit = purchase && !purchase.purchaseGrantId ? purchase.spend : live.terms.spend;
     if (limit && price && (price.currency !== limit.currency || price.total > limit.max))
       return denied("This price is outside the owner’s limit.");
     const request = fingerprint([chatId, page.messages.find((m) => !m.from_me)?.id ?? null, text]);
@@ -395,7 +416,7 @@ export class ObjectiveMessages {
       .get(id, request);
     const attempt = crypto.randomUUID();
     if (prior) return reply({ state: prior.state, alreadyAttempted: true });
-    if (booking && booking !== "free" && !objective.limits.some((item) => item.purchase))
+    if (paid && !purchase)
       return denied(
         "Nothing sent because this order lacks purchase permission — if reserving costs nothing and payment is due only at the venue, use booking='free' with the total in price.",
       );
@@ -465,8 +486,8 @@ export class ObjectiveMessages {
             request,
           );
         if (!row.changes) return refuse("This message has already been attempted. Check the chat.");
-        if (booking && booking !== "free") {
-          const claim = purchases.claim(objective, booking, signal);
+        if (paid) {
+          const claim = purchases.claim(objective, booking, signal, { independent: true });
           if (claim.kind !== "claimed") {
             database
               .query("UPDATE objective_messages SET state='failed' WHERE attempt=?")
@@ -501,7 +522,25 @@ export class ObjectiveMessages {
     } catch {
       // A lost response can mean a successful send.
     }
-    if (state === "checking" && (await outcome) === "not_run") state = "failed";
+    const notRun = state === "checking" && (await outcome) === "not_run";
+    if (notRun && recorded) {
+      this.#settle(id, recorded, "failed");
+      state = "failed";
+    }
+    if (!recorded || notRun) {
+      // Only a revision releases an identical pending draft for an immediate correction.
+      await this.call(
+        whatsappServer,
+        "confirm_draft",
+        { proposal_id, proof, decision: "request_changes" },
+        {
+          authorize: ({ message, tool }) =>
+            !message &&
+            tool.annotations?.destructiveHint === false &&
+            tool.annotations.openWorldHint === false,
+        },
+      ).catch(() => undefined);
+    }
     if (!recorded)
       return denied(
         "Nothing sent. " +
@@ -516,7 +555,7 @@ export class ObjectiveMessages {
       if (delivery?.state !== "sent") this.#settle(id, recorded, state);
       return reply(delivery);
     }
-    this.#settle(id, recorded, state);
+    if (!notRun) this.#settle(id, recorded, state);
     return reply({ state, recipient: page.chat.name, chatId, text, payment: recorded.payment });
   }
 }
