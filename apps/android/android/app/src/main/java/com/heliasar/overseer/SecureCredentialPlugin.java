@@ -26,6 +26,7 @@ import android.util.Base64;
 import android.view.ContextThemeWrapper;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import androidx.appcompat.app.AlertDialog;
 import androidx.annotation.NonNull;
 import androidx.activity.result.ActivityResult;
@@ -781,8 +782,10 @@ public class SecureCredentialPlugin extends Plugin {
             var layout = window.getAttributes();
             layout.setFitInsetsTypes(layout.getFitInsetsTypes() | WindowInsets.Type.ime());
             window.setAttributes(layout);
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
             pairingDialog = dialog;
             dialog.show();
+            form.focusCode();
         });
     }
 
