@@ -41,7 +41,9 @@ export const phoneErrandProposalSchema = z
         payment: z
           .enum(["none", "charge", "guarantee"])
           .optional()
-          .describe("Only if known. Include deposits and no-show guarantees. Omit if unclear."),
+          .describe(
+            "none if payable at the venue only, charge for a payment now including a deposit, guarantee for a card hold or no-show guarantee. Omit if unclear.",
+          ),
         total: z
           .number()
           .nonnegative()

@@ -1,8 +1,8 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import type { Browse } from "./objective-browse.ts";
 import { BOOKING_RESULT, type ObjectiveBookings } from "./objective-bookings.ts";
 import { GOAL_CALL } from "./phone-errand-goal.ts";
 import type { OutboundErrandOrchestrator } from "./outbound-errand.ts";
-import type { Browse } from "./objective-browse.ts";
 import { objectiveBrowser, OBJECTIVE_BROWSER_TOOLS } from "./objective-browser.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
 import { z } from "zod";
@@ -49,9 +49,9 @@ function places(search: PlaceSearch): OperatorToolBinding {
 // A portable reader may share a name with a built-in lookup or one of the run's own tools.
 const reserved = new Set<string>([
   ...PUBLIC_WEB_TOOL_NAMES,
-  ...OBJECTIVE_BROWSER_TOOLS,
   BOOKING_RESULT,
   GOAL_CALL,
+  ...OBJECTIVE_BROWSER_TOOLS,
   "find_nearby_place",
   "open_evidence",
   "open_kept_out",
@@ -64,9 +64,9 @@ export function objectiveLookups(options: {
   web: (addresses: WebAddresses, maxLookups: number) => OperatorToolBinding;
   search?: PlaceSearch;
   browse?: Browse | undefined;
-  purchases?: ObjectivePurchases | undefined;
   bookings?: ObjectiveBookings;
   phone?: () => OutboundErrandOrchestrator | undefined;
+  purchases?: ObjectivePurchases | undefined;
   reads?: (id: string, signal: AbortSignal) => OperatorToolBinding;
 }) {
   return (

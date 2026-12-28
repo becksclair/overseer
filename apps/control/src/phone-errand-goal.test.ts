@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import type { EventEnvelope, ObjectiveGrant, ObjectiveResult } from "@overseer/protocol";
+import { callState } from "@overseer/test-support";
 import type { ErrandReview } from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
@@ -87,6 +88,9 @@ function setup(terms = grant, paid = false) {
     busy: false,
     review: { verdict: "agreed", evidence: 0, commitment: "made" } as ErrandReview,
     beforeDial: () => {},
+    onCallback: () => {},
+    retained: 0,
+    calendar: 0,
     now: new Date("2027-01-08T10:00:00Z"),
   };
   const line: NonNullable<OutboundErrandOrchestratorOptions["phoneLineControl"]> = {
@@ -114,6 +118,18 @@ function setup(terms = grant, paid = false) {
       now: () => sim.now,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       judgeErrand: async () => sim.review,
+      judgeCallback: async () => {
+        sim.onCallback();
+        return sim.review;
+      },
+      retainHindsight: async () => {
+        sim.retained++;
+        return true;
+      },
+      readBooking: async () => {
+        sim.calendar++;
+        return undefined;
+      },
       asyncScrubber: async (value) => {
         sim.beforeDial();
         return value;
@@ -145,7 +161,11 @@ function setup(terms = grant, paid = false) {
       dialedNumber: number,
       callDirection: "outbound",
     });
-  const proposal = (booking: Record<string, unknown>, totalEur: number | null = 0) => {
+  const proposal = (
+    booking: Record<string, unknown>,
+    totalEur: number | null = 0,
+    fees: { description: string; amountEur: number }[] = [],
+  ) => {
     const binding = bindOwnerEscalationTool({
       sessionId: phoneSessionId,
       isAuthorized: () => true,
@@ -158,7 +178,7 @@ function setup(terms = grant, paid = false) {
         question: "Can we take it?",
         proposal: {
           action: "booking",
-          fees: [],
+          fees,
           substitutions: [],
           otherTerms: ["20:30 instead of 20:00"],
           totalEur,
@@ -175,6 +195,9 @@ function setup(terms = grant, paid = false) {
     });
   return {
     sim,
+    author,
+    ledger,
+    line,
     dials,
     hungUp,
     closed,
@@ -213,6 +236,8 @@ test("a role binds the chosen number, the venue offers another time and the call
   expect(f.bookings.get(active.errandId)?.state).toBe("booked");
   expect(f.read().evidence.at(-1)?.text).toContain("A booking was agreed");
   expect(f.notices).toEqual([]);
+  expect(f.calls.store.listInboxItems()).toEqual([]);
+  expect(f.sim.calendar).toBe(0);
   f.restart();
   await f.dial();
   expect(f.read().evidence).toHaveLength(1);
@@ -318,6 +343,7 @@ test.each(["before dial", "during call", "unverified"] as const)(
       }
     }
     f.restart();
+    expect(f.calls.store.listInboxItems()).toEqual([]);
     const row = f.bookings.history(f.read().id)[0]!;
     expect(row.state).toBe("checking");
     const count = f.dials.length;
@@ -391,4 +417,306 @@ test("a change to the goal during preparation requires reconsideration", async (
   };
   expect(await f.dial()).toMatchObject({ data: { status: "aborted" } });
   expect(f.dials).toEqual([]);
+});
+
+test("the price at the venue is distinct from a charge or guarantee now", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  expect(await f.proposal(fits, 25)).toMatchObject(accepted);
+  expect(await f.proposal(fits, null)).toMatchObject(accepted);
+  expect(f.store.purchases.attempt(f.read().id)).toBeNull();
+  expect(await f.proposal({ ...fits, total: 20, currency: "USD" }, null)).toMatchObject(refused);
+  expect(await f.proposal({ ...fits, total: 20, currency: "EUR" }, 15)).toMatchObject(refused);
+  expect(await f.proposal({ ...fits, total: 20, currency: "USD" }, 20)).toMatchObject(refused);
+  const fee = [{ description: "Service", amountEur: 6 }];
+  expect(await f.proposal(fits, 5, fee)).toMatchObject(refused);
+  expect(await f.proposal(fits, 25, fee)).toMatchObject(accepted);
+  const { spend: _, ...unlimited } = grant;
+  const other = setup(unlimited);
+  await other.dial();
+  other.connect();
+  expect(await other.proposal({ fits: true }, null)).toMatchObject(refused);
+  expect(await other.proposal({ ...fits, payment: "guarantee", quantity: 1 }, null)).toMatchObject(
+    refused,
+  );
+});
+
+const closed = {
+  businessHoursWindow: { openMinuteOfDay: 720, closeMinuteOfDay: 900, timezone: "UTC" },
+};
+test.each([
+  { goal: "Saturday for four" },
+  { limits: [{ op: "add" as const, text: "Only outdoors" }] },
+  { latest: { text: "One guest cannot attend." } },
+])("a queued call returns changed instructions to the goal %o", async (change) => {
+  const f = setup();
+  await f.dial(closed);
+  const goal = f.read();
+  const id = f.goals.waiting()[0]!;
+  const queued = f.calls.getErrand(id)!;
+  expect(f.goals.retry(queued)).toBe(true);
+  expect(f.goals.retry({ ...queued, normalizedPhone: "+12025550174" })).toBe(false);
+  ok(
+    f.store.update(
+      goal.id,
+      { expectedRevision: goal.revision, ...change, limits: change.limits && [...change.limits] },
+      { by: "user" },
+    ),
+  );
+  f.restart();
+  f.sim.now = new Date("2027-01-08T12:15:00Z");
+  await f.calls.processScheduledWork();
+  await Promise.resolve();
+  expect(f.dials).toHaveLength(0);
+  expect(f.bookings.history(goal.id)).toHaveLength(0);
+  expect(f.read().evidence.at(-1)?.text).toContain("cancelled");
+  await f.dial({ goal: "A table for four on Saturday" });
+  expect(f.dials).toHaveLength(1);
+});
+
+test("a later dial anchors tomorrow to the request date and still checks live authority", async () => {
+  const f = setup();
+  await f.dial({ ...closed, goal: "Tomorrow at 20:30", targetLanguage: "en" });
+  f.sim.now = new Date("2027-01-09T12:15:00Z");
+  await f.calls.processScheduledWork();
+  const active = f.connect()!;
+  expect(active.brief.renderedPrompt).toContain("8 January 2027");
+  const errand = f.calls.getErrand(active.errandId)!;
+  f.stop();
+  expect(f.goals.retry(errand)).toBe(false);
+});
+
+test("a missed callback carries the sharing limit onto the status call", async () => {
+  const sharing = "Only the first name may be given.";
+  const f = setup({ ...grant, sharing });
+  await f.dial({ targetLanguage: "en" });
+  f.connect();
+  f.sim.review = { verdict: "callback", evidence: 0 };
+  await f.end("I will call back in 30 minutes.");
+  const id = f.goals.waiting()[0]!;
+  const deadline = f.calls.getErrand(id)!.callbackExpectedUntil!;
+  f.sim.now = new Date(Date.parse(deadline) + 1000);
+  await f.calls.processScheduledWork();
+  const retry = f.connect()!;
+  expect(retry.brief.renderedPrompt).toContain(sharing);
+  expect(retry.brief.renderedPrompt).toContain("Do not book");
+  expect(await f.proposal(fits)).toMatchObject(refused);
+});
+
+test("a dial identified after withdrawal is hung up exactly once", async () => {
+  const f = setup();
+  const place = f.line.placeCall.bind(f.line);
+  f.line.placeCall = async (destination, options) => {
+    const ack = await place(destination, options);
+    f.stop();
+    return ack;
+  };
+  await f.dial();
+  expect(f.hungUp).toEqual(["line-1"]);
+  expect(f.connect()).toBeUndefined();
+});
+
+test.each(["device_offline", "command_timeout"])(
+  "only a potentially sent command is uncertain after %s",
+  async (code) => {
+    const f = setup();
+    const place = f.line.placeCall;
+    f.line.placeCall = async (_, options) => {
+      expect(options?.singleAttempt).not.toBe(true);
+      expect(options?.beforeSend?.()).toBe(true);
+      throw Object.assign(new Error(code), { code });
+    };
+    await f.dial();
+    f.sim.now = new Date("2027-01-08T10:15:00Z");
+    expect(f.calls.pendingCalls()).toHaveLength(0);
+    await Promise.resolve();
+    expect(f.bookings.history(f.read().id)[0]?.state).toBe(
+      code === "device_offline" ? undefined : "checking",
+    );
+    f.line.placeCall = place;
+    await f.dial();
+    expect(f.dials).toHaveLength(code === "device_offline" ? 1 : 0);
+  },
+);
+
+test("a venue confirms no deposit or booking after accepting the offer, without a browser", async () => {
+  const f = setup(grant, true);
+  await f.dial();
+  const id = f.connect()!.errandId;
+  expect(await f.proposal({ ...fits, payment: "charge", quantity: 1 }, 20)).toMatchObject(accepted);
+  f.sim.review = { verdict: "declined", evidence: 0, commitment: "none" };
+  await f.end("We couldn't take the deposit. We have no table for you.");
+  const args = {
+    attempt: id,
+    outcome: "absent",
+    evidence: "Venue confirmed no reservation, hold or charge.",
+  };
+  expect(await f.run().invoke(BOOKING_RESULT, args, { toolCallId })).toMatchObject({
+    kind: "denied",
+  });
+  expect(
+    await f
+      .run()
+      .invoke(BOOKING_RESULT, { ...args, verifiedBy: "venue", payment: "failed" }, { toolCallId }),
+  ).toMatchObject({ recorded: "absent" });
+  expect(f.store.purchases.pending(f.read().id)).toHaveLength(0);
+  await f.dial();
+  expect(f.dials).toHaveLength(2);
+});
+
+test("a venue's confirmed cancellation frees a replacement without additional", async () => {
+  const f = setup();
+  await f.dial();
+  const attempt = f.connect()!.errandId;
+  await f.end("Your table is booked.");
+  expect(f.sim.calendar).toBe(0);
+  const args = {
+    attempt,
+    outcome: "cancelled",
+    evidence: "The venue cancelled after a pipe burst.",
+  };
+  expect(await f.run().invoke(BOOKING_RESULT, args, { toolCallId })).toMatchObject({
+    kind: "denied",
+  });
+  expect(
+    await f.run().invoke(BOOKING_RESULT, { ...args, verifiedBy: "mail" }, { toolCallId }),
+  ).toMatchObject({ recorded: "cancelled" });
+  await f.dial();
+  expect(f.dials).toHaveLength(2);
+});
+
+test("deleting the owner session reports an interrupted call immediately", async () => {
+  const f = setup();
+  await f.dial();
+  const attempt = f.connect()!.errandId;
+  f.calls.forgetSession("owner");
+  expect(f.bookings.get(attempt)?.state).toBe("checking");
+  expect(f.read().evidence.at(-1)?.text).toContain("interrupted");
+  expect(f.hungUp).toEqual(["line-1"]);
+});
+
+test.each(["active", "reviewing"] as const)(
+  "stop during callback (%s) keeps the confirmation",
+  async (phase) => {
+    const f = setup();
+    await f.dial();
+    const attempt = f.connect()!.errandId;
+    f.sim.review = { verdict: "callback", evidence: 0 };
+    await f.end("I will call back in 30 minutes.");
+    const callback = { callerNumber: number, phoneSessionId: "return" };
+    expect(f.calls.matchInboundCallbackContext(callback)?.matchMode).toBe("single_exact");
+    f.line.snapshot = () => ({
+      connected: true,
+      deviceId: null,
+      callState: callState({ callId: "return-line", callerNumber: number }),
+      updatedAt: null,
+    });
+    if (phase === "active") {
+      f.stop();
+      await Promise.resolve();
+      expect(f.hungUp).toEqual(["return-line"]);
+      expect(f.closed).toEqual(["return"]);
+    } else f.sim.onCallback = f.stop;
+    f.sim.review = { verdict: "agreed", evidence: 0, commitment: "made" };
+    await f.calls.handleInboundCallEnded({
+      ...callback,
+      events: [
+        {
+          eventId: "confirmation",
+          type: "UserTurnFinal",
+          payload: { text: "It's Copper Plum. Your table for two on Friday at 20:30 is booked." },
+        } as EventEnvelope,
+      ],
+    });
+    expect(f.read().isPaused).toBe(true);
+    expect(f.bookings.get(attempt)?.state).toBe("booked");
+    expect(f.read().evidence.at(-1)?.text).toContain("A booking was agreed");
+    expect(f.sim.retained).toBe(0);
+    expect(f.sim.calendar).toBe(0);
+  },
+);
+
+test.each(["booked", "checking", "ringing"] as const)(
+  "merge carries a %s reservation, including its late outcome",
+  async (state) => {
+    const f = setup();
+    await f.dial();
+    const attempt = f.goals.waiting()[0]!;
+    if (state !== "ringing") {
+      f.connect();
+      if (state === "checking") f.sim.review = { verdict: "unverified" };
+      await f.end("Checking for you.");
+    }
+    const source = f.read();
+    const created = ok(
+      f.store.create(
+        { title: "Friday", goal: grant.what, next: { kind: "wake" }, seenOpen: [source.id] },
+        f.author,
+      ),
+    );
+    const target = ok(
+      f.store.allowGrant(created.id, { expectedRevision: created.revision, grant }, f.author),
+    );
+    const tools = (goal: typeof source) =>
+      chooseObjectiveTools(
+        [f.calls.goalOffer(goal, new AbortController().signal)!, f.bookings.offer(goal)],
+        goal,
+      );
+    const absent = { attempt, outcome: "absent", evidence: "Venue confirms none." };
+    expect(await tools(target).invoke(BOOKING_RESULT, absent, { toolCallId })).toMatchObject({
+      kind: "denied",
+    });
+    const ref = (goal: typeof source) => ({ id: goal.id, expectedRevision: goal.revision });
+    ok(f.store.merge({ from: ref(source), into: ref(target) }, { by: "user" }));
+    await Promise.resolve();
+    expect(f.bookings.history(source.id)).toHaveLength(0);
+    expect(f.bookings.history(target.id)[0]?.attempt).toBe(attempt);
+    const read = () => f.store.readable(target.id)!;
+    await tools(read()).invoke(GOAL_CALL, input, { toolCallId });
+    expect(f.dials).toHaveLength(1);
+    if (state === "ringing") {
+      await f.calls.handlePhoneCallEnded({ errandId: attempt, connected: false });
+      expect(read().evidence.at(-1)?.text).toContain("Copper Plum");
+    } else if (state === "checking") {
+      expect(await tools(read()).invoke(BOOKING_RESULT, absent, { toolCallId })).toEqual({
+        recorded: "absent",
+      });
+      expect(f.bookings.history(target.id)).toHaveLength(0);
+    }
+  },
+);
+
+test("an active call cannot spend a replacement purchase permission", async () => {
+  const f = setup(grant, true);
+  await f.dial();
+  f.connect();
+  const goal = f.read();
+  const terms = goal.limits.find((l) => l.purchase)!.purchase!;
+  const turn = {
+    sessionId: "owner",
+    id: exchange(f.ledger, "owner", "Only a deposit of 20 euros at most.", "Understood."),
+  };
+  ok(
+    f.store.allowPurchase(
+      goal.id,
+      { expectedRevision: goal.revision, terms: { ...terms, maxTotal: 20 } },
+      { ...f.author, turn },
+    ),
+  );
+  expect(await f.proposal({ ...fits, payment: "charge", quantity: 1 }, 15)).toMatchObject(refused);
+  expect(f.store.purchases.attempt(goal.id)).toBeNull();
+});
+
+test("a call cannot use a second payment even if a failed deposit frees the permission", async () => {
+  const f = setup(grant, true);
+  await f.dial();
+  f.connect();
+  const deposit = { ...fits, payment: "charge", quantity: 1 };
+  expect(await f.proposal(deposit, 20)).toMatchObject(accepted);
+  const { id } = f.read();
+  const payment = f.store.purchases.attempt(id)!;
+  expect(f.store.purchases.settle(id, payment.attempt, "failed")).toBe(true);
+  expect(f.store.purchases.permission(f.read())).toBeDefined();
+  expect(await f.proposal(deposit, 20)).toMatchObject(refused);
 });

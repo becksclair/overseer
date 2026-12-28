@@ -413,9 +413,9 @@ import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts
 import { MessageWakes } from "./message-wakes.ts";
 import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
+import { objectiveLookups } from "./objective-lookups.ts";
 import { ObjectiveBookings } from "./objective-bookings.ts";
 import { GoalCalls } from "./phone-errand-goal.ts";
-import { objectiveLookups } from "./objective-lookups.ts";
 import { saveJobItem } from "./job-items.ts";
 import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
 import { codingEnd, codingResultSources, isEndToldByWatch } from "./worker-jobs.ts";
@@ -6952,8 +6952,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const { id } of sessions.iterate()) if (isOwnerThere(id)) return id;
   }
 
-  const purchases = ledger.objectives.purchases;
   const bookings = new ObjectiveBookings(ledger.database, ledger.objectives);
+  const purchases = ledger.objectives.purchases;
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
