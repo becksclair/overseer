@@ -14,7 +14,7 @@ type Attempt = {
   contact: number;
   destination: string;
   booking: number;
-  state: "working" | "checking" | "booked" | "absent";
+  state: "working" | "checking" | "booked" | "absent" | "cancelled";
   payment: string | null;
 };
 
@@ -27,7 +27,17 @@ export const another = z
 export const BOOKING_RESULT = "booking_outcome";
 const result = z.strictObject({
   attempt: z.string(),
-  outcome: z.enum(["booked", "absent", "unknown"]),
+  outcome: z.enum(["booked", "absent", "cancelled", "unknown"]),
+  verifiedBy: z
+    .enum(["mail", "message", "venue"])
+    .optional()
+    .describe("For a confirmation from outside the browser, identify the source."),
+  payment: z
+    .enum(["bought", "failed"])
+    .optional()
+    .describe(
+      "Only with explicit evidence from the venue or confirmation of a payment or guarantee. Failed means neither was accepted.",
+    ),
   evidence: z
     .string()
     .trim()
@@ -48,6 +58,9 @@ export class ObjectiveBookings {
       booking INTEGER NOT NULL, state TEXT NOT NULL, payment TEXT
     ) STRICT;
     CREATE INDEX IF NOT EXISTS bookings_by_objective ON objective_bookings(objective)`);
+    store.onMerge((from, into) => {
+      db.query("UPDATE objective_bookings SET objective=? WHERE objective=?").run(into, from);
+    });
   }
 
   get(attempt: string) {
@@ -59,7 +72,7 @@ export class ObjectiveBookings {
   history(id: string) {
     return this.db
       .query<Attempt, [string]>(
-        "SELECT * FROM objective_bookings WHERE objective=? AND booking=1 AND state<>'absent' ORDER BY rowid DESC",
+        "SELECT * FROM objective_bookings WHERE objective=? AND booking=1 AND state NOT IN ('absent','cancelled') ORDER BY rowid DESC",
       )
       .all(id);
   }
@@ -108,13 +121,14 @@ export class ObjectiveBookings {
     });
   }
 
-  settle(row: Attempt, state: "booked" | "absent", evidence: string) {
+  settle(row: Attempt, state: "booked" | "absent" | "cancelled", evidence: string) {
     return inOneTransaction(this.db, () => {
       const changed = this.db
         .query(
-          "UPDATE objective_bookings SET state=? WHERE attempt=? AND (state='checking' OR (state='absent' AND ?='booked'))",
+          `UPDATE objective_bookings SET state=?1 WHERE attempt=?2 AND objective=?3 AND
+          (state='checking' OR (state='absent' AND ?1='booked') OR (state='booked' AND ?1='cancelled'))`,
         )
-        .run(state, row.attempt, state);
+        .run(state, row.attempt, row.objective);
       if (!changed.changes) return false;
       this.store.recordReceipt(row.objective, {
         receiptId: `booking:${row.attempt}:${state}`,
@@ -127,10 +141,14 @@ export class ObjectiveBookings {
 
   offer(goal: BookingGoal): ObjectiveToolOffer {
     const { id } = goal;
-    const attempts = this.history(id).map(({ attempt, state }) => ({ attempt, state }));
+    const attempts = this.history(id).map(({ attempt, state, payment }) => ({
+      attempt,
+      state,
+      payment,
+    }));
     const allows = () =>
       !!this.store.grants.permission(goal, "book") ||
-      this.history(id).some((row) => row.state === "checking");
+      this.history(id).some((row) => row.state === "checking" || row.state === "booked");
     return {
       grant: { id, allows },
       effectOf: (name) => (name === BOOKING_RESULT ? "grant" : undefined),
@@ -141,16 +159,33 @@ export class ObjectiveBookings {
             inputSchema: result,
             validateRawArguments: true,
             description:
-              "Record the real outcome after checking a broken-off booking. Only explicit confirmation of no reservation permits another attempt. Missing mail proves nothing. If unclear, leave it open and ask the owner. Check payments separately. / Tras una interrupción comprueba la reserva con el local, la página o un justificante. Solo vuelve a intentarlo si consta que no se hizo. Si hay dudas, consulta a la persona que te lo encargó." +
+              "Record the result after checking a reservation. Use cancelled only when the venue confirms it cancelled an existing booking. Include payment if confirmed separately. Only explicit confirmation of no reservation permits another attempt. Missing mail proves nothing. If unclear, leave it open and ask the owner. / Usa cancelled solo si el local confirma que anuló una reserva anterior. Indica el resultado del pago si consta. Comprueba la reserva con el local, la página o un justificante. Solo vuelve a intentarlo si consta que no se hizo. Si hay dudas, consulta a la persona que te lo encargó." +
               (attempts.length ? "\n" + JSON.stringify(attempts) : ""),
           },
         ],
         invoke: async (_, args, { signal }) => {
-          const { attempt, outcome, evidence } = result.parse(args);
+          const { attempt, outcome, evidence, verifiedBy, payment } = result.parse(args);
           const row = this.get(attempt);
           if (signal?.aborted || !row?.booking || row.objective !== id || row.state === "working")
             return denied("Wait for this goal's booking attempt to finish.");
-          if (outcome === "unknown") return denied("Leave the booking open and ask the owner.");
+          if (payment) {
+            if (
+              !verifiedBy ||
+              !row.payment ||
+              !this.store.purchases.settle(id, row.payment, payment)
+            )
+              return denied("Identify independent confirmation of this payment or guarantee.");
+            this.store.recordReceipt(id, {
+              receiptId: `booking-payment:${attempt}:${payment}`,
+              text: `${payment}: ${evidence}`,
+            });
+          }
+          if (outcome === "unknown")
+            return payment
+              ? { recorded: payment, booking: "unknown" }
+              : denied("Leave the booking open and ask the owner.");
+          if (outcome === "cancelled" && !verifiedBy)
+            return denied("Identify the venue's confirmation of cancellation.");
           if (
             row.payment &&
             outcome === "absent" &&
@@ -159,6 +194,7 @@ export class ObjectiveBookings {
               .some((p) => p.attempt === row.payment && p.state === "failed")
           )
             return denied("Verify no payment or guarantee was accepted first.");
+          if (payment && row.state === outcome) return { recorded: outcome, payment };
           return this.settle(row, outcome, evidence)
             ? { recorded: outcome }
             : denied("Already recorded.");
