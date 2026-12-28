@@ -119,6 +119,11 @@ export type UnheardAnswer = {
    */
   request?: string | undefined;
   /**
+   * The turns in which they asked for it on this connection, by their words. Empty for words that
+   * were in none when it entered the call.
+   */
+  requestedIn?: ReadonlyMap<string, readonly object[]> | undefined;
+  /**
    * It is no answer, but what they asked her in these words. No work was started on it, so nothing
    * else brings it back. She gets it once silently and once as a cue, and in doubt it is let go.
    */
@@ -592,8 +597,23 @@ export class UnheardAnswers {
   }
 
   /** They asked her this, up to `atMs`. It is hers to answer as long as `isPending`. */
-  asked(about: string, atMs: number, isPending: () => boolean): void {
-    this.#answers.add({ about, sources: [], isAsked: true, atMs, turns: 0, isPending });
+  asked(turn: { text: string }, atMs: number, isPending: () => boolean): void {
+    const about = turn.text;
+    const requestedIn = new Map([[about, [turn]]]);
+    this.#answers.add({
+      about,
+      sources: [],
+      isAsked: true,
+      atMs,
+      turns: 0,
+      isPending,
+      requestedIn,
+    });
+  }
+
+  /** Those of which nobody has looked up yet where they were asked for. */
+  unbound(): UnheardAnswer[] {
+    return [...this.#answers].filter(({ requestedIn }) => !requestedIn);
   }
 
   /** Tells whoever keeps it what a judge or a note has changed. */
@@ -915,6 +935,7 @@ export class UnheardAnswers {
         atMs: -Infinity,
         readToMs: undefined,
         judgedIn: undefined,
+        requestedIn: undefined,
         isLeftToHer: undefined,
         doubtful: new Set(answer.doubtful),
       };

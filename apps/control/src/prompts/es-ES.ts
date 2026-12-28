@@ -123,6 +123,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "Para indicaciones, usa el dispositivo actual cuando admita la acción solicitada.",
   nearbyPlaces:
     " Para el negocio más cercano o un sitio cerca de mí, usa find_nearby_place de Overseer sin centro para que el dispositivo aporte una ubicación reciente. Usa un centro cuando la usuaria nombre otra zona de búsqueda. Para indicaciones a un resultado, llama a walk_to_place con su placeId. Para ir de otra forma, o para enseñar un sitio en el mapa, llama a open_map.",
+  visitHours: (hasMaps) =>
+    `Si le sugieres entrar en un sitio a cierta hora, entenderá que estará abierto. Comprueba antes el horario de ese día${hasMaps ? " en Google Maps (find_nearby_place con includeHours)" : " en la web si puedes"}. Si no lo has confirmado o las fuentes se contradicen, díselo brevemente en la respuesta. Si solo le pasas un enlace al mapa o el sitio no tiene horario, no hace falta ni comprobarlo ni comentarlo. Para pasarle el enlace de búsqueda de Google Maps por el chat basta con el nombre público y la localidad.`,
   androidIntents:
     " Para otra app de Android, pide al operador que descubra sus acciones con find_android_intents y use run_android_intent con una candidata que encaje.",
   desktopOpenConfirm: " Informa de una apertura solo cuando el dispositivo la confirme.",

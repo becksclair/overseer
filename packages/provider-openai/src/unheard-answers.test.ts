@@ -83,6 +83,8 @@ async function call(
     language?: "en" | "es-ES";
     /** What an earlier process had stored of this call, which goes on here. */
     stored?: StillUnheard;
+    /** What the ledger still has of it then. */
+    saved?: ContextSnapshot;
   } = {},
 ) {
   const asked: Asked[] = [];
@@ -100,6 +102,7 @@ async function call(
     isMissed = () => true,
     language = "en",
     stored,
+    saved,
     ...rest
   } = options;
   const gateway = new OpenAiLiveGateway({
@@ -174,7 +177,7 @@ async function call(
         language,
       },
     });
-  await connect(stored !== undefined);
+  await connect(stored !== undefined, undefined, saved);
   const push = (type: string, data: object = {}) =>
     socket.emit({ type, event_id: crypto.randomUUID(), ...data });
   const speaks = (side: "input" | "output") => (startMs: number, endMs: number, delta: string) =>
@@ -325,6 +328,134 @@ test("an answer passed over is with her before she replies to the next words, un
   expect(c.asked).toHaveLength(3);
   expect(c.notes()).toHaveLength(2);
   expect(c.cues()).toEqual([]);
+});
+
+describe("the words in which they asked for it cannot show that they have heard it", () => {
+  const PRICE = "What do the tulips cost?";
+  const ALL = "And how is everything that I asked for?";
+  /** They ask, she tells them the price, and they ask again. Then a result comes. */
+  const askedTwice = async (request: string) => {
+    const c = await call(() => "awaited");
+    c.owner(0, 500, "Hi there.");
+    await turnEnds();
+    c.owner(4_000, 4_500, PRICE);
+    await turnEnds();
+    c.she(6_000, 6_500, "Four euros.");
+    await turnEnds();
+    c.owner(8_000, 8_500, ALL);
+    await turnEnds();
+    c.she(10_000, 10_500, "I will sum it up.");
+    await turnEnds();
+    await c.result(TULIPS, 11_000, { request });
+    c.owner(12_000, 12_500, "Lovely.");
+    await turnEnds();
+    return { ...c, isNew: () => newTo(TULIPS, c.asked.at(-1)!) };
+  };
+
+  test("nor can anything from before that", async () => {
+    const c = await askedTwice(ALL);
+    expect(c.isNew()).toEqual(["I will sum it up."]);
+  });
+
+  test("of several requests none does, but what she told between them can", async () => {
+    const c = await askedTwice(`${PRICE}\n${ALL}`);
+    expect(c.isNew()).toEqual(["Four euros.", "I will sum it up."]);
+  });
+
+  test("the same words said again after it came can", async () => {
+    const c = await call(() => "awaited");
+    c.owner(0, 500, "Thank you.");
+    await turnEnds();
+    await c.result(TULIPS, 1_000, { request: "Thank you." });
+    c.she(3_000, 3_500, "They cost four euros.");
+    await turnEnds();
+    c.owner(5_000, 5_500, "Thank you.");
+    await turnEnds();
+    c.owner(8_000, 8_500, "Bye.");
+    await verdict();
+    const offered = c.asked.flatMap((asked) => newTo(TULIPS, asked));
+    expect(offered).toEqual(["They cost four euros.", "Thank you."]);
+  });
+
+  test("so can they if Live never said where it put the answer", async () => {
+    const c = await call(() => "awaited");
+    c.owner(0, 500, "Thank you.");
+    await turnEnds();
+    await c.result(TULIPS, undefined, { request: "Thank you." });
+    await c.talk(1, 2_000);
+    c.she(5_000, 5_500, "They cost four euros.");
+    await turnEnds();
+    c.owner(7_000, 7_500, "Thank you.");
+    await turnEnds();
+    // Only once not all since then can be read again is a judge asked about it.
+    for (let turn = 0; turn < 10; turn++) {
+      const at = 10_000 + turn * 2_000;
+      (turn % 2 ? c.owner : c.she)(at, at + 500, "And so on.");
+      await turnEnds();
+    }
+    c.owner(31_000, 31_500, "So?");
+    await verdict();
+    expect(c.asked).toHaveLength(1);
+    expect(newTo(TULIPS, c.asked[0]!).slice(0, 2)).toEqual(["They cost four euros.", "Thank you."]);
+  });
+
+  test("nor can it once the call goes on over a new connection", async () => {
+    const c = await call(() => "awaited");
+    c.owner(0, 500, ALL);
+    await turnEnds();
+    await c.result(TULIPS, 11_000, { request: ALL });
+    await c.reconnect(snapshot("I see.", ALL, "Hi there."));
+    c.owner(100, 900, "Can you hear me?");
+    await turnEnds();
+    expect(c.asked.at(-1)!.dialogue.map(({ text }) => text)).toContain(ALL);
+    expect(newTo(TULIPS, c.asked.at(-1)!)).toEqual(["I see."]);
+  });
+
+  test.each([
+    ["that they said once", ["I see.", ALL, "Hi there."], ["I see."]],
+    // Nobody knows which one it was for.
+    ["that they said twice", ["I see.", ALL, "Hm.", ALL, "Hi there."], ["Hm.", "I see."]],
+  ])("nor after a restart, by words %s", async (_, texts, isNew) => {
+    const { stored } = storedAnswer([]);
+    const answers = stored.answers.map((answer) => ({ ...answer, request: ALL }));
+    const c = await call(() => "awaited", {
+      stored: { ...stored, answers },
+      saved: snapshot(...texts),
+    });
+    c.owner(100, 900, "Can you hear me?");
+    await turnEnds();
+    expect(c.asked.at(-1)!.dialogue.map(({ text }) => text)).toContain(ALL);
+    expect(newTo(TULIPS, c.asked.at(-1)!)).toEqual(isNew);
+  });
+
+  test.each([
+    ["on a new connection", [ALL, "Hi there."]],
+    ["on a new connection that never had the request", ["Hi there."]],
+    // They had typed it before the call.
+    ["for what she only knows of", undefined],
+  ])("and no later turn with the same words is taken for it, %s", async (_, kept) => {
+    const c = await call(() => "awaited");
+    const CALL = { voiceSessionId: "session", providerSessionId: "provider" };
+    if (kept) await c.result(TULIPS, 11_000, { request: ALL });
+    else c.gateway.followResult(CALL, { ...late().result, request: ALL });
+    // The newer ones are judged first, so nobody looks at the tulips before they have said it again.
+    for (let shop = 0; shop < 8; shop++) await c.result(`Shop ${shop} is shut.`, 11_100 + shop);
+    if (kept) await c.reconnect(snapshot(...kept));
+    c.she(20_000, 20_500, "They cost four euros.");
+    await turnEnds();
+    c.owner(22_000, 22_500, ALL);
+    await turnEnds();
+    expect(c.asked.flatMap(read)).not.toContain(TULIPS);
+    c.owner(25_000, 25_500, "So?");
+    await verdict();
+    const isNew = newTo(TULIPS, c.asked.at(-1)!);
+    expect(isNew.slice(-2)).toEqual(["They cost four euros.", ALL]);
+  });
+
+  test("a request that nobody can find among the turns rules none out", async () => {
+    const c = await askedTwice("The price of tulips");
+    expect(c.isNew()).toEqual(["Hi there.", PRICE, "Four euros.", ALL, "I will sum it up."]);
+  });
 });
 
 test("a long answer is given in full once, and then in short", async () => {

@@ -26,6 +26,8 @@ import {
   obsidianReadNoteToolName,
 } from "./obsidian-read.ts";
 import { FakePhoneRealtime, openCall, RecordingOperator } from "./phone-runtime-fixture.ts";
+import { controlPrompts } from "./prompts/index.ts";
+import type { PhoneResult } from "./device-tools.ts";
 import { recordedSources } from "./source-labels.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, type Card, CARDS, send, startTypedWork } from "./typed-work-fixture.ts";
@@ -179,7 +181,7 @@ async function day(
     /** How many cards the owner has been shown. */
     cards: () => cards().length,
     /** The device does the next thing that it is asked to, and returns it. */
-    async device() {
+    async device(result: PhoneResult = { status: "opened" }) {
       const asked = () =>
         chat.socket.messages.filter(({ type }) => type === "phone.action")[obeyed];
       await until(() => asked() !== undefined);
@@ -190,7 +192,7 @@ async function day(
         sessionId: "day",
         connectionEpoch: chat.socket.epoch,
         requestId,
-        result: { status: "opened" },
+        result,
       });
       return action;
     },
@@ -198,6 +200,51 @@ async function day(
 }
 
 const dayTools = (tools: readonly string[]) => tools.filter((name) => DAY_TOOLS.includes(name));
+
+test("typed visit advice names the Maps lookup only when the device offers it", async () => {
+  const { chat, owner } = await day("phone", { chatLane: true, persona: "marta" });
+  const [phone] = await chat.say("phone", "A walk this afternoon?", [], []);
+  expect(phone!.text).toContain("\\n\\n" + controlPrompts("es-ES").visitHours(true));
+
+  const computer = await owner("computer");
+  const [desktop] = await computer.say("computer", "Where next?", [], []);
+  expect(desktop!.text).toContain(controlPrompts("en").visitHours(false));
+  expect(desktop!.text).not.toContain("find_nearby_place");
+});
+
+function nearbyListing() {
+  const actualFetch = globalThis.fetch;
+  const network = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+    if (!String(input).startsWith("https://photon.komoot.io/")) return actualFetch(input, init);
+    const geometry = { type: "Point", coordinates: [-3.701, 40.422] };
+    return Response.json({ features: [{ geometry, properties: { name: "Farmacia Sol" } }] });
+  }) as typeof fetch);
+  onCleanup(() => network.mockRestore());
+}
+
+test("nearby searches record the public listing and only a device fix adds location", async () => {
+  nearbyListing();
+  const { chat, device, ledger } = await day("phone", { chatLane: true });
+  const query = { query: "Farmacia Sol", includeHours: true };
+  const center = { latitude: 40.421, longitude: -3.701 };
+  const given = await chat.say(
+    "given",
+    "Check Farmacia Sol there",
+    [],
+    [["find_nearby_place", { ...query, center }]],
+  );
+  expect(given.at(-1)!.text).toContain("straightLineDistanceMeters");
+  const near = chat.say("near", "Check Farmacia Sol near me", [], [["find_nearby_place", query]]);
+  expect(await device({ status: "location", ...center, accuracyMeters: 12 })).toEqual({
+    kind: "location",
+  });
+  await near;
+  expect(recordedSources(ledger.database, "day", "task-given")).toEqual([{ kind: "web" }]);
+  expect(recordedSources(ledger.database, "day", "task-near")).toEqual([
+    { kind: "location" },
+    { kind: "web" },
+  ]);
+});
 
 describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
   test("a question about the day is answered from the calendar and the notes", async () => {
@@ -352,14 +399,7 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
   });
 
   test("the way to the nearest pharmacy opens, also after a note was read", async () => {
-    // The search for places reaches a public service.
-    const actualFetch = globalThis.fetch;
-    const network = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
-      if (!String(input).startsWith("https://photon.komoot.io/")) return actualFetch(input, init);
-      const geometry = { type: "Point", coordinates: [-3.701, 40.422] };
-      return Response.json({ features: [{ geometry, properties: { name: "Farmacia Sol" } }] });
-    }) as typeof fetch);
-    onCleanup(() => network.mockRestore());
+    nearbyListing();
     const { chat, device, cards } = await day(from);
     const near: Call = [
       "find_nearby_place",

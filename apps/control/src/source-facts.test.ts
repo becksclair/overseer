@@ -32,6 +32,7 @@ import { nodeReplToolNames } from "./node-repl-worker.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
 import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import { reminderChangeTools } from "./reminder-changes.ts";
 import {
@@ -234,7 +235,12 @@ const NO_TOOLS =
   "This turn has no tools, so it cannot look anything up, start or ask a worker, or act.";
 const OUT_OF_REACH =
   "It cannot reach the owner's calendar, mail, or notes. What this conversation does not already hold of them is unknown here, not empty.";
-const factsOf = (deviceContext: string) => deviceContext.split("\n\n").slice(1).join("\n\n");
+// These clients offer no map actions. Typed requests get visit guidance after the device.
+const factsOf = (deviceContext: string) => {
+  const [, ...parts] = deviceContext.split("\n\n");
+  if (parts[0] === controlPrompts("en").visitHours(false)) parts.shift();
+  return parts.join("\n\n");
+};
 
 /** Asks one thing, typed or on a call, and returns what the Brain was told about its turn. */
 async function asked(

@@ -135,10 +135,26 @@ test("a result that says what she has just said is not given to her to say again
         { role: "assistant", text: HERS },
       ],
       results: [{ text: RESULT }],
-      unread: [[0, 1]],
+      unread: [[1]],
       isSilent: false,
     },
   ]);
+  expect(c.errors).toEqual([]);
+});
+
+test("their question does not show that they heard it, if they talked over her answer", async () => {
+  const c = await asked();
+  c.owner(4_500, 6_500, "Wait, the kettle.");
+  await handedOver();
+  await c.answer({ summary: RESULT });
+  expect(c.spoken()).toEqual([]);
+  c.owner(30_000, 31_000, "So?");
+  await turnEnds();
+  expect(c.judged.length).toBeGreaterThan(1);
+  for (const { dialogue, unread } of c.judged) {
+    expect(dialogue[0]).toEqual({ role: "user", text: QUESTION });
+    expect(unread![0]).not.toContain(0);
+  }
   expect(c.errors).toEqual([]);
 });
 
@@ -350,7 +366,7 @@ test("only what she said since the question can answer it, and the rest is there
   c.she(23_000, 24_000, HERS);
   await handedOver();
   await c.answer({ summary: RESULT }, { providerCallId: c.calls[1]!.providerCallId });
-  expect(c.judged).toMatchObject([{ dialogue: { length: 4 }, unread: [[2, 3]] }]);
+  expect(c.judged).toMatchObject([{ dialogue: { length: 4 }, unread: [[3]] }]);
 });
 
 test("the work is over once its result is there, told or not", async () => {
@@ -388,7 +404,7 @@ test("the judge reads a note that leaves the question to her, and all that was s
         { role: "assistant", text: "Lovely, Friday it is." },
       ],
       results: [{ text: note }],
-      unread: [[0, 1, 2, 3]],
+      unread: [[1, 2, 3]],
       isSilent: false,
     },
   ]);

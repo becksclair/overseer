@@ -92,17 +92,18 @@ const describeTools = (owner: ActionOwner) => [
   {
     name: "open_link",
     description:
-      "Open an HTTPS link on the device running this conversation. Take it from a search, an opened page, what you read or the user's own words, exactly as it stands there. Once this request has read something private of theirs, such as mail, messages, notes, the calendar, files or memories, a link that you put together or add to is not opened. After only their calendar, notes, reminders or memories you may add to the end of a page that a search led to or that they named, such as the date and time on a booking page. For directions or a place on the map use open_map instead of writing a map link. On Android, awaiting_tap means the user must tap a notification.",
+      "Open an HTTPS link on the device running this conversation. Take it from a search, an opened page, what you read or the user's own words, exactly as it stands there. Once this request has read something private of theirs, such as mail, messages, notes, the calendar, files or memories, a link that you put together or add to is not opened. After only their calendar, notes, reminders or memories you may add to the end of a page that a search led to or that they named, such as the date and time on a booking page. To open directions or show a place on the map, use open_map. On Android, awaiting_tap means the user must tap a notification.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({ url: z.string().max(4096) }),
   },
   {
     name: "find_nearby_place",
     description:
-      "Get places matching a local business or category near the device running this conversation. For an explicitly named starting area, supply its verified center coordinates to search there without requesting device location. For category searches include an osmTag such as shop:tobacco, amenity:pharmacy or amenity:cafe. Omit osmTag for a business name. Distances are straight-line meters.",
+      "Get places matching a local business or category near the device running this conversation. For an explicitly named starting area, supply its verified center coordinates to search there without requesting device location. For category searches include an osmTag such as shop:tobacco, amenity:pharmacy or amenity:cafe. Omit osmTag for a business name. Distances are straight-line meters. Set includeHours to request Google Maps opening hours, including special hours for the next seven days when listed. OpenStreetMap has no hours here.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({
       query: boundedText,
+      includeHours: z.boolean().optional(),
       osmTag: z.string().regex(osmTagPattern).optional(),
       center: z.strictObject(coordinates).optional(),
     }),
@@ -123,7 +124,7 @@ const describeTools = (owner: ActionOwner) => [
   {
     name: "open_map",
     description:
-      "Open Google Maps on the device running this conversation, with directions to a place or the place itself. Use it instead of writing a map link. Give the placeId of a place found in this session, or the destination in words, such as a name with its town, an address or coordinates. travelMode opens directions from where they are. Without it the map only shows the place. On Android, awaiting_tap means the user must tap a notification.",
+      "Open Google Maps on the device running this conversation, with directions to a place or the place itself. If asked for a link to keep or share, give the link in chat instead. Give the placeId of a place found in this session, or the destination in words, such as a name with its town, an address or coordinates. travelMode opens directions from where they are. Without it the map only shows the place. On Android, awaiting_tap means the user must tap a notification.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({
       placeId: z.string().optional(),
@@ -341,7 +342,9 @@ export function createDeviceActions(options: {
       }
       case "find_nearby_place": {
         if (
-          Object.keys(args).some((key) => !["query", "osmTag", "center"].includes(key)) ||
+          Object.keys(args).some(
+            (key) => !["query", "osmTag", "center", "includeHours"].includes(key),
+          ) ||
           !shortText(args.query) ||
           (args.osmTag !== undefined &&
             (typeof args.osmTag !== "string" || !osmTagPattern.test(args.osmTag)))
@@ -367,6 +370,7 @@ export function createDeviceActions(options: {
           center,
           typeof args.osmTag === "string" ? args.osmTag : undefined,
           signal,
+          args.includeHours === true,
         );
         signal.throwIfAborted();
         const time = now();
@@ -390,6 +394,7 @@ export function createDeviceActions(options: {
               address: place.address,
               latitude: place.latitude,
               longitude: place.longitude,
+              openingHours: place.openingHours,
               straightLineDistanceMeters,
             };
           });
