@@ -119,6 +119,7 @@ test("a paid booking uses the owner's one confirmation and both ceilings", async
   const order = { shop: "Lime House", items: [{ name: "Dinner", quantity: 1 }], currency: "EUR" };
   expect(await chat("lime", "I'll take it at €61", 1, { ...order, total: 61 })).toMatchObject({
     kind: "denied",
+    reason: "Nothing sent. This order falls outside the owner's grant for the objective.",
   });
   expect(w.plugin.drafts()[0]?.sentAt).toBeUndefined();
   expect(await chat("lime", "Please reserve at €55", 1, { ...order, total: 55 })).toMatchObject({
@@ -410,6 +411,73 @@ test.each([true, false])(
   },
 );
 
+test("a €64 dinner after a raise to €75 can be reserved without a charge", async () => {
+  const w = await ready();
+  const original = w.open();
+  await original("lime", undefined, 1);
+  await original("lime", "Thursday for two under €60?", 1);
+  const store = w.ledger.objectives;
+  const turn = {
+    sessionId: "owner",
+    id: exchange(
+      w.ledger,
+      "owner",
+      "I can do up to €75 for dinner. Everything else stays the same.",
+      "Got it.",
+    ),
+  };
+  const at = "2099-01-03T08:00:00.000Z";
+  const waiting = { kind: "waiting", for: "person", text: "Lime House", at } as const;
+  expect(
+    store.allowGrant(
+      w.id,
+      {
+        expectedRevision: w.current().revision,
+        grant: { ...dinnerGrant, spend: { currency: "EUR", max: 75 } },
+        next: waiting,
+      },
+      { by: "kate", turn, sources: [] },
+    ).ok,
+  ).toBe(true);
+  expect(w.current()).toMatchObject({
+    state: "waiting",
+    waitingFor: { text: waiting.text },
+    nextWakeAt: at,
+  });
+  await w.incoming(
+    "lime",
+    "We have tables available both nights, €64 for two. Which one should we book?",
+  );
+  expect(w.current().nextWakeAt! < at).toBe(true);
+  expect(w.ordinary).toEqual([]);
+
+  const goal = w.current();
+  const tools = chooseObjectiveTools([w.messages.offer(goal)], goal);
+  const contact = { chatId: "lime", contact: 1 };
+  await tools.invoke("objective_chat", contact, { toolCallId: "read" });
+  const price = { currency: "EUR", total: 64 };
+  const text =
+    "Friday at eight for two under Nora, please, at €64, payable there with nothing in advance.";
+  const send = (booking: unknown) =>
+    tools.invoke(
+      "objective_message",
+      { ...contact, text, price, booking },
+      { toolCallId: crypto.randomUUID() },
+    );
+  const order = { ...price, shop: "Lime House", items: [{ name: "Dinner", quantity: 1 }] };
+  for (let i = 0; i < 2; i++)
+    expect(await send(order)).toMatchObject({
+      kind: "denied",
+      reason:
+        "Nothing sent because this order lacks purchase permission — if reserving costs nothing and payment is due only at the venue, use booking='free' with the total in price.",
+    });
+  expect(w.lines).toHaveLength(2);
+  expect(w.plugin.drafts()).toHaveLength(1);
+  expect(store.purchases.pending(w.id)).toEqual([]);
+  expect(await send("free")).toMatchObject({ data: { state: "sent" } });
+  expect(w.lines.filter((l) => l.text === text)).toHaveLength(1);
+});
+
 test("a message predating the goal's first send belongs to ordinary handling", async () => {
   const w = await ready();
   const chat = w.open();
@@ -430,7 +498,10 @@ test("the actual conversation can change during draft review", async () => {
   });
   const chat = w.open();
   await chat("ana");
-  expect(await chat("ana", "Dinner?")).toMatchObject({ kind: "denied" });
+  expect(await chat("ana", "Dinner?")).toMatchObject({
+    kind: "denied",
+    reason: "Nothing sent. The conversation changed during review. Read it again before replying.",
+  });
   expect(w.plugin.drafts()[0]?.sentAt).toBeUndefined();
   expect(w.lines).toHaveLength(1);
 });
@@ -441,7 +512,10 @@ test.each(["text", "number"] as const)(
     const w = await ready({ mismatch });
     const chat = w.open();
     await chat("ana");
-    expect(await chat("ana", "Dinner?")).toMatchObject({ kind: "denied" });
+    expect(await chat("ana", "Dinner?")).toMatchObject({
+      kind: "denied",
+      reason: expect.stringContaining("draft does not match"),
+    });
     expect(w.plugin.drafts()[0]?.sentAt).toBeUndefined();
     expect(w.lines).toHaveLength(0);
   },

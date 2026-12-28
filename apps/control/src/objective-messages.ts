@@ -37,7 +37,9 @@ const sendInput = target.extend({
   booking: z
     .union([z.literal("free"), objectiveOrder])
     .optional()
-    .describe("If this message books, use free or the complete order for a paid commitment."),
+    .describe(
+      "Free means nothing is due now and reserving creates no payment obligation. Put the bill payable at the venue in price. A paid commitment needs the complete order and purchase permission. Usa free si no hay que pagar ahora ni se contrae una obligación de pago al reservar. El importe a pagar allí va en price.",
+    ),
 });
 const conversation = z.object({
   chats: z.array(
@@ -368,8 +370,10 @@ export class ObjectiveMessages {
       return denied("The other goal is handling the answer in this chat.");
     const pending = objectives.pendingMessage(id, chatId);
     if (pending) return reply(await this.reconcile(id, signal, pending));
-    if (!live || !current() || (booking && !live.terms.actions.includes("book")))
-      return denied("Outside the grant.");
+    const withdrawn = "This goal or its permission has changed. Check the latest instructions.";
+    if (!live || !current()) return denied(withdrawn);
+    if (booking && !live.terms.actions.includes("book"))
+      return denied("This grant covers messaging but not a booking.");
     const limit = live.terms.spend;
     if (limit && price && (price.currency !== limit.currency || price.total > limit.max))
       return denied("This price is outside the owner’s limit.");
@@ -381,6 +385,10 @@ export class ObjectiveMessages {
       .get(id, request);
     const attempt = crypto.randomUUID();
     if (prior) return reply({ state: prior.state, alreadyAttempted: true });
+    if (booking && booking !== "free" && !objective.limits.some((item) => item.purchase))
+      return denied(
+        "Nothing sent because this order lacks purchase permission — if reserving costs nothing and payment is due only at the venue, use booking='free' with the total in price.",
+      );
     const prepared = await this.call(
       whatsappServer,
       "prepare_draft",
@@ -397,8 +405,15 @@ export class ObjectiveMessages {
     const { proposal_id, proof } = parsed.data;
     let recorded: Attempt | undefined;
     let outcome: Promise<AllowedCallOutcome> | undefined;
+    let refused: string | undefined;
+    const refuse = (reason: string) => {
+      refused = reason;
+      return false;
+    };
     const authorize: PortableMcpCallAuthorization = async (review) => {
-      if (!current() || recorded || review.requestChanged) return false;
+      if (!current()) return refuse(withdrawn);
+      if (recorded) return false;
+      if (review.requestChanged) return refuse("The connector changed the request during review.");
       const { message } = review;
       if (
         !message ||
@@ -409,20 +424,19 @@ export class ObjectiveMessages {
         message.attachments.length ||
         (page.chat.phone && message.recipient.number !== page.chat.phone)
       )
-        return false;
+        return refuse("The reviewed draft does not match the intended message and recipient.");
       const latest = await this.readCurrent(chatId, signal);
       if (
         !Bun.deepEquals(page.chat, latest.chat) ||
         !Bun.deepEquals(page.messages, latest.messages)
       )
-        return false;
+        return refuse("The conversation changed during review. Read it again before replying.");
       return inOneTransaction(database, () => {
-        if (
-          !current() ||
-          objectives.pendingMessage(id, chatId) ||
-          !grants.bind(objective, "message", contact, { kind: "whatsapp", chatId }, signal)
-        )
-          return false;
+        if (!current()) return refuse(withdrawn);
+        if (objectives.pendingMessage(id, chatId))
+          return refuse("A previous send in this chat is still unresolved. Check its delivery.");
+        if (!grants.bind(objective, "message", contact, { kind: "whatsapp", chatId }, signal))
+          return refuse("This chat is outside the grant.");
         const row = database
           .query(`INSERT INTO objective_messages(attempt,proposal,request,objective_id,started_ms,chat_id,recipient,body,after_id,state)
           SELECT ?,?,?,?,?,?,?,?,?,'checking' WHERE NOT EXISTS (SELECT 1 FROM objective_messages WHERE objective_id=? AND request=? AND state<>'failed')`)
@@ -439,14 +453,14 @@ export class ObjectiveMessages {
             id,
             request,
           );
-        if (!row.changes) return false;
+        if (!row.changes) return refuse("This message has already been attempted. Check the chat.");
         if (booking && booking !== "free") {
           const claim = purchases.claim(objective, booking, signal);
           if (claim.kind !== "claimed") {
             database
               .query("UPDATE objective_messages SET state='failed' WHERE attempt=?")
               .run(attempt);
-            return false;
+            return refuse(claim.reason);
           }
           database
             .query("UPDATE objective_messages SET payment=? WHERE attempt=?")
@@ -479,7 +493,8 @@ export class ObjectiveMessages {
     if (state === "checking" && (await outcome) === "not_run") state = "failed";
     if (!recorded)
       return denied(
-        "Nothing sent. Check the current chat, permission and any price before continuing.",
+        "Nothing sent. " +
+          (refused ?? (current() ? "WhatsApp could not complete the draft review." : withdrawn)),
       );
     if (state === "checking") {
       const delivery = await this.reconcile(

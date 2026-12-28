@@ -207,6 +207,46 @@ async function shop(
   };
 }
 
+test("a granted goal waiting for a person keeps a visible wait and a fallback check", async () => {
+  const observation = "Waiting to hear back from Vale.";
+  const next = { kind: "waiting", for: "person", text: "A reply from Vale" };
+  const w = await shop(
+    [
+      ...finish({ observation, next }).slice(0, 1),
+      ...finish({ observation, next: { ...next, at: at(2) } }),
+      ...finish({ observation: "No answer yet.", next: { ...next, at: at(6) } }),
+    ],
+    { once: true },
+  );
+  const goal = w.read();
+  expect(
+    w.store.allowGrant(
+      w.id,
+      {
+        expectedRevision: goal.revision,
+        grant: {
+          what: "Ask Vale about the sale",
+          actions: ["message"],
+          contacts: [{ role: "Vale" }],
+        },
+      },
+      { by: "kate", turn: goal.origin!, sources: [] },
+    ).ok,
+  ).toBe(true);
+  expect(await w.check(0)).toMatchObject({
+    state: "waiting",
+    waitingFor: { text: next.text },
+    nextWakeAt: at(2),
+  });
+  expect(JSON.stringify(w.provider.requests[1])).toContain("next.at");
+  expect(await w.check(2)).toMatchObject({
+    state: "waiting",
+    waitingFor: { text: next.text },
+    nextWakeAt: at(6),
+  });
+  expect(w.deliveries).toEqual([]);
+});
+
 test("a private offer and an announcement are quiet, a public sale ends the watch and posts once", async () => {
   const w = await shop([
     look,

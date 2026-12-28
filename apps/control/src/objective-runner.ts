@@ -359,6 +359,9 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
     const base = shopping ? purchaseFinish : finishSchema;
     const finish = grant
       ? base.extend({
+          next: finishSchema.shape.next.describe(
+            "When waiting for a reply, kind waiting, for person, text and at show the owner who owes an answer and when you'll look again if none comes. A reply wakes you sooner. Si esperas respuesta, indica a quién esperas y cuándo volverás a mirar si no llega. Una respuesta te avisa antes.",
+          ),
           message: finishSchema.shape.message.describe(
             "Your private report when settled, stuck or outside the grant, or something the owner can act on. Progress belongs in observation. El resultado o lo que haga falta decidir. Los avances quedan en observation.",
           ),
@@ -573,6 +576,13 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
               input.next = { kind: "waiting", for: "owner", text: input.message };
           }
           if (input.outcome === "completed") {
+            const awaitsReply = next
+              ? next.kind === "waiting" && next.for === "person"
+              : waiting?.kind === "person";
+            if (grant && !input.end && awaitsReply && !next?.at && !objective.every)
+              return denied(
+                "Choose next.at for a follow-up if the person doesn't reply. Keep the wait visible with kind waiting and for person.",
+              );
             if (!input.end && !input.next && !objective.every && !objective.waitingFor)
               return denied(
                 "Choose the next look, say what you're waiting for or give the result.",
