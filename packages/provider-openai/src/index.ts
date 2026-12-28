@@ -2061,6 +2061,44 @@ const isOutcome = ({ outcomeKnownAt, isForHer }: UnheardAnswer) =>
 const cameAfter = ({ atMs = -Infinity }: UnheardAnswer, turn?: DialogueTurn) =>
   (turn?.endMs ?? Infinity) <= atMs;
 
+/** What they asked for, or asked her, that it can answer. */
+const requestsFor = ({ isAsked, about, answers, request }: UnheardAnswer): string[] =>
+  isAsked ? [about] : ((answers || request)?.split("\n") ?? []);
+
+/**
+ * The turns in which they made each request, by its words. The work under `id` was handed over with
+ * a turn. After a restart or on another connection only the words are left. If they said these more
+ * than once, each may be the one, and all that she told since the first time counts. It is looked up
+ * once, as the answer enters the call, so that no later turn with the same words is taken for it.
+ */
+function turnsOf(call: ActiveCall, answer: UnheardAnswer, id?: string) {
+  const handed = [...(call.handedOver?.values() ?? [])];
+  const first = id === undefined ? undefined : call.handedOver?.get(id);
+  return new Map(
+    requestsFor(answer).map((words, index) => {
+      const isIt = ({ role, text }: DialogueTurn) => role === "user" && text === words;
+      const own = (index === 0 && first) || handed.findLast(isIt);
+      const same = call.dialogue.filter(isIt);
+      return [words, answer.isAsked ? same.slice(-1) : own ? [own] : same] as const;
+    }),
+  );
+}
+
+/**
+ * Which turns cannot settle it. They cannot have heard an answer by the words in which they asked
+ * for it, nor by what came before these. If it can answer several requests, none of these settles
+ * it, but she may have told what came of one before they asked for the next.
+ */
+function beforeRequest(call: ActiveCall, answer: UnheardAnswer) {
+  const { requestedIn, isForHer } = answer;
+  const requests = isForHer ? [] : requestsFor(answer);
+  if (!requestedIn || !requests.length) return () => false;
+  const turns = requests.map((words) => requestedIn.get(words) ?? []);
+  const first = Math.min(...turns.map(([turn]) => call.dialogue.findIndex((one) => one === turn)));
+  const early = new Set<object>([...call.dialogue.slice(0, Math.max(0, first)), ...turns.flat()]);
+  return (turn: DialogueTurn) => early.has(turn);
+}
+
 const wordsIn = (turn: DialogueTurn) => () => (isKept(turn) ? turn.text : undefined);
 
 /** The turns in which it is looked for whether she has told an answer. */
@@ -3284,6 +3322,7 @@ export class OpenAiLiveGateway {
           ? [...swapFrom.results]
           : [...(preSnapshot?.results ?? swapFrom.results)];
         call.unheard = swapFrom.unheard.carried();
+        this.bindRequests(call);
         call.looks = this.looksLeft(swapFrom);
         call.background = [...swapFrom.background];
         call.watchFacts = forNewConnection(swapFrom.watchFacts);
@@ -3389,7 +3428,10 @@ export class OpenAiLiveGateway {
         call.sources.add("kept-out");
         this.diagnose(call, "call.forked", { providerSessionId });
       }
-      if (input.isMediaReconnect) this.carryOver(call, input.stillUnheard);
+      if (input.isMediaReconnect) {
+        this.carryOver(call, input.stillUnheard);
+        this.bindRequests(call);
+      }
       if (this.resets.get(input.voiceSessionId) === resets)
         void this.findUnsavedWishes(call, input.untouchedRequests ?? []);
       this.leftOver.delete(input.voiceSessionId);
@@ -5269,7 +5311,7 @@ export class OpenAiLiveGateway {
     if (turn.analysis || turn.hiddenReplies || this.isForgotten(call, turn)) return;
     if (!this.opts.judgeHeard || !this.isOwnersCall(call) || !text.trim()) return;
     turn.isFollowed = true;
-    call.unheard.asked(text, endMs, isOpen);
+    call.unheard.asked(turn, endMs, isOpen);
     this.awaitSilence(call);
   }
 
@@ -5566,17 +5608,13 @@ export class OpenAiLiveGateway {
     const started = Date.now();
     const readToMs = recent.findLast(({ role }) => role === "assistant")?.endMs;
     const read = recent.filter(isKept);
-    // Where what they asked ends. Nothing from before it can answer it.
-    const askedAt = (answer: UnheardAnswer) =>
-      answer.isAsked
-        ? read.findLastIndex(({ role, text }) => role === "user" && text === answer.about)
-        : -1;
+    const isBeforeRequest = asked.map(({ answer }) => beforeRequest(call, answer));
     // Each turn is read once for an answer, unless the judge was unsure of it. So what they go on to
     // speak of settles nothing that nobody has told. The words that they are finishing count only
     // if they settle it, and are read again as a turn.
-    const unread = asked.map(({ answer }) => [
+    const unread = asked.map(({ answer }, place) => [
       ...read.flatMap((turn, index) =>
-        answer.read?.has(turn) || index <= askedAt(answer) || !this.canTell(call, turn, answer)
+        answer.read?.has(turn) || isBeforeRequest[place]!(turn) || !this.canTell(call, turn, answer)
           ? []
           : [index],
       ),
@@ -9473,6 +9511,7 @@ export class OpenAiLiveGateway {
     const { inputClockOrigin } = call;
     const atMs = inputClockOrigin === undefined ? -Infinity : givenAtMs - inputClockOrigin;
     call.unheard.follow({ sentAt: givenAtMs, ...result, turns: 0 }, atMs);
+    this.bindRequests(call);
     this.awaitSilence(call);
   }
 
@@ -10101,6 +10140,11 @@ export class OpenAiLiveGateway {
     of.watchFacts.delete(key);
     of.watchPending.delete(key);
     if (fact && isWaiting(fact)) fact.onDropped?.();
+  }
+
+  /** For what has just entered the call, before anything else is said on it. */
+  private bindRequests(call: ActiveCall): void {
+    for (const answer of call.unheard.unbound()) answer.requestedIn = turnsOf(call, answer);
   }
 
   /**
@@ -12017,10 +12061,11 @@ export class OpenAiLiveGateway {
       dialogue.push({ ...assistant, role: "assistant", text: assistant.text.trim() });
     const { startMs: askedMs = Infinity } = asked;
     const hasReplied = dialogue.some(
-      ({ role, startMs = -Infinity }) => role === "assistant" && startMs >= askedMs,
+      ({ role, startMs = -Infinity }) => role === "assistant" && startMs > askedMs,
     );
+    // The question itself tells them nothing.
     const unread = dialogue.flatMap((turn, index) =>
-      (turn.startMs ?? -Infinity) >= askedMs && this.canTell(call, turn, result) ? [index] : [],
+      (turn.startMs ?? -Infinity) > askedMs && this.canTell(call, turn, result) ? [index] : [],
     );
     if (!hasReplied || !unread.length) return false;
     const { voiceSessionId, providerSessionId } = call;
@@ -12190,6 +12235,7 @@ export class OpenAiLiveGateway {
         onHeard: input.onHeard,
         onTold: input.onTold,
       };
+      answer.requestedIn = turnsOf(call, answer, id);
       call.unheard.sent(last, answer);
     };
     const told = (result: string) => {
@@ -12282,6 +12328,7 @@ export class OpenAiLiveGateway {
         onHeard,
         onTold,
       };
+      answer.requestedIn = turnsOf(call, answer, id);
       const { answeredMeanwhile } = outputPrompts;
       if (!this.noteAnswers(call, "thinking", [answer], () => answeredMeanwhile).length)
         throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
