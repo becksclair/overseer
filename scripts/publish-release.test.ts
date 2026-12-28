@@ -352,7 +352,7 @@ test("keeps the two releases before stable and the one with its Mac build", asyn
   const { root, channel, withoutMac, stage } = await releaseChannel("overseer-prune-");
   const signed = { linuxArch: "x64", linuxSigner: "a".repeat(64) };
   const releases = join(root, "releases");
-  const kept = async () => (await readdir(releases)).sort();
+  const kept = async () => (await readdir(releases)).toSorted();
   const release = async (tag: string, options = {}) => {
     const run = "withoutMac" in options ? withoutMac : channel;
     expect(run("register", tag, await stage(tag, { ...signed, ...options })).exitCode).toBe(0);
