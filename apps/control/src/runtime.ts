@@ -17160,9 +17160,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               trigger: "read-only",
               allowVoicePlugins: !externalPhoneSession,
               isCurrent: isCurrentCall,
-              ...(phoneObjectives
-                ? { phoneObjectives }
-                : isPrivateConversation(voiceSessionId) && { ownerHolds }),
+              ...(phoneObjectives && { phoneObjectives }),
+              ...(isPrivateConversation(voiceSessionId) && { ownerHolds }),
             }
           : undefined,
     });

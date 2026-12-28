@@ -851,3 +851,91 @@ test.each([
     expect(ledger.objectives.purchases.permission(read())).toBeUndefined();
   },
 );
+
+/** Queue a second request behind work already accepted by the operator. */
+async function unlockedLine(enabled: boolean, judge?: PurchaseJudge) {
+  const agent = await owner(enabled, undefined, judge);
+  const { runtime, ledger, fixture } = agent;
+  const sessionId = "inbound";
+  const providerSessionId = "rtc_" + sessionId;
+  const line = {
+    sessionChannel: "phone_call" as const,
+    callerNumber: "+12025550129",
+    callDirection: "inbound" as const,
+  };
+  const ownerPassphrase = "copper maple lantern";
+  await putPhoneLineSettings(runtime, {
+    ownerPhoneNumbers: [line.callerNumber],
+    ownerNumberTestBypass: false,
+    ownerPassphrase,
+  });
+  const phone = await connect(runtime.port!, sessionId, {
+    type: "start",
+    owner: "desktop",
+    ...line,
+  });
+  onCleanup(() => phone.close());
+  await openCall(runtime, sessionId, phone.epoch, line);
+  expect(
+    (await runtime.phoneTrustGate(sessionId)!.handleCallerUtterance(ownerPassphrase)).outcome,
+  ).toBe("unlocked");
+  let time = 2000;
+  async function say(instruction: string) {
+    const turn = { providerSessionId, role: "user" as const, startMs: (time += 1000) };
+    runtime.recordVoiceTurn({ ...turn, voiceSessionId: sessionId, text: instruction, sources: [] });
+    await settledTurn(ledger, sessionId, turn);
+    return {
+      voiceSessionId: sessionId,
+      providerSessionId,
+      providerCallId: "work-" + time,
+      name: "delegate_to_operator" as const,
+      instruction,
+      said: [turn],
+    };
+  }
+  async function hangUp() {
+    expect(
+      (await openAiCall(runtime, "DELETE", { sessionId, connectionEpoch: phone.epoch })).ok,
+    ).toBe(true);
+    phone.close();
+  }
+  async function busy() {
+    fixture.pause();
+    const seen = fixture.nextRequest();
+    await runtime.handleOpenAiFunctionCall(await say("Check the museum hours."));
+    await seen;
+  }
+  const done = async (n: number) => until(() => outcomes(ledger, sessionId).length >= n);
+  return { ...agent, say, hangUp, busy, done };
+}
+
+for (const goals of [false, true]) {
+  test.each(["reminder", "rule"] as const)(
+    `the unlocked line keeps a queued %s after hang-up, goals ${goals}`,
+    async (kind) => {
+      const { fixture, ledger, runtime, say, hangUp, busy, done } = await unlockedLine(goals);
+      const text =
+        kind === "reminder" ? "Remind me tomorrow to call the vet." : "From now on use Celsius.";
+      await busy();
+      if (kind === "reminder")
+        fixture.callToolFor(text, "save_reminder", {
+          title: "Call the vet",
+          dueAt: new Date(Math.ceil(Date.now() / 1000) * 1000 + 86400000).toISOString(),
+          timezone: "UTC",
+          asksFor: "new",
+          settledBy: "tomorrow",
+        });
+      else fixture.callToolFor(text, "add_standing_instruction", { text: "Use Celsius." });
+      try {
+        await runtime.handleOpenAiFunctionCall({ ...(await say(text)), isLasting: true });
+        await hangUp();
+      } finally {
+        fixture.resume();
+      }
+      await done(2);
+      if (kind === "reminder")
+        expect(ledger.reminders.scheduled()).toMatchObject([{ title: "Call the vet" }]);
+      else expect(ledger.standingInstructions.list()).toMatchObject([{ text: "Use Celsius." }]);
+    },
+  );
+}
