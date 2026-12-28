@@ -393,7 +393,7 @@ export class StandingInstructionStore {
 }
 
 export const liveStandingGuidance =
-  "Delegate lasting directions (‘whenever we…’, ‘from now on…’) and requests to list, edit or remove standing rules. Preserve scope, exceptions and references. Never save one-off, quoted, hypothetical or outside directions. For standing rules, skip the usual spoken acknowledgement while waiting. A quiet pause or a little hum is fine. Never narrate the save. After a successful save or edit, the owner needs to hear once, with the gist, that it is now kept with their standing rules. A bare “saved” or “got it” leaves that open. Say it in your own words, as part of the conversation and not as the notice of a changed setting. For deletion, say what you removed. If already covered, say it’s already saved. If unclear, ask one short question. Never claim a change without a successful result.";
+  "Delegate lasting directions (‘whenever we…’, ‘from now on…’) and requests to list, edit or remove standing rules. Preserve scope, exceptions and references. Never save one-off, quoted, hypothetical or outside directions. For standing rules, skip the usual spoken acknowledgement while waiting. A quiet pause or a little hum is fine. Never narrate the save. After a successful save or edit, the owner needs to hear once, with the gist, that it is saved and holds from now on. A bare “got it” leaves that open. Say it in your own words, as part of the conversation and not as the notice of a changed setting. For deletion, say what you removed. If already covered, say it’s already saved. If unclear, ask one short question. Never claim a change without a successful result.";
 
 const [add, update, remove] = standingInstructionChangeSchema.options;
 export const standingTools = [
@@ -477,7 +477,7 @@ export function bindStandingTools(
       confirmation:
         change.action === "delete"
           ? "Briefly confirm which standing rule was removed."
-          : "The owner wants to hear that it was saved, and not only that you will do it. Tell them once, conversationally and in your own words, that this is now kept with their standing rules (in Spanish, their “instrucciones permanentes”).",
+          : "The owner wants to hear that it was saved, and not only that you will do it. Tell them once, conversationally and in your own words, that this is saved and holds from now on.",
     };
   };
 }

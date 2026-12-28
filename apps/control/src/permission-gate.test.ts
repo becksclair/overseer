@@ -1125,7 +1125,7 @@ test("owner voice and typed tools share Settings, with no writes on wakes, repla
   }
   expect(await invoke(voice, name, { text })).toMatchObject({
     saved: true,
-    confirmation: expect.stringContaining("standing rules"),
+    confirmation: expect.stringContaining("holds from now on"),
   });
   const [row] = gate.ledger.standingInstructions.list();
   expect(row).toMatchObject({ text, revision: 1, createdBy: "assistant" });
