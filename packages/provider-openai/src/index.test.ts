@@ -3251,19 +3251,25 @@ describe("OpenAiLiveGateway", () => {
     });
   });
 
-  test("passes a wrap-up question to the voice model with a silent cue to yield the floor", async () => {
-    const live = harness();
-    await live.start();
-    const summary = "I’ve queued your selection for when we hang up. Anything else?";
-    await live.gateway.sendFunctionOutput({
-      voiceSessionId: "voice-1",
-      providerSessionId: "live_1",
-      providerCallId: "local",
-      output: { status: "completed", summary },
+  for (const [language, ending] of [
+    ["en", "End your turn on the question and wait silently."],
+    ["es-ES", "Termina tu turno en la pregunta y espera en silencio."],
+  ] as const)
+    test(`passes a wrap-up question on with a silent cue that ends on yielding the floor in ${language}`, async () => {
+      const live = harness({ language });
+      await live.start();
+      const summary = "I’ve queued your selection for when we hang up. Anything else?";
+      await live.gateway.sendFunctionOutput({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        providerCallId: "local",
+        output: { status: "completed", summary },
+      });
+      // It goes with every result. What they may answer to the question is not in it, because she
+      // took their next words for that answer after results that had asked nothing.
+      expect(live.appends("thinking").at(-1)?.content).toEndWith(ending);
+      expect(live.appends("commentary").at(-1)?.content).toBe(summary);
     });
-    expect(live.appends("thinking").at(-1)?.content).toContain("wait silently");
-    expect(live.appends("commentary").at(-1)?.content).toBe(summary);
-  });
 
   test("a result the socket fails to send is reported as not delivered", async () => {
     const live = harness();
