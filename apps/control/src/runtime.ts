@@ -17476,10 +17476,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             forceExclude,
           },
         );
-        if (!isSameLiveCall()) return;
-        if (authResult.outcome === "unlocked") {
+        // The gateway can flush this turn during hang-up, too late to unlock the line.
+        if (authResult.outcome === "unlocked" && isSameLiveCall())
           handlePhoneUnlocked(turn.voiceSessionId, capturedEntry, authResult.upgradeEvent);
-        } else if (authResult.outcome === "locked_out") {
+        if ("discardedWords" in authResult && authResult.discardedWords)
+          jobAlerts.spokeWhileUnlocking(turn.voiceSessionId, turnId);
+        if (!isSameLiveCall()) return;
+        if (authResult.outcome === "locked_out") {
           const snap = capturedEntry.gate.snapshot();
           handlePhoneLockout(turn.voiceSessionId, capturedEntry, {
             callId: snap.callId,

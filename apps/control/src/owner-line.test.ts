@@ -11,7 +11,12 @@ import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import { openCall, putPhoneLineSettings, settledTurn } from "./phone-runtime-fixture.ts";
+import {
+  FakePhoneRealtime,
+  openCall,
+  putPhoneLineSettings,
+  settledTurn,
+} from "./phone-runtime-fixture.ts";
 import { startTypedWork, type Step, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -23,8 +28,9 @@ const line = {
   callerNumber: "+12025550129",
   callDirection: "inbound" as const,
 };
-async function setup() {
-  const work = await startTypedWork({}, { isOn: true });
+async function setup({ unlock = true } = {}) {
+  const calls = new FakePhoneRealtime();
+  const work = await startTypedWork({ openAiRealtime: calls }, { isOn: true });
   const { runtime, ledger } = work;
   enrollPhone(ledger, "pocket");
   const { socket } = await work.owner("chat", "pocket", {
@@ -59,8 +65,10 @@ async function setup() {
     await settledTurn(ledger, sessionId, turn);
     return turn;
   }
-  await say(passphrase);
-  expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+  if (unlock) {
+    await say(passphrase);
+    expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+  }
   const ask = async (instruction: string, steps: Step[]) => {
     work.follow(steps);
     await runtime.handleOpenAiFunctionCall({
@@ -73,7 +81,7 @@ async function setup() {
     });
   };
   const finished = () => outcomes(ledger, sessionId).length;
-  return { work, ledger, ask, finished, socket, screen, phone };
+  return { work, ledger, ask, finished, socket, screen, phone, calls, providerSessionId };
 }
 
 test("the verified owner reads shared pointers without adding the phone line to chat", async () => {
@@ -192,4 +200,55 @@ test("an owner who opens their app later gets the pending card", async () => {
   back.elsewhere(reply);
   expect(await back.reply(reply)).toMatchObject({ type: "command" });
   await until(() => finished() === 1);
+});
+
+for (const ending of [true, false])
+  test(`words with the passphrase are kept private and the owner is told (hanging up: ${ending})`, async () => {
+    const { work, ledger, phone, calls, providerSessionId } = await setup({ unlock: false });
+    const turn = {
+      voiceSessionId: sessionId,
+      providerSessionId,
+      startMs: 1000,
+      role: "user" as const,
+      text: passphrase + ". Cancel the ferry.",
+      sources: [],
+    };
+    const record = () => work.runtime.recordPhoneTurn(turn);
+    if (ending) {
+      let saving: Promise<void> | undefined;
+      const close = calls.closeCall.bind(calls);
+      calls.closeCall = (id) => {
+        saving = record();
+        close(id);
+      };
+      expect(
+        (await openAiCall(work.runtime, "DELETE", { sessionId, connectionEpoch: phone.epoch })).ok,
+      ).toBe(true);
+      expect(saving).toBeDefined();
+      await saving;
+    } else {
+      await record();
+      expect(work.runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+    }
+    const notice = ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+    expect(notice).toMatchObject([{ summary: expect.stringContaining("again") }]);
+    const saved = JSON.stringify([notice, await settledTurn(ledger, sessionId, turn)]);
+    expect(saved).not.toContain("maple");
+    expect(saved).not.toContain("ferry");
+    expect(work.requests).toEqual([]);
+  });
+
+test("no request notice for a failed attempt or just the passphrase", async () => {
+  const { work, ledger, providerSessionId } = await setup({ unlock: false });
+  for (const [idx, text] of ["Please cancel the ferry.", passphrase + "!"].entries())
+    await work.runtime.recordPhoneTurn({
+      voiceSessionId: sessionId,
+      providerSessionId,
+      startMs: idx * 1000,
+      role: "user",
+      text,
+      sources: [],
+    });
+  expect(work.runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+  expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toEqual([]);
 });
