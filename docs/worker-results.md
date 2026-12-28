@@ -551,7 +551,7 @@ that tells the owner of it reads that: the alert, Kate as she writes, a later ca
 what they were told in the chat since, which can settle more of it. What was left for the voice counts
 as a part of its own. So does each standing rule and each reminder that the job saved, changed or
 removed, from the records and not from the answer: it is told unless she said so on a call, or the answer
-that they have read or are about to get says it. Seeing the chat alone does not settle it, and it is let
+that they have read or are about to get says it. Words of hers that they talked over do not count for it. Seeing the chat alone does not settle it, and it is let
 go once it no longer stands like that, as when a reminder has come up. The records are read again right
 before it is told. Only what Overseer keeps itself is told like this. What a plugin saved, such as a
 calendar entry or a note, is told by the answer. The judge also says whether the result asks the owner something. It is not asked about a

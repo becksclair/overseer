@@ -351,7 +351,11 @@ function judging(name: string) {
   };
   return { judged, options };
 }
-const says = ({ work }: Pick<Awaited<ReturnType<typeof onCall>>, "work">, text: string) =>
+const says = (
+  { work }: Pick<Awaited<ReturnType<typeof onCall>>, "work">,
+  text: string,
+  how: { spokenOver?: true } = {},
+) =>
   work.runtime.recordVoiceTurn({
     voiceSessionId: "mac",
     providerSessionId: "rtc_mac",
@@ -359,6 +363,7 @@ const says = ({ work }: Pick<Awaited<ReturnType<typeof onCall>>, "work">, text: 
     text,
     startMs: 1_000,
     sources: [],
+    ...how,
   });
 const inInbox = (ledger: Ledger) =>
   ledger.phoneErrands.listInboxItems({ kind: "job_result" }).map(({ summary }) => summary);
@@ -378,14 +383,20 @@ describe.each([
       ends = NORA,
       isHeard = false,
       since,
-    }: { ends?: string; isHeard?: boolean; since?: (ledger: Ledger) => void } = {},
+      ...how
+    }: {
+      ends?: string;
+      isHeard?: boolean;
+      since?: (ledger: Ledger) => void;
+      spokenOver?: true;
+    } = {},
   ) {
     const { judged, options } = judging(thing.name);
     const at = await onCall(undefined, options);
     const { work, voice, asks, results, hangUp } = at;
     await asks([thing.step, { says: ends }]);
     await until(() => results().length > 0);
-    says(at, said);
+    says(at, said, how);
     if (isHeard) voice.followed[0]!.result.onTold!();
     since?.(work.ledger);
     expect((await hangUp()).status).toBe(200);
@@ -401,6 +412,14 @@ describe.each([
 
   test("is not if she said it", async () => {
     expect((await saved(`${NORA} And that is done for the ${thing.name}.`)).items).toEqual([]);
+  });
+
+  test("is there if they talked over her as she said it, and no judge takes that for heard", async () => {
+    const { judged, items } = await saved(`${NORA} And that is done for the ${thing.name}.`, {
+      spokenOver: true,
+    });
+    expect(items).toEqual([thing.shown]);
+    expect(judged.map(({ result }) => result)).toEqual([NORA]);
   });
 
   test("is not if they had heard it on the call, and nobody asks again", async () => {
@@ -440,9 +459,12 @@ describe("a reminder that nobody spoke of on the call", () => {
       "Your reminder “Water the tulips” is set for Saturday, 3 January 2099 at 19:00 (Europe/Madrid).",
     ],
     [
-      "that it is paused",
-      (listed) => [["change_reminder", { ...listed, paused: true }]],
-      "Your reminder “Water the tulips” is paused.",
+      "that it is paused, and the time it was moved to",
+      (listed) => [
+        ["change_reminder", { ...listed, paused: true }],
+        ["change_reminder", { ...listed, revision: 2, dueAt: AT_SEVEN }],
+      ],
+      "Your reminder “Water the tulips” is paused. Once resumed, it is set for Saturday, 3 January 2099 at 19:00 (Europe/Madrid).",
     ],
     [
       "that it is deleted",
@@ -470,6 +492,8 @@ describe("a reminder that nobody spoke of on the call", () => {
     await at.asks([SAVE, MESSAGE, waitsAgain, { says: "Nora has her answer." }]);
     const card = await desk.card();
     await at.waits();
+    // They talked over her, which nobody but the ledger knows after a restart.
+    says(at, "And the tulips are saved.", { spokenOver: true });
     await at.hangUp();
     const told = () => inInbox(work.ledger).filter((text) => text.includes("Water the tulips"));
     // The request goes on, so what it says at its end can still tell them.
@@ -1726,6 +1750,7 @@ describe("what a tool has done", () => {
       [
         "Your reminder “Water the tulips” is set for Saturday, 3 January 2099 at 17:00 (Europe/Madrid).",
         "Your reminder “Water the tulips” repeats, next on Saturday, 3 January 2099 at 17:00 (Europe/Madrid).",
+        "Your reminder “Water the tulips” is paused. Once resumed, it is set for Saturday, 3 January 2099 at 17:00 (Europe/Madrid).",
         "Your reminder “Water the tulips” is paused.",
         "Your reminder “Water the tulips” is deleted.",
       ],
@@ -1735,6 +1760,7 @@ describe("what a tool has done", () => {
       [
         "Tu recordatorio «Water the tulips» está puesto para el sábado, 3 de enero de 2099, 17:00 (Europe/Madrid).",
         "Tu recordatorio «Water the tulips» se repite, la próxima vez el sábado, 3 de enero de 2099, 17:00 (Europe/Madrid).",
+        "Tu recordatorio «Water the tulips» está en pausa. Cuando lo reanudes, quedará puesto para el sábado, 3 de enero de 2099, 17:00 (Europe/Madrid).",
         "Tu recordatorio «Water the tulips» está en pausa.",
         "Tu recordatorio «Water the tulips» está borrado.",
       ],
@@ -1749,10 +1775,12 @@ describe("what a tool has done", () => {
       revision: 1,
       runCount: 0,
     } as const;
+    const { dueAt: _next, ...every } = { ...once, kind: "recurring", cron: "0 17 * * *" } as const;
     const stands = [
       { did: "saved", reminder: once },
-      { did: "changed", reminder: { ...once, kind: "recurring", cron: "0 17 * * *" } },
+      { did: "changed", reminder: { ...every, dueAt: once.dueAt } },
       { did: "changed", reminder: { ...once, pausedAt: once.createdAt } },
+      { did: "changed", reminder: { ...every, pausedAt: once.createdAt } },
       { did: "deleted", reminder: once },
     ] as const;
     expect(stands.map((one) => savedForOwner({ kind: "reminder", ...one }))).toEqual([...told]);

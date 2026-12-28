@@ -775,8 +775,9 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         : `Your standing instructions now say: “${saved.text}”`;
     const { cron, dueAt, timezone, title } = saved.reminder;
     if (saved.did === "deleted") return `Your reminder “${title}” is deleted.`;
-    if ("pausedAt" in saved.reminder) return `Your reminder “${title}” is paused.`;
     const when = dueAt && `${spokenTime(Date.parse(dueAt), timezone)} (${timezone})`;
+    if ("pausedAt" in saved.reminder)
+      return `Your reminder “${title}” is paused.${when ? ` Once resumed, it is set for ${when}.` : ""}`;
     return `Your reminder “${title}” ${cron ? `repeats${when ? `, next on ${when}` : ""}` : `is set for ${when}`}.`;
   },
   additionUnconfirmed:

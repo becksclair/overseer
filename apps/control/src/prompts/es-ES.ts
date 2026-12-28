@@ -455,8 +455,9 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         : `Tus instrucciones permanentes ahora dicen: «${saved.text}»`;
     const { cron, dueAt, timezone, title } = saved.reminder;
     if (saved.did === "deleted") return `Tu recordatorio «${title}» está borrado.`;
-    if ("pausedAt" in saved.reminder) return `Tu recordatorio «${title}» está en pausa.`;
     const when = dueAt && `el ${spokenTime(Date.parse(dueAt), timezone, "es-ES")} (${timezone})`;
+    if ("pausedAt" in saved.reminder)
+      return `Tu recordatorio «${title}» está en pausa.${when ? ` Cuando lo reanudes, quedará puesto para ${when}.` : ""}`;
     return `Tu recordatorio «${title}» ${cron ? `se repite${when ? `, la próxima vez ${when}` : ""}` : `está puesto para ${when}`}.`;
   },
   additionUnconfirmed:

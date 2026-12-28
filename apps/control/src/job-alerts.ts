@@ -485,9 +485,9 @@ export class JobAlerts {
     const knownAt = this.options.outcomeKnownAt(sessionId, key);
     const isOutcome = knownAt !== undefined;
     const readSaid = () =>
-      this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared, knownAt);
+      this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared, { knownAt });
     const said = readSaid();
-    const asked = this.#saidSince(sessionId, since, "UserTurnFinal", cleared, knownAt);
+    const asked = this.#saidSince(sessionId, since, "UserTurnFinal", cleared, { knownAt });
     // Whether something was said about the outcome, or whether it asks the owner something, only a
     // model can tell. Without words on a call, a failure leaves nothing to decide.
     const isOpen = said.length > 0 || asked.length > 0 || later.length > 0 || !hasFailed;
@@ -537,7 +537,10 @@ export class JobAlerts {
       open.every(
         (part) => !part.of?.failed && verdict?.doubtful?.includes(parts.indexOf(part)) === true,
       );
-    const saved = await this.#openSaved(
+    /** They can remove it, or the reminder can come up, until they are told. */
+    const holds = (part: Part) =>
+      !part.saved || this.options.savedNews?.(sessionId, part.saved) !== undefined;
+    const openSaved = await this.#openSaved(
       row,
       // What they have read of the answer, or are about to be told, can say it as well. What only
       // waits in the inbox tells them nothing yet.
@@ -547,9 +550,7 @@ export class JobAlerts {
       commandId,
     );
     if (isTooEarly()) return;
-    /** They can remove it, or the reminder can come up, until they are told. */
-    const holds = (part: Part) =>
-      !part.saved || this.options.savedNews?.(sessionId, part.saved) !== undefined;
+    const saved = openSaved.filter(holds);
     open = [
       ...open.filter((part) => !isAnswer(part)),
       ...saved,
@@ -715,8 +716,11 @@ export class JobAlerts {
       const news = savedNews?.(sessionId, saved);
       return news ? [{ ...news, saved }] : [];
     });
-    // No approval was needed for them, so she can have told them at any time.
-    const said = this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared);
+    // No approval was needed for them, so she can have told them at any time. What they talked over
+    // did not tell them on the call either.
+    const said = this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared, {
+      isHeardWhole: true,
+    });
     if (read) said.push(read);
     if (!judge || !parts.length || !said.length || cleared.at >= since || !isReadable) return parts;
     const texts = parts.map(({ text }) => text);
@@ -935,26 +939,31 @@ export class JobAlerts {
 
   /**
    * What either of them said on calls of this conversation since then, for a judge to read. With
-   * `knownAt`, only what began once that was known.
+   * `knownAt`, only what began once that was known. With `isHeardWhole`, nothing that the other
+   * talked over.
    */
   #saidSince(
     sessionId: string,
     at: string,
     turn: "AssistantTurnFinal" | "UserTurnFinal",
     cleared: Cleared,
-    knownAt?: number,
+    { knownAt, isHeardWhole }: { knownAt?: number | undefined; isHeardWhole?: true } = {},
   ): string[] {
     const heardFrom = this.#heardFrom.get(sessionId);
     return this.#database
-      .query<{ eventId: string; sequence: number; text: string }, [string, string, string]>(
+      .query<
+        { eventId: string; sequence: number; text: string },
+        [string, string, string, boolean]
+      >(
         `SELECT event_id AS eventId, sequence, envelope_json->>'$.payload.text' AS text
          FROM session_events
          WHERE session_id = ? AND event_type = ? AND created_at >= ?
            AND envelope_json->>'$.source' = 'openai'
            AND envelope_json->>'$.ingestionPolicy' IS NOT 'exclude'
+           AND NOT (? AND envelope_json->>'$.payload.spokenOver' IS TRUE)
          ORDER BY sequence`,
       )
-      .all(sessionId, turn, at)
+      .all(sessionId, turn, at, isHeardWhole === true)
       .flatMap((said) => {
         if (cleared.hides(said)) return [];
         if (knownAt !== undefined && (heardFrom?.get(said.eventId) ?? -Infinity) < knownAt)
