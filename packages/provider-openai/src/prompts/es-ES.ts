@@ -89,7 +89,19 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     `Un código o un número que acabas de decir te ha salido mal, aunque lo tenías bien. Lo que querías decir: «${said}» Lo que se ha oído: «${heard}» El que hay que arreglar: «${code}» Puede que estén apuntando el que no es, así que corrígelo ahora con tus palabras, como cuando te das cuenta de que se te ha trabado la lengua. Si ya lo tienen bien, déjalo.`,
 
   folded:
-    "Este traspaso trataba del mismo trabajo que la petición anterior. No des por hecho que llegó al operador ni que se completó sin un recibo. No hace falta una respuesta aparte.",
+    "Este traspaso no ha puesto en marcha nada propio. Sigue valiendo lo último que se te dijo sobre estas palabras. No hace falta una respuesta aparte.",
+  foldedInto: {
+    completed:
+      "Esto se atendió junto con la petición anterior, y ese trabajo está terminado. A continuación tienes lo que ha salido de él. No hace falta una respuesta aparte.",
+    failed:
+      "Esto se atendió junto con la petición anterior, y ese trabajo ha fallado. A continuación tienes qué ha ido mal. No hace falta una respuesta aparte.",
+    cancelled:
+      "Esto se atendió junto con la petición anterior, y ese trabajo se ha detenido. A continuación tienes lo que se sabe de él. No hace falta una respuesta aparte.",
+    not_started:
+      "Esto se atendió junto con la petición anterior, y ese trabajo no se ha empezado. A continuación tienes el motivo. No hace falta una respuesta aparte.",
+  },
+  additionOpen:
+    "El trabajo al que iba a añadirse esto ha terminado. Aún no se sabe si esto llegó a tiempo, y se te dirá si no llegó. A continuación tienes cómo ha terminado el trabajo. No hace falta una respuesta aparte.",
   visualArmedNote:
     "Hay una captura de pantalla preparada para su próxima pregunta. Acusa recibo brevemente y espera al resultado visual; no respondas a ciegas ni digas que no puedes ver su pantalla.",
   androidScreenOfferNote:

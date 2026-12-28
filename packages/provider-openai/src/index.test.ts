@@ -35,6 +35,8 @@ import { budget, memorable } from "./gateway-fixture.ts";
 
 ownClock();
 
+const EN = openAiPrompts("en");
+
 const SDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n";
 const TIMING = {
   startupMs: 1_000,
@@ -1217,6 +1219,84 @@ describe("OpenAiLiveGateway", () => {
     expect(JSON.stringify(live.appends("commentary"))).not.toContain("was cancelled");
   });
 
+  const { folded: NOTHING_OF_ITS_OWN, foldedInto: WENT_INTO, additionOpen } = EN;
+
+  test.each([
+    ["completed", { status: "completed", summary: "There are two replies." }],
+    ["failed", { status: "failed", error: "The network is down." }],
+    ["cancelled", { status: "cancelled" }],
+    ["not_started", { status: "unavailable" }],
+  ] as const)(
+    "a handoff of the same words learns that the work is over: %s",
+    async (end, output) => {
+      const live = harness();
+      await live.start();
+      try {
+        live.say("Count the replies.");
+        live.delegate("first");
+        live.delegate("again");
+        await Bun.sleep(35);
+        await live.gateway.sendFunctionOutput({
+          voiceSessionId: "voice-1",
+          providerSessionId: "live_1",
+          providerCallId: "first",
+          output,
+        });
+        const [closed, result] = live.appends("commentary");
+        expect(closed).toMatchObject({ delegation_id: "again", content: WENT_INTO[end] });
+        expect(result).toMatchObject({ delegation_id: "first" });
+
+        // Nothing runs any more, and she was told what came of it.
+        live.delegate("late");
+        const late = () => live.appends("commentary").find((n) => n.delegation_id === "late");
+        await until(() => late() !== undefined);
+        expect(late()?.content).toBe(NOTHING_OF_ITS_OWN);
+        expect(live.calls).toHaveLength(1);
+      } finally {
+        live.gateway.closeAll();
+      }
+    },
+  );
+
+  test.each([
+    ["was confirmed", "steered", WENT_INTO.completed, 2],
+    ["is not known to have arrived", undefined, additionOpen, 2],
+    ["waits as a request of its own", "queued_after_work", NOTHING_OF_ITS_OWN, 2],
+    ["was refused", "steer_refused", NOTHING_OF_ITS_OWN, 1],
+  ] as const)("an addition that %s is closed as that", async (_, receipt, content, count) => {
+    const live = harness({ intent: "steer" });
+    await live.start();
+    try {
+      live.say("Count the replies.");
+      live.delegate("first");
+      await Bun.sleep(35);
+      live.state.activeTask = "Count the replies";
+      live.say("Save that in a note.");
+      live.delegate("extra");
+      live.delegate("extra_again");
+      await Bun.sleep(35);
+      expect(live.calls.map(({ name }) => name)).toEqual([
+        "delegate_to_operator",
+        "steer_operator",
+      ]);
+      const report = (providerCallId: string, output: unknown) =>
+        live.gateway.sendFunctionOutput({
+          voiceSessionId: "voice-1",
+          providerSessionId: "live_1",
+          providerCallId,
+          output,
+        });
+      if (receipt) await report("extra", { status: receipt });
+      const before = live.appends("commentary").length;
+      await report("first", { status: "completed", summary: "There are two replies." });
+      const notes = live.appends("commentary").slice(before);
+      expect(notes.pop()).toMatchObject({ delegation_id: "first" });
+      expect(notes.map((note) => note.content)).toEqual(Array(count).fill(content));
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
   test("closing a task does not claim delivery of a still pending addition", async () => {
     const live = harness({ intent: "steer" });
     await live.start();
@@ -1242,8 +1322,9 @@ describe("OpenAiLiveGateway", () => {
       await report("extra", { status: "steer_refused" });
       sent.resolve();
       const notes = live.appends("commentary");
-      expect(JSON.stringify(notes)).not.toContain("was passed to the same work");
-      expect(notes.filter((n) => n.delegation_id === "extra")).toHaveLength(1);
+      expect(notes.filter((n) => n.delegation_id === "extra")).toMatchObject([
+        { content: EN.additionOpen },
+      ]);
       expect(notes.at(-1)?.content).toContain("did not reach");
       expect(live.calls).toHaveLength(2);
     } finally {
