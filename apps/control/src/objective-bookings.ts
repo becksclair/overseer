@@ -118,7 +118,7 @@ export class ObjectiveBookings {
       SELECT m.attempt,m.recipient,m.chat_id AS chatId,m.state FROM objective_messages m
       JOIN objective_bookings b USING(attempt)
       WHERE m.objective_id=? AND m.state IN ('sent','checking') AND b.state='checking' AND b.reported IS NOT b.state
-        AND (m.payment IS NULL OR EXISTS (SELECT 1 FROM objective_purchase_attempts p WHERE p.attempt=m.payment AND p.state='failed'))`)
+        AND (m.payment IS NULL OR EXISTS (SELECT 1 FROM objective_purchase_attempts p WHERE p.attempt=m.payment AND p.state<>'checking'))`)
       .all(id);
     for (const row of pending) {
       if (this.sending.has(row.attempt)) continue;
@@ -156,8 +156,9 @@ export class ObjectiveBookings {
       .run(id, Number(deleted));
   }
 
-  /** Include the matching reservation in the payment fallback's delivery transaction. */
-  takeConfirmation(goal: Objective, payment: string) {
+  /** Match only a confirmation the owner hasn't heard about for this exact payment. */
+  confirmation(goal: Objective, payment: string) {
+    if (goal.isUnconfirmed) return;
     const row = this.db
       .query<{ notice: string; evidence: string }, [string, string]>(`
         SELECT b.notice, r.evidence_id AS evidence FROM objective_bookings b
@@ -165,16 +166,17 @@ export class ObjectiveBookings {
         WHERE b.objective=? AND b.payment=? AND b.state='booked' AND b.reported IS NOT b.state`)
       .get(goal.id, payment);
     const fact = row && goal.evidence.find((item) => item.id === row.evidence);
-    if (!fact) return;
-    this.store.received(goal.id, fact.id);
-    this.delivered(goal.id, row.notice);
-    return fact.text;
+    if (fact) return { notice: row.notice, fact };
   }
 
-  delivered(id: string, receiptId: string) {
+  delivered(id: string, receiptId: string, payment?: string) {
     this.db
       .query("UPDATE objective_bookings SET reported=state WHERE objective=? AND notice=?")
       .run(id, receiptId);
+    if (payment)
+      this.db
+        .query("UPDATE objective_order_totals SET reported='bought' WHERE attempt=?")
+        .run(payment);
   }
 
   reported(id: string, reports: BookingReports) {

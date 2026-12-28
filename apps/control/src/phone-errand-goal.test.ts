@@ -1286,3 +1286,73 @@ test("recording a confirmation retires the earlier warning about the interrupted
   const { messages } = watchDeletion(f);
   expect(messages).toEqual([expect.stringContaining("Confirmation for Friday.")]);
 });
+
+test.each(["natural", "unavailable", "deleted"])(
+  "the paid call reports both facts without tool instructions, explanation %s",
+  async (mode) => {
+    const allowReport = Promise.withResolvers<void>();
+    const f = setup(grant, true);
+    await f.dial();
+    const attempt = f.connect()!.errandId;
+    expect(await f.proposal({ ...fits, payment: "charge", quantity: 1 }, 20)).toMatchObject(
+      accepted,
+    );
+    await f.end("Your table for Friday is booked.");
+    const payment = f.bookings.get(attempt)!.payment!;
+    expect(f.store.purchases.settle(f.read().id, payment, "bought")).toBe(true);
+    f.stop();
+    const explained: string[] = [],
+      messages: string[] = [],
+      sources: unknown[] = [];
+    const wakes = new ObjectiveWakes(
+      f.ledger.database,
+      f.store,
+      {
+        offers: () => [],
+        run: async () => {
+          throw Error("unexpected wake");
+        },
+        explainStop: async (_goal, _origin, text) => {
+          explained.push(text);
+          if (mode === "deleted") {
+            if (explained.length > 1) return text;
+            await allowReport.promise;
+          }
+          if (mode !== "unavailable")
+            return "Copper Plum booked your table and took the €20 deposit.";
+        },
+        deliver:
+          ({ message, check }) =>
+          () => {
+            messages.push(message!);
+            sources.push(check.author.sources);
+          },
+      },
+      { owner: currentOwner(), onArmed: () => {} },
+    );
+    cleanup.push(() => wakes.stop());
+    wakes.start();
+    if (mode === "deleted") {
+      expect(explained).toEqual([expect.stringContaining("EUR 20")]);
+      await removeConversation(f);
+      allowReport.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(messages.join(" ")).not.toContain("Copper Plum");
+      expect(messages.join(" ")).toContain("EUR 20");
+      expect(messages.join(" ")).toContain("A booking was agreed");
+      return;
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(explained).toEqual([expect.stringContaining("A booking was agreed")]);
+    expect(explained[0]).toContain("EUR 20");
+    expect(explained[0]).not.toContain("booking_outcome");
+    expect(messages).toEqual([
+      mode === "natural"
+        ? "Copper Plum booked your table and took the €20 deposit."
+        : "Your booking and the EUR 20 payment are confirmed.",
+    ]);
+    expect(sources).toEqual([[{ kind: "phone" }]]);
+    expect(f.bookings.get(attempt)?.reported).toBe("booked");
+    expect(f.store.purchases.updates(f.read().id)).toEqual([]);
+  },
+);
