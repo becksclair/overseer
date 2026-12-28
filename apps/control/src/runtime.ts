@@ -6708,7 +6708,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const mayKnowEnded = (id: string, work: EndedWork): boolean => {
     const { sessionId, sources } = work;
     const isElsewhere = id !== sessionId;
-    if (!mayHearOfWatches(id) || service.onFullLinePhone(id)) return false;
+    if (!isPrivateConversation(id) || service.onFullLinePhone(id)) return false;
     if (isElsewhere && !(isOwnersPart(id) && isOwnersPart(sessionId))) return false;
     if (!sources || !areNamed(sources)) return false;
     if (!work.taskId) return true;
@@ -9441,7 +9441,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const { t3Inspector } = options;
   /** Others may be speaking to a public persona. */
   const mayHearOfWatches = (sessionId: string) =>
-    sessionTrustTier(sessionId) === "owner" && isPrivateConversation(sessionId);
+    isPrivateConversation(sessionId) || !!unlockedLine(sessionId);
   const t3WatchNews = new T3WatchNews({
     ledger,
     rules: watchRules,

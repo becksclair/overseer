@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import {
   connect,
   enrollPhone,
@@ -601,6 +602,71 @@ for (const ended of [true, false])
     ).toBe(true);
     expect(call.errors).toEqual([]);
   });
+
+test("watch news is spoken only while the owner has the line unlocked", async () => {
+  using clock = stoppedClock();
+  const { work, ledger, say, calls, hang } = await clock.through(
+    setup({
+      unlock: false,
+      extra: {
+        t3Inspector: {
+          listThreads: async () => ({ threads: [] }),
+          readThreadActivity: async (threadId) => ({
+            thread: { threadId, title: threadId, status: "running" },
+            items: [],
+          }),
+          listPendingQuestions: async () => ({ requestIds: [] }),
+          readPendingQuestion: async () => ({}),
+        },
+      },
+    }),
+  );
+  const inbox = () =>
+    ledger.phoneErrands
+      .listInboxItems({ kind: "job_result" })
+      .map(({ title }) => title)
+      .toSorted();
+  const nudges: Parameters<OpenAiLiveGateway["enqueueIdleNudge"]>[0][] = [];
+  Object.assign(calls, {
+    enqueueIdleNudge: (item: (typeof nudges)[number]) => {
+      nudges.push(item);
+      return true;
+    },
+  });
+  const news = (title: string) =>
+    work.runtime.watchRules.ingest({
+      eventId: crypto.randomUUID(),
+      source: "t3",
+      subjectId: title,
+      kind: "completed",
+      title,
+      summary: "Finished",
+      thread: { threadId: title, runId: "run" },
+      preferredDelivery: "nudge",
+    });
+  await news("Locked");
+  await clock.pass(5_000);
+  expect(nudges).toHaveLength(0);
+  expect(inbox()).toEqual(["Locked"]);
+
+  await clock.through(say(passphrase));
+  await news("Harbour map");
+  await news("Tide table");
+  await clock.pass(5_000);
+  expect(inbox()).toEqual(["Locked"]);
+  expect(nudges.map((n) => n.voiceSessionId)).toEqual([sessionId, sessionId]);
+  const [spoken, waiting] = nudges.map((n) => n.content);
+  if (typeof spoken !== "function" || typeof waiting !== "function")
+    throw new Error("Missing check at delivery");
+  expect(spoken()).toContain("Harbour map");
+  nudges[0]!.onSent?.();
+  expect(waiting()).toContain("Tide table");
+  work.runtime.unregisterPhoneTrustGate(sessionId);
+  expect(waiting()).toBeFalsy();
+  await clock.through(hang());
+  await clock.pass(10_000);
+  expect(inbox()).toEqual(["Locked", "Tide table"]);
+});
 
 for (const tool of ["add_to_other_work", "stop_other_work"] as const)
   test(`a verified caller can use ${tool} during work on a desktop call`, async () => {
