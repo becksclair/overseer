@@ -282,11 +282,12 @@ export function heldSearch(
 }
 
 /**
- * Search the words, without their provenance envelopes. Keep the original order for ties
- * and for the rest of the bank, so related details with no literal match can still turn up.
+ * Collective also ranks semantic neighbours without a literal match, even for punctuation.
+ * The lab has no embeddings. Rank the words without provenance, keeping the remaining
+ * candidates in bank order. As in Collective, another eligible row means truncation.
  */
 function rankMemories(texts: string[], query: string) {
-  const terms = new Set(query.match(/[\p{L}\p{N}]+/gu));
+  const terms = new Set(query.normalize("NFC").match(/[\p{L}\p{N}]+/gu));
   const order = texts.map((_, index) => index);
   if (!terms.size || !texts.length) return order;
   using db = new Database(":memory:");
@@ -367,6 +368,7 @@ export async function collective(home: string, memories: readonly LabMemory[], k
       if (role !== "companion" || !pathname.endsWith("/recall"))
         return new Response(null, { status: 404 });
       const { query, limit } = (await request.json()) as { query: string; limit: number };
+      if (!query.trim()) return new Response(null, { status: 422 });
       queries.push({ at: Date.now(), query });
       const items = [
         ...kept.map(({ id, content, record }) => ({

@@ -189,6 +189,19 @@ async function remembering(
   };
 }
 
+test("the recall endpoint rejects blank queries before searching", async () => {
+  await using memory = await remembering(false);
+  const { env } = memory.service;
+  const response = await fetch(`${env.OVERSEER_HINDSIGHT_DEV_BASE_URL}/ext/overseer/v1/recall`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${env.OVERSEER_HINDSIGHT_DEV_COMPANION_TOKEN}` },
+    body: JSON.stringify({ query: "  ", limit: 40 }),
+    tls: { ca: await Bun.file(env.NODE_EXTRA_CA_CERTS).text() },
+  });
+  expect(response.status).toBe(422);
+  expect(memory.service.queries).toEqual([]);
+});
+
 test("the lab searches the whole bank before the service limit, even on a second query", async () => {
   const saved = Array.from({ length: 184 }, (_, i) => ({
     domain: "private" as const,
@@ -196,7 +209,7 @@ test("the lab searches the whole bank before the service limit, even on a second
   }));
   const shop = "El café de Mirador se paga en efectivo.";
   const address = "Mirador entrega en la calle Mayor.";
-  const other = "The nursery keeps tulips.";
+  const other = "The nursery keeps tulips in España.";
   const words = [
     ...saved,
     ...[shop, address, other].map((text) => ({ domain: "private" as const, text })),
@@ -218,6 +231,14 @@ test("the lab searches the whole bank before the service limit, even on a second
     };
     expect((await recall("Mirador, CAFE?")).slice(0, 2)).toEqual([shop, address]);
     expect((await recall("nursery")).at(0)).toBe(other);
+    expect((await recall("España".normalize("NFD"))).at(0)).toBe(other);
+    for (const query of ["xylophone", "¿?!"])
+      expect(await recall(query)).toEqual(
+        words
+          .slice(-size)
+          .slice(0, 40)
+          .map(({ text }) => text),
+      );
   }
 });
 
