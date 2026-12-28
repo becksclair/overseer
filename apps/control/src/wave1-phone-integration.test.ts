@@ -30,7 +30,7 @@ import { TWO_TIER_ROUTING_GUIDANCE } from "./node-repl-worker.ts";
 import {
   BRAIN_PROJECT_ID,
   brainForegroundPrompt,
-  PLUGIN_DISCOVERY_PROMPT,
+  pluginDiscoveryPrompt,
 } from "./operator-drivers.ts";
 import {
   configurePersonalReferenceRead,
@@ -2234,7 +2234,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         );
         expect(ownerPrompt).toContain(foregroundRule);
         expect(ownerPrompt).toContain(PROCEDURE_DISCOVERY_PROMPT);
-        expect(ownerPrompt).toContain(PLUGIN_DISCOVERY_PROMPT);
+        expect(ownerPrompt).toContain(pluginDiscoveryPrompt(false));
         expect(ownerPrompt).toContain(TWO_TIER_ROUTING_GUIDANCE);
 
         const prompt = brainForegroundPrompt(
@@ -2259,7 +2259,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         }
         expect(prompt).not.toContain(foregroundRule);
         expect(prompt).not.toContain(PROCEDURE_DISCOVERY_PROMPT);
-        expect(prompt).not.toContain(PLUGIN_DISCOVERY_PROMPT);
+        expect(prompt).not.toContain(pluginDiscoveryPrompt(false));
         expect(prompt).not.toContain(TWO_TIER_ROUTING_GUIDANCE);
         expect(prompt).not.toContain("node_repl");
       } finally {

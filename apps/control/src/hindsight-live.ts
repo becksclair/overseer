@@ -126,7 +126,7 @@ export class HindsightSpeech {
     for (;;) {
       const role = user > assistant ? "assistant" : "user";
       const from = assistant;
-      const through = role === "assistant" ? user : this.stretchEnd(sessionId, from, open);
+      const through = role === "assistant" ? user : this.#stretchEnd(sessionId, from, open);
       if (through === undefined) return;
       if (role === "assistant") assistant = through;
       else user = through;
@@ -168,7 +168,7 @@ export class HindsightSpeech {
   }
 
   /** The last event of the stretch that begins after `from`, or undefined while it can still grow. */
-  stretchEnd(sessionId: string, from: number, open?: OpenCall) {
+  #stretchEnd(sessionId: string, from: number, open?: OpenCall) {
     const bytes = { user: 0, assistant: 0 };
     let first: string | undefined;
     let end: number | undefined;

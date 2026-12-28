@@ -15,7 +15,7 @@ import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
 import { append, excludeTask, startSession } from "./main-conversation-fixture.ts";
 import { recordSources } from "./source-labels.ts";
-import { PLUGIN_DISCOVERY_PROMPT } from "./operator-drivers.ts";
+import { pluginDiscoveryPrompt } from "./operator-drivers.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
@@ -1269,9 +1269,9 @@ test("spawn_agent skills[] preloads matching multi-skill plugin skills on turn 0
       "other-plugin/shared",
     ]);
 
-    expect(PLUGIN_DISCOVERY_PROMPT).toContain("coding threads/projects");
-    expect(PLUGIN_DISCOVERY_PROMPT).toContain("skills: [...]");
-    expect(PLUGIN_DISCOVERY_PROMPT).toContain("ambient intelligence");
+    expect(pluginDiscoveryPrompt(true)).toContain("coding threads/projects");
+    expect(pluginDiscoveryPrompt(true)).toContain("skills: [...]");
+    expect(pluginDiscoveryPrompt(true)).toContain("ambient intelligence");
   } finally {
     await coordinator.close();
     await pool.close();
