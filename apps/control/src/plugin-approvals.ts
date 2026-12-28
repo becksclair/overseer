@@ -175,8 +175,8 @@ export type PluginApprovalChange = {
   earlier?: AllowedCallOutcome | "done_and_unknown";
   /**
    * Only while it waits. Another message to one of the same people may have gone out in this request,
-   * or another purchase was approved in it, and `earlier` does not warn of that already. `alike`: all
-   * that is known is that this very message may have gone out to a chat of the same name.
+   * or another purchase was approved in it, and `earlier` does not warn of that already. `alike`:
+   * something much like this may have been done, in this request or another, and no more is known.
    */
   mayRepeat?: true | "alike";
   /**
@@ -251,7 +251,7 @@ export const cameToNothing = (
 /** What a later try has to know first: whether it was done already, or may have been. */
 const MOST_TELLING = ["done", "unknown", "unreadable", "refused", "not_run"] as const;
 
-/** Marks the fingerprint of an address with its kind, or of a draft in the very words it has now. */
+/** Marks the fingerprint of an address with its kind, or of a draft whatever it says by now. */
 export const SURE = "sure:";
 /**
  * Whether two messages surely go to one of the same people, or are the same draft. Two that only
@@ -291,14 +291,20 @@ const MAY_BE_DONE: ReadonlySet<string | undefined> = new Set([
   "unreadable",
 ]);
 
-/** What became of those of these cards that asked for the same as this one. */
+/** Whether two cards say or do the same, to the letter. */
+const saysSame = (one: OwnerCard, other: OwnerCard) => one.matches.at(-1) === other.matches.at(-1);
+
+/**
+ * What became of those of these cards that asked for the same as this one. She tells the owner that
+ * they agreed to it, so of a message it has to be the whole of it, to surely the same people.
+ */
 function earlierOf(
   card: OwnerCard,
   others: readonly OwnerCard[],
 ): Pick<PluginApprovalChange, "earlier"> {
   // One that is still under way says nothing yet, and may end while this card is up.
   const isIt = (other: OwnerCard) =>
-    isSame(other, card) && (!card.addresses || surelyShare(card, other));
+    isSame(other, card) && saysSame(other, card) && (!card.addresses || surelyShare(card, other));
   const before = new Set(others.filter(isIt).map(({ state }) => state));
   const most = MOST_TELLING.find((outcome) => before.has(outcome));
   const isAnotherUnknown = before.has("unknown") || before.has("unreadable");
@@ -306,21 +312,18 @@ function earlierOf(
   return earlier ? { earlier } : {};
 }
 
-/** Whether another card may have paid or written to one of the same people already. */
+/** Whether another card may have done this already, or paid or written to one of the same people. */
 function mayRepeat(
   card: OwnerCard,
   cards: readonly OwnerCard[],
 ): PluginApprovalChange["mayRepeat"] {
   const others = cards.filter(({ state }) => MAY_BE_DONE.has(state));
-  const isKnown = others.some(
-    (other) =>
-      other.taskId === card.taskId &&
-      (card.isPurchase ? other.isPurchase : surelyShare(card, other)),
-  );
-  if (isKnown) return true;
   const isAlike = (other: OwnerCard) =>
-    isSame(other, card) && other.matches.at(-1) === card.matches.at(-1);
-  return card.sendsMessage && others.some(isAlike) ? "alike" : undefined;
+    isSame(other, card) && (saysSame(other, card) || surelyShare(card, other));
+  if (others.some(isAlike)) return "alike";
+  const isKnown = (other: OwnerCard) =>
+    other.taskId === card.taskId && (card.isPurchase ? other.isPurchase : surelyShare(card, other));
+  return others.some(isKnown) || undefined;
 }
 
 /** What became of a call that the owner approved, or that needed no approval. */
@@ -668,18 +671,15 @@ function matchesOf(
   return [...saved, ...deliveries, fingerprint({ content })];
 }
 
-/** What says for sure that another message is to the same people, or is this draft unchanged. */
+/** What says for sure that another message is to the same people, or is this draft. */
 const sureKeys = (
-  plugin: string,
+  { plugin, tool }: AskedFor,
   subject: readonly unknown[] | undefined,
   message: OutgoingMessage,
 ): string[] =>
-  [
-    ...addressesOf(message),
-    ...(subject
-      ? [{ plugin, subject, to: recipientKeys(message), says: contentKey(message) }]
-      : []),
-  ].map((key) => SURE + fingerprint(key));
+  [...addressesOf(message), ...(subject ? [{ plugin, tool, subject }] : [])].map(
+    (key) => SURE + fingerprint(key),
+  );
 
 export function recipients(message: OutgoingMessage): string | undefined {
   const names =
@@ -1750,7 +1750,7 @@ export class PluginApprovals {
         sendsMessage: withMessage,
         ...(purchase && { isPurchase: true as const }),
         ...(to && { to }),
-        ...(message && { addresses: [...addresses, ...sureKeys(plugin, subject, message)] }),
+        ...(message && { addresses: [...addresses, ...sureKeys(asksFor, subject, message)] }),
       };
       // What it did before, or after they had their answer, the card says.
       if (requestChanged) doubt = DOUBTS.hasAdded;

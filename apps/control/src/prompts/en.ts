@@ -356,31 +356,29 @@ const CAME_OF = {
 } as const;
 
 /**
- * How much a note says of the cards before its own, the first that leaves the names whole. If they
- * have to be cut in any case, that it can be a repeat is worth its few words.
+ * How much a note says of the cards before its own, the first that leaves the names whole. That it
+ * can be a repeat is always said, because nothing else may tell her.
  */
-const HISTORY = ["line", "short", "none", "short"] as const;
+const HISTORY = ["line", "short"] as const;
 export type History = (typeof HISTORY)[number];
 
 export const waysToWrite = (write: (history: History) => Written) =>
   HISTORY.map(write) as [Written, ...Written[]];
 
 /**
- * What a note says of the cards before its own: the one thing that is most telling, or nothing. It
- * makes way for everything else in the note.
+ * What a note says of the cards before its own: the one thing that matters most, or nothing. All but
+ * the warning makes way for everything else in the note.
  */
 function lineBefore(change: PluginApprovalChange, history: History) {
   const { earlier, mayRepeat, last, isPurchase, state } = change;
-  if (history === "none") return "";
   const first = state === "waiting" ? ", worth hearing first" : "";
   const short = canBeRepeat(change) ? ` It can be a repeat${first}.` : "";
-  if (history === "short") return short;
+  if (history === "short" || mayRepeat === "alike") return short;
+  if (mayRepeat)
+    return ` ${isPurchase ? "Earlier in this request they approved another purchase" : "Earlier in this request another message with a recipient in common may have gone out"}, so this one can be a repeat${first}.`;
   // It can have gone out without a card, as exactly what they had asked for.
   if (earlier)
     return ` They already gave the go-ahead for the same, and ${CAME_OF[earlier]}${canBeRepeat(change) ? `, so this one can be a repeat${first}` : ""}.`;
-  if (mayRepeat === "alike") return short;
-  if (mayRepeat)
-    return ` ${isPurchase ? "Earlier in this request they approved another purchase" : "Earlier in this request another message with a recipient in common may have gone out"}, so this one can be a repeat${first}.`;
   if (!last) return "";
   return ` It is another card than the one before, which ${last === "declined" ? "they declined" : "went away unanswered"}, and it can say something else.`;
 }

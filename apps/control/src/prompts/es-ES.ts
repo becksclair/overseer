@@ -29,15 +29,13 @@ const CAME_OF = {
 /** What a note says of the cards before its own, as in English. */
 function lineBefore(change: PluginApprovalChange, history: History) {
   const { earlier, mayRepeat, last, isPurchase, state } = change;
-  if (history === "none") return "";
   const first = state === "waiting" ? ": avísale" : "";
   const short = canBeRepeat(change) ? ` Puede ser una repetición${first}.` : "";
-  if (history === "short") return short;
-  if (earlier)
-    return ` Ya dio antes el visto bueno a lo mismo, y ${CAME_OF[earlier]}${canBeRepeat(change) ? `, así que esta puede ser una repetición${first}` : ""}.`;
-  if (mayRepeat === "alike") return short;
+  if (history === "short" || mayRepeat === "alike") return short;
   if (mayRepeat)
     return ` ${isPurchase ? "Antes, en esta misma petición, ya aprobó otra compra" : "Antes, en esta misma petición, puede haber salido otro mensaje con algún destinatario en común"}, así que esta tarjeta puede ser una repetición${first}.`;
+  if (earlier)
+    return ` Ya dio antes el visto bueno a lo mismo, y ${CAME_OF[earlier]}${canBeRepeat(change) ? `, así que esta puede ser una repetición${first}` : ""}.`;
   if (!last) return "";
   return ` No es la tarjeta de antes, que ${last === "declined" ? "rechazó" : "se fue sin respuesta"}, y puede decir otra cosa.`;
 }
