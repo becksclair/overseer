@@ -5766,7 +5766,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const beforeReset: ControlServiceOptions["beforeReset"] = async (command) => {
     const { sessionId, connectionEpoch } = command;
-    messageWakes?.interrupt();
+    messageWakes?.clear();
     await ownPosts.stop();
     // Each lane can have one, and the Reset ends the threads of both.
     const unknown = runningIn(sessionId).filter(({ state }) => state === "indeterminate");
@@ -5876,7 +5876,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return duplicate ? { ...finalized, duplicate: true } : finalized;
     }
     const sessionIds = ledger.deletionSessionIds(operation.deletionOperationId);
-    messageWakes?.interrupt();
+    messageWakes?.clear();
     await ownPosts.stop();
     for (const line of allLines) {
       const threadId = line.subscribed?.operator.target.threadId;
@@ -6913,17 +6913,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }));
 
   const { messageBrain } = options;
-  const canWake = () =>
-    !closing &&
-    ledger.ownWriting().enabled &&
-    whatsappAvailable() &&
-    !isOwnerOnCall() &&
-    lineOf.chat.slot.free &&
-    workSlot.free;
+  const canWrite = () => !closing && ledger.ownWriting().enabled;
   const messageWakes =
     messageBrain &&
     new MessageWakes(ledger.database, {
-      available: canWake,
+      available: () => canWrite() && whatsappAvailable(),
+      busy: () =>
+        isOwnerOnCall() || allLines.some((line) => !line.slot.free && !heldByApproval(line)),
       onError: (error) => options.onError?.(error),
       async run(messages, signal) {
         const sessionId = ownerSession();
@@ -6940,19 +6936,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           rules: () => ownerRules(sessionId),
           timeZone: options.ownerClock?.timeZone,
         });
-        const text = answer?.message;
-        if (
-          !text ||
-          signal.aborted ||
-          !canWake() ||
-          !isOwnerThere(sessionId) ||
-          ledger.conversation.isWithheld(sessionId) !== false
-        )
-          return;
-        const publish = ledger.database.transaction(() =>
-          postToOwner(sessionId, text, answer.sources, undefined, `own-post:${runId}`),
-        )();
-        publish();
+        const text = answer.message;
+        if (!text) return;
+        return {
+          save() {
+            if (
+              !canWrite() ||
+              isOwnerOnCall() ||
+              !isOwnerThere(sessionId) ||
+              ledger.conversation.isWithheld(sessionId) !== false
+            )
+              return;
+            return postToOwner(sessionId, text, answer.sources, undefined, `own-post:${runId}`);
+          },
+        };
       },
     });
 
@@ -10072,7 +10069,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onAppLeft: () => jobAlerts.appLeft(),
       // One that is under way posts nothing once this is off, and what it was to tell goes out raw.
       onOwnWritingChanged() {
-        messageWakes?.interrupt();
+        messageWakes?.clear();
         void ownPosts.stop();
         drainSoon();
       },
@@ -14174,6 +14171,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isAnswering = !lineOf.chat.slot.free && !heldByApproval(lineOf.chat);
     if (workSlot.free && !heads.length && !requestsOnCalls && !isAnswering) ownPosts.next();
     else ownPosts.heldUp(() => heldByApproval(lineOf.work) !== undefined);
+    if (!heads.length && !requestsOnCalls) messageWakes?.resume();
   }
 
   /** Tries the queue once the current caller has let go of the operator. */

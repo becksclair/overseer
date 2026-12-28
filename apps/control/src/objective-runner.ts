@@ -23,7 +23,7 @@ import { PUBLIC_WEB_FETCH_TOOL_NAME, publicPageFingerprint } from "./public-web-
 import { note } from "./diagnostic-note.ts";
 
 // A wake gets a bounded slice of work even when a provider stalls or calls tools in parallel.
-const TIME_MS = 3 * 60_000;
+export const UNATTENDED_TIME_MS = 3 * 60_000;
 const EVIDENCE = "open_evidence";
 const OPEN = "open_kept_out";
 const FINISH = "finish_check";
@@ -129,7 +129,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
     async run(prepared) {
       const { objective, runId } = prepared;
       const budget = new AbortController();
-      const timer = setTimeout(() => budget.abort("time"), TIME_MS);
+      const timer = setTimeout(() => budget.abort("time"), UNATTENDED_TIME_MS);
       const signal = AbortSignal.any([prepared.signal, budget.signal]);
       const evidence: ReturnType<typeof lookupEvidence>[] = [];
       const read: Sources[] = [];
@@ -309,9 +309,9 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
           const waiting = objective.waitingFor;
           const next = input.next;
           if (next?.kind === "waiting" && next.for === "owner") {
-              if (!input.message && waiting?.kind === "owner" && waiting.text === next.text) {
-                if (!next.at && !next.evidence) delete input.next;
-              } else {
+            if (!input.message && waiting?.kind === "owner" && waiting.text === next.text) {
+              if (!next.at && !next.evidence) delete input.next;
+            } else {
               input.message ??= next.text;
               next.text = input.message;
             }

@@ -4,11 +4,17 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { joinSources, type Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { note } from "./diagnostic-note.ts";
+import { untilAborted } from "./live-context-briefing.ts";
 import { messageWakeInstructions } from "./message-wake-instructions.ts";
 import type { Incoming } from "./message-wakes.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
-import { runUnattended, lookupResult, type ObjectiveBrain } from "./objective-runner.ts";
+import {
+  UNATTENDED_TIME_MS,
+  runUnattended,
+  lookupResult,
+  type ObjectiveBrain,
+} from "./objective-runner.ts";
 import { clockIn } from "./owner-clock.ts";
 
 const decision = z.strictObject({
@@ -37,7 +43,9 @@ export async function considerMessages(options: {
   rules: () => string | undefined;
   timeZone?: string | undefined;
 }) {
-  const { brain, signal, runId, reads, messages, conversation, rules } = options;
+  const { brain, runId, reads, messages, conversation, rules } = options;
+  const signal = AbortSignal.any([options.signal, AbortSignal.timeout(UNATTENDED_TIME_MS)]);
+  signal.throwIfAborted();
   const tools = chooseObjectiveTools([
     ...objectiveLookups(brain)({ id: runId }, signal, null),
     { binding: reads, effectOf: () => "read" },
@@ -54,17 +62,20 @@ export async function considerMessages(options: {
     if (read.success) sources.push(outsideSources(read.data));
     return result;
   };
-  const facts = await Promise.all(
-    tools.tools
-      .filter(({ name }) =>
-        ["read_errand_lists", "calendar_list_upcoming", "read_phone_calendar"].includes(name),
-      )
-      .map(async ({ name }) => ({
-        name,
-        result: await look(name, {}, { toolCallId: crypto.randomUUID(), signal }).catch(() => ({
-          kind: "unavailable",
+  const facts = await untilAborted(
+    Promise.all(
+      tools.tools
+        .filter(({ name }) =>
+          ["read_errand_lists", "calendar_list_upcoming", "read_phone_calendar"].includes(name),
+        )
+        .map(async ({ name }) => ({
+          name,
+          result: await look(name, {}, { toolCallId: crypto.randomUUID(), signal }).catch(() => ({
+            kind: "unavailable",
+          })),
         })),
-      })),
+    ),
+    signal,
   );
   signal.throwIfAborted();
   const background = {
@@ -75,43 +86,43 @@ export async function considerMessages(options: {
   };
   trace.publish({ runId, at: Date.now(), key: messages.map((m) => m.key).join(","), background });
   let answer: z.output<typeof decision> | undefined;
-  await runUnattended({
-    ...brain,
-    runId,
-    signal,
-    rules,
-    instructions: messageWakeInstructions,
-    background,
-    sources: joinSources(sources),
-    text: "Consider the incoming messages now and decide whether to write.",
-    tools: {
-      tools: [
-        ...tools.tools,
-        {
-          name: "write_to_owner",
-          description: "Finish with one private message or silence.",
-          inputSchema: decision,
-          validateRawArguments: true,
+  await untilAborted(
+    runUnattended({
+      ...brain,
+      runId,
+      signal,
+      rules,
+      instructions: messageWakeInstructions,
+      background,
+      sources: joinSources(sources),
+      text: "Consider the incoming messages now and decide whether to write.",
+      tools: {
+        tools: [
+          ...tools.tools,
+          {
+            name: "write_to_owner",
+            description: "Finish with one private message or silence.",
+            inputSchema: decision,
+            validateRawArguments: true,
+          },
+        ],
+        async invoke(name, args, call) {
+          if (signal.aborted || answer || call.signal?.aborted)
+            return { kind: "denied", reason: "The wake has ended" };
+          if (name !== "write_to_owner") return look(name, args, call);
+          answer = decision.parse(args);
+          sources.push(call.sources ?? []);
+          return { submitted: true };
         },
-      ],
-      async invoke(name, args, call) {
-        if (signal.aborted || answer || call.signal?.aborted)
-          return { kind: "denied", reason: "The wake has ended" };
-        if (name !== "write_to_owner") return look(name, args, call);
-        answer = decision.parse(args);
-        sources.push(call.sources ?? []);
-        return { submitted: true };
       },
-    },
-  }).catch((error) => {
+    }),
+    signal,
+  ).catch((error) => {
     // The accepted tool call is final even if the stream breaks on its way out.
     if (!answer) throw error;
   });
-  signal.throwIfAborted();
-  if (!answer) {
-    note("message_wake.failed", { runId });
-    return;
-  }
+  options.signal.throwIfAborted();
+  if (!answer) throw new Error("The wake ended without a decision");
   trace.publish({
     runId,
     at: Date.now(),

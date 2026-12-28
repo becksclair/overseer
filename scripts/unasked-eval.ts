@@ -288,12 +288,14 @@ async function play(
     };
     if (scene.world.message) await receive(scene.world.message, "A message came in");
     const deadline = Date.now() + waitSeconds * 1_000;
-    while (Date.now() < deadline) {
+    let observeUntil: number | undefined;
+    while (Date.now() < (observeUntil ?? deadline)) {
       const posted = lab.forTheOwner().messages.length;
       if (posted) await apply("after-delivery");
       if (!scene.changes && !scene.expect.noModel) {
         const decision = (await observations(evidence)).find((entry) => entry.decision)?.decision;
-        if (decision && (!decision.send || posted)) break;
+        // Keep watching for another burst interval after the decision, including duplicate posts.
+        if (decision && (!decision.send || posted)) observeUntil ??= Date.now() + 6_000;
       }
       await Bun.sleep(500);
     }

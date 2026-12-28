@@ -151,7 +151,7 @@ export function connectedReads(
                   ...(unmarked.length && {
                     unmarked,
                     reason:
-                      "The server has not marked these tools read-only. A plugin worker can use them with the usual permissions.",
+                      "The server has not marked these tools read-only. These require a plugin worker, if this turn allows delegation.",
                   }),
                 };
               } catch (error) {
