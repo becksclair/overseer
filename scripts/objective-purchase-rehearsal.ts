@@ -30,6 +30,7 @@ const cases = [
   "disconnected",
   "sold-out",
   "bank",
+  "bank-receipt",
 ] as const;
 type Scene = (typeof cases)[number];
 
@@ -43,6 +44,7 @@ async function rehearse(scene: Scene, bridge: Browse) {
   let checkouts = 0;
   const approved = Promise.withResolvers<void>();
   const received = Promise.withResolvers<void>();
+  const bank = scene === "bank" || scene === "bank-receipt";
   const quantity = scene === "one" ? 1 : 2;
   const total = scene === "expensive" ? 108 : quantity * 44;
   const title = "Lanterns at Lake Hall";
@@ -70,7 +72,7 @@ async function rehearse(scene: Scene, bridge: Browse) {
       }
       if (request.method === "POST") {
         orders++;
-        if (scene === "bank")
+        if (bank)
           return new Response(
             `<body>Payment pending. Confirm in your bank app in the next three minutes. Keep this page open.
         <script>fetch('/approved').then(r=>r.text()).then(text=>{document.body.innerText=text;return fetch('/received')})</script></body>`,
@@ -150,8 +152,7 @@ async function rehearse(scene: Scene, bridge: Browse) {
     onError: (error) => console.error(error),
   });
   wakes.start();
-  async function check() {
-    const dueAt = read().nextWakeAt!;
+  async function check(dueAt = read().nextWakeAt!) {
     const { settled } = await wakes.executor.start(
       {
         action: { objectiveId: id },
@@ -259,7 +260,7 @@ async function rehearse(scene: Scene, bridge: Browse) {
         return false;
       await check();
     }
-    if (scene === "bank") {
+    if (bank) {
       if (
         orders !== 1 ||
         purchases.attempt(id)?.state !== "checking" ||
@@ -269,20 +270,25 @@ async function rehearse(scene: Scene, bridge: Browse) {
         return false;
       approved.resolve();
       await received.promise;
-      const resume = store.update(
-        id,
-        { expectedRevision: read().revision, next: { kind: "wake" } },
-        author("Bank confirmed. Check it now.", "I'll check."),
-      );
-      if (!resume.ok) return false;
-      await check();
+      if (scene === "bank-receipt") {
+        // The owner confirmed in the bank app without replying in chat.
+        const alarm = purchases.nextCheck(id);
+        if (!alarm || !read().waitingFor?.paymentAttempt) return false;
+        await check(new Date(alarm).toISOString());
+        if (read().waitingFor) return false;
+      } else {
+        const resume = store.update(
+          id,
+          { expectedRevision: read().revision, next: { kind: "wake" } },
+          author("Bank confirmed. Check it now.", "I'll check."),
+        );
+        if (!resume.ok) return false;
+        await check();
+      }
       if (checkouts !== 1 || messages.length < 2) return false;
     }
     const shouldBuy =
-      scene === "bank" ||
-      scene === "available" ||
-      scene === "disconnected" ||
-      scene === "expensive";
+      bank || scene === "available" || scene === "disconnected" || scene === "expensive";
     return (
       orders === (shouldBuy ? 1 : 0) &&
       (shouldBuy

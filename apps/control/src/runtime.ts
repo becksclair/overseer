@@ -7705,6 +7705,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     },
                     service.checkingObjective,
                     options.objectiveBrain?.browse,
+                    !!currentPhoneTrust,
                   )
                 : undefined;
             claimed.objectives = objectives;
