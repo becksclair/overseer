@@ -62,7 +62,7 @@ const settle = async () => {
 };
 
 /** The daemon with a clock that the test moves, and a runner that the test plays. */
-function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
+function world(options: Pick<Partial<ObjectiveRunner>, "offers" | "deliver"> = {}) {
   const directory = mkdtempSync(join(tmpdir(), "overseer-objective-wakes-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const time = { now: START };
@@ -70,6 +70,7 @@ function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
   const errors: unknown[] = [];
   const runner: ObjectiveRunner = {
     offers: options.offers ?? (() => []),
+    deliver: options.deliver,
     run(prepared) {
       const { promise, resolve, reject } = Promise.withResolvers<ObjectiveRunResult>();
       runs.push({
@@ -535,6 +536,33 @@ describe("a look that fails", () => {
       await at((minutes = next));
     }
     expect(pauses).toEqual([15, 30, 60, 120, 240, 480, 960, 1440, 1440]);
+  });
+
+  test("a repeated failure to build the tools alerts once without exposing the error", async () => {
+    const alerts: string[] = [];
+    const { create, at, read, runs, errors } = world({
+      offers: () => {
+        throw new Error("Private connector details");
+      },
+      deliver:
+        ({ failureSummary }) =>
+        () =>
+          alerts.push(failureSummary!),
+    });
+    const id = await create(hourly);
+    expect(read(id).failedChecks).toBe(1);
+    expect(alerts).toEqual([]);
+    await at(60);
+    expect(alerts).toEqual(["The check broke off"]);
+    await at(120);
+    expect(read(id)).toMatchObject({
+      failedChecks: 3,
+      failureReported: true,
+      nextWakeAt: iso(180),
+    });
+    expect(alerts).toHaveLength(1);
+    expect(runs).toHaveLength(0);
+    expect(errors).toHaveLength(3);
   });
 
   test("an error of the runner is one, and its words stay out of the objective", async () => {

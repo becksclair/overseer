@@ -393,7 +393,15 @@ export class ObjectiveWakes {
     } catch (error) {
       if (!run.abort.signal.aborted) this.#onError?.(error);
       // An error can repeat what a tool returned, and nobody knows where that came from.
-      result = { outcome: "failed", reason: "The check broke off", sources: [] };
+      const reason = "The check broke off";
+      result = {
+        outcome: "failed",
+        reason,
+        sources: [],
+        // Preparation can fail before the runner has a chance to return a decision.
+        // Count that outage and warn the owner through the same transaction as any failed check.
+        decision: { revision: objective.revision, failureSummary: reason },
+      };
     } finally {
       this.#open.delete(id);
     }
