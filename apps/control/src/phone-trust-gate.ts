@@ -7,7 +7,6 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import { note, protectText } from "./diagnostic-note.ts";
-import { normalizeSpokenTokens } from "./phone-line-passphrase.ts";
 import { registerRuntimePassphrase } from "./diagnostic-sanitize.ts";
 import type {
   EnrolledDeviceUnlockApproval,
@@ -127,8 +126,6 @@ export type PhoneTrustGateConfig = {
 export type PhoneUtteranceAuthResult =
   | {
       outcome: "unlocked";
-      /** The whole turn stays private. Tell the owner if other words went with the passphrase. */
-      discardedWords?: true;
       authState: "owner_unlocked";
       trustTier: "owner";
       lockedOut: false;
@@ -143,8 +140,8 @@ export type PhoneUtteranceAuthResult =
   | {
       /** `unchecked`: the passphrase could not be compared, so nothing was attempted. */
       outcome: "failed" | "unchecked";
-      /** The last turn can include the passphrase and other words as the call closes. */
-      discardedWords?: true;
+      /** The passphrase was right, but the call it was said on is over. */
+      isOwner?: true;
       authState: "owner_locked";
       trustTier: "external_phone";
       lockedOut: false;
@@ -659,6 +656,15 @@ export class PhoneTrustGate {
     return sanitizePhoneTranscriptText(text, this.#verifier, this.#authState);
   }
 
+  /**
+   * The text with the stored passphrase masked where it stands in it word for word. Rejects if that
+   * cannot be told.
+   */
+  async maskPassphrase(text: string): Promise<string> {
+    if (!this.#verifier) throw new Error("No passphrase can be compared");
+    return this.#verifier.scrubPassphrase(text);
+  }
+
   /** Returns the current policy context for tool sandboxing. */
   policyContext(options?: { allowOwnerEscalation?: boolean }): {
     trustTier: TrustTier;
@@ -696,10 +702,10 @@ export class PhoneTrustGate {
   }
 
   /** Nothing was opened, and no attempt was used. */
-  #stillLocked(outcome: "failed" | "unchecked", discardedWords = false): PhoneUtteranceAuthResult {
+  #stillLocked(outcome: "failed" | "unchecked", isOwner = false): PhoneUtteranceAuthResult {
     return {
       outcome,
-      ...(discardedWords && { discardedWords: true }),
+      ...(isOwner && { isOwner: true }),
       authState: "owner_locked",
       trustTier: "external_phone",
       lockedOut: false,
@@ -925,15 +931,10 @@ export class PhoneTrustGate {
         // Extract only the matched passphrase fragment via scrubPassphrase so global redaction
         // scrubs casing variants without registering arbitrary surrounding prose.
         let registeredFragment = false;
-        let discardedWords = false;
         if (this.#verifier) {
           try {
             const scrubbed = await this.#verifier.scrubPassphrase(utterance);
             if (typeof scrubbed === "string" && scrubbed !== utterance) {
-              discardedWords =
-                scrubbed.includes(REDACTED_PASSPHRASE_MARKER) &&
-                normalizeSpokenTokens(scrubbed.replaceAll(REDACTED_PASSPHRASE_MARKER, " ")).length >
-                  0;
               const fragment = extractRedactedFragment(utterance, scrubbed);
               if (fragment) {
                 registerRuntimePassphrase(fragment);
@@ -988,13 +989,12 @@ export class PhoneTrustGate {
           };
         }
 
-        if (isCurrent && !isCurrent()) return this.#stillLocked("failed", discardedWords);
+        if (isCurrent && !isCurrent()) return this.#stillLocked("failed", true);
 
         this.#unlockingUtteranceNormalized = utterance.trim().toLowerCase();
         const { upgradeEvent, verificationCue } = this.#completeUnlock("passphrase");
         return {
           outcome: "unlocked",
-          ...(discardedWords && { discardedWords: true }),
           authState: "owner_unlocked",
           trustTier: "owner",
           lockedOut: false,

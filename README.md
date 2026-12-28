@@ -459,6 +459,10 @@ Hand over a job on an app call or after you unlock the phone line. You can corre
 right up to hang-up, then lock your phone. A job from the unlocked line keeps its tools, including
 the session plan, after the call ends. You can also type a request on any device and close the app.
 
+You can say the passphrase and your request in one breath, or go on talking while the line unlocks.
+Once the passphrase was right, Kate takes on what you still want, also if you hang up right away. If
+she cannot tell what it was, the phone inbox asks you to say it again.
+
 When the job finishes, fails or needs a decision, [your devices alert you](#get-alerts-on-every-device). The alert says only whether
 a job is done, failed or needs you. Tapping it opens the result in the phone inbox, and
 **Open conversation** leads to the whole exchange. A result that you were given on the call or already

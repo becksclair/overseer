@@ -144,7 +144,10 @@ export {
   createDecisionsClassifier,
   createHeardJudge,
   createLastWordsJudge,
+  createLockedRequestReader,
   type LastWordsJudge,
+  type LockedExchange,
+  type LockedRequestReader,
   createNarrationJudge,
   createCodeJudge,
   createRegisterJudge,
@@ -431,6 +434,14 @@ export type LiveTurn = {
   heardFrom?: number;
   /** The outside sources it may draw on. */
   sources: Sources;
+  /** They began this before the phone line was open, so nothing but the check may use it as it is. */
+  whileLocked?: true;
+  /**
+   * For the host to call at once if these words open the line. `read` tells what the caller still
+   * wants of all that they said until then. It is asked once the turn they are in is over, and what
+   * they say later waits for it. Resolves to whether the request was taken on or answered.
+   */
+  whenUnlocked?: (read: () => Promise<string | undefined>) => Promise<boolean>;
 };
 
 export type LiveStandbyChange = {
@@ -1029,6 +1040,10 @@ type DialogueTurn = {
   handedOverAgain?: true;
   /** Something was started, changed or called off for these words. */
   isHandled?: true;
+  /** A judge has read these words as a request, out of all that was said before the line was open. */
+  isRequest?: true;
+  /** Nothing was started for them, and the call was over before she could say so. */
+  isLost?: true;
   /** The look that was started for these words. */
   lookId?: string;
   /** The judge found nothing asked for anywhere in these words, and whether it was sure of that. */
@@ -1298,6 +1313,8 @@ type CausalReply = {
 type OpenTurn = {
   /** An unlock later in this call cannot turn these words into an owner request. */
   fromCaller?: true;
+  /** The phone line was opened while they said this. Told once the turn is over. */
+  whileLocked?: () => void;
   /** Assistant overlap held until we know whether this caller turn requests private recall. */
   pendingOutput?: { event: Record<string, any>; at: number; startsResponse: boolean }[];
   recallEligible?: boolean;
@@ -1381,6 +1398,14 @@ type LastWords = {
   timer: Timer;
 };
 type UnroutedTurn = { turn: DialogueTurn; context: Dialogue; handedOff: boolean };
+/** What the caller asked for before the phone line was open, on its way to whoever does it. */
+type Unlocking = {
+  request: Promise<UnroutedTurn | undefined>;
+  /** Whether it was taken on or answered. */
+  taken: ReturnType<typeof Promise.withResolvers<boolean>>;
+  /** Handoffs that came while it was read. */
+  handoffs: string[];
+};
 
 type PreAnalysisSnapshot = {
   dialogue: Dialogue;
@@ -1584,6 +1609,7 @@ type ActiveCall = {
   unclearStop?: { turn: DialogueTurn; among: Set<string>; isStarting?: boolean };
   /** User turns whose words have not been acted on or let go yet. */
   unrouted?: Map<DialogueTurn, UnroutedTurn>;
+  unlocking?: Unlocking;
   /** A delegation whose words have not arrived yet. */
   orphan?: {
     delegationId: string;
@@ -2747,6 +2773,8 @@ export class OpenAiLiveGateway {
   private readonly closeDrains = new Map<Socket, Timer>();
   /** How many Resets each session had. It outlives a call, whose last words may still be judged. */
   private readonly resets = new Map<string, number>();
+  /** By session, until what was asked for before the phone line was open is at work. */
+  private readonly unlocks = new Map<string, Promise<boolean>>();
   /** What followed a dialogue that a Reset ended. Only a request that still holds that one asks. */
   private readonly dialogueAfterReset = new WeakMap<DialogueTurn[], DialogueTurn[]>();
   /**
@@ -5982,6 +6010,8 @@ export class OpenAiLiveGateway {
       !call.analysis &&
       (turn.recall === true || (!route && turn.recallEligible === true && turn.recall !== false));
     call.open[role] = undefined;
+    // Its words are with the host by then.
+    if (turn.whileLocked) queueMicrotask(turn.whileLocked);
     if (role === "user") call.userSpeechStopped = undefined;
     clearTimeout(turn.timer);
     // The second try lasts while she goes on from the note. A reply she begins after a silence is
@@ -6040,7 +6070,7 @@ export class OpenAiLiveGateway {
     }
     const phoneLocked =
       call.sessionChannel === "phone_call" &&
-      this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true;
+      (!!turn.whileLocked || this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true);
     const desktopSpeech = !phoneLocked && !armedCapture ? turn.desktopSpeech : undefined;
     if (role === "assistant" && call.activeSpokenAnalysisReadout) {
       call.activeSpokenAnalysisReadout = undefined;
@@ -6211,6 +6241,11 @@ export class OpenAiLiveGateway {
         ...recordedAfterHidden(finished, call.providerSessionId),
         ...this.heardFrom(call, finished),
         sources: finished.sources ?? "unknown",
+        ...(phoneLocked &&
+          role === "user" && {
+            whileLocked: true,
+            whenUnlocked: (read) => this.unlocked(call, finished, context, read),
+          }),
       });
     }
     if (role === "assistant" && !answers.length && finished.recorded)
@@ -6240,7 +6275,9 @@ export class OpenAiLiveGateway {
         return;
       }
       for (const id of [turn.delegationId, ...(turn.folded ?? [])]) {
-        if (id) this.tell(call, id, lockedNote);
+        if (!id) continue;
+        if (turn.whileLocked && call.unlocking) call.unlocking.handoffs.push(id);
+        else this.tell(call, id, lockedNote);
       }
       return;
     }
@@ -6498,6 +6535,10 @@ export class OpenAiLiveGateway {
     // cause an already judged request to run again.
     if (this.desktopMode(call) === "on" && this.opts.onDesktopRequest)
       return this.tell(call, delegationId, openAiPrompts(call.locale).desktopRetired);
+    if (call.unlocking) {
+      call.unlocking.handoffs.push(delegationId);
+      return;
+    }
     // Its words have not been transcribed yet, or were already used by an earlier delegation.
     if (call.orphan) this.clearOrphan(call);
     const delegatedAt = Date.now();
@@ -6901,7 +6942,7 @@ export class OpenAiLiveGateway {
         onDesktopPhrase: (named: DesktopPhrase) => (phrase = named),
       }),
     };
-    const judged = await this.track(call, turn, async (earlier) => {
+    const judging = this.track(call, turn, async (earlier) => {
       let verdict: TurnIntent | undefined;
       try {
         verdict = await this.judgeOnce(call, turn, input);
@@ -6920,11 +6961,21 @@ export class OpenAiLiveGateway {
       }
       return verdict;
     });
+    // That these words are a request is settled already. This only tells what becomes of other work.
+    const judged = await (turn.isRequest
+      ? judging.catch((error: unknown): TurnIntent => {
+          this.opts.onError?.(error);
+          return "unsure";
+        })
+      : judging);
     if (this.isForgotten(call, turn)) return "none";
     // They were put to the judge again meanwhile, which says what they are taken for now.
     if (turn.attempt !== attempt) return judged;
     Object.assign(turn, heard);
-    const intent = this.settleStop(call, turn, input, judged);
+    let intent = this.settleStop(call, turn, input, judged);
+    const answersOffer = intent === "queue" && input.waitingTask?.state === "offered";
+    if (turn.isRequest && intent !== "cancel" && !answersOffer)
+      intent = input.activeTask === undefined ? "delegate" : "steer";
     turn.isLasting = isLasting || undefined;
     if (isLasting) call.unsaved.replacedIn ??= turn;
     else if (call.unsaved.replacedIn === turn) call.unsaved.replacedIn = undefined;
@@ -8058,6 +8109,8 @@ export class OpenAiLiveGateway {
         this.routeScreenIntent(call, request.turn, "desktop_unclear", delegationId, folded);
         return;
       }
+      // They can take back or change what they asked for before the line was open.
+      if (!request.turn.isRequest) await this.unlocks.get(call.voiceSessionId);
       // Work that is still starting counts as running once its start returns.
       await call.starting;
       if (superseded()) return;
@@ -8164,6 +8217,7 @@ export class OpenAiLiveGateway {
       if (
         !delegationId &&
         (request.turn.camera ||
+          request.turn.isRequest ||
           speech?.ordinaryOnly ||
           (speech?.mode === "on" && this.opts.onDesktopRequest))
       )
@@ -8498,9 +8552,10 @@ export class OpenAiLiveGateway {
         if (delegationId) for (const id of [delegationId, ...folded]) this.tell(call, id, note);
         return;
       }
-      if (hasStop(request.turn))
+      const isBusy = this.opts.activeTask?.(call.voiceSessionId) !== undefined;
+      if (hasStop(request.turn) || (isBusy && request.turn.isRequest))
         return await this.handOver(call, request.turn, delegationId, folded);
-      if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
+      if (isBusy) {
         this.recordRoute(request.turn, "active_task", "withheld");
         this.hold(call, request.turn);
         if (delegationId)
@@ -10164,7 +10219,9 @@ export class OpenAiLiveGateway {
           about: source,
           mayTouchRest: true,
         });
-      if (name !== "delegate_to_operator" && name !== "steer_operator") return;
+      const isTold = name === "delegate_to_operator" || name === "steer_operator";
+      if (source && (call.closed || !isTold)) source.isLost = true;
+      if (!isTold) return;
       // Nothing started or reached the work, so nothing will report back: say so instead of
       // leaving her waiting.
       if (isRequest) this.endWork(call, providerCallId, "not_started");
@@ -13273,17 +13330,20 @@ export class OpenAiLiveGateway {
     for (const { turn } of routable) {
       turn.unsettled ??= "hang_up";
       // On the next connection nobody judges these words, but she may have promised something to them.
-      if (!hungUp) this.hold(call, turn);
+      if (!hungUp && !call.unlocking) this.hold(call, turn);
     }
     const pending =
+      !!call.unlocking ||
       call.settling.size > 0 ||
       call.screenRetries.size > 0 ||
       call.heldAnswers.size > 0 ||
       routable.some(({ turn }) => this.needsScreenJudge(call, turn));
+    // What they asked for before the line was open does not wait for a hang-up, nor does what they
+    // have said since, which can take it back.
+    const isEnded = !call.unlocking && (call.providerEnded || code);
     const settling = this.finishCall(call, routable, hungUp);
     const settled = pending ? settling : undefined;
     // Only a promise also waits out a drop of the line, until the call is over or goes on.
-    const isEnded = call.providerEnded || code;
     if (!hungUp && (call.held.size || (isEnded && (settled || routable.length))))
       this.keepLastWords({ call, unrouted: isEnded ? routable : [], settled });
     if (!hungUp && settled) this.memoryObserver?.lastWords(call, settled);
@@ -13342,11 +13402,72 @@ export class OpenAiLiveGateway {
     hungUp: boolean,
   ): Promise<void> {
     call.endings++;
+    const { unlocking } = call;
+    call.unlocking = undefined;
     try {
-      if (hungUp) await this.routeAfterHangUp(call, unrouted);
+      const first = unlocking && (await unlocking.request);
+      if (unlocking) await call.starting;
+      const isOpen = first && !first.turn.isHandled;
+      if (isOpen) unrouted = [first, ...unrouted.filter(({ turn }) => turn !== first.turn)];
+      if (hungUp || unlocking) {
+        const { passing } = await this.routeAfterHangUp(call, unrouted, hungUp);
+        if (isOpen) void passing.then(() => unlocking.taken.resolve(true));
+      }
       await this.settleLastWords(call, unrouted);
     } catch (error) {
+      unlocking?.taken.resolve(false);
       this.opts.onError?.(error);
+    }
+  }
+
+  /**
+   * The caller has opened the phone line with `turn`. What they asked for until then goes to work on
+   * its own, whether the voice model hands it over or not, and whatever becomes of the line.
+   */
+  private async unlocked(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    context: Dialogue,
+    read: () => Promise<string | undefined>,
+  ): Promise<boolean> {
+    const over = Promise.withResolvers<void>();
+    // They can be in the middle of their next words, which belong to the same exchange.
+    if (call.open.user) call.open.user.whileLocked = over.resolve;
+    else over.resolve();
+    const taken = Promise.withResolvers<boolean>();
+    const request = over.promise.then(async () => {
+      if (this.isForgotten(call, turn)) return;
+      const text = await read().catch((error: unknown) => void this.opts.onError?.(error));
+      if (!text || this.isForgotten(call, turn)) return;
+      turn.text = text;
+      turn.isRequest = true;
+      delete turn.fromCaller;
+      call.heldBack.delete(turn);
+      return { turn, context, handedOff: true };
+    });
+    const unlocking: Unlocking = { request, taken, handoffs: [] };
+    call.unlocking = unlocking;
+    const { voiceSessionId } = call;
+    this.unlocks.set(voiceSessionId, taken.promise);
+    try {
+      if (call.closed) await this.finishCall(call, [], false);
+      const found = await request;
+      if (!found) taken.resolve(false);
+      else if (!call.closed) {
+        const [delegationId, ...folded] = unlocking.handoffs.splice(0);
+        await this.route(call, found, delegationId, folded);
+        // A call that ended meanwhile judges it along with what else was said.
+        if (turn.isHandled || call.heldBack.has(turn)) taken.resolve(!turn.isLost);
+        else if (!call.closed) taken.resolve(false);
+      }
+      return await taken.promise;
+    } finally {
+      taken.resolve(false);
+      if (this.unlocks.get(voiceSessionId) === taken.promise) this.unlocks.delete(voiceSessionId);
+      if (call.unlocking === unlocking) call.unlocking = undefined;
+      for (const id of unlocking.handoffs)
+        if (turn.isHandled) this.fold(call, id, turn);
+        else this.tell(call, id, openAiPrompts(call.locale).notWork);
     }
   }
 
@@ -13374,7 +13495,11 @@ export class OpenAiLiveGateway {
   }
 
   /** Acts on requests that the hang-up overtook. Nothing can be said about them any more. */
-  private async routeAfterHangUp(call: ActiveCall, unrouted: readonly UnroutedTurn[]) {
+  private async routeAfterHangUp(
+    call: ActiveCall,
+    unrouted: readonly UnroutedTurn[],
+    hungUp: boolean,
+  ): Promise<{ passing: Promise<void> }> {
     const { voiceSessionId, providerSessionId } = call;
     const send = async (
       request: Pick<
@@ -13405,8 +13530,8 @@ export class OpenAiLiveGateway {
         if (!(error instanceof AcknowledgementFailed)) this.opts.onError?.(error);
       }
     };
-    // Nothing else goes by them from here on.
-    const promises = new Map(call.held);
+    // Nothing else goes by them from here on. A line that only dropped can still come back to them.
+    const promises = new Map(hungUp ? call.held : []);
     for (const turn of promises.keys()) this.letGo(call, turn);
     // Starts only after her last turn was judged, because that one can still take it back.
     let wanted: DialogueTurn[] = [];
@@ -13535,6 +13660,7 @@ export class OpenAiLiveGateway {
           wanted = [];
           if (running !== undefined || (!retracted && held))
             await send({ name: "cancel_operator_task", instruction: text, ...held });
+          else if (turn.isRequest) drop();
         } else if (intent === "queue" && offered) {
           // Nobody can ask her any more what the yes was to.
           if (mayAnswerHidden(turn)) {
@@ -13598,7 +13724,7 @@ export class OpenAiLiveGateway {
         ...wanted.map(afterHiddenQuestion).find(({ afterHiddenQuestion: is }) => is),
       });
     };
-    if (instruction !== undefined) void pass();
+    return { passing: instruction === undefined ? Promise.resolve() : pass() };
   }
 
   /** Arm only after successful non-swap activation. Analysis and untrusted background

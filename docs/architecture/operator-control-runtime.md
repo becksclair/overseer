@@ -135,6 +135,10 @@ An initial `OperatorHandoff`—currently implemented through the older `TaskStee
 5. commit and publish;
 6. only then begin the external operator call.
 
+Everything said on the owner's phone line until the passphrase opens it stays in the daemon's memory as one exchange, from both sides and in order. A turn that began before the unlock belongs to it. After the unlock, one request to the model that judges spoken turns reads it once, with the exact words that opened the line marked. It returns what the owner still wants, without the passphrase and without what they took back. That goes to the operator like any request of the call, live or after a hang-up or a dropped line. What they say after the unlock is judged after it, so a correction finds the request at work.
+
+Only that reader gets the words themselves, at the provider that already hears the call. The operator, the voice model, the transcript and memory get its result alone. A turn from the locked line is redacted in the transcript, and the request stands in place of the one that opened the line. The daemon keeps the IDs of the turn and session until the request is at work. If the reading fails, is unclear or takes more than 8 seconds, if its result still holds the passphrase, if the media of the call is replaced first, or if the daemon stops in between, the owner gets one notice to say it again. `scripts/locked-request-eval.ts` counts how the reader does on invented calls.
+
 A spoken correction follows the active job that the call started, including a job on the chat lane while the work lane is busy. This also applies when the last words reach the operator after hang-up.
 
 An active-episode `TaskSteer` is a separate idempotent action against the existing voice-session/`delegationId`/`taskId`. It appends no `TaskAccepted`, creates no delegation/task/dispatch row, and claims no task slot.

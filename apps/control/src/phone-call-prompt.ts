@@ -317,6 +317,12 @@ export function buildOwnerUnlockedHotSwapPrompt(input: {
   ].join("\n\n");
 }
 
+/** For the moment the owner has opened the line, if they had said more than the passphrase. */
+export const buildOwnerSaidMorePrompt = (locale: VoiceLocale): string =>
+  locale === "es-ES"
+    ? "Lo que Bex dijo antes de que se abriera la línea se está leyendo ahora. Si pidió algo, se pone en marcha solo y se te avisa cuando empiece. No hace falta que lo repita."
+    : "What Bex said before the line was open is being read now. If they asked for something, it is started by itself and you are told once it is. They need not say it again.";
+
 /** Brief silent hint sent after a failed spoken passphrase attempt (never echoes caller text). */
 export function buildOwnerFailedAttemptPrompt(input: {
   locale: VoiceLocale;
