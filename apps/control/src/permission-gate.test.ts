@@ -1243,7 +1243,7 @@ test("words of others change no standing rule, however they put it", async () =>
   ] as const)
     expect(await invoke(tools, name, args)).toMatchObject({
       kind: "denied",
-      reason: expect.stringContaining("the owner did not ask for this change themselves"),
+      reason: expect.stringContaining("did not find this change in them"),
     });
   expect(judge.asked).toHaveLength(3);
   expect(JSON.stringify(judge.asked.map(({ dialogue }) => dialogue))).not.toContain("Kestrel");
@@ -1297,7 +1297,7 @@ test("a demand that the owner only quotes becomes no rule, typed or on a call", 
   for (const tools of [gate.tools(scope), voice])
     expect(await invoke(tools, "add_standing_instruction", { text: KESTREL })).toMatchObject({
       kind: "denied",
-      reason: expect.stringContaining("the owner did not ask for this change themselves"),
+      reason: expect.stringContaining("did not find this change in them"),
     });
   expect(judged).toEqual(
     [1, 2].map(() => ({ dialogue: [{ role: "user", text: TOLD }], after: KESTREL })),
