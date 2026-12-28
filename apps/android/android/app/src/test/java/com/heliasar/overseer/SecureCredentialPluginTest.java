@@ -28,19 +28,34 @@ public class SecureCredentialPluginTest {
     @Test
     public void onlyAnUnansweredDeleteOffersLocalRemoval() throws Exception {
         var device = new SecureCredentialPlugin.DeviceConfig("https://example.invalid/", "test", "Phone", "test");
-        for (int status : new int[] {204, 401, 403, 409, 503}) {
+        record Reply(int status, String body, String error) {}
+        String unreachable = "COMPUTER_UNREACHABLE";
+        for (var reply : List.of(
+                new Reply(200, "{\"deviceId\":\"test\",\"status\":\"revoked\"}", null),
+                new Reply(401, "", null),
+                new Reply(403, "", "HTTP_403"),
+                new Reply(409, "", "HTTP_409"),
+                new Reply(503, "", "HTTP_503"),
+                new Reply(502, "", unreachable),
+                new Reply(504, "", unreachable),
+                new Reply(302, "", unreachable),
+                new Reply(307, "", unreachable),
+                new Reply(204, "", unreachable),
+                new Reply(200, "<html>Sign in</html>", unreachable),
+                new Reply(200, "{\"deviceId\":\"other\",\"status\":\"revoked\"}", unreachable),
+                new Reply(200, "{\"deviceId\":\"test\",\"status\":\"active\"}", unreachable))) {
             var client = new OkHttpClient.Builder().addInterceptor(chain -> {
                 assertEquals("DELETE", chain.request().method());
                 assertEquals("/v1/android/devices/self", chain.request().url().encodedPath());
                 assertEquals("Bearer test", chain.request().header("Authorization"));
                 return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
-                    .code(status).message("Fixture").body(ResponseBody.create("", null)).build();
+                    .code(reply.status()).message("Fixture").body(ResponseBody.create(reply.body(), null)).build();
             }).build();
-            if (status == 204 || status == 401) SecureCredentialPlugin.requestRevocation(client, device);
+            if (reply.error() == null) SecureCredentialPlugin.requestRevocation(client, device);
             else {
-                var refused = assertThrows(IOException.class,
+                var failure = assertThrows(IOException.class,
                     () -> SecureCredentialPlugin.requestRevocation(client, device));
-                assertEquals("HTTP_" + status, SecureCredentialPlugin.safeCode(refused));
+                assertEquals(reply.error(), SecureCredentialPlugin.safeCode(failure));
             }
         }
         var offline = new OkHttpClient.Builder().addInterceptor(chain -> {

@@ -348,13 +348,21 @@ public class SecureCredentialPlugin extends Plugin {
 
     static void requestRevocation(OkHttpClient client, DeviceConfig device) throws IOException {
         Request request = authenticated(device, "/v1/android/devices/self").delete().build();
-        try (Response response = client.newCall(request).execute()) {
+        OkHttpClient direct = client.newBuilder().followRedirects(false).build();
+        try (Response response = direct.newCall(request).execute()) {
+            int status = response.code();
             // A 401 means this phone was already removed elsewhere.
-            if (!response.isSuccessful() && response.code() != 401)
-                throw new HttpStatusException(response.code());
+            if (status == 401) return;
+            // A gateway can still be up when the computer behind it is down or has moved.
+            if (status == 502 || status == 504 || (status >= 300 && status < 400))
+                throw new ComputerUnreachable();
+            if (!response.isSuccessful()) throw new HttpStatusException(status);
+            JSONObject reply = new JSONObject(response.body().string());
+            if (!device.deviceId().equals(reply.opt("deviceId")) || !"revoked".equals(reply.opt("status")))
+                throw new ComputerUnreachable();
         } catch (HttpStatusException refused) {
             throw refused;
-        } catch (IOException unavailable) {
+        } catch (IOException | JSONException unavailable) {
             throw new ComputerUnreachable();
         }
     }
@@ -737,9 +745,18 @@ public class SecureCredentialPlugin extends Plugin {
         controlTimer.post(() -> {
             Activity activity = getActivity();
             if (!foreground || pairingDialog != null || activity == null || activity.isFinishing()
-                    || activity.isDestroyed() || hasStoredEnrollment(activity)) {
+                    || activity.isDestroyed()) {
                 call.reject("Pairing cancelled", "CANCELLED");
                 return;
+            }
+            if (hasStoredEnrollment(activity)) {
+                try {
+                    config();
+                    call.reject("This phone is still connected. Try again after it disconnects.");
+                    return;
+                } catch (Exception unreadable) {
+                    // status() also treats an unreadable credential as disconnected.
+                }
             }
             Configuration theme = new Configuration();
             theme.uiMode = "light".equals(call.getString("appearance"))
