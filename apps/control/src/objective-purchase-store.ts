@@ -46,7 +46,10 @@ function withPurchase(
 /** A pause or loss of the owner's words permanently withdraws it, including across a resume. */
 export function withdrawPurchase(objective: Objective): Objective {
   if (!isHeld(objective) && isObjectiveOpen(objective)) return objective;
-  return withoutPurchase(objective);
+  return {
+    ...objective,
+    limits: objective.limits.filter((limit) => !limit.purchase && !limit.grant),
+  };
 }
 
 function withoutPurchase(objective: Objective) {
@@ -372,6 +375,14 @@ export class ObjectivePurchases {
           current,
         };
       const { quantity, minimum = quantity, currency, maxTotal } = grant.terms;
+      const scope = this.store.readable(objective.id)?.limits.find((item) => item.grant)?.grant;
+      if (
+        scope &&
+        ((scope.spend &&
+          (order.currency !== scope.spend.currency || order.total > scope.spend.max)) ||
+          (scope.expires && Date.parse(scope.expires) <= this.now()))
+      )
+        return denied("This order falls outside the owner's grant for the objective.");
       if (
         units < minimum ||
         units > quantity ||

@@ -18,6 +18,7 @@ import {
   type ObjectiveEnd,
   type ObjectiveEvery,
   type ObjectiveInterval,
+  type ObjectiveGrant,
   type ObjectiveMerge,
   type PurchaseTerms,
   type ObjectiveOrigin,
@@ -29,6 +30,7 @@ import {
   type TurnRef,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { ObjectiveGrants, checkWithdrawals } from "./objective-grants.ts";
 import {
   ObjectivePurchases,
   phonePurchaseSource,
@@ -224,11 +226,13 @@ function readObjective(database: Database, id: string): Objective | undefined {
 export class ObjectiveStore {
   readonly #database: Database;
   readonly purchases: ObjectivePurchases;
+  readonly grants: ObjectiveGrants;
   readonly #now: () => Date;
 
   constructor(database: Database, { now = () => new Date() }: { now?: () => Date } = {}) {
     this.#database = database;
     this.#now = now;
+    this.grants = new ObjectiveGrants(database, this, () => now().getTime());
     this.purchases = new ObjectivePurchases(database, this, () => now().getTime());
   }
 
@@ -361,6 +365,39 @@ export class ObjectiveStore {
       const { expectedRevision, ...changes } = objectiveUpdateSchema.parse(input);
       const current = this.#current(author, id, expectedRevision);
       const objective = this.#apply(current, changes, author, now);
+      return { objective: this.#save(withoutTellingIds(objective, current)) };
+    });
+  }
+
+  allowGrant(
+    id: string,
+    input: Pick<ObjectiveUpdate, "expectedRevision" | "next"> & {
+      grant: ObjectiveGrant;
+      purchase?: PurchaseTerms;
+    },
+    author: ObjectiveAuthor,
+  ): ObjectiveResult {
+    return this.#change(author, id, (now) => {
+      if (!author.turn || !this.#ownerTurn(author))
+        throw new Refused({
+          ok: false,
+          reason: "needs_owner",
+          message: "Only the owner can grant permission.",
+        });
+      const { expectedRevision, next } = objectiveUpdateSchema
+        .pick({ expectedRevision: true, next: true })
+        .parse({
+          expectedRevision: input.expectedRevision,
+          next: input.next,
+        });
+      const current = this.#current(author, id, expectedRevision);
+      if (current.isUnconfirmed)
+        throw new InvalidObjectiveChange("The owner must first confirm the objective.");
+      const changed = this.#apply(current, next ? { next } : {}, author, now);
+      const granted = this.grants.allow(changed, input.grant, author, now);
+      const objective = input.purchase
+        ? this.purchases.allow(granted, input.purchase, author, now)
+        : granted;
       return { objective: this.#save(withoutTellingIds(objective, current)) };
     });
   }
@@ -942,7 +979,10 @@ export function setObjectiveAlarm(database: Database, alarm: ObjectiveAlarm): ()
 
 /** A transaction never spans a turn of the event loop, so it is over by then. */
 const announce = (database: Database, id: string, isForgotten = false): void =>
-  queueMicrotask(() => alarms.get(database)?.changed(id, isForgotten));
+  queueMicrotask(() => {
+    checkWithdrawals(database, id);
+    alarms.get(database)?.changed(id, isForgotten);
+  });
 
 function ended(
   current: Objective,

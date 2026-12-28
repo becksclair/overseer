@@ -4,11 +4,14 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
  * What a tool does, as the host that offers it knows. `other` is anything that changes something or
  * reaches anyone else.
  */
-export type ObjectiveToolEffect = "read" | "write-to-owner" | "purchase" | "other";
+export type ObjectiveToolEffect = "read" | "write-to-owner" | "purchase" | "grant" | "other";
+
+type Permission = { id: string; allows: (name: string) => boolean };
 
 export type ObjectiveToolOffer = {
   binding: OperatorToolBinding;
-  purchase?: { id: string; allows: (name: string) => boolean };
+  purchase?: Permission;
+  grant?: Permission;
   /** Never from what a connected service says of itself. Undefined for a tool nobody has judged. */
   effectOf: (tool: string, objective?: { id: string }) => ObjectiveToolEffect | undefined;
 };
@@ -16,7 +19,7 @@ export type ObjectiveToolOffer = {
 export type ObjectiveTools = Pick<OperatorToolBinding, "tools" | "invoke">;
 
 /**
- * An unattended run can read and write to the owner. A purchase also needs a live permission
+ * An unattended run can read and write to the owner. Any other effect needs a live permission
  * for this objective, both at discovery and when the call arrives (ADR 0006).
  */
 export function chooseObjectiveTools(
@@ -25,24 +28,22 @@ export function chooseObjectiveTools(
 ): ObjectiveTools {
   const tools: ObjectiveTools["tools"][number][] = [];
   const bindings = new Map<string, OperatorToolBinding["invoke"]>();
-  for (const { binding, effectOf, purchase } of offers)
+  for (const { binding, effectOf, purchase, grant } of offers)
     for (const tool of binding.tools) {
       const { name } = tool;
       const effect = effectOf(name, objective);
+      const permission = effect === "grant" ? grant : effect === "purchase" ? purchase : undefined;
       const permitted = () =>
         effect === "read" ||
         effect === "write-to-owner" ||
-        (effect === "purchase" &&
-          purchase &&
-          purchase.id === objective?.id &&
-          purchase.allows(name));
+        (permission && permission.id === objective?.id && permission.allows(name));
       if (!permitted()) continue;
       // The name is all that a call has, so it must not reach another tool than the one judged.
       if (bindings.has(name)) throw new Error(`Two tools are named ${name}`);
       bindings.set(name, async (_, args, call) =>
         permitted()
           ? binding.invoke(name, args, call)
-          : { kind: "denied", reason: "The purchase permission no longer holds." },
+          : { kind: "denied", reason: `The ${effect} permission no longer holds.` },
       );
       tools.push(tool);
     }

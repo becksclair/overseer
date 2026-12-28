@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { SESSION_PLAN_MAX_ITEMS, sessionPlanItemSchema } from "./session-plan.ts";
+import { e164PhoneNumberSchema } from "./phone-line.ts";
 import { sourcesSchema } from "./source-labels.ts";
 
 /**
@@ -100,11 +101,38 @@ export const purchaseTermsSchema = z.strictObject({
 });
 export type PurchaseTerms = z.infer<typeof purchaseTermsSchema>;
 
+export const objectiveDestinationSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("whatsapp"), chatId: text }),
+  z.strictObject({ kind: z.literal("phone"), number: e164PhoneNumberSchema }),
+  z.strictObject({
+    kind: z.literal("site"),
+    origin: z.httpUrl().transform((url) => new URL(url).origin),
+  }),
+]);
+export type ObjectiveDestination = z.output<typeof objectiveDestinationSchema>;
+
+/** A role names whom the owner leaves to Kate to choose, such as the restaurant for dinner. */
+export const objectiveGrantSchema = z.strictObject({
+  what: text,
+  actions: z.array(z.enum(["message", "call", "book", "calendar"])).min(1),
+  contacts: z.array(
+    z.union([
+      z.strictObject({ name: text, destination: objectiveDestinationSchema }),
+      z.strictObject({ role: text }),
+    ]),
+  ),
+  sharing: text.optional().describe("Only a restriction the owner put on what may be shared."),
+  spend: limitFields.spend,
+  expires: instant.optional(),
+});
+export type ObjectiveGrant = z.output<typeof objectiveGrantSchema>;
+
 /** What the owner allows or asks for, in one sentence, with the amount if there is one. */
 export const objectiveLimitSchema = objectiveStampSchema.extend({
   id,
   ...limitFields,
   purchase: purchaseTermsSchema.optional(),
+  grant: objectiveGrantSchema.optional(),
 });
 export type ObjectiveLimit = z.infer<typeof objectiveLimitSchema>;
 
