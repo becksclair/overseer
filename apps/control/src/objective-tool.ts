@@ -311,7 +311,9 @@ export class ObjectiveTool {
             pendingReservations.length && {
               pendingReservations,
               reservationNotice:
-                "A reservation may exist. Stopping does not undo a booking. Tell the owner and check for confirmation.",
+                request.action === "pause" || request.action === "end"
+                  ? "Stopping does not undo a booking. The goal reports any unverified reservation separately. Acknowledge the stop without repeating that report. / Parar no anula la reserva. El objetivo avisa aparte de las reservas sin verificar. Confirma la pausa o el fin sin repetir el aviso."
+                  : "A reservation may exist. Check for confirmation before trying again.",
             }),
           ...(pendingOrders.length && {
             pendingOrders,

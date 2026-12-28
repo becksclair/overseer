@@ -29,8 +29,16 @@ const page = z.strictObject({
   find: z.string().optional(),
   close: z.boolean().optional(),
 });
-const prepare = z.strictObject({
+const control = {
+  tab: page.shape.tab
+    .optional()
+    .describe(
+      "Default checkout. When several pages appear, read the intended one with browser_page and use its tab name and refs. / Si aparecen varias páginas, lee la que corresponda con browser_page y usa su nombre y sus referencias.",
+    ),
   ref: controlRef,
+};
+const prepare = z.strictObject({
+  ...control,
   value: z
     .string()
     .optional()
@@ -43,7 +51,7 @@ const prepare = z.strictObject({
     .describe("Select this option by label or value instead of clicking."),
 });
 const payment = z.strictObject({
-  ref: controlRef,
+  ...control,
   order: objectiveOrder,
   matches: z
     .boolean()
@@ -52,11 +60,6 @@ const payment = z.strictObject({
     ),
 });
 const site = {
-  tab: page.shape.tab
-    .optional()
-    .describe(
-      "Default checkout. For a tab opened by checkout, read it with browser_page and use its returned name. / Para otra pestaña de checkout, léela con browser_page y usa su nombre.",
-    ),
   contact: z
     .int()
     .nonnegative()
@@ -69,7 +72,7 @@ const site = {
 const prepareBooking = prepare.extend(site);
 const booking = z.strictObject({
   ...site,
-  ref: controlRef,
+  ...control,
   matches: payment.shape.matches,
   offer: z
     .string()
@@ -154,6 +157,15 @@ export function objectiveBrowser(
   const alsoBooks = !!bookings && objective.limits.some((l) => l.grant?.actions.includes("book"));
   const orderSchema = alsoBooks ? payment.extend(separate) : payment;
   const prepareSchema = alsoBooks ? prepare.extend(separate) : prepare;
+  const controls: Record<
+    string,
+    typeof prepareBooking | typeof booking | typeof prepareSchema | typeof orderSchema
+  > = {
+    [PREPARE]: prepareSchema,
+    [PAY]: orderSchema,
+    [BOOK]: booking,
+    [PREPARE_BOOKING]: prepareBooking,
+  };
   const reservations = () => bookings?.history(id) ?? [];
   const pendingPage = () => !!bookings?.pendingPages(id).length;
   const bookGrant = () => bookings?.store.grants.permission({ ...objective, revision }, "book");
@@ -211,11 +223,13 @@ export function objectiveBrowser(
   ];
   return {
     purchase: { id, allows },
-    grant: { id, allows: () => !!bookGrant() && !pendingPage() && attempt()?.state !== "checking" },
+    grant: { id, allows: () => !!bookGrant() },
     effectOf: (name, run) => {
       if (run?.id !== id) return;
       if (name === READ) return "read";
-      return name === BOOK || name === PREPARE_BOOKING ? "grant" : "purchase";
+      if (name === BOOK || name === PREPARE_BOOKING)
+        return pendingPage() || attempt()?.state === "checking" ? undefined : "grant";
+      return "purchase";
     },
     binding: {
       tools,
@@ -250,7 +264,7 @@ export function objectiveBrowser(
           };
         }
         let reservation: string | undefined;
-        let bookingTab = "checkout";
+        let checkoutTab = "checkout";
         busy = true;
         try {
           let update: Objective | undefined;
@@ -317,11 +331,11 @@ export function objectiveBrowser(
               const view = await send("snapshot", { tab: target, mode: "aria", ...scope });
               observedPage?.();
               const isCheckout = target === tab || typeof target === "number";
-              if (isCheckout)
-                lastRead =
-                  url && URL.canParse(url)
-                    ? { tab: target, origin: new URL(url).origin }
-                    : undefined;
+              // Refs are local to a single page. A response showing two windows is ambiguous.
+              lastRead =
+                isCheckout && !pages && url && URL.canParse(url)
+                  ? { tab: target, origin: new URL(url).origin }
+                  : undefined;
               const history = purchases.history(id);
               observed = history.map((row) => row.attempt);
               const latest = purchases.changedSince(id, revision);
@@ -332,12 +346,11 @@ export function objectiveBrowser(
                   page: view,
                   purchase: current?.state,
                   attemptsNewestFirst: history,
-                  ...(bookings &&
-                    isCheckout && {
-                      site: lastRead?.origin,
-                      reservations: reservations(),
-                      checkoutTabs: children.map((c) => c.name),
-                    }),
+                  ...(isCheckout && {
+                    site: lastRead?.origin,
+                    ...(bookings && { reservations: reservations() }),
+                    checkoutTabs: children.map((c) => c.name),
+                  }),
                   ...(pages && { pages }),
                   ...(latest && changed(latest)),
                 },
@@ -397,16 +410,33 @@ export function objectiveBrowser(
               }
               return sheet(target, scope, existing.url ?? null);
             }
-            if (!checkout && name !== BOOK && name !== PREPARE_BOOKING)
-              return denied("Open checkout first.");
             signal.throwIfAborted();
             if (pendingPage()) return denied("Check the existing reservation first.");
+            if (current?.state === "checking")
+              return denied("Check the outstanding payment first.");
+            const schema = controls[name];
+            if (!schema) return denied("Unknown checkout action.");
+            const parsed: z.output<typeof schema> = schema.parse(args);
+            checkoutTab = parsed.tab ?? "checkout";
+            const selected =
+              checkoutTab === "checkout"
+                ? checkout && { tab, url: checkout.url }
+                : child(checkoutTab);
+            if (!selected) return denied("Use an open tab belonging to this checkout.");
+            const { tab: target, url } = selected;
+            if (
+              !lastRead ||
+              lastRead.tab !== target ||
+              !url ||
+              !URL.canParse(url) ||
+              new URL(url).origin !== lastRead.origin ||
+              ("origin" in parsed && lastRead.origin !== parsed.origin)
+            )
+              return denied(
+                "Read the intended checkout tab with browser_page and check the exact site.",
+              );
             const goal = { ...objective, revision };
-            const prepareControl = async (
-              { ref, value, option }: z.output<typeof prepare>,
-              target: string | number = tab,
-              url = checkout?.url,
-            ) => {
+            const prepareControl = async ({ ref, value, option }: z.output<typeof prepare>) => {
               const action =
                 option !== undefined
                   ? await send("select", { tab: target, ref, values: option })
@@ -419,41 +449,24 @@ export function objectiveBrowser(
               const next = z.object({ url: z.string() }).safeParse(action).data?.url;
               return sheet(target, {}, next ?? url, pages);
             };
-            if (name === PREPARE && grant()) return prepareControl(prepareSchema.parse(args));
-            if (bookings && (name === BOOK || name === PREPARE_BOOKING)) {
-              const parsed = name === BOOK ? booking.parse(args) : prepareBooking.parse(args);
-              bookingTab = parsed.tab ?? "checkout";
-              const selected =
-                bookingTab === "checkout" ? { tab, url: checkout?.url } : child(bookingTab);
-              if (!selected) return denied("Use an open tab belonging to this checkout.");
-              const { tab: target, url } = selected;
-              if (
-                !lastRead ||
-                lastRead.tab !== target ||
-                !url ||
-                !URL.canParse(url) ||
-                new URL(url).origin !== lastRead.origin ||
-                lastRead.origin !== parsed.origin
-              )
-                return denied("Read checkout again and check the exact site.");
+            if ("origin" in parsed) {
+              if (!bookings) return denied("No current permission.");
               const destination = { kind: "site" as const, origin: lastRead.origin };
               if (!("cost" in parsed)) {
-                if (
-                  current?.state === "checking" ||
-                  !bookings.store.grants.bind(goal, "book", parsed.contact, destination, signal)
-                )
+                if (!bookings.store.grants.bind(goal, "book", parsed.contact, destination, signal))
                   return denied("Check the site and current permission.");
-                return prepareControl(parsed, target, url);
+                return prepareControl(parsed);
               }
               if (!parsed.matches) return denied("Discuss the offer with the owner.");
               const limit = bookGrant()?.terms.spend;
-              if (
-                limit &&
-                parsed.price &&
-                parsed.price.total > 0 &&
-                (limit.currency !== parsed.price.currency || limit.max < parsed.price.total)
-              )
-                return denied("The total price falls outside the agreed budget.");
+              if (limit && parsed.price && parsed.price.total > 0) {
+                if (limit.currency !== parsed.price.currency)
+                  return denied(
+                    `The price is in ${parsed.price.currency}, but the owner's limit is in ${limit.currency}. Settle the currency with the owner before booking.`,
+                  );
+                if (limit.max < parsed.price.total)
+                  return denied("The total price falls outside the agreed budget.");
+              }
               const order = parsed.cost.kind === "free" ? undefined : parsed.cost.order;
               const claim = bookings.claim(
                 goal,
@@ -491,11 +504,11 @@ export function objectiveBrowser(
                 state: "checking",
                 attempt: reservation,
                 offer: parsed.offer,
-                next: `Read ${bookingTab} without refreshing. Record booking_outcome after confirmation. If paid or guaranteed also check purchase_outcome. Never repeat the click.`,
+                next: `Read ${checkoutTab} without refreshing. Record booking_outcome after confirmation. If paid or guaranteed also check purchase_outcome. Never repeat the click.`,
               };
             }
-            if (name !== PAY) return denied("No current permission.");
-            const parsed = orderSchema.parse(args);
+            if (!("order" in parsed))
+              return grant() ? prepareControl(parsed) : denied("No current permission.");
             if (!parsed.matches) return denied("Discuss the offer with the owner.");
             const claim = purchases.claim(goal, parsed.order, signal, {
               independent: "purpose" in parsed && parsed.purpose === "purchase",
@@ -507,10 +520,10 @@ export function objectiveBrowser(
                 data: { submitted: false, ...changed(claim.current) },
               };
             if (claim.kind !== "claimed") return claim;
-            await send("click", { tab, ref: parsed.ref });
+            await send("click", { tab: target, ref: parsed.ref });
             return {
               state: "checking",
-              next: "Read checkout without refreshing or open order history separately, then record purchase_outcome. Do not repeat the click.",
+              next: `Read ${checkoutTab} without refreshing or open order history separately, then record purchase_outcome. Do not repeat the click.`,
             };
           });
           // A failed bridge call never counts as having shown the changed terms.
@@ -526,7 +539,7 @@ export function objectiveBrowser(
               source: "objective-browser",
               data: {
                 reservations: reservations(),
-                next: `This reservation may have gone through. Read ${bookingTab} or check for confirmation. Do not book again.`,
+                next: `This reservation may have gone through. Read ${checkoutTab} or check for confirmation. Do not book again.`,
               },
             };
           if (error instanceof ActionFailed)
@@ -538,7 +551,7 @@ export function objectiveBrowser(
                 page: error.snapshot,
                 ...(attempt()?.state === "checking" && {
                   purchase: "checking",
-                  next: "The payment may have gone through. Read the order first. Never repeat the click.",
+                  next: `The payment may have gone through. Read ${checkoutTab} or the order first. Never repeat the click.`,
                 }),
               },
             };
