@@ -77,7 +77,7 @@ test("what a thread reads of an objective stands behind what it writes later, al
     message: { role: "user", content: [{ type: "text", text: "Later" }] },
   });
   excludeTask(ledger, "today", said);
-  expect(JSON.stringify([read(car.id), read(trip.id)])).not.toContain("80");
+  expect(JSON.stringify([read(car.id), read(trip.id)])).not.toContain("red car");
   expect(
     ledger.database.query("SELECT 1 FROM leg_reads WHERE source_session_id = ?").all(car.id),
   ).toEqual([]);
