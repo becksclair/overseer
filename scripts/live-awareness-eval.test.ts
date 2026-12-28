@@ -7,6 +7,7 @@ import { cardRetry } from "./card-retry.ts";
 import {
   assess,
   assessTyped,
+  chatAfterCall,
   converse,
   cutter,
   runFolder,
@@ -17,6 +18,17 @@ import { NoEndToWork } from "./live-awareness-lab.ts";
 import { assess as assessUnasked } from "./unasked-eval.ts";
 
 ownClock();
+
+test("an empty call list leaves only replies during the call uncertain", () => {
+  const chat = [
+    { at: 12, text: "During", inCard: false },
+    { at: 21, text: "After", inCard: false },
+  ];
+  expect(chatAfterCall(chat, [], 10, 20)).toEqual([
+    { afterMs: -8, text: "During", uncertain: true },
+    { afterMs: 1, text: "After", uncertain: false },
+  ]);
+});
 
 test("two simultaneous runs of a scene cannot share the reader's answers", async () => {
   const root = await freshTestDirectory("simultaneous-runs-");

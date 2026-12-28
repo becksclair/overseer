@@ -710,12 +710,12 @@ const LASTING_WISH: Question = {
     {
       value: "yes",
       description:
-        'A standing wish says how the assistant should do a kind of thing in general, also by only stating how it should be. Example: "when you book a table, ask for one outside", "my tables should be outside", "I\'d rather sit outside, for when you book"',
+        'A standing wish says how the assistant should do a kind of thing in general, also by only stating how it should be. This includes telling a usual practice, or a change in what they like over consecutive turns, even without asking for an action. Example: "when you book a table, ask for one outside", "my tables should be outside", "I\'d rather sit outside, for when you book", "antes prefería dentro" followed by "ahora siempre quiero la terraza"',
     },
     {
       value: "no",
       description:
-        'No standing wish. Example: "book a table outside for tonight", "sit me outside until the rain stops", "I often end up outside", "my sister always sits outside", "Ann, sit outside", "yes, outside, as I said"',
+        'No standing wish. A one-off, a passing observation or confirming the same answer does not set a preference. Example: "book a table outside for tonight", "sit me outside until the rain stops", "I often end up outside", "my sister always sits outside", "Ann, sit outside", "yes, outside, as I said"',
     },
   ],
 };

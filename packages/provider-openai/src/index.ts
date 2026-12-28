@@ -2088,11 +2088,16 @@ const requestsFor = ({ isAsked, about, answers, request }: UnheardAnswer): strin
  * once, as the answer enters the call, so that no later turn with the same words is taken for it.
  */
 function turnsOf(call: ActiveCall, answer: UnheardAnswer, id?: string) {
+  // The daemon puts each instruction on one line. Keep the original dialogue intact.
+  const matchesWords =
+    (words: string) =>
+    ({ role, text }: DialogueTurn) =>
+      role === "user" && text.replace(/\s+/gu, " ").trim() === words.replace(/\s+/gu, " ").trim();
   const handed = [...(call.handedOver?.values() ?? [])];
   const first = id === undefined ? undefined : call.handedOver?.get(id);
   const requests = new Map(
     requestsFor(answer).map((words, index) => {
-      const isIt = ({ role, text }: DialogueTurn) => role === "user" && text === words;
+      const isIt = matchesWords(words);
       const own = (index === 0 && first) || handed.findLast(isIt);
       const same = call.dialogue.filter(isIt);
       return [words, answer.isAsked ? same.slice(-1) : own ? [own] : same] as const;
@@ -2102,7 +2107,7 @@ function turnsOf(call: ActiveCall, answer: UnheardAnswer, id?: string) {
   // past an answer she gave in between. Later turns with the same words can still settle it.
   const additions = new Set<DialogueTurn>();
   for (const words of answer.addedAfter ?? []) {
-    const matches = (turn: DialogueTurn) => turn.role === "user" && turn.text === words;
+    const matches = matchesWords(words);
     const own = handed.filter((turn) => turn !== first && matches(turn));
     for (const turn of own.length ? own : call.dialogue.filter(matches)) additions.add(turn);
   }

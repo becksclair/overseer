@@ -20,6 +20,7 @@ import { protectText } from "./diagnostic-note.ts";
 import {
   canSendMessage,
   describeSendReviews,
+  cancelledDraft,
   draftSubject,
   hintsWithoutSending,
   MessageReviewError,
@@ -449,6 +450,10 @@ export type PortableMcpCallAuthorization = ((invocation: {
   refuse?: (reason: string) => void;
   /** Says how it went with the owner. A call that needs no answer from them has nothing to say. */
   answered?: (answer: OwnerAnswer) => void;
+  /** A worker retiring its queued or displayed card, before the owner answered. */
+  withdrawDraft?: () => void;
+  /** Read after withdrawal, once the connector has replied or its grace period has run out. */
+  draftStatus?: () => string;
   /** Says that no card was shown, because this is exactly what the owner had asked for. */
   goesAsAsked?: (stillCurrent?: () => boolean) => void;
   /** A change after the last check invalidated permission to send without a card. */
@@ -1457,6 +1462,10 @@ export class PortableMcpPool {
         allowed = await this.#use(conn, "cards", async () => {
           card = await readCard(conn);
           if (asksToSend) takeDraft();
+          const cleanup =
+            card.reviewed && !options.readOnlyOnly ? cancelledDraft(rawTool, args.sent) : undefined;
+          let withdrawn = false;
+          let draftStatus = "Overseer left the draft in the app.";
           const approved = await options.authorize!({
             plugin: id.plugin,
             server: id.server,
@@ -1472,6 +1481,12 @@ export class PortableMcpPool {
             refuse: (reason) => {
               refusal = reason;
             },
+            ...(card.reviewed?.subject && { draftStatus: () => draftStatus }),
+            ...(cleanup && {
+              withdrawDraft: () => {
+                withdrawn = true;
+              },
+            }),
             goesAsAsked: (stillCurrent) => {
               stillAsked = stillCurrent;
               isAsked = true;
@@ -1479,6 +1494,34 @@ export class PortableMcpPool {
             outcome: ended.promise,
             ...(options.signal && { signal: options.signal }),
           });
+          // A withdrawn card ends the send, but the connector still holds the draft. Cancel
+          // only that revision on this same connection, never a new grant or a different draft.
+          if (!approved && withdrawn && cleanup) {
+            const current = this.#stateStore.getInstallation(id.plugin);
+            const grant = this.#grants.get(id);
+            if (
+              current?.enabled &&
+              this.#currentEpoch(id) === epoch &&
+              grant &&
+              !grant.invalidated &&
+              grant.id === conn.grantId &&
+              isOpen(conn) &&
+              !conn.dirtyCatalog &&
+              evaluatePluginToolPermission(current.permissionTier, cleanup.hints) === "allow" &&
+              validator.getValidator(rawTool.inputSchema)(cleanup.cancel).valid
+            ) {
+              draftStatus = "Overseer could not confirm cancellation of the draft.";
+              const cancelled = await this.#callOnServer(
+                conn,
+                { name: rawTool.name, arguments: cleanup.cancel },
+                limitMs,
+                {},
+              );
+              draftStatus = cancelled.isError
+                ? "Overseer could not cancel the draft in the app."
+                : "Overseer automatically cancelled the draft when the card was withdrawn, without an owner decision.";
+            }
+          }
           // Calls that got no answer meanwhile may mean that this one would not get one either.
           if (approved && needsApproval && conn.doubt && isOpen(conn))
             await awaitWithAbort(this.#settleDoubt(conn), options.signal).catch(() => undefined);

@@ -671,6 +671,7 @@ function describeAction(
  * calls under `allow_low_risk`) from a plugin subagent up to the owning session's native ActionApproval card.
  */
 export class PluginApprovals {
+  readonly #queuedDrafts = new Set<{ session: string; plugin: string; fingerprint: string }>();
   readonly #pending = new Map<string, Pending>();
   readonly #cards = new Map<string, OwnerCard[]>();
   /** What was stated for the calls that are being checked, so that no two of them use the same. */
@@ -1266,6 +1267,7 @@ export class PluginApprovals {
       purchase,
       subject,
       refuse,
+      withdrawDraft,
       answered,
       goesAsAsked,
       requestChanged,
@@ -1488,6 +1490,8 @@ export class PluginApprovals {
         const ended = outcome === "declined" && !acted.some(holds) ? NO_APPROVAL_HOLDS : "";
         return `${refusals[outcome]}${ended} ${BOUGHT_BEFORE}`;
       };
+      const draft = subject && { session, plugin: asksFor.plugin, fingerprint: matches[0]! };
+      using _ = { [Symbol.dispose]: () => draft && this.#queuedDrafts.delete(draft) };
       const settle = (
         outcome: PluginApprovalOutcome,
         card?: Pick<PluginMcpApproval, "approvalId">,
@@ -1498,6 +1502,30 @@ export class PluginApprovals {
         // An answer on a card was already recorded synchronously as the owner gave it.
         if (approved && (!card || isAsked)) record("approved");
         if (!approved) refuse?.(refusal);
+        // A send stopped in the queue has no displayed card. A different card, including
+        // one on another device, can still need that same draft or have sent it already.
+        if (
+          withdrawDraft &&
+          draft &&
+          ((outcome === "withdrawn" && card) ||
+            (this.#queuedDrafts.has(draft) && outcome === "over")) &&
+          ![...this.#queuedDrafts].some(
+            (other) =>
+              other !== draft &&
+              this.#isTogether(session, other.session) &&
+              other.plugin === draft.plugin &&
+              other.fingerprint === draft.fingerprint,
+          ) &&
+          !this.#everywhere(session).some(
+            (other) =>
+              other.approvalId !== card?.approvalId &&
+              other.plugin === asksFor.plugin &&
+              other.matches.includes(draft.fingerprint) &&
+              other.state !== "not_run" &&
+              other.state !== "refused",
+          )
+        )
+          withdrawDraft();
         if (decision === "require_approval")
           answered?.({
             outcome,
@@ -1732,7 +1760,11 @@ export class PluginApprovals {
       const toAnswer = { approvalId, ...(to && { to }) };
       // What was done before they asked for this, the owner knew. While it waits its turn, more can be.
       const wasDone = new Set(this.#everywhere(session).filter(({ state }) => state === "done"));
-      if (options.turn) await options.turn(signal, () => onQueued?.(toAnswer));
+      if (options.turn)
+        await options.turn(signal, () => {
+          if (draft) this.#queuedDrafts.add(draft);
+          onQueued?.(toAnswer);
+        });
       const ready = this.#pending.has(session) ? "busy" : look();
       // A job that goes on after a hang-up learns that the owner has no screen, not that it is over.
       if (!signal.aborted && ready !== "ready") return settle(ready);

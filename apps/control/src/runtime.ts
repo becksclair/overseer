@@ -944,9 +944,9 @@ const ATTEMPT_ENDED = "Your last attempt at this ended before it finished.";
 /** Only for a run in which it is so: they may have answered the reply before the attempt ended. */
 const nobodyAnswered = ({ isOwnerSilent }: Pick<ActiveTask, "isOwnerSilent">) =>
   isOwnerSilent
-    ? "Nobody has said anything to you since, so whatever you asked is still open: nobody has answered or approved it. "
+    ? "This check brings no new answer or approval from the owner. Anything you asked is still open. "
     : "";
-const REST_PROMPT = `If something is missing, check what you have already done, then do or answer only that part. If it cannot be done, say which part and why. If nothing is missing, or what is left waits for an answer to you, your reply is right as it is: answer with only ${NOTHING_TO_ADD}. It then stands alone, and no second message is sent.`;
+const REST_PROMPT = `You may have only part of the conversation. A detail missing from your record does not show that the owner never gave it. If something is missing, check what you have already done, then do or answer only that part. If it cannot be done, say which part and why. If nothing is missing, or what is left waits for an answer to you, your reply is right as it is: answer with only ${NOTHING_TO_ADD}. It then stands alone, and no second message is sent.`;
 const SEND_BACK = {
   retry: {
     prompt: (task: ActiveTask) =>
@@ -2878,6 +2878,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const saidElsewhere = (
     { sessionId, taskId: asked, lane }: TaskDispatch,
     signed: readonly number[] = [],
+    checkingCall = false,
   ) => {
     const generation = ledger.operatorGeneration(sessionId, lane)?.threadGeneration;
     if (!generation) return;
@@ -2894,8 +2895,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             threadId: `${sessionId}/${generation}`,
             onlyOtherLane: !mayTell,
             isWithheld: !mayTell,
-            // A request of the call brings what is said on it. The chat has none of that.
-            withoutOwnCalls: lane === "work" && liveCallId(sessionId) !== undefined,
+            // The original request brings a temporary transcript. The chat and a later
+            // automatic check have no such transcript.
+            withoutOwnCalls:
+              !checkingCall && lane === "work" && liveCallId(sessionId) !== undefined,
             signed: allSigned,
             // More can have been said since the sign was written.
             unsigned: hiddenAfterRequest(ledger.database, { sessionId, taskId: asked }).filter(
@@ -8478,7 +8481,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               driverOf(operator.target) === "brain" && {
                 background: (told) => {
                   news = newsForOperator(task, true, told);
-                  const late = joinLate(news, readWords?.());
+                  const said =
+                    !isSteer && ledger.isFromCall(task) && !task.requiredLookup
+                      ? saidElsewhere(task, [], true)?.(told, undefined)
+                      : undefined;
+                  const late = joinLate(news, readWords?.(), said);
                   noteAdded(task, late);
                   return late;
                 },
@@ -13088,7 +13095,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const open = newest ? addedSince(task, newest, additions) : [];
       // Pending words cannot settle this reply either, but the work has not taken them yet.
       const pendingAdditions = additions
-        .flatMap(({ state, instruction }) => (state === "pending" ? [inOneLine(instruction)] : []))
+        .flatMap(({ state, instruction }) =>
+          state === "pending" || state === "dispatching" ? [inOneLine(instruction)] : [],
+        )
         .filter(Boolean);
       // One that was typed on a device that is withheld or was Reset since is blank.
       const added = open.map(({ instruction }) => inOneLine(instruction)).filter(Boolean);
@@ -13815,7 +13824,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!task) return;
     const added = additionsTo(task).filter(
       ({ state, steerId }) =>
-        state !== "pending" && state !== "failed" && !open.some((each) => each.steerId === steerId),
+        state !== "pending" &&
+        state !== "dispatching" &&
+        state !== "failed" &&
+        !open.some((each) => each.steerId === steerId),
     );
     return (
       [task, ...added]

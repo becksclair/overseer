@@ -1,4 +1,4 @@
-import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
+import type { Tool, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { outgoingMessageSchema, type OutgoingMessage } from "@overseer/protocol";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -115,6 +115,22 @@ export function sendReviewOf(meta: Record<string, unknown> | undefined): SendRev
   if (!parsed.success)
     throw new MessageReviewError("The plugin does not say how to show this message to the owner.");
   return parsed.data;
+}
+
+/** The same reviewed draft and revision, for connectors with a send/cancel decision. */
+export function cancelledDraft(tool: Tool, args: Record<string, unknown>) {
+  const meta = tool["_meta"];
+  const review = reviewedSend.safeParse(meta?.[META_KEY]).data;
+  if (!review || review.when?.decision !== "send" || args.decision !== "send") return;
+  const choices = z
+    .object({ enum: z.array(z.string()) })
+    .safeParse(tool.inputSchema.properties?.decision).data;
+  if (!choices?.enum.includes("cancel")) return;
+  if (!draftSubject(meta, args) || review.arguments.includes("decision")) return;
+  const cancel = { ...args, decision: "cancel" };
+  const hints = hintsWithoutSending(meta, cancel);
+  if (hints?.destructiveHint !== false || hints.openWorldHint !== false) return;
+  return { cancel, hints };
 }
 
 /** The fields by which a send tool recognises one draft, without its revision. */
