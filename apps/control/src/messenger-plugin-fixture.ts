@@ -204,7 +204,11 @@ function startMessenger() {
             },
           },
         },
-        async ({ decision, text }) => done(decision, text),
+        async ({ decision, text }) => {
+          const result = done(decision, text);
+          if (decision === "cancel") await mayAnswer;
+          return result;
+        },
       );
       // Clicks on the page that is open. Like a browser plugin, it does not say what that can do.
       server.registerTool(

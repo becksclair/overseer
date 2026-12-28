@@ -1266,6 +1266,7 @@ export class PluginApprovals {
       purchase,
       subject,
       refuse,
+      withdrawDraft,
       answered,
       goesAsAsked,
       requestChanged,
@@ -1488,6 +1489,7 @@ export class PluginApprovals {
         const ended = outcome === "declined" && !acted.some(holds) ? NO_APPROVAL_HOLDS : "";
         return `${refusals[outcome]}${ended} ${BOUGHT_BEFORE}`;
       };
+      let queued = false;
       const settle = (
         outcome: PluginApprovalOutcome,
         card?: Pick<PluginMcpApproval, "approvalId">,
@@ -1498,6 +1500,22 @@ export class PluginApprovals {
         // An answer on a card was already recorded synchronously as the owner gave it.
         if (approved && (!card || isAsked)) record("approved");
         if (!approved) refuse?.(refusal);
+        // A send stopped in the queue has no displayed card. A different card, including
+        // one on another device, can still need that same draft or have sent it already.
+        if (
+          withdrawDraft &&
+          subject &&
+          ((outcome === "withdrawn" && card) || (queued && outcome === "over")) &&
+          !this.#everywhere(session).some(
+            (other) =>
+              other.approvalId !== card?.approvalId &&
+              other.plugin === asksFor.plugin &&
+              other.matches.includes(matches[0]!) &&
+              other.state !== "not_run" &&
+              other.state !== "refused",
+          )
+        )
+          withdrawDraft();
         if (decision === "require_approval")
           answered?.({
             outcome,
@@ -1732,7 +1750,11 @@ export class PluginApprovals {
       const toAnswer = { approvalId, ...(to && { to }) };
       // What was done before they asked for this, the owner knew. While it waits its turn, more can be.
       const wasDone = new Set(this.#everywhere(session).filter(({ state }) => state === "done"));
-      if (options.turn) await options.turn(signal, () => onQueued?.(toAnswer));
+      if (options.turn)
+        await options.turn(signal, () => {
+          queued = true;
+          onQueued?.(toAnswer);
+        });
       const ready = this.#pending.has(session) ? "busy" : look();
       // A job that goes on after a hang-up learns that the owner has no screen, not that it is over.
       if (!signal.aborted && ready !== "ready") return settle(ready);

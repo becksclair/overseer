@@ -3354,11 +3354,11 @@ export class BrainSubagentCoordinator {
    * approved finishes sending first, because a worker stopped halfway could not say whether it
    * went out.
    */
-  async #abortTurn(live: LiveSubagent): Promise<void> {
+  async #abortTurn(live: LiveSubagent, resumable = false): Promise<void> {
     const run = live.activeRun;
     if (!run) return;
     this.#stoppedRuns.add(run);
-    await live.pluginRuntime?.stopAsking();
+    await live.pluginRuntime?.stopAsking(resumable);
     if (live.activeRun !== run) return;
     await live.operator
       .dispatch({
@@ -3404,7 +3404,7 @@ export class BrainSubagentCoordinator {
     const stopped = resumable && live.activeRun;
     live.closingPromise = (async () => {
       try {
-        await this.#abortTurn(live);
+        await this.#abortTurn(live, resumable);
         live.activeAbort?.abort();
         await live.activeRun?.catch(() => undefined);
         await live.pluginRuntime?.close().catch(() => undefined);

@@ -450,6 +450,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   refuse?: (reason: string) => void;
   /** Says how it went with the owner. A call that needs no answer from them has nothing to say. */
   answered?: (answer: OwnerAnswer) => void;
+  /** A worker retiring its queued or displayed card, before the owner answered. */
+  withdrawDraft?: () => void;
   /** Says that no card was shown, because this is exactly what the owner had asked for. */
   goesAsAsked?: (stillCurrent?: () => boolean) => void;
   /** A change after the last check invalidated permission to send without a card. */
@@ -1451,6 +1453,8 @@ export class PortableMcpPool {
         allowed = await this.#use(conn, "cards", async () => {
           card = await readCard(conn);
           if (asksToSend) takeDraft();
+          const cleanup =
+            card.reviewed && !options.readOnlyOnly ? cancelledDraft(rawTool, args.sent) : undefined;
           let withdrawn = false;
           const approved = await options.authorize!({
             plugin: id.plugin,
@@ -1467,9 +1471,11 @@ export class PortableMcpPool {
             refuse: (reason) => {
               refusal = reason;
             },
-            answered: ({ outcome, approvalId }) => {
-              withdrawn = outcome === "withdrawn" && !!approvalId;
-            },
+            ...(cleanup && {
+              withdrawDraft: () => {
+                withdrawn = true;
+              },
+            }),
             goesAsAsked: (stillCurrent) => {
               stillAsked = stillCurrent;
               isAsked = true;
@@ -1479,12 +1485,10 @@ export class PortableMcpPool {
           });
           // A withdrawn card ends the send, but the connector still holds the draft. Cancel
           // only that revision on this same connection, never a new grant or a different draft.
-          if (!approved && withdrawn && card.reviewed && !options.readOnlyOnly) {
-            const cleanup = cancelledDraft(rawTool, args.sent);
+          if (!approved && withdrawn && cleanup) {
             const current = this.#stateStore.getInstallation(id.plugin);
             const grant = this.#grants.get(id);
             if (
-              cleanup &&
               current?.enabled &&
               this.#currentEpoch(id) === epoch &&
               grant &&

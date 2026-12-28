@@ -1703,6 +1703,7 @@ for (const tier of ["ask", "allow_low_risk"] as const) {
     mail.answer(card.approvalId, "approve");
     expect((await sending).ok).toBe(true);
     expect(mail.state.sent).toEqual(["proof-1"]);
+    expect(mail.state.cancelled).toBe(0);
   });
 }
 
@@ -1727,6 +1728,7 @@ test("a long chat message to a group, with what it replies to, is shown whole", 
   mail.answer(card.approvalId, "deny");
   expect((await sending).error?.message).toContain("chose not to go ahead");
   expect(mail.state.sent).toEqual([]);
+  expect(mail.state.cancelled).toBe(0);
 });
 
 test("a chat draft that changes after approval is not sent", async () => {

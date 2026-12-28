@@ -335,7 +335,7 @@ export type PluginSubagentRuntime = {
    * Withdraws the card that waits for the owner and refuses further ones until this turn ends.
    * Gives approved sends and the cancellation of withdrawn drafts time to finish.
    */
-  stopAsking(): Promise<void>;
+  stopAsking(resumable: boolean): Promise<void>;
   close(): Promise<void>;
 };
 
@@ -359,8 +359,10 @@ export async function createPluginSubagentRuntime(
   const bindingByNamespace = new Map(bindings.map((b) => [b.namespace, b]));
   const loadedSkillKeys = new Set<string>(options.initialLoadedSkills ?? []);
   let codeStore = plainScratchpad(options.initialScratchpad ?? store.getScratchpad(agentId));
-  /** Approved sends and the retirement of withdrawn draft cards. */
+  /** Approved sends finish even at shutdown. A resumable job has not withdrawn its draft. */
   const sending = new Set<Promise<unknown>>();
+  const openDrafts = new Set<Promise<unknown>>();
+  const restarting = Symbol("restarting");
   // Only a pending draft needs extra context. After a decision the card record speaks for
   // itself. Even an uncertain send must never turn back into a suggestion to send.
   const drafts = new Map<string, PendingDraft>();
@@ -914,7 +916,13 @@ export async function createPluginSubagentRuntime(
                     at: new Date().toISOString(),
                   });
                   // On record, so that a daemon that ends meanwhile leaves behind that it had none.
+                  const turn = asking.signal;
                   const waits = (state: UnansweredCard["state"], card: CardToAnswer) => {
+                    const settled = invocation.outcome;
+                    if (!unanswered && invocation.withdrawDraft && settled) {
+                      openDrafts.add(settled);
+                      void settled.then(() => openDrafts.delete(settled));
+                    }
                     unanswered = card.approvalId;
                     store.noteOwnerCard(agentId, voiceSessionId, { ...cardOf(card), state });
                   };
@@ -924,11 +932,6 @@ export async function createPluginSubagentRuntime(
                     onQueued: (card) => waits("queued", card),
                     onCard(card) {
                       waits("waiting", card);
-                      if (invocation.message && invocation.outcome) {
-                        const settled = invocation.outcome;
-                        sending.add(settled);
-                        void settled.then(() => sending.delete(settled));
-                      }
                       if (requested && invocation.message)
                         drafts.set(requested.key, { number: requested.number, state: "open" });
                     },
@@ -941,8 +944,12 @@ export async function createPluginSubagentRuntime(
                       refusal = reason;
                       invocation.refuse?.(reason);
                     },
+                    ...(invocation.withdrawDraft && {
+                      withdrawDraft() {
+                        if (turn.reason !== restarting) invocation.withdrawDraft?.();
+                      },
+                    }),
                     answered(given) {
-                      invocation.answered?.(given);
                       answer = given;
                     },
                   });
@@ -1189,10 +1196,12 @@ export async function createPluginSubagentRuntime(
       pendingInitSkillOverrideSource = undefined;
       return override;
     },
-    async stopAsking() {
-      asking.abort();
-      if (sending.size === 0) return;
-      await Promise.race([Promise.allSettled(sending), Bun.sleep(SEND_GRACE_MS)]);
+    async stopAsking(resumable) {
+      // Let the operator abort before an unanswered worker can complete. Recovery reports it.
+      asking.abort(resumable ? restarting : undefined);
+      const finishing = resumable ? [...sending] : [...sending, ...openDrafts];
+      if (!finishing.length) return;
+      await Promise.race([Promise.allSettled(finishing), Bun.sleep(SEND_GRACE_MS)]);
       // The worker's turn takes the result up in the same event-loop turn.
       await Bun.sleep(0);
     },
