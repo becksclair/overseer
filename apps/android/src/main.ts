@@ -3350,7 +3350,7 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
       if (confirmForget()) return leaveComputer(status.deviceId);
     } else if (status.pairingError) notices.push(status.pairingError);
     if (draft.hasUnsentForAnotherOwner(status.deviceId)) {
-      notices.push("Your draft wasn’t sent.");
+      notices.push("Your draft wasn't sent and was removed.");
       if (status.enrolled) draft.forget();
     }
     if (notices.length) setResult(notices.join(" "));

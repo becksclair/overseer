@@ -68,8 +68,8 @@ public class SecureCredentialPluginTest {
     @Test
     public void anUnconfirmedExchangeWarnsThatTheCodeMayBeUsed() {
         String message = SecureCredentialPlugin.pairingError(new InterruptedIOException("timeout"), true);
-        assertTrue(message.contains("may have been used"));
-        assertTrue(message.contains("new code"));
+        assertEquals("Couldn't confirm the connection. Check the computer, then get a new code in case this one was used.",
+            message);
     }
 
     @Test

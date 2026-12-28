@@ -929,7 +929,7 @@ public class SecureCredentialPlugin extends Plugin {
         if (error instanceof EnrollmentPayload.Expired) return "This code has expired. Get a new one.";
         if (!parsed) return "Invalid pairing code. Copy the whole code and try again.";
         if (error instanceof InterruptedIOException)
-            return "Couldn’t confirm the connection. The code may have been used. Get a new code and try again.";
+            return "Couldn't confirm the connection. Check the computer, then get a new code in case this one was used.";
         if ("HTTP_400".equals(safeCode(error))) return "This code is no longer valid. Get a new one.";
         return "Couldn’t connect. Check the computer and try again.";
     }
