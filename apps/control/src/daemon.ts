@@ -2012,6 +2012,7 @@ async function startDaemon(
       console.error("overseerd background operation failed:", errorMessage(error)),
   });
   voice = runtime;
+  brainSubagents.resumeLookups();
   allowPointerIndex = runtime.canPeekContext;
   resolveSessionTrustTier = runtime.sessionTrustTier;
   resolveSessionPersona = runtime.operatorPersonaSnapshot;

@@ -77,6 +77,25 @@ Plugins that send messages rarely say what their answer leaves open. The WhatsAp
 means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record
 and `ownerApprovals` say what is known, and neither tells anyone how to word it.
 
+## When the source is still preparing an answer
+
+A worker can file what it knows now with `outcome: "unknown"` and `lookAgain`. It names the
+outstanding read in `about`, gives the question and where to look in `question`, and chooses
+`afterSeconds` for the next check and `withinSeconds` for the whole wait. It takes account of the
+source's estimate and how long the answer will be useful to the owner. An empty search alone says
+nothing about whether the source is still loading.
+
+The report and a separate read-only worker are saved together. The report names its handle. If the
+first worker also had an order to place, the read can continue while the order waits on a card.
+Filing again after the card does not start another read. The new worker gets the question and the
+same sources. It cannot send or order anything.
+
+The read stays in open work between checks. After a restart a due read can safely run again, even if
+the daemon stopped mid-read. The worker can choose a fresh delay while the source is still getting
+ready. Its first deadline stands. A stop or an answer to the same part of this request ends the
+wait. Kate can also close the handle when the owner has the answer another way. The call, or the
+usual job alert after it, brings the result or a final failure when time runs out.
+
 ## A later look at a purchase
 
 After an approved click a shop can take a while to say what became of the order. Kate can start a
