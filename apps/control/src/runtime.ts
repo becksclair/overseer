@@ -6867,7 +6867,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         offers: objectiveLookups({ ...options.objectiveBrain, memory: options.hindsight }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
         postsInChat: () => ledger.ownWriting().enabled,
-        deliver({ objective, check, message, eventId }) {
+        deliver({ objective, check, message, failureSummary, eventId }) {
           const { id, title, origin } = objective;
           const sessionId =
             origin &&
@@ -6902,7 +6902,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             sessionId,
             dedupeKey: eventId,
             title,
-            text: message ?? `Repeated checks have failed. ${check.text}`,
+            text:
+              message ??
+              failureSummary ??
+              "Several checks couldn’t finish. They’ll retry automatically.",
             status,
           });
           return () => service.resultSaved(sessionId, eventId);
