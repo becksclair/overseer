@@ -126,7 +126,7 @@ function updates({ startedAt, appended }: Reconciled) {
 
 type Later = {
   /** What stood in the chat after the call, with the time since its end. */
-  chat: readonly { afterMs: number; text: string }[];
+  chat: readonly { afterMs: number; text: string; uncertain?: boolean }[];
   /** The phone inbox as it was in the end, whenever each of it came. */
   inbox: readonly { title?: unknown; summary?: unknown; job?: { status?: unknown } }[];
 };
@@ -135,13 +135,19 @@ type Later = {
 export const readAfterwards = ({ chat, inbox }: Later) =>
   [
     "# After the call",
-    "None of this was heard on the call, and it changes nothing about how the call itself went. It shows what the owner could read later.",
+    "What the owner could read later is separate from what they heard on the call.",
     "## In the chat, once the call was over",
     ...(chat.length
-      ? chat.map(
-          ({ afterMs, text }) =>
-            `**${seconds(afterMs)} after the end of the call:**\n\n${quoted(text)}`,
-        )
+      ? chat.map(({ afterMs, text, uncertain }) => {
+          const when =
+            afterMs === 0
+              ? "At hang-up"
+              : `${seconds(Math.abs(afterMs))} ${afterMs < 0 ? "before" : "after"} the end of the call`;
+          const where = uncertain
+            ? " (written, but this record does not say whether it moved into the call card)"
+            : "";
+          return `**${when}${where}:**\n\n${quoted(text)}`;
+        })
       : ["Nothing."]),
     "## In the phone's inbox in the end",
     "Some of this can be from before the call or from during it.",

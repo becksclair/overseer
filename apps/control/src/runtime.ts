@@ -2868,17 +2868,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? "chat"
       : "work";
   };
-  /** For a request that the owner typed: what was said on other devices and on calls meanwhile. */
+  /** Work from a call needs the same conversation as the chat, including other devices. */
   const saidElsewhere = (
     { sessionId, taskId: asked, lane }: TaskDispatch,
     signed: readonly number[] = [],
-    isPromise = false,
   ) => {
     const generation = ledger.operatorGeneration(sessionId, lane)?.threadGeneration;
     if (!generation) return;
-    // The voice says what else a request from a call has to know, but not what the chat has done. A
-    // promise can come long after the call.
-    const isFromCall = !isPromise && ledger.delegationForTask(sessionId, asked) !== null;
     const mayTell = canPeekContext(sessionId);
 
     return (told: readonly unknown[], failed: ReturnType<typeof readFailedRequests>) => {
@@ -2890,7 +2886,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             sessionId,
             lane,
             threadId: `${sessionId}/${generation}`,
-            onlyOtherLane: isFromCall || !mayTell,
+            onlyOtherLane: !mayTell,
             isWithheld: !mayTell,
             // A request of the call brings what is said on it. The chat has none of that.
             withoutOwnCalls: lane === "work" && liveCallId(sessionId) !== undefined,
@@ -7626,9 +7622,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ) =>
                   (news = newsForOperator(claimed, currentTrustTier === "owner", told, ...beside))
               : undefined;
-          const readSaid = isTold
-            ? saidElsewhere(claimed, wait?.hidden, promised !== undefined)
-            : undefined;
+          const readSaid = isTold ? saidElsewhere(claimed, wait?.hidden) : undefined;
           const readFailed = isTold ? failedRequests(claimed) : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
@@ -13015,7 +13009,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             }
           : output;
       const newest = output.status === "partial" ? replies.at(-1) : undefined;
-      const open = newest ? addedSince(task, newest) : [];
+      const additions = newest ? additionsTo(task) : [];
+      const open = newest ? addedSince(task, newest, additions) : [];
+      // Pending words cannot settle this reply either, but the work has not taken them yet.
+      const pendingAdditions = additions
+        .flatMap(({ state, instruction }) => (state === "pending" ? [inOneLine(instruction)] : []))
+        .filter(Boolean);
       // One that was typed on a device that is withheld or was Reset since is blank.
       const added = open.map(({ instruction }) => inOneLine(instruction)).filter(Boolean);
       const kept = await options.openAiRealtime.sendFunctionOutput({
@@ -13023,7 +13022,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         providerCallId: delegation.providerCallId,
         ...withNotesToHer(
           task.sessionId,
-          { ...spoken, ...(added.length > 0 && { added }) },
+          {
+            ...spoken,
+            ...(added.length > 0 && { added }),
+            ...(pendingAdditions.length > 0 && { pendingAdditions }),
+          },
           repliesOf(task),
         ),
         createResponse: false,
@@ -13707,11 +13710,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /** What the owner added that a reply came too early to answer. */
-  const addedSince = (task: ActiveTask, reply: Reply) => {
+  const addedSince = (task: ActiveTask, reply: Reply, additions: DurableDelegationSteer[]) => {
     const until = answersUntil.get(reply);
     // Nobody knows which of them were lost, and those are not with the work.
     if (until === undefined || task.hasLostAddition) return [];
-    const additions = additionsTo(task);
     const last = additions.findIndex(({ steerId }) => steerId === until);
     const isTheirs = last >= 0 || until === task.commandId;
     // The daemon prompted that itself, and it is in no list but the one of what was accepted. After a

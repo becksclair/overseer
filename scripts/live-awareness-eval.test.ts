@@ -308,6 +308,75 @@ test("a call with jobs and questions is graded by both", async () => {
   );
 });
 
+const writtenReply = (eventId: string, at: number, text: string) => ({
+  eventId,
+  at,
+  source: "operator",
+  type: "AssistantTurnFinal",
+  payload: { text },
+});
+
+test("the chat after a call keeps questions written during it unless the call card took them", async () => {
+  const record = {
+    scenario: "held-out",
+    assistantName: "Kate",
+    zone: "Etc/UTC",
+    startedAt: 1_000,
+    private: "Synthetic",
+    page: {
+      trace: [{ at: 20_000, type: "session.closed" }],
+      events: [],
+      assistantSpeech: [],
+      callerSpeech: [],
+    },
+    leftForHer: { reminders: [] },
+    ledger: [
+      writtenReply("old", 500, "Yesterday's news."),
+      writtenReply("known", 3_000, "The shop closes at five."),
+      writtenReply("open", 7_000, "Which colour? Nothing sent."),
+      writtenReply("late", 21_000, "The parcel arrived."),
+    ],
+    appended: [],
+    changes: [],
+    changedBefore: [],
+    moments: [],
+    quiet: [],
+    recallQueries: [],
+  };
+  const { call, shared } = await severalCalls(record);
+  await writeFile(join(shared, "brain.json"), "{}");
+  await writeFile(join(shared, "daemon.log"), "");
+  await writeFile(join(call, "caller.json"), "[]");
+  await writeFile(
+    join(call, "faults.json"),
+    JSON.stringify({ held: [], wrong: [], recited: [], promised: [] }),
+  );
+  const chat = async () => {
+    await assess(call);
+    return (await readFile(join(call, "reconcile.md"), "utf8")).split("# After the call")[1]!;
+  };
+  expect(await chat()).toContain("this record does not say whether it moved into the call card");
+  const calls = [
+    {
+      callId: "call",
+      legs: [],
+      startedAt: new Date(1_000).toISOString(),
+      endedAt: new Date(20_000).toISOString(),
+      answers: [{ eventIds: ["known"] }],
+    },
+  ];
+  // On the live line only the call record may know when they hung up.
+  await writeFile(
+    join(call, "call.json"),
+    JSON.stringify({ ...record, page: { ...record.page, trace: [] }, calls }),
+  );
+  const shown = await chat();
+  expect(shown).toContain("13 s before the end of the call:**\n\n> Which colour? Nothing sent.");
+  expect(shown).toContain("1 s after the end of the call:**\n\n> The parcel arrived.");
+  expect(shown).not.toContain("The shop closes");
+  expect(shown).not.toContain("Yesterday");
+});
+
 test("what she said is held against when a message was sent and when she was given the news", async () => {
   // The records have clock times, and the checks count some of them from the start of the call.
   const start = 1_000_000;
