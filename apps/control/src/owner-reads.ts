@@ -141,7 +141,7 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
       : {
           sessionId,
           taskId: sessionId,
-          dispatchId: sessionId,
+          dispatchId: crypto.randomUUID(),
           ownerId: sessionId,
           connectionEpoch: 0,
           contextEpoch: 0,
