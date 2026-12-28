@@ -213,6 +213,10 @@ export class ObjectiveWakes {
     this.#onError = options.onError;
   }
 
+  isChecking(id: string) {
+    return this.#open.has(id);
+  }
+
   /** Call before the clock starts. */
   start(): void {
     if (!this.#store.isAvailable) return;

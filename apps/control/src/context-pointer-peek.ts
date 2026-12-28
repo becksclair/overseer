@@ -97,8 +97,7 @@ export const peekContextArgsSchema = z.strictObject({
   from: z.number().int().min(0).optional(),
 });
 
-/** Kate has no tool for objectives yet, so nothing tells her of them. */
-const searchedKindSchema = contextPointerKindSchema.exclude(["objective"]);
+const searchedKindSchema = contextPointerKindSchema;
 
 export const searchPointersArgsSchema = z.strictObject({
   query: z.string().trim().min(1).max(240),
@@ -273,6 +272,7 @@ export type PhoneCallOnlyPluginsSource =
       | Promise<ReadonlySet<string> | readonly string[]>);
 
 export type ContextPointerToolBindingOptions = {
+  objectives?: boolean;
   store: ContextPointerStore;
   currentSessionId: string;
   /** The lane of the request that asks, whose thread is told what is read. */
@@ -1863,6 +1863,7 @@ export function createContextPointerToolBinding(
     pointer: ContextPointer,
     helper: Helper | undefined,
   ): ContextPointerTrust | "foreign" | "phone-call-only" => {
+    if (pointer.kind === "objective" && options.objectives === false) return "foreign";
     const trust = effectiveTrustOf(pointer);
     if (pointer.kind !== "subagent") return trust;
     const meta = helper?.meta;

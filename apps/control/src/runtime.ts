@@ -406,6 +406,8 @@ import {
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
+import { ObjectiveTool, objectiveBrief } from "./objective-tool.ts";
+import { ThreadObjectives } from "./objective-access.ts";
 import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
 import { saveJobItem } from "./job-items.ts";
@@ -562,6 +564,7 @@ const isEnding = (
   event.kind === "completed" || event.kind === "failed" || event.kind === "cancelled";
 
 type ActiveTask = TaskDispatch & {
+  objectives?: ObjectiveTool;
   /** Whether Kate answers it herself. Settled by its first prompt, so a later call changes nothing. */
   isChat?: boolean;
   /** The effort of its first prompt, so a change in Settings waits for the next task. */
@@ -5597,6 +5600,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (forVoice && !isCalledOff)
       event = { ...event, payload: { ...event.payload, forVoice } } as EventDraft;
     if (terminalState) event = endForCaller(task, event);
+    if (
+      task.objectives?.touched.size &&
+      (event.type === "AssistantTurnFinal" ||
+        event.type === "TaskCompleted" ||
+        event.type === "TaskDisplay")
+    ) {
+      event.objectives = [...task.objectives.touched].flatMap((id) => {
+        const objective = ledger.objectives.readable(id);
+        return objective ? [{ id, title: objective.title }] : [];
+      });
+    }
     const draft = isVisualTask(task) ? { ...event, ingestionPolicy: "exclude" as const } : event;
     const save = (beside?: EventDraft) =>
       ledger.appendTaskEvent(task.commandId, draft, terminalState, service.publish, beside);
@@ -7589,6 +7603,33 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               foregroundTools?.allowVoicePlugins &&
               !attachments.length,
             );
+            const objectives =
+              objectiveRunner &&
+              isTold &&
+              foregroundTools &&
+              !inline &&
+              !currentPhoneTrust &&
+              (effectiveTrigger === "user" || allowVoicePlugins) &&
+              isPrivateTask(claimed) &&
+              isOwnerThere(claimed.sessionId)
+                ? new ObjectiveTool(
+                    ledger,
+                    claimed,
+                    () => {
+                      const typed = additionsTo(claimed).findLast(
+                        (steer) =>
+                          isTypedAddition(steer) && claimed.additions?.includes(steer.steerId),
+                      );
+                      const addition = typed && typedAt(typed);
+                      if (addition) return { sessionId: addition.sessionId, id: addition.taskId };
+                      const id =
+                        claimed.said?.at(-1) ?? (!heardOnCall ? claimed.taskId : undefined);
+                      return id ? { sessionId: claimed.sessionId, id } : undefined;
+                    },
+                    service.checkingObjective,
+                  )
+                : undefined;
+            claimed.objectives = objectives;
             const runs = () =>
               !closing &&
               slot.task === claimed &&
@@ -7617,6 +7658,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     allowVoicePlugins,
                     currentPhoneTrust,
                     {
+                      objectives,
                       onBound: (names, left) => {
                         bound = names;
                         rights = left;
@@ -7769,7 +7811,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               ]);
               result = await operator.dispatch(action, {
                 ...taskContext(claimed, operator, currentTrustTier),
-                ...((readSaid || readFailed || readNews) && {
+                ...((objectives || readSaid || readFailed || readNews) && {
                   background: (told) => {
                     // Read here, so that also the first step already goes by it.
                     const typed = isTold ? ledger.giveHeldAdditions(claimed.commandId) : [];
@@ -7779,6 +7821,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     const failed = readFailed?.(told, results?.agentIds);
                     const said = readSaid?.(told, failed);
                     const late = joinLate(
+                      objectives?.brief(),
                       canReachOtherWork && !lookup ? otherWorkFor(claimed) : undefined,
                       said,
                       failed,
@@ -11046,6 +11089,34 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     read?.tellsOf(change.task.sessionId, change.task.taskId) === true;
                 return read;
               };
+              const readObjectives = () => {
+                if (
+                  !objectiveRunner ||
+                  !isOwnerSession ||
+                  resolvedSessionChannel === "phone_call" ||
+                  !isOwnerThere(sessionId)
+                )
+                  return;
+                const { objectives, sources } = new ThreadObjectives(ledger, {
+                  sessionId,
+                  lane: "work",
+                }).list({ isOpen: true });
+                const pieces = objectives.flatMap(
+                  ({ id }) => ledger.contextPointers.getByRef(id, "objective", id) ?? [],
+                );
+                const open = objectiveBrief(objectives, service.checkingObjective);
+                return {
+                  text: [
+                    "You can use the Brain to start or change lasting work, look into it and answer here. A run can research and alert the owner. If asked to buy, explain up front that it cannot buy automatically yet.",
+                    open,
+                  ]
+                    .filter(Boolean)
+                    .join("\n"),
+                  sources,
+                  pieces,
+                };
+              };
+              let objectives = readObjectives();
               let typed = readTyped(true);
               const readCallers = () =>
                 ambient && !analysisSwap ? newsOfCallers(sessionId, later.callId) : undefined;
@@ -11143,9 +11214,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 return [base, ...startBriefing()].join("\n\n");
               };
               const startBriefing = () =>
-                [ownerBriefing?.instructionsBlock, typed?.text, callers?.text].filter(
-                  (part) => part !== undefined,
-                );
+                [
+                  ownerBriefing?.instructionsBlock,
+                  typed?.text,
+                  callers?.text,
+                  objectives?.text,
+                ].filter((part) => part !== undefined);
               /** An earlier connection of this call held what may not be named, or was Reset. */
               const isLimited = () =>
                 later.callId !== undefined &&
@@ -11165,6 +11239,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ...[...(ownerBriefing?.included ?? [])].map(([about, items]) =>
                     ambientSources(ledger.database, sessionId, about, items),
                   ),
+                  objectives?.sources ?? [],
                   typed?.sources ?? [],
                   callers?.sources ?? [],
                 ];
@@ -11193,6 +11268,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ...[...(ownerBriefing?.included ?? [])].flatMap(([about, items]) =>
                     piecesOf(sessionId, about, items),
                   ),
+                  ...(objectives?.pieces ?? []),
                   ...(typed?.given ?? []),
                 ];
                 if (!succeeds(() => offer.record({ pieces, tasks })))
@@ -11225,6 +11301,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     ownerBriefing,
                     ambient.slots.states(),
                   );
+                objectives = readObjectives();
                 typed = readTyped(privateStartup);
                 callers = readCallers();
                 recordOffer();
