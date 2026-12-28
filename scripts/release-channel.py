@@ -13,17 +13,51 @@ from uuid import uuid4
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def verify(directory, tag, commit, arch):
-    record = json.loads((directory / "release.json").read_text())
-    if (record["tag"], record["commit"], record["arch"]) != (tag, commit, arch):
-        raise ValueError(f"{tag} already belongs to different release inputs")
-    version = tag[1:]
-    expected = {
-        f"Overseer-{version}-mac-{arch}.zip",
-        f"Overseer-{version}.apk",
-        f"mac-{arch}.json",
-        "android.json",
-    }
+def digest(path):
+    with path.open("rb") as artifact:
+        return hashlib.file_digest(artifact, "sha256").hexdigest()
+
+
+def carry_mac(releases, current, directory, record, registering):
+    tag = current.get("macTag", current["tag"])
+    arch = current["arch"]
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or arch not in {"arm64", "x64"}:
+        raise ValueError("invalid stable Mac release")
+    source = releases / tag
+    original = json.loads((source / "release.json").read_text())
+    feed = f"mac-{arch}.json"
+    archive = f"Overseer-{tag[1:]}-mac-{arch}.zip"
+    if (
+        original["tag"] != tag
+        or "macTag" in original
+        or original["arch"] != arch
+        or original["macRequirement"] != current["macRequirement"]
+        or original["files"][feed] != current["files"][feed]
+        or digest(source / feed) != original["files"][feed]
+        or digest(source / archive) != original["files"][archive]
+    ):
+        raise ValueError("stable Mac release failed verification")
+
+    if registering:
+        record.update(arch=arch, macRequirement=current["macRequirement"], macTag=tag)
+        record["files"][feed] = current["files"][feed]
+        (directory / feed).write_bytes((source / feed).read_bytes())
+        (directory / feed).chmod(0o644)
+        (directory / "release.json").write_text(json.dumps(record) + "\n")
+    elif record.get("macTag") != tag or record["files"].get(feed) != current["files"][feed]:
+        raise ValueError("release does not carry the current stable Mac build")
+
+
+def verify(directory, record, mac):
+    version = record["tag"][1:]
+    expected = {f"Overseer-{version}.apk", "android.json", f"mac-{record['arch']}.json"}
+    if mac == "without-mac":
+        if not record.get("linuxSigner"):
+            raise ValueError("--without-mac requires signed Linux artifacts")
+    else:
+        if "macTag" in record or record["arch"] != mac:
+            raise ValueError("different release inputs for Mac")
+        expected.add(f"Overseer-{version}-mac-{mac}.zip")
     linux_arch = record.get("linuxArch")
     linux_signer = record.get("linuxSigner")
     if linux_arch is not None:
@@ -39,11 +73,9 @@ def verify(directory, tag, commit, arch):
         raise ValueError("linuxSigner requires linuxArch")
     if set(record["files"]) != expected:
         raise ValueError("incomplete release")
-    for name, digest in record["files"].items():
-        with (directory / name).open("rb") as artifact:
-            if hashlib.file_digest(artifact, "sha256").hexdigest() != digest:
-                raise ValueError(f"checksum mismatch for {name}")
-    return record
+    for name, checksum in record["files"].items():
+        if digest(directory / name) != checksum:
+            raise ValueError(f"checksum mismatch for {name}")
 
 
 def check_signers(current, candidate):
@@ -57,7 +89,7 @@ def check_signers(current, candidate):
             raise ValueError("release cannot update the installed stable clients: linuxSigner differs")
 
 
-def publish(root, command, tag, commit, arch, stage=None):
+def publish(root, command, tag, commit, mac, stage=None):
     releases = root / "releases"
     releases.mkdir(exist_ok=True)
     target = releases / tag
@@ -68,22 +100,32 @@ def publish(root, command, tag, commit, arch, stage=None):
         if stable.is_symlink():
             current = stable.resolve(strict=True)
             stable_record = json.loads((current / "release.json").read_text())
+            if stable_record["tag"] != current.name:
+                raise ValueError("stable release tag does not match its directory")
             current_version = tuple(map(int, current.name[1:].split(".")))
             if tuple(map(int, tag[1:].split("."))) < current_version:
                 raise ValueError(f"{tag} is older than stable {current.name}")
         elif stable.exists():
             raise ValueError("stable must be a symlink to a release")
 
+        if mac == "without-mac" and not stable_record:
+            raise ValueError("--without-mac needs a stable Mac release")
         if command == "inspect" and not target.exists():
             return None
-        if command == "register" and not target.exists():
-            record = verify(stage, tag, commit, arch)
-            check_signers(stable_record, record)
+
+        registering = command == "register" and not target.exists()
+        directory = stage if registering else target
+        record = json.loads((directory / "release.json").read_text())
+        if (record["tag"], record["commit"]) != (tag, commit):
+            raise ValueError(f"{tag} already belongs to different release inputs")
+        if mac == "without-mac":
+            carry_mac(releases, stable_record, directory, record, registering)
+        verify(directory, record, mac)
+        check_signers(stable_record, record)
+
+        if registering:
             stage.rename(target)
-            return record
-        record = verify(target, tag, commit, arch)
         if command == "activate" and stable.resolve() != target:
-            check_signers(stable_record, record)
             pointer = root / f".stable-{uuid4().hex}"
             pointer.symlink_to(Path("releases") / tag)
             try:
@@ -94,11 +136,11 @@ def publish(root, command, tag, commit, arch, stage=None):
 
 
 if __name__ == "__main__":
-    command, root, tag, commit, arch, *args = sys.argv[1:]
+    command, root, tag, commit, mac, *args = sys.argv[1:]
     if command == "stage":
         print(tempfile.mkdtemp(prefix=".upload-", dir=root))
     elif command in {"inspect", "register", "activate"}:
         stage = Path(args[0]) if args else None
-        print(json.dumps(publish(Path(root), command, tag, commit, arch, stage)))
+        print(json.dumps(publish(Path(root), command, tag, commit, mac, stage)))
     else:
         sys.exit("unknown release command")

@@ -8,6 +8,7 @@ import {
   formatLinuxReleaseSigningPayload,
   signLinuxReleasePayload,
 } from "../apps/desktop/src/linux-release-signature.ts";
+import { parseStableReleaseRecord } from "./ipad-updater";
 import {
   REMOTE_LINUX_REPO_EXPAND_SNIPPET,
   loadLinuxSigningKey,
@@ -131,10 +132,13 @@ test("accepts only a Firebase file for the released app", async () => {
   }
 });
 
+const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
 const commit = "b".repeat(40);
 const script = join(import.meta.dir, "release-channel.py");
 
 type StagedRelease = {
+  withoutMac?: boolean;
+  macRequirement?: string;
   androidSigner?: string;
   linuxArch?: string;
   linuxSigner?: string;
@@ -144,22 +148,24 @@ type StagedRelease = {
 /** A release channel driven through the real script, and a way to stage one release into it. */
 async function releaseChannel(prefix: string) {
   const root = await mkdtemp(join(tmpdir(), prefix));
-  const channel = (command: string, tag: string, ...args: string[]) =>
-    Bun.spawnSync({
-      cmd: ["python3", script, command, root, tag, commit, "arm64", ...args],
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+  const run =
+    (mac: string) =>
+    (command: string, tag: string, ...args: string[]) =>
+      Bun.spawnSync({
+        cmd: ["python3", script, command, root, tag, commit, mac, ...args],
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+  const channel = run("arm64");
   const stage = async (tag: string, options: StagedRelease = {}) => {
     const { linuxArch, linuxSigner, androidSigner = "test signer" } = options;
     const directory = channel("stage", tag).stdout.toString().trim();
     const version = tag.slice(1);
     const linuxArchive = `Overseer-${version}-linux-${linuxArch}.tar.gz`;
     const names = [
-      `Overseer-${version}-mac-arm64.zip`,
+      ...(options.withoutMac ? [] : [`Overseer-${version}-mac-arm64.zip`, "mac-arm64.json"]),
       `Overseer-${version}.apk`,
       "android.json",
-      "mac-arm64.json",
       ...(linuxArch ? [linuxArchive, `linux-${linuxArch}.json`] : []),
       ...(linuxArch && (options.includeSigFile ?? linuxSigner) ? [`${linuxArchive}.sig`] : []),
     ];
@@ -167,25 +173,87 @@ async function releaseChannel(prefix: string) {
     for (const name of names) {
       const bytes = name + version;
       await Bun.write(join(directory, name), bytes);
-      files[name] = createHash("sha256").update(bytes).digest("hex");
+      files[name] = hash(bytes);
     }
     await Bun.write(
       join(directory, "release.json"),
       JSON.stringify({
         tag,
         commit,
-        arch: "arm64",
+        arch: options.withoutMac ? undefined : "arm64",
         linuxArch,
         linuxSigner,
         androidSigner,
-        macRequirement: "test requirement",
+        macRequirement: options.withoutMac
+          ? undefined
+          : (options.macRequirement ?? "test requirement"),
         files,
       }),
     );
     return directory;
   };
-  return { root, channel, stage };
+  return { root, channel, stage, withoutMac: run("without-mac") };
 }
+
+test("carries the original Mac feed through retries and rejects signer changes and stale Mac builds", async () => {
+  const { root, channel, withoutMac, stage } = await releaseChannel("overseer-carry-mac-");
+  const signed = { linuxArch: "x64", linuxSigner: "a".repeat(64) };
+  const partial = { ...signed, withoutMac: true };
+  const first = "v1.0.0";
+  const stable = join(root, "stable");
+  try {
+    expect(withoutMac("inspect", first).stderr.toString()).toContain("needs a stable Mac");
+    expect(channel("register", first, await stage(first, signed)).exitCode).toBe(0);
+    expect(channel("activate", first).exitCode).toBe(0);
+    expect(withoutMac("inspect", first).exitCode).not.toBe(0);
+    const originalFeed = await readFile(join(stable, "mac-arm64.json"));
+    for (const [key, value] of [
+      ["androidSigner", "other"],
+      ["linuxSigner", "d".repeat(64)],
+    ] as const) {
+      const wrong = await stage("v1.0.1", { ...partial, [key]: value });
+      expect(withoutMac("register", "v1.0.1", wrong).stderr.toString()).toContain(`${key} differs`);
+    }
+
+    for (const tag of ["v1.0.1", "v1.0.2"]) {
+      const registered = withoutMac("register", tag, await stage(tag, partial));
+      expect(registered.exitCode).toBe(0);
+      expect(channel("inspect", tag).exitCode).not.toBe(0);
+      expect(withoutMac("inspect", tag).stdout).toEqual(registered.stdout);
+      expect(withoutMac("activate", tag).exitCode).toBe(0);
+      expect(withoutMac("activate", tag).exitCode).toBe(0);
+      const record = await Bun.file(join(stable, "release.json")).json();
+      expect(record).toMatchObject({
+        tag,
+        macTag: first,
+        arch: "arm64",
+        macRequirement: "test requirement",
+      });
+      expect(parseStableReleaseRecord(record)).toMatchObject({ tag, commit });
+      expect(Object.keys(record.files).some((name) => name.endsWith(".zip"))).toBe(false);
+      expect(await readFile(join(stable, "mac-arm64.json"))).toEqual(originalFeed);
+    }
+
+    const next = "v1.0.3";
+    const stale = "v1.0.4";
+    expect(withoutMac("register", stale, await stage(stale, partial)).exitCode).toBe(0);
+    const wrongMac = await stage(next, { ...signed, macRequirement: "another signer" });
+    expect(channel("register", next, wrongMac).stderr.toString()).toContain(
+      "macRequirement differs",
+    );
+    expect(channel("register", next, await stage(next, signed)).exitCode).toBe(0);
+    expect(channel("activate", next).exitCode).toBe(0);
+    expect(withoutMac("activate", stale).stderr.toString()).toContain("current stable Mac");
+    expect(await readlink(stable)).toBe("releases/" + next);
+    await Bun.write(join(stable, "Overseer-1.0.3-mac-arm64.zip"), "damaged");
+    const damaged = await stage("v1.0.5", partial);
+    expect(withoutMac("register", "v1.0.5", damaged).stderr.toString()).toContain(
+      "Mac release failed verification",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("publishes verified pairs atomically, resumes immutable releases and refuses stale releases", async () => {
   const { root, channel, stage } = await releaseChannel("overseer-release-");
@@ -500,6 +568,59 @@ test("verifyPublishedReleaseOverHttps verifies detached .sig and linux feed sign
       digestServed: badFeed.digestServed,
     }),
   ).rejects.toThrow("Linux feed signature");
+});
+
+test("checks the carried feed and downloads the Mac ZIP from its original release", async () => {
+  const zip = "original Mac ZIP";
+  let feed = "";
+  let archive = zip;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/releases/v1.0.1/mac-arm64.json":
+          return new Response(feed);
+        case "/releases/v1.0.0/Overseer-1.0.0-mac-arm64.zip":
+          return new Response(archive);
+        default:
+          return new Response(null, { status: 404 });
+      }
+    },
+  });
+  try {
+    const baseUrl = server.url.origin;
+    const tag = "v1.0.1";
+    const version = "1.0.0";
+    const url = `${baseUrl}/releases/v1.0.0/Overseer-1.0.0-mac-arm64.zip`;
+    const verify = (target: string) => {
+      const updateTo = { version, url: target, sha256: hash(zip), size: zip.length };
+      feed = JSON.stringify({ currentRelease: version, releases: [{ version, updateTo }] });
+      return verifyPublishedReleaseOverHttps({
+        baseUrl,
+        tag,
+        record: {
+          tag,
+          commit,
+          arch: "arm64",
+          macTag: "v1.0.0",
+          macRequirement: "test requirement",
+          androidSigner: "test signer",
+          files: { "mac-arm64.json": hash(feed) },
+        },
+        digestServed: async (requestedUrl) => {
+          const bytes = await (await fetch(requestedUrl)).text();
+          return { sha256: hash(bytes), size: bytes.length };
+        },
+      });
+    };
+    await verify(url);
+    await expect(verify(url.replace("v1.0.0", "v1.0.1"))).rejects.toThrow("original release");
+    archive = "different ZIP";
+    await expect(verify(url)).rejects.toThrow("HTTPS download failed");
+  } finally {
+    server.stop(true);
+  }
 });
 
 test("runWithBackgroundTask runs work concurrently and settles background rejections on primary failure", async () => {
