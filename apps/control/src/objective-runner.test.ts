@@ -2,7 +2,16 @@ import { expect, test } from "bun:test";
 import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { z } from "zod";
-import { onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { until } from "@overseer/test-support";
+import { task } from "./brain-driver-fixture.ts";
+import {
+  connect,
+  daemonParts,
+  enrollPhone,
+  outcomes,
+  onCleanup,
+  useBrainDaemon,
+} from "./brain-driver-daemon.ts";
 import { reviewProvider } from "./learning-executor-fixture.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
 import { Ledger } from "./ledger.ts";
@@ -17,8 +26,8 @@ import { currentOwner } from "./routine-transcripts.ts";
 useBrainDaemon();
 
 const page = "https://shop.example.org/vale";
-const start = Date.parse("2026-03-02T09:00:00Z");
-const at = (hours: number) => new Date(start + hours * 3600000).toISOString();
+const opening = Date.parse("2026-03-02T09:00:00Z");
+const at = (hours: number) => new Date(opening + hours * 3600000).toISOString();
 const look = { calls: [{ name: "public_web_fetch", args: { url: page } }] };
 const finish = (args: object) => [
   { calls: [{ name: "finish_check", args: { outcome: "completed", ...args } }] },
@@ -39,7 +48,7 @@ async function shop(turns: Parameters<typeof reviewProvider>[0]) {
   const ledger = new Ledger(":memory:");
   onCleanup(() => ledger.close());
   startSession(ledger, "owner");
-  let time = start;
+  let time = opening;
   const store = new ObjectiveStore(ledger.database, { now: () => new Date(time) });
   const request = `Check ${page} for a public sale on Vale shoes every two hours. Tell me when it's on.`;
   const created = store.create(
@@ -235,4 +244,141 @@ test("a fetch failure cannot settle the watch, and repeated trouble is reported 
   expect(await w.check(4)).toMatchObject({ failedChecks: 3, nextWakeAt: at(6) });
   expect(w.deliveries).toHaveLength(1);
   expect(w.deliveries[0]?.check.outcome).toBe("failed");
+});
+
+test("an over-budget quote reaches the conversation and main phone once and the owner answers after restart", async () => {
+  const message =
+    "Larch Quay has only €215 cars. I can check the station instead, or raise the limit to €220. Which works?";
+  const provider = reviewProvider([
+    ...finish({
+      observation: "Cheapest at the quay is €215.",
+      findings: [{ id: "rate", text: "€215 at Larch Quay" }],
+      next: { kind: "waiting", for: "owner", text: "Station or higher limit?" },
+      message,
+    }),
+  ]);
+  onCleanup(provider.stop);
+  const deviceId = "main-phone";
+  const { openLedger, start, fixture } = await daemonParts((request) =>
+    request.headers.get("authorization") === deviceId
+      ? { kind: "device", deviceId }
+      : { kind: "admin" },
+  );
+  const ledger = openLedger("brain");
+  let stopped = false;
+  onCleanup(() => {
+    if (!stopped) ledger.close();
+  });
+  const sessionId = "yesterday";
+  startSession(ledger, sessionId);
+  enrollPhone(ledger, deviceId);
+  const line = ledger.phoneLineSettings();
+  ledger.setPhoneLineSettings(line.revision, { ...line, outboundCompanionDeviceId: deviceId });
+  ledger.setOwnWriting(ledger.ownWriting().revision, true);
+  const brain = brainFromEnvironment(
+    {
+      OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials(),
+      OVERSEER_BRAIN_BASE_URL: provider.baseUrl,
+    },
+    ledger.brainTranscripts.transcripts,
+  );
+  onCleanup(() => brain.manager.close());
+  const pushes: string[] = [];
+  const errors: unknown[] = [];
+  const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+    objectiveBrain: {
+      brain: brain.manager,
+      model: { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
+      web: () => ({ tools: [], invoke: async () => ({}) }),
+    },
+    onError: (error) => errors.push(error),
+    jobAlertTiming: { seenWaitMs: 0, startDelayMs: 0, reconnectWaitMs: 0 },
+    phoneInboxPush: async (token) => void pushes.push(token),
+  });
+  onCleanup(async () => {
+    if (!stopped) await runtime.close();
+  });
+  const response = await fetch(
+    `http://127.0.0.1:${runtime.port}/v1/android/devices/self/handoff-token`,
+    {
+      method: "PUT",
+      headers: { authorization: deviceId, "content-type": "application/json" },
+      body: JSON.stringify({ token: "fixture-main" }),
+    },
+  );
+  expect(response.status).toBe(204);
+  const goal = "Find a car at Larch Quay under €200 for Friday";
+  const title = "Friday rental";
+  const made = ledger.objectives.create(
+    {
+      title,
+      goal,
+      limits: [{ op: "add", id: "price", text: "Under €200" }],
+      seenOpen: [],
+      next: { kind: "wake" },
+    },
+    {
+      by: "kate",
+      turn: { sessionId, id: exchange(ledger, sessionId, goal, "I'll keep looking.") },
+      sources: [],
+    },
+  );
+  if (!made.ok) throw new Error(made.reason);
+  const { id } = made.objective;
+  await until(
+    () => pushes.length > 0 || errors.length > 0 || !!ledger.objectives.read(id)?.failedChecks,
+  );
+  expect(errors).toEqual([]);
+  const waiting = ledger.objectives.read(id)!;
+  expect(waiting.waitingFor?.text).toBe(message);
+  const posts = ledger
+    .replay(sessionId, 0)
+    .events.filter((event) => event.objectives?.some((ref) => ref.id === id));
+  expect(posts).toHaveLength(1);
+  expect(posts[0]).toMatchObject({
+    type: "AssistantTurnFinal",
+    eventId: waiting.waitingFor!.eventId,
+    payload: { text: message },
+    objectives: [{ id, title }],
+  });
+  expect(pushes).toEqual(["fixture-main"]);
+  expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toHaveLength(1);
+  await runtime.close();
+  ledger.close();
+  stopped = true;
+
+  const next = openLedger("brain");
+  onCleanup(() => next.close());
+  const restarted = await start(next, undefined, true, async () => "complete", undefined, {
+    objectiveRunner: {
+      offers: () => [],
+      run: async () => {
+        throw new Error("Nothing is due");
+      },
+    },
+  });
+  onCleanup(() => restarted.runtime.close());
+  expect(next.replay(sessionId, 0).events.at(-1)?.objectives).toEqual([{ id, title }]);
+  const chat = await connect(restarted.runtime.port!, "today", { type: "start", owner: "desktop" });
+  onCleanup(() => chat.close());
+  const answer = "Second one, please.";
+  fixture.callToolFor(answer, "objectives", {
+    request: {
+      action: "update",
+      id,
+      expectedRevision: waiting.revision,
+      limits: [
+        { op: "remove", id: "price" },
+        { op: "add", text: "Up to €220" },
+      ],
+      next: { kind: "wake", at: "2035-09-10T12:00:00Z" },
+    },
+  });
+  fixture.answerTools("I'll check up to €220.");
+  chat.send(task("today", chat.epoch, "answer", answer));
+  await until(() => outcomes(next, "today").length > 0);
+  expect(JSON.stringify(fixture.requests[0]!.userBlocks)).toContain(message);
+  expect(next.objectives.read(id)?.waitingFor).toBeUndefined();
+  expect(next.objectives.read(id)?.limits).toMatchObject([{ text: "Up to €220" }]);
+  expect(next.phoneErrands.listInboxItems({ kind: "job_result" })).toHaveLength(1);
 });

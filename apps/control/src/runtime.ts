@@ -6873,6 +6873,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...options.objectiveBrain,
         offers: objectiveLookups({ ...options.objectiveBrain, memory: options.hindsight }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
+        postsInChat: () => ledger.ownWriting().enabled,
         deliver({ objective, check, message, eventId }) {
           const { id, title, origin } = objective;
           const sessionId = origin?.sessionId;

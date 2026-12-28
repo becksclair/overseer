@@ -24,6 +24,7 @@ import {
   type Position,
   type Snapshot,
 } from "./conversation-snapshot.ts";
+import { readEvent } from "./objective-refs.ts";
 import { CHAT_MESSAGE_EVENT_SQL } from "./ledger-projections.ts";
 import { hasLegs, isShownLeg } from "./main-conversation.ts";
 import { HEARD } from "./secret-stretches.ts";
@@ -578,7 +579,7 @@ class Read {
     `);
     for (const [sessionId, sequences] of wanted)
       for (const { envelope } of query.all(sessionId, JSON.stringify(sequences))) {
-        const parsed = eventEnvelopeSchema.safeParse(JSON.parse(envelope));
+        const parsed = eventEnvelopeSchema.safeParse(readEvent(this.#database, envelope));
         // One event of an older version must not take the whole chat with it.
         if (parsed.success) found.set(parsed.data.eventId, parsed.data);
         else this.#options.onError?.(parsed.error);

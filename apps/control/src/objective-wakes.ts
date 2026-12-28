@@ -111,6 +111,7 @@ export type ObjectiveRunner = {
   ) => readonly ObjectiveToolOffer[];
   /** Writes the post and inbox entry in the check transaction. Publish only after commit. */
   deliver?: ObjectiveDelivery;
+  postsInChat?: () => boolean;
   forget?: (id: string) => void;
   run: (prepared: PreparedObjectiveRun) => Promise<ObjectiveRunResult>;
 };
@@ -462,7 +463,12 @@ export class ObjectiveWakes {
         }
         const eventId = `own-post:objective:${id}:${record.runId}`;
         const next = decision.progress?.next;
-        if (next?.kind === "waiting" && next.for === "owner" && decision.message)
+        if (
+          next?.kind === "waiting" &&
+          next.for === "owner" &&
+          decision.message &&
+          this.#runner.postsInChat?.()
+        )
           record.questionEventId = eventId;
         this.#store.recordCheck(id, record);
         const objective = this.#store.readable(id);
