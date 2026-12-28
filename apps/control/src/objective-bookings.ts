@@ -179,6 +179,14 @@ export class ObjectiveBookings {
         .run(payment);
   }
 
+  /** A completed check consumed these outcomes. A stop still owes any the owner hasn't heard. */
+  reviewed(id: string) {
+    this.db
+      .query(`UPDATE objective_receipts SET pending=0 WHERE objective_id=?1 AND pending=1 AND
+      receipt_id IN (SELECT notice FROM objective_bookings WHERE objective=?1 AND state IN ('booked','cancelled'))`)
+      .run(id);
+  }
+
   reported(id: string, reports: BookingReports) {
     for (const { attempt, state } of reports ?? []) {
       this.db
@@ -189,7 +197,7 @@ export class ObjectiveBookings {
     }
     this.db
       .query(`UPDATE objective_receipts SET pending=0 WHERE objective_id=?1 AND pending=1 AND
-      receipt_id IN (SELECT notice FROM objective_bookings WHERE objective=?1 AND (reported=state OR state IN ('booked','cancelled')))`)
+      receipt_id IN (SELECT notice FROM objective_bookings WHERE objective=?1 AND reported=state)`)
       .run(id);
   }
 

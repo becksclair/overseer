@@ -2312,7 +2312,7 @@ test("a grant ending without a reply wakes the goal to report", async () => {
   expect(w.runs).toHaveLength(1);
 });
 
-async function submittedTable() {
+async function submittedTable(paid = false) {
   const messages: string[] = [];
   const w = world({
     deliver:
@@ -2330,6 +2330,16 @@ async function submittedTable() {
     id,
     {
       expectedRevision: w.read(id).revision,
+      purchase: paid
+        ? {
+            what: "Table deposit",
+            quantity: 1,
+            maxTotal: 20,
+            currency: "EUR",
+            sellers: ["Plum"],
+            expires: iso(120),
+          }
+        : undefined,
       grant: { what: offer, actions: ["book"], contacts: [{ role: "a nearby restaurant" }] },
     },
     w.asked(offer),
@@ -2343,6 +2353,14 @@ async function submittedTable() {
       run.objective,
       {
         attempt,
+        order: paid
+          ? {
+              shop: "Plum",
+              items: [{ name: "Table deposit", quantity: 1 }],
+              total: 20,
+              currency: "EUR",
+            }
+          : undefined,
         offer,
         booking: true,
         contact: 0,
@@ -2403,6 +2421,16 @@ test.each([true, false])(
     if (lost) bookings.interrupted(attempt);
     bookings.settle(bookings.get(attempt)!, "booked", "Reference PLUM");
     const message = "You have a table for two at Plum on Friday.";
+    expect(
+      run.refusal(
+        {
+          revision: w.read(id).revision,
+          message,
+          end: { state: "done", result: { text: "Booked" } },
+        },
+        { sources: [] },
+      ),
+    ).toContain("reportedBookings");
     await run.finish({
       ...saw("Booked"),
       decision: {
@@ -2490,3 +2518,87 @@ test.each(["quiet", "other news", "reported"])(
     expect(w.errors).toEqual([]);
   },
 );
+
+test("the booking reported in a failed check isn't announced again after a stop", async () => {
+  const { w, id, run, messages, attempt } = await submittedTable();
+  const message = "I couldn't verify Friday's table. It may have gone through.";
+  await run.finish({
+    ...failed("No reply"),
+    decision: {
+      revision: w.read(id).revision,
+      message,
+      reportedBookings: [{ attempt, state: "checking" }],
+    },
+  });
+  expect(messages).toEqual([message]);
+  expect(w.store.bookings.get(attempt)?.reported).toBe("checking");
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await settle();
+  await w.restart(2);
+  expect(messages).toEqual([message]);
+  expect(w.errors).toEqual([]);
+});
+
+test("a paid table reported by the site survives stop and restart in a single notice", async () => {
+  const { w, id, run, messages, attempt } = await submittedTable(true);
+  const { bookings } = w.store;
+  const result = await bookings.offer(run.objective).binding.invoke(
+    "booking_outcome",
+    {
+      attempt,
+      outcome: "booked",
+      payment: "bought",
+      verifiedBy: "mail",
+      evidence: "Plum confirmed Friday and the deposit.",
+    },
+    { toolCallId: "result" },
+  );
+  expect(result).toMatchObject({ recorded: "booked" });
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await settle();
+  await run.finish(failed("Stopped"));
+  await w.restart(2);
+  expect(messages).toEqual([expect.stringContaining("booking and the EUR 20 payment")]);
+  expect(w.store.bookings.get(attempt)?.reported).toBe("booked");
+  expect(w.store.purchases.updates(id)).toHaveLength(0);
+  expect(w.errors).toEqual([]);
+});
+
+test("a reported reservation never gains a new interruption or deletion receipt", async () => {
+  const { w, id, attempt } = await submittedTable();
+  const { bookings } = w.store;
+  bookings.reported(id, [{ attempt, state: "checking" }]);
+  bookings.interrupted(attempt);
+  expect(bookings.get(attempt)?.notice).toBeNull();
+  expect(bookings.deletedReceipt(id)).toBeUndefined();
+  expect(w.store.nextReceipt(id)).toBeNull();
+});
+
+test("an interrupted site after deletion records only a generic warning", async () => {
+  const { w, id, attempt, run, messages } = await submittedTable();
+  startSession(w.ledger, "other");
+  beginDeletion(w.ledger, "other", "today")();
+  await settle();
+  w.store.bookings.interrupted(attempt);
+  await run.finish(failed("Stopped"));
+  expect(w.store.bookings.get(attempt)?.notice).toBeNull();
+  expect(messages).toEqual([expect.stringContaining("before the conversation was deleted")]);
+  expect(
+    w
+      .read(id)
+      .evidence.map((f) => f.text)
+      .join(" "),
+  ).not.toContain("plum.example");
+});
+
+test("reminding after deletion never reactivates a notice containing site details", async () => {
+  const { w, id, attempt } = await submittedTable();
+  const { bookings } = w.store;
+  bookings.interrupted(attempt);
+  const receipt = w.store.nextReceipt(id)!;
+  w.store.received(id, receipt.evidenceId);
+  bookings.remind(id, true);
+  expect(w.store.nextReceipt(id)).toBeNull();
+  bookings.remind(id, false);
+  expect(w.store.nextReceipt(id)?.evidenceId).toBe(receipt.evidenceId);
+});

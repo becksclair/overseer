@@ -933,15 +933,16 @@ export class ObjectiveWakes {
           const receipt = this.#store.nextReceipt(id);
           if (receipt?.evidenceId === record.receipt) this.#runner.passReply?.(current, receipt);
         }
-        if (record.outcome === "completed" && !record.unfinished)
-          this.#store.bookings.reported(
-            id,
-            message && this.#runner.deliver ? decision.reportedBookings : undefined,
-          );
+        if (record.outcome === "completed" && !record.unfinished) this.#store.bookings.reviewed(id);
         this.#store.recordCheck(id, record);
         const objective = this.#store.readable(id);
         if (!objective || objective.lastCheck?.isRemoved) return;
-        if (message && this.#runner.deliver) this.#store.purchases.reported(id);
+        // A failed lookup can still produce a real message about this reservation.
+        if (message && this.#runner.deliver) {
+          if (decision.reportedBookings?.length)
+            this.#store.bookings.reported(id, decision.reportedBookings);
+          this.#store.purchases.reported(id);
+        }
         if (message || record.reported)
           return this.#runner.deliver?.({
             objective,

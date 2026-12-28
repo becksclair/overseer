@@ -1510,7 +1510,7 @@ test.each(["completed", "failed"] as const)(
           outcome === "completed"
             ? "Lime House received my request. No answer yet."
             : "I could not finish the check.",
-        reportedBookings: [{ attempt, state: "checking" }],
+        reportedBookings: outcome === "completed" ? [{ attempt, state: "checking" }] : undefined,
       },
     }));
     expect(await notices.check()).toMatchObject({ status: outcome });
