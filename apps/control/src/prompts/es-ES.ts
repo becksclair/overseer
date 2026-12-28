@@ -448,10 +448,18 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   firstPartWithdrawn:
     "La parte anterior a lo que has añadido se ha detenido porque se ha eliminado algo que estaba usando. Puede que algo ya esté hecho. Puedes volver a pedirla.",
   leftForCall: (note) => `Esto era para tu llamada y puede que no lo hayas oído:\n\n${note}`,
-  ruleForOwner: ({ did, text }) =>
-    did === "deleted"
-      ? `Esto ya no está entre tus instrucciones permanentes: «${text}»`
-      : `Tus instrucciones permanentes ahora dicen: «${text}»`,
+  savedForOwner: (saved) => {
+    if (saved.kind === "rule")
+      return saved.did === "deleted"
+        ? `Esto ya no está entre tus instrucciones permanentes: «${saved.text}»`
+        : `Tus instrucciones permanentes ahora dicen: «${saved.text}»`;
+    const { cron, dueAt, timezone, title } = saved.reminder;
+    if (saved.did === "deleted") return `Tu recordatorio «${title}» está borrado.`;
+    const when = dueAt && `el ${spokenTime(Date.parse(dueAt), timezone, "es-ES")} (${timezone})`;
+    if ("pausedAt" in saved.reminder)
+      return `Tu recordatorio «${title}» está en pausa.${when ? ` Cuando lo reanudes, quedará puesto para ${when}.` : ""}`;
+    return `Tu recordatorio «${title}» ${cron ? `se repite${when ? `, la próxima vez ${when}` : ""}` : `está puesto para ${when}`}.`;
+  },
   additionUnconfirmed:
     "Puede que algo de lo que has añadido no se haya tenido en cuenta. Puedes volver a pedir lo que falte.",
   failureWithoutReason: "Se ha detenido sin indicar el motivo",

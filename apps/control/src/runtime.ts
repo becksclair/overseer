@@ -172,7 +172,7 @@ import {
 } from "./live-context-briefing.ts";
 import { parseCallMotion } from "./phone-actions.ts";
 import { cameToNothing, type PluginApprovalChange } from "./plugin-approvals.ts";
-import { doneKey, ruleStillHolds, type WorkDone } from "./done-so-far.ts";
+import { doneKey, stillHolds, type WorkDone } from "./done-so-far.ts";
 import {
   describeRemovals,
   drawsOnOutside,
@@ -6903,10 +6903,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     leftForCall: (sessionId, unsaid) =>
       controlPrompts(sessionLocale(sessionId)).leftForCall(unsaid),
-    ruleNews: (sessionId, rule) => {
-      if (!ruleStillHolds(ledger.standingInstructions, rule)) return;
-      const { doneFact, ruleForOwner } = controlPrompts(sessionLocale(sessionId));
-      return { text: doneFact(rule), shown: ruleForOwner(rule) };
+    savedNews: (sessionId, saved) => {
+      const { reminders, standingInstructions: rules } = ledger;
+      if (!stillHolds({ reminders, rules, watcher: undefined }, saved)) return;
+      const { doneFact, savedForOwner } = controlPrompts(sessionLocale(sessionId));
+      return { text: doneFact(saved), shown: savedForOwner(saved) };
     },
     onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),
     onError: options.onError,
@@ -10110,7 +10111,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         states: done.heard ?? [],
         isPending: () => isLast() && done.stillHolds() && isTheirs(),
         onHeard: (states) => void (done.heard = states),
-        ...(what.kind === "rule" && { onTold: () => jobAlerts.ruleHeard(done.taskId, what) }),
+        ...(what.kind !== "thread" && {
+          onTold: () => jobAlerts.savedHeard(done.taskId, what),
+        }),
         // It was done without asking them.
         outcomeKnownAt: undefined,
       },
@@ -10126,16 +10129,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const key = doneKey(done);
     const { sessionId, commandId, what } = done;
     // What is told once more to a call that has just started is not done once more.
-    if (!startedCall && what.kind !== "thread" && what.did !== "refused")
+    if (!startedCall && what.kind !== "thread" && what.did !== "refused") {
       keptForWishes.get(done.taskId)?.set(key, done);
-    // What was typed is answered in the chat.
-    if (
-      !startedCall &&
-      what.kind === "rule" &&
-      what.did !== "refused" &&
-      !ledger.isTyped(commandId)
-    )
-      jobAlerts.ruleChanged(done.taskId, what);
+      // What was typed is answered in the chat.
+      if (!ledger.isTyped(commandId)) jobAlerts.saved(done.taskId, what);
+    }
     const task = ledger.taskDispatchForCommand(commandId);
     // One that has ended can still finish what it was at. No later call needs to hear of that.
     // What a refusal left as it was still stands and may have to be heard, so it takes no place of it.
