@@ -206,13 +206,25 @@ const unasked = (reason: string) => ({
 });
 
 /** The same order is the same however its items are listed. */
-function inOneOrder(items: { name: string; quantity: number }[]) {
+export function inOneOrder(items: { name: string; quantity: number }[]) {
   const quantities = new Map<string, number>();
   for (const { name, quantity } of items)
     quantities.set(name, (quantities.get(name) ?? 0) + quantity);
   return [...quantities]
     .map(([name, quantity]) => ({ name, quantity }))
     .toSorted((one, other) => (one.name < other.name ? -1 : 1));
+}
+
+/** Both kinds of permission see exactly the same order, without card numbers. */
+export function checkPurchase(args: unknown) {
+  const read = asCharacters(args);
+  if (JSON.stringify(withoutCardNumbers(read)).includes(CARD_NUMBER))
+    return unasked("Leave out the number of the card and ask again.");
+  const parsed = schema.safeParse(read);
+  if (!parsed.success) return unasked(z.prettifyError(parsed.error));
+  // Why it asks again does not make it another purchase.
+  const { changed, ...order } = parsed.data;
+  return { changed, order };
 }
 
 /**
@@ -225,13 +237,9 @@ export async function askToBuy(
   signal: AbortSignal | undefined,
   worker?: string,
 ): Promise<PurchaseAnswer> {
-  const read = asCharacters(args);
-  if (JSON.stringify(withoutCardNumbers(read)).includes(CARD_NUMBER))
-    return unasked("Leave out the number of the card and ask again.");
-  const parsed = schema.safeParse(read);
-  if (!parsed.success) return unasked(z.prettifyError(parsed.error));
-  // Why it asks again does not make it another purchase.
-  const { changed, ...order } = parsed.data;
+  const checked = checkPurchase(args);
+  if ("kind" in checked) return checked;
+  const { changed, order } = checked;
   const { shop, items, total, currency, delivery, pay_with, commits_to } = order;
   const price = money(total, currency);
   const lines = {

@@ -359,7 +359,7 @@ export function absorb(into: Objective, other: Objective): Objective {
   return {
     ...into,
     state: first ? "waiting" : "active",
-    limits: [...into.limits, ...from.limits],
+    limits: [...into.limits, ...from.limits.map((limit) => ({ ...limit, purchase: undefined }))],
     ...(until !== into.until && { plan: mixedWith(from.plan, into.plan) }),
     evidence: [...into.evidence, ...from.evidence],
     steps: [...into.steps, ...from.steps],
@@ -564,6 +564,7 @@ const hideKeptOut = <T extends ObjectiveStamp & { text?: string }>(text: T): T =
         ...(text.text && { text: PART_NOT_SHOWN }),
         ref: undefined,
         spend: undefined,
+        purchase: undefined,
         from: [],
         sources: [],
       }

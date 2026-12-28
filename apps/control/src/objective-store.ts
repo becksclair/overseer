@@ -19,6 +19,7 @@ import {
   type ObjectiveEvery,
   type ObjectiveInterval,
   type ObjectiveMerge,
+  type PurchaseTerms,
   type ObjectiveOrigin,
   type ObjectiveRefusal,
   type ObjectiveResult,
@@ -28,6 +29,7 @@ import {
   type TurnRef,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { withPurchase, withdrawPurchase } from "./objective-purchase-store.ts";
 import {
   clipAtWordBoundary,
   CONTEXT_POINTER_MAX_OPEN_LOOP_CHARS,
@@ -240,7 +242,7 @@ export class ObjectiveStore {
   }
 
   /** The words that started it, as the conversation still has them. */
-  origin({ origin }: Objective): ObjectiveOrigin | null {
+  origin({ origin }: Pick<Objective, "origin">): ObjectiveOrigin | null {
     return (origin && ownerWords(this.#database, origin)) ?? null;
   }
 
@@ -286,6 +288,35 @@ export class ObjectiveStore {
       const current = this.#current(author, id, expectedRevision);
       const objective = this.#apply(current, changes, author, now);
       return { objective: this.#save(withoutTellingIds(objective, current)) };
+    });
+  }
+
+  /** Only the conversation can supply the owner turn, never an app edit or a wake. */
+  allowPurchase(
+    id: string,
+    input: Pick<ObjectiveUpdate, "expectedRevision" | "next"> & { terms: PurchaseTerms },
+    author: ObjectiveAuthor,
+  ): ObjectiveResult {
+    return this.#change(author, id, (now) => {
+      if (!author.turn || !ownerWords(this.#database, author.turn))
+        throw new Refused({
+          ok: false,
+          reason: "needs_owner",
+          message: "Only the owner can authorize a purchase.",
+        });
+      const { expectedRevision, next } = objectiveUpdateSchema
+        .pick({ expectedRevision: true, next: true })
+        .parse({
+          expectedRevision: input.expectedRevision,
+          next: input.next,
+        });
+      const current = this.#current(author, id, expectedRevision);
+      const changed = this.#apply(current, next ? { next } : {}, author, now);
+      return {
+        objective: this.#save(
+          withoutTellingIds(withPurchase(changed, input.terms, author, now), current),
+        ),
+      };
     });
   }
 
@@ -765,7 +796,7 @@ function linkTurns(database: Database, objective: Objective): void {
 /** Writes the next revision with its pointer. Belongs in a transaction. */
 function saveObjective(database: Database, changed: Objective): Objective {
   const objective = objectiveSchema.parse({
-    ...withBoundedTurns(changed),
+    ...withBoundedTurns(withdrawPurchase(changed)),
     revision: changed.revision + 1,
   });
   const { id, state, nextWakeAt, updatedAt } = objective;

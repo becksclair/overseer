@@ -84,8 +84,23 @@ const limitFields = {
     .strictObject({ max: z.number().nonnegative(), currency: z.string().regex(/^[A-Z]{3}$/) })
     .optional(),
 };
+/** Terms the owner confirmed for a single order. A plain spending limit never grants this. */
+export const purchaseTermsSchema = z.strictObject({
+  what: text,
+  quantity: z.int().positive(),
+  maxTotal: z.number().nonnegative().describe("Highest total including fees, delivery and tax."),
+  currency: z.string().regex(/^[A-Z]{3}$/),
+  sellers: z.array(text).min(1).describe("Sellers or kinds of seller the owner accepts."),
+  expires: instant,
+});
+export type PurchaseTerms = z.infer<typeof purchaseTermsSchema>;
+
 /** What the owner allows or asks for, in one sentence, with the amount if there is one. */
-export const objectiveLimitSchema = objectiveStampSchema.extend({ id, ...limitFields });
+export const objectiveLimitSchema = objectiveStampSchema.extend({
+  id,
+  ...limitFields,
+  purchase: purchaseTermsSchema.optional(),
+});
 export type ObjectiveLimit = z.infer<typeof objectiveLimitSchema>;
 
 export const objectiveWaitKindSchema = z.enum(["event", "person", "owner"]);
