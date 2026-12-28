@@ -742,17 +742,21 @@ export const androidEnrollmentTicketRequestSchema = z
   .object({ origin: tailnetHttpsOriginSchema, displayName: z.string().trim().min(1).max(80) })
   .strict();
 
+export const phoneCapabilitiesSchema = z.strictObject({
+  canCall: z.boolean(),
+  phoneKey: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+});
+
 export const androidEnrollmentExchangeSchema = z
   .object({
     ticket: z.string().min(32).max(256),
     deviceId: z.uuid(),
     displayName: z.string().trim().min(1).max(80),
     credential: z.string().min(43).max(256),
-    canCall: z.boolean().optional(),
-    phoneKey: z
-      .string()
-      .regex(/^[a-f0-9]{64}$/)
-      .optional(),
+    ...phoneCapabilitiesSchema.partial().shape,
   })
   .strict();
 

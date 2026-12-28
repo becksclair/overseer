@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { DEFAULT_PHONE_LINE_SETTINGS, type PhoneLineSettingsUpdate } from "@overseer/protocol";
 import type { CompanionModeStatus, NativeAudioStatus } from "./phone-line-controller.ts";
-import { renderAndroidPhoneLineSettings } from "./phone-line-settings.ts";
+import { finishPhoneSetup, renderAndroidPhoneLineSettings } from "./phone-line-settings.ts";
 
 class ElementStub extends EventTarget {
   [key: string]: unknown;
@@ -174,13 +174,15 @@ test("choosing a phone keeps the current settings draft and saves against the ne
   const outboundCompanionDeviceId = crypto.randomUUID();
   form.updateRouting?.({
     ...form.settings,
-    revision: 2,
+    revision: 4,
+    paCalendarName: "Updated",
     outboundCompanionDeviceId,
     defaultOutboundDeviceRole: "outbound_companion",
   });
   await form.submit();
   expect(form.puts[0]).toMatchObject({
-    expectedRevision: 2,
+    expectedRevision: 4,
+    paCalendarName: "Updated",
     answerRingDelay: 4,
     outboundCompanionDeviceId,
   });
@@ -255,4 +257,50 @@ test("a draft the schema refuses is explained in words and not sent", async () =
   expect(form.result.textContent).toBe("Enter Kate's surname, up to 64 characters.");
   expect(form.result.dataset.error).toBe("true");
   expect(form.puts).toEqual([]);
+});
+
+test("setup is consumed once after resolution and reports missing access", async () => {
+  const { settings } = await mount();
+  const here = crypto.randomUUID();
+  let marker: string | null = here;
+  const storage = {
+    getItem: () => marker,
+    removeItem: () => {
+      marker = null;
+    },
+  };
+  const controller = {
+    configureCompanionMode: async () => ({ ...companion, companionModeEnabled: true }),
+    getNativeAudioStatus: async () => audio,
+  };
+  const selected = { ...settings, outboundCompanionDeviceId: here };
+  expect(
+    await finishPhoneSetup({ ...settings, fullLineDeviceId: here }, here, storage, controller),
+  ).toContain("full line");
+  expect(await finishPhoneSetup(selected, here, storage, controller)).toBeUndefined();
+  marker = here;
+  expect(await finishPhoneSetup(settings, here, storage, controller)).toBeUndefined();
+  expect(marker).toBeNull();
+  marker = here;
+  expect(await finishPhoneSetup(selected, here, storage, controller)).toContain("Grant Shizuku");
+  marker = here;
+  expect(
+    await finishPhoneSetup(selected, here, storage, {
+      ...controller,
+      configureCompanionMode: async () => {
+        throw new Error("offline");
+      },
+    }),
+  ).toContain("companion mode");
+  expect(marker).toBeNull();
+});
+
+test("a missed revision cannot silently overwrite a conflicting draft", async () => {
+  const form = await mount();
+  form.field("Answer ring delay (rings)").value = "4";
+  form.updateRouting?.({ ...form.settings, revision: 4, answerRingDelay: 6 });
+  await form.submit();
+  expect(form.result.textContent).toContain("changed elsewhere");
+  expect(form.puts).toHaveLength(0);
+  expect(form.field("Answer ring delay (rings)").value).toBe("4");
 });

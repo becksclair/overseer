@@ -724,6 +724,27 @@ public class SecureCredentialPlugin extends Plugin {
         return HexFormat.of().formatHex(digest);
     }
 
+    private JSONObject phoneCapabilities() throws Exception {
+        JSONObject body = new JSONObject();
+        PackageManager packages = getContext().getPackageManager();
+        TelephonyManager telephony = getContext().getSystemService(TelephonyManager.class);
+        boolean calling = canCall(
+            packages.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_CALLING)
+                && telephony != null && telephony.isDeviceVoiceCapable(),
+            packages.hasSystemFeature(PackageManager.FEATURE_WATCH),
+            Build.HARDWARE, Build.PRODUCT, Build.FINGERPRINT);
+        body.put("canCall", calling);
+        if (calling) {
+            try {
+                String id = Settings.Secure.getString(getContext().getContentResolver(), Settings.Secure.ANDROID_ID);
+                body.put("phoneKey", phoneKey(id));
+            } catch (SecurityException unavailable) {
+                // Pair without claiming a previous phone.
+            }
+        }
+        return body;
+    }
+
     private void enroll(PluginCall call, String payload) {
         io.execute(() -> {
             DeviceConfig pending = null;
@@ -736,27 +757,12 @@ public class SecureCredentialPlugin extends Plugin {
                     credential()
                 );
                 store(pending);
-                JSONObject body = new JSONObject();
+                JSONObject body = phoneCapabilities();
                 body.put("ticket", qr.ticket());
                 body.put("deviceId", pending.deviceId());
                 body.put("displayName", pending.displayName());
                 body.put("credential", pending.credential());
-                PackageManager packages = getContext().getPackageManager();
-                TelephonyManager telephony = getContext().getSystemService(TelephonyManager.class);
-                boolean calling = canCall(
-                    packages.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_CALLING)
-                        && telephony != null && telephony.isDeviceVoiceCapable(),
-                    packages.hasSystemFeature(PackageManager.FEATURE_WATCH),
-                    Build.HARDWARE, Build.PRODUCT, Build.FINGERPRINT);
-                body.put("canCall", calling);
-                if (calling) {
-                    try {
-                        String id = Settings.Secure.getString(getContext().getContentResolver(), Settings.Secure.ANDROID_ID);
-                        body.put("phoneKey", phoneKey(id));
-                    } catch (SecurityException unavailable) {
-                        // Pair without claiming a previous phone.
-                    }
-                }
+
                 Request request = new Request.Builder()
                     .url(endpoint(pending, "/v1/android/enroll"))
                     .post(RequestBody.create(body.toString(), Clients.JSON))
@@ -816,6 +822,13 @@ public class SecureCredentialPlugin extends Plugin {
             result.put("deviceId", config.deviceId());
             result.put("displayName", config.displayName());
             result.put("origin", config.origin());
+            telemetryIo.execute(() -> {
+                try {
+                    execute(config, "/v1/android/devices/self", "PUT", phoneCapabilities());
+                } catch (Exception ignored) {
+                    // Older daemons and offline startup still support the existing enrollment.
+                }
+            });
         } catch (Exception error) {
             result.put("enrolled", false);
         }

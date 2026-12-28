@@ -94,7 +94,7 @@ import {
   type PhoneLineSettingsUpdate,
 } from "@overseer/protocol";
 import { renderPhoneChoice } from "@overseer/ui/phone-choice";
-import { renderAndroidPhoneLineSettings } from "./phone-line-settings.ts";
+import { finishPhoneSetup, renderAndroidPhoneLineSettings } from "./phone-line-settings.ts";
 import { PhoneLineController } from "./phone-line-controller.ts";
 import { AndroidVoiceLifecycle, voiceRefusal } from "./voice-lifecycle.ts";
 import {
@@ -366,22 +366,23 @@ const phoneLineController =
     : undefined;
 let latestPhoneLineSettings: PhoneLineSettings | undefined;
 let updatePhoneForm: Awaited<ReturnType<typeof renderAndroidPhoneLineSettings>>;
-async function refreshPhoneLineRoleAndSync(paired = false): Promise<void> {
+async function refreshPhoneLineRoleAndSync(): Promise<void> {
   const here = androidDeviceId;
   if (!enrolled || !phoneLineController || !here) return;
   try {
     const settings = await Native.getPhoneLineSettings().catch(() => latestPhoneLineSettings);
     if (here !== androidDeviceId || !enrolled) return;
-    if (settings) await applyPhoneRouting(settings, here, paired);
+    if (settings) await applyPhoneRouting(settings, here);
     await phoneLineController.refreshRoleAndSync(latestPhoneLineSettings);
   } catch {
     // Phone-line sync is best-effort and never blocks regular Android app startup.
   }
 }
 
-async function applyPhoneRouting(settings: PhoneLineSettings, here: string, paired: boolean) {
+async function applyPhoneRouting(settings: PhoneLineSettings, here: string) {
   if (latestPhoneLineSettings && settings.revision < latestPhoneLineSettings.revision) return;
   latestPhoneLineSettings = settings;
+  updatePhoneForm?.(settings);
   const banner = $("#phone-choice");
   const choose = async (choice: MainPhoneChoice) => {
     if (here !== androidDeviceId || !enrolled) return;
@@ -394,11 +395,11 @@ async function applyPhoneRouting(settings: PhoneLineSettings, here: string, pair
       throw error;
     }
     if (here !== androidDeviceId || !enrolled) return;
-    await applyPhoneRouting(saved, here, false);
-    updatePhoneForm?.(saved);
+    setResult("Main phone saved.");
+    await applyPhoneRouting(saved, here);
+    await phoneLineController?.refreshRoleAndSync(saved).catch(() => undefined);
     deactivatePhoneInbox("Phone line role changed.");
     void phoneInboxHost?.sync().then(phoneInboxOpener.run);
-    setResult("Main phone saved.");
   };
   renderPhoneChoice($("#phone-choice-settings"), settings, choose, { here });
   banner.hidden = true;
@@ -412,15 +413,9 @@ async function applyPhoneRouting(settings: PhoneLineSettings, here: string, pair
       },
     });
   }
-  const fullLine = settings.fullLineDeviceId ?? settings.routing?.environmentFullLineDeviceId;
-  if (settings.outboundCompanionDeviceId === here && fullLine !== here) {
-    if (localStorage.getItem("phone-setup") === here) {
-      await phoneLineController?.configureCompanionMode(true);
-      localStorage.removeItem("phone-setup");
-    }
-    if (paired) setResult("This phone is set up for outgoing calls.");
-  } else if (paired && fullLine === here) {
-    setResult("This phone is set up for the full line.");
+  if (phoneLineController) {
+    const note = await finishPhoneSetup(settings, here, localStorage, phoneLineController);
+    if (note && here === androidDeviceId && enrolled) setResult(note);
   }
 }
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
@@ -3009,7 +3004,7 @@ async function loadSettings() {
     put: async (body) => {
       const settings = await Native.putPhoneLineSettings(body);
       if (androidDeviceId && phoneLineController)
-        await applyPhoneRouting(settings, androidDeviceId, false);
+        await applyPhoneRouting(settings, androidDeviceId);
       deactivatePhoneInbox("Phone line settings changed.");
       void phoneInboxHost?.sync().then(phoneInboxOpener.run);
       void phoneLineController?.syncSettings(settings).catch(() => undefined);
@@ -3319,7 +3314,7 @@ async function displayApp(status: EnrollmentStatus, paired = false) {
   serviceOrigin = enrolled ? status.origin : undefined;
   if (enrolled && phoneLineController) {
     if (paired && androidDeviceId) localStorage.setItem("phone-setup", androidDeviceId);
-    void refreshPhoneLineRoleAndSync(paired);
+    void refreshPhoneLineRoleAndSync();
   } else {
     $("#phone-choice").hidden = true;
     $("#phone-choice-settings").hidden = true;

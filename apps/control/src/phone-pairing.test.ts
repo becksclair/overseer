@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import type { PhoneLineSettings } from "@overseer/protocol";
+import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { Ledger } from "./ledger.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { createControlService } from "./service.ts";
@@ -9,7 +10,7 @@ afterEach(async () => {
   for (const close of cleanup.splice(0)) await close();
 });
 
-function fixture(environmentId?: string) {
+function fixture(environmentId?: string, phoneLinePassphrase?: PhoneLinePassphraseStore) {
   const ledger = new Ledger(":memory:");
   const bridge = new PhoneLineControlBridge({ authorizedDeviceId: environmentId });
   const revoked: string[] = [];
@@ -17,6 +18,7 @@ function fixture(environmentId?: string) {
     ledger,
     port: 0,
     phoneLineControl: bridge,
+    phoneLinePassphrase,
     authenticate(request) {
       const credential = request.headers.get("authorization") ?? "";
       if (credential === "admin") return { kind: "admin" };
@@ -73,7 +75,13 @@ function fixture(environmentId?: string) {
     });
     return { deviceId, credential };
   };
-  return { ledger, bridge, send, settings, enroll, revoked };
+  const report = (authorization: string, body: unknown) =>
+    fetch(`${base}/android/devices/self`, {
+      method: "PUT",
+      headers: { authorization },
+      body: JSON.stringify(body),
+    });
+  return { ledger, bridge, send, settings, enroll, revoked, report };
 }
 
 test("only a calling phone can set up outbound calls automatically", async () => {
@@ -241,4 +249,175 @@ test("a stale environment pin remains visible without blocking an obvious outgoi
     unavailable: [id],
     choices: [],
   });
+});
+
+test("revoked roles follow a matching phone only while they are still assigned to it", async () => {
+  const { ledger, enroll, settings } = fixture();
+  const key = { canCall: true, phoneKey: "a".repeat(64) };
+  const original = await enroll("Original", key);
+  const pinned = ledger.phoneLineSettings();
+  ledger.setPhoneLineSettings(pinned.revision, { ...pinned, fullLineDeviceId: original.deviceId });
+  ledger.revokeAndroidDevice(original.deviceId);
+  const same = await enroll("Same", key);
+  expect(await settings()).toMatchObject({
+    outboundCompanionDeviceId: same.deviceId,
+    fullLineDeviceId: same.deviceId,
+  });
+  const restored = ledger.phoneLineSettings();
+  ledger.setPhoneLineSettings(restored.revision, { ...restored, fullLineDeviceId: null });
+  ledger.revokeAndroidDevice(same.deviceId);
+  const other = await enroll("Other", { canCall: true });
+  expect((await settings()).outboundCompanionDeviceId).toBe(other.deviceId);
+  expect((await settings()).routing).toBeUndefined();
+  await enroll("Back", key);
+  expect((await settings()).outboundCompanionDeviceId).toBe(other.deviceId);
+  expect((await settings()).routing?.choices).toHaveLength(2);
+});
+
+test("in-place upgrades report only their own capability and cannot take an active identity", async () => {
+  const { ledger, enroll, report, settings, revoked } = fixture();
+  const tablet = await enroll("Tablet");
+  const original = await enroll("Original");
+  const key = { canCall: true, phoneKey: "b".repeat(64) };
+  expect((await report("admin", key)).status).toBe(403);
+  expect((await report(tablet.credential, { ...key, deviceId: original.deviceId })).status).toBe(
+    400,
+  );
+  expect((await report(original.credential, key)).status).toBe(200);
+  expect((await report(tablet.credential, key)).status).toBe(409);
+  expect((await report(original.credential, { ...key, phoneKey: "c".repeat(64) })).status).toBe(
+    409,
+  );
+  expect((await report(tablet.credential, { canCall: false })).status).toBe(200);
+  expect(ledger.phoneLineSettings().revision).toBe(1);
+  expect(revoked).toEqual([]);
+  const before = ledger.phoneLineSettings();
+  ledger.setPhoneLineSettings(before.revision, {
+    ...before,
+    fullLineDeviceId: original.deviceId,
+    defaultOutboundDeviceRole: "full_line",
+  });
+  const next = await enroll("Again", key);
+  expect((await settings()).fullLineDeviceId).toBe(next.deviceId);
+  expect(revoked).toEqual([original.deviceId]);
+  expect((await settings()).routing).toBeUndefined();
+  await enroll("Another", { canCall: true });
+  expect((await settings()).routing?.choices.map((p) => p.displayName).toSorted()).toEqual([
+    "Again",
+    "Another",
+  ]);
+});
+
+test("explicit replacement retires just the offered legacy entry and keeps its conversation", async () => {
+  const { ledger, enroll, settings, send, revoked } = fixture();
+  const old = await enroll("Mobile");
+  ledger.startSessionConnection("chat", "openai", "android", undefined, old.deviceId);
+  ledger.database
+    .query("INSERT INTO android_handoff_tokens(device_id,token) VALUES (?,?)")
+    .run(old.deviceId, "old");
+  const next = await enroll("Next", { canCall: true });
+  const current = await settings(next.credential);
+  expect(current.routing?.replaceableDeviceId).toBe(old.deviceId);
+  const choice = {
+    expectedRevision: current.revision,
+    deviceId: next.deviceId,
+    replaceDeviceId: old.deviceId,
+  };
+  expect((await send(old.credential, choice)).status).toBe(403);
+  expect((await send(next.credential, { ...choice, replaceDeviceId: next.deviceId })).status).toBe(
+    403,
+  );
+  expect((await send(next.credential, choice)).status).toBe(200);
+  expect(ledger.database.query("SELECT * FROM android_handoff_tokens").all()).toEqual([]);
+  expect(ledger.sessionDeviceId("chat")).toBe(next.deviceId);
+  expect(revoked).toEqual([old.deviceId]);
+  expect((await send(next.credential, choice)).status).toBe(403);
+  const third = await enroll("Third", { canCall: true });
+  const later = await settings(third.credential);
+  expect(later.routing?.replaceableDeviceId).toBeUndefined();
+  expect(later.routing?.choices).toHaveLength(2);
+  expect(
+    (
+      await send(third.credential, {
+        deviceId: third.deviceId,
+        expectedRevision: later.revision,
+        replaceDeviceId: next.deviceId,
+      })
+    ).status,
+  ).toBe(403);
+});
+
+test("a failed admin save keeps the pending question and the old routing", async () => {
+  const store = new PhoneLinePassphraseStore(":memory:");
+  let fail = false;
+  store.hasPassphrase = async () => {
+    if (fail) throw new Error("offline");
+    return false;
+  };
+  const { ledger, enroll, settings, send } = fixture(undefined, store);
+  const first = await enroll("Mobile", { canCall: true });
+  const next = await enroll("Other", { canCall: true });
+  const { revision, ...record } = ledger.phoneLineSettings();
+  fail = true;
+  const response = await send(
+    "admin",
+    { ...record, expectedRevision: revision, outboundCompanionDeviceId: next.deviceId },
+    "PUT",
+  );
+  expect(response.status).toBe(503);
+  fail = false;
+  expect((await settings()).outboundCompanionDeviceId).toBe(first.deviceId);
+  expect((await settings(next.credential)).routing?.choices).toHaveLength(2);
+});
+
+test("only desktop can explicitly move and retire a legacy full line", async () => {
+  const { ledger, enroll, settings, send, revoked } = fixture();
+  const old = await enroll("Original");
+  const current = ledger.phoneLineSettings();
+  ledger.setPhoneLineSettings(current.revision, {
+    ...current,
+    fullLineDeviceId: old.deviceId,
+    outboundCompanionDeviceId: old.deviceId,
+    defaultOutboundDeviceRole: "full_line",
+  });
+  const next = await enroll("Updated", { canCall: true });
+  const question = await settings();
+  expect(question.routing?.replaceableDeviceId).toBe(old.deviceId);
+  const choice = {
+    expectedRevision: question.revision,
+    deviceId: next.deviceId,
+    replaceDeviceId: old.deviceId,
+  };
+  expect((await send(next.credential, choice)).status).toBe(403);
+  expect((await send("admin", choice)).status).toBe(200);
+  expect(await settings()).toMatchObject({
+    fullLineDeviceId: next.deviceId,
+    outboundCompanionDeviceId: next.deviceId,
+    defaultOutboundDeviceRole: "full_line",
+  });
+  expect(revoked).toEqual([old.deviceId]);
+});
+
+test("an admin save cannot dismiss a question that arrives during its snapshot", async () => {
+  const store = new PhoneLinePassphraseStore(":memory:");
+  const reading = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<boolean>();
+  store.hasPassphrase = () => {
+    reading.resolve();
+    return resume.promise;
+  };
+  const { ledger, enroll, settings, send } = fixture(undefined, store);
+  await enroll("First", { canCall: true });
+  const second = await enroll("Second", { canCall: true });
+  const { revision, ...record } = ledger.phoneLineSettings();
+  const saving = send(
+    "admin",
+    { ...record, expectedRevision: revision, outboundCompanionDeviceId: second.deviceId },
+    "PUT",
+  );
+  await reading.promise;
+  const third = await enroll("Third", { canCall: true });
+  resume.resolve(false);
+  expect((await saving).status).toBe(200);
+  expect((await settings(third.credential)).routing?.pendingDeviceId).toBe(third.deviceId);
 });

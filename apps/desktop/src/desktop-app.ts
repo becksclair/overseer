@@ -1211,8 +1211,8 @@ const phoneLineSettings = phoneLineSettingsForm({
     );
     renderPhoneChoice(element("#phone-choice"), setting, async (choice) => {
       const result = await window.overseer.settings.chooseMainPhone(choice);
-      await refreshPhoneLineSettings();
       if (!result.available) throw new Error(result.reason);
+      await refreshPhoneLineSettings();
     });
     phoneDefaultOutboundRoleSelect.value = setting.defaultOutboundDeviceRole;
     refreshEnhancedSelect(phoneDefaultOutboundRoleSelect);

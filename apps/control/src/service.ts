@@ -289,6 +289,7 @@ import { dirname, join } from "node:path";
 import { rm } from "node:fs/promises";
 import {
   androidEnrollmentExchangeSchema,
+  phoneCapabilitiesSchema,
   androidEnrollmentQrResponseSchema,
   androidEnrollmentTicketRequestSchema,
   androidDeviceListResponseSchema,
@@ -449,7 +450,12 @@ import { type SavedReminder, saveReminder, saveReminderTool } from "./voice-remi
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
 import type { PersonalLookupSubagentBinding } from "./personal-lookup-subagent.ts";
-import { chooseMainPhone, clearPhoneChoice, pairingRouting } from "./phone-pairing.ts";
+import {
+  chooseMainPhone,
+  clearPhoneChoice,
+  pairingRouting,
+  reportPhoneCapabilities,
+} from "./phone-pairing.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
   bindOwnerEscalationTool,
@@ -978,7 +984,10 @@ export type ControlServiceOptions = {
   /** A card appeared, was answered or is gone. */
   onCardsChanged?: () => void;
   onSettingsChanged?: (affectedSessionIds?: readonly string[]) => void | Promise<void>;
-  onAndroidDeviceRevoked?: (deviceId: string) => void | Promise<void>;
+  onAndroidDeviceRevoked?: (
+    deviceId: string,
+    movedSessions?: readonly string[],
+  ) => void | Promise<void>;
   onDeletionPreviewCreated?: (
     scope: { kind: "session"; sessionId: string } | { kind: "all" },
   ) => void | Promise<void>;
@@ -2095,7 +2104,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return {
       sessionId,
       connectionEpoch: target.session.epoch,
-      ownerId: target.socket.data.clientId,
+      ownerId: target.session.workOwnerId
+        ? `android:${target.session.workOwnerId}`
+        : target.socket.data.clientId,
       ...desktopHolder(target.session),
     };
   }
@@ -2176,7 +2187,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       sessionId,
       connectionEpoch: session.epoch,
       ownerId: session.deviceId
-        ? `android:${session.deviceId}`
+        ? `android:${session.workOwnerId ?? session.deviceId}`
         : (holders.get(sessionId) ?? "desktop"),
       ...desktopHolder(session),
       threadGeneration: generation.threadGeneration,
@@ -3117,7 +3128,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     notifySettingsChanged();
   };
 
-  const disconnectAndroidDevice = async (deviceId: string) => {
+  const disconnectAndroidDevice = async (deviceId: string, movedSessions?: readonly string[]) => {
     deviceHttp.delete(deviceId);
     phoneLineControl.disconnectDevice(deviceId);
     for (const [socket, data] of clients)
@@ -3128,7 +3139,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           /* closed concurrently */
         }
     try {
-      await options.onAndroidDeviceRevoked?.(deviceId);
+      await options.onAndroidDeviceRevoked?.(deviceId, movedSessions);
     } catch (error) {
       options.onError?.(error);
     }
@@ -3175,13 +3186,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (!exchange.canCall)
             return json(options.exchangeAndroidEnrollment(exchange, environmentId), 201);
           const previous = ledger.phoneLineSettings();
-          const { replacedDeviceId, ...device } = options.exchangeAndroidEnrollment(
+          const { replaced, ...device } = options.exchangeAndroidEnrollment(
             exchange,
             environmentId,
           );
           const saved = ledger.phoneLineSettings();
           if (previous.revision !== saved.revision) publishPhoneSettings(previous, saved);
-          if (replacedDeviceId) await disconnectAndroidDevice(replacedDeviceId);
+          if (replaced) await disconnectAndroidDevice(replaced.deviceId, replaced.sessionIds);
           return json(device, 201);
         } catch (error) {
           return requestFailure(error, "invalid_enrollment", 400);
@@ -4703,6 +4714,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         return errorResponse("method_not_allowed", "Unsupported notification request", 405);
       }
+      if (url.pathname === "/v1/android/devices/self" && request.method === "PUT") {
+        if (authenticated.kind !== "device")
+          return errorResponse("forbidden", "Device authorization required", 403);
+        try {
+          const capabilities = phoneCapabilitiesSchema.parse(
+            JSON.parse(await readBoundedRequestBody(request, 1024)),
+          );
+          if (!reportPhoneCapabilities(ledger, authenticated.deviceId, capabilities))
+            return errorResponse("conflict", "Device identity unavailable", 409);
+          return json({ ok: true });
+        } catch (error) {
+          return requestFailure(error, "invalid_request", 400);
+        }
+      }
       if (url.pathname === "/v1/android/devices/self" && request.method === "GET") {
         if (authenticated.kind !== "device")
           return errorResponse("forbidden", "Android device authorization required", 403);
@@ -5155,12 +5180,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (url.pathname === "/v1/settings/phone-line") {
         const caller = authenticated.kind === "device" ? authenticated.deviceId : undefined;
         const environmentId = phoneLineControl.environmentFullLineDeviceId?.() ?? null;
-        const snapshot = async (record = ledger.phoneLineSettings()): Promise<PhoneLineSettings> =>
+        const snapshot = async (
+          record = ledger.phoneLineSettings(),
+          resolved = false,
+        ): Promise<PhoneLineSettings> =>
           phoneLineSettingsSchema.parse({
             ...record,
             routing:
               url.searchParams.has("pairing") || request.method === "POST"
-                ? pairingRouting(ledger, record, environmentId, caller)
+                ? pairingRouting(ledger, record, environmentId, caller, resolved)
                 : undefined,
             hasOwnerPassphrase: await phoneLinePassphrase.hasPassphrase(),
           });
@@ -5176,8 +5204,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 "That phone choice is no longer available.",
                 403,
               );
-            const { previous, saved } = change;
+            const { previous, saved, replaced } = change;
             publishPhoneSettings(previous, saved);
+            if (replaced) await disconnectAndroidDevice(replaced.deviceId, replaced.sessionIds);
             return json(await snapshot(saved));
           } catch (error) {
             if (errorCode(error) === "revision_conflict")
@@ -5263,20 +5292,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return settingsErrorResponse("invalid_request", safeMessage(error), 400);
           }
           try {
+            const resolved =
+              authenticated.kind === "admin" &&
+              (previous.fullLineDeviceId !== saved.fullLineDeviceId ||
+                previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId ||
+                previous.defaultOutboundDeviceRole !== saved.defaultOutboundDeviceRole);
+            // A new pairing can arrive while the passphrase store is busy.
+            const pending = resolved
+              ? pairingRouting(ledger, saved, environmentId)?.pendingDeviceId
+              : undefined;
             if (ownerPassphrase === null) {
               await phoneLinePassphrase.clearPassphrase();
             } else if (typeof ownerPassphrase === "string") {
               await phoneLinePassphrase.setPassphrase(ownerPassphrase);
             }
-            if (
-              authenticated.kind === "admin" &&
-              (previous.fullLineDeviceId !== saved.fullLineDeviceId ||
-                previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId ||
-                previous.defaultOutboundDeviceRole !== saved.defaultOutboundDeviceRole)
-            )
-              clearPhoneChoice(ledger);
+            const response = json(await snapshot(saved, resolved));
             publishPhoneSettings(previous, saved);
-            return json(await snapshot(saved));
+            if (pending) clearPhoneChoice(ledger, pending);
+            return response;
           } catch (error) {
             try {
               ledger.restorePhoneLineSettings(saved.revision, previous);

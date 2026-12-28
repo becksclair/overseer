@@ -1861,6 +1861,10 @@ export class Ledger {
             can_call INTEGER NOT NULL,
             pending INTEGER NOT NULL DEFAULT 0
           ) STRICT;
+          CREATE TABLE IF NOT EXISTS phone_work_owners (
+            session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+            work_owner_id TEXT NOT NULL
+          ) STRICT;
           PRAGMA user_version = 94;
         `);
       });
@@ -2995,13 +2999,13 @@ export class Ledger {
     request: AndroidEnrollmentExchange,
     now = Date.now(),
     environmentId: string | null = null,
-  ): EnrolledAndroidDevice & { replacedDeviceId?: string } {
+  ): EnrolledAndroidDevice & { replaced?: { deviceId: string; sessionIds: string[] } } {
     if (request.canCall === undefined)
       return this.#androidEnrollment.enrollAndroidDevice(request, now);
     return this.transaction(() => {
       const device = this.#androidEnrollment.enrollAndroidDevice(request, now);
-      const replacedDeviceId = pairPhone(this, request, environmentId, now);
-      return replacedDeviceId ? { ...device, replacedDeviceId } : device;
+      const replaced = pairPhone(this, request, environmentId, now);
+      return replaced ? { ...device, replaced } : device;
     });
   }
 
@@ -3751,13 +3755,15 @@ export class Ledger {
           provider: VoiceProvider;
           epoch: number;
           deviceId: string | null;
+          workOwnerId: string | null;
         },
         [string]
       >(`
         SELECT s.session_id AS sessionId, s.owner, s.provider, s.connection_epoch AS epoch,
-               s.android_device_id AS deviceId
+               s.android_device_id AS deviceId, p.work_owner_id AS workOwnerId
         FROM sessions s
         LEFT JOIN android_devices d ON d.device_id = s.android_device_id
+        LEFT JOIN phone_work_owners p ON p.session_id = s.session_id
         WHERE s.session_id = ? AND s.status = 'active'
           AND ((s.owner = 'android' AND d.status = 'active') OR
                (s.owner = 'desktop' AND s.android_device_id IS NULL))

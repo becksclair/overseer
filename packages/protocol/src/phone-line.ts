@@ -179,6 +179,8 @@ export const phoneLineSettingsSchema = z
       .strictObject({
         environmentFullLineDeviceId: phoneLineDeviceIdSchema.nullable(),
         unavailable: z.array(phoneLineDeviceIdSchema),
+        pendingDeviceId: z.uuid().optional(),
+        replaceableDeviceId: z.uuid().optional(),
         choices: z.array(
           z.strictObject({
             deviceId: z.uuid(),
@@ -192,6 +194,7 @@ export const phoneLineSettingsSchema = z
   .strict();
 
 export const phoneLineChoiceSchema = z.strictObject({
+  replaceDeviceId: z.uuid().optional(),
   expectedRevision: z.number().int().positive(),
   deviceId: z.uuid(),
 });
