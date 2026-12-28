@@ -78,7 +78,7 @@ public final class HandoffWorker extends Worker {
         enqueue(context, INBOX, urgent);
     }
 
-    private static void enqueue(Context context, String operation, boolean urgent) {
+    static void enqueue(Context context, String operation, boolean urgent) {
         enqueue(context, operation, urgent, SecureCredentialPlugin.pairing(context));
     }
 
@@ -112,6 +112,13 @@ public final class HandoffWorker extends Worker {
     private Result run(Context context, String operation, String pairing) {
         try {
             SecureCredentialPlugin.DeviceConfig device = SecureCredentialPlugin.config(context, pairing);
+            if (PhoneReading.CALENDAR.equals(operation) || PhoneReading.LOCATION.equals(operation)
+                    || PhoneReading.LAST.equals(operation)) {
+                JSONObject update = PhoneReading.read(context, pairing, operation, getRunAttemptCount() == 0);
+                if (!isStopped() && pairing.equals(SecureCredentialPlugin.pairing(context)))
+                    share(Network.HTTP, device, update);
+                return Result.success();
+            }
             if (INBOX.equals(operation)) {
                 boolean delivered = deliverInbox(Network.HTTP, device, PhoneInboxNotifications::beginRead,
                     (pending, read) -> pairing.equals(SecureCredentialPlugin.pairing(context))
@@ -169,6 +176,11 @@ public final class HandoffWorker extends Worker {
             .put("walkingDirections", token != null && walkingDirections));
     }
 
+    static void share(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, JSONObject reading)
+            throws Exception {
+        request(client, device, DEVICE + "/reading", "PUT", reading);
+    }
+
     static void deliver(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, String id,
             Predicate<WalkingHandoff> post) throws Exception {
         if (!PhoneAction.validId(id)) throw new IllegalArgumentException("Invalid handoff ID");
@@ -219,6 +231,8 @@ public final class HandoffWorker extends Worker {
 
     static void forgetPairing(Context context) {
         Network.HTTP.dispatcher().cancelAll();
+        CalendarChanges.sync(context);
+        PhoneReading.forget();
         clearDirections(context);
     }
 

@@ -51,11 +51,27 @@ public class MainActivity extends BridgeActivity {
     final PhoneActions phoneActions = new PhoneActions(this);
     private final ActivityResultLauncher<String[]> locationGrant = registerForActivityResult(
         new ActivityResultContracts.RequestMultiplePermissions(), result -> phoneActions.permissionResult());
+    private final ActivityResultLauncher<Intent> locationSettings = registerForActivityResult(
+        new ActivityResultContracts.StartActivityForResult(), result -> phoneActions.permissionResult());
     private final ActivityResultLauncher<String> activityRecognitionGrant = registerForActivityResult(
         new ActivityResultContracts.RequestPermission(), result -> phoneActions.motionPermissionResult());
 
     void requestPhoneLocation() {
         locationGrant.launch(new String[] {Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION});
+    }
+
+    void offerBackgroundLocation() {
+        CharSequence option = getPackageManager().getBackgroundPermissionOptionLabel();
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("Location when Overseer is closed")
+            .setMessage("To let your assistant check your location when you ask or a task needs it, choose Permissions → Location → "
+                + option + ". Otherwise it can use the last location your phone shared.")
+            .setPositiveButton("Open settings", (dialog, which) -> locationSettings.launch(
+                new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.fromParts("package", getPackageName(), null))))
+            .setNegativeButton("No thanks", (dialog, which) -> phoneActions.permissionResult())
+            .setOnCancelListener(dialog -> phoneActions.permissionResult())
+            .show();
     }
 
     void requestActivityRecognition() {
@@ -321,7 +337,11 @@ public class MainActivity extends BridgeActivity {
         deferredBackground = false;
         AssistantLaunchState.Outcome outcome = assistantLaunch.validateForResume(
             () -> assistantPreconditions(false), SystemClock.elapsedRealtime());
-        if (SecureCredentialPlugin.hasStoredEnrollment(this)) HandoffWorker.sync(this);
+        if (SecureCredentialPlugin.hasStoredEnrollment(this)) {
+            HandoffWorker.sync(this);
+            CalendarChanges.sync(this);
+            PhoneReading.syncLocation(this);
+        }
         SecureCredentialPlugin.foregroundChanged(true, outcome.autoStart(), outcome.autoStart() ? outcome.id() : 0L);
         phoneActions.resumeLocationIfReady();
         phoneActions.resumeMotionIfReady();

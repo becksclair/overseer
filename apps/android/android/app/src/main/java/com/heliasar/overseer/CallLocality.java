@@ -90,6 +90,7 @@ final class CallLocality {
     }
 
     private final class Lookup {
+        private final String pairing = SecureCredentialPlugin.pairing(context);
         private final PhoneLocationFix fix = new PhoneLocationFix(main, this::received);
         private JSObject weatherCenter;
         private final Runnable timeout = () -> finish(PhoneActions.unavailable("Timed out resolving the phone's locality."));
@@ -108,6 +109,7 @@ final class CallLocality {
                 finish(PhoneActions.unavailable(error));
                 return;
             }
+            PhoneReading.observed(context, pairing, value);
             Geocoder geocoder = new Geocoder(context, Locale.getDefault());
             double latitude = value.getLatitude(), longitude = value.getLongitude();
             weatherCenter = weatherCenter(latitude, longitude);

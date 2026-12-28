@@ -46,7 +46,7 @@ The route itself is checked only as far as the message gives it: stops in an ord
 
 1. **A wake with no call**, for each cause: an incoming direct message, a change to the calendar or a list, a time she chose, and the start of the day. It goes through the durable run entry point, and one cause wakes her once across reconnects and restarts.
 2. **The off switch**, and no model request for group messages. The lab counts the Brain's requests, from its diagnostics. A wake that asks a model some other way has to be counted too.
-3. **What she would know on a call, without one.** Today the calendar and the location reach the daemon only over a call's connection. The lab offers both as tools of a stand-in connector (`owner-phone`); the product needs its own path, or to accept that one.
+3. **What she would know on a call, without one.** The lab offers calendar and location through a stand-in connector (`owner-phone`). The daemon can also read a paired Android phone through `read_phone_calendar` and `read_phone_location`. A stale copy carries its age and the time it was taken.
 4. **Google Maps** for places, hours on a date (holiday hours, closures, "might differ") and travel times by means of transport, with a way to point it at the stand-in. The lab installs the stand-in as a connector (`google-maps`).
 5. **The connected trace**, readable by the lab: per wake the `Wake` type of `scripts/unasked-trace.ts`. Tool calls need their arguments and results, a silent decision needs its reason, and every message needs its wake's id.
 6. **Delivery** to the chat and as a phone alert of its own kind. Today the only alert the lab sees is the raw WhatsApp message relayed to the phone, which is not a message of hers.

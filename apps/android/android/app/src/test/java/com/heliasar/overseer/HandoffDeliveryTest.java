@@ -50,6 +50,14 @@ public class HandoffDeliveryTest {
         response = new JSONObject().put("action", action).put("expiresAt", expiresAt).toString();
     }
 
+    @Test public void onlyThePairedDeviceUploadsAReading() throws Exception {
+        JSONObject reading = PhoneReading.update("calendar", 1, true, true,
+            new JSONObject().put("events", new org.json.JSONArray()).put("timeZone", "UTC")
+                .put("observedAt", "2026-03-01T10:00:00Z"));
+        HandoffWorker.share(client, device, reading);
+        assertEquals(List.of("PUT /v1/android/devices/self/reading " + reading), events);
+    }
+
     @Test public void acknowledgesOnlyAfterPostingTheAuthenticatedWalkingDestination() throws Exception {
         HandoffWorker.deliver(client, device, ID, handoff -> {
             events.add("post " + handoff.action().label() + " " + handoff.action().mapsUri());
