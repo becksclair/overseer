@@ -92,7 +92,7 @@ const describeTools = (owner: ActionOwner) => [
   {
     name: "open_link",
     description:
-      "Open an HTTPS link on the device running this conversation. Take it from a search, an opened page, what you read or the user's own words, exactly as it stands there. Once this request has read something private of theirs, such as mail, messages, notes, the calendar, files or memories, a link that you put together or add to is not opened. After only their calendar, notes, reminders or memories you may add to the end of a page that a search led to or that they named, such as the date and time on a booking page. For directions or a place on the map use open_map instead of writing a map link. On Android, awaiting_tap means the user must tap a notification.",
+      "Open an HTTPS link on the device running this conversation. Take it from a search, an opened page, what you read or the user's own words, exactly as it stands there. Once this request has read something private of theirs, such as mail, messages, notes, the calendar, files or memories, a link that you put together or add to is not opened. After only their calendar, notes, reminders or memories you may add to the end of a page that a search led to or that they named, such as the date and time on a booking page. To open directions or show a place on the map, use open_map. On Android, awaiting_tap means the user must tap a notification.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({ url: z.string().max(4096) }),
   },
@@ -124,7 +124,7 @@ const describeTools = (owner: ActionOwner) => [
   {
     name: "open_map",
     description:
-      "Open Google Maps on the device running this conversation, with directions to a place or the place itself. Use it instead of writing a map link. Give the placeId of a place found in this session, or the destination in words, such as a name with its town, an address or coordinates. travelMode opens directions from where they are. Without it the map only shows the place. On Android, awaiting_tap means the user must tap a notification.",
+      "Open Google Maps on the device running this conversation, with directions to a place or the place itself. If asked for a link to keep or share, give the link in chat instead. Give the placeId of a place found in this session, or the destination in words, such as a name with its town, an address or coordinates. travelMode opens directions from where they are. Without it the map only shows the place. On Android, awaiting_tap means the user must tap a notification.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({
       placeId: z.string().optional(),

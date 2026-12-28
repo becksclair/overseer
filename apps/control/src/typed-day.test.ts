@@ -26,6 +26,7 @@ import {
   obsidianReadNoteToolName,
 } from "./obsidian-read.ts";
 import { FakePhoneRealtime, openCall, RecordingOperator } from "./phone-runtime-fixture.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { recordedSources } from "./source-labels.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, type Card, CARDS, send, startTypedWork } from "./typed-work-fixture.ts";
@@ -198,6 +199,17 @@ async function day(
 }
 
 const dayTools = (tools: readonly string[]) => tools.filter((name) => DAY_TOOLS.includes(name));
+
+test("typed visit advice names the Maps lookup only when the device offers it", async () => {
+  const { chat, owner } = await day("phone", { chatLane: true, persona: "marta" });
+  const [phone] = await chat.say("phone", "A walk this afternoon?", [], []);
+  expect(phone!.text).toContain(controlPrompts("es-ES").visitHours(true));
+
+  const computer = await owner("computer");
+  const [desktop] = await computer.say("computer", "Where next?", [], []);
+  expect(desktop!.text).toContain(controlPrompts("en").visitHours(false));
+  expect(desktop!.text).not.toContain("find_nearby_place");
+});
 
 describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
   test("a question about the day is answered from the calendar and the notes", async () => {
