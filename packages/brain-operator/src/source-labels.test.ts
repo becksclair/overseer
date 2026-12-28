@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { sourcesBeforeLabels } from "./index.ts";
-import { EXCLUDE_CAPTURE, resultDetails, resultSources } from "./source-labels.ts";
+import { EXCLUDE_CAPTURE, resultDetails, resultSources, SHOWN_RECEIPT } from "./source-labels.ts";
 
 /** What a tool result comes from once it has been stored. */
 const stored = (source: string, result: object = {}) =>
@@ -15,7 +15,10 @@ test("a tool's own label is more exact than the name in its fence", () => {
   expect(stored("a-new-plugin")).toEqual([{ kind: "connector", ref: "a-new-plugin" }]);
 });
 
-test("a screen, a password, arbitrary code and someone else's call are kept out whatever they say", () => {
+test("only new observation receipts identify a look, and excluded tools cannot claim it", () => {
+  expect(resultSources("sky-cua", SHOWN_RECEIPT)).toEqual([{ kind: "shown" }]);
+  expect(resultSources("sky-cua", EXCLUDE_CAPTURE)).toBe("kept-out");
+  expect(resultSources("node-repl", SHOWN_RECEIPT)).toBe("kept-out");
   for (const source of ["sky-cua", "onepassword", "node-repl", "phone_caller", "unknown"]) {
     expect(stored(source)).toBe("kept-out");
     expect(stored(source, { sourceLabels: [] })).toBe("kept-out");

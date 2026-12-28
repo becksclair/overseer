@@ -48,8 +48,8 @@ export function memorable(turns: readonly LiveTurn[]): number[] {
   const latest = new Map(turns.map((turn) => [`${turn.role} ${turn.startMs}`, turn]));
   return [...latest.values()]
     .filter(
-      ({ role, visual, analysis, sources }) =>
-        !visual && !analysis && (role === "user" || areNamed(sources)),
+      ({ role, visual, shown, analysis, sources }) =>
+        (!visual || shown) && !analysis && (role === "user" || areNamed(sources)),
     )
     .map(({ startMs }) => startMs);
 }

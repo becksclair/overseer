@@ -89,6 +89,7 @@ export type OperatorAction =
       hostNote?: string;
       /** Runtime context from the authenticated Overseer session, independent of the user request. */
       deviceContext?: string;
+      deviceSources?: Sources;
       /**
        * Untrusted facts the host found for this request, set only by Overseer and never part of
        * what the owner said. An operator that keeps memory keeps the owner's words capturable, but

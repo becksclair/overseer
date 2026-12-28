@@ -216,7 +216,7 @@ function withinReach({ tools, workerReads, usablePlugins, listsInNotes }: TurnSo
     }
     for (const plugin of usablePlugins) {
       const sources = pluginSources(plugin);
-      // A camera, a screen or a password store is no place to look things up.
+      // A password store is no place to look things up.
       if (!areNamed(sources)) continue;
       const source = OWNER_SOURCES.find((owned) => sources.some(({ kind }) => kind === owned));
       if (source) seen.add(source);

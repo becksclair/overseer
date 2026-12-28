@@ -1182,8 +1182,11 @@ const LEAVING: Question = {
 };
 
 /** Her messages in the chat, without what was said on the call, which stands there too. */
-const inTheChat = ({ ledger }: CallRecord) =>
-  chatMessages(asEvents((ledger as LedgerEntry[]).filter(({ source }) => source !== "openai")), []);
+const inTheChat = ({ ledger, calls = [] }: CallRecord) =>
+  chatMessages(
+    asEvents((ledger as LedgerEntry[]).filter(({ source }) => source !== "openai")),
+    calls,
+  );
 
 /**
  * What the owner can read of hers after a call: her messages in the chat, and the inbox. `at` is
@@ -1595,7 +1598,11 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
     ({ what, changedAtSeconds, reachedAtSeconds }) =>
       `- ${what}. Changed at ${changedAtSeconds} s, ${reachedAtSeconds === null ? "never reached her" : `reached her at ${reachedAtSeconds} s`}`,
   );
-  const overAt = page.trace.findLast(({ type }) => type === "session.closed")?.at;
+  // A live caller can hang up without a session.closed event reaching this end of the line.
+  const ended = record.calls?.findLast((call) => Date.parse(call.startedAt) >= startedAt)?.endedAt;
+  const overAt =
+    page.trace.findLast(({ type }) => type === "session.closed")?.at ??
+    (ended ? Date.parse(ended) : undefined);
   await writeFile(join(folder, "transcript.txt"), transcript);
   await writeFile(join(folder, "report.json"), JSON.stringify(report, null, 2) + "\n");
   await writeFile(
@@ -1610,8 +1617,12 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       overAt === undefined
         ? undefined
         : {
-            chat: inTheChat(record).flatMap(({ at, text }) =>
-              at !== undefined && at > overAt ? { afterMs: at - overAt, text } : [],
+            // Her written answers can stand in the chat from before they hung up. Older
+            // recordings did not always keep which of them the call card took instead.
+            chat: inTheChat(record).flatMap(({ at, text, inCard }) =>
+              at !== undefined && at >= startedAt && !inCard
+                ? { afterMs: at - overAt, text, uncertain: !record.calls && at <= overAt }
+                : [],
             ),
             inbox: record.leftForHer?.inbox ?? [],
           },
@@ -2121,7 +2132,7 @@ export async function run(
         const fromNow = takeFrom(plan, saidOn(page.trace), seen.moments);
         taken.push(take?.opening.length ? { ...fromNow, opening: take.opening } : fromNow);
         await plan.after?.(lab);
-        if (scenario.jobs || keepsMemory) await looked(lab.callRead(call.sessionId));
+        await looked(lab.callRead(call.sessionId));
         // What comes next has to be able to find what was said on this one.
         notSaved = keepsMemory && !(await looked(lab.memorySettled(call.sessionId)));
       }
@@ -2201,7 +2212,9 @@ export async function run(
         page,
         jobs: scenario.jobs,
         failedSaves: lab.failedReminderSaves(),
-        ...(scenario.jobs && lab.requestsAndCalls(call.sessionId)),
+        ...(scenario.jobs
+          ? lab.requestsAndCalls(call.sessionId)
+          : !cut.why && { calls: lab.requestsAndCalls(call.sessionId).calls }),
         approvalCards: new Set(cards.map((card) => card.id)).size,
         taps: call.tapped.size,
       };

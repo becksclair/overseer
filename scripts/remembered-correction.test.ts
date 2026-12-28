@@ -195,6 +195,7 @@ async function played(how: Played) {
     failedReminderSaves: () => 0,
     screenUse: () => ({ shared: 0, read: 0 }),
     callRead: async () => {},
+    requestsAndCalls: () => ({ calls: [] }),
     memorySettled: async (session: string) => {
       order.push(`${session} saved`);
       return session !== unsaved;

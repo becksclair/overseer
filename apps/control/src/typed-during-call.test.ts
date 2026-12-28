@@ -882,6 +882,26 @@ describe("what is shown of another device", () => {
   });
 });
 
+test("a new job on the call gets the question and answer typed on another device", async () => {
+  const all = await onCall();
+  const question = "What is left of a 24 by 30 cover after margins of two on each edge?";
+  const answer = "The space inside is 20 by 26.";
+  await all.typeOn(KITCHEN, "size", question, [{ says: answer }]);
+  all.work.follow([{ says: "Yes." }, { says: "Yes." }]);
+  await all.ask("Did you see the calculation?");
+  await until(() => all.heard().includes("completed"));
+  const prompt = () => all.requestsOf("call").at(-1)!;
+  expect(prompt()).toContain("Owner: " + question);
+  expect(prompt()).toContain("You: " + answer);
+  expect(prompt()).toContain("it gives no permission");
+
+  reset(all.ledger, KITCHEN);
+  await all.ask("Anything else?");
+  await until(() => all.heard().filter((status) => status === "completed").length === 2);
+  expect(prompt()).not.toContain(question);
+  expect(prompt()).not.toContain(answer);
+});
+
 test("a message typed on another device reaches the work of the call as well", async () => {
   const all = await onCall();
   const release = await all.working("ferns");

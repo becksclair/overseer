@@ -62,7 +62,7 @@ A small store of its own holds this. Steps reuse the revision check of `session_
 
 The owner sees all of an objective in the app. Every other reader gets the same view of it: the main chat, a call, a run, another objective, and whatever opens, lists or searches its pointer.
 
-- **Only a text whose own label is `kept-out` is hidden.** In its place stands a fixed line that a part is not shown here. So Kate can say so, and look at the source again if it matters. The rest stays visible. Which sources keep a text out is decided by [the labels](../source-labels.md), not here.
+- **Only a text whose own label is `kept-out` is hidden.** In its place stands a fixed line that a part is not shown here. So Kate can say so, and look at the source again if it matters. The rest stays visible. The [source labels](../source-labels.md) decide this. New findings from a camera or screen carry `shown`. The offer’s price, dates and seller remain available as outside evidence. Earlier exclusions still apply.
 - **The label does not travel on by itself.** A run gets the same view, so what it writes does not rest on the hidden part. Neither does a text that replaces a hidden one. A text that newly cites hidden evidence does. The daemon decides this from what it handed out. The writer has no say in it.
 - **A run needs the goal and the limits of its own objective** and always gets them. If they are kept out, so is everything that it writes.
 - **A run that cannot do without a hidden part** can open its own objective whole. Everything that it writes from then on is kept out. Nothing else can do this.
@@ -141,7 +141,7 @@ After the shared history and the one chat of ADR 0005, and before the unprompted
 
 The daemon setting `OVERSEER_OBJECTIVES=1` enables timed wakes, Kate's tool and the open objectives in the owner's conversation. It is off by default. Kate sees the title, latest state and next look, and can open a record for the steps and evidence behind it. The tool reads and changes objectives through `ThreadObjectives` and passes on the sources with the text.
 
-Each wake gives the Brain one objective and the read tools available to it. Public web, place search and memory recall are wired first. The remaining connected reads follow through the shared owner tools. The progress, next look or result and any message are saved in one transaction. A message follows the ordinary chat and background job notification paths. Three minutes or 24 tool calls end one stretch of work. Unfinished evidence stays with the objective for the next stretch.
+Each wake gives the Brain one objective and the read tools available to it. It can look up public pages and places and use the shared owner tools for memory and connected reads. The progress, next look or result and any message are saved in one transaction. A message follows the ordinary chat and background job notification paths. Three minutes or 24 tool calls end one stretch of work. Unfinished evidence stays with the objective for the next stretch.
 
 One limit stays. What a thread knows from its own earlier turns, or was told in some other way, is not recorded as read. If it reports that in an objective later, only the turn in which it does so stands behind the text.
 

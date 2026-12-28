@@ -12,6 +12,8 @@ import type { FastmailReadBinding } from "./fastmail-read.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
 import { installMessenger } from "./messenger-plugin-fixture.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
+import { objectiveLookups } from "./objective-lookups.ts";
+import { chooseObjectiveTools } from "./objective-authority.ts";
 import { ownerFiles, ownerReads } from "./owner-reads.ts";
 import type { ControlServiceOptions } from "./service.ts";
 
@@ -23,7 +25,7 @@ const app = {
 };
 const call = { toolCallId: "lookup" };
 
-test.each(["typed", "call", "independent"])(
+test.each(["typed", "call", "independent", "objective"])(
   "the owner's sources with only the dashboard vault and no discovery settings (%s)",
   async (where) => {
     const dir = mkdtempSync(join(tmpdir(), "owner-reads-"));
@@ -97,29 +99,35 @@ test.each(["typed", "call", "independent"])(
       now,
     );
     const stop = new AbortController();
-    if (where !== "independent") await control.connect("private", "android");
+    const independent = where === "independent" || where === "objective";
+    if (!independent) await control.connect("private", "android");
+    const reads = (sessionId: string, signal: AbortSignal) =>
+      ownerReads(
+        { ...options, ownerConnections: connections, portableRead: collision.portableRead },
+        ledger,
+        { sessionId, signal },
+      );
+    const offers = objectiveLookups({
+      web: () => ({ tools: [], invoke: async () => ({ kind: "denied" }) }),
+      reads,
+    });
     const binding =
-      where === "independent"
-        ? ownerReads(
-            { ...options, ownerConnections: connections, portableRead: collision.portableRead },
-            ledger,
-            {
-              sessionId: "run",
-              signal: stop.signal,
-            },
-          )
-        : where === "typed"
-          ? control.offered("private")
-          : control.service.bindOperatorTools(
-              control.scope("private"),
-              "read-only",
-              Promise.resolve(true),
-              () => true,
-              undefined,
-              undefined,
-              false,
-              true,
-            )!;
+      where === "objective"
+        ? chooseObjectiveTools(offers({ id: "run" }, stop.signal))
+        : where === "independent"
+          ? reads("run", stop.signal)
+          : where === "typed"
+            ? control.offered("private")
+            : control.service.bindOperatorTools(
+                control.scope("private"),
+                "read-only",
+                Promise.resolve(true),
+                () => true,
+                undefined,
+                undefined,
+                false,
+                true,
+              )!;
     const read = (name: string, args = {}) => binding.invoke(name, args, call);
     expect(await read("read_errand_lists")).toMatchObject({
       kind: "untrusted",
@@ -201,7 +209,7 @@ test.each(["typed", "call", "independent"])(
       kind: "unavailable",
     });
     expect(installed.calls).toEqual(["look lunch"]);
-    if (where === "independent") {
+    if (independent) {
       expect(binding.tools.map((t) => t.name)).not.toContain("save_reminder");
       expect(await read("delete_standing_instruction")).toMatchObject({ kind: "denied" });
       expect(collision.invocations()).toBe(0);

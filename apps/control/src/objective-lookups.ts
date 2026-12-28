@@ -1,9 +1,7 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
-import type { HindsightIntegration } from "./hindsight-capture.ts";
-import { recalledSources } from "./hindsight-recall.ts";
+import type { Objective } from "@overseer/protocol";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
-import type { ObjectiveRunner } from "./objective-wakes.ts";
 import type { PlaceSearch } from "./phone-places.ts";
 import { PUBLIC_WEB_TOOL_NAMES, WebAddresses } from "./public-web-verify.ts";
 
@@ -25,7 +23,7 @@ function places(search: PlaceSearch): OperatorToolBinding {
       {
         name: "find_nearby_place",
         description:
-          "Find a business or category near verified coordinates. No device location is available. Request includeHours only when hours matter. Check the exact branch and date. Missing hours prove nothing.",
+          "Find a business or category near verified coordinates. Request includeHours only when hours matter. Check the exact branch and date. Missing hours prove nothing.",
         inputSchema: place,
         validateRawArguments: true,
       },
@@ -42,39 +40,22 @@ function places(search: PlaceSearch): OperatorToolBinding {
   };
 }
 
-function recall(
-  memory: Pick<HindsightIntegration, "bind">,
-  id: string,
-  signal: AbortSignal,
-): OperatorToolBinding {
-  const bound = memory.bind({
-    scope: { sessionId: id, threadGeneration: 1 },
-    trigger: "read-only",
-    isCurrent: () => !signal.aborted,
-    claimRetain: () => false,
-  });
-  return {
-    tools: bound.tools,
-    async invoke(name, args, call) {
-      const result = await bound.invoke(name, args, call.toolCallId, call.signal);
-      if (result.kind !== "recall") return { kind: "unavailable" };
-      return {
-        kind: "untrusted",
-        source: "hindsight",
-        sourceLabels: recalledSources(result.value.results),
-        data: { results: result.value.results, ...result.value.page },
-      };
-    },
-  };
-}
+// A portable reader may share a name with a built-in lookup or one of the run's own tools.
+const reserved = new Set<string>([
+  ...PUBLIC_WEB_TOOL_NAMES,
+  "find_nearby_place",
+  "open_evidence",
+  "open_kept_out",
+  "finish_check",
+]);
 
-/** Only these host bindings have been reviewed for unattended use. No device or plugin dispatch. */
+/** The shared owner binding admits only reads, including at the connected app boundary. */
 export function objectiveLookups(options: {
   web: (addresses: WebAddresses, maxLookups: number) => OperatorToolBinding;
   search?: PlaceSearch;
-  memory?: Pick<HindsightIntegration, "bind">;
-}): ObjectiveRunner["offers"] {
-  return ({ id }, signal) => {
+  reads?: (id: string, signal: AbortSignal) => OperatorToolBinding;
+}) {
+  return ({ id }: Pick<Objective, "id">, signal: AbortSignal) => {
     const addresses = new WebAddresses();
     const web = options.web(addresses, OBJECTIVE_LOOKUPS);
     const offers: ObjectiveToolOffer[] = [
@@ -84,16 +65,18 @@ export function objectiveLookups(options: {
           PUBLIC_WEB_TOOL_NAMES.some((tool) => tool === name) ? "read" : undefined,
       },
     ];
-    if (options.memory)
-      offers.push({
-        binding: recall(options.memory, id, signal),
-        effectOf: (name) => (name === "memory_recall" ? "read" : undefined),
-      });
     if (options.search)
       offers.push({
         binding: places(options.search),
         effectOf: (name) => (name === "find_nearby_place" ? "read" : undefined),
       });
+    if (options.reads) {
+      const binding = options.reads(id, signal);
+      offers.push({
+        binding,
+        effectOf: (name) => (reserved.has(name) ? undefined : "read"),
+      });
+    }
     return offers;
   };
 }

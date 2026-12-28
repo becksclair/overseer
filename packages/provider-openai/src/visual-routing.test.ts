@@ -888,8 +888,9 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(visualQuestions[2]?.trigger).toBe("voice");
     expect(visualQuestions[2]?.delegationId).toBeUndefined();
     expect(functionCalls).toHaveLength(0);
-    // Voice-triggered visual turns start excluded provisionally and stay excluded without ever being emitted eligible.
-    expect(turns.filter((t) => t.visual === true).map((t) => t.startMs)).toEqual([100, 400, 800]);
+    // The final recording keeps the owner’s words while routing stays visual.
+    expect(turns.filter((t) => t.shown).map((t) => t.startMs)).toEqual([100, 400, 800]);
+    expect(turns.filter((t) => !t.shown).map((t) => t.startMs)).toEqual([100, 400, 800]);
     expect(turns.filter((t) => t.visual !== true)).toHaveLength(0);
     gateway.closeAll();
   });
@@ -1221,7 +1222,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     }
   });
 
-  test("unsure classification and mid-turn hangup preserve fail-closed provisional exclusion on screen-capable calls", async () => {
+  test("unsure classification keeps the words and hangup starts no new inspection", async () => {
     const classified: string[] = [];
     const { gateway, socket, visualQuestions, turns } = await setupCall({
       classify: async ({ dialogue }) => {
@@ -1230,7 +1231,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
       },
     });
 
-    // 1) No-delegation turn classified as "unsure" remains excluded (never re-emitted visual:false).
+    // 1) A doubtful turn stays visual for live routing.
     socket.emit({
       type: "session.input_transcript.delta",
       event_id: "unsure1",
@@ -1241,7 +1242,10 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     await Bun.sleep(90);
     expect(classified).toEqual(["Read the text on screen"]);
     const unsureEvents = turns.filter((t) => t.startMs === 100);
-    expect(unsureEvents.map((t) => t.visual)).toEqual([true]);
+    expect(unsureEvents.map((t) => [t.visual, !!t.shown])).toEqual([
+      [true, false],
+      [true, true],
+    ]);
 
     // 2) Open unarmed user turn flushed at hangup keeps visual:true and does not dispatch vision.
     socket.emit({
@@ -1994,7 +1998,7 @@ describe("ordinary speech on a call that can see the screen", () => {
     { first: "the look", hungUp: true },
     { first: "the screen judge", hungUp: true },
   ])(
-    "a request to look, still being judged as the call ends, stays out ($first first, hung up: $hungUp)",
+    "a request to look, still being judged as the call ends, stays visual ($first first, hung up: $hungUp)",
     async ({ first, hungUp }) => {
       const verdict = Promise.withResolvers<"visual">();
       const screen = Promise.withResolvers<"ordinary">();
@@ -2012,7 +2016,10 @@ describe("ordinary speech on a call that can see the screen", () => {
       verdict.resolve("visual");
       screen.resolve("ordinary");
       await settled;
-      expect(turns.map(({ startMs, visual }) => [startMs, !!visual])).toEqual([[100, true]]);
+      expect(turns.map(({ startMs, visual, shown }) => [startMs, !!visual, !!shown])).toEqual([
+        [100, true, false],
+        [100, true, true],
+      ]);
     },
   );
 

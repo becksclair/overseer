@@ -20,6 +20,7 @@ import type { DesktopPreviewWindow } from "./desktop-preview.ts";
 import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts";
 import type { FinderScope } from "./finder-files.ts";
 import { Ledger } from "./ledger.ts";
+import { recordedSources } from "./source-labels.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 import { skyDesktop } from "./sky-desktop.ts";
@@ -462,7 +463,10 @@ test("the action keeps the usual history and telemetry, and neither holds the wo
   // The caller's words stay private to the call, like every other Mac request.
   const task = c.events().filter(({ taskId }) => taskId);
   expect(task.map(({ type }) => type)).toEqual(["TaskAccepted", "TaskCompleted"]);
-  expect(task.at(-1)).toMatchObject({ ingestionPolicy: "exclude" });
+  expect(task.at(-1)).toMatchObject({ ingestionPolicy: "eligible" });
+  expect(recordedSources(c.ledger.database, "voice", task[0]!.taskId!)).toEqual([
+    { kind: "shown" },
+  ]);
   expect(JSON.stringify(task)).not.toContain("private-");
 
   const rows = c.rows();

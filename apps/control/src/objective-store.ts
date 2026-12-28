@@ -198,7 +198,9 @@ export type ObjectiveDecision = {
   progress?: Pick<ObjectiveUpdate, "steps" | "evidence" | "latest" | "next">;
   end?: Omit<ObjectiveEnd, "expectedRevision">;
   message?: string;
-  unfinished?: true;
+  reportsFailure?: boolean;
+  failureSummary?: string;
+  unfinished?: Objective["unfinished"];
 };
 type Changes = Omit<z.output<typeof objectiveUpdateSchema>, "expectedRevision">;
 
@@ -513,7 +515,7 @@ export class ObjectiveStore {
             waitingFor: { ...rest.waitingFor, eventId: check.questionEventId },
           }),
         lastCheck: { ...saw, ...(!text && isRemoved && { isRemoved: true }), runId, outcome },
-        ...(check.unfinished && { unfinished: true }),
+        ...(check.unfinished && { unfinished: check.unfinished }),
         ...(failures && { failedChecks: failures }),
         ...(failures && (check.reported || failureReported) && { failureReported: true }),
         updatedAt: now,
@@ -727,7 +729,7 @@ export type CheckRecord = {
   author: ObjectiveAuthor;
   questionEventId?: string;
   reported?: boolean;
-  unfinished?: true;
+  unfinished?: Objective["unfinished"];
   /** It was cut off rather than tried, so the first time it is made up for at once. */
   isInterrupted?: boolean;
   /** How this run decided that it goes on, each time, as others than the owner read it. */
