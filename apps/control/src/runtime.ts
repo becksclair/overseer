@@ -406,6 +406,7 @@ import { JobAlerts } from "./job-alerts.ts";
 import { ObjectiveTool, objectiveBrief } from "./objective-tool.ts";
 import { ThreadObjectives } from "./objective-access.ts";
 import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts";
+import { ownerReads } from "./owner-reads.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
 import { saveJobItem } from "./job-items.ts";
 import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
@@ -6869,7 +6870,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         offers: objectiveLookups({
           ...options.objectiveBrain,
           purchases,
-          memory: options.hindsight,
+          reads: (sessionId, signal) => ownerReads(options, ledger, { sessionId, signal }),
         }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
         postsInChat: () => ledger.ownWriting().enabled,

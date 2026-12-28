@@ -264,7 +264,7 @@ export class ObjectivePurchases {
     return row.at;
   }
 
-  permission({ id, limits }: Objective) {
+  permission({ id, limits }: Pick<Objective, "id" | "limits">) {
     const current = this.store.readable(id);
     if (!current || isHeld(current) || !isObjectiveOpen(current)) return;
     const limit = current.limits.find((item) => item.purchase);
@@ -287,7 +287,7 @@ export class ObjectivePurchases {
   }
 
   /** Commit uncertainty before handing the one click to the bridge. No await between the two. */
-  claim(objective: Objective, args: unknown, signal: AbortSignal) {
+  claim(objective: Pick<Objective, "id" | "limits">, args: unknown, signal: AbortSignal) {
     const checked = checkPurchase(args, true);
     if ("kind" in checked) return checked;
     const { order } = checked;

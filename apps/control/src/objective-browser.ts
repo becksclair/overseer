@@ -10,6 +10,7 @@ const READ = "browser_page";
 const PREPARE = "prepare_purchase";
 const CHECK = "purchase_outcome";
 const PAY = askToBuyTool.name;
+export const OBJECTIVE_BROWSER_TOOLS = [READ, PREPARE, CHECK, PAY];
 const controlRef = z.string().min(1).describe("Control ref from the current snapshot.");
 const page = z.strictObject({
   tab: z
@@ -80,7 +81,7 @@ const tool = (name: string, inputSchema: z.ZodType, description: string) => ({
 export function objectiveBrowser(
   browse: Browse,
   purchases: ObjectivePurchases,
-  objective: Objective,
+  objective: Pick<Objective, "id" | "limits">,
   validate: typeof validatePublicWebUrl = validatePublicWebUrl,
 ): ObjectiveToolOffer {
   const { id } = objective;

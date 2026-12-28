@@ -13,6 +13,8 @@ import { beginDeletion } from "./main-conversation-fixture.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import type { PurchaseJudge } from "@overseer/provider-openai";
+import type { ControlServiceOptions } from "./service.ts";
+import type { WebAddresses } from "./public-web-verify.ts";
 import type { ObjectiveRunner } from "./objective-wakes.ts";
 
 useBrainDaemon();
@@ -30,12 +32,17 @@ const idle: ObjectiveRunner = {
     throw new Error("Nothing is due");
   },
 };
-async function owner(enabled = true, judgePurchase?: PurchaseJudge) {
+async function owner(
+  enabled = true,
+  ownerWeb?: ControlServiceOptions["ownerWeb"],
+  judgePurchase?: PurchaseJudge,
+) {
   const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
   const ledger = openLedger("brain");
   onCleanup(() => ledger.close());
   const calls = new FakePhoneRealtime();
   const { runtime } = await start(ledger, undefined, true, async () => "complete", undefined, {
+    ownerWeb,
     objectiveRunner: enabled ? idle : undefined,
     judgePurchase,
     openAiRealtime: calls,
@@ -120,6 +127,24 @@ test("the owner sees one continuing errand through chat, a call and a change of 
   beginDeletion(ledger, sessionId, id)();
   expect(outcomes(ledger, sessionId)[0]?.objectives).toBeUndefined();
 });
+test("opening a saved search on a call gives the web reader the earlier links", async () => {
+  let seen: WebAddresses | undefined;
+  const { ask, chat, runtime, sessionId, ledger } = await owner(true, (_sessionId, addresses) => {
+    seen = addresses;
+    return { tools: [], invoke: async () => ({ kind: "denied" }) };
+  });
+  const original = "https://larch.example.org/cars";
+  const page = "https://larch.example.org/quotes";
+  await ask("Keep looking for a rental at " + original, { ...startRequest, goal: "Watch " + page });
+  expect(seen?.isRead(page)).toBe(false);
+  const { id } = ledger.objectives.list()[0]!;
+  await openCall(runtime, sessionId, chat.epoch);
+  await ask("Which cars are available now?", { action: "open", id }, true);
+  expect(seen?.isRead(original)).toBe(true);
+  expect(seen?.isRead(page)).toBe(true);
+  expect(seen?.isRead(page + "?extra=private")).toBe(false);
+});
+
 test("no objectives by default", async () => {
   const { ask, chat, runtime, calls, sessionId } = await owner(false);
   expect((await ask("Any news?"))[0]!.tools).not.toContain("objectives");
@@ -243,10 +268,14 @@ test("public personas have no objective tool or opening brief", async () => {
 
 test("an owner confirms in chat, refuses a change, then changes the ceiling on a call", async () => {
   const turns: string[] = [];
-  const { ledger, ask, sessionId, chat, runtime } = await owner(true, async ({ turn }) => {
-    turns.push(turn);
-    return turns.length !== 2;
-  });
+  const { ledger, ask, sessionId, chat, runtime } = await owner(
+    true,
+    undefined,
+    async ({ turn }) => {
+      turns.push(turn);
+      return turns.length !== 2;
+    },
+  );
   const concert = "Lanterns at Lake Hall";
   await ask("Keep an eye on Lanterns at Lake Hall.", {
     action: "start",
