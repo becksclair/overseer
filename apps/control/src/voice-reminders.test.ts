@@ -51,6 +51,35 @@ test("a bare hour is enough when only one of the two is still ahead", () => {
   expect(save({ ...vet, settledBy: null })).toMatchObject({ saved: true });
 });
 
+test.each([
+  ["midday", "2026-12-28T11:49:00+01:00", "2026-12-28T18:00:00+01:00"],
+  ["just before seven", "2026-12-28T18:50:00+01:00", "2026-12-28T19:00:00+01:00"],
+  ["just after midnight", "2026-12-28T00:05:00+01:00", "2026-12-28T12:00:00+01:00"],
+  ["a skipped morning hour", "2026-03-29T01:45:00+01:00", "2026-03-29T14:30:00+02:00"],
+  ["both morning readings past", "2026-10-25T02:45:00+01:00", "2026-10-25T14:30:00+01:00"],
+])("a single remaining time at %s", (_, now, dueAt) => {
+  const { time, save, clock } = open();
+  time.now = Date.parse(now);
+  expect(save({ ...vet, settledBy: null, dueAt })).toMatchObject({ saved: true });
+  expect(clock.list().reminders).toMatchObject([{ dueAt: new Date(dueAt).toISOString() }]);
+});
+
+test.each([
+  ["2026-12-28T05:30:00+01:00", "2026-12-28T18:00:00+01:00", "06:00 or"],
+  ["2026-12-28T23:55:00+01:00", "2026-12-28T12:00:00+01:00", "already passed"],
+  ["2026-10-25T02:45:00+02:00", "2026-10-25T14:30:00+01:00", "02:30 or"],
+  ["2026-10-25T01:45:00+02:00", "2026-10-25T14:30:00+01:00", "02:30:00+01:00"],
+  ["2026-03-29T00:15:00+01:00", "2026-03-29T12:30:00+02:00", "00:30 or"],
+])("does not guess or roll forward at %s", (now, dueAt, reason) => {
+  const { time, save, clock } = open();
+  time.now = Date.parse(now);
+  expect(save({ ...vet, settledBy: null, dueAt })).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining(reason),
+  });
+  expect(clock.list().reminders).toEqual([]);
+});
+
 test("one with the title of another is saved only if both should ring", () => {
   const { clock, save } = open();
   save(vet);
