@@ -1899,7 +1899,8 @@ describe("Wave 1 phone end-to-end integration", () => {
           expect(names).toContain("list_watch_rules");
           expect(names).toContain("portable_owner_read");
           expect(names).toContain("list_standing_instructions");
-          expect(names).not.toContain("add_standing_instruction");
+          expect(names).toContain("add_standing_instruction");
+          expect(names).toContain("save_reminder");
           expect(names).toContain("list_reminders");
           expect(names).toContain("read_errand_lists");
           expect(names).toContain("objectives");

@@ -7782,9 +7782,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     currentPhoneTrust,
                     {
                       objectives,
-                      ...(phoneObjectives && {
-                        phoneObjectiveRuns: () => runs() && phoneObjectives.afterHangUp(),
-                      }),
                       onBound: (names, left) => {
                         bound = names;
                         rights = left;
@@ -17161,7 +17158,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               allowVoicePlugins: !externalPhoneSession,
               isCurrent: isCurrentCall,
               ...(phoneObjectives && { phoneObjectives }),
-              ...(isPrivateConversation(voiceSessionId) && { ownerHolds }),
+              ...(isPrivateConversation(voiceSessionId)
+                ? { ownerHolds }
+                : phoneObjectives && { ownerHolds: phoneObjectives.afterHangUp }),
             }
           : undefined,
     });

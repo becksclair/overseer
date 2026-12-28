@@ -692,7 +692,7 @@ test.each([
       await sent;
       await until(() => outcomes(ledger, sessionId).length > n);
       expect(fixture.requests[before]!.tools).toContain("objectives");
-      if (beforeTools) expect(fixture.requests[before]!.tools).toEqual(["objectives"]);
+      if (beforeTools) expect(fixture.requests[before]!.tools).toContain("save_reminder");
     };
     if (action === "start on phone") {
       const said = { ...locked, startMs: 2300 };
@@ -910,32 +910,37 @@ async function unlockedLine(enabled: boolean, judge?: PurchaseJudge) {
 }
 
 for (const goals of [false, true]) {
-  test.each(["reminder", "rule"] as const)(
-    `the unlocked line keeps a queued %s after hang-up, goals ${goals}`,
-    async (kind) => {
-      const { fixture, ledger, runtime, say, hangUp, busy, done } = await unlockedLine(goals);
-      const text =
-        kind === "reminder" ? "Remind me tomorrow to call the vet." : "From now on use Celsius.";
-      await busy();
-      if (kind === "reminder")
-        fixture.callToolFor(text, "save_reminder", {
-          title: "Call the vet",
-          dueAt: new Date(Math.ceil(Date.now() / 1000) * 1000 + 86400000).toISOString(),
-          timezone: "UTC",
-          asksFor: "new",
-          settledBy: "tomorrow",
-        });
-      else fixture.callToolFor(text, "add_standing_instruction", { text: "Use Celsius." });
-      try {
-        await runtime.handleOpenAiFunctionCall({ ...(await say(text)), isLasting: true });
-        await hangUp();
-      } finally {
-        fixture.resume();
-      }
-      await done(2);
-      if (kind === "reminder")
-        expect(ledger.reminders.scheduled()).toMatchObject([{ title: "Call the vet" }]);
-      else expect(ledger.standingInstructions.list()).toMatchObject([{ text: "Use Celsius." }]);
-    },
-  );
+  for (const phase of ["queued", "thinking", "after"] as const)
+    test.each(["reminder", "rule"] as const)(
+      `the unlocked line keeps a %s, ${phase}, goals ${goals}`,
+      async (kind) => {
+        const { fixture, ledger, runtime, say, hangUp, busy, done } = await unlockedLine(goals);
+        const text =
+          kind === "reminder" ? "Remind me tomorrow to call the vet." : "From now on use Celsius.";
+        if (phase === "queued") await busy();
+        if (kind === "reminder")
+          fixture.callToolFor(text, "save_reminder", {
+            title: "Call the vet",
+            dueAt: new Date(Math.ceil(Date.now() / 1000) * 1000 + 86400000).toISOString(),
+            timezone: "UTC",
+            asksFor: "new",
+            settledBy: "tomorrow",
+          });
+        else fixture.callToolFor(text, "add_standing_instruction", { text: "Use Celsius." });
+        if (phase === "thinking") fixture.pause();
+        const seen = phase === "thinking" ? fixture.nextRequest() : undefined;
+        try {
+          await runtime.handleOpenAiFunctionCall({ ...(await say(text)), isLasting: true });
+          await seen;
+          if (phase === "after") await done(1);
+          await hangUp();
+        } finally {
+          fixture.resume();
+        }
+        await done(phase === "queued" ? 2 : 1);
+        if (kind === "reminder")
+          expect(ledger.reminders.scheduled()).toMatchObject([{ title: "Call the vet" }]);
+        else expect(ledger.standingInstructions.list()).toMatchObject([{ text: "Use Celsius." }]);
+      },
+    );
 }

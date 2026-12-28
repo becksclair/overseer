@@ -7671,8 +7671,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       phoneTrust?: ExternalPhoneBindOptions,
       bindOptions?: {
         objectives?: ObjectiveTool;
-        /** Only the objective tool outlives an unlocked phone line. */
-        phoneObjectiveRuns?: () => boolean;
         skipDeferredWrap?: boolean;
         /**
          * Told every tool the request got, also those that wait behind the tool search, and how to
@@ -7710,40 +7708,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const scopeKey = daemonToolScopeKey(expected);
       const { progress } = bindOptions ?? {};
       const sameOwner = () => sameDispatchOwner(expected);
-      const invokeObjective = (
-        objectives: ObjectiveTool,
-        args: unknown,
-        call: Parameters<OperatorToolBinding["invoke"]>[2],
-        sources: Sources,
-      ) =>
-        objectives.invoke(
-          args,
-          joinSources([sources, call.sources ?? []]),
-          progress?.().isOwnerSilent === true,
-          options.judgePurchase,
-          call.signal,
-          ownerClock.timeZone,
-        );
-      // A phone request can be between delegation and binding when the owner hangs up.
-      const phoneObjectiveRuns = () =>
-        !!bindOptions?.objectives && bindOptions.phoneObjectiveRuns?.() === true;
-      if (!(isCurrentRun() && sameOwner()) && !bindOptions?.afterCall?.jobRuns()) {
-        const objectives = bindOptions?.objectives;
-        if (!objectives || !phoneObjectiveRuns()) return;
-        return {
-          tools: objectives.tools,
-          async invoke(name, args, call) {
-            if (
-              name !== objectiveTool.name ||
-              !(await admissionAccepted) ||
-              call.signal?.aborted ||
-              !phoneObjectiveRuns()
-            )
-              return REQUEST_OVER;
-            return invokeObjective(objectives, args, call, bindOptions.givenSources?.() ?? []);
-          },
-        };
-      }
+      // The owner may hang up between handing the job over and this.
+      if (!(isCurrentRun() && sameOwner()) && !bindOptions?.afterCall?.jobRuns()) return;
       const requestLives = () => {
         if (!isCurrentRun()) return false;
         if (ephemeralReplay) return sameOwner();
@@ -8105,26 +8071,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
         unlocked || (ownerToolsAllowed && !effectivePhoneTrust)
           ? bindOptions?.objectives
           : undefined;
+      const ownerEdits = ownerToolsAllowed || unlocked;
       const standing = {
-        tools: ownerToolsAllowed
-          ? standingTools
-          : unlocked
-            ? standingTools.filter((tool) => tool.name === "list_standing_instructions")
-            : [],
+        tools: ownerEdits ? standingTools : [],
         async invoke(
           name: string,
           args: unknown,
           call: Parameters<OperatorToolBinding["invoke"]>[2],
           words: readonly RuleWord[],
         ) {
-          if (name === "list_standing_instructions" && stillUnlocked())
-            return runStandingTool(name, args, words);
           if (
-            !ownerToolsAllowed ||
+            !ownerEdits ||
             !(await admissionAccepted) ||
             call.signal?.aborted ||
-            !jobContinues() ||
-            options.isPhoneCallSession?.(sessionId)
+            (unlocked
+              ? !stillUnlocked() && !jobRuns()
+              : !jobContinues() || options.isPhoneCallSession?.(sessionId))
           )
             return {
               kind: "denied",
@@ -8799,7 +8761,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined, webAddresses)
           : undefined;
       // The owner decided that this needs no card, on their own call or in what they type (ADR 0003).
-      const saveTool = ownerToolsAllowed ? saveReminderTool : undefined;
+      const saveTool = ownerEdits ? saveReminderTool : undefined;
       // Wherever something could be bought on the owner's computer, she can ask before the last click.
       const buyTool =
         approve &&
@@ -8841,7 +8803,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const savedReminders = new RequestRecord<SavedReminder>(progress);
       const answeredDrafts = new RequestRecord<string>(progress);
       // Nor does a change.
-      const changeTools = isOwnerAlone ? reminderChangeTools : [];
+      const changeTools = isOwnerAlone || unlocked ? reminderChangeTools : [];
       const threadWatches =
         isOwnerAlone && options.t3Watcher
           ? bindT3WatchTools(options.t3Watcher, jobContinues)
@@ -8920,9 +8882,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ],
         async invoke(name, args, call) {
           const words = requestWords();
-          const continuingObjective = () => name === objectiveTool.name && phoneObjectiveRuns();
-          const runs = () =>
-            (isCurrentRun() && sameOwner()) || outlivesCall(name) || continuingObjective();
+          const runs = () => (isCurrentRun() && sameOwner()) || outlivesCall(name);
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
           const refusal = refusedAddress(name, args);
@@ -8970,10 +8930,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return result;
           }
           if (objectives && name === objectiveTool.name) {
-            if (unlocked ? !stillUnlocked() && !continuingObjective() : !jobContinues())
-              return denied;
+            if (unlocked ? !stillUnlocked() && !jobRuns() : !jobContinues()) return denied;
             turnTainted = true;
-            const result = await invokeObjective(objectives, args, call, drawnOn());
+            const result = await objectives.invoke(
+              args,
+              joinSources([drawnOn(), call.sources ?? []]),
+              progress?.().isOwnerSilent === true,
+              options.judgePurchase,
+              call.signal,
+              ownerClock.timeZone,
+            );
             // An earlier owner turn can have supplied the page. Only the tracked read can tell
             // us what is still visible to this request. A write cannot vouch for its own URL.
             if ("data" in result && result.data && "origin" in result.data)
