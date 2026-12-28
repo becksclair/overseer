@@ -933,7 +933,7 @@ test("onset holds before words, unrelated speech resumes, correction supersedes 
 });
 
 /** Decides every turn by these answers. What is not in them is answered with "nothing". */
-const answeredWith = (answers: Record<string, string>, confidence = 0.6) =>
+const answeredWith = (answers: Record<string, string>, confidence = 0.6, correction = confidence) =>
   createDecisionsClassifier({
     apiKey: "dummy",
     fetch: (async (_input: string, init: RequestInit) => {
@@ -941,7 +941,7 @@ const answeredWith = (answers: Record<string, string>, confidence = 0.6) =>
       return Response.json({
         answers: questions.map(({ name }) => ({
           choice: answers[name] ?? "nothing",
-          confidence,
+          confidence: name === "changes_kept" ? correction : confidence,
           probabilities: [],
         })),
       });
@@ -999,6 +999,30 @@ test.each([
   },
 );
 
+test.each([
+  ["work", "Drop the car search. My sister is lending me hers."],
+  ["yes", "Forget the terrace rule."],
+] as const)(
+  "a saved %s correction beside a stop on the Mac reaches the worker",
+  async (change, words) => {
+    for (const score of [0.95, 0.9, 0.8]) {
+      const f = await fixture();
+      f.state.intent = "desktop";
+      f.speak("Open the harbour photo.", "photo");
+      await Bun.sleep(30);
+      expect(f.actions).toHaveLength(1);
+      const classify = answeredWith({ intent: "cancel", changes_kept: change }, 0.9, score);
+      f.state.classify = (request) =>
+        classify({ ...request, kept: [TERRACE, "Every morning check the car."] });
+      f.speak(words, "change");
+      await Bun.sleep(45);
+      expect(f.work).toMatchObject([{ name: "delegate_to_operator", instruction: words }]);
+      expect(f.phases.at(-1)?.phase).toBe(score > 0.9 ? "resume" : "cancel");
+      if (score <= 0.9) expect(JSON.stringify(f.sent)).toContain("stopped further Mac work");
+    }
+  },
+);
+
 test("a stop on the Mac reaches its search even when it sounds like a saved watch", async () => {
   const f = await fixture();
   f.state.intent = "desktop";
@@ -1006,7 +1030,7 @@ test("a stop on the Mac reaches its search even when it sounds like a saved watc
   await Bun.sleep(30);
   expect(f.actions).toHaveLength(1);
   const classify = answeredWith({ intent: "cancel", changes_kept: "work" });
-  f.state.classify = (request) => classify({ ...request, kept: [TERRACE] });
+  f.state.classify = (request) => classify({ ...request, kept: [] });
   f.speak("Stop the search.");
   await Bun.sleep(45);
   expect(f.phases.at(-1)?.phase).toBe("cancel");

@@ -1331,6 +1331,42 @@ const judgeChangesKept = (
   return { verdict, bodies };
 };
 
+test.each([
+  [false, false, ["cancel", "delegate", "delegate"]],
+  [false, true, ["delegate", "delegate", "delegate"]],
+  [true, false, ["cancel", "cancel", "cancel"]],
+  [true, true, ["both", "both", "delegate"]],
+] as const)(
+  "a stop beside a saved change, Mac busy %s, something saved %s",
+  async (busy, saved, expected) => {
+    const kept = saved ? ["Every morning, check the car."] : [];
+    for (const [index, confidence] of [0.35, 0.6, 0.95].entries()) {
+      let alsoStops = false;
+      const input = {
+        kept,
+        desktopMode: "on" as const,
+        allowVisual: true,
+        desktopActive: busy,
+        onStopMacToo: () => {
+          alsoStops = true;
+        },
+      };
+      const intent = await judgeChangesKept("cancel", { choice: "work", confidence }, input)
+        .verdict;
+      const route = expected[index]!;
+      expect(intent).toBe(route === "both" ? "delegate" : route);
+      expect(alsoStops).toBe(route === "both");
+      expect(
+        await judgeChangesKept("cancel", { choice: "work", confidence: 0.1 }, input).verdict,
+      ).toBe("cancel");
+      if (!busy)
+        expect(
+          await judgeChangesKept("desktop", { choice: "work", confidence }, input).verdict,
+        ).toBe("delegate");
+    }
+  },
+);
+
 test("ending a saved watch is work even beside a stop, but withdrawing only an edit is a stop", async () => {
   const kept = ["Ongoing objective: automatic car under €200, every morning."];
   const activeTask = "Raise the car limit to €210.";

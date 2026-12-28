@@ -198,6 +198,8 @@ export type TurnIntentRequest = {
   unsaved?: readonly string[];
   /** Called if it does either, so the turn is work of which something should stay. */
   onLasting?: () => void;
+  /** A stop of Mac work may also concern something the owner has saved. */
+  onStopMacToo?: () => void;
   /**
    * Analysis Mode, the assistant's private diagnostic mode. `available` lets the turn ask to enter
    * it. `active` judges a turn spoken inside it, and `recall` a turn right after it that may ask
@@ -655,6 +657,33 @@ const CHANGES_KEPT: Question = {
     },
   ],
 };
+/**
+ * A correction that passed the screen check, beside a cancellation.
+ *
+ * Mac    Saved   Stronger stop   Tie       Stronger correction
+ * idle   no      ordinary*       worker    worker
+ * idle   yes     worker          worker    worker
+ * busy   no      ordinary        ordinary  ordinary
+ * busy   yes     both            both      worker
+ *
+ * * Only for ongoing work. A rule can be put right even before its first save.
+ * A desktop intent alone never overrides a correction judged off-screen.
+ */
+function correctionRoute(
+  busy: boolean,
+  saved: boolean,
+  intent: Pick<TurnAnswer, "choice" | "confidence">,
+  correction: Pick<TurnAnswer, "choice" | "confidence">,
+) {
+  if (intent.choice !== "cancel") return "worker";
+  if (!busy)
+    return !saved && correction.choice === "work" && intent.confidence > correction.confidence
+      ? "ordinary"
+      : "worker";
+  if (!saved) return "ordinary";
+  return intent.confidence >= correction.confidence ? "both" : "worker";
+}
+
 const CHANGES_KEPT_MIN_CONFIDENCE = 0.3;
 
 /**
@@ -1262,6 +1291,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       kept,
       unsaved,
       onLasting,
+      onStopMacToo,
       askIfAsked,
       onLookupMode,
       signal,
@@ -1852,27 +1882,26 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         !(
           operatesScreen?.choice === "yes" && operatesScreen.confidence >= OFF_SCREEN_MIN_CONFIDENCE
         );
-      // The Mac has its own stop. With no saved work to correct, a stronger cancellation
-      // of the current job also takes precedence over a tentative correction.
-      const stopsMac = desktopActive && answer?.choice === "cancel";
-      const changesWork =
-        changesKept?.choice === "work" &&
+      const correction =
+        changesKept &&
+        changesKept.choice !== "no" &&
         changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE &&
-        (!askScreen || needsNoScreen) &&
-        !stopsMac &&
-        answer?.choice !== "desktop" &&
-        answer?.choice !== "desktop_followup" &&
-        !(
-          answer?.choice === "cancel" &&
-          !kept?.length &&
-          answer.confidence > changesKept.confidence
-        );
+        (!askScreen || needsNoScreen)
+          ? changesKept
+          : undefined;
+      // A screen verdict decides a turn on an idle Mac. While it works, a stop can
+      // refer to the Mac, the saved work, or both. The worker sees the whole request.
+      const route =
+        correction && answer
+          ? correctionRoute(!!desktopActive, !!kept?.length, answer, correction)
+          : "ordinary";
+      const changesWork = route !== "ordinary" && correction?.choice === "work";
       const soundsLikeCorrection =
         changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE;
       // Not held to `isOffScreen` as well: that lost two of 110 counted corrections, which sounded
       // like something to do on the Mac, such as "The sitter rule is wrong, drop the bit about Nora."
       const correctsKept =
-        (soundsLikeCorrection && !stopsMac && (!askScreen || needsNoScreen)) ||
+        (route !== "ordinary" && correction?.choice === "yes") ||
         (putsRight?.choice === "arrangement" &&
           (askScreen
             ? isOffScreen && putsRight.confidence >= PUTS_RIGHT_MIN_CONFIDENCE.offScreen
@@ -2030,6 +2059,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         return "visual";
       // A request of its own, whatever it was taken for, unless it was said to somebody else. What
       // it stops beside that is for the judge of the jobs.
+      if (route === "both") onStopMacToo?.();
       if (!changesWork && (isWish || (correctsKept && !isForSomebodyElse))) onLasting?.();
       if (isWish || (changesKeptThings && !isForSomebodyElse))
         return activeTask ? "steer" : "delegate";

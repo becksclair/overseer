@@ -91,6 +91,8 @@ import {
   isRest,
   requestsIn,
   type KeptResult,
+  isKept,
+  precedingOwner,
   type NoteToHer,
   roomFor,
   type StoredAnswer,
@@ -1006,6 +1008,7 @@ type DialogueTurn = {
   asksNoState?: true;
   /** The judge heard a wish for the future in them, or a correction of what is kept for the owner. */
   isLasting?: true;
+  stopMacToo?: true;
   /**
    * The judge took these words to need no work, but heard a request in them, and they are not known
    * to be about anything she can answer from what she has. If she hands them over, they are work.
@@ -1068,6 +1071,7 @@ type HeardOfTurn = Pick<
   | "about"
   | "aboutJobs"
   | "asksNoState"
+  | "stopMacToo"
   | "knownPlans"
   | "lookupMode"
   | "offeredScreen"
@@ -1096,8 +1100,6 @@ const asHandedOver = (
   intent: TurnIntent,
 ): TurnIntent => (mayBeWork || handedOverAgain ? "unsure" : intent);
 const hasStop = ({ stops }: DialogueTurn) => stops !== undefined && stops !== "nothing";
-const isKept = ({ visual, withheld }: Pick<DialogueTurn, "visual" | "withheld">) =>
-  !visual && !withheld;
 const phoneLinesOf = (dialogue: readonly DialogueTurn[]): string[] =>
   dialogue
     .filter((entry) => isKept(entry) && entry.text.trim().length > 0)
@@ -6765,6 +6767,7 @@ export class OpenAiLiveGateway {
     turn.offeredScreen = undefined;
     turn.about = undefined;
     turn.asksNoState = undefined;
+    turn.stopMacToo = undefined;
     const { attempt } = turn;
     const heard: HeardOfTurn = {};
     let isLasting = false;
@@ -6793,6 +6796,7 @@ export class OpenAiLiveGateway {
         stoppable: { ...stoppable, onVerdict: (verdict) => void (heard.aboutJobs = verdict) },
       }),
       onLasting: () => (isLasting = true),
+      onStopMacToo: () => (heard.stopMacToo = true),
       onKnownPlans: () =>
         // What waits to be told may be that a plan moved, or that sharing ended.
         (heard.knownPlans =
@@ -7801,9 +7805,7 @@ export class OpenAiLiveGateway {
       return;
     const index = call.dialogue.indexOf(reply);
     if (index < 0) return;
-    const before = call.dialogue[index - 1];
-    const previous =
-      before?.role === "user" && before.recorded && isKept(before) ? before : undefined;
+    const previous = precedingOwner(call.dialogue[index - 1]);
     const dialogue = JSON.stringify({
       precedingOwner: previous?.text,
       assistant: reply.text,
@@ -8765,7 +8767,17 @@ export class OpenAiLiveGateway {
           : reply("conversation");
       }
       if (!work) call.desktopRequest = undefined;
-      this.endDesktopSpeech(call, "resume");
+      if (work && turn.stopMacToo && (intent === "steer" || intent === "delegate")) {
+        // Leave this delegation for the worker. Only the Mac can report what it stopped.
+        const note = desktopStop(
+          work,
+          this.currentDesktopOwner(call, work),
+          openAiPrompts(call.locale),
+        );
+        this.endDesktopSpeech(call, "cancel");
+        if (!call.standby && !call.desktopSpeech)
+          this.append(call, "thinking", undefined, note, []);
+      } else this.endDesktopSpeech(call, "resume");
       this.desktopRoute("ordinary", call, turn);
     }
     if (intent === "visual") {

@@ -1,6 +1,16 @@
 import type { Sources } from "@overseer/protocol";
 import type { HeardResult } from "./intent.ts";
 
+type Visibility = { visual?: boolean; withheld?: boolean };
+export const isKept = ({ visual, withheld }: Visibility) => !visual && !withheld;
+
+/** Only an adjacent owner turn whose recording decision is final can accompany a spoken reply. */
+export function precedingOwner<
+  T extends Visibility & { role: "user" | "assistant"; recorded?: boolean },
+>(turn?: T) {
+  return turn?.role === "user" && turn.recorded && isKept(turn) ? turn : undefined;
+}
+
 /** What one side was heard to say, as Live timed it. */
 export type Utterance = { role: "user" | "assistant"; startMs: number; endMs: number };
 
