@@ -217,10 +217,12 @@ export function ownerFiles(
       text: z.string().optional(),
       folder: z
         .string()
-        .refine((value) =>
-          value
-            .split("/")
-            .every((part) => part.length > 0 && !part.startsWith(".") && !part.includes("\\")),
+        .refine(
+          (value) =>
+            !value.startsWith("/") &&
+            value
+              .split("/")
+              .every((part) => part === "." || (!part.startsWith(".") && !part.includes("\\"))),
         )
         .optional(),
     }),
