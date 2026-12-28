@@ -89,7 +89,11 @@ export const objectiveLimitSchema = objectiveStampSchema.extend({ id, ...limitFi
 export type ObjectiveLimit = z.infer<typeof objectiveLimitSchema>;
 
 export const objectiveWaitKindSchema = z.enum(["event", "person", "owner"]);
-const waitingForSchema = learnedSchema.extend({ kind: objectiveWaitKindSchema });
+const waitingForSchema = learnedSchema.extend({
+  kind: objectiveWaitKindSchema,
+  /** The conversation event that asked the owner. Later updates can mention the same objective. */
+  eventId: z.string().min(1).optional(),
+});
 
 const cronSchema = z.strictObject({ cron: text, timezone: text });
 /** How often the owner asked for a look: every so many minutes from an instant, or by the calendar. */
@@ -209,7 +213,7 @@ export const objectiveSummarySchema = z.strictObject({
   title: z.string(),
   /** The newest thing to say about it: its result once it has one. */
   latest: z.string().optional(),
-  waitingFor: z.strictObject({ kind: objectiveWaitKindSchema, text: z.string() }).optional(),
+  waitingFor: waitingForSchema.pick({ kind: true, text: true, eventId: true }).optional(),
   isPaused: z.literal(true).optional(),
   mergedInto: id.optional(),
   /** Its result rests on a fact that was corrected later. */
