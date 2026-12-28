@@ -8094,7 +8094,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           noteRead(name);
           const { candidates } = result.structuredContent as { candidates?: unknown[] };
           hasReadApp ||= !!candidates?.length;
-          return { kind: "untrusted", source: "device", data: result.structuredContent };
+          const source =
+            name !== "find_nearby_place" || result.isError
+              ? "device"
+              : args && typeof args === "object" && "center" in args && args.center !== undefined
+                ? "places_web"
+                : "nearby_places";
+          return { kind: "untrusted", source, data: result.structuredContent };
         },
       };
       const bindApprovals = (more: Parameters<PluginApprovals["bind"]>[4] = {}) =>
