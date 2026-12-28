@@ -1453,12 +1453,44 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
 
+    @PluginMethod
+    public void setObjectivesOpen(PluginCall call) {
+        MainActivity activity = (MainActivity) getActivity();
+        activity.runOnUiThread(() -> {
+            activity.objectivesBack.setEnabled(Boolean.TRUE.equals(call.getBoolean("open")));
+            call.resolve();
+        });
+    }
+
+    static String objectivePath(String action, String id) {
+        if ("list".equals(action)) return "/v1/objectives";
+        if (id == null || !id.matches("[A-Za-z0-9_-]+")) return null;
+        String path = "/v1/objectives/" + id;
+        if ("read".equals(action) || "update".equals(action)) return path;
+        if ("pause".equals(action) || "end".equals(action)) return path + "/" + action;
+        return null;
+    }
+
+    @PluginMethod
+    public void objectives(PluginCall call) {
+        String action = call.getString("action");
+        String path = objectivePath(action, call.getString("id"));
+        JSObject body = call.getObject("body");
+        boolean read = "list".equals(action) || "read".equals(action);
+        if (path == null || (!read && body == null)) {
+            call.reject("Invalid objective request", "INVALID_ARGUMENT");
+            return;
+        }
+        if (read) runHttp(call, path, "GET", null);
+        else runRevisionHttp(call, path, "update".equals(action) ? "PATCH" : "POST", body);
+    }
+
     private static String sessionPlanPath(String sessionId) {
         if (sessionId == null || sessionId.isBlank()) return null;
         return "/v1/sessions/" + encodePathComponent(sessionId) + "/plan";
     }
 
-    private void runPlanHttp(PluginCall call, String path, String method, JSONObject body) {
+    private void runRevisionHttp(PluginCall call, String path, String method, JSONObject body) {
         runHttp(call, pluginIo, device -> {
             Request request = new Request.Builder()
                 .url(endpoint(device, path))
@@ -1503,7 +1535,7 @@ public class SecureCredentialPlugin extends Plugin {
         try {
             JSONObject body = new JSONObject(call.getData().toString());
             body.remove("sessionId");
-            runPlanHttp(call, path, "PUT", body);
+            runRevisionHttp(call, path, "PUT", body);
         } catch (JSONException error) {
             call.reject("Invalid session plan request", "INVALID_ARGUMENT", error);
         }
@@ -1521,7 +1553,7 @@ public class SecureCredentialPlugin extends Plugin {
             JSONObject body = new JSONObject(call.getData().toString());
             body.remove("sessionId");
             body.remove("itemId");
-            runPlanHttp(
+            runRevisionHttp(
                 call,
                 "/v1/sessions/" + encodePathComponent(sessionId) + "/plan/items/" + encodePathComponent(itemId),
                 "PATCH",

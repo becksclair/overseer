@@ -3,7 +3,7 @@ import { objectiveScenes, objectivesApi } from "./objectives-panel-fixture.ts";
 import { ObjectivesPanel } from "./objectives-panel.tsx";
 import "./styles.css";
 
-// The page of `scripts/check-objectives-view.ts`. No app shows this view yet.
+// The page of `scripts/check-objectives-view.ts`.
 document.body.style.cssText =
   "margin: 0 auto; max-width: 44rem; padding: 1.25rem 1rem; background: var(--t3-screen); font-family: system-ui, sans-serif";
 const initialDetail = Object.entries(objectiveScenes).find(

@@ -60,19 +60,41 @@ function stepDetails(step: ObjectiveStep, objective: Objective) {
 
 export type SaveSteps = (ops: ObjectiveStepOp[]) => Promise<boolean>;
 
+/** A newer revision can remove the thing the owner was editing. Keep their words for copying. */
+export function UnsavedWords({ text, onDismiss }: { text: string; onDismiss: () => void }) {
+  return (
+    <div className="objectives__edit">
+      <label>
+        Your unsaved text
+        <textarea readOnly rows={3} value={text} />
+      </label>
+      <div className="objectives__actions">
+        <button type="button" onClick={onDismiss}>
+          Dismiss
+        </button>
+      </div>
+    </div>
+  );
+}
+
+type StepDraft = Pick<ObjectiveStep, "id" | "text"> & { status?: ObjectiveStep["status"] };
+
 function StepForm({
   step,
+  draft,
+  onEdit,
   busy,
   onSave,
   onClose,
 }: {
   step: ObjectiveStep;
+  draft: StepDraft;
+  onEdit: (draft: StepDraft) => void;
   busy: boolean;
   onSave: SaveSteps;
   onClose: (isGone?: boolean) => void;
 }) {
-  const [text, setText] = useState(step.text);
-  const [status, setStatus] = useState(step.status);
+  const { text, status = step.status } = draft;
   const field = useRef<HTMLTextAreaElement>(null);
   const isFocused = useRef(false);
   const changed = {
@@ -98,7 +120,10 @@ function StepForm({
       }}
       onKeyDown={(event) => {
         // The open menu of states takes Escape for itself. It is not inside the form.
-        if (event.key === "Escape" && event.currentTarget.contains(event.target as Node)) onClose();
+        if (event.key === "Escape" && event.currentTarget.contains(event.target as Node)) {
+          event.preventDefault();
+          onClose();
+        }
       }}
     >
       <label>
@@ -112,7 +137,7 @@ function StepForm({
           rows={2}
           value={text}
           readOnly={busy}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => onEdit({ ...draft, text: event.target.value })}
         />
       </label>
       <div className="objectives__edit-state">
@@ -127,7 +152,7 @@ function StepForm({
             label,
             disabled: false,
           }))}
-          onSelect={(next) => setStatus(next as ObjectiveStep["status"])}
+          onSelect={(next) => onEdit({ ...draft, status: next as ObjectiveStep["status"] })}
         />
       </div>
       <div className="objectives__actions">
@@ -164,29 +189,34 @@ export function ObjectiveSteps({
   /** Without it, the steps cannot be changed. */
   onSave?: SaveSteps;
 }) {
-  const [editing, setEditing] = useState<string>();
+  const [draft, setDraft] = useState<StepDraft>();
   const heading = useRef<HTMLHeadingElement>(null);
   const returnTo = useRef<string>(undefined);
   const { steps } = objective;
-  const isEditing = steps.some(({ id }) => id === editing);
-  const finished = isLong ? steps.filter(({ status }) => status === "done") : [];
+  if (!steps.length && !draft) return null;
+  const lostDraft = draft && (!onSave || !steps.some(({ id }) => id === draft.id));
+  const finished = isLong
+    ? steps.filter(({ id, status }) => status === "done" && id !== draft?.id)
+    : [];
   const corrected = finished.filter((step) => isCorrected(objective, step)).length;
 
   const rows = (some: readonly ObjectiveStep[]) => (
     <ul className="objectives__steps">
       {some.map((step) => {
         const { id, text, status } = step;
-        if (onSave && id === editing)
+        if (onSave && id === draft?.id)
           return (
             <li key={id}>
               <StepForm
                 step={step}
+                draft={draft}
+                onEdit={setDraft}
                 busy={busy}
                 onSave={onSave}
                 onClose={(isGone) => {
                   if (isGone) heading.current?.focus();
                   else returnTo.current = id;
-                  setEditing(undefined);
+                  setDraft(undefined);
                 }}
               />
             </li>
@@ -217,7 +247,7 @@ export function ObjectiveSteps({
                 </details>
               )}
             </div>
-            {onSave && !isEditing && (
+            {onSave && !draft && (
               <button
                 ref={(node) => {
                   if (!node || returnTo.current !== id) return;
@@ -231,7 +261,7 @@ export function ObjectiveSteps({
                 aria-label={`Edit step: ${text}`}
                 title="Edit step"
                 disabled={busy}
-                onClick={() => setEditing(id)}
+                onClick={() => setDraft({ id, text })}
               >
                 <Pencil aria-hidden="true" size={16} />
               </button>
@@ -248,6 +278,7 @@ export function ObjectiveSteps({
       <h3 ref={heading} tabIndex={-1}>
         Steps
       </h3>
+      {lostDraft && <UnsavedWords text={draft.text} onDismiss={() => setDraft(undefined)} />}
       {finished.length > 0 && (
         <details>
           <summary>

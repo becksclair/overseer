@@ -224,6 +224,7 @@ if (regionOverlay) {
       list: () => ipcRenderer.invoke("devices-list"),
       revoke: (deviceId: string) => ipcRenderer.invoke("devices-revoke", deviceId),
     },
+    objectives: (request: unknown) => ipcRenderer.invoke("objectives", request),
     sessionPlan: {
       get: (sessionId: string) => ipcRenderer.invoke("session-plan-get", sessionId),
       replace: (sessionId: string, body: unknown) =>

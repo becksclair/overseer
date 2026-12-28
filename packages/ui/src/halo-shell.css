@@ -600,9 +600,9 @@
 }
 
 /*
- * The head of the chat: its title, then search, the plan and the phone inbox at the far edge. It
+ * The head of the chat: its title, then search, the plan, objectives and the phone inbox. It
  * spans the whole chat, so what they open hangs below them and ends above the composer. A drawer
- * has its grip in the middle and shows no title, so there the inbox has the far edge alone.
+ * has its grip in the middle and shows no title, with objectives and the inbox on the right.
  */
 .chat-drawer__title {
   position: absolute;
@@ -718,4 +718,57 @@
   stroke: currentcolor;
   stroke-width: 2;
   stroke-linecap: round;
+}
+
+/* On a drawer, keep search and Plan left of the grip, Objectives and calls right. */
+#objectives-root {
+  margin-left: auto;
+  flex: none;
+  pointer-events: auto;
+}
+#objectives-root:not([hidden]) + #phone-inbox-root {
+  margin-left: 0;
+}
+.objectives-trigger {
+  min-height: 44px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  height: 44px;
+  min-width: 44px;
+  padding-inline: 0.7rem;
+  border: 1px solid var(--t3-border-subtle);
+  border-radius: 0.8rem;
+  color: var(--t3-primary-text);
+  background: var(--t3-grouped-card);
+  cursor: pointer;
+  font: 600 0.9rem/1.2 var(--t3-font-sans);
+}
+.objectives-trigger[data-waiting]::after {
+  content: "";
+  position: absolute;
+  right: 1px;
+  top: 1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--t3-primary-text);
+  box-shadow: 0 0 0 2px var(--t3-grouped-card);
+}
+.objectives-trigger:hover {
+  background: var(--t3-row-hover);
+}
+.objectives-trigger:focus-visible {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: 1px;
+}
+@container (width < 30rem) {
+  .objectives-trigger span {
+    display: none;
+  }
+  .objectives-trigger {
+    padding: 0;
+  }
 }

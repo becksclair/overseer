@@ -1,4 +1,5 @@
-import type { OperatorSubagent, SessionCall } from "@overseer/protocol";
+import type { ObjectiveLinksSource } from "../objectives-api.ts";
+import type { ObjectiveRef, OperatorSubagent, SessionCall } from "@overseer/protocol";
 import type { TableEdits } from "../table-edits.ts";
 
 export function activeSubagent(agent: OperatorSubagent) {
@@ -14,6 +15,7 @@ export interface ChatAsset {
 }
 
 export interface ChatTimelineRow {
+  objectives?: readonly ObjectiveRef[];
   id?: string;
   /** `compaction` is a divider: the voice call's context was compacted at this point. */
   role: "user" | "assistant" | "activity" | "error" | "compaction";
@@ -69,6 +71,7 @@ export interface GithubPreview {
 }
 
 export interface ChatTimelineOptions {
+  objectives?: ObjectiveLinksSource;
   apparition?: (
     input: import("@overseer/protocol").ApparitionRequest,
     signal?: AbortSignal,

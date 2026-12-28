@@ -109,6 +109,19 @@ test("one objective says first what happens next, and last what it is based on",
   ]);
 });
 
+test("a question stays readable when the chat can no longer show the located turn", async () => {
+  const view = mount(
+    {},
+    {
+      initialDetail: objectiveScenes["needs-you"],
+      showMessage: async () => () => false,
+    },
+  );
+  await press(view, "Show in chat");
+  expect(plain(view)).toContain("This message is no longer in the conversation.");
+  expect(plain(view)).toContain("Do you want the voucher or the money?");
+});
+
 test("what it needs from the owner stands before everything else", async () => {
   const asks = scene("needs-you");
   expectInOrder(plain(asks), [

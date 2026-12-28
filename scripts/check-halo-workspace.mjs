@@ -46,6 +46,7 @@ import {
   proveCardsInView,
   proveRefusedAnswer,
 } from "./halo-owner-cards.mjs";
+import { proveObjectives } from "./halo-objectives.mjs";
 import { HANGS_MS, resizeTo } from "./halo-page.mjs";
 
 const pages = {
@@ -117,6 +118,8 @@ const responses = {
   getDefaultSettings: { revision: 1, settings: DEFAULT_VOICE_SETTINGS },
   getOwnWriting: { revision: 1, enabled: true },
   getPhoneLineSettings: { revision: 1, hasOwnerPassphrase: false, ownerPhoneNumbers: [] },
+  objectives: { enabled: false, objectives: [] },
+  setObjectivesOpen: {},
   getReminders: { items: [], paused: [] },
   callLocation: { enabled: false, permission: "off" },
   callCalendar: { enabled: false, permission: "off" },
@@ -135,6 +138,8 @@ function installBridge(data) {
     nativeCallback: () => "1",
     nativePromise: async (plugin, method, options) => {
       if (plugin === "SystemBars" && method === "setStyle") window.lastBarStyle = options.style;
+      if (method === "objectives" && window.qaObjectives) return window.qaObjectives(options);
+      if (method === "setObjectivesOpen") window.objectivesOpen = options.open;
       if (method === "previewVoice") {
         await window.recordPreview(options);
         return { ...data.previewVoice, ...options };
@@ -281,6 +286,7 @@ try {
     const options = { bypassCSP: true };
     const [place, served] = await openDesktop(viewport, sampleConversation(MAC, PHONE), options);
     await prove(place, {
+      name,
       served,
       theme: theme(place),
       picture: (what) =>
@@ -291,6 +297,9 @@ try {
     await place.close();
   };
   await Promise.all([
+    proveOnDesktop(proveObjectives, "desktop", { width: 1280, height: 800 }),
+    provePlace(proveObjectives, "ipad", { width: 834, height: 1112 }),
+    provePlace(proveObjectives, "phone", { width: 360, height: 780 }, installAndroid),
     proveOnDesktop(proveLegs, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveLegs, "desktop-narrow", { width: 420, height: 640 }),
     proveOnDesktop(proveUnsent, "desktop", { width: 1194, height: 834 }),
