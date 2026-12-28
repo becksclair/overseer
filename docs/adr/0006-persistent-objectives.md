@@ -101,7 +101,7 @@ The owner can ask for something like "check this page every two hours and tell m
 
 ### Authority
 
-An objective grants nothing by itself. While it works alone, it can read, look things up and write to the owner, like any wake in ADR 0005. The later "handle this entirely on your end" grant attaches to one objective.
+An objective grants nothing by itself. While it works alone it has the [same reads as the owner's private chat and calls](0005-one-continuous-conversation.md#amended-on-28-december-2026-the-same-reads-for-the-owner), even with no app connected. Like any wake, it can look things up and write to the owner. The later "handle this entirely on your end" grant attaches to one objective.
 
 **A permission to buy.** Decided by the owner on 28 December 2026 and not built yet. One kind of permission can be attached to an objective: to buy a named thing, such as concert tickets, once it is available. The owner confirms once, when the goal is set, that this is what they want. Kate then buys without asking again before the last click. Without that confirmation, finding something does not authorize buying it.
 
