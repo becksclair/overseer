@@ -575,6 +575,10 @@ If the picker fails, times out or returns an uncertain or unlisted choice, the
 session's effort stays in effect. Follow-ups, retries and recovery reuse that
 decision without another pick. The next task starts from the session setting.
 
+### Book on a website for a goal
+
+Once you agree that Kate can book for a goal, she can reserve a table or appointment on the site you chose or at a venue you left to her. A free reservation needs no purchase permission. For a charge, deposit or card guarantee, the booking and your permission to buy must both cover the offer. Kate asks you to handle sign-ins and human checks. If the answer gets lost, she keeps the checkout tab open and checks the page or a confirmation before trying again.
+
 ### Public web search in owner conversations
 
 On direct owner requests, Brain can use `public_web_search` and `public_web_fetch` for current facts such as a restaurant menu. Search uses Brave when `BRAVE_SEARCH_API_KEY` is set and [OpenAI web search](https://developers.openai.com/api/docs/guides/tools-web-search) with the existing `OPENAI_API_KEY` otherwise. Each OpenAI lookup allows one paid web search plus model tokens. Only the public query goes to the search provider. The reader follows public HTTPS links on request and extracts text from PDFs with PDFKit on macOS or `/usr/bin/pdftotext` on Linux. Scanned pages require another source. The owner is never asked about an address, neither for a page that Kate reads nor for a link that she opens on their device (decided on 26 December 2026). Public pages, searches, places and the weather restrict nothing.

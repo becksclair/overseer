@@ -448,7 +448,11 @@ export class ObjectiveWakes {
     if (!deliver || this.#explaining.has(id)) return;
     const stopped = this.#store.readable(id);
     if (!stopped || (isObjectiveOpen(stopped) && !isHeld(stopped))) return;
-    if (!stopped.isUnconfirmed) this.#store.bookings.reportOpenRequests(id);
+    if (!stopped.isUnconfirmed) {
+      this.#store.bookings.reportOpenRequests(id);
+      for (const row of this.#store.bookings.pendingPages(id))
+        this.#store.bookings.interrupted(row.attempt);
+    }
     this.#store.bookings.remind(id, stopped.isUnconfirmed);
     const warning = stopped.isUnconfirmed ? this.#store.bookings.deletedReceipt(id) : undefined;
     for (let receipt; (receipt = this.#store.nextReceipt(id));) {

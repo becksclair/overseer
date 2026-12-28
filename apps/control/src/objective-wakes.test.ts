@@ -2311,3 +2311,182 @@ test("a grant ending without a reply wakes the goal to report", async () => {
   expect(messages).toEqual(["No reply from Ana."]);
   expect(w.runs).toHaveLength(1);
 });
+
+async function submittedTable() {
+  const messages: string[] = [];
+  const w = world({
+    deliver:
+      ({ message }) =>
+      () =>
+        void messages.push(message!),
+  });
+  const id = await w.create({
+    title: "Dinner",
+    goal: "Two seats",
+    next: { kind: "wake", at: iso(1) },
+  });
+  const offer = "Table for two at Plum on Friday at 19:00";
+  const grant = w.store.allowGrant(
+    id,
+    {
+      expectedRevision: w.read(id).revision,
+      grant: { what: offer, actions: ["book"], contacts: [{ role: "a nearby restaurant" }] },
+    },
+    w.asked(offer),
+  );
+  if (!grant.ok) throw Error(grant.reason);
+  await w.at(1);
+  const run = w.runs[0]!;
+  const attempt = "plum";
+  expect(
+    w.store.bookings.claim(
+      run.objective,
+      {
+        attempt,
+        offer,
+        booking: true,
+        contact: 0,
+        destination: { kind: "site", origin: "https://plum.example" },
+      },
+      run.signal,
+    ),
+  ).toMatchObject({ kind: "claimed" });
+  await w.store.bookings.submitPage(attempt, async () => ({}));
+  return { w, id, run, messages, attempt, offer };
+}
+
+test.each(["pause", "end", "delete"] as const)(
+  "stopping after the click reaches the owner once before a restart (%s)",
+  async (mode) => {
+    const { w, id, run, messages, offer } = await submittedTable();
+    const expectedRevision = w.read(id).revision;
+    if (mode === "pause") w.store.pause(id, { expectedRevision }, owner);
+    else if (mode === "end")
+      w.store.end(id, { expectedRevision, state: "stopped", result: { text: "Stop now" } }, owner);
+    else {
+      startSession(w.ledger, "other");
+      beginDeletion(w.ledger, "other", "today")();
+    }
+    await settle();
+    expect(run.signal.aborted).toBe(true);
+    await run.finish(failed("Stopped"));
+    expect(messages).toEqual([expect.stringContaining("may have gone through")]);
+    if (mode === "delete") {
+      expect(messages[0]).not.toContain("Plum");
+      expect(messages[0]).not.toContain("plum.example");
+    } else expect(messages[0]).toContain(offer);
+    await w.restart(2);
+    w.store.bookings.recoverPages();
+    await w.at(3 * 24 * 60);
+    expect(messages).toHaveLength(1);
+    expect(w.runs).toHaveLength(1);
+    expect(w.errors).toEqual([]);
+  },
+);
+
+test("the run cannot close a goal while the reservation is unresolved", async () => {
+  const { w, id, run } = await submittedTable();
+  expect(
+    run.refusal(
+      { revision: w.read(id).revision, end: { state: "done", result: { text: "Reserved" } } },
+      { sources: [] },
+    ),
+  ).toContain("reservation is unresolved");
+  expect(w.read(id).state).toBe("active");
+});
+
+test.each([true, false])(
+  "one report after a confirmed table, lost click response %s",
+  async (lost) => {
+    const { w, id, run, messages, attempt } = await submittedTable();
+    const { bookings } = w.store;
+    if (lost) bookings.interrupted(attempt);
+    bookings.settle(bookings.get(attempt)!, "booked", "Reference PLUM");
+    const message = "You have a table for two at Plum on Friday.";
+    await run.finish({
+      ...saw("Booked"),
+      decision: {
+        revision: w.read(id).revision,
+        message,
+        reportedBookings: [{ attempt, state: "booked" }],
+        end: { state: "done", result: { text: "Booked" } },
+      },
+    });
+    expect(w.read(id).state).toBe("done");
+    expect(w.store.nextReceipt(id)).toBeNull();
+    await w.restart(2);
+    expect(messages).toEqual([message]);
+    expect(w.errors).toEqual([]);
+  },
+);
+
+test("a receipt arriving during the run wakes it even if it just chose to wait", async () => {
+  const { w, id, run, attempt } = await submittedTable();
+  w.store.bookings.interrupted(attempt);
+  await run.finish({
+    ...saw("No answer"),
+    decision: {
+      revision: w.read(id).revision,
+      progress: { next: { kind: "waiting", for: "person", text: "Waiting on Plum" } },
+    },
+  });
+  await w.restart(2);
+  expect(w.runs.at(-1)?.receipt?.evidenceId).toBe(w.read(id).evidence[0]?.id);
+  expect(w.runs.length).toBeGreaterThan(1);
+  expect(w.errors).toEqual([]);
+});
+
+test.each(["booked", "cancelled"] as const)(
+  "a stop before the report preserves a %s reservation through restart",
+  async (state) => {
+    const { w, id, run, messages, attempt } = await submittedTable();
+    const { bookings } = w.store;
+    bookings.settle(bookings.get(attempt)!, "booked", "Friday at Plum.");
+    if (state === "cancelled")
+      bookings.settle(bookings.get(attempt)!, "cancelled", "Plum confirmed cancellation.");
+    w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+    await settle();
+    await run.finish(failed("Stopped"));
+    await w.restart(2);
+    await w.at(3 * 24 * 60);
+    expect(messages).toEqual([expect.stringContaining(state + ":")]);
+    expect(w.errors).toEqual([]);
+  },
+);
+
+test.each(["quiet", "other news", "reported"])(
+  "a lost response remains news after %s only if the owner wasn't told",
+  async (mode) => {
+    const { w, id, run, messages, attempt } = await submittedTable();
+    const { bookings } = w.store;
+    bookings.interrupted(attempt);
+    const receipt = w.store.nextReceipt(id)!;
+    w.store.received(id, receipt.evidenceId);
+    const message =
+      mode === "quiet"
+        ? undefined
+        : mode === "other news"
+          ? "Ana replied."
+          : "The table may already be booked.";
+    await run.finish({
+      ...saw("No answer"),
+      decision: {
+        revision: w.read(id).revision,
+        message,
+        reportedBookings: mode === "reported" ? [{ attempt, state: "checking" }] : undefined,
+        progress: { next: { kind: "waiting", for: "person", text: "Waiting on Plum" } },
+      },
+    });
+    expect(w.store.nextReceipt(id)).toBeNull();
+    w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+    await settle();
+    await w.restart(2);
+    w.store.bookings.recoverPages();
+    await w.at(3 * 24 * 60);
+    expect(messages).toEqual([
+      ...(message ? [message] : []),
+      ...(mode === "reported" ? [] : [expect.stringContaining("may have gone through")]),
+    ]);
+    expect(w.errors).toEqual([]);
+  },
+);

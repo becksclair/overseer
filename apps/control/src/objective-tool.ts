@@ -282,6 +282,7 @@ export class ObjectiveTool {
               ...(!opened.objective.isUnconfirmed && {
                 orders: this.ledger.objectives.purchases.orders(request.id),
                 pendingOrders: this.ledger.objectives.purchases.pending(request.id),
+                reservations: this.ledger.objectives.bookings.history(request.id),
               }),
             },
           }
@@ -300,9 +301,18 @@ export class ObjectiveTool {
       } else if (result.reason === "unseen") this.#seenOpen = result.open.map(({ id }) => id);
       if (result.ok) {
         const pendingOrders = this.ledger.objectives.purchases.pending(result.objective.id);
+        const pendingReservations = this.ledger.objectives.bookings.pendingPages(
+          result.objective.id,
+        );
         return {
           ...result,
           objective: previewLookups(result.objective),
+          ...(!result.objective.isUnconfirmed &&
+            pendingReservations.length && {
+              pendingReservations,
+              reservationNotice:
+                "A reservation may exist. Stopping does not undo a booking. Tell the owner and check for confirmation.",
+            }),
           ...(pendingOrders.length && {
             pendingOrders,
             notice:

@@ -6955,6 +6955,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   const bookings = ledger.objectives.bookings;
+  bookings.recoverPages();
   const purchases = ledger.objectives.purchases;
   const objectiveMessages =
     options.objectiveBrain && options.whatsappRead && options.whatsappCall
