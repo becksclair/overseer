@@ -21,6 +21,7 @@ import { lentSources } from "./source-labels.ts";
 
 /** The request that is answered, and what the thread drew on by now. The host says so. */
 export type ObjectiveRequest = {
+  silent?: boolean;
   turn?: TurnRef;
   earlier?: TurnRef[];
   sources: Sources;
@@ -143,6 +144,7 @@ export class ThreadObjectives {
 
   /** Undefined once something that this request was given was taken back, or its thread is over. */
   #author({
+    silent,
     turn,
     sources,
     earlier = [],
@@ -159,6 +161,7 @@ export class ThreadObjectives {
     if ([...this.#given.keys()].some((id) => !read.includes(id))) return undefined;
     return {
       by: "kate",
+      ...(silent && { revisesInstructions: true }),
       ...(turn && { turn }),
       ...(phoneCall && { phoneCall }),
       sources: joinSources([sources, ...this.#given.values()]),

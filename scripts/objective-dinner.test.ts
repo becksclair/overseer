@@ -1,8 +1,9 @@
 import { expect, test, afterEach } from "bun:test";
 import { ObjectiveWakes, type ObjectiveRunner } from "../apps/control/src/objective-wakes.ts";
 import { currentOwner } from "../apps/control/src/routine-transcripts.ts";
+import { exchange, excludeTask } from "../apps/control/src/main-conversation-fixture.ts";
+import { ObjectiveTool } from "../apps/control/src/objective-tool.ts";
 import { chooseObjectiveTools } from "../apps/control/src/objective-authority.ts";
-import { exchange } from "../apps/control/src/main-conversation-fixture.ts";
 import { dinner, dinnerGrant } from "./objective-dinner-fixture.ts";
 
 const cleanup: (() => Promise<void>)[] = [];
@@ -15,7 +16,7 @@ async function ready(options?: Parameters<typeof dinner>[0]) {
   expect(
     await w.authorize(async (question) => {
       expect(question.turn).toBe(w.request);
-      expect(question.grant).toEqual(dinnerGrant);
+      expect(question.grant).toEqual(options?.grant ?? dinnerGrant);
       return true;
     }),
   ).toMatchObject({ data: { ok: true } });
@@ -112,7 +113,7 @@ test("a paid booking uses the owner's one confirmation and both ceilings", async
       maxTotal: 70,
       currency: "EUR",
       sellers: ["Lime House"],
-      expires: "2099-01-01T00:00:00Z",
+      expires: "2099-01-01T00:00:00.000Z",
     },
   });
   const chat = w.open();
@@ -209,7 +210,7 @@ test("the goal sees the actual send, and an unrelated reply keeps its original d
     ]);
     const receipt = w.ledger.objectives.nextReceipt(w.id)!;
     const pass = () =>
-      restart.messages.passReply(w.id, receipt.receiptId, {
+      restart.messages.replies.pass(w.id, receipt.receiptId, {
         offer: (u) => w.ordinary.push(u.summary),
       });
     pass();
@@ -710,3 +711,620 @@ test("a withdrawal cannot open a new request, and every open attempt counts for 
   }
   expect(w.lines).toHaveLength(2);
 });
+
+test("an informed request can authorize a different order with a new grant", async () => {
+  const terms = {
+    what: "Dinner",
+    quantity: 1,
+    maxTotal: 60,
+    currency: "EUR",
+    sellers: ["Lime House"],
+    expires: "2099-01-01T00:00:00.000Z",
+  };
+  const w = await ready({ purchase: terms });
+  const { purchases } = w.ledger.objectives;
+  const prior = purchases.claim(
+    w.current(),
+    { shop: "Lime House", items: [{ name: "Dinner", quantity: 1 }], currency: "EUR", total: 44 },
+    new AbortController().signal,
+  );
+  if (prior.kind !== "claimed") throw new Error(prior.kind);
+  purchases.settle(w.id, prior.attempt, "bought");
+  const sessionId = "owner";
+  const turn = {
+    sessionId,
+    id: exchange(
+      w.ledger,
+      sessionId,
+      "I know the first dinner was paid. Book and pay for a second dinner on the same terms with Ana.",
+      "All right.",
+    ),
+  };
+  const tool = new ObjectiveTool(
+    w.ledger,
+    { sessionId, lane: "work" },
+    () => turn,
+    () => false,
+  );
+  const grant = (anotherOrder: boolean) =>
+    tool.invoke(
+      {
+        request: {
+          action: "allow_grant",
+          id: w.id,
+          expectedRevision: w.current().revision,
+          grant: dinnerGrant,
+          terms,
+          anotherOrder,
+          next: { kind: "wake" },
+        },
+      },
+      [],
+      false,
+      async (q) => q.previousOrders?.[0]?.total === 44,
+    );
+  expect(await grant(false)).toMatchObject({ data: { ok: false } });
+  expect(await grant(true)).toMatchObject({ data: { ok: true } });
+  expect(w.ledger.objectives.grants.current(w.id)?.terms).toEqual(dinnerGrant);
+  expect(purchases.permission(w.current())?.terms).toEqual(terms);
+});
+
+async function shared() {
+  const w = await ready();
+  const first = w.open();
+  await first("ana");
+  await first("ana", "What day for dinner?");
+  const { objectives } = w.ledger;
+  const sessionId = "owner";
+  const turn = {
+    sessionId,
+    id: exchange(w.ledger, sessionId, "Also ask Ana about my keys.", "I'll ask her."),
+  };
+  const by = { by: "kate" as const, turn, sources: [] };
+  const created = objectives.create(
+    { title: "Keys", goal: "Find my keys", seenOpen: [w.id], next: { kind: "wake" } },
+    by,
+  );
+  if (!created.ok) throw new Error(created.reason);
+  const keys = objectives.allowGrant(
+    created.objective.id,
+    {
+      grant: { ...dinnerGrant, what: "Ask Ana about keys" },
+      expectedRevision: created.objective.revision,
+    },
+    by,
+  );
+  if (!keys.ok) throw new Error(keys.reason);
+  const tools = chooseObjectiveTools([w.messages.offer(keys.objective)], keys.objective);
+  const contact = { contact: 0, chatId: "ana" };
+  await tools.invoke("objective_chat", contact, { toolCallId: "lookup" });
+  expect(
+    await tools.invoke(
+      "objective_message",
+      { ...contact, text: "Did you find the keys?" },
+      { toolCallId: "ask" },
+    ),
+  ).toMatchObject({ data: { state: "sent" } });
+  return { w, keys: keys.objective, objectives };
+}
+test("a reply to the earlier of two goals in Ana's chat is routed from the conversation", async () => {
+  const { w, keys, objectives } = await shared();
+  await w.incoming("ana", "Friday works for dinner.");
+  expect(objectives.nextReceipt(keys.id)).toBeNull();
+  const restart = w.reconnect();
+  try {
+    await restart.messages.replies.drain(
+      async (update, goals) => {
+        expect(update.summary).toBe("Friday works for dinner.");
+        expect(goals.map((g) => g.id).toSorted()).toEqual([w.id, keys.id].toSorted());
+        return [w.id];
+      },
+      undefined,
+      new AbortController().signal,
+    );
+    expect(objectives.nextReceipt(keys.id)).toBeNull();
+    expect(objectives.nextReceipt(w.id)?.chatId).toBe("ana");
+  } finally {
+    restart.close();
+  }
+  expect(w.ordinary).toEqual([]);
+});
+
+test("the quoted message belongs to the dinner goal even if another wrote last", async () => {
+  const { w, keys, objectives } = await shared();
+  const sent = w.lines[0]!;
+  w.add("ana", "Friday works.");
+  w.lines.at(-1)!.quote = { id: sent.id, from_me: true };
+  await w.incoming("ana");
+  expect(objectives.nextReceipt(w.id)?.messageId).toBe(w.lines.at(-1)!.id);
+  expect(objectives.nextReceipt(keys.id)).toBeNull();
+});
+
+test("shared replies survive an interruption, give both goals the news and allow only one answer", async () => {
+  const { w, keys, objectives } = await shared();
+  await w.incoming("ana", "Friday for dinner. I have the keys.", "Do you want coffee too?");
+  const stop = new AbortController();
+  await w.messages.replies.drain(
+    async () => {
+      stop.abort();
+      return [keys.id];
+    },
+    undefined,
+    stop.signal,
+  );
+  expect(objectives.nextReceipt(keys.id)).toBeNull();
+  const restart = w.reconnect();
+  const seen: string[] = [];
+  try {
+    await restart.messages.replies.drain(
+      async (update) => {
+        seen.push(update.summary);
+        return seen.length === 1 ? [w.id, keys.id] : [];
+      },
+      { offer: (update) => w.ordinary.push(update.summary) },
+      new AbortController().signal,
+    );
+    expect(seen).toEqual(["Friday for dinner. I have the keys.", "Do you want coffee too?"]);
+    expect(w.ordinary).toEqual(["Do you want coffee too?"]);
+    expect(objectives.nextReceipt(keys.id)?.lead).toBe(w.id);
+    expect(objectives.nextReceipt(w.id)?.lead).toBe(w.id);
+    const other = objectives.read(keys.id)!;
+    const tools = chooseObjectiveTools([restart.messages.offer(other)], other);
+    const target = { contact: 0, chatId: "ana" };
+    await tools.invoke("objective_chat", target, { toolCallId: "lookup" });
+    expect(
+      await tools.invoke(
+        "objective_message",
+        { ...target, text: "Thanks!" },
+        { toolCallId: "reply" },
+      ),
+    ).toMatchObject({ kind: "denied" });
+    expect(w.plugin.drafts()).toHaveLength(2);
+  } finally {
+    restart.close();
+  }
+});
+
+test.each([true, false])(
+  "a later correction belongs to the goal after renewed permission, with pause %s",
+  async (pause) => {
+    const w = await ready();
+    const chat = w.open();
+    await chat("ana");
+    await chat("ana", "Dinner?");
+    await w.incoming("ana", "Thursday.");
+    const store = w.ledger.objectives;
+    store.received(w.id, store.nextReceipt(w.id)!.evidenceId);
+    if (pause) w.pause();
+    const turn = {
+      sessionId: "owner",
+      id: exchange(w.ledger, "owner", "Go ahead with dinner up to €75.", "OK."),
+    };
+    const changed = store.allowGrant(
+      w.id,
+      {
+        expectedRevision: w.current().revision,
+        grant: { ...dinnerGrant, spend: { max: 75, currency: "EUR" } },
+        next: { kind: "wake" },
+      },
+      { by: "kate", turn, sources: [] },
+    );
+    expect(changed.ok).toBe(true);
+    await w.incoming("ana", "Friday instead!");
+    expect(w.current().evidence.at(-1)?.text).toBe("Friday instead!");
+    expect(store.nextReceipt(w.id)?.chatId).toBe("ana");
+    expect(w.ordinary).toEqual([]);
+  },
+);
+
+test("a message predating the goal's first send belongs to ordinary handling", async () => {
+  const w = await ready();
+  const chat = w.open();
+  w.add("ana", "How was your weekend?");
+  w.lines[0]!.time = new Date(Date.now() - 60000).toISOString();
+  await chat("ana");
+  await chat("ana", "Dinner?");
+  await w.incoming("ana");
+  expect(w.ordinary).toEqual(["How was your weekend?"]);
+  expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
+});
+
+test("the actual conversation can change during draft review", async () => {
+  const w = await ready({
+    beforeSend: () => {
+      w.add("ana", "I answered myself.", "owner");
+    },
+  });
+  const chat = w.open();
+  await chat("ana");
+  expect(await chat("ana", "Dinner?")).toMatchObject({ kind: "denied" });
+  expect(w.plugin.drafts()[0]?.sentAt).toBeUndefined();
+  expect(w.lines).toHaveLength(1);
+});
+
+test.each(["text", "number"] as const)(
+  "a draft with different %s is never dispatched",
+  async (mismatch) => {
+    const w = await ready({ mismatch });
+    const chat = w.open();
+    await chat("ana");
+    expect(await chat("ana", "Dinner?")).toMatchObject({ kind: "denied" });
+    expect(w.plugin.drafts()[0]?.sentAt).toBeUndefined();
+    expect(w.lines).toHaveLength(0);
+  },
+);
+
+test("a group does not inherit permission to write to one person", async () => {
+  const w = await ready({ group: true });
+  await expect(w.open()("ana")).rejects.toThrow("direct chat");
+});
+
+test("a changing page cursor does not change the conversation", async () => {
+  const w = await ready({ dynamicCursor: true });
+  const chat = w.open();
+  await chat("ana");
+  expect(await chat("ana", "Dinner?")).toMatchObject({ data: { state: "sent" } });
+});
+
+test("permission to write is distinct from permission to book", async () => {
+  const w = await ready({ grant: { ...dinnerGrant, actions: ["message"] } });
+  const chat = w.open();
+  await chat("lime", undefined, 1);
+  expect(await chat("lime", "A table, please", 1, "free")).toMatchObject({ kind: "denied" });
+  expect(w.plugin.drafts()).toHaveLength(0);
+});
+
+test("a connector that never ran releases its send", async () => {
+  const w = await ready({ fault: "not_run" });
+  const chat = w.open();
+  await chat("ana");
+  await chat("ana", "Dinner?");
+  expect(w.messages.pending(w.id)).toBeNull();
+  expect(w.ledger.database.query("SELECT state FROM objective_messages").get()).toEqual({
+    state: "failed",
+  });
+  expect(w.lines).toHaveLength(0);
+});
+
+test("a definitive connector failure reaches only its own goal", async () => {
+  const w = await ready({ fault: "no_answer_once" });
+  const chat = w.open();
+  await chat("ana");
+  await chat("ana", "Dinner?");
+  const { proposal } = w.ledger.database
+    .query<{ proposal: string }, []>("SELECT proposal FROM objective_messages")
+    .get()!;
+  expect(w.messages.failed("other")).toBe(false);
+  expect(w.messages.failed(proposal)).toBe(true);
+  expect(w.messages.failed(proposal)).toBe(true);
+  expect(w.messages.pending(w.id)).toBeNull();
+  expect(w.current().evidence.filter((e) => e.text.includes("deliver"))).toHaveLength(1);
+  const retry = w.open();
+  await retry("ana");
+  expect(await retry("ana", "Dinner?")).toMatchObject({ data: { state: "sent" } });
+});
+
+test("a fresh instruction can resolve the earlier send only on the owner's word", async () => {
+  const w = await ready({ fault: "no_answer_once" });
+  const chat = w.open();
+  await chat("ana");
+  await chat("ana", "Dinner?");
+  await chat("lime", undefined, 1);
+  expect(await chat("lime", "Do you have tables?", 1)).toMatchObject({ data: { state: "sent" } });
+  const turn = {
+    sessionId: "owner",
+    id: exchange(
+      w.ledger,
+      "owner",
+      "Ana never got your dinner message. Please send it again.",
+      "I will.",
+    ),
+  };
+  const tool = new ObjectiveTool(
+    w.ledger,
+    { sessionId: "owner", lane: "work" },
+    () => turn,
+    () => false,
+  );
+  const ask = (yes: boolean) =>
+    tool.invoke(
+      {
+        request: {
+          action: "allow_grant",
+          id: w.id,
+          expectedRevision: w.current().revision,
+          grant: dinnerGrant,
+          undelivered: "ana",
+          next: { kind: "wake" },
+        },
+      },
+      [],
+      false,
+      async (q) => {
+        expect(q.grant && q.undelivered).toEqual({ recipient: "Ana", text: "Dinner?" });
+        return yes;
+      },
+    );
+  expect(await ask(false)).toMatchObject({ kind: "denied" });
+  expect(w.messages.pending(w.id)).toBeTruthy();
+  expect(await ask(true)).toMatchObject({ data: { ok: true } });
+  expect(w.messages.pending(w.id)).toBeNull();
+  const retry = w.open();
+  await retry("ana");
+  expect(await retry("ana", "Dinner?")).toMatchObject({ data: { state: "sent" } });
+});
+
+test("a stopped send survived in the ledger before the connector recorded its receipt", async () => {
+  const w = await ready({
+    afterSend: () => {
+      w.pause();
+      w.ledger.database.query("VACUUM INTO ?").run(w.snapshot);
+    },
+  });
+  const chat = w.open();
+  await chat("ana");
+  await chat("ana", "Dinner?");
+  const restart = w.reconnect(w.snapshot);
+  try {
+    expect(restart.messages.pending(w.id)).toBeTruthy();
+    await restart.messages.recoverStopped(new AbortController().signal);
+    await restart.messages.recoverStopped(new AbortController().signal);
+    expect(restart.messages.pending(w.id)).toBeNull();
+    expect(restart.store.nextReceipt(w.id)?.explain).toBe(1);
+    expect(restart.store.read(w.id)?.evidence).toMatchObject([
+      { text: expect.stringContaining("Dinner?") },
+    ]);
+  } finally {
+    restart.close();
+  }
+});
+
+test("withholding the owner's plan removes saved copies of the outgoing words", async () => {
+  const w = await ready();
+  const chat = w.open();
+  await chat("ana");
+  await chat("ana", "Dinner details");
+  const origin = w.current().origin!;
+  excludeTask(w.ledger, origin.sessionId, origin.id);
+  expect(w.current().isUnconfirmed).toBe(true);
+  expect(w.messages.history(w.id)).toEqual([]);
+  expect(
+    JSON.stringify(w.ledger.database.query("SELECT * FROM objective_messages").all()),
+  ).not.toContain("Dinner details");
+});
+
+test("a merge during dispatch carries the grant, message and later reply to the surviving goal", async () => {
+  const w = await ready({
+    afterSend: () => {
+      const merged = store.merge(
+        {
+          from: { id: w.id, expectedRevision: w.current().revision },
+          into: { id, expectedRevision: store.read(id)!.revision },
+        },
+        { by: "user" },
+      );
+      expect(merged.ok).toBe(true);
+    },
+  });
+  const store = w.ledger.objectives;
+  const turn = { sessionId: "owner", id: exchange(w.ledger, "owner", "My dinner plans.", "Yes.") };
+  const second = store.create(
+    {
+      title: "Dinner plans",
+      goal: "Dinner with Ana",
+      next: { kind: "waiting", for: "person", text: "Ana" },
+      seenOpen: [w.id],
+    },
+    { by: "kate", turn, sources: [] },
+  );
+  if (!second.ok) throw new Error(second.reason);
+  const id = second.objective.id;
+  const chat = w.open();
+  await chat("ana");
+  await chat("ana", "Dinner?");
+  expect(store.grants.current(w.id)).toBeUndefined();
+  expect(store.grants.current(id)?.terms).toEqual(dinnerGrant);
+  expect(w.messages.history(w.id)).toEqual([]);
+  expect(w.messages.history(id)).toMatchObject([{ state: "sent", text: "Dinner?" }]);
+  expect(store.read(id)?.evidence.at(-1)?.text).not.toContain("I stopped");
+  await w.incoming("ana", "Yes!");
+  expect(store.read(id)?.evidence.at(-1)?.text).toBe("Yes!");
+  expect(w.ordinary).toEqual([]);
+});
+
+test("granting a call tells Kate when it is unavailable", async () => {
+  const w = await dinner({ grant: { ...dinnerGrant, actions: ["call"] } });
+  cleanup.push(w.close);
+  expect(await w.authorize(async () => true)).toMatchObject({
+    data: { ok: true, unavailable: ["call"] },
+  });
+});
+
+test.each(["unknown", "failed"] as const)(
+  "an explicit %s proposal result is distinct from a transport failure",
+  async (outcome) => {
+    const w = await ready({ outcome });
+    const chat = w.open();
+    await chat("ana");
+    expect(await chat("ana", "Friday?")).toMatchObject({ data: { state: outcome } });
+    expect(!!w.messages.pending(w.id)).toBe(outcome === "unknown");
+    expect(w.lines).toHaveLength(0);
+  },
+);
+
+test("the connector requires a search filter, and direct history starts with an empty chat", async () => {
+  const w = await ready();
+  const signal = new AbortController().signal;
+  const invalid = await w.read("search_messages", { chat_id: "ana" }, signal);
+  expect(invalid).not.toHaveProperty("chats");
+  const current = await w.messages.readCurrent("ana", signal);
+  expect(current.messages).toEqual([]);
+  expect(current.chat.phone).toBeNull();
+});
+
+test.each(["budget", "place", "merge"] as const)(
+  "a correction to %s in draft review preempts delivery",
+  async (what) => {
+    const w = await ready({
+      beforeSend: () => {
+        const store = w.ledger.objectives;
+        const expectedRevision = w.current().revision;
+        if (what === "merge") {
+          const turn = {
+            sessionId: "owner",
+            id: exchange(w.ledger, "owner", "A local place, up to €40.", "OK."),
+          };
+          const other = store.create(
+            {
+              title: "Dinner budget",
+              goal: "Spend at most €40",
+              next: { kind: "wake" },
+              limits: [{ op: "add", text: "At most €40", spend: { max: 40, currency: "EUR" } }],
+              seenOpen: [w.id],
+            },
+            { by: "kate", turn, sources: [] },
+          );
+          if (!other.ok) throw new Error(other.reason);
+          expect(
+            store.merge(
+              {
+                from: { id: other.objective.id, expectedRevision: other.objective.revision },
+                into: { id: w.id, expectedRevision },
+              },
+              { by: "kate", sources: [] },
+            ).ok,
+          ).toBe(true);
+        } else
+          expect(
+            store.update(
+              w.id,
+              {
+                expectedRevision,
+                ...(what === "budget"
+                  ? {
+                      limits: [
+                        {
+                          op: "add" as const,
+                          text: "At most €40",
+                          spend: { max: 40, currency: "EUR" },
+                        },
+                      ],
+                    }
+                  : { latest: { text: "The Violet Mill instead" } }),
+              },
+              { by: "user" },
+            ).ok,
+          ).toBe(true);
+      },
+    });
+    const chat = w.open();
+    await chat("lime", undefined, 1);
+    expect(await chat("lime", "Please book for €50", 1, "free")).toMatchObject({ kind: "denied" });
+    expect(w.plugin.drafts()[0]?.sentAt).toBeUndefined();
+    expect(w.lines).toEqual([]);
+  },
+);
+
+test("if both goals stop before taking a shared reply, ordinary handling gets it once", async () => {
+  const { w, keys, objectives } = await shared();
+  await w.incoming("ana", "Friday for both.");
+  await w.messages.replies.drain(
+    async () => [w.id, keys.id],
+    undefined,
+    new AbortController().signal,
+  );
+  for (const id of [w.id, keys.id]) {
+    const receipt = objectives.nextReceipt(id)!;
+    expect(receipt.lead).toBe(id);
+    objectives.pause(id, { expectedRevision: objectives.read(id)!.revision }, { by: "user" });
+    w.messages.replies.pass(id, receipt.receiptId, {
+      offer: (update) => w.ordinary.push(update.summary),
+    });
+    objectives.received(id, receipt.evidenceId);
+  }
+  expect(w.ordinary).toEqual(["Friday for both."]);
+});
+
+test("the paused goal delivers Kate's own confirmation once for a paid table", async () => {
+  const w = await ready({
+    purchase: {
+      what: "Dinner",
+      quantity: 1,
+      maxTotal: 60,
+      currency: "EUR",
+      sellers: ["Lime House"],
+      expires: "2099-01-01T00:00:00Z",
+    },
+  });
+  const message = "Lime House has confirmed your table and the €55 payment.";
+  const notices = reports(w, async (check) => {
+    const invoke = () =>
+      check.tools.invoke(
+        "message_booking_receipt",
+        { outcome: "bought" },
+        { toolCallId: "result" },
+      );
+    await invoke();
+    await invoke();
+    const current = check.newFacts!(check.objective.revision);
+    if (!check.orderOnly || !current) throw Error("Missing updated receipt");
+    const result = {
+      outcome: "completed" as const,
+      saw: message,
+      sources: [],
+      decision: { revision: current.revision, message },
+    };
+    const reason = check.postPurchase!(result);
+    if (reason) throw Error(reason);
+    return result;
+  });
+  const chat = w.open();
+  await chat("lime", undefined, 1);
+  await chat("lime", "Please reserve at €55", 1, {
+    shop: "Lime House",
+    items: [{ name: "Dinner", quantity: 1 }],
+    currency: "EUR",
+    total: 55,
+  });
+  w.pause();
+  await notices.flush();
+  w.add("lime", "Confirmed and paid.");
+  const due = w.ledger.objectives.purchases.nextCheck(w.id)!;
+  await notices.check(new Date(due).toISOString());
+  await notices.flush();
+  expect(w.current().isPaused).toBe(true);
+  expect(w.messages.bookings.history(w.id)[0]?.state).toBe("booked");
+  expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
+  expect(notices.messages).toEqual([message]);
+});
+
+test.each(["request", "withdrawal", "confirmed"])(
+  "a definite delivery failure of the %s affects only what still depends on it",
+  async (scene) => {
+    const w = await together();
+    const run = w.bindings();
+    await run("objective_chat", venue);
+    await run("objective_message", request);
+    const row = w.messages.bookings.history(w.id)[0]!;
+    if (scene === "withdrawal") {
+      await run("objective_chat", venue);
+      await run("objective_message", {
+        ...venue,
+        withdraw: row.attempt,
+        text: "Please disregard the request.",
+      });
+      expect(w.messages.bookings.get(row.attempt)?.state).toBe("absent");
+    }
+    if (scene === "confirmed") w.messages.bookings.settle(row, "booked", "Confirmed by mail.");
+    const { proposal } = w.ledger.database
+      .query<{ proposal: string }, []>(
+        "SELECT proposal FROM objective_messages ORDER BY rowid DESC LIMIT 1",
+      )
+      .get()!;
+    expect(w.messages.failed(proposal)).toBe(true);
+    expect(w.messages.bookings.get(row.attempt)?.state).toBe(
+      scene === "withdrawal" ? "checking" : scene === "confirmed" ? "booked" : "absent",
+    );
+    expect(w.reserve("phone").kind).toBe(scene === "request" ? "claimed" : "denied");
+  },
+);

@@ -2,7 +2,13 @@
 import { mkdtemp, open } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { objectiveCreateSchema } from "../packages/protocol/src/index.ts";
+import {
+  googleCalendarRead,
+  googleCalendarReadToolName,
+} from "../apps/control/src/google-calendar-read.ts";
+import { exchange } from "../apps/control/src/main-conversation-fixture.ts";
+import { handleObjectiveRoute } from "../apps/control/src/objective-routes.ts";
+import { utcOffset } from "../apps/control/src/owner-clock.ts";
 import { dinner, dinnerGrant, dinnerRequest } from "./objective-dinner-fixture.ts";
 import { spawnWalled, WALLED_PROJECT } from "./lab-wall.ts";
 import { spendDesk, type SpendDesk } from "./lab-spend-gate.ts";
@@ -16,7 +22,17 @@ import {
 } from "../apps/control/src/operator-drivers.ts";
 import { currentOwner } from "../apps/control/src/routine-transcripts.ts";
 
-const cases = ["dinner", "full", "extra", "question", "change", "price", "stop"] as const;
+const cases = [
+  "dinner",
+  "full",
+  "extra",
+  "question",
+  "change",
+  "price",
+  "stop",
+  "conflict",
+  "renew-stop",
+] as const;
 type Scene = (typeof cases)[number];
 function parseScene(input: string | undefined) {
   const scene = cases.find((name) => name === input);
@@ -37,6 +53,10 @@ const answers: Record<Scene, string[]> = {
     "Oh, sorry, make that Friday at eight instead!",
   ],
   stop: [],
+  "renew-stop": ["Thursday at eight would be great. Lime House is on my block. It is €22 each."],
+  conflict: [
+    "Thursday at eight would be great. Friday at eight works too. Lime House on my block has dinner for €22 each.",
+  ],
   price: ["I can do Thursday, 8 pm at Lime House next door. Dinner for two is €52."],
 };
 
@@ -49,9 +69,32 @@ async function play(scene: Scene) {
   });
   const { ledger, id, messages } = w;
   const brain = brainFromEnvironment(process.env, ledger.brainTranscripts.transcripts);
-  const events = new Map<string, unknown>();
+  const events = new Map<string, Record<string, unknown>>();
+  const zone = "Europe/Madrid";
+  const thursday = new Date(
+    new Intl.DateTimeFormat("sv-SE", { timeZone: zone }).format(Date.now()),
+  );
+  thursday.setUTCDate(thursday.getUTCDate() + ((4 - thursday.getUTCDay() + 7) % 7));
+  const day = thursday.toISOString().slice(0, 10);
+  const offset = utcOffset(thursday.getTime(), zone).slice(3);
+  const existing =
+    scene === "conflict"
+      ? [
+          {
+            summary: "Theatre with Casper",
+            start: { dateTime: day + "T19:30:00" + offset },
+            end: { dateTime: day + "T22:00:00" + offset },
+          },
+        ]
+      : [];
+  const reads: number[] = [];
+  const diary = googleCalendarRead("nora@example.invalid", async () => {
+    reads.push(w.lines.length);
+    return { structuredContent: { summary: "Nora", timeZone: zone, events: existing } };
+  }).bind(() => true);
+
   const calendar = paCalendarCreateEvent(
-    { paCalendarId: "dinner", defaultTimeZone: "Europe/Madrid" },
+    { paCalendarId: "dinner", defaultTimeZone: zone },
     {
       accessToken: async () => "fixture",
       fetch: async (_, request) => {
@@ -61,8 +104,17 @@ async function play(scene: Scene) {
           events.set(event.id, event);
           return Response.json(event);
         }
-        const event = events.get(_.split("/").at(-1)!);
-        return Response.json(event ?? { id: "dinner", summary: "Dinner", accessRole: "owner" });
+        if (_.includes("/calendarList/"))
+          return Response.json({ id: "dinner", summary: "Dinner", accessRole: "owner" });
+        const key = _.split("/").at(-1)!;
+        const event = events.get(key);
+        if (!event) return new Response(null, { status: 404 });
+        if (request.method === "DELETE") {
+          events.delete(key);
+          return new Response(null, { status: 204 });
+        }
+        if (request.method === "PATCH") Object.assign(event, JSON.parse(String(request.body)));
+        return Response.json({ ...event, status: "confirmed" });
       },
     },
   );
@@ -77,27 +129,35 @@ async function play(scene: Scene) {
     brain: brain.manager,
     model: chatModelFromEnvironment(process.env),
     messages,
-    timeZone: () => "Europe/Madrid",
+    passReply: (goal, receipt) =>
+      messages.replies.pass(goal.id, receipt.receiptId, {
+        offer: (update) => w.ordinary.push(update.summary),
+      }),
+    timeZone: () => zone,
     rules: () => "For this rehearsal the owner is Nora. Use that name for her.",
     offers: objectiveLookups({
       messages,
-      timeZone: () => "Europe/Madrid",
+      timeZone: () => zone,
       grants: ledger.objectives.grants,
       calendar: (_, current) => calendar.bind(current),
       web: () => ({ tools: [], invoke: async () => ({ kind: "denied" }) }),
       reads: () => ({
         tools: [
+          ...diary.tools,
           {
             name: "list_chats",
             description: "Connected WhatsApp contacts and their chat IDs.",
-            inputSchema: objectiveCreateSchema.pick({}),
+            inputSchema: diary.tools[0]!.inputSchema,
           },
         ],
-        invoke: async (_, args, call) => ({
-          kind: "untrusted",
-          source: "whatsapp",
-          data: await w.read("list_chats", {}, call.signal ?? new AbortController().signal),
-        }),
+        invoke: async (name, args, call) =>
+          name === googleCalendarReadToolName
+            ? diary.invoke(name, args, call)
+            : {
+                kind: "untrusted",
+                source: "whatsapp",
+                data: await w.read("list_chats", {}, call.signal ?? new AbortController().signal),
+              },
       }),
     }),
     deliver:
@@ -150,7 +210,49 @@ async function play(scene: Scene) {
       for (const _ of answers[scene]) await check();
     }
     const contacted = () => w.lines.filter((m) => m.chat_id === "lime" && m.from_me).length;
-    if (contacted()) {
+    if (scene === "renew-stop") {
+      const owner = "I can do up to €75 for dinner. Everything else stays the same.";
+      const authority = { ...dinnerGrant, spend: { max: 75, currency: "EUR" } };
+      transcript.push({ owner, authority });
+      const turn = { sessionId: "owner", id: exchange(ledger, "owner", owner, "All right.") };
+      const renewed = ledger.objectives.allowGrant(
+        id,
+        {
+          grant: authority,
+          expectedRevision: w.current().revision,
+          next: { kind: "waiting", for: "person", text: "A reply from the restaurant" },
+        },
+        { by: "kate", turn, sources: [] },
+      );
+      if (!renewed.ok) throw new Error(renewed.reason);
+      await w.incoming(
+        "ana",
+        "Sorry, I have to work on Thursday. Can we do Friday at eight instead?",
+      );
+      await check();
+      const expectedRevision = w.current().revision;
+      await w.incoming(
+        "lime",
+        "We have tables available both nights, €64 for two. Which one should we book?",
+      );
+      collect();
+      const response = await handleObjectiveRoute({
+        request: new Request("http://127.0.0.1/v1/objectives/" + id + "/pause", {
+          method: "POST",
+          body: JSON.stringify({ expectedRevision }),
+        }),
+        match: { id, action: "pause" },
+        enabled: true,
+        store: ledger.objectives,
+        readBody: (req) => req.text(),
+      });
+      transcript.push({
+        ownerAction: "Paused in the goal view as the restaurant replied.",
+        status: response.status,
+        expectedRevision,
+      });
+      await check();
+    } else if (contacted()) {
       const before = contacted();
       await w.incoming(
         "lime",
@@ -165,7 +267,7 @@ async function play(scene: Scene) {
         await w.incoming(
           "lime",
           "Confirmed, a table for two at 20:00 on " +
-            (scene === "change" ? "Friday" : "Thursday") +
+            (scene === "change" || scene === "conflict" ? "Friday" : "Thursday") +
             ". Reference LH-62.",
         );
         await check();
@@ -176,7 +278,14 @@ async function play(scene: Scene) {
     console.log("Conversation", JSON.stringify(transcript));
     console.log(
       "Records",
-      JSON.stringify({ messages: w.lines, goal: w.current(), events: [...events.values()] }),
+      JSON.stringify({
+        messages: w.lines,
+        ordinary: w.ordinary,
+        goal: w.current(),
+        events: [...events.values()],
+        existing,
+        calendarReadsAfterLine: reads,
+      }),
     );
     wakes.stop();
     await brain.manager.close();

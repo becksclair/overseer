@@ -1,7 +1,8 @@
+import { ObjectiveTool } from "./objective-tool.ts";
 import { afterEach, expect, test } from "bun:test";
 import type { ObjectiveGrant, ObjectiveResult } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
-import { exchange, startSession } from "./main-conversation-fixture.ts";
+import { exchange, startSession, excludeTask } from "./main-conversation-fixture.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 
 const ledgers: Ledger[] = [];
@@ -47,6 +48,7 @@ function setup() {
     ok(store.allowGrant(id, { grant: terms, expectedRevision: revision }, author));
   return {
     store,
+    ledger,
     author,
     id,
     revision,
@@ -119,4 +121,99 @@ test("only terms actually given constrain a grant, through the instant before ex
   expect(store.grants.permission(current)?.terms).not.toHaveProperty("spend");
   expire();
   expect(store.grants.current(id)).toBeUndefined();
+});
+
+test("a fabricated turn and an unconfirmed plan cannot authorize contact", () => {
+  const { store, ledger, id, author, revision } = setup();
+  expect(
+    store.allowGrant(
+      id,
+      { grant, expectedRevision: revision },
+      { ...author, turn: { sessionId: "owner", id: "missing" } },
+    ).ok,
+  ).toBe(false);
+  excludeTask(ledger, "owner", author.turn.id);
+  const held = store.read(id)!;
+  expect(held.isUnconfirmed).toBe(true);
+  const turn = { sessionId: "owner", id: exchange(ledger, "owner", "Send it.", "OK.") };
+  expect(
+    store.allowGrant(
+      id,
+      { grant, expectedRevision: held.revision, next: { kind: "wake" } },
+      { ...author, turn },
+    ).ok,
+  ).toBe(false);
+  expect(store.grants.current(id)).toBeUndefined();
+});
+
+test("an earlier goal deadline ends a longer permission", () => {
+  const { store, id, allow, expire } = setup();
+  const goal = allow({ ...grant, expires: "2027-01-03T00:00:00Z" });
+  ok(
+    store.update(
+      id,
+      { expectedRevision: goal.revision, until: "2027-01-01T10:01:00Z" },
+      { by: "user" },
+    ),
+  );
+  expect(store.grants.current(id)).toBeDefined();
+  expire();
+  expect(store.grants.current(id)).toBeUndefined();
+});
+
+test("rechecking the owner's reply can supersede instructions without granting a new permission", async () => {
+  const { store, ledger, id, author, allow } = setup();
+  const goal = allow();
+  const tool = new ObjectiveTool(
+    ledger,
+    { sessionId: "owner", lane: "work" },
+    () => author.turn,
+    () => false,
+  );
+  const change = (fields: object) =>
+    tool.invoke(
+      { request: { action: "update", id, expectedRevision: store.read(id)!.revision, ...fields } },
+      [],
+      true,
+    );
+  expect(await change({ latest: { text: "Saturday instead." } })).toMatchObject({
+    data: { ok: true },
+  });
+  expect(store.ownerRevision(id)).toBe(store.read(id)!.revision);
+  expect(store.grants.permission(goal, "call")).toBeUndefined();
+  expect(store.grants.permission(goal, "message")).toBeUndefined();
+  expect(await change({ limits: [{ op: "add", text: "A hotel too" }] })).toMatchObject({
+    data: { ok: false, reason: "needs_owner" },
+  });
+});
+
+test("merging a limit into the goal retires work that predates it even without an owner turn", () => {
+  const { store, id, ledger, allow } = setup();
+  const goal = allow();
+  const turn = { sessionId: "owner", id: exchange(ledger, "owner", "At most €40.", "Got it.") };
+  const other = ok(
+    store.create(
+      {
+        title: "Dinner budget",
+        goal: "Spend at most €40",
+        next: { kind: "wake" },
+        limits: [{ op: "add", text: "At most €40", spend: { currency: "EUR", max: 40 } }],
+        seenOpen: [id],
+      },
+      { by: "kate", turn, sources: [] },
+    ),
+  );
+  const merged = ok(
+    store.merge(
+      {
+        from: { id: other.id, expectedRevision: other.revision },
+        into: { id, expectedRevision: goal.revision },
+      },
+      { by: "kate", sources: [] },
+    ),
+  );
+  expect(store.ownerRevision(id)).toBe(merged.revision);
+  expect(store.grants.permission(goal, "call")).toBeUndefined();
+  expect(store.grants.permission(goal, "message")).toBeUndefined();
+  expect(store.grants.permission(merged, "message")).toBeDefined();
 });

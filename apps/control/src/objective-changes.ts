@@ -23,6 +23,8 @@ import { lentSources } from "./source-labels.ts";
 
 /** Who writes, in which turn, and what they had read by then. The host says so, never the model. */
 export type ObjectiveAuthor = {
+  /** A conversation correction or merge can invalidate earlier instructions without granting anything. */
+  revisesInstructions?: boolean;
   /** The owner's turn that this answers. */
   turn?: TurnRef;
   /** The host binds a saved owner turn to the unlocked call that carried it. */
@@ -390,7 +392,13 @@ export function absorb(into: Objective, other: Objective): Objective {
   return {
     ...into,
     state: first ? "waiting" : "active",
-    limits: [...into.limits, ...from.limits.filter((limit) => !limit.purchase && !limit.grant)],
+    limits: [
+      ...into.limits,
+      ...from.limits.filter(
+        (limit) =>
+          !limit.purchase && (!limit.grant || !into.limits.some((existing) => existing.grant)),
+      ),
+    ],
     ...(until !== into.until && { plan: mixedWith(from.plan, into.plan) }),
     evidence: [...into.evidence, ...from.evidence],
     steps: [...into.steps, ...from.steps],

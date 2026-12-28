@@ -117,6 +117,7 @@ export type ObjectiveRunner = {
   /** Writes the post and inbox entry in the check transaction. Publish only after commit. */
   deliver?: ObjectiveDelivery;
   postsInChat?: () => boolean;
+  routeReplies?: (signal: AbortSignal, onError?: (error: unknown) => void) => void;
   explainStop?: (
     objective: Objective,
     origin: ObjectiveOrigin | null,
@@ -130,6 +131,7 @@ export type ObjectiveRunner = {
 
 type OpenRun = {
   claim: RoutineClaim;
+  orderOnly: boolean;
   abort: AbortController;
   /** The objective and any other that it read, in each version that it was given. */
   seen: Objective[];
@@ -203,6 +205,7 @@ export class ObjectiveWakes {
   readonly #onArmed: () => void;
   readonly #onError?: (error: unknown) => void;
   readonly #open = new Map<string, OpenRun>();
+  readonly #routing = new AbortController();
   readonly #explaining = new Map<string, AbortController>();
   /** What became of runs, by their ID, while it could not be written. */
   readonly #unsaved = new Map<string, { id: string; record: CheckRecord }>();
@@ -265,7 +268,9 @@ export class ObjectiveWakes {
    * Call it now and then. Nothing else would look at them before the next start.
    */
   catchUp(): void {
-    if (this.#behind.size === 0 || this.#isStopped) return;
+    if (this.#isStopped) return;
+    this.#runner.routeReplies?.(this.#routing.signal, this.#onError);
+    if (this.#behind.size === 0) return;
     for (const id of this.#behind)
       this.#attempt(() => {
         const objective = this.#store.readable(id);
@@ -284,6 +289,7 @@ export class ObjectiveWakes {
   /** Call while the ledger is still open. What is cut off here is made up for by the next start. */
   stop(): void {
     this.#isStopped = true;
+    this.#routing.abort();
     for (const controller of this.#explaining.values()) controller.abort();
     for (const id of this.#open.keys())
       this.#attempt(() => this.#interrupt(id, "Overseer stopped during this check"));
@@ -312,7 +318,10 @@ export class ObjectiveWakes {
     const run = this.#open.get(id);
     if (run && !run.isInterrupted && !run.hasEndedIt) {
       const objective = this.#store.readable(id);
-      if (!objective || objective.isPaused || !isObjectiveOpen(objective)) {
+      // A receipt check may have started on an already stopped goal. Recording what it
+      // observed must not interrupt its own report, or give it any other authority.
+      const reporting = run.orderOnly && this.#store.ownerRevision(id) <= run.seen[0]!.revision;
+      if (!objective || (!reporting && (objective.isPaused || !isObjectiveOpen(objective)))) {
         run.abort.abort();
         if (objective && !isForgotten) this.#saveOrderReport(objective)?.();
       }
@@ -470,7 +479,7 @@ export class ObjectiveWakes {
       }
       const publish = this.#database
         .transaction(() => {
-          if (chatId && fact) this.#runner.passReply?.(current, receipt);
+          if (chatId) this.#runner.passReply?.(current, receipt);
           this.#store.received(id, evidenceId);
           if (!fact || chatId) return;
           const { text, at, sources } = fact;
@@ -679,7 +688,13 @@ export class ObjectiveWakes {
     const { id } = current;
     const objective = seenByOthers(current, { withPlan: true });
 
-    const run: OpenRun = { claim, abort: new AbortController(), seen: [objective], chosen: [] };
+    const run: OpenRun = {
+      claim,
+      orderOnly: order.only,
+      abort: new AbortController(),
+      seen: [objective],
+      chosen: [],
+    };
     this.#open.set(id, run);
     const receipt = !order.only && this.#store.nextReceipt(id);
     const recordOf = (result: ObjectiveRunResult): CheckRecord => ({
@@ -946,8 +961,8 @@ export class ObjectiveWakes {
           !current ||
           current.revision <= revision ||
           this.#store.ownerRevision(id) > revision ||
-          !isObjectiveOpen(current) ||
-          isHeld(current)
+          current.isUnconfirmed ||
+          (!orderOnly && (!isObjectiveOpen(current) || isHeld(current)))
         )
           return;
         const shown = seenByOthers(current, { withPlan: true });

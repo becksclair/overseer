@@ -1,6 +1,7 @@
 import type { Objective } from "@overseer/protocol";
 import { z } from "zod";
 import { another } from "./objective-bookings.ts";
+import { ObjectiveReplies } from "./objective-replies.ts";
 import type { Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
@@ -11,24 +12,10 @@ import type {
 } from "./portable-mcp-pool.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
 import { objectiveOrder } from "./purchase.ts";
-import {
-  whatsappMessageSchema,
-  notifyWhatsApp,
-  whatsappServer,
-  type WhatsAppRead,
-  type WhatsAppUpdate,
-} from "./whatsapp-awareness.ts";
+import { whatsappMessageSchema, whatsappServer, type WhatsAppRead } from "./whatsapp-awareness.ts";
 
 type Snapshot = Pick<Objective, "id" | "limits" | "revision">;
-type Fallback = { update: WhatsAppUpdate; priority: boolean; wake: boolean; expires: number };
-type Attempt = {
-  attempt: string;
-  chatId: string;
-  text: string;
-  recipient: string;
-  afterId: string | null;
-  payment: string | null;
-};
+import type { ObjectiveMessageAttempt as Attempt } from "./objective-store.ts";
 const address = z.string().trim().min(1);
 const target = z.strictObject({
   contact: z.int().nonnegative().describe("Zero-based index in this grant's contacts."),
@@ -68,7 +55,7 @@ const conversation = z.object({
       id: address,
       kind: z.string(),
       name: z.string(),
-      phone: z.string().optional(),
+      phone: z.string().nullish(),
       is_self_chat: z.boolean().optional(),
     }),
   ),
@@ -78,9 +65,14 @@ const conversation = z.object({
 const draft = z.object({
   proposal_id: address,
   proof: address,
-  status: z.literal("awaiting_confirmation"),
+  state: z.literal("pending"),
+  sent: z.literal(false),
 });
-const result = z.object({ status: z.string() });
+const result = z.object({
+  proposal_id: address,
+  state: z.enum(["accepted", "failed", "cancelled", "expired", "sending", "unknown", "pending"]),
+  sent: z.boolean().nullable(),
+});
 const dataOf = (data: unknown) => (typeof data === "string" ? JSON.parse(data) : data);
 const denied = (reason: string) => ({ kind: "denied", reason });
 const reply = (data: unknown) => ({
@@ -95,6 +87,7 @@ const paymentReceipt = "message_booking_receipt";
 export const OBJECTIVE_MESSAGE_TOOLS = [readChat, sendMessage, paymentReceipt];
 
 export class ObjectiveMessages {
+  readonly replies: ObjectiveReplies;
   readonly #sending = new Map<string, Set<Promise<unknown>>>();
 
   /** Cancelling a check stops further actions. Let an in-flight receipt reach the ledger. */
@@ -108,89 +101,28 @@ export class ObjectiveMessages {
     private readonly call: PortableMcpPool["callTool"],
     private readonly enabled: () => boolean,
   ) {
-    ledger.database.exec(`CREATE TABLE IF NOT EXISTS objective_messages (
-      attempt TEXT PRIMARY KEY, request TEXT NOT NULL, objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
-      grant_id TEXT NOT NULL, chat_id TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, after_id TEXT,
-      payment TEXT, state TEXT NOT NULL CHECK(state IN ('checking','sent','failed'))
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS objective_booking_withdrawals (
-      message TEXT PRIMARY KEY REFERENCES objective_messages(attempt) ON DELETE CASCADE,
-      request TEXT NOT NULL REFERENCES objective_bookings(attempt) ON DELETE CASCADE
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS messages_by_contact ON objective_messages(chat_id);
-    CREATE INDEX IF NOT EXISTS requests_by_goal ON objective_messages(objective_id,request)`);
-    ledger.objectives.onMerge((from, into) => {
-      ledger.database
-        .query("UPDATE objective_messages SET objective_id=? WHERE objective_id=?")
-        .run(into, from);
-    });
+    this.replies = new ObjectiveReplies(ledger, enabled);
   }
 
   get bookings() {
     return this.ledger.objectives.bookings;
   }
 
-  /** Called inside the delivery transaction, before the ordinary inbox and wake. */
-  take(update: WhatsAppUpdate, priority: boolean, wake: boolean, expires: number) {
-    const { whatsappMessage: incoming, chatKey, key, time, summary } = update;
-    if (!incoming || !chatKey || !this.enabled()) return false;
-    const { database, objectives } = this.ledger;
-    if (database.query("SELECT 1 FROM objective_receipts WHERE receipt_id=?").get(key)) return true;
-    const chats = database
-      .query<{ id: string; grantId: string; body: string }, [string]>(
-        `SELECT objective_id AS id, grant_id AS grantId,body FROM objective_messages
-       WHERE chat_id=? AND state<>'failed' ORDER BY rowid DESC`,
-      )
-      .iterate(incoming.chatId);
-    for (const { id, grantId, body } of chats) {
-      if (update.quoted && update.sentText !== body) continue;
-      const live = objectives.grants.current(id);
-      if (!live || live.id !== grantId) continue;
-      const grant = objectives.readable(id)?.limits.find((l) => l.id === grantId);
-      if (!grant || Date.parse(time) < Math.floor(Date.parse(grant.at) / 1000) * 1000) continue;
-      return objectives.recordReceipt(id, {
-        receiptId: key,
-        text: summary,
-        at: time,
-        reply: incoming,
-        fallback: JSON.stringify({ update, priority, wake, expires } satisfies Fallback),
-        sources: [{ kind: "whatsapp", ref: incoming.chatId }],
-      });
-    }
-    return false;
-  }
-
-  /** Replay the original delivery, including an audio note and the owner’s notification settings. */
-  passReply(id: string, receiptId: string, wakes: Parameters<typeof notifyWhatsApp>[4]) {
-    const row = this.ledger.database
-      .query<{ fallback: string | null }, [string, string]>(
-        "SELECT fallback FROM objective_receipts WHERE objective_id=? AND receipt_id=? AND pending=1",
-      )
-      .get(id, receiptId);
-    if (!row?.fallback) return;
-    const { update, priority, wake, expires } = JSON.parse(row.fallback) as Fallback;
-    notifyWhatsApp(this.ledger, update, priority, expires, wake ? wakes : undefined);
-  }
-
   history(id: string) {
     return this.ledger.database
       .query<{ recipient: string; chatId: string; text: string; state: string }, [string]>(
-        "SELECT recipient,chat_id AS chatId,body AS text,state FROM objective_messages WHERE objective_id=? AND state <> 'failed' ORDER BY rowid",
+        "SELECT recipient,chat_id AS chatId,body AS text,state FROM objective_messages WHERE objective_id=? AND state <> 'failed' AND body<>'' ORDER BY rowid",
       )
       .all(id);
   }
 
   pending(id: string) {
-    return this.ledger.database
-      .query<Attempt, [string]>(
-        "SELECT attempt,chat_id AS chatId,recipient,body AS text,after_id AS afterId,payment FROM objective_messages WHERE objective_id=? AND state='checking'",
-      )
-      .get(id);
+    return this.ledger.objectives.pendingMessage(id);
   }
 
   async readCurrent(chatId: string, signal: AbortSignal, cursor?: string) {
     const raw = await this.read(
-      "search_messages",
+      "read_messages",
       { chat_id: chatId, ...(cursor && { cursor }) },
       signal,
     );
@@ -205,9 +137,24 @@ export class ObjectiveMessages {
     };
   }
 
+  async checkOutstanding(id: string, signal: AbortSignal) {
+    const chats = this.ledger.database
+      .query<{ chat: string }, [string]>(
+        "SELECT chat_id AS chat FROM objective_messages WHERE objective_id=? AND state='checking' ORDER BY rowid",
+      )
+      .all(id);
+    if (!chats.length) return;
+    const deliveries = [];
+    for (const { chat } of chats) {
+      signal.throwIfAborted();
+      const attempt = this.ledger.objectives.pendingMessage(id, chat);
+      if (attempt) deliveries.push(await this.reconcile(id, signal, attempt));
+    }
+    return deliveries;
+  }
+
   /** An absent message is never proof of a failed send. */
-  async reconcile(id: string, signal: AbortSignal) {
-    const attempt = this.pending(id);
+  async reconcile(id: string, signal: AbortSignal, attempt = this.pending(id)) {
     if (!attempt) return;
     let cursor: string | undefined;
     const seen = new Set<string>();
@@ -239,20 +186,17 @@ export class ObjectiveMessages {
   #settle(id: string, attempt: Attempt, state: "sent" | "failed" | "checking") {
     const { database, objectives } = this.ledger;
     inOneTransaction(database, () => {
-      if (
-        !database
-          .query("UPDATE objective_messages SET state=? WHERE attempt=? AND state='checking'")
-          .run(state, attempt.attempt).changes
-      )
-        return;
-      if (state === "failed" && attempt.payment)
-        objectives.purchases.settle(id, attempt.payment, "failed");
+      const row = database
+        .query<{ id: string }, [string, string]>(
+          "UPDATE objective_messages SET state=? WHERE attempt=? AND state='checking' RETURNING objective_id AS id",
+        )
+        .get(state, attempt.attempt);
+      if (!row || objectives.readable(row.id)?.isUnconfirmed) return;
+      const moved = id !== row.id;
+      id = row.id;
       if (state === "failed") {
-        database
-          .query(
-            "UPDATE objective_bookings SET state='absent' WHERE attempt=? AND state='checking'",
-          )
-          .run(attempt.attempt);
+        if (attempt.payment) objectives.purchases.settle(id, attempt.payment, "failed");
+        objectives.undeliveredRequest(attempt.attempt);
       }
       if (state === "sent") {
         // A late send can contradict a previous check of the venue's records.
@@ -274,15 +218,21 @@ export class ObjectiveMessages {
             "SELECT request FROM objective_booking_withdrawals WHERE message=?",
           )
           .get(attempt.attempt);
-        const row = withdrawal && this.bookings.get(withdrawal.request);
-        if (row?.state === "checking")
+        const request = withdrawal && this.bookings.get(withdrawal.request);
+        if (request?.state === "checking")
           this.bookings.settle(
-            row,
+            request,
             "absent",
             "Withdrew the unanswered reservation request by message.",
           );
       }
-      if (!objectives.grants.current(id)) {
+      if (moved && objectives.grants.current(id)) {
+        objectives.recordReceipt(id, {
+          receiptId: "message-" + attempt.attempt + state,
+          text: `Message to ${attempt.recipient} (${state}): ${attempt.text}`,
+          sources: [{ kind: "whatsapp", ref: attempt.chatId }],
+        });
+      } else if (!objectives.grants.current(id)) {
         const outcome =
           state === "sent"
             ? `I stopped. This message to ${attempt.recipient} had already gone out: “${attempt.text}” That alone confirms no booking. I won’t send anything else for this goal.`
@@ -297,6 +247,68 @@ export class ObjectiveMessages {
         });
       }
     });
+  }
+
+  /** A connector failure identifies the exact proposal, even after a restart. */
+  failed(proposal: string) {
+    const { database, objectives } = this.ledger;
+    return inOneTransaction(database, () => {
+      const row = database
+        .query<
+          {
+            id: string;
+            attempt: string;
+            payment: string | null;
+            recipient: string;
+            chatId: string;
+            state: string;
+          },
+          [string]
+        >(
+          "SELECT objective_id AS id,attempt,payment,recipient,chat_id AS chatId,state FROM objective_messages WHERE proposal=?",
+        )
+        .get(proposal);
+      if (!row) return false;
+      if (row.state === "failed") return true;
+      database.query("UPDATE objective_messages SET state='failed' WHERE proposal=?").run(proposal);
+      if (row.payment) objectives.purchases.settle(row.id, row.payment, "failed");
+      objectives.undeliveredRequest(row.attempt);
+      const reopened =
+        row.state === "sent" &&
+        database
+          .query(`UPDATE objective_bookings SET state='checking'
+        WHERE state='absent' AND attempt=(SELECT request FROM objective_booking_withdrawals WHERE message=?)`)
+          .run(row.attempt).changes;
+
+      if (!objectives.readable(row.id)?.isUnconfirmed)
+        objectives.recordReceipt(row.id, {
+          receiptId: "send-failed-" + proposal,
+          text: reopened
+            ? `The withdrawal did not reach ${row.recipient}. Check the original reservation request and any replacement with the venue.`
+            : `WhatsApp could not deliver the message to ${row.recipient}.`,
+          sources: [{ kind: "whatsapp", ref: row.chatId }],
+          explain: true,
+        });
+      return true;
+    });
+  }
+
+  /** A stopped goal has no next run in which to inspect a send interrupted by a restart. */
+  async recoverStopped(signal: AbortSignal) {
+    const { database, objectives } = this.ledger;
+    const pending = database
+      .query<{ id: string; chatId: string }, []>(
+        "SELECT objective_id AS id,chat_id AS chatId FROM objective_messages WHERE state='checking'",
+      )
+      .all();
+    for (const { id, chatId } of pending) {
+      if (signal.aborted || !this.enabled()) return;
+      if (objectives.grants.current(id) || objectives.readable(id)?.isUnconfirmed) continue;
+      const attempt = objectives.pendingMessage(id, chatId);
+      if (!attempt) continue;
+      const delivery = await this.reconcile(id, signal, attempt);
+      if (delivery?.state === "unknown") this.#settle(id, attempt, "checking");
+    }
   }
 
   /** A paused goal may still owe a receipt for a charge it incurred by message. */
@@ -353,7 +365,7 @@ export class ObjectiveMessages {
             const { outcome } = bookingResult.parse(args);
             const page = await this.readCurrent(payment.chatId, signal);
             signal.throwIfAborted();
-            const receipt = fingerprint([payment.attempt, page]);
+            const receipt = fingerprint([payment.attempt, page.chat, page.messages]);
             if (outcome && observedPayment === receipt) {
               const saved = inOneTransaction(this.ledger.database, () => {
                 if (!this.ledger.objectives.purchases.settle(id, payment.attempt, outcome))
@@ -387,7 +399,7 @@ export class ObjectiveMessages {
               ? z.object({ cursor: address.optional() }).parse(args).cursor
               : undefined;
           const page = await this.readCurrent(chatId, signal, cursor);
-          const version = fingerprint(page);
+          const version = fingerprint([page.chat, page.messages]);
           if (name === readChat || seen.get(chatId) !== version) {
             if (!cursor) seen.set(chatId, version);
             return reply({
@@ -425,7 +437,11 @@ export class ObjectiveMessages {
     const live = grants.permission(objective, "message");
     const current = () =>
       !signal.aborted && this.enabled() && !!grants.permission(objective, "message");
-    if (this.pending(id)) return reply(await this.reconcile(id, signal));
+    const receipt = objectives.nextReceipt(id);
+    if (receipt?.lead && receipt.lead !== id && receipt.chatId === chatId)
+      return denied("The other goal is handling the answer in this chat.");
+    const pending = objectives.pendingMessage(id, chatId);
+    if (pending) return reply(await this.reconcile(id, signal, pending));
     if (!live || !current() || (booking && !live.terms.actions.includes("book")))
       return denied("Outside the grant.");
     const withdrawing = () => {
@@ -461,8 +477,8 @@ export class ObjectiveMessages {
         authorize: ({ tool }) => current() && !tool.sendsMessage,
       },
     );
-    const parsed = draft.safeParse(dataOf(prepared.data));
-    if (prepared.isError || !parsed.success)
+    const parsed = !prepared.isError && draft.safeParse(dataOf(prepared.data));
+    if (!parsed || !parsed.success)
       return denied("WhatsApp could not prepare the message. Nothing sent.");
     const { proposal_id, proof } = parsed.data;
     let recorded: Attempt | undefined;
@@ -482,24 +498,29 @@ export class ObjectiveMessages {
       )
         return false;
       const latest = await this.readCurrent(chatId, signal);
-      if (!Bun.deepEquals(page, latest)) return false;
+      if (
+        !Bun.deepEquals(page.chat, latest.chat) ||
+        !Bun.deepEquals(page.messages, latest.messages)
+      )
+        return false;
       return inOneTransaction(database, () => {
         if (
           !current() ||
-          this.pending(id) ||
+          objectives.pendingMessage(id, chatId) ||
           (withdraw && !withdrawing()) ||
           (!booking &&
             !grants.bind(objective, "message", contact, { kind: "whatsapp", chatId }, signal))
         )
           return false;
         const row = database
-          .query(`INSERT INTO objective_messages(attempt,request,objective_id,grant_id,chat_id,recipient,body,after_id,state)
-          SELECT ?,?,?,?,?,?,?,?,'checking' WHERE NOT EXISTS (SELECT 1 FROM objective_messages WHERE objective_id=? AND request=? AND state<>'failed')`)
+          .query(`INSERT INTO objective_messages(attempt,proposal,request,objective_id,started_ms,chat_id,recipient,body,after_id,state)
+          SELECT ?,?,?,?,?,?,?,?,?,'checking' WHERE NOT EXISTS (SELECT 1 FROM objective_messages WHERE objective_id=? AND request=? AND state<>'failed')`)
           .run(
             attempt,
+            proposal_id,
             request,
             id,
-            live.id,
+            Math.floor(Date.now() / 1000) * 1000,
             chatId,
             page.chat.name,
             text,
@@ -537,7 +558,7 @@ export class ObjectiveMessages {
               .query("UPDATE objective_messages SET payment=? WHERE attempt=?")
               .run(claim.payment, attempt);
         }
-        recorded = this.pending(id)!;
+        recorded = objectives.pendingMessage(id, chatId)!;
         if (booking) this.bookings.sending.add(attempt);
         outcome = review.outcome;
         review.goesAsAsked?.(() => current() && (!withdraw || !!withdrawing()));
@@ -547,40 +568,48 @@ export class ObjectiveMessages {
     authorize.followUpLimit = () => "ask";
     let state: "sent" | "checking" | "failed" = "checking";
     try {
-      const answer = await this.call(
-        whatsappServer,
-        "confirm_draft",
-        { proposal_id, proof, decision: "send" },
-        { signal, isStopped: () => !current(), authorize },
-      );
-      if (!answer.isError && result.safeParse(dataOf(answer.data)).data?.status === "sent")
-        state = "sent";
-    } catch {
-      if ((await outcome) === "not_run") state = "failed";
+      try {
+        const answer = await this.call(
+          whatsappServer,
+          "confirm_draft",
+          { proposal_id, proof, decision: "send" },
+          { signal, isStopped: () => !current(), authorize },
+        );
+        const status = !answer.isError && result.safeParse(dataOf(answer.data)).data;
+        if (status && status.proposal_id === proposal_id) {
+          if (status.state === "accepted" && status.sent === true) state = "sent";
+          if (status.sent === false && ["failed", "cancelled", "expired"].includes(status.state))
+            state = "failed";
+        }
+      } catch {
+        // A lost response can mean a successful send.
+      }
+      if (state === "checking" && (await outcome) === "not_run") state = "failed";
+      if (!recorded)
+        return denied(
+          refused ??
+            "Nothing sent. Check the current chat, permission and any price before continuing.",
+        );
+      if (state === "checking") {
+        const delivery = await this.reconcile(
+          id,
+          signal.aborted ? new AbortController().signal : signal,
+          recorded,
+        );
+        if (delivery?.state !== "sent") this.#settle(id, recorded, state);
+        return reply(delivery);
+      }
+      this.#settle(id, recorded, state);
+      return reply({
+        state,
+        recipient: page.chat.name,
+        chatId,
+        text,
+        payment: recorded.payment,
+        ...(booking && { attempt }),
+      });
     } finally {
       this.bookings.sending.delete(attempt);
     }
-    if (!recorded)
-      return denied(
-        refused ??
-          "Nothing sent. Check the current chat, permission and any price before continuing.",
-      );
-    if (state === "checking") {
-      const delivery = await this.reconcile(
-        id,
-        signal.aborted ? new AbortController().signal : signal,
-      );
-      if (delivery?.state !== "sent") this.#settle(id, recorded, state);
-      return reply(delivery);
-    }
-    this.#settle(id, recorded, state);
-    return reply({
-      state,
-      recipient: page.chat.name,
-      chatId,
-      text,
-      payment: recorded.payment,
-      ...(booking && { attempt }),
-    });
   }
 }

@@ -38,9 +38,14 @@ const chats = ["ana", "ana-2", "lime", "casper"].map((id, i) => ({
 export async function dinner(
   options: {
     fault?: SendFault;
+    outcome?: "failed" | "unknown";
     purchase?: PurchaseTerms;
     beforeSend?: () => void;
     afterSend?: () => void;
+    mismatch?: "text" | "number";
+    group?: boolean;
+    dynamicCursor?: boolean;
+    grant?: ObjectiveGrant;
     afterRecord?: (db: Ledger) => void;
   } = {},
 ) {
@@ -54,6 +59,7 @@ export async function dinner(
     kind: string;
     origin?: string;
     send_outcome?: string;
+    quote?: { id: string; from_me: boolean };
   }[] = [];
   const add = (
     chat_id: string,
@@ -74,11 +80,22 @@ export async function dinner(
   };
   const plugin = syntheticWhatsApp(
     (_, args) => ({
-      chats: chats.filter((c) => c.id === args.chat_id),
+      chats: chats
+        .filter((c) => c.id === args.chat_id)
+        .map((c) =>
+          Object.assign(
+            { phone: null },
+            c,
+            options.group && { kind: "group" },
+            options.mismatch === "number" && { phone: "fixture-number" },
+          ),
+        ),
+      ...(options.dynamicCursor && { next_cursor: crypto.randomUUID() }),
       messages: lines.filter((m) => m.chat_id === args.chat_id).toReversed(),
     }),
     {
       drafts: chats,
+      proposalContract: options.outcome ?? "accepted",
       sendFault: options.fault,
       onSent: (chat, text) => {
         add(chat, text, "connector");
@@ -112,8 +129,14 @@ export async function dinner(
         if (name === "confirm_draft") {
           options.beforeSend?.();
           const authorize = invoke?.authorize;
-          if (options.afterRecord && authorize) {
+          if ((options.afterRecord || options.mismatch) && authorize) {
             invoke.authorize = Object.assign(async (review: Parameters<typeof authorize>[0]) => {
+              const message = review.message;
+              if (options.mismatch && message && "kind" in message && message.kind === "chat") {
+                if (options.mismatch === "text") message.text = "Other text";
+                else if (message.recipient.kind === "person")
+                  message.recipient.number = "different-fixture-number";
+              }
               const allowed = await authorize(review);
               if (allowed) options.afterRecord?.(db);
               return allowed;
@@ -139,6 +162,13 @@ export async function dinner(
     { sessionId, lane: "work" },
     () => turn,
     () => false,
+    undefined,
+    undefined,
+    undefined,
+    (id) => {
+      const goal = ledger.objectives.read(id)!;
+      return chooseObjectiveTools([messages.offer(goal)], goal).tools.map((t) => t.name);
+    },
   );
   const created = ledger.objectives.create(
     {
@@ -158,7 +188,7 @@ export async function dinner(
           action: "allow_grant",
           id,
           expectedRevision: revision,
-          grant: dinnerGrant,
+          grant: options.grant ?? dinnerGrant,
           terms: options.purchase,
           next: { kind: "wake" },
         },
@@ -190,7 +220,13 @@ export async function dinner(
       ledger,
     );
     for (const update of updates)
-      recordWhatsApp(ledger, update, false, { offer: (u) => ordinary.push(u.summary) }, messages);
+      recordWhatsApp(
+        ledger,
+        update,
+        false,
+        { offer: (u) => ordinary.push(u.summary) },
+        messages.replies,
+      );
   }
   return {
     id,
@@ -211,7 +247,7 @@ export async function dinner(
     snapshot: join(home, "snapshot"),
     reconnect: (source = path) => {
       const second = new Ledger(source);
-      return { messages: connect(second), close: () => second.close() };
+      return { messages: connect(second), store: second.objectives, close: () => second.close() };
     },
     async close() {
       await pool.close();

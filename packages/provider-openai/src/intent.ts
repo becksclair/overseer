@@ -2432,7 +2432,12 @@ export type PurchaseJudge = (
     }[];
   } & (
     | { terms: PurchaseTerms; grant?: never }
-    | { grant: ObjectiveGrant; goal: string; terms?: PurchaseTerms }
+    | {
+        grant: ObjectiveGrant;
+        goal: string;
+        terms?: PurchaseTerms;
+        undelivered?: { recipient: string; text: string };
+      }
   ),
   signal?: AbortSignal,
 ) => Promise<boolean | undefined>;
@@ -2440,7 +2445,7 @@ export type PurchaseJudge = (
 export function createPurchaseJudge(options: DecisionsOptions): PurchaseJudge {
   return async (request, signal) => {
     const proposal = request.grant
-      ? "An assistant proposes to carry out one goal on the owner's behalf. A clear instruction that already says what to arrange and whom to involve, including a role like a restaurant of her choice, is enough. Otherwise the owner must have confirmed her explanation of the work and contacts. Check that the actions, contacts and any limits reflect their intent. Technical addresses can come from the connected app. A role cannot stand for a specific person to get around ambiguity. Preserve every owner restriction. Omitted sharing, budget or expiry means unrestricted by the owner. Spending still requires separately specified purchase terms, which the same instruction can confirm."
+      ? "An assistant proposes to carry out one goal on the owner's behalf. A clear instruction that already says what to arrange and whom to involve, including a role like a restaurant of her choice, is enough. Otherwise the owner must have confirmed her explanation of the work and contacts. Check that the actions, contacts and any limits reflect their intent. Technical addresses can come from the connected app. A role cannot stand for a specific person to get around ambiguity. Preserve every owner restriction. Omitted sharing, budget or expiry means unrestricted by the owner. Spending still requires separately specified purchase terms, which the same instruction can confirm. If undelivered is present the owner must also establish that this particular message never arrived and request another send. A fresh budget or unrelated change alone does not establish that."
       : "An assistant proposes a one-time permission to buy without asking again at checkout.";
     try {
       const [answer] = await decideWithConfidence(

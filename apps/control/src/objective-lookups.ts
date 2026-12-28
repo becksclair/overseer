@@ -2,7 +2,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { OBJECTIVE_MESSAGE_TOOLS, type ObjectiveMessages } from "./objective-messages.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import type { ObjectiveGrants } from "./objective-grants.ts";
-import { goalCalendar } from "./objective-calendar.ts";
+import { goalCalendar, removeAppointment } from "./objective-calendar.ts";
 import type { Browse } from "./objective-browse.ts";
 import { BOOKING_RESULT, type ObjectiveBookings } from "./objective-bookings.ts";
 import { GOAL_CALL } from "./phone-errand-goal.ts";
@@ -58,6 +58,7 @@ const reserved = new Set<string>([
   ...OBJECTIVE_BROWSER_TOOLS,
   ...OBJECTIVE_MESSAGE_TOOLS,
   paCalendarCreateEventToolName,
+  removeAppointment,
   "find_nearby_place",
   "open_evidence",
   "open_kept_out",

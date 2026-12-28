@@ -82,7 +82,7 @@ const safeBoundedText = (max: number) =>
     .max(max)
     .refine((value) => !loneSurrogate.test(value) && !value.includes("\0"));
 
-const createEventInputSchema = z.strictObject({
+export const createEventInputSchema = z.strictObject({
   title: safeBoundedText(200),
   start: timestampSchema,
   end: timestampSchema,
@@ -449,7 +449,7 @@ async function raceWithAbort<T>(signal: AbortSignal, work: () => Promise<T>): Pr
 async function googleCalendarJsonRequest(
   dependencies: PhoneCalendarDependencies,
   url: string,
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "PATCH" | "DELETE",
   signal: AbortSignal,
   current: () => boolean,
   body?: unknown,
@@ -471,7 +471,7 @@ async function googleCalendarJsonRequest(
 
   // What has been sent to the calendar may already stand there, so its answer is read even if the
   // call ends meanwhile. Reading needs the authority to the end.
-  const mayRead = method === "POST" ? () => true : current;
+  const mayRead = method === "GET" ? current : () => true;
   const response = await dependencies.fetch(url, {
     method,
     headers: {
@@ -487,6 +487,13 @@ async function googleCalendarJsonRequest(
     cache: "no-store",
   });
 
+  if (
+    method === "DELETE" &&
+    response.status === 204 &&
+    !response.redirected &&
+    (!response.url || response.url === url)
+  )
+    return;
   if (
     signal.aborted ||
     !mayRead() ||
@@ -877,13 +884,51 @@ export function paCalendarCreateEvent(
             validateRawArguments: true as const,
           },
         ],
-        async invoke(name, args, { signal, calendarEventId, calendarStillAuthorized }) {
+        async invoke(
+          name,
+          args,
+          { signal, calendarEventId, calendarEntry, calendarStillAuthorized },
+        ) {
           const current = () =>
             !signal?.aborted && isAuthorized() === true && (calendarStillAuthorized?.() ?? true);
           if (!current()) return createStale;
           if (calendarEventId !== undefined && !/^[a-f0-9]{32}$/.test(calendarEventId))
             return createInvalid;
           if (name !== paCalendarCreateEventToolName) return createInvalid;
+          if (calendarEntry && !calendarEventId) return createInvalid;
+          const ownEntry = async (url: string, request: AbortSignal) => {
+            const raw = await googleCalendarJsonRequest(dependencies, url, "GET", request, current);
+            return z
+              .object({
+                id: z.literal(calendarEventId!),
+                status: z.enum(["confirmed", "tentative", "cancelled"]),
+                extendedProperties: z.object({
+                  private: z.object({ overseerGoal: z.literal(calendarEntry!.marker) }),
+                }),
+              })
+              .parse(raw);
+          };
+          if (calendarEntry?.action === "remove") {
+            const timeout = AbortSignal.timeout(DEADLINE_MS);
+            const request = signal ? AbortSignal.any([signal, timeout]) : timeout;
+            try {
+              const calendarId = await resolveOrCreatePaCalendarId(request, current);
+              const url = `${CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events/${calendarEventId}`;
+              const entry = await ownEntry(url, request);
+              if (entry.status !== "cancelled")
+                await googleCalendarJsonRequest(dependencies, url, "DELETE", request, current);
+              return {
+                kind: "untrusted",
+                source: "pa_calendar",
+                data: { removed: calendarEventId },
+              };
+            } catch {
+              return {
+                kind: "denied",
+                reason: "Could not verify removal of this goal’s calendar entry.",
+              };
+            }
+          }
           const parsed = createEventInputSchema.safeParse(args);
           if (!parsed.success) return createInvalid;
 
@@ -939,6 +984,9 @@ export function paCalendarCreateEvent(
           const effectiveTimeZone = timeZone ?? defaultTimeZone;
           const eventPayload = {
             ...(calendarEventId ? { id: calendarEventId } : {}),
+            ...(calendarEntry && {
+              extendedProperties: { private: { overseerGoal: calendarEntry.marker } },
+            }),
             summary: cleanTitle,
             start: {
               dateTime: start,
@@ -981,6 +1029,24 @@ export function paCalendarCreateEvent(
               if (status !== undefined && status !== 409 && status >= 400 && status < 500)
                 unconfirmed = false;
               if (!calendarEventId || status !== 409) throw error;
+              if (calendarEntry) {
+                const address = `${url}/${calendarEventId}`;
+                const before = await ownEntry(address, requestSignal);
+                if (before.status === "cancelled")
+                  throw new CalendarApiError("This appointment was cancelled");
+                const { id: _, ...changes } = eventPayload;
+                const updated = await googleCalendarJsonRequest(
+                  posting,
+                  address,
+                  "PATCH",
+                  requestSignal,
+                  current,
+                  changes,
+                );
+                return googleCreatedEventSchema
+                  .extend({ id: z.literal(calendarEventId) })
+                  .parse(updated);
+              }
               // The first POST may have committed before a lost response. A conflict
               // alone does not prove that a live event exists.
               const raw = await googleCalendarJsonRequest(

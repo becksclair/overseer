@@ -29,10 +29,16 @@ export const allowPurchaseSchema = objectiveUpdateSchema
   });
 
 export const allowGrantSchema = allowPurchaseSchema
-  .pick({ id: true, expectedRevision: true, next: true })
+  .pick({ id: true, expectedRevision: true, next: true, anotherOrder: true })
   .extend({
     action: z.literal("allow_grant"),
     grant: objectiveGrantSchema,
+    undelivered: z
+      .string()
+      .optional()
+      .describe(
+        "Chat ID only when the owner confirms the earlier uncertain message never arrived and asks you to send it again. Solo si confirma que no llegó y te pide reenviarlo.",
+      ),
     terms: purchaseTermsSchema
       .optional()
       .describe("For a paid booking, the order the owner authorized in this same conversation."),
@@ -78,7 +84,7 @@ export async function allowPurchase(
     return Array.isArray(current) ? current : current ? [current] : [];
   };
   const { id, terms, expectedRevision, next } = request;
-  const anotherOrder = request.action === "allow_purchase" && request.anotherOrder;
+  const anotherOrder = terms && request.anotherOrder;
   const opened = thread.read(id);
   if (!opened) return { kind: "denied" as const, reason: "No such objective" };
   if (opened.objective.isUnconfirmed)
@@ -86,6 +92,9 @@ export async function allowPurchase(
       kind: "denied" as const,
       reason: "The owner needs to confirm that this objective should continue.",
     };
+  const chat = request.action === "allow_grant" && request.undelivered;
+  const failed = chat ? ledger.objectives.pendingMessage(id, chat) : undefined;
+  if (chat && !failed) return { kind: "denied", reason: "No unresolved message in this chat." };
   const { purchases } = ledger.objectives;
   const phoneCall = phone && (await phone.callId());
   if (phone && !phoneCall) return missingPhoneTurn(phone);
@@ -144,7 +153,12 @@ export async function allowPurchase(
           at: words.at(-1)!.at,
           timeZone,
           ...(request.action === "allow_grant"
-            ? { grant: request.grant, goal: opened.objective.goal, ...(terms && { terms }) }
+            ? {
+                grant: request.grant,
+                goal: opened.objective.goal,
+                ...(terms && { terms }),
+                ...(failed && { undelivered: { recipient: failed.recipient, text: failed.text } }),
+              }
             : { terms: request.terms }),
           ...(anotherOrder && orders.length && { previousOrders: orders }),
         },
@@ -178,7 +192,9 @@ export async function allowPurchase(
       expectedRevision,
       next,
       grant: request.grant,
+      ...(failed && { undelivered: failed.attempt }),
       ...(terms && { purchase: terms }),
+      ...(anotherOrder && { afterOrders: orders.map((order) => order.attempt) }),
     });
     return { kind: "untrusted", source: "objective", sourceLabels, data };
   }
