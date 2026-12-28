@@ -444,12 +444,14 @@ export const objectiveTurns = (objective: Objective): TurnRef[] =>
 /**
  * Takes out the evidence and every other text that has one of these turns behind it. The plan stays
  * for its owner, who has to say whether it goes on: title, goal, limits, and the steps with what was
- * done. Returns the same objective if it has nothing from them.
+ * done. Such a text keeps those that can still be read, such as the list of an objective that lost
+ * only one of its turns. Returns the same objective if it has nothing from them.
  */
 export function withoutTurns(
   objective: Objective,
   isGone: (turn: TurnRef) => boolean,
   now: string,
+  canStillBeRead: (turn: TurnRef) => boolean,
 ): Objective {
   if (!objectiveTurns(objective).some(isGone)) return objective;
   const isLost = ({ from }: Pick<ObjectiveStamp, "from">) => from.some(isGone);
@@ -458,7 +460,7 @@ export function withoutTurns(
     isLost(text)
       ? {
           ...text,
-          from: text.from.filter((turn) => !isGone(turn)),
+          from: text.from.filter((turn) => !isGone(turn) || canStillBeRead(turn)),
           sources: nameless(text),
         }
       : text;
@@ -466,6 +468,7 @@ export function withoutTurns(
     isLost(text)
       ? {
           ...kept(text),
+          from: text.from.filter((turn) => !isGone(turn)),
           text: "",
           evidence: text.evidence.filter((id) => !gone.has(id)),
           isRemoved: true,
@@ -481,7 +484,11 @@ export function withoutTurns(
       ...rest,
       ...(note && { notes: note }),
       evidence,
-      outputs: step.outputs.map(cleared),
+      outputs: step.outputs.map((output) => {
+        // Where it went can say what it was.
+        const { ref, ...said } = cleared(output);
+        return ref === undefined || isLost(output) ? said : { ...said, ref };
+      }),
       ...(hasLost && { isRemoved: true }),
     };
   };
@@ -489,18 +496,22 @@ export function withoutTurns(
   const { origin, plan, limits, steps, latest, lastCheck, waitingFor, result } = objective;
   const isStartGone = !!origin && isGone(origin);
   const isPlanLost = isStartGone || [plan, ...limits, ...steps].some(isLost);
-  const cleaned: Objective = {
-    ...objective,
-    plan: kept(plan),
-    limits: limits.map(kept),
-    ...(isStartGone && { origin: null }),
-    ...(isPlanLost && { isUnconfirmed: true }),
-    evidence: objective.evidence.filter(({ id }) => !gone.has(id)),
-    steps: steps.map(withoutLost),
-    ...(latest && { latest: cleared(latest) }),
-    ...(lastCheck && { lastCheck: cleared(lastCheck) }),
-    ...(result && { result: cleared(result) }),
-  };
+  const cleaned = withIds(
+    {
+      ...objective,
+      plan: kept(plan),
+      limits: limits.map(kept),
+      ...(isStartGone && { origin: null }),
+      ...(isPlanLost && { isUnconfirmed: true }),
+      evidence: objective.evidence.filter(({ id }) => !gone.has(id)),
+      steps: steps.map(withoutLost),
+      ...(latest && { latest: cleared(latest) }),
+      ...(lastCheck && { lastCheck: cleared(lastCheck) }),
+      ...(result && { result: cleared(result) }),
+    },
+    // What a removed fact corrected stays wrong, but its ID can have words of the fact.
+    { facts: new Map([...gone].map((id) => [id, "removed"])), steps: new Map(), limits: new Map() },
+  );
 
   const isReasonLost = !!waitingFor && isLost(waitingFor);
   if (!isObjectiveOpen(cleaned) || !(isPlanLost || isReasonLost)) return cleaned;

@@ -1299,6 +1299,69 @@ describe("forgetting", () => {
     expect(world.store.read(objective.id)!.evidence).toMatchObject([{ id: "sent" }]);
   });
 
+  test("a plan that the owner let go on still goes with the other turns behind it", () => {
+    const world = open();
+    const first = world.create(world.asked("Follow the return"));
+    const said = (text: string) => {
+      const author = world.asked(text);
+      const { revision: expectedRevision } = world.store.read(first.id)!;
+      done(
+        world.store.update(
+          first.id,
+          { expectedRevision, evidence: [{ text, sources: [] }] },
+          author,
+        ),
+      );
+      return author.turn;
+    };
+    const turns = [said("The shop is in Lund"), said("Kim has the key")];
+    // One plan was written from the other objective, and one names more turns than a text can.
+    const learned = { ...world.asked("Go there"), read: [everythingBehind(first.id)] };
+    const errand = { op: "add" as const, id: "kim-45", text: "Get the key from Kim in Lund" };
+    const other = world.create(learned, { steps: [errand] });
+    const many = Array.from({ length: MAX_TURNS_NAMED }, (_, n) => world.asked(`Say ${n}`).turn);
+    const long = world.create({ ...world.asked("Do it all"), read: [...turns, ...many] });
+
+    for (const { id } of turns) {
+      excludeTask(world.ledger, "today", id);
+      for (const objective of [other, long]) {
+        const held = world.store.read(objective.id)!;
+        expect(held.isUnconfirmed).toBe(true);
+        expect(world.pointer(objective)).toMatchObject({ title: "Objective", openLoops: [] });
+        // Nor does a refusal say what is there.
+        const steps = [{ ...errand, dependsOn: ["nothing"] }];
+        const change = { expectedRevision: held.revision, steps };
+        const refusal = world.store.update(objective.id, change, kate);
+        expect(refusal).toMatchObject({ reason: "invalid" });
+        expect(JSON.stringify(refusal)).not.toMatch(/kim|lund/i);
+        const next = { kind: "wake" as const };
+        done(world.store.update(objective.id, { expectedRevision: held.revision, next }, owner));
+      }
+    }
+  });
+
+  test("what was removed leaves no words in a reference", () => {
+    const { world, later, objective } = withTwoTurns();
+    const right = { id: "lund-45", text: "It is in Lund", sources: [] };
+    const moved = done(
+      world.store.correct(
+        objective.id,
+        { expectedRevision: objective.revision, evidenceId: "sent", evidence: right },
+        later,
+      ),
+    );
+    const output = { op: "output" as const, id: "send", kind: "note" as const, text: "In Lund" };
+    world.update(moved, { steps: [{ ...output, ref: "notes/lund.md" }] }, later);
+
+    excludeTask(world.ledger, "today", later.turn.id);
+    const left = world.store.read(objective.id)!;
+    expect(JSON.stringify(left)).not.toMatch(/lund/i);
+    expect(left).toMatchObject({
+      evidence: [{ id: "sent", correctedBy: "removed" }],
+      steps: [{ outputs: [{ text: "", isRemoved: true }] }, {}],
+    });
+  });
+
   test("a thread loses a text that it read before the objective replaced it", async () => {
     const world = open();
     startSession(world.ledger, "tomorrow");
