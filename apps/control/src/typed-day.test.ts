@@ -256,8 +256,7 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
       [CALENDAR, FIND, READ],
     );
     expect(dayTools(requests[0]!.tools).toSorted()).toEqual(DAY_TOOLS.toSorted());
-    // Mail stays where it was.
-    expect(requests[0]!.tools.includes(fastmailReadToolName)).toBe(from === "desktop");
+    expect(requests[0]!.tools).toContain(fastmailReadToolName);
     const { text } = requests.at(-1)!;
     expect(text).toContain("Glaze the bowls");
     expect(text).toContain("House.md");

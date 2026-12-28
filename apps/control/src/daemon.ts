@@ -93,6 +93,8 @@ import { currentOwner } from "./routine-transcripts.ts";
 import { hindsightProfile, linuxHindsightProfile } from "./hindsight-profile.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { configureHindsight, offersMemory, startLedgerCapture } from "./hindsight-daemon.ts";
+import { connectedReads } from "./connected-reads.ts";
+import { ownerFiles } from "./owner-reads.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import {
   configureFastmailRead,
@@ -1599,6 +1601,14 @@ async function startDaemon(
     },
     obsidianRead: () => obsidian,
     dashboardRead: () => dashboard,
+    ownerConnections: (current) => [
+      connectedReads(brainSubagents, pluginMcpPool, current),
+      ownerFiles(
+        current,
+        ledger,
+        process.env.OVERSEER_AMBIENT_VAULT_ROOT ?? process.env.OVERSEER_OBSIDIAN_VAULT_ROOT,
+      ),
+    ],
     fastmailRead,
     googleCalendarRead,
     googleContactsRead,

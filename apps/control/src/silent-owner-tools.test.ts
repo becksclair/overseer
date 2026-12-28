@@ -7,6 +7,8 @@
 import { afterEach, expect, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { CodingWorkerHost } from "@overseer/t3-operator";
+import { ownerFiles } from "./owner-reads.ts";
+import { connectedReads } from "./connected-reads.ts";
 import { callCalendarRead } from "./call-calendars.ts";
 import { until } from "@overseer/test-support";
 import { inBothLanes } from "./test-support.ts";
@@ -137,6 +139,10 @@ async function everything(from: From) {
         authenticate: () => ({ kind: "admin", ownedDesktop: true }) as const,
       }),
       codingWorkers: lane,
+      ownerConnections: (current) => [
+        recorded(ownerFiles(current, ledger, directory).tools),
+        recorded(connectedReads(workers, {} as never, current).tools),
+      ],
       draftTransport: { channel: "Post", send: noted("draft") },
       obsidianRead: () => ({ bind: (current) => recorded(obsidian!.bind(current)?.tools) }),
       fastmailRead: fastmailRead(

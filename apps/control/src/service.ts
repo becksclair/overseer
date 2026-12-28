@@ -84,6 +84,7 @@ import {
 } from "./outbound-errand.ts";
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
+import { ownerReads } from "./owner-reads.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
 import {
@@ -760,6 +761,8 @@ export type ControlServiceOptions = {
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
   hindsight?: Pick<HindsightIntegration, "bind" | "spoke">;
   obsidianRead?: () => ObsidianReadBinding | undefined;
+  dashboardRead?: () => ObsidianReadBinding | undefined;
+  ownerConnections?: (current: () => boolean) => OperatorToolBinding[];
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;
   googleDriveRead?: GoogleDriveReadBinding;
@@ -7884,6 +7887,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (RECEIPTS.has(tool)) hasReceipt = true;
         else turnTainted = true;
       };
+      // The line starts with a public persona. Only the live gate can switch to the owner.
+      const unlocked =
+        initialPhoneContext?.authState === "owner_unlocked" && !lookup && !ephemeralReplay;
+      const stillUnlocked = () =>
+        unlocked && isOwnerCurrent() && readPhoneContext?.().authState === "owner_unlocked";
       const ownerToolsAllowed =
         !lookup &&
         !ephemeralReplay &&
@@ -8037,13 +8045,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ];
       };
       const standing = {
-        tools: ownerToolsAllowed ? standingTools : [],
+        tools: ownerToolsAllowed
+          ? standingTools
+          : unlocked
+            ? standingTools.filter((tool) => tool.name === "list_standing_instructions")
+            : [],
         async invoke(
           name: string,
           args: unknown,
           call: Parameters<OperatorToolBinding["invoke"]>[2],
           words: readonly RuleWord[],
         ) {
+          if (name === "list_standing_instructions" && stillUnlocked())
+            return runStandingTool(name, args, words);
           if (
             !ownerToolsAllowed ||
             !(await admissionAccepted) ||
@@ -8250,40 +8264,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
               progress,
             )
           : undefined;
-      /**
-       * The owner's calendar and notes also answer what they type on an enrolled phone or tablet.
-       * Their mail does not. Others may be speaking to a public persona, so it reads neither.
-       */
-      const speaksPrivately = () => mayUsePrivateMemory(ledger, sessionId, false);
-      const mayReadOnDevice = () =>
-        !!ledger.actionSession(sessionId)?.deviceId &&
-        ledger.operatorGeneration(sessionId)?.driver === "brain" &&
-        speaksPrivately();
-      const readsOnDevice = ownerToolsAllowed && trigger === "user" && mayReadOnDevice();
-      const readsCurrent = readsOnDevice
-        ? () => isOwnerCurrent() && mayReadOnDevice()
-        : desktopBrainCurrent;
-      const bindDayReads = () =>
-        speaksPrivately()
-          ? [
-              options.obsidianRead?.()?.bind(readsCurrent, { ignoreCase: true }),
-              options.googleCalendarRead?.bind(readsCurrent),
-              bindOptions?.callCalendar?.bind(readsCurrent),
-            ]
-          : [];
+      const readsCurrent = () =>
+        unlocked
+          ? stillUnlocked()
+          : jobContinues() && mayUsePrivateMemory(ledger, sessionId, false);
+      const personal =
+        unlocked ||
+        ((ownerToolsAllowed || (desktopBrain && !effectivePhoneTrust)) &&
+          ledger.operatorGeneration(sessionId)?.driver === "brain" &&
+          mayUsePrivateMemory(ledger, sessionId, false))
+          ? ownerReads(options, ledger, {
+              sessionId,
+              scope: expected,
+              isCurrent: readsCurrent,
+              callCalendar: bindOptions?.callCalendar,
+            })
+          : undefined;
       const ownerTools = desktopBrain
         ? [
             daemonTools.bindRoutineRead(),
             daemonTools.bindCurrentModelRead(),
             daemonTools.bindSessionVoiceRead(sessionId),
-            ...bindDayReads(),
-            options.fastmailRead?.bind(desktopBrainCurrent),
+            personal,
             lookup?.kind === "drive"
               ? options.googleDriveRead?.bind(expected, desktopBrainCurrent)
               : lookup?.kind === "contact"
                 ? options.googleContactsRead?.bind(expected, desktopBrainCurrent, lookup.prefix)
                 : undefined,
-            options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
             procedures?.bind(localBrainCurrent),
             procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
               ? bindBrainLearningTools(localBrainCurrent, bindOptions.previousTask)
@@ -8308,9 +8315,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : []),
             coding,
           ]
-        : readsOnDevice
-          ? bindDayReads()
-          : [];
+        : [personal];
       const offered = options.portableRead?.bind({
         isCurrent: stillBound,
       });
@@ -8331,6 +8336,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
           t3WatchTools.some((tool) => tool.name === name) ||
+          personal?.tools.some((tool) => tool.name === name) ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === callCalendarTool.name ||
@@ -8783,7 +8789,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? bindOtherWorkTools(bindOptions.otherWork, cardsLive)
           : undefined;
       const callReminders =
-        ownCall && trigger === "read-only" ? daemonTools.bindReminderRead() : undefined;
+        (ownCall || unlocked) && !binding.tools.some((tool) => tool.name === "list_reminders")
+          ? daemonTools.bindReminderRead()
+          : undefined;
       const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
       const outlivesCall = (name: string) =>
         jobContinues() &&
@@ -8793,6 +8801,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           [
             standing,
             objectives,
+            personal,
             callReminders,
             threadWatches,
             ownerWeb,
@@ -9030,7 +9039,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
           if (ownerTool) {
             // What the owner approved on another device was started, whether or not a desktop is here.
-            const mayRun = ownerTool === coding ? cardsContinue : readsCurrent;
+            const mayRun =
+              ownerTool === coding
+                ? cardsContinue
+                : ownerTool === personal
+                  ? readsCurrent
+                  : desktopBrainCurrent;
             if (!mayRun()) return denied;
             const result = await ownerTool.invoke(name, args, call);
             if (call.signal?.aborted || !mayRun()) return denied;

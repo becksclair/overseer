@@ -104,7 +104,13 @@ When no call is open, these may start a turn on Kate's main thread:
 - **A time she chose herself.** When something may matter later, she can decide to look again then.
 - **The start of the day,** so that a plan and an errand which have both stood for days still meet.
 
-She sees what she would know on a call: messages, calendar, groceries and errands, notes, location and places nearby. She decides whether to say something. Silence is a normal result.
+She decides whether to say something. Silence is a normal result.
+
+#### Amended on 28 December 2026: the same reads for the owner
+
+What Kate can read for the owner goes with her into the chat, private calls, objectives and wakes. This includes calendars, location, places and hours, notes, lists, mail, messages, files, memory, standing instructions and reminders. Each source depends on what the owner connected or shared. Reading something gives no permission to act on it. On the phone line, these reads start only after the owner unlocks the call. Locked callers, other people and public personas have no access to them.
+
+The daemon offers these reads through `ownerReads`. It can read a synced vault with `OVERSEER_AMBIENT_VAULT_ROOT` alone. It uses the installed plugins' read-only tools without opening a card. Results are outside data with their source labels, including when no app is open.
 
 - **Off switch:** the owner can turn this off. No model then runs unasked outside a call.
 - **What she may do:** read, look things up and write to the owner. A wake cannot send, buy, book, change or delete anything, and it cannot open an approval card. If the owner takes up a suggestion, that reply is an ordinary owner turn.
@@ -136,7 +142,7 @@ Before she says that a business is open, she or a subagent looks up that exact b
 - She knows how the owner is travelling before she suggests a place. If she does not know, she offers only what works on foot or by public transport, or asks.
 - Travel time with the stop on the way also comes from Google Maps.
 
-`OVERSEER_GOOGLE_PLACES_API_KEY` already enables Google place search, but nearby search does not request hours. Pre-call research requests regular weekly hours only and keeps the first two weekday lines, whatever the day. Both need the hours for the actual date. Using these services may cost money, so the owner approves the key and its limit before this stage.
+`OVERSEER_GOOGLE_PLACES_API_KEY` enables Google place search. With `includeHours`, nearby search also asks for the usual week, the next seven days and closures. Using these services may cost money, so the owner approves the key and its limit before this stage.
 
 This replaces the README statement "Nothing runs while nobody speaks".
 

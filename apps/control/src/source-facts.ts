@@ -23,6 +23,10 @@ const OWNER_SOURCES = Object.keys(READERS) as OwnerSource[];
  */
 const OTHER_READERS: Readonly<Record<string, string>> = {
   [callCalendarTool.name]: "calendar shared with the call",
+  read_errand_lists: "errand lists",
+  find_files: "files",
+  find_vault_notes: "notes",
+  read_connected_app: "connected apps",
   contacts_find_name: "contacts",
   list_reminders: "reminders",
   memory_recall: "long-term memory",
@@ -41,6 +45,8 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "public_web_fetch",
   "public_web_search",
   // They open one thing by its name or path, or only count.
+  "list_connected_reads",
+  "read_file",
   "drive_doc_modified_time",
   "gmail_label_count",
   "obsidian_read_note",
@@ -120,13 +126,6 @@ export function placeOf(tool: string): string | undefined {
   return PLACES.get(tool) ?? tool;
 }
 
-/** The tools without those that look through a source. */
-export function withoutSources(tools: ReadonlySet<string>): ReadonlySet<string> {
-  const left = new Set(tools);
-  for (const reader of [...Object.values(READERS), callCalendarTool.name]) left.delete(reader);
-  return left;
-}
-
 /** What a turn without tools cannot do. It names no source, so any persona may hear it. */
 export const NO_TOOLS =
   "This turn has no tools, so it cannot look anything up, start or ask a worker, or act.";
@@ -180,11 +179,7 @@ export type TurnSources = {
   voiceHas: readonly AmbientSource[];
   /** The voice was given the calendar for this call, which the device context already explains. */
   voiceAnswersCalendar: boolean;
-  /**
-   * Where the tools it lacks are bound: to a request typed in an app, for mail only in the desktop
-   * app, or to this chat once its own desktop app is back. Undefined if it was typed on the desktop.
-   */
-  desktopApp?: "elsewhere" | "away";
+  desktopApp?: "away";
 };
 
 /** What a turn has to know of its tools as a whole, if anything. Any persona may hear it. */
@@ -235,9 +230,6 @@ function withinReach({ tools, workerReads, usablePlugins, listsInNotes }: TurnSo
   return { ways, seen, hasUnknown };
 }
 
-/** The owner's calendar and notes answer what they type on any device. Their mail does not. */
-const ONLY_ON_DESKTOP: ReadonlySet<OwnerSource> = new Set(["mail"]);
-
 const and = new Intl.ListFormat("en", { type: "conjunction" });
 const or = new Intl.ListFormat("en", { type: "disjunction" });
 
@@ -282,15 +274,7 @@ export function sourceFacts(turn: TurnSources): string | undefined {
   const elsewhere = lacking.filter((source) => connected[source]);
   if (elsewhere.length && turn.desktopApp === "away")
     facts.push(
-      `The Overseer desktop app, where this chat gets tools for the ${and.format(elsewhere)}, is not connected now.`,
+      `The request has no active connection to resume its tools for the ${and.format(elsewhere)}.`,
     );
-  else if (turn.desktopApp)
-    for (const [app, sources] of [
-      ["an Overseer app", elsewhere.filter((source) => !ONLY_ON_DESKTOP.has(source))],
-      ["the Overseer desktop app", elsewhere.filter((source) => ONLY_ON_DESKTOP.has(source))],
-    ] as const)
-      if (sources.length)
-        facts.push(`A request typed in ${app} gets tools for the ${and.format(sources)}.`);
-
   return facts.length ? facts.join(" ") : undefined;
 }

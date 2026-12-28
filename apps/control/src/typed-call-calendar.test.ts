@@ -226,7 +226,7 @@ test("they can hang up before it is answered", async () => {
   expect(work.requests.at(-1)!.text).toContain(LISTED);
 });
 
-test("a later question does not get it, nor does what they asked for aloud", async () => {
+test("spoken work reads the live calendar too, and its call-only handle ends at hangup", async () => {
   const { share, type, work, hangUp } = await onCall();
   await share({ events: [pottery()] });
   const { epoch } = (await work.owner(COMPUTER)).socket;
@@ -248,6 +248,7 @@ test("a later question does not get it, nor does what they asked for aloud", asy
       type: "UserTurnFinal",
       payload: { turnId, text: ASKED },
     });
+    work.follow([READ]);
     await work.runtime.handleOpenAiFunctionCall({
       voiceSessionId: sessionId,
       providerSessionId: leg,
@@ -257,7 +258,8 @@ test("a later question does not get it, nor does what they asked for aloud", asy
     });
     // The next one is only taken once this one is through.
     await until(() => outcomes(work.ledger, sessionId).length > done);
-    expect(work.requests[before]!.tools).not.toContain(callCalendarTool.name);
+    expect(work.requests[before]!.tools).toContain(callCalendarTool.name);
+    expect(work.requests.at(-1)!.text).toContain(LISTED);
   }
 
   await hangUp();

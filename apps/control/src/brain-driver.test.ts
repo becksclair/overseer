@@ -663,10 +663,8 @@ describe("brain driver", () => {
         await until(() => outcomes(ledger, sessionId).length === 1);
 
         const offered = fixture.requests[0]?.tools.filter((name) => name.startsWith("fastmail_"));
-        expect(offered).toEqual(
-          scenario === "admin" || scenario === "invalid" ? [fastmailReadToolName] : [],
-        );
-        if (scenario === "admin") {
+        expect(offered).toEqual(scenario !== "absent" ? [fastmailReadToolName] : []);
+        if (scenario === "admin" || scenario === "device") {
           const nonce = /untrusted_data_([0-9a-f]{32})/.exec(
             fixture.requests[0]!.instructions.join("\n"),
           )?.[1];
@@ -1678,7 +1676,7 @@ describe("brain driver", () => {
         });
         await until(() => outcomes(ledger, sessionId).length === 1);
         const offered = fixture.requests[0]!.tools.filter((tool) => tool === name);
-        const sent = scenario === "admin";
+        const sent = scenario !== "absent";
         expect(offered).toEqual(sent ? [name] : []);
         expect(tokens).toBe(sent ? 1 : 0);
         expect(requests).toHaveLength(sent ? 1 : 0);
