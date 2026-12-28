@@ -12,7 +12,7 @@ const job = {
   callPlaced: false,
 };
 
-type Read = { evidence?: string; heard?: string; asks?: string; alone?: string };
+type Read = { evidence?: string; lacks?: string; heard?: string; asks?: string; alone?: string };
 const TOLD: Read = { evidence: "the Alba wins", heard: "yes" };
 
 /** What the model reads of each part. Without a word it asks nothing and can be understood alone. */
@@ -24,7 +24,7 @@ function reading(...reads: Read[]) {
       Object.fromEntries(
         reads.map((read, index) => [
           `part_${index + 1}`,
-          { evidence: "", heard: "no", asks: "no", alone: "yes", ...read },
+          { evidence: "", lacks: "", heard: "no", asks: "no", alone: "yes", ...read },
         ]),
       ),
     );
@@ -33,7 +33,7 @@ function reading(...reads: Read[]) {
       output: [{ content: [{ type: "output_text", text }] }],
     });
   }) as typeof fetch;
-  return { asked, judge: createJobJudge({ apiKey: "fixture", fetch: fetcher }) };
+  return { asked, fetcher, judge: createJobJudge({ apiKey: "fixture", fetch: fetcher }) };
 }
 
 test("gets the parts, what each of them said, and nothing as an instruction", async () => {
@@ -68,11 +68,14 @@ test.each([
   expect(told).toBe(!open.length);
 });
 
+const ANSWERED: Read = { evidence: "The Alba, please", heard: "yes", asks: "answered" };
 test.each([
   ["unanswered", [{ ...TOLD, asks: "open" }, TOLD], [0], "needs_decision"],
   ["unclear", [{ ...TOLD, asks: "unsure" }, TOLD], [0], "done"],
-  ["answered, though she never read it out", [{ asks: "answered" }, TOLD], [], "done"],
-  ["answered beside a message that they missed", [{ asks: "answered" }, {}], [1], "done"],
+  ["answered, though she never read it out", [ANSWERED, TOLD], [], "done"],
+  ["answered beside a message that they missed", [ANSWERED, {}], [1], "done"],
+  ["answered in one part with news", [{ ...ANSWERED, heard: "partly" }, TOLD], [0], "done"],
+  ["answered without a word that shows it", [{ asks: "answered" }, TOLD], [0], "done"],
   ["open, with a message that they heard", [{ asks: "open" }, TOLD], [0], "needs_decision"],
 ] as const)("a question that is %s", async (_, reads, open, stands) => {
   const verdict = await reading(...reads).judge({ ...job, asked: ["The Alba, please."] });
@@ -80,8 +83,10 @@ test.each([
 });
 
 test("she said nothing, and they answered what one part asks", async () => {
-  const { judge } = reading({ asks: "answered" }, { heard: "yes", evidence: "the key" });
-  expect(await judge({ ...job, said: [], asked: ["Book the Alba."] })).toMatchObject({ open: [1] });
+  const { judge } = reading(ANSWERED, { heard: "yes", evidence: "the key" });
+  expect(await judge({ ...job, said: [], asked: ["The Alba, please."] })).toMatchObject({
+    open: [1],
+  });
 });
 
 /** "I've sent it" can be wrong, and then nobody corrects it. */
@@ -100,6 +105,27 @@ test.each([
   const { parts: _parts, ...whole } = { ...job, result: HOTEL };
   expect((await judge({ ...whole, asked: ["I've sent it."], isOutcome })).told).toBe(told);
 });
+
+/** One reading can take words on something else for it. */
+test.each([
+  ["heard", [TOLD, { heard: "yes", evidence: "On it" }], [TOLD, {}], [1], "done"],
+  ["asked", [{ ...TOLD, asks: "open" }, TOLD], [TOLD, TOLD], [0], "needs_decision"],
+] as const)(
+  "what only one of two readings has %s stays open",
+  async (_, one, other, open, stands) => {
+    for (const [first, second] of [
+      [one, other],
+      [other, one],
+    ] as const) {
+      const answers = [reading(...first).fetcher, reading(...second).fetcher];
+      const judge = createJobJudge({
+        apiKey: "fixture",
+        fetch: ((...request) => answers.shift()!(...request)) as typeof fetch,
+      });
+      expect(await judge(job)).toEqual({ told: false, open: [...open], stands });
+    }
+  },
+);
 
 test("a call that is being made reports its own outcome", async () => {
   const { judge, asked } = reading({ heard: "calling" }, {});
