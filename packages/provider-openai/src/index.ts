@@ -1094,8 +1094,21 @@ const phoneLinesOf = (dialogue: readonly DialogueTurn[]): string[] =>
   dialogue
     .filter((entry) => isKept(entry) && entry.text.trim().length > 0)
     .map((entry) => `${entry.role === "user" ? "Caller" : "Assistant"}: ${entry.text.trim()}`);
+/**
+ * Something that was saved for the owner on a request of this call. She can be speaking just then,
+ * and nobody else can tell for certain whether she had only promised it or also said that it is done.
+ */
+export type SavedForThem = {
+  /** What was saved, in a sentence. */
+  fact: string;
+  request?: string | undefined;
+  /** Whether she reads after her turn that it was saved during it. Nothing else reminds her then. */
+  onNoted: (isNoted: boolean) => void;
+};
 type WatchFact = {
   brief: string;
+  /** Until the turn in which she can have been speaking is over. */
+  saved?: SavedForThem & { atMs: number };
   sources: Sources;
   standing?: StandingRule;
   toldWhenSending?: true;
@@ -4974,6 +4987,108 @@ export class OpenAiLiveGateway {
   }
 
   /**
+   * What was saved for them while she was speaking. She can have only promised it in that turn, or
+   * gone on to say that it is done, and no judge tells these apart for certain. She knows what she
+   * said, so she reads once that it was saved then. It is silent, and what to do with it is hers.
+   */
+  private async noteSavedDuring(call: ActiveCall, turn: OpenTurn): Promise<void> {
+    const from = this.beganAt(call, turn) ?? turn.startedAt;
+    const to = from + turn.endMs - turn.startMs;
+    const during = [...call.watchFacts].flatMap(([key, fact]) => {
+      const { saved } = fact;
+      if (!saved || saved.atMs < from || saved.atMs >= to) return [];
+      delete fact.saved;
+      saved.onNoted(true);
+      return [{ key, fact, saved }];
+    });
+    if (!during.length) return;
+    const unwanted = await this.wantNoWordOf(call, during);
+    const wanted = during.filter((one) => !unwanted.includes(one));
+    const send = () => {
+      if (!call.closed && Date.now() < (call.ackDueUntil ?? 0)) {
+        setTimeout(send, 100).unref?.();
+        return;
+      }
+      const those = wanted.filter(
+        ({ key, fact }) =>
+          !call.closed && call.watchFacts.get(key) === fact && fact.isCurrent?.() !== false,
+      );
+      const isSent = those.length > 0 && this.noteSaved(call, those);
+      // It is followed like any other then.
+      for (const one of wanted) if (!isSent || !those.includes(one)) one.saved.onNoted(false);
+    };
+    send();
+  }
+
+  private noteSaved(
+    call: ActiveCall,
+    those: readonly { fact: WatchFact; saved: SavedForThem }[],
+  ): boolean {
+    if (call.analysis) return false;
+    const { cutShort, functionOutput } = openAiPrompts(call.locale);
+    const facts = those.map(({ saved }) => saved.fact);
+    // She was given each of them whole as it was saved.
+    const around = functionOutput.savedWhileSpeaking("").length;
+    const room = MAX_APPEND_CHARS - around - facts.length * `… ${cutShort}\n`.length;
+    const rooms = roomFor(facts, room);
+    const about = facts.map((fact, index) => clip(fact, rooms[index]!, cutShort)).join("\n");
+    const sources = joinSources(those.map(({ fact }) => fact.sources));
+    return this.append(
+      call,
+      "thinking",
+      undefined,
+      functionOutput.savedWhileSpeaking(about),
+      sources,
+    );
+  }
+
+  /**
+   * Of which of these the owner wants no word, by what they said themselves. In doubt there is none:
+   * a silent note does no harm.
+   */
+  private async wantNoWordOf<Saved extends { fact: WatchFact; saved: SavedForThem }>(
+    call: ActiveCall,
+    saves: readonly Saved[],
+  ): Promise<readonly Saved[]> {
+    const read = judgedTurns(call).filter(isKept);
+    const theirs = read.flatMap(({ role }, index) => (role === "user" ? [index] : []));
+    const asked = saves.flatMap((save) => {
+      const { fact: about, request } = save.saved;
+      const result = forJudge({ about, sources: save.fact.sources, request });
+      return result ? [{ save, result }] : [];
+    });
+    if (!this.opts.judgeHeard || !this.mayJudgeHeard(call) || !theirs.length || !asked.length)
+      return [];
+    const { voiceSessionId, providerSessionId } = call;
+    const started = Date.now();
+    try {
+      const { verdicts, settledIn, readings } = await this.opts.judgeHeard(
+        {
+          dialogue: read.map(({ role, text }) => ({ role, text })),
+          results: asked.map(({ result }) => result),
+          // Only their own words can say so, whatever she has said of it.
+          unread: asked.map(() => theirs),
+          isSilent: false,
+        },
+        { voiceSessionId, providerSessionId },
+      );
+      const unwanted = asked.flatMap(({ save }, index) =>
+        verdicts[index] === "told" && settledIn?.[index] !== undefined ? [save] : [],
+      );
+      this.diagnose(call, "saved_while_speaking", {
+        saves: saves.length,
+        unwanted: unwanted.length,
+        readings,
+        latencyMs: Date.now() - started,
+      });
+      return unwanted;
+    } catch (error) {
+      this.opts.onError?.(error);
+      return [];
+    }
+  }
+
+  /**
    * Gives her answers again, with what there is to know about them: in full unless she has it, and
    * a long one that she has in short. Each has a note of its own, with what was asked for, as far as
    * that is known. Every append says what it is, because a silent text without that reads like
@@ -5716,6 +5831,10 @@ export class OpenAiLiveGateway {
         const isWaited = answer.corrects || isTalkedOver || verdict === "done" || isOutcome(answer);
         const stands: HeardVerdict = isWaited ? "awaited" : verdict;
         answer.isDone = verdict === "done" && !answer.corrects;
+        if (answer.isDone && answer.isNotedAsSaved?.()) {
+          answer.isLeftToHer = true;
+          return [];
+        }
         if (stands === "awaited") delete answer.isLeftToHer;
         const wanted = isDoubted(answer) ? "perhaps" : "surely";
         answer.wanted = stands === "awaited" && !answer.isDone ? wanted : undefined;
@@ -5743,7 +5862,7 @@ export class OpenAiLiveGateway {
   }
 
   /** In wall-clock time. */
-  private beganAt({ inputClockOrigin }: ActiveCall, { startMs }: DialogueTurn) {
+  private beganAt({ inputClockOrigin }: ActiveCall, { startMs }: Pick<DialogueTurn, "startMs">) {
     if (startMs !== undefined && inputClockOrigin !== undefined) return inputClockOrigin + startMs;
   }
 
@@ -6183,7 +6302,11 @@ export class OpenAiLiveGateway {
       this.flushBackground(call);
       this.flushCapabilities(call);
     }
-    if (role === "assistant" && route) this.judgeInTurn(call);
+    if (role === "assistant" && route) {
+      // First, so that the judge reminds her of none of these as well.
+      void this.noteSavedDuring(call, turn);
+      this.judgeInTurn(call);
+    }
     if (route && !call.analysis && call.idleNudges.length > 0) this.scheduleIdleNudge(call);
   }
 
@@ -10246,6 +10369,8 @@ export class OpenAiLiveGateway {
     outcomeKnownAt?: number | undefined;
     thisConnectionOnly?: boolean;
     isPassing?: boolean;
+    /** It was saved for them right now. If she is speaking, she reads after it that it was then. */
+    saved?: SavedForThem;
     isCurrent?: () => boolean;
     onDropped?: () => void;
   }): boolean {
@@ -10271,6 +10396,7 @@ export class OpenAiLiveGateway {
       ...(input.toSay && { toSay: input.toSay, outcomeKnownAt: input.outcomeKnownAt }),
       ...(input.thisConnectionOnly && { thisConnectionOnly: true }),
       ...(input.isPassing && { isPassing: true }),
+      ...(input.saved && { saved: { ...input.saved, atMs: Date.now() } }),
       ...(input.isCurrent && { isCurrent: input.isCurrent }),
       ...(input.onDropped && { onDropped: input.onDropped }),
     });
@@ -12067,6 +12193,8 @@ export class OpenAiLiveGateway {
     changedSince?: (() => string | undefined) | undefined;
     /** Since when it was known what came of something that they approved, if it tells them that. */
     outcomeKnownAt?: number | undefined;
+    /** Whether she has read by itself that something was saved on this request. */
+    isNotedAsSaved?: () => boolean;
     /** Gives what has to come right before it, once nothing holds it back any more. */
     beforeTold?: () => void;
     /**
@@ -12151,6 +12279,7 @@ export class OpenAiLiveGateway {
         isQuestion: output.status === "question",
         unread: unread.add(last),
         isPassing: !this.opts.judgeHeard || !this.isOwnersCall(call),
+        isNotedAsSaved: input.isNotedAsSaved,
         onHeard: input.onHeard,
         onTold: input.onTold,
       };
@@ -12242,6 +12371,7 @@ export class OpenAiLiveGateway {
         atMs: asked.startMs,
         turns,
         notes: 1,
+        isNotedAsSaved: input.isNotedAsSaved,
         onHeard,
         onTold,
       };

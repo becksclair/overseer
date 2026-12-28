@@ -456,6 +456,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     piecesBefore: (notes, requests) =>
       `Lo que quizá todavía le falte${requests.length ? ` sobre ${requests.length > 1 ? `una o varias de sus peticiones (${each(requests)})` : each(requests)}` : ""} está en las ${notes} notas silenciosas justo anteriores, en su orden. Van juntas, y ninguna es contexto aparte.`,
     cameWhileTalking: (about) => `Esto te ha llegado mientras todavía estaban hablando: «${about}»`,
+    savedWhileSpeaking: (about) =>
+      `Esto se ha guardado mientras hablabas hace un momento, y no antes: «${about}»`,
     notHeardYet: (about) =>
       `Por lo que consta en esta llamada, todavía no te han oído decir esto: «${about}»`,
     maybeNotHeard: (about) => `Quizá no te han oído decir esto, o no todo: «${about}»`,

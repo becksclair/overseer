@@ -269,6 +269,98 @@ describe("what a job that was asked for on the call has done", () => {
   });
 });
 
+const saves = ({ voice }: Awaited<ReturnType<typeof onCall>>) =>
+  voice.noted.flatMap(({ saved }) => (saved ? [saved] : []));
+
+describe("what is saved while she may be speaking", () => {
+  test("is told apart if they asked for it on the call, with their request", async () => {
+    const at = await onCall();
+    const listed = at.saveTulips();
+    await at.asks([
+      SAVE,
+      ["change_reminder", { ...listed, dueAt: "2099-01-03T19:00:00+01:00" }],
+      ["add_standing_instruction", { text: "Remind me half an hour before." }],
+      { says: "All set." },
+    ]);
+    await until(() => at.results().length > 0);
+    // The rule is refused, since these are not words for one.
+    expect(at.done()).toHaveLength(3);
+    expect(saves(at)).toMatchObject(
+      ["saved", "changed"].map((did) => ({
+        fact: expect.stringContaining(`Done: the reminder "Water the tulips" was ${did}`),
+        request: "Remind me of the tulips at five, and tell Nora that they are fine",
+      })),
+    );
+  });
+
+  test("is only what is kept for them from then on", async () => {
+    const typed = await onCall();
+    typed.types([SAVE, { says: "It is saved." }]);
+    await hasEnded(typed);
+    expect(typed.done()).toHaveLength(1);
+    expect(saves(typed)).toEqual([]);
+
+    const removed = await onCall();
+    const { reminderId, revision } = removed.saveTulips();
+    await removed.asks([["delete_reminder", { reminderId, revision }], { says: "It is gone." }]);
+    await until(() => removed.results().length > 0);
+    expect(removed.done()).toHaveLength(1);
+    expect(saves(removed)).toEqual([]);
+  });
+
+  test("is not new on a connection that starts later", async () => {
+    const at = await onCall(new Lines());
+    await at.asks([SAVE, MESSAGE, waitsAgain]);
+    await at.desk.card();
+    await at.waits();
+    expect(saves(at)).toHaveLength(1);
+    await at.hangUp({ reason: "media-recovery" });
+    await at.starts();
+    await until(() => at.done().length > 1);
+    expect(saves(at)).toHaveLength(1);
+  });
+
+  test("is not followed as well once she reads of it by itself, until it is changed", async () => {
+    const at = await onCall();
+    const { desk, voice, asks, waits, results } = at;
+    await asks([SAVE, MESSAGE, waitsAgain, { says: "Nora has her answer." }]);
+    const card = await desk.card();
+    await waits();
+    const [{ onNoted }] = saves(at) as [ReturnType<typeof saves>[number]];
+    onNoted(true);
+    desk.approve(card);
+    await until(() => results().length > 0);
+    const [{ result }] = voice.followed as [Voice["followed"][number]];
+    expect(result.isPending!()).toBe(false);
+    const [{ isNotedAsSaved }] = results() as [ReturnType<typeof results>[number]];
+    expect(isNotedAsSaved!()).toBe(true);
+    // The note did not go out after all.
+    onNoted(false);
+    expect(result.isPending!()).toBe(true);
+    expect(isNotedAsSaved!()).toBe(false);
+  });
+
+  test("stands in the chat if they hang up right after her turn", async () => {
+    const at = await onCall();
+    const { work, desk, voice, asks, waits, hangUp } = at;
+    await asks([SAVE, MESSAGE, waitsAgain, { says: "The tulips are saved for five." }]);
+    const card = await desk.card();
+    await waits();
+    for (const { onNoted } of saves(at)) onNoted(true);
+    await hangUp();
+    desk.approve(card);
+    await hasEnded(at);
+    // It says what was done, and nowhere that she told them.
+    const { events } = work.ledger.replay("mac", 0);
+    expect(events.findLast(({ type }) => type === "TaskCompleted")?.payload).toMatchObject({
+      summary: "The tulips are saved for five.",
+    });
+    expect(work.ledger.reminders.scheduled()).toMatchObject([{ title: TULIPS.title }]);
+    expect(at.results()).toEqual([]);
+    expect(voice.followed).toEqual([]);
+  });
+});
+
 /** They asked for a message, `how` they did, and hung up while its card waits. */
 async function cardIsUp(how: "typed" | "said" = "typed") {
   const at = await onCall(new Lines());

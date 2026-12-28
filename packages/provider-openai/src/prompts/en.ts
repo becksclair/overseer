@@ -100,6 +100,8 @@ export type FunctionOutputPrompts = {
   /** Makes her speak of what is open once more, where that takes several silent notes. */
   readonly piecesBefore: (notes: number, requests: readonly string[]) => string;
   readonly cameWhileTalking: (about: string) => string;
+  /** Says when it was saved, and nothing of what to do with that. */
+  readonly savedWhileSpeaking: (about: string) => string;
   readonly notHeardYet: (about: string) => string;
   /** Nothing shows for certain whether she told it, or all of it. */
   readonly maybeNotHeard: (about: string) => string;
@@ -852,6 +854,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     piecesBefore: (notes, requests) =>
       `What they may still be missing${requests.length ? ` on ${requests.length > 1 ? `one or more of their requests (${each(requests)})` : each(requests)}` : ""} is in the ${notes} silent notes just before this one, in its order. They belong together, and none of them is background.`,
     cameWhileTalking: (about) => `This reached you while they were still talking: “${about}”`,
+    savedWhileSpeaking: (about) =>
+      `This was saved while you were speaking just now, and not before: “${about}”`,
     notHeardYet: (about) =>
       `As far as this call shows, they have not heard this from you yet: “${about}”`,
     maybeNotHeard: (about) => `They may not have heard this from you, or not all of it: “${about}”`,

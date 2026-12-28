@@ -172,7 +172,7 @@ import {
 } from "./live-context-briefing.ts";
 import { parseCallMotion } from "./phone-actions.ts";
 import { cameToNothing, type PluginApprovalChange } from "./plugin-approvals.ts";
-import { doneKey, type WorkDone } from "./done-so-far.ts";
+import { doneKey, type DoneThing, isSaved, type WorkDone } from "./done-so-far.ts";
 import {
   describeRemovals,
   drawsOnOutside,
@@ -242,6 +242,7 @@ import type {
   JobJudge,
   NarrationJudge,
   ReplyJudge,
+  SavedForThem,
   StillUnheard,
   StoredAnswer,
   DesktopHostLabel,
@@ -1173,6 +1174,7 @@ export type OperatorRuntimeOptions = Omit<
         notesToHer?: readonly NoteToHer[];
         isPending?: () => boolean;
         changedSince?: (() => string | undefined) | undefined;
+        isNotedAsSaved?: () => boolean;
         beforeTold?: () => void;
         onHeard?: (states: readonly HeardState[]) => void;
         onTold?: () => void;
@@ -1255,6 +1257,7 @@ export type OperatorRuntimeOptions = Omit<
         isMinor?: boolean;
         thisConnectionOnly?: boolean;
         isPassing?: boolean;
+        saved?: SavedForThem;
         isCurrent?: () => boolean;
         onDropped?: () => void;
       } & (
@@ -2687,6 +2690,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const openAiConnections = new Map<string, OpenAiConnection>();
   /** What the requests that still go on have done so far, by thing, and when. */
   const doneSoFar = new Map<string, WorkDone & { atMs: number }>();
+  /** By task, what she has read of by itself, because it was saved while she was speaking. */
+  const notedAsSaved = new Map<string, Set<DoneThing>>();
   /**
    * By task in whose request on a call something was heard that should stay, the standing rules and
    * reminders that it has changed since, by thing.
@@ -5392,6 +5397,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         beforeTold: noteBeforeResult,
         changedSince,
         outcomeKnownAt: outcomeKnownAt(claimed.sessionId, claimed.taskId, event.createdAt),
+        isNotedAsSaved: () => !!notedAsSaved.get(claimed.taskId)?.size,
         onHeard,
         onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId),
         ...withNotesToHer(claimed.sessionId, output, [event.payload, ...repliesOf(task)]),
@@ -9733,6 +9739,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // Anyone can have named the thread.
       ...(done.what.kind === "thread" ? [from("coding")] : []),
     ]);
+  /** They asked for it aloud on the call that is up. What was typed is answered in the chat. */
+  const isAskedOnCall = (done: WorkDone, { providerSessionId }: OpenAiConnection) => {
+    const { sessionId, commandId } = done;
+    if (!isOwnersSession(sessionId) || ledger.isTyped(commandId)) return false;
+    // They can have hung up since. It is still their call if it only lost its connection.
+    const askedOn = ledger.delegationForTask(sessionId, done.taskId)?.providerSessionId;
+    return !!askedOn && callLegs(ledger.database, sessionId, providerSessionId).includes(askedOn);
+  };
   /**
    * The request has ended, and its result can leave out what was done on the way. So what they asked
    * for on this call is followed there by itself until they have heard it, from when it was done.
@@ -9740,15 +9754,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const followWorkDone = (done: WorkDone & { atMs: number }) => {
     const { sessionId, commandId, what } = done;
     const connection = openAiConnections.get(sessionId);
-    const isTheirs = () => isOwnersSession(sessionId);
     // It can have been saved at another try since, and that is followed then.
     if (what.did === "refused") return;
-    // What was typed is answered in the chat.
-    if (!takesNews(connection) || !isTheirs() || ledger.isTyped(commandId)) return;
-    // They can have hung up since. It is still their call if it only lost its connection.
-    const askedOn = ledger.delegationForTask(sessionId, done.taskId)?.providerSessionId;
-    const legs = callLegs(ledger.database, sessionId, connection.providerSessionId);
-    if (!askedOn || !legs.includes(askedOn)) return;
+    if (!takesNews(connection) || !isAskedOnCall(done, connection)) return;
     options.openAiRealtime?.followResult?.(
       { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId },
       {
@@ -9758,7 +9766,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         sources: doneSources(done, sessionId),
         request: requestOf(commandId),
         states: [],
-        isPending: () => done.stillHolds() && isTheirs(),
+        isPending: () =>
+          done.stillHolds() &&
+          isOwnersSession(sessionId) &&
+          !notedAsSaved.get(done.taskId)?.has(what),
         onHeard: () => {},
         // It was done without asking them.
         outcomeKnownAt: undefined,
@@ -9825,6 +9836,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           sources: isRule ? [] : doneSources(done, voiceSessionId),
           restsOn: isRule ? NOTHING : cardWork(done, voiceSessionId),
           isCurrent,
+          ...(!startedCall &&
+            voiceSessionId === sessionId &&
+            isSaved(what) &&
+            isAskedOnCall(done, connection) && {
+              saved: {
+                fact: prompts.doneFact(what),
+                request: requestOf(commandId),
+                onNoted(isNoted) {
+                  const noted = notedAsSaved.get(done.taskId) ?? new Set();
+                  notedAsSaved.set(done.taskId, noted);
+                  if (isNoted) noted.add(what);
+                  else noted.delete(what);
+                },
+              },
+            }),
         });
         continue;
       }
