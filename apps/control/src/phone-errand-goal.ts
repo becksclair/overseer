@@ -330,7 +330,7 @@ export class GoalCalls {
         "A reservation may exist. Verify with the venue, page or confirmation before booking again.",
       state === "booked" && "A booking was agreed.",
       row.payment &&
-        "Check the payment or guarantee with the venue or confirmation and record it with booking_outcome.",
+        "A payment or guarantee was requested. The call alone does not establish its outcome.",
       queued
         ? "The queued call was not placed."
         : !errand && "The call was interrupted before its outcome was recorded.",

@@ -1,7 +1,12 @@
 import { expect, test, afterEach } from "bun:test";
 import { ObjectiveWakes, type ObjectiveRunner } from "../apps/control/src/objective-wakes.ts";
 import { currentOwner } from "../apps/control/src/routine-transcripts.ts";
-import { exchange, excludeTask } from "../apps/control/src/main-conversation-fixture.ts";
+import {
+  beginDeletion,
+  startSession,
+  exchange,
+  excludeTask,
+} from "../apps/control/src/main-conversation-fixture.ts";
 import { ObjectiveTool } from "../apps/control/src/objective-tool.ts";
 import { chooseObjectiveTools } from "../apps/control/src/objective-authority.ts";
 import { dinner, dinnerGrant } from "./objective-dinner-fixture.ts";
@@ -544,6 +549,7 @@ test("a request cannot be withdrawn from a different goal in the very same chat"
 
 function reports(w: Awaited<ReturnType<typeof ready>>, run?: ObjectiveRunner["run"]) {
   const messages: string[] = [],
+    sources: unknown[] = [],
     explained: string[] = [],
     errors: unknown[] = [];
   const wakes = new ObjectiveWakes(
@@ -561,9 +567,11 @@ function reports(w: Awaited<ReturnType<typeof ready>>, run?: ObjectiveRunner["ru
         return "Here is where things stand. " + text;
       },
       deliver:
-        ({ message }) =>
-        () =>
-          void messages.push(message!),
+        ({ message, check }) =>
+        () => {
+          sources.push(check.author.sources);
+          messages.push(message!);
+        },
     },
     { owner: currentOwner(), onArmed: () => {}, onError: (error) => errors.push(error) },
   );
@@ -571,6 +579,7 @@ function reports(w: Awaited<ReturnType<typeof ready>>, run?: ObjectiveRunner["ru
   cleanup.push(async () => wakes.stop());
   return {
     messages,
+    sources,
     explained,
     async flush() {
       await new Promise((resolve) => setImmediate(resolve));
@@ -1300,6 +1309,7 @@ async function paidRequest(w: Awaited<ReturnType<typeof paidDinner>>) {
 test("a late sent receipt reopens a paid request even after the venue found no booking or charge", async () => {
   const w = await paidDinner("no_answer");
   const { attempt, record } = await paidRequest(w);
+  w.messages.bookings.reported(w.id, [{ attempt, state: "checking" }]);
   expect(await record("absent")).toMatchObject({ recorded: "absent" });
   w.ledger.objectives.purchases.reported(w.id);
   w.add("lime", "Please reserve at €55", "connector");
@@ -1308,6 +1318,7 @@ test("a late sent receipt reopens a paid request even after the venue found no b
   });
   const receipt = w.ledger.objectives.nextReceipt(w.id)!;
   expect(receipt.receiptId).toBe("message-late:" + attempt);
+  expect(w.messages.bookings.get(attempt)).toMatchObject({ notice: null, reported: null });
   w.ledger.objectives.received(w.id, receipt.evidenceId);
   const notices = reports(w);
   w.pause();
@@ -1466,6 +1477,12 @@ test.each(["during a check", "between checks", "after restart"])(
     if (phase === "during a check") await notices.check();
     await notices.flush();
     expect(notices.messages).toHaveLength(1);
+    expect(notices.explained).toEqual([expect.stringContaining("EUR 55")]);
+    const confirmation = w
+      .current()
+      .evidence.find((fact) => fact.text.includes("booked: Table and €55"));
+    expect(confirmation?.sources).toHaveLength(1);
+    expect(notices.sources).toEqual([confirmation!.sources]);
     expect(notices.messages[0]).toContain("EUR 55");
     expect(notices.messages[0]).toContain("Table and €55 charge confirmed.");
     expect(w.messages.bookings.history(w.id)[0]?.reported).toBe("booked");
@@ -1544,3 +1561,44 @@ test("the owner confirms that an uncertain reservation request was never deliver
   expect(w.messages.bookings.get(attempt)?.state).toBe("absent");
   expect(w.reserve("phone", w.messages, w.current()).kind).toBe("claimed");
 });
+
+test("a confirmed payment alone leaves the venue's reply outstanding at a stop", async () => {
+  const w = await paidDinner();
+  const { attempt } = await paidRequest(w);
+  const payment = w.messages.bookings.get(attempt)!.payment!;
+  expect(w.ledger.objectives.purchases.settle(w.id, payment, "bought")).toBe(true);
+  w.pause();
+  const notices = reports(w);
+  await notices.flush();
+  expect(notices.messages).toContainEqual(expect.stringContaining("EUR 55"));
+  expect(notices.messages).toContainEqual(expect.stringContaining("haven't verified the outcome"));
+});
+
+test.each(["reported", "deleted", "different payment"])(
+  "a payment notice omits a %s reservation",
+  async (mode) => {
+    const w = await paidDinner();
+    const { attempt, record } = await paidRequest(w);
+    expect(await record("booked")).toMatchObject({ recorded: "booked" });
+    const bookings = w.messages.bookings;
+    if (mode === "reported") bookings.reported(w.id, [{ attempt, state: "booked" }]);
+    if (mode === "deleted") {
+      startSession(w.ledger, "other");
+      beginDeletion(w.ledger, "other", "owner")();
+      expect(w.current().isUnconfirmed).toBe(true);
+    } else if (mode === "different payment") {
+      const goal = w.current();
+      expect(bookings.confirmation(goal, "different-order")).toBeUndefined();
+      expect(bookings.confirmation(goal, bookings.get(attempt)!.payment!)?.fact.text).toContain(
+        "Table and €55",
+      );
+      return;
+    } else w.pause();
+    const notices = reports(w);
+    await notices.flush();
+    expect(notices.messages).toContainEqual(expect.stringContaining("EUR 55"));
+    expect(notices.messages.join(" ")).not.toContain("Table and €55");
+    expect(notices.messages.join(" ")).not.toContain("Lime House");
+    expect(notices.explained).not.toContainEqual(expect.stringContaining("EUR 55"));
+  },
+);
