@@ -42,6 +42,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.json.JSONObject;
 import rikka.shizuku.Shizuku;
@@ -382,12 +383,14 @@ final class PhoneLineCallController {
      * one failure ack.
      */
     static final class CancellableDtmfTask {
+        private final BooleanSupplier pairingCurrent;
         private final Consumer<PhoneLineDtmfPlayer.Result> callback;
         private final AtomicBoolean delivered = new AtomicBoolean(false);
         private final AtomicBoolean cancelled = new AtomicBoolean(false);
         private volatile Future<?> future;
 
-        CancellableDtmfTask(Consumer<PhoneLineDtmfPlayer.Result> callback) {
+        CancellableDtmfTask(BooleanSupplier pairingCurrent, Consumer<PhoneLineDtmfPlayer.Result> callback) {
+            this.pairingCurrent = pairingCurrent;
             this.callback = callback;
         }
 
@@ -399,7 +402,7 @@ final class PhoneLineCallController {
         }
 
         boolean isCancelled() {
-            return cancelled.get();
+            return cancelled.get() || !pairingCurrent.getAsBoolean();
         }
 
         void cancel(String reason) {
@@ -495,24 +498,11 @@ final class PhoneLineCallController {
     private Object privAppPreciseCallback;
     private final Object wakeLockSync = new Object();
     private PowerManager.WakeLock companionWakeLock;
-    private final IPhoneLinePreciseCallCallback.Stub preciseCallbackStub =
-        new IPhoneLinePreciseCallCallback.Stub() {
-            @Override
-            public void onPreciseCallStateChanged(
-                int ringingState,
-                int foregroundState,
-                int backgroundState
-            ) {
-                controlExecutor.execute(() ->
-                    onCompanionPreciseCallStateChanged(ringingState, foregroundState, backgroundState)
-                );
-            }
-        };
 
     private final Shizuku.OnBinderReceivedListener shizukuBinderReceivedListener = () -> {
         Log.i(TAG, "Shizuku binder received; refreshing native audio status");
         if (isOutboundCompanionActive()) {
-            controlExecutor.execute(this::ensureCompanionPreciseCallObserver);
+            ensureCompanionObserverAsync();
         }
         refreshAudioAndRoleMetadata();
         notifyListeners(true);
@@ -570,7 +560,7 @@ final class PhoneLineCallController {
         if (isPhoneLineTransportEligible()) {
             daemonTransport.start();
             if (isOutboundCompanionActive()) {
-                controlExecutor.execute(this::ensureCompanionPreciseCallObserver);
+                ensureCompanionObserverAsync();
             }
         }
     }
@@ -633,23 +623,24 @@ final class PhoneLineCallController {
         String callId,
         String digits,
         int pauseMs,
+        BooleanSupplier pairingCurrent,
         Consumer<PhoneLineDtmfPlayer.Result> callback
     ) {
         String key = (callId != null && !callId.isBlank())
             ? callId
             : (stateTracker.snapshot().callId() != null ? stateTracker.snapshot().callId() : "_primary");
-        CancellableDtmfTask task = new CancellableDtmfTask(callback);
+        CancellableDtmfTask task = new CancellableDtmfTask(pairingCurrent, callback);
         Set<CancellableDtmfTask> bucket = activeDtmfTasks.computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet());
         bucket.add(task);
 
         Future<?> future = dtmfExecutor.submit(() -> {
             try {
                 if (task.isCancelled()) {
-                    task.deliverOnce(PhoneLineDtmfPlayer.Result.failure("", "Cancelled because cellular call ended"));
+                    task.deliverOnce(PhoneLineDtmfPlayer.Result.failure("", "Call or pairing ended"));
                     return;
                 }
-                PhoneLineDtmfPlayer.Result result = sendDtmf(callId, digits, pauseMs);
-                task.deliverOnce(result);
+                // Both playback paths can wait for an earlier sequence after this check.
+                task.deliverOnce(sendDtmf(callId, digits, pauseMs, task::isCancelled));
             } finally {
                 bucket.remove(task);
                 if (bucket.isEmpty()) {
@@ -987,7 +978,7 @@ final class PhoneLineCallController {
         } else if (isPhoneLineTransportEligible()) {
             daemonTransport.start();
             if (isOutboundCompanionActive()) {
-                controlExecutor.execute(this::ensureCompanionPreciseCallObserver);
+                ensureCompanionObserverAsync();
             }
         } else if (!isDialerRoleHeld(appContext)) {
             stopNativeAudioSession("companion_mode_disabled");
@@ -1037,7 +1028,7 @@ final class PhoneLineCallController {
         } else if (isPhoneLineTransportEligible()) {
             daemonTransport.start();
             if (isOutboundCompanionActive()) {
-                controlExecutor.execute(this::ensureCompanionPreciseCallObserver);
+                ensureCompanionObserverAsync();
             }
         } else if (!isDialerRoleHeld(appContext)) {
             stopNativeAudioSession("device_role_disabled");
@@ -1355,6 +1346,7 @@ final class PhoneLineCallController {
             new PhoneLineNativeWebRtcSession.Listener() {
                 @Override
                 public void onDuplexActive(String activeCallId, String activeMode, String txStrategy) {
+                    if (!daemonTransport.current(pairing)) return;
                     synchronized (nativeAudioLock) {
                         if (activeNativeSession != holder[0]
                                 || !Objects.equals(activeNativeCallId, activeCallId)) {
@@ -1375,11 +1367,11 @@ final class PhoneLineCallController {
                     PhoneLineReadinessGate.ActionableAlert alert,
                     PhoneLineDuplexMonitor.LatencyMetricsSnapshot metrics
                 ) {
-                    if (!SecureCredentialPlugin.samePairing(pairing, SecureCredentialPlugin.pairing(appContext))) return;
+                    if (!daemonTransport.current(pairing)) return;
                     duplexFailureHandled.set(true);
                     emitCallLatencyMetrics(metrics);
                     controlExecutor.execute(() -> {
-                        if (!SecureCredentialPlugin.samePairing(pairing, SecureCredentialPlugin.pairing(appContext))) return;
+                        if (!daemonTransport.current(pairing)) return;
                         // S10: On Redmi full_line native attach failure, cleanly choose EITHER
                         // Vocalis USB fallback OR safe manual handset fallback — never race both!
                         if (roleHeld && PhoneLineDuplexMonitor.REASON_NATIVE_AUDIO_ATTACH_FAILED.equals(reason)) {
@@ -1401,7 +1393,7 @@ final class PhoneLineCallController {
                                     failedNativeCallId = failedCallId;
                                 }
                                 stopNativeAudioSession("usb_fallback_after_native_attach_failed");
-                                maybeAutoRouteUsbHeadsetAsync(true);
+                                maybeAutoRouteUsbHeadsetAsync(pairing, true);
                                 return;
                             }
                         }
@@ -1417,12 +1409,12 @@ final class PhoneLineCallController {
 
                 @Override
                 public void onLatencyMetrics(PhoneLineDuplexMonitor.LatencyMetricsSnapshot metrics) {
-                    if (SecureCredentialPlugin.samePairing(pairing, SecureCredentialPlugin.pairing(appContext)))
-                        emitCallLatencyMetrics(metrics);
+                    if (daemonTransport.current(pairing)) emitCallLatencyMetrics(metrics);
                 }
 
                 @Override
                 public void onSessionEnded(String endedCallId, String reason) {
+                    if (!daemonTransport.current(pairing)) return;
                     boolean failedUnexpectedly = false;
                     // S2: Check wasNeverActivated() (does NOT check !closed.get()) so prewarm
                     // failures before ACTIVE never poison failedNativeCallId or trigger fallback!
@@ -1450,13 +1442,16 @@ final class PhoneLineCallController {
                         return;
                     }
                     if (failedUnexpectedly && companionOutbound && !roleHeld) {
-                        controlExecutor.execute(() -> triggerSafeManualFallback(
-                            endedCallId,
-                            snap.callerNumber(),
-                            PhoneLineDuplexMonitor.REASON_NATIVE_AUDIO_ATTACH_FAILED,
-                            true,
-                            null
-                        ));
+                        controlExecutor.execute(() -> {
+                            if (!daemonTransport.current(pairing)) return;
+                            triggerSafeManualFallback(
+                                endedCallId,
+                                snap.callerNumber(),
+                                PhoneLineDuplexMonitor.REASON_NATIVE_AUDIO_ATTACH_FAILED,
+                                true,
+                                null
+                            );
+                        });
                     } else if (failedUnexpectedly && roleHeld) {
                         PhoneLineCallState.Snapshot latest = stateTracker.snapshot();
                         if (shouldRetryUsbFallbackOnNativeFailure(
@@ -1466,7 +1461,7 @@ final class PhoneLineCallController {
                                 audioBackendPreference,
                                 manuallyRoutedCallId
                             )) {
-                            maybeAutoRouteUsbHeadsetAsync(true);
+                            maybeAutoRouteUsbHeadsetAsync(pairing, true);
                         }
                     }
                 }
@@ -1742,7 +1737,7 @@ final class PhoneLineCallController {
             nativeActiveForCall = maybeStartNativeAudioForActiveCall(snap, false);
         }
         if (!nativeActiveForCall && action.autoRouteUsb()) {
-            maybeAutoRouteUsbHeadsetAsync(action.forceUsbFallback());
+            maybeAutoRouteUsbHeadsetAsync(SecureCredentialPlugin.pairing(appContext), action.forceUsbFallback());
         }
         notifyListeners(true);
         return snap;
@@ -2011,8 +2006,10 @@ final class PhoneLineCallController {
     }
 
     private boolean triggerAutoAnswer(String callId) {
+        String pairing = SecureCredentialPlugin.pairing(appContext);
         // Strict pre-auto-answer readiness gate: never auto-answer into silence!
         AutoAnswerGateDecision decision = evaluateAutoAnswerGate(buildReadinessInputs());
+        if (!daemonTransport.current(pairing)) return false;
         if (!decision.allowAnswer()) {
             Log.w(
                 TAG,
@@ -2039,8 +2036,7 @@ final class PhoneLineCallController {
             notifyListeners(false);
             return false;
         }
-        CommandOutcome outcome = answerCall(callId, false);
-        return outcome.ok();
+        return answerCall(callId, false).ok();
     }
 
     private void clearManualFallbackState() {
@@ -2049,7 +2045,7 @@ final class PhoneLineCallController {
         manualFallbackCallId = null;
     }
 
-    private void maybeAutoRouteUsbHeadsetAsync(boolean forceFallback) {
+    private void maybeAutoRouteUsbHeadsetAsync(String pairing, boolean forceFallback) {
         if (isRoleConflict()) return;
         PhoneLineInCallService service = boundService;
         if (service == null) return;
@@ -2070,9 +2066,8 @@ final class PhoneLineCallController {
         }
         // Run on dedicated audioRouteExecutor so it never blocks remote endCall/answer on controlExecutor.
         audioRouteExecutor.execute(() -> {
-            PhoneLineInCallService current = boundService;
-            if (current != null) {
-                current.requestAudioRoute(PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET);
+            if (daemonTransport.current(pairing) && service == boundService) {
+                service.requestAudioRoute(PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET);
             }
         });
     }
@@ -2147,11 +2142,12 @@ final class PhoneLineCallController {
         }
 
         // Execute Telecom / Shizuku hangup FIRST while keeping companion guard armed if hangup fails.
+        String pairing = SecureCredentialPlugin.pairing(appContext);
         CommandOutcome hangupOutcome = endViaTelecomFallback();
         if (!hangupOutcome.ok()) {
-            hangupOutcome = endCallViaShizuku();
+            hangupOutcome = endCallViaShizuku(manual, pairing);
         }
-        if (!hangupOutcome.ok()) {
+        if (!hangupOutcome.ok() || (!manual && !daemonTransport.current(pairing))) {
             return hangupOutcome;
         }
 
@@ -2369,8 +2365,10 @@ final class PhoneLineCallController {
         if (isCellularCallLiveForCompanion()) {
             return CommandOutcome.failure("Cannot place companion outbound call while another cellular call is active");
         }
-        String observerError = ensureCompanionPreciseCallObserver();
+        String pairing = SecureCredentialPlugin.pairing(appContext);
+        String observerError = ensureCompanionPreciseCallObserver(pairing);
         PhoneLineReadinessGate.ReadinessSnapshot readiness = getDeviceHealthSnapshot();
+        if (!daemonTransport.current(pairing)) return CommandOutcome.failure("Pairing changed");
         if (observerError != null || !readiness.outboundDialReady()) {
             List<String> extraReasons = observerError != null
                 ? List.of(PhoneLineReadinessGate.REASON_PRECISE_CALL_OBSERVER_UNAVAILABLE)
@@ -2411,7 +2409,7 @@ final class PhoneLineCallController {
             }
         }
         if (!dialed) {
-            CommandOutcome shizukuDial = placeCallViaShizuku(normalizedE164);
+            CommandOutcome shizukuDial = placeCallViaShizuku(normalizedE164, pairing);
             if (shizukuDial.ok()) {
                 dialed = true;
             } else {
@@ -2421,6 +2419,7 @@ final class PhoneLineCallController {
             }
         }
 
+        if (!daemonTransport.current(pairing)) return CommandOutcome.failure("Pairing changed");
         if (!dialed) {
             companionGuard.disarmIfCallMatches(callId);
             return CommandOutcome.failure(
@@ -2441,11 +2440,12 @@ final class PhoneLineCallController {
     }
 
     private void onCompanionPreciseCallStateChanged(
+        String pairing,
         int ringingState,
         int foregroundState,
         int backgroundState
     ) {
-        if (boundService != null || isDialerRoleHeld(appContext)) return;
+        if (!daemonTransport.current(pairing) || boundService != null || isDialerRoleHeld(appContext)) return;
         long now = System.currentTimeMillis();
         PhoneLineCompanionGuard.Transition transition = companionGuard.onPreciseCallState(
             ringingState,
@@ -2529,7 +2529,16 @@ final class PhoneLineCallController {
         }
     }
 
-    private String ensureCompanionPreciseCallObserver() {
+    private void ensureCompanionObserverAsync() {
+        String pairing = SecureCredentialPlugin.pairing(appContext);
+        controlExecutor.execute(() -> {
+            if (daemonTransport.current(pairing) && isOutboundCompanionActive()) {
+                ensureCompanionPreciseCallObserver(pairing);
+            }
+        });
+    }
+
+    private String ensureCompanionPreciseCallObserver(String pairing) {
         synchronized (companionObserverLock) {
             if (privAppPreciseCallback != null) return null;
             if (appContext.checkSelfPermission(PERMISSION_READ_PRECISE_PHONE_STATE)
@@ -2537,7 +2546,10 @@ final class PhoneLineCallController {
                 TelephonyManager tm = appContext.getSystemService(TelephonyManager.class);
                 if (tm != null) {
                     try {
-                        registerPrivAppPreciseLocked(tm);
+                        privAppPreciseCallback = PhoneLinePreciseCallListener.register(
+                            tm, controlExecutor, (ringing, foreground, background) ->
+                                onCompanionPreciseCallStateChanged(pairing, ringing, foreground, background)
+                        );
                         return null;
                     } catch (Throwable err) {
                         Log.w(TAG, "Direct priv-app PreciseCallState registration failed: " + err.getMessage());
@@ -2555,7 +2567,15 @@ final class PhoneLineCallController {
             if (svc == null) {
                 return "Shizuku service is unavailable for outbound companion PreciseCallState";
             }
-            String raw = svc.registerPreciseCallCallback(preciseCallbackStub);
+            if (!daemonTransport.current(pairing)) return "Pairing changed";
+            String raw = svc.registerPreciseCallCallback(new IPhoneLinePreciseCallCallback.Stub() {
+                @Override
+                public void onPreciseCallStateChanged(int ringing, int foreground, int background) {
+                    controlExecutor.execute(() ->
+                        onCompanionPreciseCallStateChanged(pairing, ringing, foreground, background)
+                    );
+                }
+            });
             JSONObject res = new JSONObject(raw);
             if (!res.optBoolean("ok", false)) {
                 synchronized (companionObserverLock) {
@@ -2575,14 +2595,6 @@ final class PhoneLineCallController {
             }
             return "Failed registering companion PreciseCallState observer: " + err.getMessage();
         }
-    }
-
-    private void registerPrivAppPreciseLocked(TelephonyManager tm) {
-        privAppPreciseCallback = PhoneLinePreciseCallListener.register(
-            tm,
-            controlExecutor,
-            this::onCompanionPreciseCallStateChanged
-        );
     }
 
     private IPhoneLineNativeAudioService bindCompanionShizukuService() throws Exception {
@@ -2728,12 +2740,13 @@ final class PhoneLineCallController {
         }
     }
 
-    private CommandOutcome placeCallViaShizuku(String normalizedE164) {
+    private CommandOutcome placeCallViaShizuku(String normalizedE164, String pairing) {
         try {
             IPhoneLineNativeAudioService svc = bindCompanionShizukuService();
             if (svc == null) {
                 return CommandOutcome.failure("Shizuku service unavailable for privileged dialing");
             }
+            if (!daemonTransport.current(pairing)) return CommandOutcome.failure("Pairing changed");
             JSONObject res = new JSONObject(svc.placeCallPrivileged(normalizedE164));
             if (res.optBoolean("ok", false)) {
                 return CommandOutcome.success(null);
@@ -2746,12 +2759,13 @@ final class PhoneLineCallController {
         }
     }
 
-    private CommandOutcome endCallViaShizuku() {
+    private CommandOutcome endCallViaShizuku(boolean manual, String pairing) {
         try {
             IPhoneLineNativeAudioService svc = bindCompanionShizukuService();
             if (svc == null) {
                 return CommandOutcome.failure("Shizuku service unavailable for privileged hangup");
             }
+            if (!manual && !daemonTransport.current(pairing)) return CommandOutcome.failure("Pairing changed");
             JSONObject res = new JSONObject(svc.endCallPrivileged());
             if (res.optBoolean("ok", false)) {
                 return CommandOutcome.success(stateTracker.snapshot().callId());
@@ -2769,7 +2783,9 @@ final class PhoneLineCallController {
         return activeCallId != null && requestedCallId.equals(activeCallId);
     }
 
-    PhoneLineDtmfPlayer.Result sendDtmf(String callId, String digits, int pauseMs) {
+    private PhoneLineDtmfPlayer.Result sendDtmf(
+        String callId, String digits, int pauseMs, BooleanSupplier cancelled
+    ) {
         if (!PhoneLineNumberNormalizer.isValidDtmfSequence(digits)) {
             return PhoneLineDtmfPlayer.Result.failure(
                 "",
@@ -2778,7 +2794,9 @@ final class PhoneLineCallController {
         }
         PhoneLineInCallService service = boundService;
         if (service != null) {
-            return service.playDtmf(callId, digits, PhoneLineDtmfPlayer.DEFAULT_TONE_DURATION_MS, pauseMs);
+            return service.playDtmf(
+                callId, digits, PhoneLineDtmfPlayer.DEFAULT_TONE_DURATION_MS, pauseMs, cancelled
+            );
         }
         PhoneLineNativeWebRtcSession nativeSession;
         String nativeCallId;
@@ -2796,7 +2814,8 @@ final class PhoneLineCallController {
             return nativeSession.sendInBandDtmf(
                 digits,
                 PhoneLineInBandDtmfSynthesizer.DEFAULT_TONE_DURATION_MS,
-                pauseMs
+                pauseMs,
+                cancelled
             );
         }
         return PhoneLineDtmfPlayer.Result.failure(

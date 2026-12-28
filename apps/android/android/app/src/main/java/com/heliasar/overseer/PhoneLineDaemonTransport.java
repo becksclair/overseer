@@ -180,7 +180,7 @@ final class PhoneLineDaemonTransport {
         }
     }
 
-    private boolean current(String pairing) {
+    boolean current(String pairing) {
         return SecureCredentialPlugin.samePairing(pairing, SecureCredentialPlugin.pairing(appContext));
     }
 
@@ -611,7 +611,7 @@ final class PhoneLineDaemonTransport {
             String callId = optNullableString(cmd, "callId");
             String digits = cmd.optString("digits", "");
             int pauseMs = cmd.optInt("pauseMs", PhoneLineDtmfPlayer.DEFAULT_PAUSE_MS);
-            controller.executeDtmfAsync(callId, digits, pauseMs, result -> {
+            controller.executeDtmfAsync(callId, digits, pauseMs, () -> current(pairing), result -> {
                 JSONObject ack = buildAckJson(commandId, result.ok(), result.error(), result.digitsSent());
                 cacheAndSendAck(pairing, commandId, ack);
             });

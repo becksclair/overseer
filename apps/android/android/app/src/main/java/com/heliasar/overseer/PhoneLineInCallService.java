@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 /**
  * Public-SDK {@link InCallService} active ONLY when Overseer holds {@code RoleManager.ROLE_DIALER}
@@ -277,7 +278,9 @@ public final class PhoneLineInCallService extends InCallService {
         return PhoneLineCallController.CommandOutcome.success(target.getKey());
     }
 
-    PhoneLineDtmfPlayer.Result playDtmf(String requestedCallId, String digits, long toneDurationMs, int pauseMs) {
+    PhoneLineDtmfPlayer.Result playDtmf(
+        String requestedCallId, String digits, long toneDurationMs, int pauseMs, BooleanSupplier cancelled
+    ) {
         Map.Entry<String, Call> target = resolveCall(requestedCallId, call -> {
             int state = callStateOf(call);
             return state == Call.STATE_ACTIVE || state == Call.STATE_DIALING;
@@ -295,7 +298,7 @@ public final class PhoneLineInCallService extends InCallService {
                 pauseMs,
                 () -> {
                     int s = callStateOf(call);
-                    return s == Call.STATE_ACTIVE || s == Call.STATE_DIALING;
+                    return !cancelled.getAsBoolean() && (s == Call.STATE_ACTIVE || s == Call.STATE_DIALING);
                 },
                 new PhoneLineDtmfPlayer.ToneSink() {
                     @Override

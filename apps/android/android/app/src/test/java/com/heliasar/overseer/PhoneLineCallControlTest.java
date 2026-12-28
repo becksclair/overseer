@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONObject;
 import org.junit.Test;
 
@@ -1807,10 +1808,50 @@ public class PhoneLineCallControlTest {
     }
 
     @Test
+    public void queuedDtmfCannotStartAfterPairingChanges() {
+        var pairing = new AtomicReference<>("first");
+        var task = new PhoneLineCallController.CancellableDtmfTask(
+            () -> SecureCredentialPlugin.samePairing("first", pairing.get()), null);
+        assertFalse(task.isCancelled());
+        pairing.set("second");
+        assertTrue(task.isCancelled());
+    }
+
+    @Test
+    public void pairingChangeStopsDtmfDuringPlayback() {
+        var pairing = new AtomicReference<>("first");
+        var task = new PhoneLineCallController.CancellableDtmfTask(
+            () -> SecureCredentialPlugin.samePairing("first", pairing.get()), null);
+        var sink = new FakeToneSink(new ArrayList<>());
+        var result = PhoneLineDtmfPlayer.playSequence("12", 150, 100,
+            () -> !task.isCancelled(), sink, ms -> pairing.set(null));
+        assertFalse(result.ok());
+        assertEquals(List.of('1'), sink.played);
+        assertEquals(1, sink.stopCount);
+    }
+
+    @Test
+    public void pairingChangeStopsInBandDtmfBeforeTheNextAudioFrame() {
+        var pairing = new AtomicReference<>("first");
+        var task = new PhoneLineCallController.CancellableDtmfTask(
+            () -> SecureCredentialPlugin.samePairing("first", pairing.get()), null);
+        var frames = new ArrayList<byte[]>();
+        var result = PhoneLineInBandDtmfSynthesizer.streamSequence(
+            "12", 48000, 140, 100, task::isCancelled, frame -> {
+                frames.add(frame);
+                pairing.set("second");
+                return true;
+            });
+        assertFalse(result.ok());
+        assertEquals(1, frames.size());
+        assertEquals("", result.digitsSent());
+    }
+
+    @Test
     public void cancellableDtmfTaskCancelBeforeAttachDeliversFailureOnceAndCancelsFuture() {
         List<PhoneLineDtmfPlayer.Result> results = new ArrayList<>();
         PhoneLineCallController.CancellableDtmfTask task =
-            new PhoneLineCallController.CancellableDtmfTask(results::add);
+            new PhoneLineCallController.CancellableDtmfTask(() -> true, results::add);
 
         task.cancel("Cancelled because cellular call ended");
 
@@ -1838,7 +1879,7 @@ public class PhoneLineCallControlTest {
     public void cancellableDtmfTaskCancelAfterAttachDeliversFailureOnceAndIgnoresLaterDeliveries() {
         List<PhoneLineDtmfPlayer.Result> results = new ArrayList<>();
         PhoneLineCallController.CancellableDtmfTask task =
-            new PhoneLineCallController.CancellableDtmfTask(results::add);
+            new PhoneLineCallController.CancellableDtmfTask(() -> true, results::add);
         FakeFuture future = new FakeFuture();
         task.attachFuture(future);
 
@@ -1865,7 +1906,7 @@ public class PhoneLineCallControlTest {
     public void cancellableDtmfTaskCancelAfterResultDeliveredDoesNotDeliverAgain() {
         List<PhoneLineDtmfPlayer.Result> results = new ArrayList<>();
         PhoneLineCallController.CancellableDtmfTask task =
-            new PhoneLineCallController.CancellableDtmfTask(results::add);
+            new PhoneLineCallController.CancellableDtmfTask(() -> true, results::add);
 
         task.deliverOnce(PhoneLineDtmfPlayer.Result.success("123"));
         task.cancel("Cancelled because cellular call ended");
