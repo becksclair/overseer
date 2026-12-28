@@ -3,6 +3,8 @@
  * ledger and what is saved are the real ones, with a scripted Brain and an invented memory service.
  */
 import { expect, test } from "bun:test";
+import { FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { FIREWORKS_GLM_MODEL } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { limitCall } from "./call-limits.ts";
 import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
@@ -91,11 +93,20 @@ function memoryService() {
 
 const TALE = "And then the tide came in. ".repeat(50).trim();
 
+/** How many memories each way of asking makes. */
+const SAVES = {
+  typed: 6,
+  spoken: 4,
+  "spoken after a tale": 7,
+  "spoken before a change of model": 7,
+};
+
 /**
  * The owner asks for a rule, typed or on a call, among other words. All of it is saved. With a tale
- * before it, the order is in a stretch of its own.
+ * before it, the order is in a stretch of its own, which a change of model saves from another thread
+ * than the one before.
  */
-async function asksForRule(way: "typed" | "spoken" | "spoken after a tale") {
+async function asksForRule(way: keyof typeof SAVES) {
   const service = memoryService();
   let hindsight!: HindsightIntegration;
   const work = await startTypedWork((ledger) => {
@@ -136,7 +147,7 @@ async function asksForRule(way: "typed" | "spoken" | "spoken after a tale") {
     says("line-1", "How is the weather?");
     await openCall(runtime, MAC, mac.socket.epoch, { desktopAttemptId: crypto.randomUUID() });
     says("line-2", "Good morning.");
-    if (way === "spoken after a tale")
+    if (way !== "spoken")
       for (const part of ["One.", "Two."]) says("line-2", `${part} ${TALE}`, "assistant");
     const said = [says("line-2", ORDER)];
     work.follow(saves());
@@ -152,10 +163,26 @@ async function asksForRule(way: "typed" | "spoken" | "spoken after a tale") {
   }
   expect(ledger.standingInstructions.list().map(({ text }) => text)).toEqual([RULE]);
 
-  const stop = startLedgerCapture(ledger, hindsight, fail);
-  await until(
-    () => service.items.length === { typed: 6, spoken: 4, "spoken after a tale": 7 }[way],
-  );
+  const changesModel = way === "spoken before a change of model";
+  let open = changesModel ? { providerSessionId: "line-2", isSettled: true } : undefined;
+  const stop = startLedgerCapture(ledger, hindsight, fail, () => open);
+  if (changesModel) {
+    // The last stretch and its two records wait for the end of the call.
+    await until(() => service.items.length === SAVES[way] - 2);
+    const send = async (method: string, path: string, body: object) => {
+      const at = `http://127.0.0.1:${runtime.port}/v1/${path}`;
+      expect((await fetch(at, { method, body: JSON.stringify(body) })).status).toBeLessThan(300);
+    };
+    await send("DELETE", "openai/calls", { sessionId: MAC, connectionEpoch: mac.socket.epoch });
+    await send("PATCH", `sessions/${MAC}/operator-model`, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_GLM_MODEL,
+      effort: "low",
+    });
+    open = undefined;
+    hindsight.spoke(MAC);
+  }
+  await until(() => service.items.length === SAVES[way]);
   const { id, revision } = ledger.standingInstructions.list()[0]!;
   return {
     ...work,
@@ -213,8 +240,9 @@ test("the same goes for what was said on a call, and only for that call", async 
   await work.stop();
 });
 
-test("what is kept out later moves no mark to the stretch before", async () => {
-  const work = await asksForRule("spoken after a tale");
+const STRETCHES = ["spoken after a tale", "spoken before a change of model"] as const;
+test.each(STRETCHES)("what is kept out moves no mark to the stretch before: %s", async (way) => {
+  const work = await asksForRule(way);
   const store = work.ledger.standingInstructions;
   store.change({ action: "delete", ...work.rule }, "owner");
   const marks = [
