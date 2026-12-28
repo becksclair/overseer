@@ -13002,7 +13002,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const open = newest ? addedSince(task, newest, additions) : [];
       // Pending words cannot settle this reply either, but the work has not taken them yet.
       const pendingAdditions = additions
-        .flatMap(({ state, instruction }) => (state === "pending" ? [inOneLine(instruction)] : []))
+        .flatMap(({ state, instruction }) =>
+          state === "pending" || state === "dispatching" ? [inOneLine(instruction)] : [],
+        )
         .filter(Boolean);
       // One that was typed on a device that is withheld or was Reset since is blank.
       const added = open.map(({ instruction }) => inOneLine(instruction)).filter(Boolean);
@@ -13729,7 +13731,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!task) return;
     const added = additionsTo(task).filter(
       ({ state, steerId }) =>
-        state !== "pending" && state !== "failed" && !open.some((each) => each.steerId === steerId),
+        state !== "pending" &&
+        state !== "dispatching" &&
+        state !== "failed" &&
+        !open.some((each) => each.steerId === steerId),
     );
     return (
       [task, ...added]

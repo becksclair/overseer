@@ -1621,7 +1621,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
             // recordings did not always keep which of them the call card took instead.
             chat: inTheChat(record).flatMap(({ at, text, inCard }) =>
               at !== undefined && at >= startedAt && !inCard
-                ? { afterMs: at - overAt, text, uncertain: !record.calls && at <= overAt }
+                ? { afterMs: at - overAt, text, uncertain: !record.calls?.length && at <= overAt }
                 : [],
             ),
             inbox: record.leftForHer?.inbox ?? [],
