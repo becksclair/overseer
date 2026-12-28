@@ -23,6 +23,8 @@ import { lentSources } from "./source-labels.ts";
 
 /** Who writes, in which turn, and what they had read by then. The host says so, never the model. */
 export type ObjectiveAuthor = {
+  /** A conversation correction or merge can invalidate earlier instructions without granting anything. */
+  revisesInstructions?: boolean;
   /** The owner's turn that this answers. */
   turn?: TurnRef;
   /** The host binds a saved owner turn to the unlocked call that carried it. */

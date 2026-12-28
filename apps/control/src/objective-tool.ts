@@ -220,7 +220,7 @@ export class ObjectiveTool {
       }
       const result = change(
         this.thread,
-        { turn, sources, ...(phoneCall && { phoneCall }) },
+        { turn, sources, silent, ...(phoneCall && { phoneCall }) },
         this.#seenOpen,
         request,
       );

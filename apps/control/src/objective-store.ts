@@ -600,7 +600,7 @@ export class ObjectiveStore {
 
   /** Moves the work of one objective into another. The first one ends and names the other. */
   merge(input: ObjectiveMerge, author: ObjectiveAuthor): ObjectiveResult {
-    return this.#change(author, undefined, (now) => {
+    return this.#change({ ...author, revisesInstructions: true }, undefined, (now) => {
       const { from, into, differentPurchases } = objectiveMergeSchema.parse(input);
       if (from.id === into.id)
         throw new InvalidObjectiveChange("An objective cannot be merged into itself");
@@ -811,7 +811,7 @@ export class ObjectiveStore {
         )
           throw new Refused({ ok: false, reason: "source_unavailable" });
         const made = work(this.#now().toISOString());
-        if (this.#isOwner(author))
+        if (author.revisesInstructions || this.#isOwner(author))
           this.#database
             .query(`INSERT INTO objective_owner_revisions VALUES (?,?)
             ON CONFLICT(objective_id) DO UPDATE SET revision=excluded.revision`)
