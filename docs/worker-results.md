@@ -379,7 +379,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     that. One text that fits into an append is the cue itself. Otherwise what is open is with her in
     silent notes, in its order and not shortened, after a line that says that they are there to
     choose from, not to read out. The cue after them holds the news itself, of every result and in
-    short if it is long, and leaves it to her what she says of it and how. In replays of 18 goodbyes,
+    short if it is long, and leaves it to her what she says of it and how. The results share the
+    room first and are shortened within their share, so a long one takes none of another's. In replays of 18 goodbyes,
     three times each, she passed on a friend's message in 14 of 33 when only the last result was the
     cue or the cue pointed to the notes, and in 27 of 33 with this one. What they may have heard, or
     what only says that something was done, is in the cue only if nothing else is open.

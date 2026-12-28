@@ -2268,14 +2268,26 @@ function desktopReport(summary: string, hostLabel?: DesktopHostLabel): DesktopRe
 
 /** Counted in bytes, because text in other scripts takes far more tokens per character. */
 const byteLength = (text: string) => Buffer.byteLength(text);
-/** Some of each paragraph, in so many bytes. */
-function inShortWithin(text: string, bytes: number, more: (count: number) => string): string {
-  let chars = bytes;
-  let short = inShort(text, chars, { more });
-  // No character takes more than four bytes.
-  for (let over; (over = byteLength(short) - bytes) > 0; short = inShort(text, chars, { more }))
-    chars -= Math.ceil(over / 4);
-  return short;
+const BETWEEN = "\n\n";
+/** Some of each text and of each paragraph in it, in so many bytes for all of them. */
+function inShortWithin(
+  texts: readonly string[],
+  bytes: number,
+  more: (count: number) => string,
+): string {
+  const rooms = roomFor(texts, bytes - byteLength(BETWEEN) * (texts.length - 1), byteLength);
+  return texts
+    .map((text, index) => {
+      let chars = rooms[index]!;
+      let short = inShort(text, chars, { more });
+      // No character takes more than four bytes.
+      for (let over; chars > 0 && (over = byteLength(short) - rooms[index]!) > 0;) {
+        chars = Math.max(0, chars - Math.ceil(over / 4));
+        short = inShort(text, chars, { more });
+      }
+      return short;
+    })
+    .join(BETWEEN);
 }
 
 /** Splits into `<= maxChars` character-bounded chunks for `session.*.append`, never dropping text or splitting UTF-16 surrogate pairs. */
@@ -5170,12 +5182,13 @@ export class OpenAiLiveGateway {
     }
     if (!cued.length || isOne) return sent;
     const worded = (text: string) => fromOutside(stillMissing(`<<<facts\n${text}\nfacts>>>`));
-    const text = cued
-      .map((answer) =>
-        (answer.isAsked ? unanswered(answer.about) : answer.about).replace(/>{3,}/gu, ">"),
-      )
-      .join("\n\n");
-    const cue = worded(inShortWithin(text, roomWithin(worded("")), prompts.andMore));
+    const texts = byResult(cued).map((parts) =>
+      parts
+        .map(({ isAsked, about: text }) => (isAsked ? unanswered(text) : text))
+        .join(BETWEEN)
+        .replace(/>{3,}/gu, ">"),
+    );
+    const cue = worded(inShortWithin(texts, roomWithin(worded("")), prompts.andMore));
     const ofCued = joinSources(cued.map(({ sources }) => sources));
     if (this.append(call, "commentary", undefined, cue, ofCued))
       for (const answer of cued)

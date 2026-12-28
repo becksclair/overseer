@@ -5135,6 +5135,31 @@ describe("a long result that is brought up again", () => {
     ]);
   });
 
+  /** In other scripts three such results take more than one append holds. */
+  test.each(["en", "es-ES"] as const)(
+    "leaves some of every result, however long the others are (%s)",
+    async (language) => {
+      const LONG = [
+        "イルゼから今朝メッセージがありました。",
+        "アルバは一泊九十二ユーロです。",
+        "窯は木曜日に直ります。",
+      ];
+      const c = await call(() => "awaited", { language, mayAdd: () => true, mayBegin: () => true });
+      for (const [index, text] of LONG.entries()) await c.result(text.repeat(40), index * 1_000);
+      const cues = () => c.contents("commentary").slice(LONG.length);
+      await longSilence();
+      c.owner(20_000, 21_000, "Bye then!");
+      await turnEnds();
+      expect(cues().length).toBeGreaterThan(0);
+      for (const cue of cues()) {
+        const some = facts([cue]);
+        for (const text of LONG) expect(some).toContain(text);
+        const around = Buffer.byteLength(cue.replace(some, ""));
+        expect(Math.ceil(around / 2) + Buffer.byteLength(some)).toBeLessThanOrEqual(APPEND_TOKENS);
+      }
+    },
+  );
+
   test("is cut to the bytes that one append holds", async () => {
     const c = await call(() => "awaited");
     await c.result("Ильзе писала сегодня. ".repeat(30), 1_000, input);

@@ -327,8 +327,12 @@ export function partsOf(text: string): string[] {
  * How much of each text there is room for. A short one stays whole, and the others share what it
  * leaves.
  */
-export function roomFor(texts: readonly string[], room: number): number[] {
-  const rooms = texts.map(({ length }) => length);
+export function roomFor(
+  texts: readonly string[],
+  room: number,
+  sizeOf = ({ length }: string) => length,
+): number[] {
+  const rooms = texts.map(sizeOf);
   let left = room;
   let others = texts.length;
   for (const index of [...texts.keys()].toSorted((one, other) => rooms[one]! - rooms[other]!)) {
