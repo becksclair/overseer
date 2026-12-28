@@ -47,6 +47,7 @@ const reserved = new Set<string>([
   "open_evidence",
   "open_kept_out",
   "finish_check",
+  "write_to_owner",
 ]);
 
 /** The shared owner binding admits only reads, including at the connected app boundary. */

@@ -1515,6 +1515,16 @@ async function startDaemon(
       ownerPhoneNumbers: ledger.phoneLineSettings().ownerPhoneNumbers,
     });
   };
+  const unattended: import("./objective-runner.ts").ObjectiveBrain = {
+    brain: brain.manager,
+    model: chatLane.model ?? defaultGeneralSubagentModel,
+    web: (addresses, limit) => ownerWeb(undefined, addresses, limit),
+    ...(!phoneToolsFixture && {
+      search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
+        ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
+        : photonPlaceSearch(),
+    }),
+  };
   const runtime = await createOperatorRuntime({
     onStopDelayed,
     ownerClock,
@@ -1931,18 +1941,8 @@ async function startDaemon(
       routineTandems: new Map([[LEARNING_EXECUTOR, subagents.learning]]),
     }),
     routineOwner,
-    ...(process.env.OVERSEER_OBJECTIVES === "1" && {
-      objectiveBrain: {
-        brain: brain.manager,
-        model: chatLane.model ?? defaultGeneralSubagentModel,
-        web: (addresses, limit) => ownerWeb(undefined, addresses, limit),
-        ...(!phoneToolsFixture && {
-          search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
-            ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
-            : photonPlaceSearch(),
-        }),
-      },
-    }),
+    ...(process.env.OVERSEER_OBJECTIVES === "1" && { objectiveBrain: unattended }),
+    messageBrain: unattended,
     handoffPush: process.env.OVERSEER_FCM_PROJECT_ID
       ? fcmHandoffPush(process.env.OVERSEER_FCM_PROJECT_ID)
       : undefined,
