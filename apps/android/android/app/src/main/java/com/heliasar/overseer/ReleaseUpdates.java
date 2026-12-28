@@ -65,6 +65,16 @@ public final class ReleaseUpdates extends BroadcastReceiver {
         });
     }
 
+    static ReleaseApk staged(Context context) throws Exception {
+        synchronized (ReleaseApk.class) {
+            ReleaseApk ready = ReleaseApk.ready(directory(context), ROOT, BuildConfig.VERSION_CODE);
+            String saved = context.getSharedPreferences("release-updates", 0).getString("status", "");
+            if (ready == null && READY.equals(saved)) ReleaseUpdateWorker.clear(context);
+            if (ready != null && saved.isEmpty()) status(context, READY);
+            return ready;
+        }
+    }
+
     static void downloaded() {
         // Deliver after any pending local lookup, so an earlier empty result cannot delay the install.
         IO.execute(() -> MAIN.post(CHECK));
@@ -123,7 +133,9 @@ public final class ReleaseUpdates extends BroadcastReceiver {
                     if (!info.isSealed() && context.getPackageName().equals(info.getAppPackageName()))
                         installer.abandonSession(info.getSessionId());
                 }
-                ReleaseApk ready = ReleaseApk.ready(directory(context), ROOT, BuildConfig.VERSION_CODE);
+                // A crash can lose the installer result. We are back in the app with no installer open.
+                ReleaseApk.installerClosed(directory(context));
+                ReleaseApk ready = staged(context);
                 MAIN.post(() -> offer(context, ready));
             } catch (Exception e) {
                 Log.w(LOG, "Could not read staged update", e);

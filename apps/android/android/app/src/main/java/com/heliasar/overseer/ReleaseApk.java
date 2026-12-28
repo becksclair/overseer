@@ -23,7 +23,7 @@ import org.json.JSONObject;
 
 /** The feed digest identifies immutable bytes, even across a process restart. */
 record ReleaseApk(long version, String name, HttpUrl url, String digest) {
-    private static final String INSTALLER = "installer.apk";
+    private static final String INSTALLER_PIN = "installer.pin";
     private static final Pattern RANGE = Pattern.compile("bytes (\\d+)-(\\d+)/(\\d+)");
 
     enum Action { WAIT, PERMISSION, SYSTEM_INSTALLER, SESSION }
@@ -71,22 +71,21 @@ record ReleaseApk(long version, String name, HttpUrl url, String digest) {
         if (release.version > installed && release.file(directory).isFile()) return release;
         Files.deleteIfExists(marker.toPath());
         Files.deleteIfExists(release.file(directory).toPath());
-        Files.deleteIfExists(new File(directory, INSTALLER).toPath());
+        if (release.version <= installed) installerClosed(directory);
         return null;
     }
 
-    // A FileProvider grant outlives the tap. Keep the chosen inode readable through later cleanup.
+    // A FileProvider grant outlives the tap. Pin the original path until the installer returns.
     static synchronized File forInstaller(File directory, HttpUrl root, long installed) throws Exception {
         ReleaseApk current = ready(directory, root, installed);
         if (current == null) throw new IOException("No verified update available");
-        File link = new File(directory, INSTALLER);
-        Files.deleteIfExists(link.toPath());
-        Files.createLink(link.toPath(), current.file(directory).toPath());
-        return link;
+        File apk = current.file(directory);
+        Files.write(new File(directory, INSTALLER_PIN).toPath(), apk.getName().getBytes(StandardCharsets.UTF_8));
+        return apk;
     }
 
-    static void installerClosed(File directory) {
-        new File(directory, INSTALLER).delete();
+    static synchronized void installerClosed(File directory) {
+        new File(directory, INSTALLER_PIN).delete();
     }
 
     /** Publish the marker last. A failed transfer must leave the previous verified release usable. */
@@ -116,11 +115,13 @@ record ReleaseApk(long version, String name, HttpUrl url, String digest) {
         }
     }
 
-    static void clean(File directory, ReleaseApk ready, ReleaseApk downloading) throws IOException {
+    static synchronized void clean(File directory, ReleaseApk ready, ReleaseApk downloading) throws IOException {
         File[] files = directory.listFiles();
         if (files == null) return;
+        File pin = new File(directory, INSTALLER_PIN);
+        String pinned = pin.isFile() ? new String(Files.readAllBytes(pin.toPath()), StandardCharsets.UTF_8) : null;
         for (File file : files) {
-            if (file.getName().equals(INSTALLER)) continue;
+            if (file.getName().equals(pinned)) continue;
             if (ready != null && ready.file(directory).equals(file)) continue;
             if (downloading != null && downloading.file(directory).equals(file)) continue;
             if (file.getName().endsWith(".apk")) Files.deleteIfExists(file.toPath());

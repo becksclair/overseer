@@ -246,18 +246,26 @@ public class ReleaseApkTest {
         assertFalse(prompted.file(directory).exists());
 
         File grant = ReleaseApk.forInstaller(directory, root, 1);
-        assertTrue(Files.isSameFile(grant.toPath(), atTap.file(directory).toPath()));
+        assertEquals(atTap.file(directory), grant);
         byte[] selected = bytes.clone();
         bytes[1]++;
         ReleaseApk newer = metadata(4);
         download(newer);
         ReleaseApk.clean(directory, newer, null);
-        assertFalse(atTap.file(directory).exists());
         assertArrayEquals(selected, Files.readAllBytes(grant.toPath()));
 
         ReleaseApk.installerClosed(directory);
+        ReleaseApk.clean(directory, newer, null);
         assertFalse(grant.exists());
         assertEquals(newer, ReleaseApk.ready(directory, root, 1));
+    }
+
+    @Test public void installedVersionReleasesPinEvenIfInstallerResultWasLost() throws Exception {
+        download(release);
+        File grant = ReleaseApk.forInstaller(directory, root, 1);
+        assertNull(ReleaseApk.ready(directory, root, release.version()));
+        assertFalse(grant.exists());
+        assertEquals(0, directory.list().length);
     }
 
     @Test public void packageRejectionDoesNotPublish() throws Exception {

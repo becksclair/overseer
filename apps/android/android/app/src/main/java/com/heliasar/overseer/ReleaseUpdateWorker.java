@@ -60,6 +60,11 @@ public final class ReleaseUpdateWorker extends Worker {
             new OneTimeWorkRequest.Builder(ReleaseUpdateWorker.class).setConstraints(NETWORK).build());
     }
 
+    private Result complete(Context context) {
+        if (!getTags().contains(RETRY)) WorkManager.getInstance(context).cancelUniqueWork(RETRY);
+        return Result.success();
+    }
+
     private Result retry(boolean advanced) {
         if (!advanced && getTags().contains(RETRY)) return Result.retry();
         // Only consecutive failures with no progress should accumulate exponential backoff.
@@ -93,7 +98,7 @@ public final class ReleaseUpdateWorker extends Worker {
                 name.equals("overseer-system-update.apk") || (name.startsWith("overseer-update-") && name.endsWith(".apk")));
             if (legacy != null) for (File file : legacy) file.delete();
 
-            ReleaseApk ready = ReleaseApk.ready(directory, root, BuildConfig.VERSION_CODE);
+            ReleaseApk ready = ReleaseUpdates.staged(context);
             try (Response response = get(new Request.Builder().url(root.resolve("stable/android.json")).build())) {
                 if (response.code() != 200) throw new IOException("Release server returned " + response.code());
                 next = ReleaseApk.parse(root, response.peekBody(16 * 1024).string());
@@ -101,7 +106,7 @@ public final class ReleaseUpdateWorker extends Worker {
             if (next.version() <= BuildConfig.VERSION_CODE || (ready != null && ready.version() >= next.version())) {
                 ReleaseApk.clean(directory, ready, null);
                 if (ready == null) clear(context);
-                return Result.success();
+                return complete(context);
             }
 
             Files.createDirectories(directory.toPath());
@@ -117,7 +122,7 @@ public final class ReleaseUpdateWorker extends Worker {
             ReleaseApk.clean(directory, next, null);
             show(ReleaseUpdates.READY, -1, false);
             ReleaseUpdates.downloaded();
-            return Result.success();
+            return complete(context);
         } catch (Exception e) {
             Log.w("OverseerUpdates", "Will retry update", e);
             if (next != null) {
