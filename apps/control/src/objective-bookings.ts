@@ -84,22 +84,39 @@ export class ObjectiveBookings {
     return receiptId;
   }
 
-  /** A request that reached a venue remains out after a stop. Its send and this notice share an id. */
+  /** Wait for a live dispatch to report its own result, even if the owner just stopped it. */
+  readonly sending = new Set<string>();
+
+  /** A request may survive the goal. The dispatch and this notice share an id. */
   reportOpenRequests(id: string) {
     if (!tableExists(this.db, "objective_messages")) return;
     const pending = this.db
-      .query<{ attempt: string; recipient: string; chatId: string }, [string]>(`
-      SELECT m.attempt,m.recipient,m.chat_id AS chatId FROM objective_messages m
+      .query<{ attempt: string; recipient: string; chatId: string; state: string }, [string]>(`
+      SELECT m.attempt,m.recipient,m.chat_id AS chatId,m.state FROM objective_messages m
       JOIN objective_bookings b USING(attempt)
-      WHERE m.objective_id=? AND m.state='sent' AND b.state='checking'`)
+      WHERE m.objective_id=? AND m.state IN ('sent','checking') AND b.state='checking' AND m.payment IS NULL`)
       .all(id);
-    for (const row of pending)
+    for (const row of pending) {
+      if (this.sending.has(row.attempt)) continue;
       this.store.recordReceipt(id, {
-        receiptId: "message-" + row.attempt + "sent",
-        text: `I stopped. My reservation request to ${row.recipient} is still out. I haven't received confirmation or withdrawn it.`,
+        receiptId: "message-" + row.attempt + row.state,
+        text:
+          row.state === "sent"
+            ? `I stopped. My reservation request to ${row.recipient} went out. I haven't verified the outcome. Check their reply before making other plans.`
+            : `I stopped. My reservation request to ${row.recipient} may have gone out. Check the conversation before trying again.`,
         sources: [{ kind: "whatsapp", ref: row.chatId }],
         explain: true,
       });
+    }
+  }
+
+  /** The completed check and its receipts are saved together. */
+  reported(id: string) {
+    this.db
+      .query(
+        "UPDATE objective_receipts SET pending=0 WHERE objective_id=? AND pending=1 AND receipt_id GLOB 'booking:*:booked'",
+      )
+      .run(id);
   }
 
   get(attempt: string) {
@@ -172,7 +189,9 @@ export class ObjectiveBookings {
       if (!changed.changes) return false;
       this.store.recordReceipt(row.objective, {
         receiptId: `booking:${row.attempt}:${state}`,
-        observed: true,
+        // Paid bookings have a durable purchase report of their own.
+        observed: state !== "booked" || !!row.payment,
+        explain: true,
         text: `${state}: ${evidence}`,
         sources: [{ kind: "outside" }],
       });

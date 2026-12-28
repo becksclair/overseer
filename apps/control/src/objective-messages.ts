@@ -538,6 +538,7 @@ export class ObjectiveMessages {
               .run(claim.payment, attempt);
         }
         recorded = this.pending(id)!;
+        if (booking) this.bookings.sending.add(attempt);
         outcome = review.outcome;
         review.goesAsAsked?.(() => current() && (!withdraw || !!withdrawing()));
         return true;
@@ -556,6 +557,8 @@ export class ObjectiveMessages {
         state = "sent";
     } catch {
       if ((await outcome) === "not_run") state = "failed";
+    } finally {
+      this.bookings.sending.delete(attempt);
     }
     if (!recorded)
       return denied(

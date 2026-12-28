@@ -867,6 +867,7 @@ export class ObjectiveWakes {
           const receipt = this.#store.nextReceipt(id);
           if (receipt?.evidenceId === record.receipt) this.#runner.passReply?.(current, receipt);
         }
+        if (record.outcome === "completed" && !record.unfinished) this.#store.bookings.reported(id);
         this.#store.recordCheck(id, record);
         const objective = this.#store.readable(id);
         if (!objective || objective.lastCheck?.isRemoved) return;

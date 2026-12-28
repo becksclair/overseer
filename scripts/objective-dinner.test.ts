@@ -1,5 +1,5 @@
 import { expect, test, afterEach } from "bun:test";
-import { ObjectiveWakes } from "../apps/control/src/objective-wakes.ts";
+import { ObjectiveWakes, type ObjectiveRunner } from "../apps/control/src/objective-wakes.ts";
 import { currentOwner } from "../apps/control/src/routine-transcripts.ts";
 import { chooseObjectiveTools } from "../apps/control/src/objective-authority.ts";
 import { exchange } from "../apps/control/src/main-conversation-fixture.ts";
@@ -541,43 +541,172 @@ test("a request cannot be withdrawn from a different goal in the very same chat"
   expect(w.lines).toHaveLength(1);
 });
 
-test.each(["pause", "end"])("one report of a request still out after %s", async (mode) => {
-  const w = await together();
-  const messages: string[] = [];
+function reports(w: Awaited<ReturnType<typeof ready>>, run?: ObjectiveRunner["run"]) {
+  const messages: string[] = [],
+    explained: string[] = [],
+    errors: unknown[] = [];
   const wakes = new ObjectiveWakes(
     w.ledger.database,
     w.ledger.objectives,
     {
-      offers: () => [],
-      run: async () => {
-        throw Error("unexpected wake");
+      offers: (goal) => [w.messages.offer(goal), w.messages.bookings.offer(goal)],
+      run:
+        run ??
+        (async () => {
+          throw Error("unexpected wake");
+        }),
+      explainStop: async (_goal, _origin, text) => {
+        explained.push(text);
+        return "Here is where things stand. " + text;
       },
       deliver:
         ({ message }) =>
         () =>
           void messages.push(message!),
     },
-    { owner: currentOwner(), onArmed: () => {} },
+    { owner: currentOwner(), onArmed: () => {}, onError: (error) => errors.push(error) },
   );
   wakes.start();
-  try {
+  cleanup.push(async () => wakes.stop());
+  return {
+    messages,
+    explained,
+    async flush() {
+      await new Promise((resolve) => setImmediate(resolve));
+      wakes.catchUp();
+      expect(errors).toEqual([]);
+    },
+    async check(dueAt = w.current().nextWakeAt!) {
+      const { settled } = await wakes.executor.start(
+        {
+          action: { objectiveId: w.id },
+          runId: crypto.randomUUID(),
+          routineId: "dinner",
+          title: "Dinner",
+          executor: "objective",
+          dueAt,
+          claimedAt: dueAt,
+        },
+        { admitted: Promise.resolve(true) },
+      );
+      const result = await settled;
+      expect(errors).toEqual([]);
+      return result;
+    },
+  };
+}
+
+test.each(["pause", "end", "unknown", "unread reply", "mid-send"])(
+  "one report of a request still out after %s",
+  async (mode) => {
+    const w = await together({
+      ...(mode === "unknown" && { fault: "no_answer" }),
+      ...(mode === "mid-send" && { afterSend: () => w.pause() }),
+    });
+    const notices = reports(w);
+    const run = w.bindings();
+    await run("objective_chat", venue);
+    const sent = await run("objective_message", request);
+    const attempt = w.messages.bookings.history(w.id)[0]!.attempt;
+    expect(sent).toMatchObject({ data: { attempt } });
+    if (mode === "unread reply") await w.incoming("lime", "Confirmed for Friday at 8.");
+    if (mode !== "mid-send") {
+      await notices.flush();
+      expect(notices.messages).toEqual([]);
+      if (mode === "end")
+        w.ledger.objectives.end(
+          w.id,
+          {
+            expectedRevision: w.current().revision,
+            state: "stopped",
+            result: { text: "Stop now" },
+          },
+          { by: "user" },
+        );
+      else w.pause();
+    }
+    await notices.flush();
+    expect(notices.explained).toHaveLength(1);
+    expect(notices.messages).toEqual(["Here is where things stand. " + notices.explained[0]]);
+    expect(notices.messages[0]).toContain(
+      mode === "unknown"
+        ? "may have gone out"
+        : mode === "mid-send"
+          ? "already gone out"
+          : "reservation request to Lime House went out",
+    );
+    expect(notices.messages[0]).not.toContain("haven't received confirmation");
+    expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
+    expect(
+      w.ledger.database
+        .query("SELECT receipt_id FROM objective_receipts WHERE receipt_id LIKE 'message-%'")
+        .all(),
+    ).toEqual([{ receipt_id: "message-" + attempt + (mode === "unknown" ? "checking" : "sent") }]);
+  },
+);
+
+test.each(["saved", "cut off"])(
+  "a confirmation belongs to the report until the check is %s",
+  async (mode) => {
+    const w = await together();
     const run = w.bindings();
     await run("objective_chat", venue);
     await run("objective_message", request);
-    if (mode === "pause") w.pause();
-    else
-      w.ledger.objectives.end(
-        w.id,
-        { expectedRevision: w.current().revision, state: "stopped", result: { text: "Stop now" } },
-        { by: "user" },
+    const { attempt } = w.messages.bookings.history(w.id)[0]!;
+    const message = "Lime House booked Friday at 8.";
+    let refusal: string | undefined;
+    const notices = reports(w, async (check) => {
+      const end = { state: "done" as const, result: { text: message } };
+      refusal = check.refusal(
+        { revision: check.objective.revision, message, end },
+        { sources: [] },
       );
-    await new Promise((resolve) => setImmediate(resolve));
-    wakes.catchUp();
-    expect(messages).toEqual([
-      expect.stringContaining("reservation request to Lime House is still out"),
+      await check.tools.invoke(
+        "booking_outcome",
+        { attempt, outcome: "booked", verifiedBy: "message", evidence: message },
+        { toolCallId: "result" },
+      );
+      if (mode === "cut off") {
+        w.pause();
+        return { outcome: "failed", reason: "Interrupted", sources: [] };
+      }
+      return {
+        outcome: "completed",
+        saw: message,
+        sources: [],
+        decision: { revision: w.current().revision, message, end },
+      };
+    });
+    await notices.check();
+    await notices.flush();
+    expect(refusal).toContain("booking_outcome");
+    expect(notices.messages).toEqual([
+      mode === "saved" ? message : "Here is where things stand. booked: " + message,
     ]);
     expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
-  } finally {
-    wakes.stop();
+  },
+);
+
+test("a withdrawal cannot open a new request, and every open attempt counts for an additional booking", async () => {
+  const w = await together();
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  await run("objective_message", request);
+  const first = w.messages.bookings.history(w.id)[0]!.attempt;
+  await run("objective_chat", venue);
+  expect(
+    await run("objective_message", { ...request, withdraw: first, text: "Change my request." }),
+  ).toMatchObject({ kind: "denied", reason: expect.stringContaining("unanswered request") });
+  const next = { ...request, chatId: "casper", additional: [first] };
+  await run("objective_chat", next);
+  await run("objective_message", next);
+  const second = w.messages.bookings.history(w.id)[0]!.attempt;
+  expect(second).not.toBe(first);
+  for (const additional of [[first], [second]]) {
+    await run("objective_chat", venue);
+    expect(
+      await run("objective_message", { ...request, additional, text: "Book Saturday too." }),
+    ).toMatchObject({ kind: "denied", reason: expect.stringContaining("existing booking") });
   }
+  expect(w.lines).toHaveLength(2);
 });

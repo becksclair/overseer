@@ -467,6 +467,10 @@ export class ObjectiveStore {
         objective = this.#apply(current, changes, author, now);
       }
       if (end) {
+        if (this.bookings.history(id).some((row) => row.state !== "booked"))
+          throw new InvalidObjectiveChange(
+            "A reservation is unresolved. Check what happened and record booking_outcome, or tell the owner and leave the question open.",
+          );
         const { state, result } = objectiveEndSchema.parse({ ...end, expectedRevision: revision });
         objective = {
           ...ended(objective, state, author, now),
