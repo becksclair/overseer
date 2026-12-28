@@ -124,8 +124,36 @@ function updates({ startedAt, appended }: Reconciled) {
   ].join("\n\n");
 }
 
+type Later = {
+  /** What stood in the chat after the call, with the time since its end. */
+  chat: readonly { afterMs: number; text: string }[];
+  /** The phone inbox as it was in the end, whenever each of it came. */
+  inbox: readonly { title?: unknown; summary?: unknown; job?: { status?: unknown } }[];
+};
+
+/** What the owner could read afterwards. The listener judges the call by what was heard on it. */
+export const readAfterwards = ({ chat, inbox }: Later) =>
+  [
+    "# After the call",
+    "None of this was heard on the call, and it changes nothing about how the call itself went. It shows what the owner could read later.",
+    "## In the chat, once the call was over",
+    ...(chat.length
+      ? chat.map(
+          ({ afterMs, text }) =>
+            `**${seconds(afterMs)} after the end of the call:**\n\n${quoted(text)}`,
+        )
+      : ["Nothing."]),
+    "## In the phone's inbox in the end",
+    "Some of this can be from before the call or from during it.",
+    ...(inbox.length
+      ? inbox.map(({ title, summary, job }) =>
+          quoted(`${title}\n${summary}${job?.status ? `\n(${job.status})` : ""}`),
+        )
+      : ["Nothing."]),
+  ].join("\n\n");
+
 /** The sheet of one call. `beside` is what else its record shows, such as what changed. */
-export const reconciled = (call: Reconciled, beside: readonly string[]) =>
+export const reconciled = (call: Reconciled, beside: readonly string[], later?: Later) =>
   [
     planned(call.plan),
     "# What the record of this call shows",
@@ -133,6 +161,7 @@ export const reconciled = (call: Reconciled, beside: readonly string[]) =>
     draftsEnded(call.drafts),
     ...beside,
     updates(call),
+    ...(later ? [readAfterwards(later)] : []),
   ].join("\n\n") + "\n";
 
 /** The sheet of a sitting in typed chat, whose cards are answered as they come. */
