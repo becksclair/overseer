@@ -77,6 +77,43 @@ Plugins that send messages rarely say what their answer leaves open. The WhatsAp
 means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record
 and `ownerApprovals` say what is known, and neither tells anyone how to word it.
 
+## When the source is still preparing an answer
+
+A worker can file what it knows now with `outcome: "unknown"` and `lookAgain`. It names the
+outstanding read in `about`, gives the question and where to look in `question`, and chooses
+`afterSeconds` for the next check and `withinSeconds` for the whole wait. It takes account of the
+source's estimate and how long the answer will be useful to the owner. An empty search alone says
+nothing about whether the source is still loading.
+
+Each distinct read gets its own worker, saved together with the report. It gets the question and
+the same sources and cannot send or order anything. The report names each handle once. Repeating
+the same name and question on the same worker for this request reuses an open read, even across
+turns and restarts. Two questions can share a name without either answer closing the other.
+
+A worker can report again in the same turn after the owner answers a card. If the read already
+answered, found nothing or was stopped, that report keeps the original handle. A new instruction
+can start a fresh read. After a failure or expiry, even the same turn can try again.
+
+Between checks the read remains visible in open work and can be stopped. It takes no worker place
+and does not prevent a model change. A full session waits for a place. A plugin update lets the read
+resume after the swap. A temporary failure to open the worker, use the model or hold results in
+the session uses the last delay the worker chose. Delays shorter than a second round up to a second
+so they cannot start paid turns milliseconds apart. A disabled source or one now limited to a phone
+line ends the read with a reason the owner can hear. A phone line itself cannot file a report.
+
+After a restart a due read can safely run again, even if the daemon stopped mid-read. The worker
+can file further findings with a fresh delay while the source is still getting ready. Its first
+deadline stands. If sleep or downtime skipped a scheduled check past that deadline, the worker gets
+the remaining time it would have had on schedule. It can retry temporary outages within that
+window. Its end is saved before the check and cannot move. If the usual delay would miss that
+end, the worker splits the remaining time between waiting and reading. Only the first outage on
+waking can shorten that delay below a second.
+
+A stop, withholding the conversation or an answer from another worker to the same part of this
+request ends the wait. Kate can also close the handle when the owner has the answer another way.
+An unrelated question leaves the read open. The call, or the usual job alert after it, brings the
+result or a final failure with what the worker learned.
+
 ## A later look at a purchase
 
 After an approved click a shop can take a while to say what became of the order. Kate can start a
