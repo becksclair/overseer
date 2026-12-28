@@ -8050,8 +8050,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * The owner's words that the request has by now. More can be added while a call waits. A turn
        * without a record stays among them, so that nobody takes the rest for all of them.
        */
-      const objectives =
-        ownerToolsAllowed && !effectivePhoneTrust ? bindOptions?.objectives : undefined;
       const requestWords = (): RuleWord[] => {
         const {
           isTyped,
@@ -8066,6 +8064,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...passedOn,
         ];
       };
+      const objectives =
+        unlocked || (ownerToolsAllowed && !effectivePhoneTrust)
+          ? bindOptions?.objectives
+          : undefined;
       const standing = {
         tools: ownerToolsAllowed
           ? standingTools
@@ -8928,7 +8930,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return result;
           }
           if (objectives && name === objectiveTool.name) {
-            if (!jobContinues()) return denied;
+            if (unlocked ? !stillUnlocked() : !jobContinues()) return denied;
             turnTainted = true;
             return objectives.invoke(
               args,
