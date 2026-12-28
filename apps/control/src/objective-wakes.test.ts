@@ -62,7 +62,7 @@ const settle = async () => {
 };
 
 /** The daemon with a clock that the test moves, and a runner that the test plays. */
-function world(options: Partial<Pick<ObjectiveRunner, "offers" | "deliver">> = {}) {
+function world(options: Partial<Pick<ObjectiveRunner, "offers" | "deliver" | "postsInChat">> = {}) {
   const directory = mkdtempSync(join(tmpdir(), "overseer-objective-wakes-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const time = { now: START };
@@ -71,6 +71,7 @@ function world(options: Partial<Pick<ObjectiveRunner, "offers" | "deliver">> = {
   const runner: ObjectiveRunner = {
     offers: options.offers ?? (() => []),
     deliver: options.deliver,
+    postsInChat: options.postsInChat,
     run(prepared) {
       const { promise, resolve, reject } = Promise.withResolvers<ObjectiveRunResult>();
       runs.push({
@@ -1533,6 +1534,7 @@ test.each(["pause", "end", "timeout", "restart"])(
 async function waitingAtBank() {
   const messages: string[] = [];
   const w = world({
+    postsInChat: () => true,
     deliver:
       ({ message }) =>
       () => {
@@ -1595,6 +1597,8 @@ test("deleting the original session still alerts the owner without repeating the
   expect(w.errors).toEqual([]);
   expect(messages).toEqual([expect.stringContaining("EUR 88")]);
   expect(messages[0]).not.toContain("Hidden event");
+  expect(messages[0]).toContain("Checks have stopped");
+  expect(messages[0]).toContain("chat or on a call");
   await w.restart(2);
   expect(messages).toHaveLength(1);
 });
@@ -1634,7 +1638,6 @@ test("Kate chooses when to check again. Unchanged uncertainty backs off and prom
     decision: {
       revision: w.read(id).revision,
       progress: { next: { kind: "wake", at: iso(61) } },
-      message: "Confirm in the bank app.",
     },
   });
   await w.at(60);
@@ -1648,4 +1651,146 @@ test("Kate chooses when to check again. Unchanged uncertainty backs off and prom
   expect(w.runs).toHaveLength(6);
   expect(messages).toEqual(["Confirm in the bank app."]);
   expect(w.errors).toEqual([]);
+});
+
+const purchaseQuestion = (text: string) => ({
+  kind: "waiting" as const,
+  for: "owner" as const,
+  text,
+});
+
+test.each(["bought", "not bought", "declined"] as const)(
+  "a lost response, repeated checks, a login, an owner reply and a payment %s",
+  async (outcome) => {
+    const { w, id, run, payment, messages } = await waitingAtBank();
+    const read = () => w.read(id);
+    const reply = async (words: string, spoken = false) => {
+      let author: ObjectiveAuthor;
+      if (spoken) {
+        const eventId = "voice:call-1:item-1";
+        append(w.ledger, "today", {
+          type: "UserTurnFinal",
+          eventId,
+          payload: { turnId: "answer", text: words },
+        } as Parameters<typeof append>[2]);
+        author = { ...kate, turn: { sessionId: "today", id: eventId } };
+      } else author = w.asked(words);
+      const result = await w.update(id, { next: { kind: "wake" } }, author);
+      expect(result.ok).toBe(true);
+      expect(read().waitingFor).toBeUndefined();
+      await w.at((w.time.now - START) / MINUTE + 0.01);
+      return w.runs.at(-1)!;
+    };
+    const write = async (
+      check: Run,
+      message: string,
+      next?: ReturnType<typeof purchaseQuestion> | { kind: "wake"; at: string },
+    ) => {
+      const proposal = {
+        ...saw(message),
+        decision: {
+          revision: read().revision,
+          message,
+          progress: { next },
+          ...(!next && { end: { state: "done" as const, result: { text: message } } }),
+        },
+      };
+      expect(check.postPurchase!(proposal)).toBeUndefined();
+      expect(messages.at(-1)).toBe(message);
+      const count = messages.length;
+      await check.finish(proposal);
+      expect(messages).toHaveLength(count);
+    };
+    await run.finish(failed("Lost response after payment"));
+    expect(messages).toEqual([expect.stringContaining("bank prompt")]);
+    await w.at(1.1);
+    expect(w.runs[1]?.orderOnly).toBe(true);
+    await w.runs[1]!.finish(saw("Still unclear"));
+    expect(messages).toHaveLength(1);
+    await w.at(1.5);
+    const loggedOut = w.runs[2]!;
+    expect(loggedOut.orderOnly).toBe(true);
+    const login = "Please sign in again so I can check the order.";
+    await write(loggedOut, login, purchaseQuestion(login));
+    expect(messages).toEqual([expect.any(String), login]);
+    expect(read().waitingFor).toMatchObject({
+      kind: "owner",
+      text: login,
+      eventId: expect.any(String),
+    });
+    expect(w.store.purchases.permission(read())).toBeUndefined();
+    const resumed = await reply("Signed in. Check it now.");
+    expect(resumed.runId).not.toBe(loggedOut.runId);
+    expect(w.store.purchases.permission(read())).toBeUndefined();
+    if (outcome === "declined") {
+      const bank = "Can you check your bank app?";
+      await write(resumed, bank, purchaseQuestion(bank));
+      expect(messages).toEqual([expect.any(String), login, bank]);
+      await w.at(2);
+      const check = w.runs.at(-1)!;
+      expect(check.orderOnly).toBe(true);
+      expect(w.store.purchases.settle(id, payment.attempt, "failed")).toBe(true);
+      const choice = "The bank declined it. Try the other card or leave it?";
+      await write(check, choice, purchaseQuestion(choice));
+      expect(messages).toEqual([expect.any(String), login, bank, choice]);
+      expect(read().waitingFor).toMatchObject({
+        kind: "owner",
+        text: choice,
+        eventId: expect.any(String),
+      });
+      expect(read().nextWakeAt).toBeUndefined();
+      await w.at(60);
+      expect(w.runs.at(-1)?.runId).toBe(check.runId);
+      const back = await reply("Try the other card.", true);
+      expect(back.runId).not.toBe(check.runId);
+      expect(w.store.purchases.permission(back.objective)).toBeDefined();
+    } else if (outcome === "bought") {
+      expect(w.store.purchases.settle(id, payment.attempt, "bought")).toBe(true);
+      await write(resumed, "Order confirmed.");
+      expect(messages).toEqual([expect.any(String), login, "Order confirmed."]);
+      expect(read().state).toBe("done");
+      expect(w.store.purchases.permission(read())).toBeUndefined();
+      await w.at(60);
+      expect(w.runs.at(-1)?.runId).toBe(resumed.runId);
+    } else {
+      expect(w.store.purchases.settle(id, payment.attempt, "failed")).toBe(true);
+      await write(resumed, "No order or charge. I'll try at ten.", { kind: "wake", at: iso(60) });
+      expect(messages).toEqual([expect.any(String), login, "No order or charge. I'll try at ten."]);
+      expect(read().nextWakeAt).toBe(iso(60));
+      await w.at(60);
+      expect(w.runs.at(-1)?.runId).not.toBe(resumed.runId);
+      expect(w.store.purchases.permission(read())).toBeDefined();
+    }
+    expect(w.errors).toEqual([]);
+  },
+);
+
+test("a paused order can still ask for a login after the automatic notice", async () => {
+  const { w, id, run, messages } = await waitingAtBank();
+  expect(w.store.pause(id, { expectedRevision: w.read(id).revision }, owner).ok).toBe(true);
+  await run.finish(failed("Lost response"));
+  const login = "Please sign in again to check the order.";
+  await w.at(1.1);
+  const check = w.runs[1]!;
+  const result = {
+    ...saw("Logged out"),
+    decision: { revision: w.read(id).revision, message: login },
+  };
+  expect(check.postPurchase!(result)).toBeUndefined();
+  await check.finish(result);
+  expect(messages).toEqual([expect.stringContaining("bank prompt"), login]);
+  expect(w.read(id).isPaused).toBe(true);
+  expect(w.errors).toEqual([]);
+});
+
+test("removing the origin after a pending notice corrects it once when checks stop", async () => {
+  const { w, id, run, messages } = await waitingAtBank();
+  await run.finish(failed("Lost response"));
+  expect(messages).toEqual([expect.stringContaining("verification is still in progress")]);
+  beginDeletion(w.ledger, "other", "today")();
+  await settle();
+  expect(w.read(id).isUnconfirmed).toBe(true);
+  expect(messages).toEqual([expect.any(String), expect.stringContaining("Checks have stopped")]);
+  await w.restart(2);
+  expect(messages).toHaveLength(2);
 });

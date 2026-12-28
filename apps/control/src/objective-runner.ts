@@ -203,6 +203,8 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
     let opened: Objective | undefined;
     const isLastLook = () => !!objective.until && objective.until <= run.claimedAt;
     const admit = () => !signal.aborted;
+    const post = (proposal: ObjectiveRunResult) =>
+      run.postPurchase ? run.postPurchase(proposal) : "No delivery available. Message not sent.";
     const purchase = options.purchases?.attempt(objective.id)?.state;
     const shopping = !!purchase || objective.limits.some((limit) => limit.purchase);
     const before = !shopping && pages.get(objective.id);
@@ -330,20 +332,6 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
             const parsed = finishSchema.safeParse(args);
             if (!parsed.success) return denied(z.prettifyError(parsed.error));
             const input = parsed.data;
-            if (run.orderOnly) {
-              decision = answer(
-                objective,
-                {
-                  outcome: input.outcome,
-                  observation: input.observation,
-                  message: input.message,
-                  next: input.next,
-                },
-                joinSources([...read, call.sources ?? []]),
-              );
-              accept(decision);
-              return { submitted: true };
-            }
             const waiting = objective.waitingFor;
             const next = input.next;
             if (next?.kind === "waiting" && next.for === "owner") {
@@ -353,6 +341,25 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
                 input.message ??= next.text;
                 next.text = input.message;
               }
+            }
+            if (run.orderOnly) {
+              const proposal = answer(
+                objective,
+                {
+                  outcome: input.outcome,
+                  observation: input.observation,
+                  message: input.message,
+                  next: input.next,
+                },
+                joinSources([...read, call.sources ?? []]),
+              );
+              if (input.message) {
+                const failure = post(proposal);
+                if (failure) return { submitted: false, reason: failure };
+              }
+              decision = proposal;
+              accept(decision);
+              return { submitted: true };
             }
             if (
               shopping &&
@@ -410,6 +417,10 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
               }
             }
             if (refusal) return denied(refusal);
+            if (shopping && input.message) {
+              const failure = post(proposal);
+              if (failure) return { submitted: false, reason: failure };
+            }
             decision = proposal;
             accept(decision);
             const canReuse = !!(

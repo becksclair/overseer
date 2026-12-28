@@ -67,6 +67,8 @@ export type PreparedObjectiveRun = {
   lastReply?: string;
   claimedAt: string;
   refusal: (proposal: ObjectiveDecision, drawnOn: RunSources) => string | undefined;
+  /** A purchase message must reach the owner's conversation or inbox before the tool acknowledges it. */
+  postPurchase?: (result: ObjectiveRunResult) => string | undefined;
   /** Only tools admitted for this objective, with any live purchase permission. */
   tools: ObjectiveTools;
   /**
@@ -245,7 +247,7 @@ export class ObjectiveWakes {
       this.#attempt(() => {
         const objective = this.#store.readable(id);
         if (objective) {
-          this.#reportOrders(objective);
+          this.#saveOrderReport(objective)?.();
           const current = this.#store.readable(id);
           if (current && !this.#makeUpFor(current)) this.#follow(current);
         }
@@ -286,7 +288,7 @@ export class ObjectiveWakes {
       const objective = this.#store.readable(id);
       if (!objective || objective.isPaused || !isObjectiveOpen(objective)) {
         run.abort.abort();
-        if (objective && !isForgotten) this.#reportOrders(objective);
+        if (objective && !isForgotten) this.#saveOrderReport(objective)?.();
       }
     }
     this.#onArmed();
@@ -400,9 +402,9 @@ export class ObjectiveWakes {
 
   /** A cut-off run, a paused owner or a lost stream can leave no assistant message. A receipt
    * and the notice that it is still pending each go out once, even after daemon recovery. */
-  #reportOrders(
+  #saveOrderReport(
     objective: Objective,
-    result?: { message?: string; check: CheckRecord; nextAt?: string },
+    result?: { decision?: ObjectiveDecision; check: CheckRecord },
   ) {
     const { id } = objective;
     const { purchases } = this.#store;
@@ -410,34 +412,59 @@ export class ObjectiveWakes {
     if (!deliver) return;
     // The title, originating session and any words from before deletion stay forgotten.
     const shown = objective.isUnconfirmed ? seenByOthers(objective) : objective;
-    const publish = this.#database
+    return this.#database
       .transaction(() => {
-        const updates = purchases.updates(id);
+        if (result && this.#store.readable(id)?.revision !== objective.revision) return;
+        const updates = purchases.updates(id, objective.isUnconfirmed);
         const last = updates.at(-1);
-        if (!last) return;
-        // An order-only look cannot resume a paused or ended objective. When the bank says
-        // nothing went through, a live grant can continue without an answer to the old prompt.
-        if (last.state === "failed" && !objective.nextWakeAt && purchases.permission(objective)) {
-          const chosen = result?.nextAt;
-          const at = chosen && chosen > this.#isoNow() ? chosen : undefined;
-          const resumed = this.#store.update(
+        const decision = result?.decision;
+        // Only the daemon's automatic fallback is once per state. A later sign-in request,
+        // for instance, is news even when payment still has exactly the same status.
+        if (!last && !decision?.message) return;
+        const next = decision?.progress?.next;
+        const question = next?.kind === "waiting" && next.for === "owner";
+        const runId = result?.check.runId ?? `${last!.attempt}:${last!.state}`;
+        const eventId = `own-post:objective:${id}:${runId}`;
+        let recipient = shown;
+        if (question && result && isObjectiveOpen(objective) && !isHeld(objective)) {
+          // The receipt has a separate alarm. The errand itself waits for the owner's answer.
+          const waiting = this.#store.update(
             id,
             {
               expectedRevision: objective.revision,
-              next: { kind: "wake", at },
+              next: { kind: "waiting", for: "owner", text: decision?.message ?? next.text },
             },
+            result.check.author,
+          );
+          if (!waiting.ok) throw new Error(`Could not record the question: ${waiting.reason}`);
+          if (this.#runner.postsInChat?.()) result.check.questionEventId = eventId;
+          this.#store.recordCheck(id, result.check);
+          recipient = this.#store.readable(id)!;
+        } else if (
+          last?.state === "failed" &&
+          !objective.nextWakeAt &&
+          purchases.permission(objective)
+        ) {
+          const chosen = next?.at;
+          const at = chosen && chosen > this.#isoNow() ? chosen : undefined;
+          const resumed = this.#store.update(
+            id,
+            { expectedRevision: objective.revision, next: { kind: "wake", at } },
             { by: "overseer" },
           );
           if (!resumed.ok) throw new Error(`Could not resume after decline: ${resumed.reason}`);
+          recipient = resumed.objective;
         }
         const at = this.#isoNow();
         const message =
-          (objective.isUnconfirmed ? undefined : result?.message) ??
+          (objective.isUnconfirmed ? undefined : decision?.message) ??
           updates
             .map(({ state, total, currency, quantity, submittedAt }) => {
               const order = objective.isUnconfirmed
                 ? `The ${currency} ${total} payment at ${submittedAt}`
                 : `${objective.title} (${quantity} items, ${currency} ${total} total)`;
+              if (state === "checking" && objective.isUnconfirmed)
+                return `${order} may have gone through. Checks have stopped because the original conversation was removed. Please check the shop or bank, or tell me in chat or on a call to resume checking this order.`;
               if (state === "checking")
                 return `${order} may have gone through. Check for a bank prompt now. Order verification is still in progress.`;
               return state === "bought"
@@ -445,7 +472,6 @@ export class ObjectiveWakes {
                 : `No order or charge was made for ${order}.`;
             })
             .join("\n");
-        const runId = result?.check.runId ?? `${last.attempt}:${last.state}`;
         const check: CheckRecord = result?.check ?? {
           runId,
           at,
@@ -456,16 +482,15 @@ export class ObjectiveWakes {
           author: { by: "overseer" },
         };
         const notify = deliver({
-          objective: shown,
+          objective: recipient,
           check,
           message,
-          eventId: `own-post:objective:${id}:${runId}`,
+          eventId,
         });
-        purchases.reported(id);
+        purchases.reported(id, objective.isUnconfirmed);
         return notify;
       })
       .immediate();
-    if (publish) this.#attempt(publish);
   }
 
   async #run(claim: RoutineClaim, admitted: Promise<boolean>): Promise<RoutineOutcome> {
@@ -492,7 +517,7 @@ export class ObjectiveWakes {
             this.#onArmed();
           }
           try {
-            this.#reportOrders(latest);
+            this.#saveOrderReport(latest)?.();
           } catch (error) {
             this.#behind.add(id);
             throw error;
@@ -512,10 +537,59 @@ export class ObjectiveWakes {
 
     const run: OpenRun = { claim, abort: new AbortController(), seen: [objective], chosen: [] };
     this.#open.set(id, run);
+    const recordOf = (result: ObjectiveRunResult): CheckRecord => ({
+      runId,
+      dueAt,
+      claimedAt,
+      at: this.#isoNow(),
+      author: authorOf(run, result),
+      chosen: run.chosen,
+      hasEndedIt: run.hasEndedIt,
+      ...(result.outcome === "completed"
+        ? { outcome: result.outcome, text: result.saw, evidence: result.evidence }
+        : { outcome: result.outcome, text: result.reason }),
+    });
+    let posted: RoutineOutcome | undefined;
     let result: ObjectiveRunResult;
     try {
       const prepared = this.#prepare(run, objective, dueAt);
       if (order.only) prepared.orderOnly = true;
+      prepared.postPurchase = (proposal) => {
+        const { decision } = proposal;
+        const latest = this.#store.readable(id);
+        if (
+          !decision?.message ||
+          posted ||
+          !latest ||
+          run.abort.signal.aborted ||
+          latest.revision !== decision.revision ||
+          (!order.only && !isDue(latest, dueAt))
+        )
+          return "Message not sent. The objective changed. Check its current state.";
+        const record = recordOf(proposal);
+        try {
+          const publish = order.only
+            ? this.#saveOrderReport(latest, { decision, check: record })
+            : this.#database
+                .transaction(() => {
+                  const notify = this.#commit(id, record, decision);
+                  if (!notify) throw new Error("No saved purchase message");
+                  return notify;
+                })
+                .immediate();
+          if (!publish) return "Message not sent. Check the objective and try again.";
+          if (decision.end) run.hasEndedIt = true;
+          order.nextAt = decision.progress?.next?.at;
+          posted = proposal.outcome === "completed" ? { status: "completed" } : FAILED;
+          publish();
+          return;
+        } catch (error) {
+          this.#onError?.(error);
+          if (posted)
+            return "The message was saved but the live notification failed. Do not send it twice.";
+          return "Message not sent. The conversation or inbox could not be updated. Retry finish_check.";
+        }
+      };
       result = await this.#runner.run(prepared);
     } catch (error) {
       if (!run.abort.signal.aborted) this.#onError?.(error);
@@ -530,29 +604,15 @@ export class ObjectiveWakes {
     if (run.isInterrupted) this.#saveAgain(runId);
     if (run.isInterrupted || (isUnwanted && result.outcome === "failed")) return FAILED;
     const { outcome } = result;
-    const record: CheckRecord = {
-      runId,
-      dueAt,
-      claimedAt,
-      at: this.#isoNow(),
-      author: authorOf(run, result),
-      chosen: run.chosen,
-      hasEndedIt: run.hasEndedIt,
-      ...(outcome === "completed"
-        ? { outcome, text: result.saw, evidence: result.evidence }
-        : { outcome, text: result.reason }),
-    };
+    if (posted) return posted;
+    const record = recordOf(result);
     const planned = result.decision?.progress?.next?.at;
     if (planned && result.decision?.revision === this.#store.readable(id)?.revision)
       order.nextAt = planned;
     if (order.only) {
       const latest = this.#store.readable(id);
       if (latest?.revision === current.revision)
-        this.#reportOrders(latest, {
-          message: result.decision?.message,
-          check: record,
-          nextAt: order.nextAt,
-        });
+        this.#saveOrderReport(latest, { decision: result.decision, check: record })?.();
       return outcome === "completed" ? { status: "completed" } : FAILED;
     }
     if (result.decision) {

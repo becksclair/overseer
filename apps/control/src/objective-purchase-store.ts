@@ -226,21 +226,21 @@ export class ObjectivePurchases {
       .all();
   }
 
-  updates(id: string) {
+  updates(id: string, stopped = false) {
     return this.db
-      .query<RecordedOrder, [string]>(
+      .query<RecordedOrder, [string, string]>(
         `SELECT attempt,state,quantity,total,currency,submitted_at AS submittedAt
        FROM objective_purchase_attempts JOIN objective_order_totals USING(attempt)
-       WHERE original=? AND reported IS NOT state ORDER BY submitted_at`,
+       WHERE original=? AND reported IS NOT CASE WHEN state='checking' THEN ? ELSE state END ORDER BY submitted_at`,
       )
-      .all(id);
+      .all(id, stopped ? "stopped" : "checking");
   }
 
-  reported(id: string) {
+  reported(id: string, stopped = false) {
     this.db
-      .query(`UPDATE objective_order_totals SET reported=a.state
+      .query(`UPDATE objective_order_totals SET reported=CASE WHEN a.state='checking' THEN ? ELSE a.state END
       FROM objective_purchase_attempts a WHERE a.original=? AND a.attempt=objective_order_totals.attempt`)
-      .run(id);
+      .run(stopped ? "stopped" : "checking", id);
   }
 
   /** If the run could not finish, look again immediately. Keep checking while the bank may be
