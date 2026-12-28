@@ -122,7 +122,8 @@ export class ObjectiveGrants {
   }
 
   /** For work which can last longer than its originating run, including an outbound call. */
-  onWithdrawal(id: string, grantId: string, cancel: () => void) {
+  onWithdrawal(id: string, grantId: string, cancel: () => void, onOwnerEdit?: () => void) {
+    let ownerRevision = this.store.ownerRevision(id);
     const all = listeners.get(this.db) ?? new Map<string, Set<() => void>>();
     listeners.set(this.db, all);
     const checks = all.get(id) ?? new Set<() => void>();
@@ -138,6 +139,11 @@ export class ObjectiveGrants {
         unsubscribe();
         cancel();
         return;
+      }
+      const revision = this.store.ownerRevision(id);
+      if (revision !== ownerRevision) {
+        ownerRevision = revision;
+        onOwnerEdit?.();
       }
       clearTimeout(timer);
       if (Number.isFinite(live.expires))
