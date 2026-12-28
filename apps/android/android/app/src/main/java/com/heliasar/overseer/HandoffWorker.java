@@ -124,6 +124,7 @@ public final class HandoffWorker extends Worker {
                     context.getSystemService(NotificationManager.class).areNotificationsEnabled();
                 String token = canNotify
                     ? Tasks.await(FirebaseMessaging.getInstance().getToken(), 15, TimeUnit.SECONDS) : null;
+                if (!pairing.equals(SecureCredentialPlugin.pairing(context))) return Result.success();
                 register(Network.HTTP, device, token, enabled &&
                     PhoneAction.mapsIntent("google.navigation:q=0,0&mode=w").resolveActivity(context.getPackageManager()) != null);
             } else if (enabled && LIST.equals(operation)) {
@@ -216,7 +217,12 @@ public final class HandoffWorker extends Worker {
         return manager.getNotificationChannel(CHANNEL).getImportance() != NotificationManager.IMPORTANCE_NONE;
     }
 
-    static synchronized void clearDirections(Context context) {
+    static void forgetPairing(Context context) {
+        Network.HTTP.dispatcher().cancelAll();
+        clearDirections(context);
+    }
+
+    private static synchronized void clearDirections(Context context) {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         for (var entry : manager.getActiveNotifications()) {
             if (CHANNEL.equals(entry.getNotification().getChannelId()))

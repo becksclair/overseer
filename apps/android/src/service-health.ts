@@ -5,11 +5,9 @@ export function watchServiceHealth(origin: string, report: (online: boolean) => 
   const url = new URL("/health", origin).href;
   const intervalMs = 2_000;
   let active = true;
-  let pending = false;
+  let pending: Promise<void> | undefined;
 
   async function check() {
-    if (pending) return;
-    pending = true;
     // Native HTTP times out connection and reads separately. Bound the whole probe as well.
     let expired = false;
     const deadline = window.setTimeout(() => {
@@ -28,14 +26,21 @@ export function watchServiceHealth(origin: string, report: (online: boolean) => 
       if (active && !expired) report(false);
     } finally {
       window.clearTimeout(deadline);
-      pending = false;
     }
   }
 
-  void check();
-  const timer = window.setInterval(check, intervalMs);
+  function poll() {
+    if (!active || pending) return;
+    pending = check().finally(() => {
+      pending = undefined;
+    });
+  }
+  poll();
+  const timer = window.setInterval(poll, intervalMs);
   return () => {
     active = false;
     window.clearInterval(timer);
+    // CapacitorHttp cannot abort a probe. Let sign-out wait for its bounded read.
+    return pending;
   };
 }

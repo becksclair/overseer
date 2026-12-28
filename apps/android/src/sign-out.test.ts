@@ -4,7 +4,10 @@ import { createSignOut, requestRevocation } from "./sign-out.ts";
 
 ownClock();
 
-function setUp({ unenroll = async () => {} }: { unenroll?: () => Promise<void> } = {}) {
+function setUp({
+  unenroll = async () => {},
+  waitForRemoval = false,
+}: { unenroll?: () => Promise<void>; waitForRemoval?: boolean } = {}) {
   const stored = new Map<string, string>();
   const steps: string[] = [];
   const phone = { isFull: false, forgetsBadly: false, isStuck: false };
@@ -32,6 +35,7 @@ function setUp({ unenroll = async () => {} }: { unenroll?: () => Promise<void> }
         steps.push("end call");
         throw new Error("The call is stuck");
       },
+      waitForRemoval,
       async unenroll() {
         steps.push("unenroll");
         await unenroll();
@@ -89,6 +93,43 @@ test("a full storage and steps that fail or never end keep nobody signed in", ()
     await leaving;
     expect(steps).toEqual(ALL);
     expect(start().hasLeft("phone-1")).toBe(true);
+  }));
+
+test("Android cannot pair while native removal is stuck behind old requests", () =>
+  quietly(async () => {
+    const started = Promise.withResolvers<void>();
+    const removed = Promise.withResolvers<void>();
+    const { start, steps } = setUp({
+      waitForRemoval: true,
+      async unenroll() {
+        started.resolve();
+        await removed.promise;
+      },
+    });
+    const leaving = start().leave("phone-1");
+    await started.promise;
+    await new Promise((resolve) => setTimeout(resolve, 90_000));
+    expect(steps).not.toContain("show");
+    removed.resolve();
+    await leaving;
+    expect(steps).toEqual(ALL);
+  }));
+
+test("Android keeps pairing unavailable until local removal succeeds, even after a retry", () =>
+  quietly(async () => {
+    let attempts = 0;
+    const { start, steps } = setUp({
+      waitForRemoval: true,
+      async unenroll() {
+        if (++attempts === 1) throw new Error("Removal failed");
+      },
+    });
+    const signOut = start();
+    await expect(signOut.leave("phone-1")).rejects.toThrow("Removal failed");
+    expect(signOut.hasLeft("phone-1")).toBe(true);
+    expect(steps).not.toContain("show");
+    await signOut.leave("phone-1");
+    expect(steps.at(-1)).toBe("show");
   }));
 
 test("local removal requires an unreachable computer and a separate confirmation", async () => {
