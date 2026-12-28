@@ -20,6 +20,7 @@ import { protectText } from "./diagnostic-note.ts";
 import {
   canSendMessage,
   describeSendReviews,
+  cancelledDraft,
   draftSubject,
   hintsWithoutSending,
   MessageReviewError,
@@ -1450,6 +1451,7 @@ export class PortableMcpPool {
         allowed = await this.#use(conn, "cards", async () => {
           card = await readCard(conn);
           if (asksToSend) takeDraft();
+          let withdrawn = false;
           const approved = await options.authorize!({
             plugin: id.plugin,
             server: id.server,
@@ -1465,6 +1467,9 @@ export class PortableMcpPool {
             refuse: (reason) => {
               refusal = reason;
             },
+            answered: ({ outcome, approvalId }) => {
+              withdrawn = outcome === "withdrawn" && !!approvalId;
+            },
             goesAsAsked: (stillCurrent) => {
               stillAsked = stillCurrent;
               isAsked = true;
@@ -1472,6 +1477,36 @@ export class PortableMcpPool {
             outcome: ended.promise,
             ...(options.signal && { signal: options.signal }),
           });
+          // A withdrawn card ends the send, but the connector still holds the draft. Cancel
+          // only that revision on this same connection, never a new grant or a different draft.
+          if (!approved && withdrawn && card.reviewed && !options.readOnlyOnly) {
+            const cleanup = cancelledDraft(rawTool, args.sent);
+            const current = this.#stateStore.getInstallation(id.plugin);
+            const grant = this.#grants.get(id);
+            if (
+              cleanup &&
+              current?.enabled &&
+              this.#currentEpoch(id) === epoch &&
+              grant &&
+              !grant.invalidated &&
+              grant.id === conn.grantId &&
+              isOpen(conn) &&
+              !conn.dirtyCatalog &&
+              evaluatePluginToolPermission(current.permissionTier, cleanup.hints) === "allow" &&
+              validator.getValidator(rawTool.inputSchema)(cleanup.cancel).valid
+            ) {
+              const cancelled = await this.#callOnServer(
+                conn,
+                { name: rawTool.name, arguments: cleanup.cancel },
+                limitMs,
+                {},
+              );
+              if (cancelled.isError)
+                throw new PortableMcpError(
+                  "The card was withdrawn but the connector refused to cancel the draft.",
+                );
+            }
+          }
           // Calls that got no answer meanwhile may mean that this one would not get one either.
           if (approved && needsApproval && conn.doubt && isOpen(conn))
             await awaitWithAbort(this.#settleDoubt(conn), options.signal).catch(() => undefined);

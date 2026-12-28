@@ -333,7 +333,7 @@ export type PluginSubagentRuntime = {
   resetTurn(): void;
   /**
    * Withdraws the card that waits for the owner and refuses further ones until this turn ends.
-   * Settles once the scripts sending a message the owner already approved have reported back.
+   * Gives approved sends and the cancellation of withdrawn drafts time to finish.
    */
   stopAsking(): Promise<void>;
   close(): Promise<void>;
@@ -359,7 +359,7 @@ export async function createPluginSubagentRuntime(
   const bindingByNamespace = new Map(bindings.map((b) => [b.namespace, b]));
   const loadedSkillKeys = new Set<string>(options.initialLoadedSkills ?? []);
   let codeStore = plainScratchpad(options.initialScratchpad ?? store.getScratchpad(agentId));
-  /** Scripts whose approved message is on its way. */
+  /** Approved sends and the retirement of withdrawn draft cards. */
   const sending = new Set<Promise<unknown>>();
   // Only a pending draft needs extra context. After a decision the card record speaks for
   // itself. Even an uncertain send must never turn back into a suggestion to send.
@@ -924,6 +924,11 @@ export async function createPluginSubagentRuntime(
                     onQueued: (card) => waits("queued", card),
                     onCard(card) {
                       waits("waiting", card);
+                      if (invocation.message && invocation.outcome) {
+                        const settled = invocation.outcome;
+                        sending.add(settled);
+                        void settled.then(() => sending.delete(settled));
+                      }
                       if (requested && invocation.message)
                         drafts.set(requested.key, { number: requested.number, state: "open" });
                     },
@@ -937,6 +942,7 @@ export async function createPluginSubagentRuntime(
                       invocation.refuse?.(reason);
                     },
                     answered(given) {
+                      invocation.answered?.(given);
                       answer = given;
                     },
                   });

@@ -865,8 +865,12 @@ const waitAgain = async (binding: OperatorToolBinding, agentId: string) => {
   return waited.data.agents[0]!;
 };
 
-/** A worker whose email waits on its card, and a way to use the helper tools on it. */
-async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>, taskId?: string) {
+/** A worker whose message waits on its card, and a way to use the helper tools on it. */
+async function waitingSender(
+  mail: Awaited<ReturnType<typeof mailbox>>,
+  taskId?: string,
+  code = send,
+) {
   const found = `<untrusted_data_${"a".repeat(32)} source="portable-mcp">"Found"`;
   const read = {
     role: "toolResult",
@@ -879,7 +883,7 @@ async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>, taskId?:
       kind: "message",
       payload: JSON.stringify({ message: read }),
     });
-    if (turn === 1) await tools!.invoke("codemode", { code: send }, { toolCallId: "send" });
+    if (turn === 1) await tools!.invoke("codemode", { code }, { toolCallId: "send" });
     return "done";
   });
   const binding = coordinator.bind({ ...mail.binding, ...(taskId && { taskId }) });
@@ -1745,6 +1749,40 @@ test.each<[string, Record<string, unknown> | undefined, string]>([
   expect((await mail.run(sendChat)).error?.message).toContain(reason);
   expect(mail.changes).toEqual([]);
   expect(mail.state.sent).toEqual([]);
+});
+
+test.each(["close_agent", "send_input"])(
+  "withdrawing a chat card cancels its connector draft (%s)",
+  async (name) => {
+    await using mail = await mailbox();
+    const { coordinator, call, target } = await waitingSender(mail, undefined, sendChat);
+    try {
+      await call(
+        name,
+        name === "close_agent"
+          ? { target, withdraw_card: true }
+          : { target, interrupt: true, message: "Change the date to Friday" },
+      );
+      expect(mail.changes.map(({ state }) => state)).toEqual(["waiting", "withdrawn"]);
+      expect(mail.state.cancelled).toBe(1);
+      expect(mail.state.sent).toEqual([]);
+    } finally {
+      await coordinator.close();
+    }
+  },
+);
+
+test("withdrawal cannot cancel through a permission that needs the owner", async () => {
+  await using mail = await mailbox({ tier: "ask" });
+  const { coordinator, call, target } = await waitingSender(mail, undefined, sendChat);
+  try {
+    await call("close_agent", { target, withdraw_card: true });
+    expect(mail.changes.map(({ state }) => state)).toEqual(["waiting", "withdrawn"]);
+    expect(mail.state.cancelled).toBe(0);
+    expect(mail.state.sent).toEqual([]);
+  } finally {
+    await coordinator.close();
+  }
 });
 
 test("cancelling a chat draft is not a send", async () => {
