@@ -20,7 +20,7 @@ import {
 } from "./phone-runtime-fixture.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { AndroidHandoffs } from "./android-handoffs.ts";
-import { codingLane, startTypedWork, type Step, write } from "./typed-work-fixture.ts";
+import { codingLane, waitsAgain, startTypedWork, type Step, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -460,3 +460,41 @@ test("without a paired location the owner can still name a center", async () => 
   expect(work.requests[1]!.text).toContain("No fresh location");
   expect(calls).toEqual([center]);
 });
+
+async function whileDesktopCallWorks() {
+  const active = await setup();
+  const { work } = active;
+  const desktop = "studio";
+  const { socket } = await work.owner(desktop);
+  await openCall(work.runtime, desktop, socket.epoch);
+  const release = work.holdWorkers();
+  onCleanup(release);
+  work.follow([write("Check the tide"), waitsAgain]);
+  await work.runtime.handleOpenAiFunctionCall({
+    voiceSessionId: desktop,
+    providerSessionId: "rtc_" + desktop,
+    providerCallId: crypto.randomUUID(),
+    name: "delegate_to_operator",
+    instruction: "Check the tide table",
+  });
+  await until(() => work.workers.length === 1);
+  const job = { id: work.runtime.foregroundTasks(desktop)[0]!.taskId };
+  return { ...active, release, desktop, job };
+}
+for (const tool of ["add_to_other_work", "stop_other_work"] as const)
+  test(`a verified caller can use ${tool} during work on a desktop call`, async () => {
+    const { work, ask, finished, release, job } = await whileDesktopCallWorks();
+    try {
+      await ask("Check the north side instead.", [[tool, { work_id: job.id }]]);
+      await until(() => finished() === 1);
+      const request = work.requests.find(
+        ({ text, tools }) => tools.includes(tool) && text.includes(job.id),
+      );
+      expect(request?.text).toContain("Check the tide table");
+      expect(work.requests.at(-1)?.text).toContain(
+        tool === "add_to_other_work" ? "added" : "stopped",
+      );
+    } finally {
+      release();
+    }
+  });
