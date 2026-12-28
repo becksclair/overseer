@@ -393,6 +393,48 @@ describe("operator phone tools", () => {
     ]);
   });
 
+  test("only a request for hours asks Google for regular and special hours", async () => {
+    const masks: string[] = [];
+    const search = googlePlaceSearch("fixture", (async (_input, options) => {
+      masks.push(new Headers(options?.headers).get("x-goog-fieldmask")!);
+      return Response.json({
+        places: [
+          {
+            displayName: { text: "Loom Hall" },
+            location: coords,
+            regularOpeningHours: { weekdayDescriptions: ["Monday: 10:00 AM – 6:00 PM"] },
+            currentOpeningHours: {
+              weekdayDescriptions: ["Monday: Closed"],
+              specialDays: [{ date: { year: 2026, month: 12, day: 28 } }],
+            },
+          },
+          { displayName: { text: "Loom Lane" }, location: coords },
+        ],
+      });
+    }) as typeof fetch);
+    const handler = createDeviceActions({
+      search,
+      dispatch: async () => ({ status: "unavailable" }),
+    });
+    const find = async (extra: object) => {
+      const result = await handler(session, "android", false, "find_nearby_place", {
+        query: "Loom",
+        center: coords,
+        ...extra,
+      });
+      return (result.structuredContent as { candidates: { openingHours?: string }[] }).candidates;
+    };
+
+    expect((await find({}))[0]?.openingHours).toBeUndefined();
+    expect(masks[0]).not.toContain("OpeningHours");
+    const places = await find({ includeHours: true });
+    expect(masks[1]).toContain("places.currentOpeningHours");
+    expect(masks[1]).toContain("places.regularOpeningHours");
+    expect(masks[1]).toContain("places.businessStatus");
+    expect(places[0]?.openingHours).toBe("Monday 2026-12-28: Closed; Monday: 10:00 AM – 6:00 PM");
+    expect(places[1]?.openingHours).toBeUndefined();
+  });
+
   test("Places searches near the handset and omits provider results with missing coordinates", async () => {
     const fetcher = (async (input, options) => {
       expect(input).toBe("https://places.googleapis.com/v1/places:searchText");

@@ -92,7 +92,13 @@ import {
 import type { BookingCall, BookingReader } from "./booking-reader.ts";
 import { callClock } from "./call-clock.ts";
 import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
-import type { Coordinates, PlaceSearch } from "./phone-places.ts";
+import {
+  GOOGLE_HOURS_FIELDS,
+  googlePlaceHours,
+  type Coordinates,
+  type GooglePlaceHours,
+  type PlaceSearch,
+} from "./phone-places.ts";
 import { isEnrolledOwnerNumber, normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
 import {
   runFastPreCallResearch,
@@ -2078,51 +2084,6 @@ async function readBoundedResponseJson(
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(combined));
 }
 
-type GooglePlaceHours = {
-  businessStatus?: string;
-  regularOpeningHours?: { weekdayDescriptions?: string[] };
-  /** The next seven days, with holiday and other special hours applied. */
-  currentOpeningHours?: {
-    weekdayDescriptions?: string[];
-    specialDays?: { date?: { year?: number; month?: number; day?: number } }[];
-  };
-};
-
-const splitWeekday = (description: string): [day: string | undefined, hours: string] => {
-  const [, day, hours] = /^(\w+):\s+(.+)$/u.exec(description.trim()) ?? [];
-  return day && hours ? [day, hours] : [undefined, description.trim()];
-};
-
-/** The whole usual week, led by any closure and the special dates of the next seven days. */
-function googlePlaceHours(place: GooglePlaceHours): string | undefined {
-  const parts: string[] = [];
-  if (place.businessStatus === "CLOSED_PERMANENTLY") return "Permanently closed";
-  if (place.businessStatus === "CLOSED_TEMPORARILY") parts.push("Temporarily closed");
-  if (place.businessStatus === "FUTURE_OPENING") parts.push("Not open yet");
-
-  const upcoming = (place.currentOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
-  for (const { date } of place.currentOpeningHours?.specialDays ?? []) {
-    if (!date?.year || !date.month || !date.day) continue;
-    const at = new Date(Date.UTC(date.year, date.month - 1, date.day));
-    const weekday = at.toLocaleDateString("en", { weekday: "long", timeZone: "UTC" });
-    const hours = upcoming.find(([day]) => day === weekday)?.[1];
-    if (hours) parts.push(`${weekday} ${at.toISOString().slice(0, 10)}: ${hours}`);
-  }
-
-  const usual = (place.regularOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
-  if (!usual.length && upcoming.length) parts.push("Next seven days only");
-  const week: { from?: string; to?: string; hours: string }[] = [];
-  for (const [day, hours] of usual.length ? usual : upcoming) {
-    const previous = week.at(-1);
-    if (day && previous?.from && previous.hours === hours) previous.to = day;
-    else week.push({ from: day, hours });
-  }
-  for (const { from, to, hours } of week)
-    parts.push(from ? `${to ? `${from}–${to}` : from}: ${hours}` : hours);
-
-  return parts.join("; ") || undefined;
-}
-
 /**
  * Helper adapter wrapping Google Places (`places.googleapis.com/v1/places:searchText` with phone &
  * hours fields) or a fallback `PlaceSearch` into an `OutboundResearchSourceFn` for `"places_web"`.
@@ -2173,8 +2134,7 @@ export function createPlacesWebResearchSource(options: {
           headers: {
             "content-type": "application/json",
             "x-goog-api-key": options.googlePlacesApiKey,
-            "x-goog-fieldmask":
-              "places.id,places.displayName,places.formattedAddress,places.internationalPhoneNumber,places.businessStatus,places.regularOpeningHours,places.currentOpeningHours",
+            "x-goog-fieldmask": `places.id,places.displayName,places.formattedAddress,places.internationalPhoneNumber,${GOOGLE_HOURS_FIELDS}`,
           },
           body: JSON.stringify(body),
           redirect: "error",
