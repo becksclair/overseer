@@ -118,9 +118,9 @@ def button(package, label="Update"):
     )
 
 
-def prompt(version="1.2.3"):
+def prompt():
     return [
-        ET.Element("node", package=APP, text=f"Update Overseer to {version}?"),
+        ET.Element("node", package=APP, text="Update Overseer?"),
         ET.Element(
             "node",
             package=APP,
@@ -219,18 +219,18 @@ class Release(unittest.TestCase):
 
     def test_unrelated_or_unexpected_dialog(self):
         for nodes, package, offered in [
-            (prompt("2.0.0"), APP, False),
             (prompt()[::2], APP, False),
             (confirm(), INSTALLER, False),
             (confirm("other"), "other", True),
         ]:
             with self.assertRaises(RuntimeError):
-                next_button(nodes, package, "1.2.3", offered)
-        self.assertIsNone(next_button(confirm(title="Other"), INSTALLER, "1.2.3", True))
+                next_button(nodes, package, offered)
+        self.assertIsNone(next_button(confirm(title="Other"), INSTALLER, True))
 
     @patch("android_update.time.sleep")
     @patch("android_update.require_idle")
-    def test_verified_upgrade(self, idle, sleep):
+    @patch("android_update.check_stable")
+    def test_verified_upgrade(self, stable, idle, sleep):
         device = Mock()
         device.shell.side_effect = ["36", "Xiaomi", "100.010", LAUNCH]
         device.version.side_effect = ["1.2.2"] * 4 + ["1.2.3"]
@@ -280,6 +280,7 @@ class Release(unittest.TestCase):
         device.version.side_effect = version
         with (
             patch("android_update.require_idle"),
+            patch("android_update.check_stable"),
             patch("android_update.time.monotonic", lambda: clock[0]),
             patch(
                 "android_update.time.sleep",
@@ -291,7 +292,8 @@ class Release(unittest.TestCase):
             except RuntimeError as error:
                 result = str(error)
         self.opened = device.open.call_count
-        return result, [c.args[0].get("package") for c in device.click.call_args_list]
+        self.clicked = [c.args[0] for c in device.click.call_args_list]
+        return result, [node.get("package") for node in self.clicked]
 
     def test_open_app_is_reopened_only_without_a_prompt(self):
         update_flow = [(APP, prompt()), (INSTALLER, confirm()), (APP, [])]
@@ -300,6 +302,18 @@ class Release(unittest.TestCase):
             self.assertIn("relaunched", result)
             self.assertEqual(taps, [APP, INSTALLER])
             self.assertEqual(self.opened, opened)  # The last one is the relaunch.
+
+    def test_postponed_prompt_is_reopened_from_the_notice(self):
+        notice = button(APP, "Update ready · Install")
+        del notice.attrib["resource-id"]
+        quote = ET.Element("node", package=APP, text="Update ready · Install")
+        update_flow = [(APP, prompt()), (INSTALLER, confirm()), (APP, [])]
+        result, taps = self.run_prompted_update(
+            [(APP, [quote, notice, notice])] * 3 + update_flow, LAUNCH
+        )
+        self.assertIn("relaunched", result)
+        self.assertEqual(taps, [APP, APP, INSTALLER])
+        self.assertIs(self.clicked[0], notice)
 
     def test_lost_tap_is_retried(self):
         history = iter(["", LAUNCH])
@@ -398,7 +412,7 @@ class Release(unittest.TestCase):
     def test_unexpected_stable_never_opens_app(self, idle, urlopen):
         device = Mock()
         device.version.return_value = "1.2.2"
-        device.shell.side_effect = ["36", "Samsung"]
+        device.shell.side_effect = ["36", "Xiaomi"]
         urlopen.return_value.__enter__.return_value.read.return_value = (
             b'{"versionName":"1.3.0"}'
         )

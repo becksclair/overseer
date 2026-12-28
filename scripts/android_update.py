@@ -11,6 +11,8 @@ from urllib.request import urlopen
 from android_device import CLI_ERRORS, FocusChanged, resolve, select
 
 APP = "com.heliasar.overseer"
+PROMPT = "Update Overseer?"
+NOTICE = "Update ready · Install"
 RETRY_TAP_SECONDS = 5
 INSTALLERS = {
     "com.google.android.packageinstaller",
@@ -32,14 +34,12 @@ def require_idle(device):
         raise RuntimeError("The cellular line is busy")
 
 
-def next_button(nodes, package, version, offered):
+def next_button(nodes, package, offered):
     labels = {n.get("text", "").strip() for n in nodes if n.get("package") == package}
     if package == APP:
         if offered:
             return None
-        if any(s.startswith("Update Overseer to ") for s in labels):
-            if f"Update Overseer to {version}?" not in labels:
-                raise RuntimeError("Overseer offered a different release")
+        if PROMPT in labels:
             if (
                 "Open the system installer to apply the signed update from Vesper."
                 not in labels
@@ -113,13 +113,12 @@ def update(device, version, timeout):
     interactive = (
         device.shell("getprop", "ro.product.manufacturer").casefold() == "xiaomi"
     )
-    if not interactive:
-        check_stable(version)
+    check_stable(version)
 
     opened = False
     offered = None
     confirmed_in = None
-    tapped_at = 0.0
+    tapped_at = -RETRY_TAP_SECONDS
     deadline = time.monotonic() + timeout
 
     def step():
@@ -141,13 +140,21 @@ def update(device, version, timeout):
             if confirmed_in:
                 return
             raise
-        button = next_button(
-            nodes, package, version, None if package == APP else offered
-        )
+        button = next_button(nodes, package, None if package == APP else offered)
         if button is None and not opened:
             # Overseer checks for updates when it resumes, but that closes a prompt already showing.
             device.open(APP)
             opened = True
+        elif button is None and package == APP and not offered:
+            # A prompt put off for later comes back only from the notice.
+            # Several screens carry the notice, and any of them opens it.
+            wanted = {"text": NOTICE, "clickable": "true"}
+            notices = [n for n in nodes if select([n], APP, **wanted) is not None]
+            if notices and time.monotonic() - tapped_at >= RETRY_TAP_SECONDS:
+                require_idle(device)
+                device.click(notices[0])
+                tapped_at = time.monotonic()
+            return
         if button is None or button.get("enabled") != "true":
             return
         if button.get("text", "").strip().casefold() != "update":
