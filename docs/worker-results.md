@@ -330,6 +330,9 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   - A turn that had ended when the result came closes it only if the judge is sure of that. She could
     have told it there from what she knew, but mostly she had promised to look. So neither a doubt
     about such a turn nor a likely "told" that rests on it counts for anything.
+    She can have read what a worker found before the answer to the request was written. If this call
+    was given all of it by then, what counts is when that was (`hadSince` in `runtime.ts`), and not when the
+    answer came. So what she has passed on from it is not brought back as unheard.
   - A turn is offered again if the reading failed, came too late or was unsure of it. So are the
     words that they were only finishing, and on a new connection every turn that it still shows. A
     doubt about a turn lasts until a later reading clears it. While there is one, she reads once that

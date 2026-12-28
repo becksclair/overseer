@@ -2074,8 +2074,8 @@ const isOutcome = ({ outcomeKnownAt, isForHer }: UnheardAnswer) =>
   outcomeKnownAt !== undefined && !isForHer;
 
 /** This had been said to its end when it came. She can have told it there only if she knew it. */
-const cameAfter = ({ atMs = -Infinity }: UnheardAnswer, turn?: DialogueTurn) =>
-  (turn?.endMs ?? Infinity) <= atMs;
+const cameAfter = ({ atMs = -Infinity, hadMs = atMs }: UnheardAnswer, turn?: DialogueTurn) =>
+  (turn?.endMs ?? Infinity) <= hadMs;
 
 /** What they asked for, or asked her, that it can answer. */
 const requestsFor = ({ isAsked, about, answers, request }: UnheardAnswer): string[] =>
@@ -5629,8 +5629,8 @@ export class OpenAiLiveGateway {
     const herLast = call.replies.at(-1);
     const herLastMs = herLast ? (herLast.endMs ?? Infinity) : 0;
     const readable = answers.flatMap((answer) => {
-      const { atMs = 0 } = answer;
-      answer.isFresh = atMs > herLastMs;
+      const { atMs = 0, hadMs = atMs } = answer;
+      answer.isFresh = hadMs > herLastMs;
       const result = forJudge(answer);
       return result && !hidden.some(({ endMs = 0 }) => endMs > atMs) ? [{ answer, result }] : [];
     });
@@ -12305,6 +12305,8 @@ export class OpenAiLiveGateway {
     changedSince?: (() => string | undefined) | undefined;
     /** Since when it was known what came of something that they approved, if it tells them that. */
     outcomeKnownAt?: number | undefined;
+    /** Since when she had everything it was written from, if this call was given that before it. */
+    hadSince?: number | undefined;
     /** Gives what has to come right before it, once nothing holds it back any more. */
     beforeTold?: () => void;
     /**
@@ -12337,7 +12339,8 @@ export class OpenAiLiveGateway {
     const prompts = openAiPrompts(call.locale);
     const outputPrompts = prompts.functionOutput;
     const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
-    const { sources = "unknown", request, notesToHer, outcomeKnownAt } = input;
+    const { sources = "unknown", request, notesToHer, outcomeKnownAt, hadSince } = input;
+    const { inputClockOrigin } = call;
     const added = output.status === "partial" ? wordsInList(output.added) : [];
     const addedAfter =
       output.status === "partial" ? [...added, ...wordsInList(output.pendingAdditions)] : [];
@@ -12349,6 +12352,8 @@ export class OpenAiLiveGateway {
       request,
       notesToHer,
       outcomeKnownAt,
+      ...(hadSince !== undefined &&
+        inputClockOrigin !== undefined && { hadMs: hadSince - inputClockOrigin }),
       ...(addedAfter.length && { addedAfter }),
     };
     reply.requestedIn = turnsOf(call, reply, id);

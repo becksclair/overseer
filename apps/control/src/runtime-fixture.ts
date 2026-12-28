@@ -492,6 +492,7 @@ export class FakeOpenAiRealtime {
     isPending?: () => boolean;
     changedSince?: (() => string | undefined) | undefined;
     outcomeKnownAt?: number | undefined;
+    hadSince?: number | undefined;
   }> = [];
   /** What the device of the call gives her itself. */
   readonly late: StillUnheard["answers"][number][] = [];

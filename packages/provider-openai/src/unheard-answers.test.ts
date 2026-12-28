@@ -2857,6 +2857,26 @@ describe("a result that came after her last words", () => {
     },
   );
 
+  test.each([
+    ["is not told again if she had it by then and has probably said it", 0, 0],
+    ["is still theirs to hear if she had none of it by then", Infinity, 1],
+    ["is still theirs to hear if nobody knows since when she had it", undefined, 1],
+  ])("%s", async (_, hadSince, notes) => {
+    const c = await call(() => "likely_told", {
+      judgeHeard: async () => ({
+        verdicts: ["likely_told"],
+        settledIn: [1],
+        doubtful: [[1]],
+        isMissed: [true],
+        mayBegin: true,
+      }),
+    });
+    await exchange(c, 0, "What did Ilse write?", "She says that the key is under the pot.");
+    await c.result("Ilse wrote: “The key is under the pot.”", 5_000, { hadSince });
+    await exchange(c, 6, "And how is the hedge?", "It is fine.");
+    expect(c.notes()).toHaveLength(notes);
+  });
+
   test("stays hers to leave out if she promised it and nobody would miss it", async () => {
     const c = await call(() => "likely_told", {
       judgeHeard: async () => ({

@@ -1978,6 +1978,48 @@ function listening() {
 }
 
 describe("through the runtime", () => {
+  test.each([
+    ["since when she had it, once the Brain has it too", true],
+    ["nothing of that while the answer cannot rest on it", false],
+  ])("an answer says %s", async (_, isTold) => {
+    let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
+    const { ledger, coordinator, call } = workers(
+      async (_id, _prompt, _turn, tools) => {
+        await report(tools, answered);
+        return "Filed the bill for €342.60.";
+      },
+      {
+        allow: () => voice?.canHoldWorkerResults(SESSION) === true,
+        onChanged: () => voice?.workerResultsChanged(SESSION),
+      },
+    );
+    const operator = new FakeOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const { heard, realtime } = listening();
+    const since = Date.now();
+    const job = await voiceTask(operator, {
+      ledger,
+      brainSubagents: coordinator,
+      openAiRealtime: realtime,
+    });
+    cleanups.push(job.close);
+    voice = job.runtime;
+    const asked = ledger.replay(SESSION, 0).events.find(({ type }) => type === "TaskAccepted")!;
+    const args = { task_name: "Oak hire", message: "Reconcile Oak", ...oak, wait: false };
+    const { data } = await call("spawn_agent", args, 1, asked.taskId);
+    await until(() => heard.some((brief) => brief.includes("Answered: Pay €342.60")));
+    const had = Date.now();
+    if (isTold) await call("wait_agent", { targets: [data.agentId] }, 1, asked.taskId);
+
+    operatorReply(operator, "reply", "Pay €342.60.");
+    operatorFinish(operator, "done");
+    await until(() => realtime.outputs.length > 0);
+    const { hadSince } = realtime.outputs.at(-1)!;
+    if (!isTold) return expect(hadSince).toBeUndefined();
+    expect(hadSince).toBeGreaterThanOrEqual(since);
+    expect(hadSince).toBeLessThanOrEqual(had);
+  });
+
   test("a report that may repeat what a camera showed reaches the call that asked and no later one", async () => {
     let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
     const { ledger, coordinator, call } = workers(

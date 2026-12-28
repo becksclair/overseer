@@ -1185,6 +1185,7 @@ export type OperatorRuntimeOptions = Omit<
         notesToHer?: readonly NoteToHer[];
         isPending?: () => boolean;
         changedSince?: (() => string | undefined) | undefined;
+        hadSince?: number | undefined;
         beforeTold?: () => void;
         onHeard?: (states: readonly HeardState[]) => void;
         onTold?: () => void;
@@ -2072,6 +2073,10 @@ type CallAmbient = BriefingCall & {
   slots: AmbientSlots;
   /** The results of background workers as she last got them. */
   results?: readonly ResultItem[];
+  /** By worker, the `answerId` of what they say. */
+  answerIds?: ReadonlyMap<string, string>;
+  /** When she was first given the words of each, by `answerId`. */
+  heldSince?: Map<string, number>;
   /** Those that no answer held, by `answerId`. That stays so once a later request has them. */
   leftOut?: Set<string>;
   /** Those that the owner still has to hear of by themselves. */
@@ -2081,6 +2086,16 @@ type CallAmbient = BriefingCall & {
   /** When the sources that cannot announce every change were last asked. */
   askedAtMs: number;
 };
+
+/** From now on she can tell what these workers found, also before the answer that it is for. */
+function noteHeld(ambient: CallAmbient, items: readonly ResultItem[]) {
+  const held = (ambient.heldSince ??= new Map());
+  for (const { key, isHidden } of items) {
+    const id = ambient.answerIds?.get(key);
+    if (id && !isHidden && !held.has(id)) held.set(id, Date.now());
+  }
+}
+
 /** Google Calendar and WhatsApp do not announce edits. While Bex talks, they are asked this often. */
 const ASK_AGAIN_MS = 2 * 60_000;
 /** She works out how long there is until a plan from the last time she was told. */
@@ -5428,6 +5443,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         beforeTold: noteBeforeResult,
         changedSince,
         outcomeKnownAt: outcomeKnownAt(claimed.sessionId, claimed.taskId, event.createdAt),
+        hadSince: hadSince(claimed.sessionId, claimed.taskId),
         onHeard,
         onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId),
         ...withNotesToHer(claimed.sessionId, output, [event.payload, ...repliesOf(task)]),
@@ -13124,6 +13140,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ? cardsChangedSince(task.sessionId, oldestOf(replies, Date.now()))
           : undefined,
         outcomeKnownAt: replies.length ? outcomeKnownAt(task.sessionId, task.taskId) : undefined,
+        hadSince: replies.length ? hadSince(task.sessionId, task.taskId) : undefined,
         onHeard: (states) => keepStates(delegation, "parts", eventsOf(replies), states),
         restsOn: hasWords ? { tasks: [task.taskId] } : NOTHING,
       });
@@ -15242,7 +15259,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             return false;
           },
           onPartial: message.onPartial,
-          onSent: message.onSent,
+          onSent() {
+            message.onSent();
+            if (source === "results" && !withdraws) noteHeld(ambient, items);
+          },
         });
       },
       onDelivered() {
@@ -15508,6 +15528,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...(results && { isCurrent: () => canPeekContext(sessionId) }),
     });
     ambient.results = state.items;
+    ambient.answerIds = new Map(results?.map((result) => [result.handle, answerId(result)]));
     ambient.openResults = new Set(open.map(({ id }) => id));
     slots.update(state);
     if (call)
@@ -15516,6 +15537,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         call,
         open.filter(({ result }) => !onTheirWay.has(result.handle)),
       );
+  }
+
+  /** Since when this call has all that the workers of a task had found for the answer to it. */
+  function hadSince(sessionId: string, task: string): number | undefined {
+    const results = options.brainSubagents?.results;
+    const held = openAiConnections.get(sessionId)?.ambient?.heldSince;
+    if (!results || !held) return;
+    const since = results
+      .list(sessionId, ledger.currentGenerations(sessionId))
+      .filter((result) => results.requestOf(result.handle) === task && results.toldAt(result))
+      .map((result) => held.get(answerId(result)) ?? Infinity);
+    const last = Math.max(...since);
+    return Number.isFinite(last) ? last : undefined;
   }
 
   /** What no answer on this call holds is followed by itself until the owner has heard it. */

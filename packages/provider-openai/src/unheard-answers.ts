@@ -173,6 +173,8 @@ export type UnheardAnswer = {
   sentAt?: number;
   /** Where Live put it on the session clock. Without that it has not reached her yet. */
   atMs?: number;
+  /** From when on she had what it was written from, on the same clock, if that was before it. */
+  hadMs?: number | undefined;
   /**
    * How many turns have ended since then that no judge has read for it. Endless once she may have
    * told it out of sight, until she has read that.
