@@ -17,33 +17,33 @@ type Note = [PluginApprovalChange["state"], keyof typeof EARLIER.en | "nothing e
 
 const EARLIER = {
   en: {
-    "one went out": "an earlier card for the same, and the plugin answered that without an error",
+    "one went out": "the go-ahead for the same, and the plugin answered that without an error",
     "one went out, one is unknown":
-      "an earlier card for the same, and the plugin answered that without an error, and another's outcome is unknown",
-    "one is unknown": "an earlier card for the same, and nobody knows whether that went through",
-    "one failed": "an earlier card for the same, and the plugin answered with an error",
+      "the go-ahead for the same, and the plugin answered that without an error, and another's outcome is unknown",
+    "one is unknown": "the go-ahead for the same, and nobody knows whether that went through",
+    "one failed": "the go-ahead for the same, and the plugin answered with an error",
     "one never ran":
-      "an earlier card for the same, and that came to nothing before it reached the plugin",
+      "the go-ahead for the same, and that came to nothing before it reached the plugin",
   },
   "es-ES": {
-    "one went out": "otra tarjeta para lo mismo, y el plugin respondió sin error",
+    "one went out": "el visto bueno a lo mismo, y el plugin respondió sin error",
     "one went out, one is unknown":
-      "otra tarjeta para lo mismo, y el plugin respondió sin error, y de otra no se sabe",
-    "one is unknown": "otra tarjeta para lo mismo, y no se sabe si llegó a hacerse",
-    "one failed": "otra tarjeta para lo mismo, y el plugin respondió con un error",
-    "one never ran": "otra tarjeta para lo mismo, y se quedó en nada antes de llegar al plugin",
+      "el visto bueno a lo mismo, y el plugin respondió sin error, y de otra vez no se sabe",
+    "one is unknown": "el visto bueno a lo mismo, y no se sabe si llegó a hacerse",
+    "one failed": "el visto bueno a lo mismo, y el plugin respondió con un error",
+    "one never ran": "el visto bueno a lo mismo, y se quedó en nada antes de llegar al plugin",
   },
 };
 const WORDS = {
   en: {
-    any: "earlier card",
+    any: "the go-ahead",
     another: "another's outcome is unknown",
     repeat: "so this one can be a repeat",
     nothing: "Nothing was sent through this card",
   },
   "es-ES": {
-    any: "otra tarjeta",
-    another: "de otra no se sabe",
+    any: "el visto bueno",
+    another: "de otra vez no se sabe",
     repeat: "así que esta puede ser una repetición",
     nothing: "Con esta tarjeta no se ha enviado nada",
   },

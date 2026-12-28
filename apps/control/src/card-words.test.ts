@@ -378,7 +378,7 @@ describe("a message that waits for the owner's approval during a call", () => {
     await until(() => reports().length === 1);
     answer();
     await until(() => reports().length === 2);
-    expect(reports()[1]!.brief).toContain("approved an earlier card");
+    expect(reports()[1]!.brief).toContain("gave the go-ahead for the same");
     expect(texts()).toHaveLength(2);
   });
 
@@ -466,6 +466,32 @@ describe("a message that waits for the owner's approval during a call", () => {
       // They have tapped nothing yet, and no other card was there.
       expect(waiting[0]!.brief).not.toMatch(/earlier card|another card|approved/u);
     });
+  });
+
+  test("speaks of no tap and no card before it if the same went out without one", async () => {
+    const { work, desk, ofCard, waits } = await onCall("standard", {
+      judgeAskedMessage: async () => "aligned",
+    });
+    const [name, args] = write(WRITTEN) as [string, object];
+    const messages = [{ to: "+12025550101", text: WRITTEN }];
+    work.follow([
+      [name, { ...args, owner_asked: { messages } }],
+      waitsAgain,
+      write(WRITTEN),
+      waitsAgain,
+    ]);
+    desk.socket.send(task("mac", desk.socket.epoch, "send", `Tell Nora: ${READ_OUT}`));
+    const card = await desk.card();
+    await waits();
+    expect(work.notes).toEqual([`send_message ${WRITTEN}`]);
+    const { brief } = ofCard().find((note) => note.brief.startsWith("Waiting"))!;
+    expect(brief).toContain(
+      "They already gave the go-ahead for the same, and the plugin answered that without an error, so this one can be a repeat",
+    );
+    expect(brief).toEndWith("a tap they speak of was not on this one.");
+    expect(brief).not.toMatch(/earlier card|approved/u);
+    desk.approve(card, "deny");
+    await until(() => work.state("send") === "completed");
   });
 
   test("is not told of again after a Reset, which that call goes on with", async () => {

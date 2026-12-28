@@ -374,8 +374,9 @@ function lineBefore(change: PluginApprovalChange, history: History) {
   if (history === "none") return "";
   const first = state === "waiting" ? ", worth hearing first" : "";
   if (history === "short") return canBeRepeat(change) ? ` It can be a repeat${first}.` : "";
+  // It can have gone out without a card, as exactly what they had asked for.
   if (earlier)
-    return ` They approved an earlier card for the same, and ${CAME_OF[earlier]}${canBeRepeat(change) ? `, so this one can be a repeat${first}` : ""}.`;
+    return ` They already gave the go-ahead for the same, and ${CAME_OF[earlier]}${canBeRepeat(change) ? `, so this one can be a repeat${first}` : ""}.`;
   if (mayRepeat)
     return ` ${isPurchase ? "Earlier in this request they approved another purchase" : "Earlier in this request another message with a recipient in common may have gone out"}, so this one can be a repeat${first}.`;
   if (!last) return "";

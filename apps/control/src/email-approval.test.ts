@@ -1914,7 +1914,7 @@ const REPEATS = {
   en: /Only a new card could send it (?:twice|again), not a tap on this card\./u,
   "es-ES": /Solo otra tarjeta podría enviarlo (?:dos veces|otra vez), no otro toque en esta\./u,
 };
-const EARLIER = { en: "approved an earlier card", "es-ES": "aprobó antes otra tarjeta" };
+const EARLIER = { en: "already gave the go-ahead", "es-ES": "Ya dio antes el visto bueno" };
 /** On a card that waits, a repeat is news before the tap. */
 const FIRST = { en: "can be a repeat, worth hearing first", "es-ES": "una repetición: avísale" };
 const CAN_REPEAT = {

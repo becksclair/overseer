@@ -23,7 +23,7 @@ const CAME_OF = {
   unreadable: unsure,
   unknown: unsure,
   done: "el plugin respondió sin error",
-  done_and_unknown: "el plugin respondió sin error, y de otra no se sabe",
+  done_and_unknown: "el plugin respondió sin error, y de otra vez no se sabe",
 } as const;
 
 /** What a note says of the cards before its own, as in English. */
@@ -33,7 +33,7 @@ function lineBefore(change: PluginApprovalChange, history: History) {
   const first = state === "waiting" ? ": avísale" : "";
   if (history === "short") return canBeRepeat(change) ? ` Puede ser una repetición${first}.` : "";
   if (earlier)
-    return ` Ya aprobó antes otra tarjeta para lo mismo, y ${CAME_OF[earlier]}${canBeRepeat(change) ? `, así que esta puede ser una repetición${first}` : ""}.`;
+    return ` Ya dio antes el visto bueno a lo mismo, y ${CAME_OF[earlier]}${canBeRepeat(change) ? `, así que esta puede ser una repetición${first}` : ""}.`;
   if (mayRepeat)
     return ` ${isPurchase ? "Antes, en esta misma petición, ya aprobó otra compra" : "Antes, en esta misma petición, puede haber salido otro mensaje con algún destinatario en común"}, así que esta tarjeta puede ser una repetición${first}.`;
   if (!last) return "";
