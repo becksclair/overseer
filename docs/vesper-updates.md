@@ -144,6 +144,8 @@ A Mac or Linux app that hosts the daemon also waits while a restart would end wo
 
 The stable feeds are `stable/mac-arm64.json` on Apple silicon, `stable/linux-x64.json` on Linux x64, and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. The update host remains a read-only HTTPS origin for clients.
 
+Once a release is live, the publisher deletes the older ones from the update host. It keeps the two before `stable` and the release that has the current Mac build. To get an older version again, build it from its tag.
+
 ## iPad Wi-Fi auto-updater
 
 Personal Team iPad builds expire after 7 days and cannot use `itms-services://` OTA manifests. Instead, the release Mac runs a background LaunchAgent (`com.heliasar.overseer.ipad-updater`) every 15 minutes that keeps the paired iPad updated to `stable/release.json` and renews the 7-day signature whenever two days or fewer remain.

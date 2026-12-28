@@ -5,12 +5,16 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 from pathlib import Path
 from uuid import uuid4
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+TAG_RE = re.compile(r"v\d+\.\d+\.\d+")
+# Enough for a client that is still downloading, and to compare with. Every tag can be built again.
+OLD_RELEASES_KEPT = 2
 
 
 def digest(path):
@@ -21,7 +25,7 @@ def digest(path):
 def carry_mac(releases, current, directory, record, registering):
     tag = current.get("macTag", current["tag"])
     arch = current["arch"]
-    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or arch not in {"arm64", "x64"}:
+    if not TAG_RE.fullmatch(tag) or arch not in {"arm64", "x64"}:
         raise ValueError("invalid stable Mac release")
     source = releases / tag
     original = json.loads((source / "release.json").read_text())
@@ -89,6 +93,24 @@ def check_signers(current, candidate):
             raise ValueError("release cannot update the installed stable clients: linuxSigner differs")
 
 
+def version_of(tag):
+    return tuple(map(int, tag[1:].split(".")))
+
+
+def prune(releases, record):
+    """Delete releases older than stable, except the newest ones and the one with its Mac build."""
+    older = [
+        path
+        for path in releases.iterdir()
+        if TAG_RE.fullmatch(path.name) and version_of(path.name) < version_of(record["tag"])
+    ]
+    older.sort(key=lambda path: version_of(path.name), reverse=True)
+    for path in older[OLD_RELEASES_KEPT:]:
+        if path.name != record.get("macTag"):
+            # The release is live by now. What cannot be deleted is tried again with the next one.
+            shutil.rmtree(path, ignore_errors=True)
+
+
 def publish(root, command, tag, commit, mac, stage=None):
     releases = root / "releases"
     releases.mkdir(exist_ok=True)
@@ -102,8 +124,7 @@ def publish(root, command, tag, commit, mac, stage=None):
             stable_record = json.loads((current / "release.json").read_text())
             if stable_record["tag"] != current.name:
                 raise ValueError("stable release tag does not match its directory")
-            current_version = tuple(map(int, current.name[1:].split(".")))
-            if tuple(map(int, tag[1:].split("."))) < current_version:
+            if version_of(tag) < version_of(current.name):
                 raise ValueError(f"{tag} is older than stable {current.name}")
         elif stable.exists():
             raise ValueError("stable must be a symlink to a release")
@@ -132,6 +153,8 @@ def publish(root, command, tag, commit, mac, stage=None):
                 os.replace(pointer, stable)
             finally:
                 pointer.unlink(missing_ok=True)
+        if command == "activate":
+            prune(releases, record)
         return record
 
 
