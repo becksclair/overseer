@@ -25,10 +25,10 @@ test("Android notification bridge syncs authorized snapshots and clears only whe
   expect(clearMethod).toContain("PhoneInboxNotifications.clear(getContext())");
 
   expect(plugin).toContain('plugin.notifyListeners("phoneInboxAction", new JSObject())');
-  const forget = plugin.match(/private void forgetEnrollment\([\s\S]*?\n    \}/)?.[0];
+  const forget = plugin.match(/private static void forgetEnrollment\([\s\S]*?\n    \}/)?.[0];
   expect(forget).toContain("WearPhoneService.clearEnrollment");
-  expect(forget).toContain("PhoneInboxNotifications.clear(getContext())");
-  expect(forget).toContain("HandoffWorker.forgetPairing(getContext())");
+  expect(forget).toContain("PhoneInboxNotifications.clear(context)");
+  expect(forget).toContain("HandoffWorker.forgetPairing(context)");
 
   expect(main).toContain("Native.syncPhoneInboxNotifications({ snapshot, read })");
   expect(main).toContain("await Native.clearPhoneInboxNotifications()");
