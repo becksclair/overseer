@@ -26,6 +26,7 @@ import android.util.Base64;
 import android.view.ContextThemeWrapper;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import androidx.appcompat.app.AlertDialog;
 import androidx.annotation.NonNull;
 import androidx.activity.result.ActivityResult;
@@ -121,7 +122,7 @@ public class SecureCredentialPlugin extends Plugin {
 
     private static final String CALLS = "/v1/openai/calls";
     // Pair and revoke in order, independently of slow reads from the old computer.
-    private final ExecutorService pairingIo = Executors.newSingleThreadExecutor();
+    private final PairingQueue pairingQueue = new PairingQueue();
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final ExecutorService callIo = Executors.newSingleThreadExecutor();
     private final ExecutorService phoneSettingsIo = Executors.newSingleThreadExecutor();
@@ -282,8 +283,8 @@ public class SecureCredentialPlugin extends Plugin {
         return device;
     }
 
-    private SharedPreferences preferences() {
-        return getContext().getSharedPreferences(STORE, Context.MODE_PRIVATE);
+    private static SharedPreferences preferences(Context context) {
+        return context.getSharedPreferences(STORE, Context.MODE_PRIVATE);
     }
 
     private static SecretKey existingKey() throws Exception {
@@ -293,7 +294,7 @@ public class SecureCredentialPlugin extends Plugin {
         return ((KeyStore.SecretKeyEntry) store.getEntry(ALIAS, null)).getSecretKey();
     }
 
-    private SecretKey key() throws Exception {
+    private static SecretKey key() throws Exception {
         SecretKey existing = existingKey();
         if (existing != null) return existing;
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
@@ -328,7 +329,7 @@ public class SecureCredentialPlugin extends Plugin {
         );
     }
 
-    private void store(DeviceConfig config) throws Exception {
+    private static void store(Context context, DeviceConfig config) throws Exception {
         JSONObject value = new JSONObject();
         value.put("origin", config.origin());
         value.put("deviceId", config.deviceId());
@@ -337,8 +338,8 @@ public class SecureCredentialPlugin extends Plugin {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key());
         byte[] ciphertext = cipher.doFinal(value.toString().getBytes(StandardCharsets.UTF_8));
-        CallCalendar.enable(getContext(), false);
-        if (!preferences().edit().putString(PAIRING, UUID.randomUUID().toString()).putString(
+        CallCalendar.enable(context, false);
+        if (!preferences(context).edit().putString(PAIRING, UUID.randomUUID().toString()).putString(
             VALUE,
             Base64.encodeToString(CredentialEnvelope.pack(cipher.getIV(), ciphertext), Base64.NO_WRAP)
         ).commit()) throw new IllegalStateException("Credential write failed");
@@ -369,27 +370,30 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     /** Asks the daemon first. If it cannot be reached, the device stays enrolled. */
-    private void revokeEnrollment(DeviceConfig device) throws Exception {
-        WearPhoneService.clearEnrollment(getContext(), device, () -> {
-            if (!foreground) throw new IllegalStateException("Open Overseer to revoke this phone");
+    private static void revokeEnrollment(Context context, DeviceConfig device, PairingQueue.Reply reply) throws Exception {
+        WearPhoneService.clearEnrollment(context, device, () -> {
+            if (!pairingInForeground(reply)) throw new IllegalStateException("Open Overseer to revoke this phone");
             requestRevocation(Clients.REQUEST, device);
-            removeCredential();
+            removeCredential(context);
             return null;
         });
-        forgetEnrollment(device);
+        forgetEnrollment(context, device);
     }
 
     /** Removes everything of an enrollment that is over. The device can be unknown by now. */
-    private void forgetEnrollment(DeviceConfig device) throws Exception {
+    private static void forgetEnrollment(Context context, DeviceConfig device) throws Exception {
         runAll(
             // Invalidate queued work first. All bridge clients share REQUEST's dispatcher.
-            this::removeCredential,
-            this::closeControl,
+            () -> removeCredential(context),
+            () -> {
+                SecureCredentialPlugin plugin = current;
+                if (plugin != null) plugin.closeControl();
+            },
             () -> Clients.REQUEST.dispatcher().cancelAll(),
-            () -> WearPhoneService.clearEnrollment(getContext(), device, () -> null),
-            () -> PhoneLineCallController.getInstance(getContext()).forgetPairing(),
-            () -> PhoneInboxNotifications.clear(getContext()),
-            () -> HandoffWorker.forgetPairing(getContext()),
+            () -> WearPhoneService.clearEnrollment(context, device, () -> null),
+            () -> PhoneLineCallController.getInstance(context).forgetPairing(),
+            () -> PhoneInboxNotifications.clear(context),
+            () -> HandoffWorker.forgetPairing(context),
             () -> AssistantScreenPlugin.clearCapture(null),
             () -> {
                 KeyStore store = KeyStore.getInstance("AndroidKeyStore");
@@ -399,8 +403,8 @@ public class SecureCredentialPlugin extends Plugin {
         );
     }
 
-    private void removeCredential() throws IOException {
-        if (!preferences().edit().remove(VALUE).remove(PAIRING).commit())
+    private static void removeCredential(Context context) throws IOException {
+        if (!preferences(context).edit().remove(VALUE).remove(PAIRING).commit())
             throw new IOException("Credential removal failed");
     }
 
@@ -778,8 +782,10 @@ public class SecureCredentialPlugin extends Plugin {
             var layout = window.getAttributes();
             layout.setFitInsetsTypes(layout.getFitInsetsTypes() | WindowInsets.Type.ime());
             window.setAttributes(layout);
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
             pairingDialog = dialog;
             dialog.show();
+            form.focusCode();
         });
     }
 
@@ -831,10 +837,10 @@ public class SecureCredentialPlugin extends Plugin {
         return HexFormat.of().formatHex(digest);
     }
 
-    private JSONObject phoneCapabilities() throws Exception {
+    private static JSONObject phoneCapabilities(Context context) throws Exception {
         JSONObject body = new JSONObject();
-        PackageManager packages = getContext().getPackageManager();
-        TelephonyManager telephony = getContext().getSystemService(TelephonyManager.class);
+        PackageManager packages = context.getPackageManager();
+        TelephonyManager telephony = context.getSystemService(TelephonyManager.class);
         boolean calling = canCall(
             packages.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_CALLING)
                 && telephony != null && telephony.isDeviceVoiceCapable(),
@@ -843,7 +849,7 @@ public class SecureCredentialPlugin extends Plugin {
         body.put("canCall", calling);
         if (calling) {
             try {
-                String id = Settings.Secure.getString(getContext().getContentResolver(), Settings.Secure.ANDROID_ID);
+                String id = Settings.Secure.getString(context.getContentResolver(), Settings.Secure.ANDROID_ID);
                 body.put("phoneKey", phoneKey(id));
             } catch (SecurityException unavailable) {
                 // Pair without claiming a previous phone.
@@ -852,8 +858,14 @@ public class SecureCredentialPlugin extends Plugin {
         return body;
     }
 
+    private static boolean pairingInForeground(PairingQueue.Reply reply) {
+        SecureCredentialPlugin plugin = current;
+        return plugin != null && plugin.foreground && plugin.pairingQueue.owns(reply);
+    }
+
     private void enroll(PluginCall call, String payload) {
-        pairingIo.execute(() -> {
+        Context context = getContext().getApplicationContext();
+        pairingQueue.execute(call, reply -> {
             DeviceConfig pending = null;
             try {
                 EnrollmentPayload.Value qr = EnrollmentPayload.parse(payload, System.currentTimeMillis());
@@ -864,9 +876,9 @@ public class SecureCredentialPlugin extends Plugin {
                     credential()
                 );
                 // Repair a leave interrupted after credential removal but before phone-line cleanup.
-                PhoneLineCallController.getInstance(getContext()).forgetPairing();
-                store(pending);
-                JSONObject body = phoneCapabilities();
+                PhoneLineCallController.getInstance(context).forgetPairing();
+                store(context, pending);
+                JSONObject body = phoneCapabilities(context);
                 body.put("ticket", qr.ticket());
                 body.put("deviceId", pending.deviceId());
                 body.put("displayName", pending.displayName());
@@ -879,19 +891,20 @@ public class SecureCredentialPlugin extends Plugin {
                 try (Response response = Clients.REQUEST.newCall(request).execute()) {
                     if (!response.isSuccessful()) throw new IOException("HTTP_" + response.code());
                 }
-                resolveEnrollment(call, pending);
+                resolveEnrollment(context, reply, pending);
             } catch (Exception error) {
                 if (pending != null) {
                     try {
-                        execute(pending, "/v1/android/devices/self", "GET", null);
-                        resolveEnrollment(call, pending);
+                        if (!pairingInForeground(reply)) throw new IllegalStateException("Open Overseer to confirm pairing");
+                        executeRequest(Clients.REQUEST, pending, "/v1/android/devices/self", "GET", null, null);
+                        resolveEnrollment(context, reply, pending);
                         return;
                     } catch (Exception ignored) {
-                        try { forgetEnrollment(pending); } catch (Exception ignoredAgain) { }
+                        try { forgetEnrollment(context, pending); } catch (Exception ignoredAgain) { }
                     }
                 }
                 // JSON, URI and timestamp exceptions may include the entire code.
-                call.reject(pairingError(error, pending != null), safeCode(error));
+                reply.reject(pairingError(error, pending != null), safeCode(error));
             }
         });
     }
@@ -903,14 +916,14 @@ public class SecureCredentialPlugin extends Plugin {
         return "Couldn’t connect. Check the computer and try again.";
     }
 
-    private void resolveEnrollment(PluginCall call, DeviceConfig config) {
-        HandoffWorker.sync(getContext());
+    private static void resolveEnrollment(Context context, PairingQueue.Reply reply, DeviceConfig config) {
+        HandoffWorker.sync(context);
         JSObject result = new JSObject();
         result.put("enrolled", true);
         result.put("deviceId", config.deviceId());
         result.put("displayName", config.displayName());
         result.put("origin", config.origin());
-        call.resolve(result);
+        reply.resolve(result);
     }
 
     @PluginMethod
@@ -942,7 +955,7 @@ public class SecureCredentialPlugin extends Plugin {
             result.put("origin", config.origin());
             telemetryIo.execute(() -> {
                 try {
-                    JSONObject capabilities = phoneCapabilities();
+                    JSONObject capabilities = phoneCapabilities(getContext());
                     if (samePairing(pairing, pairing(getContext())))
                         execute(config, "/v1/android/devices/self", "PUT", capabilities);
                 } catch (Exception ignored) {
@@ -1173,22 +1186,24 @@ public class SecureCredentialPlugin extends Plugin {
 
     @PluginMethod
     public void revoke(PluginCall call) {
-        pairingIo.execute(() -> {
+        Context context = getContext().getApplicationContext();
+        boolean local = Boolean.TRUE.equals(call.getBoolean("local"));
+        pairingQueue.execute(call, reply -> {
             try {
-                if (Boolean.TRUE.equals(call.getBoolean("local"))) {
+                if (local) {
                     DeviceConfig device = null;
                     try {
-                        device = config();
+                        device = config(context);
                     } catch (Exception unreadable) {
                         // What is left of it still has to go.
                     }
-                    forgetEnrollment(device);
-                } else revokeEnrollment(config());
+                    forgetEnrollment(context, device);
+                } else revokeEnrollment(context, config(context), reply);
                 JSObject result = new JSObject();
                 result.put("revoked", true);
-                call.resolve(result);
+                reply.resolve(result);
             } catch (Exception error) {
-                call.reject("Couldn’t remove this phone.", safeCode(error));
+                reply.reject("Couldn’t remove this phone.", safeCode(error));
             }
         });
     }
@@ -2461,11 +2476,11 @@ public class SecureCredentialPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        pairingQueue.detach();
         foreground = false;
         connectivity.unregisterNetworkCallback(networkChanges);
         endActiveCallBestEffort();
         closeControl();
-        pairingIo.shutdown();
         io.shutdown();
         callIo.shutdown(); // allow the fenced provider DELETE to finish after the WebView is gone
         telemetryIo.shutdown(); // allow pending latency telemetry to finish

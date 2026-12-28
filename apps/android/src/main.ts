@@ -3801,7 +3801,7 @@ revokeButton.addEventListener("click", () => {
               enrolled &&
               deviceId === androidDeviceId &&
               confirm(
-                "Couldn’t reach the computer. Forget it on this phone? Unsent work will be lost. The computer will still list this phone until you remove it there.",
+                "Couldn’t connect to Overseer. Forget this computer on this phone? Unsent work will be lost. The computer will still list this phone until you remove it there.",
               ),
       ),
     )
