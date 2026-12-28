@@ -470,24 +470,31 @@ test("a purchase asked for in one breath still needs its card", async () => {
 });
 
 for (const again of ["after a hang-up", "after a drop"])
-  test(`a new call on the same line ${again} does not get the request of the one before`, async () => {
-    const reading = held();
-    const call = await lockedCall({ read: async () => (await reading.pass(), ASKED) });
-    using clock = stoppedClock();
-    call.say(ONE_BREATH, 1000);
-    await clock.through(reading.reached);
-    if (again === "after a hang-up") await call.hangUp();
-    else call.drop();
-    await clock.pass(5);
-    call.sent.length = 0;
-    await clock.over(call.dial(crypto.randomUUID()));
-    call.say("Hello?", 1000);
-    await clock.pass(5);
-    reading.release();
-    expect(await outcome(call, clock)).toEqual(TOLD);
-    expect(call.work.runtime.sessionAuthState(sessionId)).toBe("owner_locked");
-    expectNoTrace(call, ["ferry"]);
-  });
+  for (const stage of ["checked", "read"])
+    test(`a new call on the same line ${again} does not get the request that is being ${stage}`, async () => {
+      const reading = held();
+      const call = await lockedCall({ read: async () => (await reading.pass(), ASKED) });
+      const check = call.holdCheck();
+      using clock = stoppedClock();
+      call.say(ONE_BREATH, 1000);
+      await clock.through(check.checking);
+      if (stage === "read") {
+        check.release();
+        await clock.through(reading.reached);
+      }
+      if (again === "after a hang-up") await call.hangUp();
+      else call.drop();
+      await clock.pass(5);
+      call.sent.length = 0;
+      await clock.over(call.dial(crypto.randomUUID()));
+      call.say("Hello?", 1000);
+      await clock.pass(5);
+      check.release();
+      reading.release();
+      expect(await outcome(call, clock)).toEqual(TOLD);
+      expect(call.work.runtime.sessionAuthState(sessionId)).toBe("owner_locked");
+      expectNoTrace(call, ["ferry"]);
+    });
 
 for (const hangsUp of [false, true])
   test(`what she promised and what they add before the line drops run once (hanging up late: ${hangsUp})`, async () => {
