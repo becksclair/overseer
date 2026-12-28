@@ -54,3 +54,23 @@ test("the owner sees the complete detail and a refused change returns the newer 
     { action: "list" },
   ]);
 });
+
+test("a new summary field or an unreadable neighbour cannot hide known work", async () => {
+  const lamp = objectiveList[1]!;
+  const feed = createObjectivesFeed(async () => ({
+    enabled: true,
+    objectives: [
+      null,
+      {
+        ...lamp,
+        extra: "future",
+        waitingFor: { ...lamp.waitingFor, extra: true },
+        lastCheck: { ...lamp.lastCheck, extra: 1 },
+        progress: { ...lamp.progress, extra: null },
+      },
+      { ...lamp, state: "unknown" },
+      objectiveList[0],
+    ],
+  }));
+  expect(await feed.connect()).toEqual([lamp, objectiveList[0]!]);
+});

@@ -207,20 +207,21 @@ export const needsOwnerWords = ({ waitingFor }: Pick<Objective, "waitingFor">) =
 export const isObjectiveResultCorrected = ({ result, evidence }: Objective) =>
   evidence.some((fact) => fact.correctedBy && result?.evidence.includes(fact.id));
 
-export const objectiveSummarySchema = z.strictObject({
+/** Older apps read summaries from newer daemons. Ignore fields they do not know. */
+export const objectiveSummarySchema = z.object({
   id,
   state: objectiveStateSchema,
   title: z.string(),
   /** The newest thing to say about it: its result once it has one. */
   latest: z.string().optional(),
-  waitingFor: waitingForSchema.pick({ kind: true, text: true, eventId: true }).optional(),
+  waitingFor: waitingForSchema.pick({ kind: true, text: true, eventId: true }).strip().optional(),
   isPaused: z.literal(true).optional(),
   mergedInto: id.optional(),
   /** Its result rests on a fact that was corrected later. */
   isResultCorrected: z.literal(true).optional(),
   nextWakeAt: z.string().optional(),
-  lastCheck: objectiveCheckSchema.pick({ at: true, outcome: true }).optional(),
-  progress: z.strictObject({ done: z.number().int(), total: z.number().int() }),
+  lastCheck: objectiveCheckSchema.pick({ at: true, outcome: true }).strip().optional(),
+  progress: z.object({ done: z.number().int(), total: z.number().int() }),
   updatedAt: z.string(),
   endedAt: z.string().optional(),
 });

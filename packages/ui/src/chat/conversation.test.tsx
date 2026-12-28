@@ -1094,3 +1094,28 @@ test("an objective opens the original question across pages, never a later updat
   expect(roots.lastElement().props.found.id).toBe(update!.eventId);
   timeline.destroy();
 });
+
+test("an open request is known before the page that shows its question", async () => {
+  const { daemon, conversation, network } = setup();
+  daemon.ask("phone", "Refund");
+  const question = daemon.add(
+    "phone",
+    "AssistantTurnFinal",
+    { turnId: "choice", text: "Credit or refund?" },
+    { taskId: "Refund", objectives: [{ id: "lamp", title: "Lamp return" }] },
+  );
+  for (let n = 0; n < 60; n++) daemon.ask("mac", `Ask ${n}`, `Reply ${n}`);
+  await conversation.open();
+  await calm();
+  expect(lines()).not.toContain("Credit or refund?");
+  network.isUp = false;
+  expect(await conversation.findObjective("lamp", question.eventId)).toBe("unreachable");
+  network.isUp = true;
+  const jump = await conversation.findObjective("lamp", question.eventId);
+  expect(typeof jump === "function" && jump()).toBe(true);
+  await calm();
+  expect(lines()).toContain("Credit or refund?");
+  expect(roots.lastElement().props.found.id).toBe(question.eventId);
+  conversation.clear();
+  expect(typeof jump === "function" && jump()).toBe(false);
+});

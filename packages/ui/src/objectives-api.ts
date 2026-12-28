@@ -7,6 +7,11 @@ import type {
   ObjectiveUpdate,
 } from "@overseer/protocol";
 
+export type ShowObjectiveMessage = (
+  id: string,
+  eventId?: string,
+) => Promise<"gone" | "unreachable" | (() => boolean)>;
+
 export type ObjectivesPanelApi = {
   list(): Promise<ObjectiveSummary[]>;
   read(id: string): Promise<ObjectiveDetail>;
@@ -43,10 +48,13 @@ export function createObjectivesFeed(send: ObjectiveBridge) {
     // Daemons before the switch could return a full list even while the feature was off.
     const enabled =
       answer && typeof answer === "object" && "enabled" in answer && answer.enabled === true;
-    const next =
-      enabled && "objectives" in answer
-        ? objectiveSummarySchema.array().parse(answer.objectives)
-        : [];
+    const next: ObjectiveSummary[] = [];
+    if (enabled && "objectives" in answer && Array.isArray(answer.objectives)) {
+      for (const entry of answer.objectives) {
+        const parsed = objectiveSummarySchema.safeParse(entry);
+        if (parsed.success) next.push(parsed.data);
+      }
+    }
     publish(next);
     return list;
   }

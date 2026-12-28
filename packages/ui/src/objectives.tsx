@@ -7,6 +7,7 @@ import {
   createObjectivesFeed,
   type ObjectiveBridge,
   type ObjectiveLinksSource,
+  type ShowObjectiveMessage,
 } from "./objectives-api.ts";
 import { ObjectivesPanel } from "./objectives-panel.tsx";
 
@@ -41,7 +42,7 @@ export function mountObjectives(
   host: HTMLElement,
   options: {
     request: ObjectiveBridge;
-    showMessage(id: string, eventId?: string): Promise<"gone" | "unreachable" | (() => void)>;
+    showMessage: ShowObjectiveMessage;
     onOpenChange?(open: boolean): void;
   },
 ) {

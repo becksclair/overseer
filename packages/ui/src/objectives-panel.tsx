@@ -7,7 +7,7 @@ import {
 import { ArrowLeft, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ObjectiveView } from "./objective-detail.tsx";
-import type { ObjectivesPanelApi } from "./objectives-api.ts";
+import type { ObjectivesPanelApi, ShowObjectiveMessage } from "./objectives-api.ts";
 import { MERGED, nextCheckText, RESULT_CORRECTED, stateText, when } from "./objective-words.ts";
 
 const messageOf = (failure: unknown, otherwise: string) =>
@@ -92,7 +92,7 @@ export function ObjectivesPanel({
 }: {
   initialId?: string;
   onClose?: () => void;
-  showMessage?: (id: string, eventId?: string) => Promise<"gone" | "unreachable" | (() => void)>;
+  showMessage?: ShowObjectiveMessage;
   api: ObjectivesPanelApi;
   initialObjectives?: readonly ObjectiveSummary[];
   initialDetail?: ObjectiveDetail;
@@ -207,15 +207,15 @@ export function ObjectivesPanel({
     try {
       const result = await showMessage(detail.objective.id, detail.objective.waitingFor?.eventId);
       if (mine !== shown.current) return;
-      if (typeof result === "function") {
+      if (typeof result === "function" && result()) {
         dialog.current?.close();
-        result();
-      } else
-        setNotice(
-          result === "gone"
-            ? "This message is no longer in the conversation."
-            : "Could not load the message. Try again when connected.",
-        );
+        return;
+      }
+      setNotice(
+        result === "unreachable"
+          ? "Could not load the message. Try again when connected."
+          : "This message is no longer in the conversation.",
+      );
     } finally {
       setBusy(false);
     }

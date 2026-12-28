@@ -1014,6 +1014,10 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     reportPinned();
     render();
   }
+  function visiblePlace(row: IdentifiedRow) {
+    cards ??= Array.from(calls.values());
+    return shownIn(entriesSince(withCallCards(records.rows(), cards, outsideCalls), since), row);
+  }
   function goTo({ id, call, inTranscript }: Findable, terms: readonly string[]) {
     leaveSearch();
     found = { id, terms };
@@ -1328,15 +1332,20 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       return call ? Math.min(Date.parse(call.startedAt), topSince() ?? Infinity) : topSince();
     },
     /** Goes to a row, or to the call it was part of. Returns whether the chat shows it. */
-    show(id: string): boolean {
-      cards ??= Array.from(calls.values());
+    show(id: string, { openTranscript = false } = {}): boolean {
       const row = records.get(id);
-      const at =
-        row &&
-        shownIn(entriesSince(withCallCards(records.rows(), cards, outsideCalls), since), row);
+      if (!row) return false;
+      const at = visiblePlace(row);
       if (at === undefined) return false;
       closeSearch();
       closeCall();
+      if (openTranscript && at !== id) {
+        const call = cards?.find((candidate) => cardId(candidate) === at);
+        if (call) {
+          goTo({ id, source: row, call, inTranscript: true }, []);
+          return true;
+        }
+      }
       range.around((item) => showsRow(item, at));
       found = { id: at, terms: [] };
       render();
@@ -1344,11 +1353,13 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     },
     objectiveMessage(id: string, eventId?: string) {
       // A newer update can mention the same objective while the original question still waits.
-      return readable(records.rows()).findLast(
+      const question = readable(records.rows()).findLast(
         (row) =>
           row.role === "assistant" &&
           (eventId ? row.id === eventId : row.objectives?.some((ref) => ref.id === id)),
-      )?.id;
+      );
+      // Open requests arrive with the newest page, even when their messages are still further back.
+      return question && visiblePlace(question) !== undefined ? question.id : undefined;
     },
     /** The row that an event of a leg made, or else the one closest to that time. */
     rowAt(said: Parameters<typeof records.at>[0]) {

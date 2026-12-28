@@ -37,13 +37,17 @@ export async function proveObjectives(page, { served, theme, picture, name }) {
     nextWakeAt: undefined,
   };
   let list = { enabled: false, objectives: [item] };
+  let current = objective;
   await page.exposeFunction("qaObjectives", ({ action, id, body }) => {
     if (action === "list") return list;
     assert.equal(id, "lamp");
-    if (action === "update") {
+    if (action === "update" || action === "end") {
       assert.equal(body.expectedRevision, objective.revision);
-      objective.revision++;
-      return { ok: false, reason: "conflict", current: objective };
+      return {
+        ok: false,
+        reason: current.state === "done" ? "ended" : "conflict",
+        current: { ...current, revision: objective.revision + 1 },
+      };
     }
     return { ...lampDetail, objective };
   });
@@ -110,6 +114,49 @@ export async function proveObjectives(page, { served, theme, picture, name }) {
   await dialog.getByRole("button", { name: "Close objectives" }).click();
   await cards.show([]);
 
+  if (name === "phone") {
+    const ended = { ...objective, state: "done", waitingFor: undefined, result: objective.latest };
+    const done = { ...objective.steps.at(-1), status: "done" };
+    const long = {
+      ...objective,
+      steps: [
+        ...objective.steps.slice(0, -1),
+        done,
+        ...["label-copy", "parcel-copy", "receipt"].map((id) =>
+          Object.assign({}, done, { id, text: id }),
+        ),
+      ],
+    };
+    for (const [next, ending] of [
+      [long, false],
+      [{ ...objective, steps: [] }, false],
+      [ended, false],
+      [ended, true],
+    ]) {
+      current = next;
+      await links.first().click();
+      await dialog
+        .getByRole("button", {
+          name: ending ? "End" : "Edit step: Check for the refund",
+          exact: true,
+        })
+        .click();
+      await draft.fill("Keep these words");
+      await dialog
+        .getByRole("button", { name: ending ? "It is done" : "Save", exact: true })
+        .click();
+      await dialog.getByText(/changed in the meantime|can no longer be changed/).waitFor();
+      const field = dialog.getByRole("textbox", {
+        name: next === long ? "Step" : "Your unsaved text",
+        exact: true,
+      });
+      assert.equal(await field.inputValue(), "Keep these words");
+      assert.equal(await field.isEditable(), next === long);
+      await dialog.getByRole("button", { name: "Close objectives" }).click();
+      await dialog.waitFor({ state: "detached" });
+    }
+  }
+
   // The keyboard, a longer translated label and large Spanish content must fit even around the grip.
   item.title = "Devolver la lámpara de lectura";
   objective.title = item.title;
@@ -152,5 +199,30 @@ export async function proveObjectives(page, { served, theme, picture, name }) {
   await refresh();
   await trigger.waitFor({ state: "detached" });
   await links.first().waitFor({ state: "detached" });
-  await shot(`empty`);
+  await shot("empty");
+
+  // A spoken question is folded into a call. Open the transcript at that turn.
+  const call = {
+    callId: "return",
+    legs: ["shop"],
+    startedAt: new Date(daemon.clock).toISOString(),
+    endedAt: new Date(daemon.clock + 120000).toISOString(),
+    brief: { state: "ready", text: "A return" },
+  };
+  daemon.call(OWN, call);
+  const spoken = daemon.add(
+    OWN,
+    "AssistantTurnFinal",
+    { turnId: "choice", text: question },
+    { eventId: "voice:shop:assistant:1", source: "openai", objectives: asked.objectives },
+  );
+  objective.waitingFor.eventId = spoken.eventId;
+  list = { enabled: true, objectives: [item] };
+  await page.reload();
+  await chat.locator(".chat-call").waitFor();
+  await links.last().click();
+  await dialog.getByRole("button", { name: "Show in chat" }).click();
+  await dialog.waitFor({ state: "detached" });
+  await page.locator(".chat-call-view [data-found]").getByText(question).waitFor();
+  await shot("spoken-question");
 }

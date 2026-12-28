@@ -808,20 +808,17 @@ export function createConversation(options: ConversationOptions) {
         if (!(await older(true)) && !loading) return "unreachable";
       }
     },
-    /** Return the jump so the caller can dismiss its dialog before the chat takes focus. */
+    /** Only jump if the owner is still looking at the same question once its page arrives. */
     async findObjective(
       id: string,
       eventId?: string,
-    ): Promise<"gone" | "unreachable" | (() => void)> {
+    ): Promise<"gone" | "unreachable" | (() => boolean)> {
       const life = lives;
       for (;;) {
         await loading;
         if (life !== lives) return "gone";
         const row = timeline.objectiveMessage(id, eventId);
-        if (row)
-          return () => {
-            if (life === lives) timeline.show(row);
-          };
+        if (row) return () => life === lives && timeline.show(row, { openTranscript: true });
         if (before === null) return "gone";
         if (!(await older(true)) && !loading) return "unreachable";
       }
