@@ -139,6 +139,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   SilentOwnerRule
 >([
   // A changed one replaces what the owner had said. A new one they can see and delete in Settings.
+  ["objectives", "free"],
   ["update_standing_instruction", "destroys"],
   ["delete_standing_instruction", "destroys"],
   ["add_standing_instruction", "free"],

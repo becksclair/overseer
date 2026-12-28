@@ -23,6 +23,7 @@ import {
   pointerTools,
   reset,
   startSession,
+  undoObjectiveTurns,
 } from "./main-conversation-fixture.ts";
 import {
   everythingBehind,
@@ -1368,21 +1369,6 @@ test.each([
   expect(refused(world.store.create(input, sawCamera))).toBe("source_unavailable");
 });
 
-/** What the version before kept: the sessions behind an objective, and pointers with all of its words. */
-function asSchema95(ledger: Ledger): void {
-  ledger.database.exec(`
-    CREATE TABLE objective_sources (
-      session_id TEXT NOT NULL,
-      objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
-      PRIMARY KEY (session_id, objective_id)
-    ) STRICT, WITHOUT ROWID;
-    INSERT INTO objective_sources SELECT DISTINCT session_id, objective_id FROM objective_turns;
-    DROP TABLE objective_turns;
-    UPDATE context_pointers SET summary = 'The secret is 4711', sources = '"kept-out"'
-      WHERE kind = 'objective';
-  `);
-}
-
 test.each([95, 88, 86])("the objectives of schema %i keep what is behind them", (version) => {
   const { world, later, objective } = withTwoTurns();
   world.update(
@@ -1395,8 +1381,13 @@ test.each([95, 88, 86])("the objectives of schema %i keep what is behind them", 
     world.ledger.database.query("SELECT * FROM objective_turns ORDER BY 1, 2, 3").all();
   const turns = rows();
   expect(turns).toHaveLength(2);
-  asSchema95(world.ledger);
-  world.ledger.database.exec(`PRAGMA user_version = ${version}`);
+  undoObjectiveTurns(world.ledger);
+  // Its pointers have all of the words.
+  world.ledger.database.exec(`
+    UPDATE context_pointers SET summary = 'The secret is 4711', sources = '"kept-out"'
+      WHERE kind = 'objective';
+    PRAGMA user_version = ${version};
+  `);
 
   world.restart();
   const { database } = world.ledger;

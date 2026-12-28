@@ -31,6 +31,7 @@ import {
   saveCall,
   startSession,
   tick,
+  undoObjectiveTurns,
 } from "./main-conversation-fixture.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import { recordSources } from "./source-labels.ts";
@@ -452,6 +453,7 @@ describe.each([87, 88])("the upgrade from schema %i", (from) => {
   };
   /** As the old version left the ledger, and opened by this one. */
   const upgrade = (direct: readonly { leg: string; source: string }[] = []) => {
+    undoObjectiveTurns(ledger);
     ledger.database.exec(`
       DROP TABLE call_told;
       CREATE TABLE call_reads (
