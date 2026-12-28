@@ -13,7 +13,9 @@ import {
   loadLinuxSigningKey,
   parseRemoteLinuxOut,
   readApkSigner,
+  readFirebaseClient,
   requestIpadBuild,
+  requireApkPushConfig,
   runWithBackgroundTask,
   triggerIpadUpdateAfterPublish,
   verifyPublishedReleaseOverHttps,
@@ -73,6 +75,60 @@ test("reads the APK signing identity from both installed Android SDK output form
     readApkSigner([certificate("Signer #1"), certificate("Signer #2", other)].join("\n")),
   ).toThrow();
   expect(() => readApkSigner("")).toThrow();
+});
+
+const dumpStrings = (names: string[]) =>
+  ["app_name", ...names]
+    .map((name) => `    resource 0x7f0f003a string/${name}\n      () "${name}-value"\n`)
+    .join("");
+
+test("refuses an APK that cannot register for notifications", () => {
+  const names = ["google_app_id", "google_api_key", "gcm_defaultSenderId", "project_id"];
+
+  requireApkPushConfig(dumpStrings(names), "project_id-value");
+  for (const missing of names) {
+    expect(() =>
+      requireApkPushConfig(
+        dumpStrings(names.filter((name) => name !== missing)),
+        "project_id-value",
+      ),
+    ).toThrow("Firebase");
+  }
+  expect(() => requireApkPushConfig(dumpStrings(names), "another-project")).toThrow(
+    "a different Firebase project",
+  );
+});
+
+test("accepts only a Firebase file for the released app", async () => {
+  const home = await mkdtemp(join(tmpdir(), "overseer-firebase-"));
+  const write = (packageName: string) =>
+    writeFile(
+      join(home, "google-services.json"),
+      JSON.stringify({
+        project_info: { project_id: "example-project" },
+        client: [{ client_info: { android_client_info: { package_name: packageName } } }],
+      }),
+    );
+  try {
+    await expect(readFirebaseClient("~/google-services.json", home)).rejects.toThrow("is missing");
+
+    await write("com.heliasar.overseer");
+    expect(await readFirebaseClient("~/google-services.json", home)).toEqual({
+      path: join(home, "google-services.json"),
+      projectId: "example-project",
+    });
+
+    await write("com.example.other");
+    await expect(readFirebaseClient("~/google-services.json", home)).rejects.toThrow("is not for");
+
+    const key = "synthetic-api-key-value";
+    await writeFile(join(home, "google-services.json"), `{"current_key": ${key}}`);
+    const error = await readFirebaseClient("~/google-services.json", home).catch(String);
+    expect(error).toContain("is not readable JSON");
+    expect(error).not.toContain(key);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 const commit = "b".repeat(40);
