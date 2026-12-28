@@ -6890,13 +6890,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const { id } of sessions.iterate()) if (isOwnerThere(id)) return id;
   }
 
+  const purchases = ledger.objectives.purchases;
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
       brainObjectiveRunner({
         ...options.objectiveBrain,
+        purchases,
         offers: objectiveLookups({
           ...options.objectiveBrain,
+          purchases,
           reads: (sessionId, signal) => ownerReads(options, ledger, { sessionId, signal }),
         }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
@@ -7707,17 +7710,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     ledger,
                     claimed,
                     () => {
-                      const typed = additionsTo(claimed).findLast(
-                        (steer) =>
-                          isTypedAddition(steer) && claimed.additions?.includes(steer.steerId),
-                      );
-                      const addition = typed && typedAt(typed);
-                      if (addition) return { sessionId: addition.sessionId, id: addition.taskId };
-                      const id =
-                        claimed.said?.at(-1) ?? (!heardOnCall ? claimed.taskId : undefined);
-                      return id ? { sessionId: claimed.sessionId, id } : undefined;
+                      const turns = [
+                        ...(heardOnCall ? [] : [claimed.taskId]),
+                        ...(claimed.said ?? []),
+                      ].map((id) => ({ sessionId: claimed.sessionId, id }));
+                      for (const steer of additionsTo(claimed)) {
+                        if (!isTypedAddition(steer) || !claimed.additions?.includes(steer.steerId))
+                          continue;
+                        const extra = typedAt(steer);
+                        if (extra) turns.push({ sessionId: extra.sessionId, id: extra.taskId });
+                      }
+                      return turns;
                     },
                     service.checkingObjective,
+                    options.objectiveBrain?.browse,
                   )
                 : undefined;
             claimed.objectives = objectives;

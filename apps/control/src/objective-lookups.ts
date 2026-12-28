@@ -1,6 +1,9 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import type { Browse } from "./objective-browse.ts";
+import { objectiveBrowser, OBJECTIVE_BROWSER_TOOLS } from "./objective-browser.ts";
+import type { ObjectivePurchases } from "./objective-purchase-store.ts";
 import { z } from "zod";
-import type { Objective } from "@overseer/protocol";
+import type { Objective, ObjectiveOrigin } from "@overseer/protocol";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
 import type { PlaceSearch } from "./phone-places.ts";
 import { PUBLIC_WEB_TOOL_NAMES, WebAddresses } from "./public-web-verify.ts";
@@ -43,6 +46,7 @@ function places(search: PlaceSearch): OperatorToolBinding {
 // A portable reader may share a name with a built-in lookup or one of the run's own tools.
 const reserved = new Set<string>([
   ...PUBLIC_WEB_TOOL_NAMES,
+  ...OBJECTIVE_BROWSER_TOOLS,
   "find_nearby_place",
   "open_evidence",
   "open_kept_out",
@@ -54,9 +58,17 @@ const reserved = new Set<string>([
 export function objectiveLookups(options: {
   web: (addresses: WebAddresses, maxLookups: number) => OperatorToolBinding;
   search?: PlaceSearch;
+  browse?: Browse | undefined;
+  purchases?: ObjectivePurchases | undefined;
   reads?: (id: string, signal: AbortSignal) => OperatorToolBinding;
 }) {
-  return ({ id }: Pick<Objective, "id">, signal: AbortSignal) => {
+  return (
+    objective: Pick<Objective, "id" | "limits" | "revision"> | Pick<Objective, "id">,
+    signal: AbortSignal,
+    _origin?: ObjectiveOrigin | null,
+    onSeen?: (current: Objective) => void,
+  ) => {
+    const { id } = objective;
     const addresses = new WebAddresses();
     const web = options.web(addresses, OBJECTIVE_LOOKUPS);
     const offers: ObjectiveToolOffer[] = [
@@ -71,6 +83,10 @@ export function objectiveLookups(options: {
         binding: places(options.search),
         effectOf: (name) => (name === "find_nearby_place" ? "read" : undefined),
       });
+    if ("limits" in objective && options.browse && options.purchases)
+      offers.push(
+        objectiveBrowser(options.browse, options.purchases, objective, undefined, onSeen),
+      );
     if (options.reads) {
       const binding = options.reads(id, signal);
       offers.push({

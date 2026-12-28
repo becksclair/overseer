@@ -46,7 +46,12 @@ export async function considerMessages(options: {
   const { brain, runId, reads, messages, rules } = options;
   const signal = AbortSignal.any([options.signal, AbortSignal.timeout(UNATTENDED_TIME_MS)]);
   signal.throwIfAborted();
-  const tools = chooseObjectiveTools(objectiveLookups({ ...brain, reads })({ id: runId }, signal));
+  const tools = chooseObjectiveTools(
+    objectiveLookups({ web: brain.web, ...(brain.search && { search: brain.search }), reads })(
+      { id: runId },
+      signal,
+    ),
+  );
   const sources: Sources[] = [[{ kind: "whatsapp" }]];
   const look = async (name: string, args: unknown, call: Parameters<typeof tools.invoke>[2]) => {
     const result = await tools.invoke(name, args, {

@@ -73,7 +73,6 @@ async function readLabel(
 /**
  * Message counts for the one Gmail label the owner selected for one dispatch. The model supplies no
  * arguments, and the reply carries no label name, message, header or thread data.
- * Rebinding cannot replenish the attempt.
  */
 export function gmailLabelRead(scope: DaemonToolScope, dependencies: Dependencies) {
   const key = daemonToolScopeKey(scope);
@@ -82,7 +81,6 @@ export function gmailLabelRead(scope: DaemonToolScope, dependencies: Dependencie
   const { labelId: id, revision } = selection.data;
   const fields = "id,type,messagesTotal,messagesUnread";
   const url = `https://gmail.googleapis.com/gmail/v1/users/me/labels/${id}?${new URLSearchParams({ fields })}`;
-  let started = false;
   function selected() {
     try {
       const live = dependencies.selection();
@@ -93,7 +91,7 @@ export function gmailLabelRead(scope: DaemonToolScope, dependencies: Dependencie
   }
   return {
     bind(expected: DaemonToolScope, isAuthorized: () => boolean): OperatorToolBinding | undefined {
-      if (started || daemonToolScopeKey(expected) !== key || !selected()) return;
+      if (daemonToolScopeKey(expected) !== key || !selected()) return;
       return {
         tools: [
           {
@@ -109,8 +107,6 @@ export function gmailLabelRead(scope: DaemonToolScope, dependencies: Dependencie
           if (!current()) return stale;
           if (name !== gmailLabelReadToolName || !inputSchema.safeParse(args).success)
             return { kind: "denied", reason: "Invalid Gmail read request" };
-          if (started) return { kind: "denied", reason: "Gmail read already attempted" };
-          started = true;
 
           const lifetime = new AbortController();
           const signals = [lifetime.signal, AbortSignal.timeout(deadlineMs)];
@@ -161,8 +157,4 @@ export function gmailLabelRead(scope: DaemonToolScope, dependencies: Dependencie
   };
 }
 
-/**
- * Build one `gmailLabelRead` per dispatch and reuse it across binds: a fresh instance would give
- * the dispatch another attempt.
- */
 export type GmailLabelReadBinding = Pick<ReturnType<typeof gmailLabelRead>, "bind">;

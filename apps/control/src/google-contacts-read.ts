@@ -121,7 +121,6 @@ export function googleContactsRead(config: Selection, dependencies: Dependencies
   return {
     bind(selectedPrefix: string, isAuthorized: () => boolean): OperatorToolBinding {
       const prefix = prefixSchema.parse(selectedPrefix).normalize("NFC");
-      let started = false;
       return {
         tools: [
           {
@@ -137,8 +136,6 @@ export function googleContactsRead(config: Selection, dependencies: Dependencies
           if (!current()) return stale;
           if (name !== googleContactsReadToolName || !inputSchema.safeParse(args).success)
             return { kind: "denied", reason: "Invalid Contacts read request" };
-          if (started) return { kind: "denied", reason: "Contacts lookup already attempted" };
-          started = true;
 
           const lifetime = new AbortController();
           const signals = [lifetime.signal, AbortSignal.timeout(deadlineMs)];

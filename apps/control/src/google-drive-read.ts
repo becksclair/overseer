@@ -74,7 +74,7 @@ async function readMetadata(
   }
 }
 
-/** A single owner selection for one dispatch. Rebinding cannot replenish the attempt. */
+/** A single owner selection for one dispatch. */
 export function googleDriveRead(scope: DaemonToolScope, dependencies: Dependencies) {
   const key = daemonToolScopeKey(scope);
   const selection = selectionSchema.safeParse(dependencies.selection());
@@ -82,7 +82,6 @@ export function googleDriveRead(scope: DaemonToolScope, dependencies: Dependenci
   const { accountId, fileId, revision } = selection.data;
   const fields = "id,mimeType,trashed,modifiedTime";
   const url = `https://www.googleapis.com/drive/v3/files/${fileId}?${new URLSearchParams({ fields })}`;
-  let started = false;
   function selected() {
     try {
       const live = dependencies.selection();
@@ -93,7 +92,7 @@ export function googleDriveRead(scope: DaemonToolScope, dependencies: Dependenci
   }
   return {
     bind(expected: DaemonToolScope, isAuthorized: () => boolean): OperatorToolBinding | undefined {
-      if (started || daemonToolScopeKey(expected) !== key || !selected()) return;
+      if (daemonToolScopeKey(expected) !== key || !selected()) return;
       return {
         tools: [
           {
@@ -109,8 +108,6 @@ export function googleDriveRead(scope: DaemonToolScope, dependencies: Dependenci
           if (!current()) return stale;
           if (name !== googleDriveReadToolName || !inputSchema.safeParse(args).success)
             return { kind: "denied", reason: "Invalid Drive read request" };
-          if (started) return { kind: "denied", reason: "Drive read already attempted" };
-          started = true;
 
           const lifetime = new AbortController();
           const signals = [lifetime.signal, AbortSignal.timeout(deadlineMs)];

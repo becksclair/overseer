@@ -3,6 +3,7 @@ import { GIVE_UP_MS, until } from "@overseer/test-support";
 import {
   createDecisionsClassifier,
   createRuleChangeJudge,
+  createPurchaseJudge,
   createToolIntentJudge,
   createWhatsAppReplyJudge,
   TOOL_INTENT_LIMITS,
@@ -2218,4 +2219,41 @@ describe("if only what is saved cannot be judged", () => {
     const now = await cameTo("none", request, ["changes_kept"], { reply: "goes_ahead" });
     expect(now.intent).toBe("delegate");
   });
+});
+
+test("purchase permission is judged against the owner's turn and terms, and stays unresolved without an answer", async () => {
+  const question = {
+    dialogue: [
+      {
+        role: "assistant" as const,
+        text: "Both seats at the venue for €90 in total by six tomorrow?",
+      },
+    ],
+    turn: "Yes, you can get both for me.",
+    terms: {
+      what: "Lanterns",
+      quantity: 2,
+      maxTotal: 90,
+      currency: "EUR",
+      sellers: ["venue"],
+      expires: "2099-01-02T18:00:00Z",
+    },
+    timeZone: "UTC",
+    at: "2099-01-01T10:00:00Z",
+  };
+  for (const [choice, expected] of [
+    ["confirmed", true],
+    ["unclear", false],
+    ["bad answer", undefined],
+  ] as const) {
+    const mock = answering([{ choice, confidence: 1 }]);
+    expect(await createPurchaseJudge({ apiKey: "dummy-key", fetch: mock.fetcher })(question)).toBe(
+      expected,
+    );
+    expect(JSON.stringify(mock.bodies)).toContain(question.turn);
+    expect(JSON.stringify(mock.bodies)).toContain(question.terms.expires);
+  }
+  expect(
+    await createPurchaseJudge({ apiKey: "dummy-key", fetch: answering([], 503).fetcher })(question),
+  ).toBeUndefined();
 });

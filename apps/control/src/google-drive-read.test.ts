@@ -46,7 +46,7 @@ function fixture(reply = () => Response.json(metadata), token?: Dependencies["ac
   return { live, tokens, requests, bind, binding, invoke };
 }
 
-test("one fixed metadata request and only the selected Doc's untrusted timestamp across rebinds", async () => {
+test("repeat reads return only the selected Doc's untrusted timestamp across rebinds", async () => {
   let tokenSignal: AbortSignal | undefined;
   const { bind, invoke, tokens, requests, binding } = fixture(
     undefined,
@@ -58,10 +58,7 @@ test("one fixed metadata request and only the selected Doc's untrusted timestamp
   expect(binding.tools.map((tool) => tool.name)).toEqual([name]);
   expect(binding.tools[0]?.validateRawArguments).toBe(true);
   const duplicate = bind()!;
-  const first = invoke();
-  expect(await duplicate.invoke(name, {}, call)).toMatchObject({ kind: "denied" });
-  expect(await first).toEqual(projected);
-  expect(bind()).toBeUndefined();
+  expect(await invoke()).toEqual(projected);
   expect(tokens).toEqual([selection.accountId]);
   expect(requests[0]![1].signal).toBe(tokenSignal);
   expect(requests).toEqual([
@@ -78,6 +75,9 @@ test("one fixed metadata request and only the selected Doc's untrusted timestamp
       },
     ],
   ]);
+  expect(await duplicate.invoke(name, {}, call)).toEqual(projected);
+  expect(await bind()!.invoke(name, {}, call)).toEqual(projected);
+  expect(requests.map(([url]) => url)).toEqual(Array(3).fill(requests[0]![0]));
 });
 
 test("no token for mismatched scope, nonempty arguments, stale bindings or cancellation", async () => {
@@ -172,8 +172,8 @@ test("the reply must identify the exact native, explicitly untrashed document an
   ]) {
     const f = fixture(() => Response.json({ ...metadata, ...change }));
     expect(await f.invoke()).toEqual(unavailable);
-    expect(await f.invoke()).toMatchObject({ kind: "denied" });
-    expect(f.requests).toHaveLength(1);
+    expect(await f.invoke()).toEqual(unavailable);
+    expect(f.requests).toHaveLength(2);
   }
 });
 
