@@ -1,9 +1,5 @@
-/**
- * Who answers from the owner's calendars on a call. The voice was given them and has no tool to
- * look further. The operator has no calendar for work that was handed over on a call, so it leaves
- * the answer to the voice. Each of them has to know this, or both wait for the other to look. What
- * the owner types meanwhile is answered in the chat, which can read the same calendars itself.
- */
+/** The voice gets the shared plans in its briefing. Work on that call and the owner's
+ * concurrent chat can also read them, including changes since the briefing. */
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import type { AmbientSlots } from "./ambient-context.ts";
@@ -59,7 +55,7 @@ export const callCalendarTool = {
 export type CallCalendar = { snapshot: DeviceCalendar; sentAtMs: number; timeZone: string };
 
 /**
- * For a request that the owner typed while the call was up. `read` gives what is shared by then, or
+ * For a request while the call was up. `read` gives what is shared by then, or
  * nothing if that may no longer be read. `isReplaced` knows what another calendar has changed.
  */
 export const callCalendarRead = (

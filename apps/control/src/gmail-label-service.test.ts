@@ -67,7 +67,7 @@ function gmailFixture() {
   };
 }
 
-test("Control offers the selected Gmail label read only to the current admin desktop brain owner", async () => {
+test("Control offers the selected Gmail label read to the current Brain owner on desktop or phone", async () => {
   const gmail = gmailFixture();
   const plugin = shadowingPlugin(() => [gmailLabelReadToolName, "portable_fixture_read"]);
   await using control = toolService(
@@ -81,8 +81,12 @@ test("Control offers the selected Gmail label read only to the current admin des
   await connect("fixture-device", "android");
   expect(ledger.operatorGeneration("fixture-device")?.driver).toBe("brain");
   const device = offered("fixture-device");
-  expect(names(device)).not.toContain(gmailLabelReadToolName);
-  expect(await read(device)).not.toMatchObject({ kind: "untrusted" });
+  expect(names(device)).toContain(gmailLabelReadToolName);
+  expect(await read(device)).toMatchObject({
+    kind: "untrusted",
+    source: "gmail",
+    data: { messagesTotal: 5193 },
+  });
   finish("fixture-device");
 
   ledger.operatorDriver = "t3";
@@ -102,8 +106,8 @@ test("Control offers the selected Gmail label read only to the current admin des
   ).toMatchObject({
     kind: "denied",
   });
-  expect(gmail.tokenReads()).toBe(0);
-  expect(gmail.requests).toEqual([]);
+  expect(gmail.tokenReads()).toBe(1);
+  expect(gmail.requests).toHaveLength(1);
 
   // The reserved name keeps the desktop read and drops the colliding portable binding whole.
   const binding = offered("fixture-admin");
@@ -120,8 +124,8 @@ test("Control offers the selected Gmail label read only to the current admin des
   });
   expect(await read(binding)).toMatchObject({ kind: "denied" });
   expect(names(offered("fixture-admin"))).not.toContain(gmailLabelReadToolName);
-  expect(gmail.tokenReads()).toBe(1);
-  expect(gmail.requests).toHaveLength(1);
+  expect(gmail.tokenReads()).toBe(2);
+  expect(gmail.requests).toHaveLength(2);
   finish("fixture-admin");
 
   // A resume that lands while the provider reply is in flight discards the late counts.
@@ -134,7 +138,7 @@ test("Control offers the selected Gmail label read only to the current admin des
   });
   reply.release();
   expect(await late).toMatchObject({ kind: "denied" });
-  expect(gmail.tokenReads()).toBe(2);
+  expect(gmail.tokenReads()).toBe(3);
   finish("fixture-resume");
 
   // An owner that disconnects while the token is pending never has the token sent.
@@ -150,6 +154,6 @@ test("Control offers the selected Gmail label read only to the current admin des
   token.release();
   expect(await pending).toMatchObject({ kind: "denied" });
   expect(gmail.requests).toHaveLength(sentBefore);
-  expect(gmail.tokenReads()).toBe(3);
+  expect(gmail.tokenReads()).toBe(4);
   expect(plugin.invocations()).toBe(0);
 });

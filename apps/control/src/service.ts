@@ -84,6 +84,7 @@ import {
 } from "./outbound-errand.ts";
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
+import { ownerReads } from "./owner-reads.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
 import {
@@ -759,6 +760,8 @@ export type ControlServiceOptions = {
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
   hindsight?: Pick<HindsightIntegration, "bind" | "spoke">;
   obsidianRead?: () => ObsidianReadBinding | undefined;
+  dashboardRead?: () => ObsidianReadBinding | undefined;
+  ownerConnections?: (current: () => boolean) => OperatorToolBinding[];
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;
   googleDriveRead?: GoogleDriveReadBinding;
@@ -8244,40 +8247,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
               progress,
             )
           : undefined;
-      /**
-       * The owner's calendar and notes also answer what they type on an enrolled phone or tablet.
-       * Their mail does not. Others may be speaking to a public persona, so it reads neither.
-       */
-      const speaksPrivately = () => mayUsePrivateMemory(ledger, sessionId, false);
-      const mayReadOnDevice = () =>
-        !!ledger.actionSession(sessionId)?.deviceId &&
+      const readsCurrent = () => jobContinues() && mayUsePrivateMemory(ledger, sessionId, false);
+      const personal =
+        (ownerToolsAllowed || (desktopBrain && !effectivePhoneTrust)) &&
         ledger.operatorGeneration(sessionId)?.driver === "brain" &&
-        speaksPrivately();
-      const readsOnDevice = ownerToolsAllowed && trigger === "user" && mayReadOnDevice();
-      const readsCurrent = readsOnDevice
-        ? () => isOwnerCurrent() && mayReadOnDevice()
-        : desktopBrainCurrent;
-      const bindDayReads = () =>
-        speaksPrivately()
-          ? [
-              options.obsidianRead?.()?.bind(readsCurrent, { ignoreCase: true }),
-              options.googleCalendarRead?.bind(readsCurrent),
-              bindOptions?.callCalendar?.bind(readsCurrent),
-            ]
-          : [];
+        mayUsePrivateMemory(ledger, sessionId, false)
+          ? ownerReads(options, ledger, {
+              sessionId,
+              scope: expected,
+              isCurrent: readsCurrent,
+              callCalendar: bindOptions?.callCalendar,
+            })
+          : undefined;
       const ownerTools = desktopBrain
         ? [
             daemonTools.bindRoutineRead(),
             daemonTools.bindCurrentModelRead(),
             daemonTools.bindSessionVoiceRead(sessionId),
-            ...bindDayReads(),
-            options.fastmailRead?.bind(desktopBrainCurrent),
+            personal,
             lookup?.kind === "drive"
               ? options.googleDriveRead?.bind(expected, desktopBrainCurrent)
               : lookup?.kind === "contact"
                 ? options.googleContactsRead?.bind(expected, desktopBrainCurrent, lookup.prefix)
                 : undefined,
-            options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
             procedures?.bind(localBrainCurrent),
             procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
               ? bindBrainLearningTools(localBrainCurrent, bindOptions.previousTask)
@@ -8302,9 +8294,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : []),
             coding,
           ]
-        : readsOnDevice
-          ? bindDayReads()
-          : [];
+        : [personal];
       const offered = options.portableRead?.bind({
         isCurrent: stillBound,
       });
@@ -8325,6 +8315,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
           t3WatchTools.some((tool) => tool.name === name) ||
+          personal?.tools.some((tool) => tool.name === name) ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === callCalendarTool.name ||
@@ -8785,6 +8776,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           changeTools.some((tool) => tool.name === name) ||
           [
             standing,
+            personal,
             callReminders,
             threadWatches,
             ownerWeb,
@@ -9012,7 +9004,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
           if (ownerTool) {
             // What the owner approved on another device was started, whether or not a desktop is here.
-            const mayRun = ownerTool === coding ? cardsContinue : readsCurrent;
+            const mayRun =
+              ownerTool === coding
+                ? cardsContinue
+                : ownerTool === personal
+                  ? readsCurrent
+                  : desktopBrainCurrent;
             if (!mayRun()) return denied;
             const result = await ownerTool.invoke(name, args, call);
             if (call.signal?.aborted || !mayRun()) return denied;

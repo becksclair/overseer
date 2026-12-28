@@ -168,7 +168,6 @@ import {
   type LiveContextFixture,
   type OwnerBriefingArea,
   type OwnerBriefing,
-  type OwnerBriefingSources,
 } from "./live-context-briefing.ts";
 import { parseCallMotion } from "./phone-actions.ts";
 import { cameToNothing, type PluginApprovalChange } from "./plugin-approvals.ts";
@@ -370,7 +369,6 @@ import {
   NO_TOOLS,
   sourceFacts,
   toolFacts,
-  withoutSources,
 } from "./source-facts.ts";
 import {
   callOf,
@@ -1056,7 +1054,6 @@ export type OperatorRuntimeOptions = Omit<
   listLearnedProcedures?: () => readonly string[];
   /** Enable/disable the owner startup context briefing and episodic memory (defaults to true). */
   liveContextEnabled?: boolean;
-  dashboardRead?: OwnerBriefingSources["dashboardRead"];
   liveForksEnabled?: boolean;
   selftestForkFrom?: string;
   /** Optional synthetic dev/selftest fixture backing the owner startup briefing and mid-call recall. */
@@ -4602,11 +4599,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (isCurrent()) return { isCurrent, read: () => callWeatherData(surroundings.measured) };
   };
   /**
-   * The calendar that a device shares with the call that is up, for what the owner types meanwhile,
+   * The calendar that a device shares with the call that is up, for what the owner asks meanwhile,
    * on that device or another one. The request keeps what was shared if they hang up before it is
    * answered, for as long as `mayRead` holds.
    */
-  const calendarForTyped = (sessionId: string) => {
+  const calendarForRequest = (sessionId: string) => {
     const isTheirs = (callId: string) =>
       isOwnersSession(callId) &&
       (callId === sessionId || (isOwnersPart(callId) && isOwnersPart(sessionId)));
@@ -4706,9 +4703,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isDesktopChat =
       trigger !== "read-only" && latestSessionOwner(ledger.database, sessionId) === "desktop";
     const isAway = !service.currentDaemonToolContext(sessionId);
-    // On the desktop they answer only while its app is connected, which can have left since the
-    // request. What was typed on a phone outlives its connection.
-    const tools = isAway && isDesktopChat ? withoutSources(bound) : bound;
+    const tools = bound;
     const generation = ledger.operatorGeneration(sessionId, task.lane)?.threadGeneration;
     if (!generation) return;
     const thread = threadKey(task);
@@ -4736,7 +4731,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       usablePlugins: options.brainSubagents?.usablePlugins() ?? [],
       voiceHas: [...complete, ...partial],
       voiceAnswersCalendar: ledger.isFromCall(task) && heldCalendars(slots).length > 0,
-      ...(isDesktopChat ? isAway && { desktopApp: "away" } : { desktopApp: "elsewhere" }),
+      ...(isDesktopChat && isAway && { desktopApp: "away" }),
     });
     return { text, accepted };
   };
@@ -7599,8 +7594,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       previousTask: previousTaskOf(claimed),
                       ...(canReachOtherWork && { otherWork: otherWorkOf(claimed) }),
                       ...(currentTrustTier === "owner" &&
-                        effectiveTrigger === "user" && {
-                          callCalendar: calendarForTyped(claimed.sessionId),
+                        (effectiveTrigger === "user" || allowVoicePlugins) && {
+                          callCalendar: calendarForRequest(claimed.sessionId),
                         }),
                     },
                   );
