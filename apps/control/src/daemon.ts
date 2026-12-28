@@ -207,6 +207,8 @@ async function loadDaemonEnv(): Promise<NodeJS.ProcessEnv> {
         memory[name] = value;
         continue;
       }
+      // These describe one launch. Children must not inherit them.
+      if (name === "OVERSEER_PRIMARY_HOST" || name === "OVERSEER_DESKTOP_INSTANCE") continue;
       // Finder supplies a minimal PATH; allow a configured PATH to locate daemon tools.
       if (value !== undefined && (name === "PATH" || process.env[name] === undefined))
         process.env[name] = value;
@@ -230,7 +232,6 @@ export async function runDaemon(args: string[]): Promise<void> {
   const desktopOwned = args.length === 1 && args[0] === "--desktop-owned";
   const desktopInstance = process.env.OVERSEER_DESKTOP_INSTANCE;
   delete process.env.OVERSEER_DESKTOP_INSTANCE;
-  // Only the launch environment counts, so read it before daemon.env and keep it from children.
   const primaryHost = process.env.OVERSEER_PRIMARY_HOST;
   delete process.env.OVERSEER_PRIMARY_HOST;
   const signIn = args.length === 1 && args[0] === "--t3-sign-in";
