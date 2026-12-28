@@ -228,6 +228,14 @@ test("the permission is never copied when objectives merge", () => {
   expect(purchases.permission(first)).toBeUndefined();
 });
 
+const offer = (quantity: number) => ({
+  ...order,
+  items: [
+    { name: "Pair", quantity },
+    { name: "Service fee", quantity: 0 },
+  ],
+});
+
 test("the owner can allow fewer units, and a fee is part of the price only", () => {
   const { store, initial, author, purchases } = setup();
   const objective = ok(
@@ -237,13 +245,6 @@ test("the owner can allow fewer units, and a fee is part of the price only", () 
       author,
     ),
   );
-  const offer = (quantity: number) => ({
-    ...order,
-    items: [
-      { name: "Pair", quantity },
-      { name: "Service fee", quantity: 0 },
-    ],
-  });
   for (const units of [0, 1, 5])
     expect(purchases.claim(objective, offer(units), signal).kind).toBe("denied");
   expect(purchases.claim(objective, offer(2), signal).kind).toBe("claimed");
