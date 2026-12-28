@@ -50,6 +50,7 @@
       </div>
 
       <section id="enrollment" class="panel enrollment" hidden>
+        <button type="button" class="release-update" hidden disabled></button>
         <h2>Connect this phone</h2>
         <p role="status">Get a one-time code from Overseer on your computer.</p>
         <button id="scan" class="button--primary" type="button">
@@ -71,6 +72,7 @@
         </button>
         <span id="call-attention" class="call-sr-only" role="status"></span>
         <div class="reminder-stack">
+          <button type="button" class="release-update" hidden disabled></button>
           <div id="reminders-root"></div>
           <div id="paused-reminders-root" hidden></div>
         </div>
@@ -234,6 +236,7 @@
           <div id="objectives-root" hidden></div>
           <div id="phone-inbox-root" hidden></div>
         </div>
+        <button type="button" class="release-update" hidden disabled></button>
         <div class="phone-choice" id="phone-choice" hidden></div>
         <button id="unlock-phone-call" type="button" hidden>Verify my call</button>
         <div id="chat-drawer-content" class="chat-drawer__content">

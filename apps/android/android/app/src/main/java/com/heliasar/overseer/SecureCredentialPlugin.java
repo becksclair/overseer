@@ -150,10 +150,13 @@ public class SecureCredentialPlugin extends Plugin {
     private CallCalendarWatch callCalendar;
     private final ConnectivityManager.NetworkCallback networkChanges = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(@NonNull Network network) {
+            boolean changed;
             synchronized (SecureCredentialPlugin.this) {
+                changed = !network.equals(defaultNetwork);
                 defaultNetwork = network;
                 scheduleResume(true);
             }
+            if (!BuildConfig.DEBUG && changed) ReleaseUpdateWorker.wake(getContext());
         }
         @Override public void onLost(@NonNull Network network) {
             synchronized (SecureCredentialPlugin.this) {
@@ -950,6 +953,13 @@ public class SecureCredentialPlugin extends Plugin {
     public void firstScreenReady(PluginCall call) {
         MainActivity activity = (MainActivity) getActivity();
         activity.runOnUiThread(activity::firstScreenReady);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void installUpdate(PluginCall call) {
+        if (!BuildConfig.DEBUG && getActivity() instanceof MainActivity activity)
+            activity.runOnUiThread(() -> ReleaseUpdates.installNow(activity));
         call.resolve();
     }
 

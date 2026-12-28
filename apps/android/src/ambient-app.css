@@ -916,3 +916,31 @@ button:active:not(:disabled) {
 .chat-drawer[data-open="false"] #phone-choice {
   display: none;
 }
+
+button.release-update {
+  flex: none;
+  border: 1px solid var(--t3-border);
+  align-self: center;
+  margin: 0 0.75rem 0.5rem;
+  padding: 0.25rem 0.75rem;
+  border-radius: 1rem;
+  color: var(--t3-primary-text);
+  background: var(--t3-card);
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+button.release-update:disabled {
+  min-height: 0;
+  opacity: 1;
+  cursor: default;
+  border-color: transparent;
+}
+button.release-update:enabled {
+  min-height: 44px;
+  color: var(--t3-primary-foreground);
+  background: var(--t3-primary);
+}
+.chat-drawer[data-open="false"] .release-update {
+  display: none;
+}
