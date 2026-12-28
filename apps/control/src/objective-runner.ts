@@ -338,7 +338,6 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
                 observation: input.observation,
                 message: input.message,
                 next: input.next,
-                end: input.end,
               },
               joinSources([...read, call.sources ?? []]),
             );
