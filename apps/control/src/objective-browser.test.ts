@@ -435,6 +435,9 @@ test("an ordinary browser failure shows its cause and fresh page. An unrelated n
       { by: "user" },
     ).ok,
   ).toBe(true);
+  expect(await invoke(PURCHASE_CARD_TOOL, buy)).toMatchObject({
+    data: { submitted: false, updatedObjective: { latest: { text: "Aisle preferred." } } },
+  });
   expect(await invoke(PURCHASE_CARD_TOOL, buy)).toMatchObject({ state: "checking" });
 });
 
@@ -552,4 +555,35 @@ test("owner reads cannot replace a reserved purchase tool or make it available w
   expect(
     forRun(await allow()).tools.filter(({ name }) => name === PURCHASE_CARD_TOOL),
   ).toHaveLength(1);
+});
+
+test("the paying click can only follow the latest goal, including changes while connecting", async () => {
+  const { run, ledger, actions, bridge, allow, turn } = fixture();
+  const objective = await allow();
+  const { id } = objective;
+  const invoke = run(objective);
+  await invoke("browser_page", { tab: "checkout", url });
+  const update = (changes: { goal: string } | { limits: { op: "add"; text: string }[] }) =>
+    ledger.objectives.update(
+      id,
+      { expectedRevision: ledger.objectives.read(id)!.revision, ...changes },
+      { by: "kate", sources: [], turn },
+    );
+  expect(update({ goal: "Saturday instead of Friday" }).ok).toBe(true);
+  expect(await invoke("browser_page", { tab: "checkout" })).toMatchObject({
+    data: { updatedObjective: { goal: "Saturday instead of Friday" } },
+  });
+  bridge.whenReady = () => {
+    bridge.whenReady = () => {};
+    expect(update({ limits: [{ op: "add", text: "Aisle seats only" }] }).ok).toBe(true);
+  };
+  expect(await invoke(PURCHASE_CARD_TOOL, buy)).toMatchObject({
+    data: {
+      submitted: false,
+      updatedObjective: { limits: [expect.anything(), { text: "Aisle seats only" }] },
+    },
+  });
+  expect(actions).not.toContain("click");
+  expect(await invoke(PURCHASE_CARD_TOOL, buy)).toMatchObject({ state: "checking" });
+  expect(actions.filter((a) => a === "click")).toHaveLength(1);
 });

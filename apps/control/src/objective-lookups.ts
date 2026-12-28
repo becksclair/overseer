@@ -3,7 +3,7 @@ import type { Browse } from "./objective-browse.ts";
 import { objectiveBrowser, OBJECTIVE_BROWSER_TOOLS } from "./objective-browser.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
 import { z } from "zod";
-import type { Objective } from "@overseer/protocol";
+import type { Objective, ObjectiveOrigin } from "@overseer/protocol";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
 import type { PlaceSearch } from "./phone-places.ts";
 import { PUBLIC_WEB_TOOL_NAMES, WebAddresses } from "./public-web-verify.ts";
@@ -61,7 +61,12 @@ export function objectiveLookups(options: {
   purchases?: ObjectivePurchases | undefined;
   reads?: (id: string, signal: AbortSignal) => OperatorToolBinding;
 }) {
-  return (objective: Pick<Objective, "id" | "limits">, signal: AbortSignal) => {
+  return (
+    objective: Pick<Objective, "id" | "limits" | "revision">,
+    signal: AbortSignal,
+    _origin?: ObjectiveOrigin | null,
+    onSeen?: (current: Objective) => void,
+  ) => {
     const { id } = objective;
     const addresses = new WebAddresses();
     const web = options.web(addresses, OBJECTIVE_LOOKUPS);
@@ -78,7 +83,9 @@ export function objectiveLookups(options: {
         effectOf: (name) => (name === "find_nearby_place" ? "read" : undefined),
       });
     if (options.browse && options.purchases)
-      offers.push(objectiveBrowser(options.browse, options.purchases, objective));
+      offers.push(
+        objectiveBrowser(options.browse, options.purchases, objective, undefined, onSeen),
+      );
     if (options.reads) {
       const binding = options.reads(id, signal);
       offers.push({

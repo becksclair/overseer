@@ -333,7 +333,12 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
             if (run.orderOnly) {
               decision = answer(
                 objective,
-                { outcome: input.outcome, observation: input.observation, message: input.message },
+                {
+                  outcome: input.outcome,
+                  observation: input.observation,
+                  message: input.message,
+                  next: input.next,
+                },
                 joinSources([...read, call.sources ?? []]),
               );
               accept(decision);

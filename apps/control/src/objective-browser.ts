@@ -2,6 +2,8 @@ import type { Objective } from "@overseer/protocol";
 import { z } from "zod";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
 import { inspectBrowse, type Browse } from "./objective-browse.ts";
+import { objectiveSources } from "./objective-changes.ts";
+import { previewLookups } from "./objective-evidence.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
 import { askToBuyTool, objectiveOrder } from "./purchase.ts";
 import { validatePublicWebUrl } from "./public-web-verify.ts";
@@ -81,8 +83,9 @@ const tool = (name: string, inputSchema: z.ZodType, description: string) => ({
 export function objectiveBrowser(
   browse: Browse,
   purchases: ObjectivePurchases,
-  objective: Pick<Objective, "id" | "limits">,
+  objective: Pick<Objective, "id" | "limits" | "revision">,
   validate: typeof validatePublicWebUrl = validatePublicWebUrl,
+  onSeen?: (current: Objective) => void,
 ): ObjectiveToolOffer {
   const { id } = objective;
   const prefix = `objective-${id}-`;
@@ -93,6 +96,7 @@ export function objectiveBrowser(
     name === CHECK
       ? !!grant() || purchases.history(id).some((row) => row.state !== "bought")
       : !!grant();
+  let revision = objective.revision;
   let observed: string[] = [];
   let busy = false;
   const tools = [
@@ -160,7 +164,15 @@ export function objectiveBrowser(
         }
         busy = true;
         try {
-          return await browse.session(signal, async (callBrowser, browser) => {
+          let update: Objective | undefined;
+          const changed = (current: Objective) => {
+            update = current;
+            return {
+              updatedObjective: previewLookups(current),
+              next: "The objective changed. Reconsider the offer against the current goal, limits and notes before paying.",
+            };
+          };
+          const reply = await browse.session(signal, async (callBrowser, browser) => {
             const tabs = await inspectBrowse(callBrowser, browser);
             const send: typeof callBrowser = async (action, input) => {
               try {
@@ -184,10 +196,16 @@ export function objectiveBrowser(
               const view = await send("snapshot", { tab: target, mode: "aria", ...scope });
               const history = purchases.history(id);
               observed = history.map((row) => row.attempt);
+              const latest = purchases.changedSince(id, revision);
               return {
                 kind: "untrusted",
                 source: "objective-browser",
-                data: { page: view, purchase: current?.state, attemptsNewestFirst: history },
+                data: {
+                  page: view,
+                  purchase: current?.state,
+                  attemptsNewestFirst: history,
+                  ...(latest && changed(latest)),
+                },
               };
             };
             if (name === READ) {
@@ -238,7 +256,13 @@ export function objectiveBrowser(
             if (name !== PAY) return denied("No current permission.");
             const parsed = payment.parse(args);
             if (!parsed.matches) return denied("Discuss the offer with the owner.");
-            const claim = purchases.claim(objective, parsed.order, signal);
+            const claim = purchases.claim({ ...objective, revision }, parsed.order, signal);
+            if (claim.kind === "changed")
+              return {
+                kind: "untrusted",
+                source: "objective-browser",
+                data: { submitted: false, ...changed(claim.current) },
+              };
             if (claim.kind !== "claimed") return claim;
             await send("click", { tab, ref: parsed.ref });
             return {
@@ -246,6 +270,11 @@ export function objectiveBrowser(
               next: "Read checkout without refreshing or open order history separately, then record purchase_outcome. Do not repeat the click.",
             };
           });
+          // A failed bridge call never counts as having shown the changed terms.
+          if (!update || signal.aborted) return reply;
+          onSeen?.(update);
+          revision = update.revision;
+          return { ...reply, sourceLabels: objectiveSources(update) };
         } catch (error) {
           if (error instanceof ActionFailed)
             return {

@@ -1529,3 +1529,123 @@ test.each(["pause", "end", "timeout", "restart"])(
     if (stop === "pause" || stop === "end") expect(w.runs).toHaveLength(3);
   },
 );
+
+async function waitingAtBank() {
+  const messages: string[] = [];
+  const w = world({
+    deliver:
+      ({ message }) =>
+      () => {
+        if (message) messages.push(message);
+      },
+  });
+  const id = await w.create({ title: "Hidden event", next: { kind: "wake", at: iso(1) } });
+  startSession(w.ledger, "other");
+  const turn = {
+    sessionId: "other",
+    id: exchange(w.ledger, "other", "Buy a pair for 90.", "Will do."),
+  };
+  const permission = w.store.allowPurchase(
+    id,
+    {
+      expectedRevision: w.read(id).revision,
+      terms: {
+        what: "Tickets",
+        quantity: 2,
+        currency: "EUR",
+        sellers: ["Stage"],
+        maxTotal: 90,
+        expires: iso(3000),
+      },
+    },
+    { ...kate, turn },
+  );
+  if (!permission.ok) throw new Error(permission.reason);
+  await w.at(1);
+  const run = w.runs[0]!;
+  const payment = w.store.purchases.claim(
+    run.objective,
+    {
+      shop: "Stage",
+      items: [{ name: "Tickets", quantity: 2 }],
+      total: 88,
+      currency: "EUR",
+    },
+    run.signal,
+  );
+  if (payment.kind !== "claimed") throw new Error(payment.reason);
+  const ask = () =>
+    run.finish({
+      ...saw("Bank confirmation"),
+      decision: {
+        revision: w.read(id).revision,
+        progress: { next: { kind: "waiting", for: "owner", text: "Confirm in the bank app." } },
+        message: "Confirm in the bank app.",
+      },
+    });
+  return { w, id, messages, run, payment, ask };
+}
+
+test("deleting the original session still alerts the owner without repeating the erased title", async () => {
+  const { w, id, run, messages } = await waitingAtBank();
+  beginDeletion(w.ledger, "other", "today")();
+  await settle();
+  expect(w.read(id).isUnconfirmed).toBe(true);
+  await run.finish(failed("Cut off"));
+  expect(w.errors).toEqual([]);
+  expect(messages).toEqual([expect.stringContaining("EUR 88")]);
+  expect(messages[0]).not.toContain("Hidden event");
+  await w.restart(2);
+  expect(messages).toHaveLength(1);
+});
+
+test.each([true, false])(
+  "a confirmed decline resumes a still-authorized purchase, chosen next time %s",
+  async (chosen) => {
+    const { w, id, payment, ask, messages } = await waitingAtBank();
+    await ask();
+    await w.at(1.1);
+    const check = w.runs[1]!;
+    expect(check.orderOnly).toBe(true);
+    expect(w.store.purchases.settle(id, payment.attempt, "failed")).toBe(true);
+    await check.finish({
+      ...saw("Declined"),
+      decision: {
+        revision: w.read(id).revision,
+        ...(chosen && { progress: { next: { kind: "wake", at: iso(5) } } }),
+      },
+    });
+    expect(w.errors).toEqual([]);
+    expect(messages).toEqual(["Confirm in the bank app.", expect.stringContaining("No order")]);
+    if (chosen) expect(w.read(id).nextWakeAt).toBe(iso(5));
+    await w.at(5);
+    expect(w.runs[2]?.orderOnly).toBeUndefined();
+    expect(w.store.purchases.permission(w.runs[2]!.objective)).toBeDefined();
+  },
+);
+
+test("Kate chooses when to check again. Unchanged uncertainty backs off and prompts only once", async () => {
+  const { w, id, ask, messages } = await waitingAtBank();
+  await ask();
+  await w.at(1.1);
+  const check = w.runs[1]!;
+  await check.finish({
+    ...saw("Try in an hour"),
+    decision: {
+      revision: w.read(id).revision,
+      progress: { next: { kind: "wake", at: iso(61) } },
+      message: "Confirm in the bank app.",
+    },
+  });
+  await w.at(60);
+  expect(w.runs).toHaveLength(2);
+  for (const time of [61, 121, 241, 481]) {
+    await w.at(time);
+    const latest = w.runs.at(-1)!;
+    expect(latest.dueAt).toBe(iso(time));
+    await latest.finish(saw("No news"));
+  }
+  expect(w.runs).toHaveLength(6);
+  expect(messages).toEqual(["Confirm in the bank app."]);
+  expect(w.errors).toEqual([]);
+});

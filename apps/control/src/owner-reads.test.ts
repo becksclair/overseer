@@ -113,7 +113,7 @@ test.each(["typed", "call", "independent", "objective"])(
     });
     const binding =
       where === "objective"
-        ? chooseObjectiveTools(offers({ id: "run", limits: [] }, stop.signal))
+        ? chooseObjectiveTools(offers({ id: "run", limits: [], revision: 1 }, stop.signal))
         : where === "independent"
           ? reads("run", stop.signal)
           : where === "typed"

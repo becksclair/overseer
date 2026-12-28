@@ -9,6 +9,7 @@ import { inOneTransaction } from "./leg-reads.ts";
 import {
   InvalidObjectiveChange,
   isHeld,
+  seenByOthers,
   stamper,
   turnKey,
   type ObjectiveAuthor,
@@ -244,7 +245,7 @@ export class ObjectivePurchases {
 
   /** If the run could not finish, look again immediately. Keep checking while the bank may be
    * waiting, then slow down for a delayed receipt. The owner's own earlier wake still wins. */
-  nextCheck(id: string, advance = false) {
+  nextCheck(id: string, advance = false, chosen?: string) {
     const row = this.db
       .query<{ attempt: string; at: number | null; submitted: string }, [string]>(
         `SELECT attempt,check_at AS at,submitted_at AS submitted FROM objective_purchase_attempts
@@ -252,11 +253,13 @@ export class ObjectivePurchases {
       )
       .get(id);
     if (!row) return;
-    if (advance || row.at === null) {
+    if (advance || row.at === null || chosen) {
       const now = this.now();
-      const delay =
-        row.at === null ? 1 : now - Date.parse(row.submitted) < 3 * 60_000 ? 15_000 : 15 * 60_000;
-      row.at = now + delay;
+      const age = now - Date.parse(row.submitted);
+      // The bank can need an answer in minutes. Afterwards double the elapsed time between
+      // looks unless the shop gave Kate a better time to check.
+      const delay = row.at === null ? 1 : age < 3 * 60_000 ? 15_000 : Math.max(15 * 60_000, age);
+      row.at = chosen && Date.parse(chosen) > now ? Date.parse(chosen) : now + delay;
       this.db
         .query("UPDATE objective_order_totals SET check_at=? WHERE attempt=?")
         .run(row.at, row.attempt);
@@ -286,8 +289,17 @@ export class ObjectivePurchases {
     return { id: limit.id, terms: limit.purchase };
   }
 
+  changedSince(id: string, revision: number) {
+    const current = this.store.readable(id);
+    if (current && current.revision !== revision) return seenByOthers(current, { withPlan: true });
+  }
+
   /** Commit uncertainty before handing the one click to the bridge. No await between the two. */
-  claim(objective: Pick<Objective, "id" | "limits">, args: unknown, signal: AbortSignal) {
+  claim(
+    objective: Pick<Objective, "id" | "limits" | "revision">,
+    args: unknown,
+    signal: AbortSignal,
+  ) {
     const checked = checkPurchase(args, true);
     if ("kind" in checked) return checked;
     const { order } = checked;
@@ -296,6 +308,14 @@ export class ObjectivePurchases {
       const grant = this.permission(objective);
       if (!grant || signal.aborted)
         return denied("No current permission. Check any outstanding order first.");
+      // A note need not withdraw permission. It does mean the offer must be judged with that note.
+      const current = this.changedSince(objective.id, objective.revision);
+      if (current)
+        return {
+          kind: "changed" as const,
+          reason: "Reconsider the offer using the updated objective.",
+          current,
+        };
       const { quantity, minimum = quantity, currency, maxTotal } = grant.terms;
       if (
         units < minimum ||
