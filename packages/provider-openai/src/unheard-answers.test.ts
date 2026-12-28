@@ -5650,6 +5650,94 @@ test("a standing rule that is saved as they say goodbye is hers to say then", as
   expect(c.cues()).toEqual([expect.stringContaining(KEPT_RULE.text)]);
 });
 
+describe("a standing rule that she has probably told", () => {
+  const SAVED = "Saved: whole grain bread from now on.";
+  const NEWS = "Ilse asks for the studio key back.";
+  const BYE = "That's all. Bye!";
+  const REQUEST = "Whole grain bread only";
+  /**
+   * She says it, and later readings no longer find it there. `isLate` says that nothing could be
+   * read until it was out of sight.
+   */
+  async function told(
+    parts = [SAVED],
+    { request = REQUEST, isSaid = true, isSpokenOver = true, isLate = false } = {},
+  ) {
+    let reading: "none" | "before" | "told" | "after" = isLate ? "none" : "before";
+    const c = await call(
+      (result) => {
+        if (reading === "none") return;
+        if (reading === "told" && isSaid) return "likely_told";
+        return result === SAVED && reading === "after" ? "minor" : "awaited";
+      },
+      {
+        isMissed: (result) => result !== SAVED,
+        isLeaving: ({ dialogue }) => dialogue.at(-1)!.text === BYE,
+        mayAdd: () => true,
+      },
+    );
+    c.gateway.followResult(
+      { voiceSessionId: "session", providerSessionId: "provider" },
+      { ...late().result, about: KEPT_RULE.text, changesRule: true, request: REQUEST },
+    );
+    await c.result(parts.join("\n\n"), 1_000, { request });
+    c.she(1_500, 3_500, "I will keep the whole grain in mind for you.");
+    if (isSpokenOver) c.owner(2_000, 3_600, "Oh, look at that!");
+    const start = c.sent().length;
+    if (isLate) await c.talk(12, 4_000);
+    reading = "told";
+    await turnEnds();
+    c.owner(36_000, 36_500, "And so on.");
+    await turnEnds();
+    reading = "after";
+    /** What brought any of these up to her since. */
+    const broughtUp = (text: string) =>
+      c
+        .sent()
+        .slice(start)
+        .filter(({ content }) => content.includes(text))
+        .map(({ kind }) => kind);
+    return { c, broughtUp };
+  }
+
+  test.each([
+    ["", {}],
+    [", though nobody spoke over it", { isSpokenOver: false }],
+    [", though it was out of sight by then", { isLate: true }],
+  ])("is hers to say once more, as they leave%s", async (_, options) => {
+    const { c, broughtUp } = await told([SAVED], options);
+    await longSilence();
+    await c.talk(40, 60_000);
+    await longSilence();
+    expect([...broughtUp(KEPT_RULE.text), ...broughtUp(SAVED)]).toEqual([]);
+    c.owner(200_000, 201_000, BYE);
+    await turnEnds();
+    expect(broughtUp(KEPT_RULE.text)).toEqual(["commentary"]);
+    // Her own answer says the same.
+    expect(broughtUp(SAVED)).toEqual([]);
+  });
+
+  test("comes back as before if she has not said it", async () => {
+    const { c, broughtUp } = await told([SAVED], { isSaid: false });
+    await c.talk(30, 60_000);
+    expect(broughtUp(KEPT_RULE.text)).not.toEqual([]);
+  });
+
+  test("takes no other news with it, also if that sounded told", async () => {
+    const { c, broughtUp } = await told([SAVED, NEWS]);
+    const before = broughtUp(NEWS).length;
+    await c.talk(40, 60_000);
+    expect(broughtUp(NEWS).length).toBeGreaterThan(before);
+    expect([...broughtUp(KEPT_RULE.text), ...broughtUp(SAVED)]).toEqual([]);
+  });
+
+  test("leaves what only confirms something else as it was", async () => {
+    const { c, broughtUp } = await told([SAVED], { request: "Something else" });
+    await c.talk(40, 60_000);
+    expect(broughtUp(SAVED)).not.toEqual([]);
+  });
+});
+
 test("what she had told before it came stays open if the connection ends before she has read it", () => {
   const given = new UnheardAnswers();
   const answer: UnheardAnswer = {

@@ -208,6 +208,12 @@ export type UnheardAnswer = {
   isLikelyTold?: true;
   /** She may have told it where nobody can read that again. */
   isUnclear?: true;
+  /**
+   * She has probably said that a standing rule was saved, and this says so. Told that they may not
+   * have heard it, she would say it twice. So whatever later readings find, it does not come back to
+   * her during the call. If it is still open, it is hers to say as they leave.
+   */
+  isSaidRule?: true;
   /** They would miss it if they never heard it. */
   isMissed?: boolean;
   /** On the last reading she had not spoken since it came. */
@@ -502,6 +508,12 @@ const isAnswered = ({ isPending }: UnheardAnswer) => isPending?.() === false;
 /** Live has confirmed every part of it. It may not say which one it refused. */
 export const isRead = ({ unread }: UnheardAnswer) => unread?.size === 0;
 
+/** As far as is known, she has told it, though nothing is sure of that. */
+export const isProbablyTold = ({
+  isLikelyTold,
+  isSaidRule,
+}: Pick<UnheardAnswer, "isLikelyTold" | "isSaidRule">) => Boolean(isLikelyTold || isSaidRule);
+
 /** She has read or been told that it is open. */
 const isReminded = (answer: UnheardAnswer) =>
   Boolean(answer.notes || answer.isRaised || answer.isLeftToHer);
@@ -753,7 +765,7 @@ export class UnheardAnswers {
       answer.turns = (answer.turns ?? 0) + count;
       if (answer.turns <= visible) continue;
       if (answer.isPassing || answer.isAsked || isAnswered(answer)) this.letGo(answer);
-      else if (isReminded(answer)) {
+      else if (isReminded(answer) || answer.isSaidRule) {
         answer.isUnclear = true;
         answer.turns = 0;
       } else answer.turns = Infinity;
@@ -767,6 +779,7 @@ export class UnheardAnswers {
         (answer.turns ?? 0) > visible &&
         (answer.sinceNote ?? 0) >= TURNS_BETWEEN_NOTES * (answer.refusals ?? 0) &&
         !isReminded(answer) &&
+        !answer.isSaidRule &&
         !answer.isPassing &&
         !isAnswered(answer),
     );
@@ -776,7 +789,7 @@ export class UnheardAnswers {
   awaited(): UnheardAnswer[] {
     return [...this.#answers].filter(
       (answer) =>
-        !answer.isPassing && !answer.isAsked && !answer.isLikelyTold && !isAnswered(answer),
+        !answer.isPassing && !answer.isAsked && !isProbablyTold(answer) && !isAnswered(answer),
     );
   }
 
@@ -828,7 +841,7 @@ export class UnheardAnswers {
         (at === "turn" ||
           ((at === "wait" || !answer.isRaised) &&
             !answer.isLeftToHer &&
-            !answer.isLikelyTold &&
+            !isProbablyTold(answer) &&
             !answer.isForHer &&
             answer.sources !== "kept-out")) &&
         !answer.isRefused &&
@@ -867,6 +880,7 @@ export class UnheardAnswers {
     this.#corrections.set(turn, correction);
     answer.corrects = correction;
     delete answer.isLikelyTold;
+    delete answer.isSaidRule;
     if (correction.isQuoted) return;
     delete answer.isUnclear;
     delete answer.doubtful;

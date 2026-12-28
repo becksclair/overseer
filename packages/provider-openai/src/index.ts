@@ -86,6 +86,7 @@ import {
   inShort,
   isDoubted,
   isHedged,
+  isProbablyTold,
   noteDue,
   isRead,
   isRest,
@@ -1983,7 +1984,7 @@ const requestOfAll = (parts: readonly UnheardAnswer[]) =>
     ? [...new Set(parts.map(({ answers }) => answers))].join("\n")
     : parts[0]?.request;
 /** They can have heard it, or some of it. */
-const isPerhapsOpen = (answer: UnheardAnswer) => answer.isLikelyTold === true || isHedged(answer);
+const isPerhapsOpen = (answer: UnheardAnswer) => isProbablyTold(answer) || isHedged(answer);
 /**
  * What may be told already comes before what is surely open, and what proves her wrong or was left
  * for her to deal with after it. Word that something was done is first.
@@ -2057,7 +2058,7 @@ type OpenAnswer = Pick<
 >;
 
 /** She has probably told it, or may have. */
-const isPerhapsTold = (answer: UnheardAnswer) => answer.isLikelyTold === true || isDoubted(answer);
+const isPerhapsTold = (answer: UnheardAnswer) => isProbablyTold(answer) || isDoubted(answer);
 
 /**
  * Whether it is hers to say as they leave: open and theirs to hear. To hear something twice costs
@@ -5471,7 +5472,7 @@ export class OpenAiLiveGateway {
 
   private howOpen(call: ActiveCall, answer: OpenAnswer) {
     const { isForHer, isFresh, wanted, request } = answer;
-    const isUnclear = answer.isLikelyTold || isHedged(answer);
+    const isUnclear = isProbablyTold(answer) || isHedged(answer);
     const { functionOutput: prompts } = openAiPrompts(call.locale);
     if (answer.isAsked) return prompts.unanswered;
     if (isForHer) return isUnclear ? prompts.maybeLeftToHer : prompts.leftToHer;
@@ -5573,7 +5574,7 @@ export class OpenAiLiveGateway {
     const answers = [...toAdd, ...owed.filter((answer) => free.includes(answer))].filter(
       (answer) =>
         call.unheard.has(answer) &&
-        (!answer.isLikelyTold || free.includes(answer)) &&
+        (!isProbablyTold(answer) || free.includes(answer)) &&
         !isSettled(answer),
     );
     for (const kind of ["thinking", "commentary"] as const) {
@@ -5770,6 +5771,14 @@ export class OpenAiLiveGateway {
         latencyMs: Date.now() - started,
       });
       if (at === "leaving" && !isLeaving) return NOTHING_JUDGED;
+      // What they asked for where she has probably said by now that a rule was saved.
+      const saidRules = new Set<string | undefined>(
+        asked.flatMap(({ answer: { changesRule, isSaidRule, request } }, index) => {
+          const said = verdicts[index];
+          const isSaid = isSaidRule || said === "told" || said === "likely_told";
+          return changesRule && isSaid && request ? [request] : [];
+        }),
+      );
       const unheard = asked.flatMap(({ answer, turns }, index): Judged["unheard"] => {
         const said = verdicts[index];
         // Without one the same turns are read for it again.
@@ -5839,9 +5848,12 @@ export class OpenAiLiveGateway {
         if (request) answer.answers = request;
         if (verdict === "likely_told" && !wrong && !isTalkedOver && !isOpenEnded)
           call.unheard.leansTold(answer);
+        // Their words over hers are no reason to have a rule told twice, nor what only confirms it.
+        const isRule = answer.changesRule || (!isMissed && saidRules.has(answer.request));
+        if (verdict === "likely_told" && !wrong && !isOpenEnded && isRule) answer.isSaidRule = true;
         // Their thanks and goodbye sound as if they would miss nothing.
         if (isMissed || !words) answer.isMissed = isMissed;
-        if (answer.isLikelyTold) {
+        if (isProbablyTold(answer)) {
           answer.wanted = isMissed ? "perhaps" : undefined;
           return [{ answer, verdict: "likely_told", due: undefined, isOpenEnded }];
         }

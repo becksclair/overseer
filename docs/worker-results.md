@@ -291,6 +291,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   of the daemon, on another call than the one they asked on, or by a request that had already ended.
   It is still the same call if it only lost its connection. What became of a standing rule is also kept
   with the job until they have heard it, and is told [after the call](#after-the-call) if nobody did.
+  Once Kate has probably said it, neither that nor the part of her answer that says the same comes
+  back to her during the call. If it is still open as they leave, it is hers to say then.
 - **Asked for on another device.** If such a request ends during a call, typed or said on a call that
   is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
   It is only for her to know, and corrects what the call had as still open. Of something private she
