@@ -4413,9 +4413,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const entry = phoneTrustSessions.get(sessionId);
     return async () => {
       await phoneTurnQueues.get(sessionId);
+      // Hanging up does not retract a saved turn. A new call cannot lend this one its words.
+      const current = phoneTrustSessions.get(sessionId);
       if (
         entry &&
-        phoneTrustSessions.get(sessionId) === entry &&
+        (!current || current === entry) &&
         entry.gate.authState === "owner_unlocked" &&
         entry.gate.trustTier === "owner"
       )

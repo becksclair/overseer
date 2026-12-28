@@ -13,7 +13,7 @@ import {
 import { z } from "zod";
 import { previewLookups } from "./objective-evidence.ts";
 import type { PurchaseJudge } from "@overseer/provider-openai";
-import { allowPurchase, allowPurchaseSchema } from "./objective-purchase.ts";
+import { allowPurchase, allowPurchaseSchema, missingPhoneTurn } from "./objective-purchase.ts";
 import type { Browse } from "./objective-browse.ts";
 import type { Ledger } from "./ledger.ts";
 import { ThreadObjectives, type ObjectiveRequest } from "./objective-access.ts";
@@ -136,7 +136,7 @@ export class ObjectiveTool {
     const text = objectiveBrief(objectives, this.running);
     return text ? { text, sources } : undefined;
   }
-  invoke(
+  async invoke(
     args: unknown,
     sources: Sources,
     silent: boolean,
@@ -148,7 +148,7 @@ export class ObjectiveTool {
     if (!parsed.success) return { kind: "denied", reason: z.prettifyError(parsed.error) };
     const { request } = parsed.data;
     if (request.action === "allow_purchase") {
-      return allowPurchase(
+      const result = await allowPurchase(
         this.ledger,
         this.thread,
         request,
@@ -159,10 +159,14 @@ export class ObjectiveTool {
         signal,
         timeZone,
         this.purchaseLine,
-      ).then((result) => {
-        if ("data" in result && result.data.ok) this.touched.add(request.id);
-        return result;
-      });
+      );
+      if ("data" in result && result.data.ok) this.touched.add(request.id);
+      return result;
+    }
+    let phoneCall: string | undefined;
+    if (this.purchaseLine && request.action !== "open" && request.action !== "list") {
+      phoneCall = await this.purchaseLine();
+      if (!phoneCall || signal.aborted) return missingPhoneTurn;
     }
     const read = () => {
       if (request.action === "list") {
@@ -200,7 +204,11 @@ export class ObjectiveTool {
       const words = silent ? undefined : this.turn();
       const result = change(
         this.thread,
-        { turn: Array.isArray(words) ? words.at(-1) : words, sources },
+        {
+          turn: Array.isArray(words) ? words.at(-1) : words,
+          sources,
+          ...(phoneCall && { phoneCall }),
+        },
         this.#seenOpen,
         request,
       );

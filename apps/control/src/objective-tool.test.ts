@@ -348,6 +348,12 @@ test("an owner confirms in chat, refuses a change, then changes the ceiling on a
 
 test.each([
   "pause",
+  "pause chat grant",
+  "lower chat grant",
+  "pause on call",
+  "end on call",
+  "remove on call",
+  "hang up",
   "change",
   "forget",
   "reset",
@@ -356,7 +362,7 @@ test.each([
   "disagree",
   "locked",
 ] as const)(
-  "an unlocked owner grants a purchase without sharing the phone call, %s",
+  "an unlocked owner manages a purchase without sharing the phone call, %s",
   async (action) => {
     const turns: Parameters<PurchaseJudge>[0][] = [];
     const {
@@ -372,6 +378,10 @@ test.each([
         ? undefined
         : async (request) => {
             turns.push(request);
+            if (action === "hang up") {
+              phone.close();
+              runtime.unregisterPhoneTrustGate(sessionId);
+            }
             return action !== "disagree";
           },
     );
@@ -384,6 +394,30 @@ test.each([
       next: startRequest.next,
     });
     const { id } = ledger.objectives.list()[0]!;
+    const terms = {
+      what: concert,
+      quantity: 2,
+      maxTotal: 90,
+      currency: "EUR",
+      sellers: ["venue"],
+      expires: "2099-01-02T18:00:00Z",
+    };
+    const read = () => ledger.objectives.read(id)!;
+    const chatGrant = action === "lower chat grant" || action === "pause chat grant";
+    if (chatGrant) {
+      await ask(
+        "Buy two Lanterns tickets from the venue for up to 100 euros total, until January 2, 2099 at 18 UTC.",
+        {
+          action: "allow_purchase",
+          id,
+          expectedRevision: read().revision,
+          terms: { ...terms, maxTotal: 100 },
+          next: startRequest.next,
+        },
+      );
+      expect(ledger.objectives.purchases.permission(read())?.terms.maxTotal).toBe(100);
+      turns.length = 0;
+    }
     const sessionId = "inbound";
     const ownerPassphrase = "copper maple lantern";
     const callerNumber = "+12025550129";
@@ -429,6 +463,29 @@ test.each([
     const gate = runtime.phoneTrustGate(sessionId)!;
     expect((await gate.handleCallerUtterance(ownerPassphrase)).outcome).toBe("unlocked");
     expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+    const withdraw = async (change: object) => {
+      const withdrawal = { providerSessionId, role: "user" as const, startMs: 5000 };
+      const text = "Actually don't buy them after all.";
+      runtime.recordVoiceTurn({ ...withdrawal, voiceSessionId: sessionId, text, sources: [] });
+      await settledTurn(ledger, sessionId, withdrawal);
+      fixture.callToolFor(text, "objectives", {
+        request: { ...change, id, expectedRevision: read().revision },
+      });
+      const n = outcomes(ledger, sessionId).length;
+      await runtime.handleOpenAiFunctionCall({
+        ...call,
+        instruction: text,
+        providerCallId: "withdraw",
+        said: [withdrawal],
+      });
+      await until(() => outcomes(ledger, sessionId).length > n);
+      expect(ledger.objectives.purchases.permission(read())).toBeUndefined();
+    };
+    if (action === "pause chat grant") {
+      await withdraw({ action: "pause" });
+      expect(read().isPaused).toBe(true);
+      return;
+    }
     const answer = { providerSessionId, role: "assistant" as const, startMs: 3000 };
     const proposed =
       "Buy two Lanterns tickets from the venue for at most 90 euros with fees, until January 2, 2099 at 18 UTC?";
@@ -439,14 +496,7 @@ test.each([
     runtime.recordVoiceTurn({ ...said, voiceSessionId: sessionId, text: spoken, sources: [] });
     const event = await settledTurn(ledger, sessionId, said);
     expect(ledger.objectives.origin({ origin: { id: event.eventId, sessionId } })).toBeNull();
-    const terms = {
-      what: concert,
-      quantity: 2,
-      maxTotal: 90,
-      currency: "EUR",
-      sellers: ["venue"],
-      expires: "2099-01-02T18:00:00Z",
-    };
+    const before = fixture.requests.length;
     fixture.callToolFor(instruction, "objectives", {
       request: {
         action: "allow_purchase",
@@ -462,8 +512,7 @@ test.each([
       said: [action === "locked" ? locked : said],
     });
     await until(() => outcomes(ledger, sessionId).length > 0);
-    expect(fixture.requests.at(-1)!.tools).toContain("objectives");
-    const read = () => ledger.objectives.read(id)!;
+    expect(fixture.requests[before]!.tools).toContain("objectives");
     if (action === "locked") {
       expect(turns).toEqual([]);
       expect(ledger.objectives.purchases.permission(read())).toBeUndefined();
@@ -494,6 +543,19 @@ test.each([
     expect(read().limits.at(-1)?.from).not.toContainEqual({ id: lockedEvent.eventId, sessionId });
     expect(ledger.objectives.purchases.permission(read())?.terms.maxTotal).toBe(90);
     expect(ledger.objectives.origin({ origin: { id: event.eventId, sessionId } })).toBeNull();
+    if (action === "hang up" || action === "lower chat grant") return;
+    if (action === "pause on call" || action === "end on call" || action === "remove on call") {
+      const change =
+        action === "pause on call"
+          ? { action: "pause" }
+          : action === "end on call"
+            ? { action: "end", state: "stopped", result: { text: "Cancelled." } }
+            : { action: "update", limits: [{ op: "remove", id: read().limits.at(-1)!.id }] };
+      await withdraw(change);
+      if (action === "pause on call") expect(read().isPaused).toBe(true);
+      if (action === "end on call") expect(read().state).toBe("stopped");
+      return;
+    }
     if (action === "change") {
       await ask("Actually go to 95 euros total for both. All other terms still apply.", {
         action: "allow_purchase",

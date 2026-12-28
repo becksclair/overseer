@@ -27,6 +27,11 @@ export const allowPurchaseSchema = objectiveUpdateSchema
       ),
   });
 
+export const missingPhoneTurn = {
+  kind: "denied",
+  reason: "There is no saved owner turn on this unlocked call. Retry when the transcript arrives.",
+} as const;
+
 export async function allowPurchase(
   ledger: Ledger,
   thread: ThreadObjectives,
@@ -64,11 +69,7 @@ export async function allowPurchase(
     };
   const { purchases } = ledger.objectives;
   const phoneCall = purchaseLine && (await purchaseLine());
-  if (purchaseLine && !phoneCall)
-    return {
-      kind: "denied" as const,
-      reason: "There is no saved owner turn on this unlocked call.",
-    };
+  if (purchaseLine && !phoneCall) return missingPhoneTurn;
   const orders = purchases.orders(id);
   const bought = () => purchases.attempts(id).filter((row) => row.state === "bought");
   const alreadyBought = () => ({
@@ -97,7 +98,8 @@ export async function allowPurchase(
     for (;;) {
       turns = requestTurns();
       const last = turns.at(-1);
-      if (!last || signal.aborted) return refused;
+      if (signal.aborted) return unavailable;
+      if (!last) return phoneCall ? missingPhoneTurn : refused;
       from = last;
       const onLine = () =>
         phoneCall ? purchases.phoneDialogue(last.sessionId, phoneCall) : undefined;
@@ -109,7 +111,7 @@ export async function allowPurchase(
               : [],
           )
         : turns.flatMap((origin) => ledger.objectives.origin({ origin }) ?? []);
-      if (words.length !== turns.length) return refused;
+      if (words.length !== turns.length) return phoneCall ? missingPhoneTurn : refused;
       const conversation = (lines = onLine()) =>
         lines?.map(({ role, text }) => ({ role, text: withoutCredentials(text) })) ??
         readConversation(ledger.database, last.sessionId).lines;
@@ -127,7 +129,12 @@ export async function allowPurchase(
         },
         signal,
       ).catch(() => undefined);
-      if (purchaseLine && (await purchaseLine()) !== phoneCall) return refused;
+      if (purchaseLine && (await purchaseLine()) !== phoneCall)
+        return {
+          kind: "denied" as const,
+          reason:
+            "The phone call changed before the permission could be saved. Check with the owner in chat.",
+        };
       if (signal.aborted) return unavailable;
       if (
         !Bun.deepEquals(turns, requestTurns()) ||
@@ -146,13 +153,12 @@ export async function allowPurchase(
     return alreadyBought();
   const { sources: sourceLabels, ...data } = thread.change(
     "allowPurchase",
-    { turn: from, earlier: turns.slice(0, -1), sources },
+    { turn: from, earlier: turns.slice(0, -1), sources, ...(phoneCall && { phoneCall }) },
     id,
     {
       expectedRevision,
       terms,
       next,
-      ...(phoneCall && { phoneCall }),
       ...(anotherOrder && { afterOrders: orders.map((order) => order.attempt) }),
     },
   );

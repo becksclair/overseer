@@ -25,8 +25,8 @@ import { lentSources } from "./source-labels.ts";
 export type ObjectiveAuthor = {
   /** The owner's turn that this answers. */
   turn?: TurnRef;
-  /** Only the purchase store binds a confirmation to an unlocked phone call. */
-  purchaseCall?: string | undefined;
+  /** The host binds a saved owner turn to the unlocked call that carried it. */
+  phoneCall?: string;
   /** Turns whose words it was given. What it writes goes with them. */
   read?: readonly TurnRef[];
 } & ({ by: "user" | "overseer"; sources?: Sources } | { by: "kate"; sources: Sources });

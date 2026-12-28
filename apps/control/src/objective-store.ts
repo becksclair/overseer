@@ -371,11 +371,9 @@ export class ObjectiveStore {
     input: Pick<ObjectiveUpdate, "expectedRevision" | "next"> & {
       terms: PurchaseTerms;
       afterOrders?: string[];
-      phoneCall?: string;
     },
-    speaker: ObjectiveAuthor,
+    author: ObjectiveAuthor,
   ): ObjectiveResult {
-    const author = { ...speaker, purchaseCall: input.phoneCall };
     return this.#change(author, id, (now) => {
       if (!author.turn || !this.#ownerTurn(author))
         throw new Refused({
@@ -613,7 +611,9 @@ export class ObjectiveStore {
     try {
       return inOneTransaction(this.#database, () => {
         if (
-          (author.turn && !author.purchaseCall && !isReadable(this.#database, author.turn)) ||
+          (author.phoneCall
+            ? !this.#ownerTurn(author)
+            : author.turn && !isReadable(this.#database, author.turn)) ||
           author.read?.some((turn) => !availableSource(this.#database, turn))
         )
           throw new Refused({ ok: false, reason: "source_unavailable" });
@@ -651,10 +651,10 @@ export class ObjectiveStore {
   }
 
   /** Whether the owner asks for this, in the app or in the turn that is answered. */
-  #ownerTurn({ turn, purchaseCall }: ObjectiveAuthor): boolean {
+  #ownerTurn({ turn, phoneCall }: ObjectiveAuthor): boolean {
     if (!turn) return false;
-    return purchaseCall
-      ? phonePurchaseSource(this.#database, turn, purchaseCall)
+    return phoneCall
+      ? phonePurchaseSource(this.#database, turn, phoneCall)
       : ownerWords(this.#database, turn) !== undefined;
   }
 
