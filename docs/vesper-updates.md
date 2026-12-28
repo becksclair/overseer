@@ -1,28 +1,28 @@
-# Publishing Overseer to Vesper
+# Publishing Overseer updates
 
-The release Mac signs the Mac and Android clients, and can build the Linux desktop tarball on a configured Linux host (such as Asgard) from the same tagged commit. Vesper serves the Mac ZIP, Android APK, Linux tarball, and update feeds under its tailnet HTTPS path `/overseer/updates/`. The publisher's SSH account on Vesper needs write access to the release root. The static server needs read access to that directory and its `stable` symlink. Vesper needs rsync and Python 3.11 or newer.
+A full release builds Mac and Android on macOS and optionally builds Linux on a remote builder. [Publishing from Linux](#publish-from-linux-without-a-mac) updates Android and Linux while keeping the last Mac build. The update host serves the Mac ZIP, Android APK, Linux tarball, and update feeds under its tailnet HTTPS path `/overseer/updates/`. The publisher's SSH account needs write access to the release root. The static server needs read access to that directory and its `stable` symlink. The host needs rsync and Python 3.11 or newer.
 
-## Configure the release Mac
+## Configure the publisher
 
-The update channel's addresses stay out of the repository. Put them in `~/.overseer/release.env` on the release Mac. The maintainer's private notes hold the real values.
+The update channel's addresses stay out of the repository. Put them in `~/.overseer/release.env` on each publisher. The maintainer's private notes hold the real values.
 
 ```sh
-OVERSEER_UPDATES_ORIGIN=https://<vesper-host>/overseer/updates
+OVERSEER_UPDATES_ORIGIN=https://<update-host>/overseer/updates
 OVERSEER_UPDATES_SSH_HOST=<ssh-alias>
 OVERSEER_UPDATES_REMOTE_ROOT=/srv/<path>/overseer-updates
 OVERSEER_ANDROID_GOOGLE_SERVICES_JSON=~/.config/overseer/releases/google-services.json
 ```
 
 - `OVERSEER_UPDATES_ORIGIN` is the HTTPS base that installed clients poll. Release builds embed it, and the publisher downloads from it to verify each release.
-- `OVERSEER_UPDATES_SSH_HOST` is the SSH host or `~/.ssh/config` alias for Vesper.
-- `OVERSEER_UPDATES_REMOTE_ROOT` is the absolute release directory on Vesper.
+- `OVERSEER_UPDATES_SSH_HOST` is the SSH host or `~/.ssh/config` alias for the update host.
+- `OVERSEER_UPDATES_REMOTE_ROOT` is the absolute release directory on the update host.
 - `OVERSEER_ANDROID_GOOGLE_SERVICES_JSON` is the Firebase client file for `com.heliasar.overseer`, kept outside the repository. Use the project that the daemon's `OVERSEER_FCM_PROJECT_ID` names. An app built without it can never register for notifications or phone line wakes, so the publisher stops if the file or the built APK lacks it. If the file is lost, download it again from the Firebase console under **Project settings → Your apps**.
 - `OVERSEER_ARCORE_API_KEY` (optional) is an Android-restricted ARCore Geospatial API key embedded into the Android APK (`com.google.android.ar.API_KEY`) to enable outdoor sub-meter VPS bursts; omitting it leaves Android on fused GPS+IMU fallback.
 - `OVERSEER_ARCORE_IOS_API_KEY` (optional) is an iOS bundle-ID-restricted ARCore Geospatial API key embedded into the iPad app (`OverseerARCoreAPIKey` via `scripts/ipad.sh`) to enable outdoor sub-meter VPS bursts; omitting it leaves iPadOS on CoreLocation+CoreMotion fallback.
-- `OVERSEER_LINUX_BUILD_SSH_HOST` (optional) is the SSH alias of the Linux x64 builder host (for example `asgard`). When set, `bun run release:publish vX.Y.Z` builds `Overseer-X.Y.Z-linux-x64.tar.gz` in a clean detached git worktree at the tagged commit on that host in parallel with the local Mac and Android builds, pulls the verified archive back, signs it with the Ed25519 release key, and publishes `Overseer-X.Y.Z-linux-x64.tar.gz.sig` and `linux-x64.json` alongside macOS and Android in the same atomic Vesper release. The builder host needs `mise`, which supplies the Bun version pinned by the tagged commit. It builds in `/var/tmp`, or `TMPDIR` when the host's login shell sets one, and needs several free gigabytes there.
+- `OVERSEER_LINUX_BUILD_SSH_HOST` (optional) is the SSH alias of the Linux x64 builder host. When set, `bun run release:publish vX.Y.Z` builds `Overseer-X.Y.Z-linux-x64.tar.gz` in a clean detached git worktree at the tagged commit on that host in parallel with the local Mac and Android builds, pulls the verified archive back, signs it with the Ed25519 release key, and publishes `Overseer-X.Y.Z-linux-x64.tar.gz.sig` and `linux-x64.json` alongside macOS and Android in the same atomic release. The builder host needs `mise`, which supplies the Bun version pinned by the tagged commit. It builds in `/var/tmp`, or `TMPDIR` when the host's login shell sets one, and needs several free gigabytes there.
 - `OVERSEER_LINUX_BUILD_REPO` (optional, default `~/projects/overseer`) is the repository path on the Linux builder host.
 - `OVERSEER_LINUX_ARCH` (optional, default `x64`) is the Linux architecture (`x64` or `arm64`) expected on the Linux builder host.
-- `OVERSEER_LINUX_SIGNING_KEY` (optional, default `~/.config/overseer/releases/linux-signing.pem`) is the Ed25519 PEM private key on the release Mac used to sign Linux releases when `OVERSEER_LINUX_BUILD_SSH_HOST` is set.
+- `OVERSEER_LINUX_SIGNING_KEY` (optional, default `~/.config/overseer/releases/linux-signing.pem`) is the Ed25519 PEM private key used whenever Linux is published.
 - `OVERSEER_LINUX_SIGNING_PUBLIC_KEY` (optional in `release.env`; required when running standalone `bun run release:linux --publishable`) is the base64-encoded SPKI DER Ed25519 public key pinned into packaged Linux builds. During `bun run release:publish`, the publisher derives it automatically from `OVERSEER_LINUX_SIGNING_KEY` and passes it to the Linux builder.
 
 A non-empty environment variable with the same name overrides the file. The publisher fails before it does any work if a value is missing. A publishable Mac build (`bun run release:mac --publishable`) and an Android release build fail without `OVERSEER_UPDATES_ORIGIN`, and a publishable Linux build (`bun run release:linux --publishable`) fails without both `OVERSEER_UPDATES_ORIGIN` and a valid `OVERSEER_LINUX_SIGNING_PUBLIC_KEY`, so a release never ships without its update channel and pinned verifier key. Builds that are not releases leave the updater off.
@@ -46,24 +46,24 @@ openssl pkey -in ~/.config/overseer/releases/linux-signing.pem -pubout -outform 
 
 How `linuxSigner` pinning works:
 
-- When `OVERSEER_LINUX_BUILD_SSH_HOST` is configured, `bun run release:publish` derives the Ed25519 public key (base64 SPKI DER) and its lowercase SHA-256 fingerprint (`linuxSigner`), passes `OVERSEER_LINUX_SIGNING_PUBLIC_KEY` to the Linux builder so the binary pins that key at compile time, and signs a canonical newline-delimited payload (`overseer-linux-release-v1`, `version`, `arch`, `filename`, `size`, `sha256`).
+- When building Linux, `bun run release:publish` derives the Ed25519 public key (base64 SPKI DER) and its lowercase SHA-256 fingerprint (`linuxSigner`), passes `OVERSEER_LINUX_SIGNING_PUBLIC_KEY` to the Linux builder so the binary pins that key at compile time, and signs a canonical newline-delimited payload (`overseer-linux-release-v1`, `version`, `arch`, `filename`, `size`, `sha256`).
 - The publisher writes the detached `Overseer-X.Y.Z-linux-<arch>.tar.gz.sig`, embeds `signature` and `signer` in `linux-<arch>.json`, records `linuxSigner` in `release.json`, and verifies both the detached `.sig` file and feed signature over HTTPS before activating `stable`.
 - `scripts/release-channel.py` allows an existing unsigned Linux channel (such as `v10.22.0`/`v10.23.0`) to upgrade to a signed release once, and thereafter refuses any release that changes or drops `linuxSigner`.
 - Packaged Linux builds fail closed if `OVERSEER_LINUX_SIGNING_PUBLIC_KEY` is missing or invalid, verify the feed signature before downloading, and re-verify the signature against the actual downloaded bytes' `size` and `sha256` before extracting.
 
 ## Recover release signing
 
-The owner’s private 1Password vault holds one recovery copy per platform. Search for `Overseer Release Recovery` and select the Android, Mac or Linux document. Each ZIP contains sensitive material, including any required passwords. Download and extract it only into a new owner-only directory on the replacement release Mac. Preserve any existing files before restoring. Use mode 0700 for directories and 0600 for files.
+The owner’s private 1Password vault holds one recovery copy per platform. Search for `Overseer Release Recovery` and select the Android, Mac or Linux document. Each ZIP contains sensitive material, including any required passwords. Download and extract it only into a new owner-only directory on the replacement publisher. Preserve any existing files before restoring. Use mode 0700 for directories and 0600 for files.
 
-- **Android** — Restore `vesper-android-release.p12` and `android-signing.properties` together under `~/.config/overseer/releases/`. Check that `storeFile` resolves to the restored keystore. Keep the saved alias and both passwords.
+- **Android** — Restore the PKCS12 keystore and `android-signing.properties` together under `~/.config/overseer/releases/`. Check that `storeFile` resolves to the restored keystore. Keep the saved alias and both passwords.
 - **Mac** — Restore `signing.keychain-db`, `unlock` and `overseer-release.cer` together under `~/Library/Application Support/Overseer Release Signing/`. The publisher unlocks this keychain directly. Verify that the `Overseer Personal Release` identity includes its private key and that the certificate matches the last trusted release before signing.
 - **Linux** — Restore `linux-signing.pem` under `~/.config/overseer/releases/`. Compare its derived public key with the key pinned by the existing build.
 
-Before publishing, compare the Mac identity and Android signer against the last trusted release. Stop on a mismatch. Remove the downloaded ZIP and temporary files after verification. Reprovision Apple development certificates separately. Refresh and verify the recovery documents after a signing change.
+Before publishing, compare each signing identity in use against the last trusted release. Stop on a mismatch. Remove the downloaded ZIP and temporary files after verification. Reprovision Apple development certificates separately. Refresh and verify the recovery documents after a signing change.
 
 ## Choose the version
 
-Read the `tag` in Vesper’s stable release record at `https://<vesper-host>/overseer/updates/stable/release.json`. Review changes since that tag, for example with `git log v0.1.26..HEAD` if the record says `v0.1.26`. Both platforms use one version. Choose the highest applicable bump across those changes and reset each component to its right to zero.
+Read the `tag` in the stable release record at `https://<update-host>/overseer/updates/stable/release.json`. Review changes since that tag, for example with `git log v0.1.26..HEAD` if the record says `v0.1.26`. All new builds use one version. Choose the highest applicable bump across those changes and reset each component to its right to zero.
 
 | Bump  | When to use it                                                                                                            | Example starting from `0.1.26` |
 | ----- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
@@ -76,10 +76,10 @@ Before every new tag, including a correction, check local and remote release tag
 ## Publish a version
 
 1. Set `version` in the root `package.json` to the chosen `X.Y.Z`. Commit that change and tag the exact commit `vX.Y.Z`. Push the commit and tag to `origin` when `OVERSEER_LINUX_BUILD_SSH_HOST` is configured so the Linux builder can fetch the exact tagged commit. The publisher checks that the tag, HEAD and package version agree and that the checkout is clean.
-2. On the configured Mac the publisher selects the dedicated `Overseer Personal Release` identity in `~/Library/Application Support/Overseer Release Signing/signing.keychain-db`, the owner-only `~/.config/overseer/releases/android-signing.properties`, and (when `OVERSEER_LINUX_BUILD_SSH_HOST` is set) the owner-only Ed25519 key `~/.config/overseer/releases/linux-signing.pem`. Set `OVERSEER_MAC_SIGNING_IDENTITY`, `OVERSEER_ANDROID_SIGNING_PROPERTIES`, or `OVERSEER_LINUX_SIGNING_KEY` to override those defaults. Keep working signing keys on the release Mac. See [Recover release signing](#recover-release-signing) for the private recovery copy. Set `ANDROID_HOME` to the Android SDK and make the repository’s pinned mise tools available.
+2. On the configured Mac the publisher selects the dedicated `Overseer Personal Release` identity in `~/Library/Application Support/Overseer Release Signing/signing.keychain-db`, the owner-only `~/.config/overseer/releases/android-signing.properties`, and (when `OVERSEER_LINUX_BUILD_SSH_HOST` is set) the owner-only Ed25519 key `~/.config/overseer/releases/linux-signing.pem`. Set `OVERSEER_MAC_SIGNING_IDENTITY`, `OVERSEER_ANDROID_SIGNING_PROPERTIES`, or `OVERSEER_LINUX_SIGNING_KEY` to override those defaults. See [Recover release signing](#recover-release-signing) for the private recovery copy. Set `ANDROID_HOME` to the Android SDK and make the repository’s pinned mise tools available.
 3. Immediately before every publish or retry, reread stable under exclusive publisher ownership. If the intended release is already stable, verify it and stop. Otherwise set `stable_tag` from the refreshed record and `candidate_tag` to the intended tag. Require a newer version and confirm the candidate includes the current stable source with `git merge-base --is-ancestor "$stable_tag" "$candidate_tag"`. If ancestry is missing or uncertain, stop. Rebuild any outstanding correction on top of current stable, choose a fresh version and verify affected behavior. Never just bump an obsolete checkout.
 
-   From the repository root on Svartal, run `bun install --frozen-lockfile`, because the tag may need a package that the checkout does not have yet. Then run the publisher with that tag. The configured shell supplies the pinned Bun, and the publisher invokes mise for the Android tools.
+   From the repository root on the release Mac, run `bun install --frozen-lockfile`, because the tag may need a package that the checkout does not have yet. Then run the publisher with that tag. The configured shell supplies the pinned Bun, and the publisher invokes mise for the Android tools.
 
 ```sh
 bun run release:publish vX.Y.Z
@@ -87,9 +87,24 @@ bun run release:publish vX.Y.Z
 
 The command builds macOS and Android locally (and Linux x64 on `OVERSEER_LINUX_BUILD_SSH_HOST` when configured). Before any upload it extracts each desktop archive and starts its bundled `overseerd` twice, each time with a fresh temporary home. Both runs must start and resume a session with T3 offline and exit cleanly. The second selects the Brain and uses loopback Codex and Hindsight fixtures. The helper must return one labeled memory result to the model and cancel the task before any reply needs judging. It also checks the signed APK's package and version. It uploads into a temporary directory, checks all file digests, registers the immutable release and verifies what clients will receive through the tailnet HTTPS endpoint. The release host downloads and hashes the large archives from its own HTTPS address, because sending them back to the Mac takes minutes. The Mac checks the feeds, the signatures and each archive’s availability and size. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Resume the same tag and source only after repeating step 3. A registered release with matching source is reused. For changed source, start again at **Choose the version**.
 
+### Publish from Linux without a Mac
+
+Use a Linux builder matching the stable Linux architecture. Configure `~/.overseer/release.env` as above, including the Firebase file for `com.heliasar.overseer`. Verify SSH write access to the update host and HTTPS access to the channel. Restore the existing `android-signing.properties`, its PKCS12 keystore (check `storeFile`) and `linux-signing.pem` under `~/.config/overseer/releases/` with owner-only permissions.
+
+Install the pinned Bun, mise, `flock`, rsync, Java 21 and the Android SDK. Set `ANDROID_HOME` to the SDK. The publisher uses `/usr/lib/jvm/java-21-openjdk` when available. For another installed JDK, export `MISE_JAVA_VERSION=path:/path/to/jdk-21`.
+
+Follow the same version, clean checkout and retry checks. Push the commit and tag so the iPad updater can fetch them. Run these commands from the tagged checkout.
+
+```sh
+bun install --frozen-lockfile
+bun run release:publish vX.Y.Z --without-mac
+```
+
+Linux builds locally in a clean worktree, ignoring the remote builder setting. The channel requires an existing stable Mac build. It preserves the Mac feed and signing identity and records the original tag in `macTag`. Keep that release directory available. No iPad build is requested. The iPad updater on the Mac picks up stable once the Mac is online. For the next Mac build, publish a newer tag normally with the same signers. Never backfill an existing tag.
+
 ## Verify the installed release
 
-Do this for every release, once `stable` is live and the Mac app has updated itself. Publishing never waits for it.
+Run after `stable` is live and any new Mac build has installed. For a release published with `--without-mac`, omit `--mac`. The Mac check reports the retained tag and skips, so expect exit status 2 when Android passes.
 
 ```sh
 ANDROID_TMP=/var/tmp ~/Android/Sdk/emulator/emulator @Pixel_9a_Overseer_390 -read-only -no-snapshot -no-window -gpu swangle &
@@ -127,15 +142,15 @@ Mobile reminder, usage and post-call usage refreshes do not delay automatic upda
 
 A Mac or Linux app that hosts the daemon also waits while a restart would end work, whichever device that belongs to: a live call, a request, helper or routine that is running, a card that waits for approval, or a side question. Work that has shown no sign of life for an hour no longer delays the update. For a call, also one on the phone line, that is an hour since it began, since anyone last spoke in it and since anything was last recorded in its conversation, so a call whose end the daemon missed does not delay updates forever. Queued requests and T3 coding jobs do not delay it, because they go on after the restart.
 
-The stable feeds are `stable/mac-arm64.json` on Apple silicon, `stable/linux-x64.json` on Linux x64, and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. Vesper remains a read-only HTTPS origin for clients.
+The stable feeds are `stable/mac-arm64.json` on Apple silicon, `stable/linux-x64.json` on Linux x64, and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. The update host remains a read-only HTTPS origin for clients.
 
-## iPad Wi-Fi auto-updater (Svartal)
+## iPad Wi-Fi auto-updater
 
-Personal Team iPad builds expire after 7 days and cannot use `itms-services://` OTA manifests. Instead, Svartal runs a background LaunchAgent (`com.heliasar.overseer.ipad-updater`) every 15 minutes that keeps the paired iPad (Skadi) updated to Vesper's `stable/release.json` and renews the 7-day signature whenever two days or fewer remain.
+Personal Team iPad builds expire after 7 days and cannot use `itms-services://` OTA manifests. Instead, the release Mac runs a background LaunchAgent (`com.heliasar.overseer.ipad-updater`) every 15 minutes that keeps the paired iPad updated to `stable/release.json` and renews the 7-day signature whenever two days or fewer remain.
 
 The updater keeps its checkout (`workspace`) and Xcode output (`derived`) in `~/Library/Application Support/Overseer iPad Updater/`, so each release rebuilds only what changed. A failed build deletes both and the next run starts clean. Deleting them by hand is also safe while the updater is idle.
 
-Install or refresh the LaunchAgent on Svartal from the main checkout:
+Install or refresh the LaunchAgent on the release Mac from the main checkout:
 
 ```sh
 bun run ios:updater:install
@@ -144,13 +159,13 @@ bun run ios:updater:install
 The installer discovers the paired iPad UDID and local Apple Development team, writes `~/Library/Application Support/Overseer iPad Updater/config.json`, migrates any existing receipt from the legacy `com.heliasar.overseer.skadi-renew` agent, removes the legacy plist, and loads `com.heliasar.overseer.ipad-updater` (logging to `~/Library/Logs/Overseer/ipad-updater.log`).
 
 - `bun run release:publish vX.Y.Z` writes `prepare.json` to the same folder and starts the updater, which builds the iPad app while the release is still being published. It waits for that exact release to become stable before installing. If publishing fails, it does not install that release. A request that arrives while the updater is busy is handled before it exits.
-- When `bun run release:publish vX.Y.Z` activates a new stable release on Svartal and the updater is configured, it kickstarts the macOS GUI LaunchAgent (`launchctl kickstart gui/<uid>/com.heliasar.overseer.ipad-updater`, without `-k` so an in-flight install is never interrupted) so `xcodebuild` / `codesign` runs in the Aqua session with login-keychain access even for SSH-triggered publishes, falling back to `bun run ios:updater -- --target-tag vX.Y.Z` when the LaunchAgent is not loaded or `OVERSEER_UPDATES_ORIGIN` targets a non-default origin. If the iPad is away from home Wi-Fi or actively in use, publishing still succeeds and the LaunchAgent catches the iPad up automatically.
+- When `bun run release:publish vX.Y.Z` activates a new stable release on the release Mac and the updater is configured, it kickstarts the macOS GUI LaunchAgent (`launchctl kickstart gui/<uid>/com.heliasar.overseer.ipad-updater`, without `-k` so an in-flight install is never interrupted) so `xcodebuild` / `codesign` runs in the Aqua session with login-keychain access even for SSH-triggered publishes, falling back to `bun run ios:updater -- --target-tag vX.Y.Z` when the LaunchAgent is not loaded or `OVERSEER_UPDATES_ORIGIN` targets a non-default origin. If the iPad is away from home Wi-Fi or actively in use, publishing still succeeds and the LaunchAgent catches the iPad up automatically.
 - Before installing, the updater checks `devicectl` running processes and local `overseerd` (`GET /v1/android/devices/activity`). Background-suspended apps with no active control session or recent HTTP activity update automatically; active calls or foreground sessions defer cleanly without interruption.
 - Useful diagnostics: `bun run ios:updater -- --check` (read-only status) and `bun run ios:updater -- --prepare` (build and verify `candidate.app` without installing).
 
 ### When the iPad app cannot be renewed
 
-The updater tells you through the Phone inbox of the daemon on Svartal, which alerts the companion phone, the iPad and the Mac. The notification itself says only to open Overseer. The inbox item names the reason, what to do and when the app expires.
+The updater tells you through the Phone inbox of the daemon on the release Mac, which alerts the companion phone, the iPad and the Mac. The notification itself says only to open Overseer. The inbox item names the reason, what to do and when the app expires.
 
 - An Apple account that Xcode no longer has is reported as soon as a build finds it, and once more when less than a day is left.
 - A build that fails for another reason is reported once it has kept failing for six hours with two days or less left, and once more when less than a day is left.
@@ -160,7 +175,7 @@ Where the cause is not known, the item says so. It always quotes what was report
 
 Each problem is reported once for a signature, and a different one is reported again. A signing problem is taken back when a new build is signed. Every problem is taken back when the build is installed, or when the updater knows the latest release and the app needs no new build. A take-back that does not reach the daemon is tried again at the next runs. Until the daemon takes a report, the Mac also shows a banner, at most every six hours for one problem.
 
-The updater runs from the checkout on Svartal and the daemon comes with the Overseer release. Either can be updated first: an older daemon refuses the report, so the banner stays.
+The updater runs from the checkout on the release Mac and the daemon comes with the Overseer release. Either can be updated first: an older daemon refuses the report, so the banner stays.
 
 ## Switch an existing Mac to the bundled daemon
 

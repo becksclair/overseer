@@ -221,6 +221,8 @@ async function verify(tag: string, options: { serial?: string; mac?: string }) {
   };
   try {
     const mac = report("Mac microphone grant", async () => {
+      if (record.macTag)
+        throw new Skipped(`${tag} has no new Mac build. The Mac feed remains on ${record.macTag}`);
       const release = {
         version,
         requirement: record.macRequirement,
