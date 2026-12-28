@@ -32,21 +32,27 @@ type PublishConfig = {
   baseUrl: string;
   sshHost: string;
   remoteRoot: string;
+  withoutMac: boolean;
+  firebase: { path: string; projectId: string };
   linuxBuildHost?: string;
   linuxBuildRepo?: string;
   linuxArch?: "x64" | "arm64";
   linuxSigning?: LinuxSigningConfig;
 };
 
-export type ReleaseRecord = {
+type BuildRecord = {
   tag: string;
   commit: string;
-  arch: string;
   linuxArch?: "x64" | "arm64";
   linuxSigner?: string;
-  macRequirement: string;
   androidSigner: string;
   files: Record<string, string>;
+};
+
+export type ReleaseRecord = BuildRecord & {
+  arch: string;
+  macRequirement: string;
+  macTag?: string;
 };
 
 const REMOTE_LINUX_OUT_PREFIX = "OVERSEER_LINUX_OUT=";
@@ -58,7 +64,19 @@ function shellQuote(value: string): string {
 export const REMOTE_LINUX_REPO_EXPAND_SNIPPET =
   'case "$repo" in "~/"*) repo="$HOME/${repo:2}" ;; esac';
 
-const REMOTE_LINUX_BUILD_SCRIPT = `
+const linuxTempPath = "(/[A-Za-z0-9_][A-Za-z0-9._-]*)*";
+const linuxOutputPath = new RegExp(`^${linuxTempPath}/overseer-linux-release-[A-Za-z0-9]{6,}/out$`);
+
+export const LINUX_TEMP_DIR_SCRIPT = `
+export TMPDIR="\${TMPDIR:-/var/tmp}"
+while [[ "$TMPDIR" == */ ]]; do TMPDIR="\${TMPDIR%/}"; done
+if [[ -z "$TMPDIR" || ! "$TMPDIR" =~ ^${linuxTempPath}$ ]]; then
+  echo "Unsupported Linux release TMPDIR: $TMPDIR" >&2
+  exit 1
+fi
+`;
+
+const LINUX_BUILD_SCRIPT = `
 set -euo pipefail
 repo="$1"
 tag="$2"
@@ -66,6 +84,7 @@ commit="$3"
 base_url="$4"
 expected_arch="$5"
 linux_signing_public_key="$6"
+builder="$7"
 if [ -z "$linux_signing_public_key" ]; then
   echo "Missing OVERSEER_LINUX_SIGNING_PUBLIC_KEY" >&2
   exit 1
@@ -77,17 +96,19 @@ case "$actual_arch" in
   aarch64|arm64) actual_arch="arm64" ;;
 esac
 if [ "$actual_arch" != "$expected_arch" ]; then
-  echo "Remote Linux builder arch $actual_arch != expected $expected_arch" >&2
+  echo "Linux builder arch $actual_arch != expected $expected_arch" >&2
   exit 1
 fi
-git -C "$repo" fetch origin --tags >&2
-resolved="$(git -C "$repo" rev-parse --verify "\${tag}^{commit}")"
+if [ "$builder" = remote ]; then
+  git -C "$repo" fetch origin --tags >&2
+fi
+resolved="$(git -C "$repo" rev-parse --verify "refs/tags/\${tag}^{commit}")"
 if [ "$resolved" != "$commit" ]; then
-  echo "Remote tag $tag resolved to $resolved, expected $commit" >&2
+  echo "Tag $tag resolved to $resolved, expected $commit" >&2
   exit 1
 fi
 # /tmp is often a RAM disk that fills up, so the whole build uses temporary space on disk.
-export TMPDIR="\${TMPDIR:-/var/tmp}"
+${LINUX_TEMP_DIR_SCRIPT}
 work="$(mktemp -d "$TMPDIR/overseer-linux-release-XXXXXX")"
 wt="$work/repo"
 out="$work/out"
@@ -111,14 +132,15 @@ export PATH
 printf '${REMOTE_LINUX_OUT_PREFIX}%s\\n' "$out"
 `;
 
+const expandHome = (path: string, home: string) =>
+  path.startsWith("~/") ? join(home, path.slice(2)) : path;
+
 export async function loadLinuxSigningKey(
   configuredPath?: string,
   home = homedir(),
 ): Promise<LinuxSigningConfig> {
   const keyPath = configuredPath
-    ? configuredPath.startsWith("~/")
-      ? join(home, configuredPath.slice(2))
-      : configuredPath
+    ? expandHome(configuredPath, home)
     : join(home, ".config/overseer/releases/linux-signing.pem");
   if (!existsSync(keyPath)) {
     throw new Error(
@@ -143,60 +165,59 @@ export function parseRemoteLinuxOut(stdout: string): string {
     .map((line) => line.trim())
     .filter((line) => line.startsWith(REMOTE_LINUX_OUT_PREFIX));
   const remoteOut = lines.at(-1)?.slice(REMOTE_LINUX_OUT_PREFIX.length) ?? "";
-  if (
-    !/^\/(?:[A-Za-z0-9_][A-Za-z0-9._-]*\/)*overseer-linux-release-[A-Za-z0-9]{6,}\/out$/.test(
-      remoteOut,
-    )
-  ) {
+  if (!linuxOutputPath.test(remoteOut)) {
     throw new Error(`unexpected remote Linux build output directory: ${remoteOut}`);
   }
   return remoteOut;
 }
 
-async function buildRemoteLinuxArchive(
+async function buildLinuxArchive(
   config: PublishConfig,
   identity: AndroidReleaseIdentity,
   destinationDir: string,
   linuxSigningPublicKey: string,
 ): Promise<{ archiveName: string; linuxArch: "x64" | "arm64" }> {
   const host = config.linuxBuildHost;
-  if (!host) throw new Error("OVERSEER_LINUX_BUILD_SSH_HOST is required for remote Linux builds");
-  const repo = config.linuxBuildRepo ?? "~/projects/overseer";
+  const repo = host ? (config.linuxBuildRepo ?? "~/projects/overseer") : root;
   const linuxArch = config.linuxArch ?? "x64";
   const archiveName = `Overseer-${identity.versionName}-linux-${linuxArch}.tar.gz`;
-  const remoteCmd = `bash -l -s -- ${[
+  const args = [
     repo,
     identity.releaseTag,
     identity.sourceCommit,
     config.baseUrl,
     linuxArch,
     linuxSigningPublicKey,
-  ]
-    .map(shellQuote)
-    .join(" ")}`;
-  const result =
-    await $`ssh -o BatchMode=yes -- ${host} ${remoteCmd} < ${new Response(REMOTE_LINUX_BUILD_SCRIPT)}`
-      .quiet()
-      .nothrow();
+    host ? "remote" : "local",
+  ];
+  const script = new Response(LINUX_BUILD_SCRIPT);
+  const remoteCmd = `bash -l -s -- ${args.map(shellQuote).join(" ")}`;
+  const result = host
+    ? await $`ssh -o BatchMode=yes -- ${host} ${remoteCmd} < ${script}`.quiet().nothrow()
+    : await $`bash -s -- ${args} < ${script}`.quiet().nothrow();
   if (result.exitCode !== 0) {
     const stderr = result.stderr.toString().trim();
     throw new Error(
-      `Remote Linux build on ${host} failed (${result.exitCode})${stderr ? `:\n${stderr}` : ""}`,
+      `Linux build on ${host ?? "localhost"} failed (${result.exitCode})${stderr ? `:\n${stderr}` : ""}`,
     );
   }
-  const remoteOut = parseRemoteLinuxOut(result.stdout.toString());
-  const remoteWork = dirname(remoteOut);
+  const output = parseRemoteLinuxOut(result.stdout.toString());
+  const work = dirname(output);
+  const archive = join(output, archiveName);
+  const destination = join(destinationDir, archiveName);
   try {
-    await $`rsync -rtp -s -e "ssh -o BatchMode=yes" -- ${`${host}:${remoteOut}/${archiveName}`} ${join(destinationDir, archiveName)}`;
+    if (host)
+      await $`rsync -rtp -s -e "ssh -o BatchMode=yes" -- ${`${host}:${archive}`} ${destination}`;
+    else await copyFile(archive, destination);
   } finally {
-    const cleanupCmd = `rm -rf -- ${shellQuote(remoteWork)}`;
-    await $`ssh -o BatchMode=yes -- ${host} ${cleanupCmd}`.nothrow();
+    if (host) await $`ssh -o BatchMode=yes -- ${host} ${`rm -rf -- ${shellQuote(work)}`}`.nothrow();
+    else await rm(work, { recursive: true, force: true });
   }
   return { archiveName, linuxArch };
 }
 
 async function channel(
-  { sshHost, remoteRoot }: PublishConfig,
+  { sshHost, remoteRoot, withoutMac }: PublishConfig,
   command: string,
   identity: AndroidReleaseIdentity,
   ...args: string[]
@@ -207,7 +228,7 @@ async function channel(
     remoteRoot,
     identity.releaseTag,
     identity.sourceCommit,
-    arch,
+    withoutMac ? "without-mac" : arch,
     ...args,
   ];
   // All SSH arguments are validated release config, release identifiers, or a mkdtemp path.
@@ -222,7 +243,7 @@ type ServedFile = { sha256: string; size: number };
 const REMOTE_DIGEST_SCRIPT = `
 set -euo pipefail
 address="$(tailscale ip -4 | head -n 1)"
-curl -fsS --proto =https --max-time 300 --resolve "$1:$2:$address" -- "$3" |
+curl -fsS --proto =https --connect-timeout 60 --speed-limit 1 --speed-time 60 --resolve "$1:$2:$address" -- "$3" |
   python3 -c 'import hashlib, sys
 digest, size = hashlib.sha256(), 0
 while chunk := sys.stdin.buffer.read(1 << 20):
@@ -265,6 +286,41 @@ export function readApkSigner(output: string): string {
   return [...fingerprints][0]!;
 }
 
+/** Without these an installed app cannot register for any push, and nothing on the phone says so. */
+export function requireApkPushConfig(resources: string, projectId: string): void {
+  const value = (name: string) =>
+    new RegExp(`\\bstring/${name}\\s+\\(\\) "([^"]+)"`).exec(resources)?.[1];
+  for (const name of ["google_app_id", "google_api_key", "gcm_defaultSenderId"]) {
+    if (!value(name)) throw new Error(`The release APK has no Firebase ${name}`);
+  }
+  if (value("project_id") !== projectId)
+    throw new Error("The release APK belongs to a different Firebase project");
+}
+
+/** The client file Firebase issues for this app, checked before a release spends time building. */
+export async function readFirebaseClient(
+  configuredPath: string,
+  home = homedir(),
+): Promise<{ path: string; projectId: string }> {
+  const path = expandHome(configuredPath, home);
+  if (!existsSync(path)) throw new Error(`Firebase configuration is missing at ${path}`);
+  let file: {
+    project_info?: { project_id?: string };
+    client?: { client_info?: { android_client_info?: { package_name?: string } } }[];
+  } | null;
+  try {
+    file = JSON.parse(await readFile(path, "utf8"));
+  } catch {
+    // The parser quotes the text it stopped at, which can be the API key.
+    throw new Error(`Firebase configuration at ${path} is not readable JSON`);
+  }
+  const projectId = file?.project_info?.project_id;
+  const packages = file?.client?.map((c) => c.client_info?.android_client_info?.package_name);
+  if (!projectId || !packages?.includes("com.heliasar.overseer"))
+    throw new Error(`Firebase configuration at ${path} is not for com.heliasar.overseer`);
+  return { path, projectId };
+}
+
 /**
  * Run a primary local build concurrently with an optional background task, settling the
  * background task cleanly before rethrowing if the local build fails.
@@ -285,6 +341,36 @@ export async function runWithBackgroundTask<Primary, Background>(
   }
   const backgroundResult = backgroundPromise ? await backgroundPromise : undefined;
   return { primary: primaryResult, background: backgroundResult };
+}
+
+export async function fetchReleaseFile(url: string, small: boolean, fetchImpl: typeof fetch) {
+  const controller = new AbortController();
+  const idle = setTimeout(
+    () => controller.abort(new Error(`HTTPS verification stalled: ${url}`)),
+    60_000,
+  );
+  try {
+    const response = await fetchImpl(url, {
+      method: small ? "GET" : "HEAD",
+      redirect: "error",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (response.status !== 200) throw new Error(`HTTPS download failed verification: ${url}`);
+    if (!small) return response.headers;
+
+    idle.refresh();
+    const chunks: Uint8Array[] = [];
+    if (response.body) {
+      for await (const chunk of response.body) {
+        idle.refresh();
+        chunks.push(chunk);
+      }
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    clearTimeout(idle);
+  }
 }
 
 export async function verifyPublishedReleaseOverHttps(options: {
@@ -314,33 +400,46 @@ export async function verifyPublishedReleaseOverHttps(options: {
   const sizes = new Map<string, number>();
   const texts = new Map<string, string>();
 
-  await Promise.all(
-    Object.entries(record.files).map(async ([name, digest]) => {
-      const url = `${baseUrl}/releases/${tag}/${name}`;
-      const small = name.endsWith(".json") || name.endsWith(".sig");
-      const response = await fetchImpl(url, {
-        method: small ? "GET" : "HEAD",
-        redirect: "error",
-        cache: "no-store",
-      });
-      if (response.status !== 200) throw new Error(`HTTPS download failed verification: ${url}`);
-
-      let actualSha: string;
-      if (small) {
-        const bytes = Buffer.from(await response.arrayBuffer());
-        actualSha = createHash("sha256").update(bytes).digest("hex");
-        texts.set(name, bytes.toString("utf8"));
-      } else {
-        const served = await digestServed(url);
-        if (Number(response.headers.get("content-length")) !== served.size) {
-          throw new Error(`HTTPS download failed verification: ${url}`);
-        }
-        actualSha = served.sha256;
-        sizes.set(name, served.size);
+  const verifyFile = async (releaseTag: string, name: string, digest: string) => {
+    const url = `${baseUrl}/releases/${releaseTag}/${name}`;
+    const small = name.endsWith(".json") || name.endsWith(".sig");
+    const result = await fetchReleaseFile(url, small, fetchImpl);
+    let actualSha: string;
+    if (Buffer.isBuffer(result)) {
+      actualSha = createHash("sha256").update(result).digest("hex");
+      texts.set(name, result.toString("utf8"));
+    } else {
+      const served = await digestServed(url);
+      if (Number(result.get("content-length")) !== served.size) {
+        throw new Error(`HTTPS download failed verification: ${url}`);
       }
-      if (actualSha !== digest) throw new Error(`HTTPS download failed verification: ${url}`);
-    }),
+      actualSha = served.sha256;
+      sizes.set(name, served.size);
+    }
+    if (actualSha !== digest) throw new Error(`HTTPS download failed verification: ${url}`);
+  };
+  await Promise.all(
+    Object.entries(record.files).map(([name, digest]) => verifyFile(tag, name, digest)),
   );
+
+  if (record.macTag) {
+    const version = record.macTag.slice(1);
+    const feed = JSON.parse(texts.get(`mac-${record.arch}.json`)!);
+    const release = feed.releases?.[0];
+    const archive = `Overseer-${version}-mac-${record.arch}.zip`;
+    if (
+      feed.currentRelease !== version ||
+      !Array.isArray(feed.releases) ||
+      feed.releases.length !== 1 ||
+      release?.version !== version ||
+      release.updateTo?.version !== version ||
+      release.updateTo.url !== `${baseUrl}/releases/${record.macTag}/${archive}`
+    )
+      throw new Error("Carried Mac feed does not point to the original release");
+    await verifyFile(record.macTag, archive, release.updateTo.sha256);
+    if (sizes.get(archive) !== release.updateTo.size)
+      throw new Error("Carried Mac archive failed HTTPS verification");
+  }
   const linuxArchiveSize = sizes.get(linuxArchiveName ?? "");
   const linuxSigText = texts.get(linuxSigName ?? "");
   const linuxFeedText = texts.get(linuxFeedName ?? "");
@@ -411,7 +510,7 @@ async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
   await mkdir(files, { recursive: true });
 
   const sdk = process.env.ANDROID_HOME;
-  if (!sdk) throw new Error("Set ANDROID_HOME on the release Mac");
+  if (!sdk) throw new Error("Set ANDROID_HOME to the Android SDK");
   const properties =
     process.env.OVERSEER_ANDROID_SIGNING_PROPERTIES ??
     join(homedir(), ".config/overseer/releases/android-signing.properties");
@@ -426,23 +525,25 @@ async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
   const optional = readOptionalReleaseConfig("OVERSEER_ARCORE_API_KEY");
   const env = { ...process.env, OVERSEER_UPDATES_ORIGIN: baseUrl };
 
-  const linuxPromise = config.linuxBuildHost
-    ? buildRemoteLinuxArchive(config, identity, files, config.linuxSigning!.publicKeyBase64)
-    : undefined;
+  const buildLinux = () =>
+    buildLinuxArchive(config, identity, files, config.linuxSigning!.publicKeyBase64);
+  const linuxPromise = config.linuxBuildHost ? buildLinux() : undefined;
 
-  const { primary, background: linuxResult } = await runWithBackgroundTask(async () => {
-    await $`bun run release:mac --publishable --output ${mac}`.cwd(root).env(env);
-    const macRequirement = (await $`codesign -dr- ${join(mac, "Overseer.app")}`.quiet())
-      .text()
-      .trim();
-    if (!macRequirement.startsWith("designated => "))
-      throw new Error("Mac release signing requirement missing");
+  const { primary, background } = await runWithBackgroundTask(async () => {
+    let macRequirement;
+    if (!config.withoutMac) {
+      await $`bun run release:mac --publishable --output ${mac}`.cwd(root).env(env);
+      macRequirement = (await $`codesign -dr- ${join(mac, "Overseer.app")}`.quiet()).text().trim();
+      if (!macRequirement.startsWith("designated => "))
+        throw new Error("Mac release signing requirement missing");
+    }
     await $`bun run android:sync`.cwd(root);
     await $`mise exec -- ./apps/android/android/gradlew -p apps/android/android :app:assembleRelease --console=plain -PoverseerReleaseTag=${releaseTag} -PoverseerReleaseSourceCommit=${sourceCommit}`
       .cwd(root)
       .env({
         ...env,
         OVERSEER_ANDROID_SIGNING_PROPERTIES: properties,
+        OVERSEER_ANDROID_GOOGLE_SERVICES_JSON: config.firebase.path,
         ...(optional.OVERSEER_ARCORE_API_KEY
           ? { OVERSEER_ARCORE_API_KEY: optional.OVERSEER_ARCORE_API_KEY }
           : {}),
@@ -465,39 +566,45 @@ async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
       )
     )
       throw new Error("APK package or version differs from the tagged release");
-    const zipName = `Overseer-${versionName}-mac-${arch}.zip`;
-    await copyFile(join(mac, zipName), join(files, zipName));
-    return { macRequirement, androidSigner, apkName, zipName };
+    // A shell error would print the captured output, which holds the app's API keys.
+    const resources = await $`${tool("aapt2")} dump resources ${apk}`.quiet().nothrow();
+    if (resources.exitCode !== 0) throw new Error("Cannot read the resources of the release APK");
+    requireApkPushConfig(resources.text(), config.firebase.projectId);
+    return { macRequirement, androidSigner, apkName };
   }, linuxPromise);
-  const { macRequirement, androidSigner, apkName, zipName } = primary;
+  const { macRequirement, androidSigner, apkName } = primary;
+  const linuxResult = config.withoutMac ? await buildLinux() : background;
 
-  const record: ReleaseRecord = {
+  const record: BuildRecord = {
     tag: releaseTag,
     commit: sourceCommit,
-    arch,
+    ...(macRequirement ? { arch, macRequirement } : {}),
     ...(linuxResult ? { linuxArch: linuxResult.linuxArch } : {}),
-    macRequirement,
     androidSigner,
     files: {},
   };
   const digest = (name: string) => sha256(Bun.file(join(files, name)).stream());
-  record.files[zipName] = await digest(zipName);
   record.files[apkName] = await digest(apkName);
   const url = (name: string) => `${baseUrl}/releases/${releaseTag}/${name}`;
-  const updateTo = {
-    version: versionName,
-    name: `Overseer ${versionName}`,
-    url: url(zipName),
-    sha256: record.files[zipName],
-    size: (await stat(join(files, zipName))).size,
-  };
   const feeds: Record<string, unknown> = {
-    [`mac-${arch}.json`]: {
-      currentRelease: versionName,
-      releases: [{ version: versionName, updateTo }],
-    },
     "android.json": { versionName, versionCode, url: url(apkName), sha256: record.files[apkName] },
   };
+  if (macRequirement) {
+    const zipName = `Overseer-${versionName}-mac-${arch}.zip`;
+    await copyFile(join(mac, zipName), join(files, zipName));
+    record.files[zipName] = await digest(zipName);
+    const updateTo = {
+      version: versionName,
+      name: `Overseer ${versionName}`,
+      url: url(zipName),
+      sha256: record.files[zipName],
+      size: (await stat(join(files, zipName))).size,
+    };
+    feeds[`mac-${arch}.json`] = {
+      currentRelease: versionName,
+      releases: [{ version: versionName, updateTo }],
+    };
+  }
   if (linuxResult) {
     const linuxSha = await digest(linuxResult.archiveName);
     const linuxSize = (await stat(join(files, linuxResult.archiveName))).size;
@@ -658,15 +765,17 @@ export async function triggerIpadUpdateAfterPublish(
   return "deferred";
 }
 
-async function publish(tag: string) {
+async function publish(tag: string, withoutMac: boolean) {
   const {
     OVERSEER_UPDATES_ORIGIN: baseUrl,
     OVERSEER_UPDATES_SSH_HOST: sshHost,
     OVERSEER_UPDATES_REMOTE_ROOT: remoteRoot,
+    OVERSEER_ANDROID_GOOGLE_SERVICES_JSON: googleServices,
   } = readReleaseConfig(
     "OVERSEER_UPDATES_ORIGIN",
     "OVERSEER_UPDATES_SSH_HOST",
     "OVERSEER_UPDATES_REMOTE_ROOT",
+    "OVERSEER_ANDROID_GOOGLE_SERVICES_JSON",
   );
   const linuxOptions = readOptionalReleaseConfig(
     "OVERSEER_LINUX_BUILD_SSH_HOST",
@@ -674,21 +783,20 @@ async function publish(tag: string) {
     "OVERSEER_LINUX_ARCH",
     "OVERSEER_LINUX_SIGNING_KEY",
   );
-  const linuxSigning = linuxOptions.OVERSEER_LINUX_BUILD_SSH_HOST
-    ? await loadLinuxSigningKey(linuxOptions.OVERSEER_LINUX_SIGNING_KEY)
-    : undefined;
+  const linuxSigning =
+    withoutMac || linuxOptions.OVERSEER_LINUX_BUILD_SSH_HOST
+      ? await loadLinuxSigningKey(linuxOptions.OVERSEER_LINUX_SIGNING_KEY)
+      : undefined;
   const config: PublishConfig = {
     baseUrl,
     sshHost,
     remoteRoot,
-    ...(linuxOptions.OVERSEER_LINUX_BUILD_SSH_HOST
-      ? {
-          linuxBuildHost: linuxOptions.OVERSEER_LINUX_BUILD_SSH_HOST,
-          linuxBuildRepo: linuxOptions.OVERSEER_LINUX_BUILD_REPO,
-          linuxArch: (linuxOptions.OVERSEER_LINUX_ARCH as "x64" | "arm64" | undefined) ?? "x64",
-          linuxSigning,
-        }
-      : {}),
+    firebase: await readFirebaseClient(googleServices),
+    withoutMac,
+    linuxBuildHost: withoutMac ? undefined : linuxOptions.OVERSEER_LINUX_BUILD_SSH_HOST,
+    linuxBuildRepo: linuxOptions.OVERSEER_LINUX_BUILD_REPO,
+    linuxArch: (linuxOptions.OVERSEER_LINUX_ARCH as "x64" | "arm64" | undefined) ?? "x64",
+    linuxSigning,
   };
   const head = (await $`git rev-parse HEAD`.cwd(root).quiet()).text().trim();
   const args = ["--release-tag", tag, "--source-commit", head];
@@ -702,21 +810,25 @@ async function publish(tag: string) {
       `Registered release ${tag} is signed (linuxSigner=${record.linuxSigner}) and requires a configured Linux signing key to verify`,
     );
   }
-  if (record && config.linuxBuildHost) {
+  if (record && config.linuxSigning) {
     const expectedLinuxArch = config.linuxArch ?? "x64";
     if (record.linuxArch !== expectedLinuxArch) {
       throw new Error(
         `Registered release ${tag} has linuxArch=${record.linuxArch ?? "none"}, expected ${expectedLinuxArch}`,
       );
     }
-    const expectedLinuxSigner = config.linuxSigning!.signer;
+    const expectedLinuxSigner = config.linuxSigning.signer;
     if (record.linuxSigner !== expectedLinuxSigner) {
       throw new Error(
         `Registered release ${tag} has linuxSigner=${record.linuxSigner ?? "none"}, expected ${expectedLinuxSigner}`,
       );
     }
   }
-  const ipadRequested = await requestIpadBuild(identity, baseUrl);
+  if (withoutMac)
+    logStage(
+      "iPad build not requested. The iPad updater will pick up stable when the Mac is online.",
+    );
+  const ipadRequested = !withoutMac && (await requestIpadBuild(identity, baseUrl));
   try {
     if (!record) {
       const built = await build(config, identity);
@@ -755,12 +867,18 @@ async function publish(tag: string) {
     if (ipadRequested) await rm(prepareRequestPath(), { force: true });
     throw error;
   }
-  await triggerIpadUpdateAfterPublish(tag, baseUrl);
+  if (!withoutMac) await triggerIpadUpdateAfterPublish(tag, baseUrl);
   console.log(`Installed apps are not verified yet. Next: bun run release:verify ${tag}`);
 }
 
 if (import.meta.main) {
-  const [tag, ...extra] = process.argv.slice(2);
-  if (!tag || extra.length) throw new Error("Usage: bun run release:publish vX.Y.Z");
-  await publish(tag);
+  const [tag, flag, ...extra] = process.argv.slice(2);
+  const withoutMac = flag === "--without-mac";
+  if (!tag || (flag !== undefined && !withoutMac) || extra.length)
+    throw new Error("Usage: bun run release:publish vX.Y.Z [--without-mac]");
+  if (withoutMac ? process.platform !== "linux" : process.platform !== "darwin")
+    throw new Error(
+      "Publish on macOS, or use --without-mac on Linux to publish Android and Linux only",
+    );
+  await publish(tag, withoutMac);
 }

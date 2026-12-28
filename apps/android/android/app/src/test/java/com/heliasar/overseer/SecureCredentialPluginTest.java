@@ -26,6 +26,26 @@ import org.junit.Test;
 
 public class SecureCredentialPluginTest {
     @Test
+    public void pairingUsesOnlyVoicePhonesOutsideVirtualDevices() {
+        assertTrue(SecureCredentialPlugin.canCall(true, false, "chip", "phone", "release"));
+        assertFalse(SecureCredentialPlugin.canCall(false, false, "chip", "phone", "release"));
+        assertFalse(SecureCredentialPlugin.canCall(true, true, "chip", "watch", "release"));
+        assertFalse(SecureCredentialPlugin.canCall(true, false, "ranchu", "phone", "release"));
+        assertFalse(SecureCredentialPlugin.canCall(true, false, "chip", "sdk_gphone64", "release"));
+        assertFalse(SecureCredentialPlugin.canCall(true, false, "chip", "phone", "generic/test"));
+    }
+
+    @Test
+    public void phoneKeyIsScopedStableAndOptional() throws Exception {
+        assertNull(SecureCredentialPlugin.phoneKey(null));
+        assertNull(SecureCredentialPlugin.phoneKey(" "));
+        String key = SecureCredentialPlugin.phoneKey("fixture-one");
+        assertTrue(key.matches("[a-f0-9]{64}"));
+        assertEquals(key, SecureCredentialPlugin.phoneKey("fixture-one"));
+        assertFalse(key.equals(SecureCredentialPlugin.phoneKey("fixture-two")));
+    }
+
+    @Test
     public void conversationPathsKeepPositionsApartFromTheRestOfTheQuery() {
         var data = new JSObject();
         var call = new PluginCall(null, "test", "1", "getConversationPage", data);

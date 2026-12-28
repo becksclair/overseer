@@ -1,8 +1,8 @@
-import { lstatSync, statSync } from "node:fs";
+import { lstatSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { StartupError } from "./daemon-config.ts";
-import { macLedgerPaths } from "./project-directory.ts";
+import { linuxLedgerPaths, macLedgerPaths } from "./project-directory.ts";
 
 export type HindsightProfile = "production" | "development";
 
@@ -18,6 +18,16 @@ function sameFile(left: string, right: string) {
   const a = statSync(left, { throwIfNoEntry: false });
   const b = statSync(right, { throwIfNoEntry: false });
   return !!a && !!b && a.dev === b.dev && a.ino === b.ino;
+}
+
+function refuseTestMemory(environment: NodeJS.ProcessEnv) {
+  for (const key of Object.keys(environment)) {
+    const conflict = /^OVERSEER_HINDSIGHT_(DEV_|FIXTURE_|MCP_URL$)/.exec(key);
+    if (conflict)
+      throw new StartupError(
+        `Remove ${conflict[0]} settings from the installed app's launch environment.`,
+      );
+  }
 }
 
 /** Never let a development helper drain or modify the installed app's capture queue. */
@@ -54,13 +64,7 @@ export function hindsightProfile(
     host.home === accountHome &&
     host.cwd === join(accountHome, ".overseer")
   ) {
-    for (const key of Object.keys(host.environment)) {
-      const conflict = /^OVERSEER_HINDSIGHT_(DEV_|FIXTURE_|MCP_URL$)/.exec(key);
-      if (conflict)
-        throw new StartupError(
-          `Remove ${conflict[0]} settings from the installed app's launch environment.`,
-        );
-    }
+    refuseTestMemory(host.environment);
     for (const contents of bundles) {
       if (
         host.executable === join(contents, "Helpers/overseerd") &&
@@ -76,4 +80,39 @@ export function hindsightProfile(
   )
     throw new StartupError("The installed Overseer ledger requires its owning desktop app.");
   return "development";
+}
+
+/**
+ * On Linux only a host set up on purpose as the owner's main one opens the production queue.
+ * Its first start leaves a mark beside the ledger. Opening that ledger as development would drop
+ * the turns still waiting for production memory, so a start without the setting is then refused.
+ */
+export function linuxHindsightProfile(
+  ledgerPath: string,
+  desktopInstance: string | undefined,
+  primaryHost: string | undefined,
+  host = { home: homedir(), cwd: process.cwd(), environment: process.env },
+): HindsightProfile {
+  const mark = join(dirname(ledgerPath), "primary-host");
+  if (primaryHost === undefined) {
+    if (lstatSync(mark, { throwIfNoEntry: false }))
+      throw new StartupError(
+        "This is the main host's ledger. Start its daemon with OVERSEER_PRIMARY_HOST=1.",
+      );
+    return "development";
+  }
+  if (
+    primaryHost !== "1" ||
+    !desktopInstance ||
+    // Not where XDG_DATA_HOME points: a session's value would lead out of a private home.
+    ledgerPath !== linuxLedgerPaths(host.home, {}).installed ||
+    !lstatSync(ledgerPath, { throwIfNoEntry: false })?.isFile() ||
+    host.cwd !== join(host.home, ".overseer")
+  )
+    throw new StartupError(
+      "OVERSEER_PRIMARY_HOST=1 needs an existing ledger at ~/.local/share/overseer/overseer.sqlite, --desktop-owned with OVERSEER_DESKTOP_INSTANCE, and ~/.overseer as the working directory.",
+    );
+  refuseTestMemory(host.environment);
+  writeFileSync(mark, "", { mode: 0o600 });
+  return "production";
 }

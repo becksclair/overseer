@@ -11,7 +11,36 @@ import {
   type PhoneLineSettingsUpdate,
 } from "@overseer/protocol";
 import { phoneLineDraftProblem, readPhoneLineSettings } from "@overseer/ui/phone-line-problem";
-import type { CompanionModeStatus, NativeAudioStatus } from "./phone-line-controller.ts";
+import type {
+  CompanionModeStatus,
+  NativeAudioStatus,
+  PhoneLineController,
+} from "./phone-line-controller.ts";
+
+export async function finishPhoneSetup(
+  settings: PhoneLineSettings,
+  here: string,
+  storage: Pick<Storage, "getItem" | "removeItem">,
+  controller: Pick<PhoneLineController, "configureCompanionMode" | "getNativeAudioStatus">,
+) {
+  if (storage.getItem("phone-setup") !== here || settings.routing?.choices.length) return;
+  storage.removeItem("phone-setup");
+  if ((settings.fullLineDeviceId ?? settings.routing?.environmentFullLineDeviceId) === here)
+    return "This phone is selected for the full line.";
+  if (settings.outboundCompanionDeviceId !== here) return;
+  const mode = await controller.configureCompanionMode(true).catch(() => null);
+  if (!mode?.companionModeEnabled)
+    return "Phone selected. Turn on companion mode in Phone line settings.";
+  const audio = await controller.getNativeAudioStatus().catch(() => null);
+  if (audio && !audio.available) {
+    if (audio.reason === "shizuku_permission_required")
+      return "Phone selected. Grant Shizuku permission for call audio.";
+    if (audio.reason === "unsupported_device")
+      return "Phone selected. This device lacks native call audio.";
+    return "Phone selected. Call audio needs Shizuku or privileged access.";
+  }
+  return "This phone is selected for outgoing calls.";
+}
 
 export const PHONE_LINE_AUDIO_BACKEND_OPTIONS: ReadonlyArray<{
   value: PhoneLineAudioBackend;
@@ -306,7 +335,7 @@ export async function renderAndroidPhoneLineSettings(options: {
   getCompanionStatus?: () => Promise<CompanionModeStatus | null>;
   configureCompanionMode?: (enabled: boolean) => Promise<CompanionModeStatus | null>;
   configureAllowBluetoothListenIn?: (allow: boolean) => Promise<unknown>;
-}): Promise<void> {
+}): Promise<((saved: PhoneLineSettings) => void) | undefined> {
   const { root, resultOutput, personas } = options;
   let current: PhoneLineSettings;
   let nativeAudioStatus: NativeAudioStatus | null = null;
@@ -338,6 +367,7 @@ export async function renderAndroidPhoneLineSettings(options: {
   };
 
   const render = () => {
+    const initial = current;
     root.replaceChildren();
     const form = document.createElement("form");
     form.id = "android-phone-line-form";
@@ -718,6 +748,24 @@ export async function renderAndroidPhoneLineSettings(options: {
       let payload: PhoneLineSettingsUpdate;
       try {
         payload = buildAndroidPhoneLineUpdate(current.revision, readDraft(), { clearPassphrase });
+        // A phone choice can skip revisions. Preserve edits made elsewhere to untouched fields.
+        if (initial !== current) {
+          for (const key of Object.keys(payload) as (keyof PhoneLineSettingsUpdate)[]) {
+            if (key === "expectedRevision" || key === "ownerPassphrase") continue;
+            const before = JSON.stringify(initial[key]);
+            const saved = JSON.stringify(current[key]);
+            const draft = JSON.stringify(payload[key]);
+            if (before === saved || draft === saved) continue;
+            if (draft !== before) {
+              setResult(
+                "This setting also changed elsewhere. Reopen Phone line settings to review it.",
+                true,
+              );
+              return;
+            }
+            Object.assign(payload, { [key]: current[key] });
+          }
+        }
       } catch (error) {
         setResult(phoneLineDraftProblem(error), true);
         return;
@@ -818,4 +866,9 @@ export async function renderAndroidPhoneLineSettings(options: {
   };
 
   render();
+  return (saved) => {
+    if (saved.revision <= current.revision) return;
+    current = saved;
+    refreshStatus();
+  };
 }

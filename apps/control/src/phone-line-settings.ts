@@ -9,7 +9,7 @@ import {
  * Non-secret Phone Line settings persisted in SQLite.
  * The owner spoken passphrase is NEVER stored here — it lives encrypted in `PhoneLinePassphraseStore`.
  */
-export type PhoneLineSettingsRecord = Omit<PhoneLineSettings, "hasOwnerPassphrase">;
+export type PhoneLineSettingsRecord = Omit<PhoneLineSettings, "hasOwnerPassphrase" | "routing">;
 export type PhoneLineSettingsWrite = Omit<
   PhoneLineSettingsRecord,
   | "revision"

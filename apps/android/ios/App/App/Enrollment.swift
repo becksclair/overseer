@@ -107,7 +107,7 @@ struct Enrollment: Codable {
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
       request.httpBody = try JSONSerialization.data(withJSONObject: [
         "ticket": code.ticket, "deviceId": device.deviceId, "displayName": device.displayName,
-        "credential": secret,
+        "credential": secret, "canCall": false,
       ])
       _ = try await DeviceAPI.perform(request)
     } catch {

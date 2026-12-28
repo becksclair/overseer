@@ -12,6 +12,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
+import { connect } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import { createControlService } from "./service.ts";
 import { ContextPointerStore } from "./context-pointers.ts";
 import { readCleared } from "./call-limits.ts";
 import { Ledger } from "./ledger.ts";
@@ -755,6 +759,36 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
     const legs = outcome(path).legs as { session_id: string }[];
     expect(legs.map((leg) => leg.session_id)).toContain("today");
     expect(existsSync(backup)).toBe(true);
+  });
+
+  test("a failed move still accepts typed requests and reads phone routing", async () => {
+    const { path, backup } = oldLedger();
+    mkdirSync(join(backup, "occupied"), { recursive: true });
+    const ledger = new Ledger(path);
+    const service = createControlService({ ledger, port: 0 });
+    try {
+      expect(ledger.conversationMove.error).toBeInstanceOf(Error);
+      const client = await connect(service.port!, "request");
+      try {
+        client.send(task("request", client.epoch, "note", "Make a note"));
+        await until(
+          () => client.errors.length > 0 || client.messages.some((m) => m.commandId === "note"),
+        );
+        expect(client.errors).toEqual([]);
+        expect(client.messages).toContainEqual(
+          expect.objectContaining({ type: "command", commandId: "note" }),
+        );
+        const response = await fetch(
+          `http://127.0.0.1:${service.port}/v1/settings/phone-line?pairing=1`,
+        );
+        expect(response.status).toBe(200);
+      } finally {
+        client.close();
+      }
+    } finally {
+      await service.close();
+      ledger.close();
+    }
   });
 
   test("a move that fails leaves the old ledger working", () => {

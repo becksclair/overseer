@@ -72,6 +72,7 @@ async function devices(options: Partial<OperatorRuntimeOptions> = {}) {
     watchRules: new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) }),
     codingWorkers: codingLane(ledger, jobs),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
+    exchangeAndroidEnrollment: (request) => ledger.enrollAndroidDevice(request),
     judgeJob: async () => ({ told: false, stands: "done" }),
     jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
     draftTransport: {
@@ -111,6 +112,61 @@ async function ask(work: Work, on: Device, isWaitedFor = true) {
 }
 const isDone = (work: Work, id = "send") => until(() => work.state(id) === "completed");
 const quiet = () => Bun.sleep(150);
+
+async function pairAgain(work: Work) {
+  const phoneKey = "a".repeat(64);
+  work.ledger.database
+    .query("INSERT INTO phone_pairings(device_id,phone_key,can_call) VALUES ('phone',?,1)")
+    .run(phoneKey);
+  const { payload } = work.ledger.createAndroidEnrollmentTicket({
+    displayName: "New",
+    origin: "https://fixture.invalid",
+  });
+  const deviceId = crypto.randomUUID();
+  const response = await fetch(`http://127.0.0.1:${work.runtime.port}/v1/android/enroll`, {
+    method: "POST",
+    body: JSON.stringify({
+      ticket: JSON.parse(payload).ticket,
+      displayName: "New",
+      credential: "c".repeat(43),
+      deviceId,
+      phoneKey,
+      canCall: true,
+    }),
+  });
+  expect(response.status).toBe(201);
+  expect(work.ledger.sessionDeviceId("pocket")).toBe(deviceId);
+  return deviceId;
+}
+
+test("a pending approval can still run exactly once after the phone pairs again", async () => {
+  const { work, phone, mac } = await devices();
+  const pocket = await phone();
+  const desk = await mac();
+  const { approvalId } = await ask(work, pocket);
+  const answer = desk.approval(await desk.sees(approvalId));
+  await pairAgain(work);
+  expect(work.state("send")).toBe("active");
+  desk.elsewhere(answer);
+  expect(await desk.reply(answer)).toMatchObject({ outcome: { status: "succeeded" } });
+  await isDone(work);
+  desk.elsewhere(answer);
+  await desk.reply(answer, 2);
+  expect(work.received).toEqual([FILE]);
+});
+
+test("the re-paired phone can answer its own outstanding card", async () => {
+  const { work, phone } = await devices();
+  const original = await phone();
+  const { approvalId } = await ask(work, original);
+  const next = await pairAgain(work);
+  const back = await device(work, "pocket", next);
+  const card = await back.card();
+  expect(card.approvalId).toBe(approvalId);
+  back.approve(card);
+  await isDone(work);
+  expect(work.received).toEqual([FILE]);
+});
 
 describe("a card is answered on whichever device the owner has", () => {
   test("asked on the Mac, which is gone, and approved on the phone", async () => {
@@ -207,32 +263,36 @@ describe("a card is answered on whichever device the owner has", () => {
     expect(work.received).toEqual([FILE]);
   });
 
-  test("a reminder typed on the phone needs no card, also once the phone has left", async () => {
-    const { work, mac, phone } = await devices();
-    const desk = await mac();
-    const pocket = await phone();
-    const finish = work.keepBusy();
-    const reminder = {
-      title: "Water the tulips",
-      dueAt: "2099-01-03T18:00:00+01:00",
-      timezone: "Europe/Madrid",
-      settledBy: "at six in the evening",
-      asksFor: "new",
-    };
-    work.follow([["save_reminder", reminder]]);
-    pocket.socket.send({
-      ...task("pocket", pocket.socket.epoch, "remind", "Remind me of the tulips at six"),
-      source: "android",
-    });
-    await until(() => work.requests.length > 0);
-    await pocket.left();
-    finish();
-    await isDone(work, "remind");
-    expect(work.ledger.reminders.scheduled()).toMatchObject([
-      { title: "Water the tulips", dueAt: "2099-01-03T17:00:00.000Z" },
-    ]);
-    expect(desk.shown()).toEqual({ open: [], withheld: [], decided: [] });
-  });
+  test.each(["left", "paired again"])(
+    "a reminder typed on the phone needs no card, also once the phone has %s",
+    async (change) => {
+      const { work, mac, phone } = await devices();
+      const desk = await mac();
+      const pocket = await phone();
+      const finish = work.keepBusy();
+      const reminder = {
+        title: "Water the tulips",
+        dueAt: "2099-01-03T18:00:00+01:00",
+        timezone: "Europe/Madrid",
+        settledBy: "at six in the evening",
+        asksFor: "new",
+      };
+      work.follow([["save_reminder", reminder]]);
+      pocket.socket.send({
+        ...task("pocket", pocket.socket.epoch, "remind", "Remind me of the tulips at six"),
+        source: "android",
+      });
+      await until(() => work.requests.length > 0);
+      if (change === "paired again") await pairAgain(work);
+      else await pocket.left();
+      finish();
+      await isDone(work, "remind");
+      expect(work.ledger.reminders.scheduled()).toMatchObject([
+        { title: "Water the tulips", dueAt: "2099-01-03T17:00:00.000Z" },
+      ]);
+      expect(desk.shown()).toEqual({ open: [], withheld: [], decided: [] });
+    },
+  );
 
   test("coding work of the Mac is approved on the phone, for as long as any card waits", async () => {
     const { work, jobs, mac, phone } = await devices();

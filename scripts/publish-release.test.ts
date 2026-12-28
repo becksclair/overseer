@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,12 +8,17 @@ import {
   formatLinuxReleaseSigningPayload,
   signLinuxReleasePayload,
 } from "../apps/desktop/src/linux-release-signature.ts";
+import { parseStableReleaseRecord } from "./ipad-updater";
 import {
+  LINUX_TEMP_DIR_SCRIPT,
   REMOTE_LINUX_REPO_EXPAND_SNIPPET,
+  fetchReleaseFile,
   loadLinuxSigningKey,
   parseRemoteLinuxOut,
   readApkSigner,
+  readFirebaseClient,
   requestIpadBuild,
+  requireApkPushConfig,
   runWithBackgroundTask,
   triggerIpadUpdateAfterPublish,
   verifyPublishedReleaseOverHttps,
@@ -38,6 +43,58 @@ function expandRemoteRepoInBash(repo: string, home = "/home/tester"): string {
 test("expands ~/ repo paths in bash without mangling literal tilde", () => {
   expect(expandRemoteRepoInBash("~/projects/overseer")).toBe("/home/tester/projects/overseer");
   expect(expandRemoteRepoInBash("/srv/overseer")).toBe("/srv/overseer");
+});
+
+function prepareLinuxTempDir(TMPDIR: string) {
+  return Bun.spawnSync({
+    cmd: ["bash", "-c", `${LINUX_TEMP_DIR_SCRIPT}printf '%s' "$TMPDIR"`],
+    env: { ...process.env, TMPDIR },
+    stderr: "pipe",
+  });
+}
+
+test("the builder validates TMPDIR before creating the Linux worktree", () => {
+  const dir = prepareLinuxTempDir("/var/tmp///").stdout.toString();
+  expect(dir).toBe("/var/tmp");
+  expect(prepareLinuxTempDir("/tmp/.hidden").exitCode).toBe(1);
+  expect(prepareLinuxTempDir("/tmp/../other").exitCode).toBe(1);
+});
+
+test("HTTPS verification aborts stalled requests and renews the deadline on progress", async () => {
+  jest.useFakeTimers();
+  try {
+    const stalled = fetchReleaseFile(
+      "https://example.invalid",
+      false,
+      (async (_, init) =>
+        new Promise((_resolve, reject) => {
+          const signal = init!.signal!;
+          signal.addEventListener("abort", () => reject(signal.reason));
+        })) as typeof fetch,
+    );
+    jest.advanceTimersByTime(60_000);
+    await expect(stalled).rejects.toThrow("HTTPS verification stalled");
+
+    const bytes = await fetchReleaseFile("https://example.invalid", true, (async (_, init) => {
+      let count = 0;
+      return new Response(
+        new ReadableStream(
+          {
+            pull(controller) {
+              jest.advanceTimersByTime(40_000);
+              init!.signal!.throwIfAborted();
+              controller.enqueue(Uint8Array.of(++count));
+              if (count === 3) controller.close();
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+      );
+    }) as typeof fetch);
+    expect(bytes).toEqual(Buffer.from([1, 2, 3]));
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 test("parses only anchored remote Linux output paths from sentinel output", () => {
@@ -75,10 +132,67 @@ test("reads the APK signing identity from both installed Android SDK output form
   expect(() => readApkSigner("")).toThrow();
 });
 
+const dumpStrings = (names: string[]) =>
+  ["app_name", ...names]
+    .map((name) => `    resource 0x7f0f003a string/${name}\n      () "${name}-value"\n`)
+    .join("");
+
+test("refuses an APK that cannot register for notifications", () => {
+  const names = ["google_app_id", "google_api_key", "gcm_defaultSenderId", "project_id"];
+
+  requireApkPushConfig(dumpStrings(names), "project_id-value");
+  for (const missing of names) {
+    expect(() =>
+      requireApkPushConfig(
+        dumpStrings(names.filter((name) => name !== missing)),
+        "project_id-value",
+      ),
+    ).toThrow("Firebase");
+  }
+  expect(() => requireApkPushConfig(dumpStrings(names), "another-project")).toThrow(
+    "a different Firebase project",
+  );
+});
+
+test("accepts only a Firebase file for the released app", async () => {
+  const home = await mkdtemp(join(tmpdir(), "overseer-firebase-"));
+  const write = (packageName: string) =>
+    writeFile(
+      join(home, "google-services.json"),
+      JSON.stringify({
+        project_info: { project_id: "example-project" },
+        client: [{ client_info: { android_client_info: { package_name: packageName } } }],
+      }),
+    );
+  try {
+    await expect(readFirebaseClient("~/google-services.json", home)).rejects.toThrow("is missing");
+
+    await write("com.heliasar.overseer");
+    expect(await readFirebaseClient("~/google-services.json", home)).toEqual({
+      path: join(home, "google-services.json"),
+      projectId: "example-project",
+    });
+
+    await write("com.example.other");
+    await expect(readFirebaseClient("~/google-services.json", home)).rejects.toThrow("is not for");
+
+    const key = "synthetic-api-key-value";
+    await writeFile(join(home, "google-services.json"), `{"current_key": ${key}}`);
+    const error = await readFirebaseClient("~/google-services.json", home).catch(String);
+    expect(error).toContain("is not readable JSON");
+    expect(error).not.toContain(key);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
 const commit = "b".repeat(40);
 const script = join(import.meta.dir, "release-channel.py");
 
 type StagedRelease = {
+  withoutMac?: boolean;
+  macRequirement?: string;
   androidSigner?: string;
   linuxArch?: string;
   linuxSigner?: string;
@@ -88,22 +202,24 @@ type StagedRelease = {
 /** A release channel driven through the real script, and a way to stage one release into it. */
 async function releaseChannel(prefix: string) {
   const root = await mkdtemp(join(tmpdir(), prefix));
-  const channel = (command: string, tag: string, ...args: string[]) =>
-    Bun.spawnSync({
-      cmd: ["python3", script, command, root, tag, commit, "arm64", ...args],
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+  const run =
+    (mac: string) =>
+    (command: string, tag: string, ...args: string[]) =>
+      Bun.spawnSync({
+        cmd: ["python3", script, command, root, tag, commit, mac, ...args],
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+  const channel = run("arm64");
   const stage = async (tag: string, options: StagedRelease = {}) => {
     const { linuxArch, linuxSigner, androidSigner = "test signer" } = options;
     const directory = channel("stage", tag).stdout.toString().trim();
     const version = tag.slice(1);
     const linuxArchive = `Overseer-${version}-linux-${linuxArch}.tar.gz`;
     const names = [
-      `Overseer-${version}-mac-arm64.zip`,
+      ...(options.withoutMac ? [] : [`Overseer-${version}-mac-arm64.zip`, "mac-arm64.json"]),
       `Overseer-${version}.apk`,
       "android.json",
-      "mac-arm64.json",
       ...(linuxArch ? [linuxArchive, `linux-${linuxArch}.json`] : []),
       ...(linuxArch && (options.includeSigFile ?? linuxSigner) ? [`${linuxArchive}.sig`] : []),
     ];
@@ -111,25 +227,87 @@ async function releaseChannel(prefix: string) {
     for (const name of names) {
       const bytes = name + version;
       await Bun.write(join(directory, name), bytes);
-      files[name] = createHash("sha256").update(bytes).digest("hex");
+      files[name] = hash(bytes);
     }
     await Bun.write(
       join(directory, "release.json"),
       JSON.stringify({
         tag,
         commit,
-        arch: "arm64",
+        arch: options.withoutMac ? undefined : "arm64",
         linuxArch,
         linuxSigner,
         androidSigner,
-        macRequirement: "test requirement",
+        macRequirement: options.withoutMac
+          ? undefined
+          : (options.macRequirement ?? "test requirement"),
         files,
       }),
     );
     return directory;
   };
-  return { root, channel, stage };
+  return { root, channel, stage, withoutMac: run("without-mac") };
 }
+
+test("carries the original Mac feed through retries and rejects signer changes and stale Mac builds", async () => {
+  const { root, channel, withoutMac, stage } = await releaseChannel("overseer-carry-mac-");
+  const signed = { linuxArch: "x64", linuxSigner: "a".repeat(64) };
+  const partial = { ...signed, withoutMac: true };
+  const first = "v1.0.0";
+  const stable = join(root, "stable");
+  try {
+    expect(withoutMac("inspect", first).stderr.toString()).toContain("needs a stable Mac");
+    expect(channel("register", first, await stage(first, signed)).exitCode).toBe(0);
+    expect(channel("activate", first).exitCode).toBe(0);
+    expect(withoutMac("inspect", first).exitCode).not.toBe(0);
+    const originalFeed = await readFile(join(stable, "mac-arm64.json"));
+    for (const [key, value] of [
+      ["androidSigner", "other"],
+      ["linuxSigner", "d".repeat(64)],
+    ] as const) {
+      const wrong = await stage("v1.0.1", { ...partial, [key]: value });
+      expect(withoutMac("register", "v1.0.1", wrong).stderr.toString()).toContain(`${key} differs`);
+    }
+
+    for (const tag of ["v1.0.1", "v1.0.2"]) {
+      const registered = withoutMac("register", tag, await stage(tag, partial));
+      expect(registered.exitCode).toBe(0);
+      expect(channel("inspect", tag).exitCode).not.toBe(0);
+      expect(withoutMac("inspect", tag).stdout).toEqual(registered.stdout);
+      expect(withoutMac("activate", tag).exitCode).toBe(0);
+      expect(withoutMac("activate", tag).exitCode).toBe(0);
+      const record = await Bun.file(join(stable, "release.json")).json();
+      expect(record).toMatchObject({
+        tag,
+        macTag: first,
+        arch: "arm64",
+        macRequirement: "test requirement",
+      });
+      expect(parseStableReleaseRecord(record)).toMatchObject({ tag, commit });
+      expect(Object.keys(record.files).some((name) => name.endsWith(".zip"))).toBe(false);
+      expect(await readFile(join(stable, "mac-arm64.json"))).toEqual(originalFeed);
+    }
+
+    const next = "v1.0.3";
+    const stale = "v1.0.4";
+    expect(withoutMac("register", stale, await stage(stale, partial)).exitCode).toBe(0);
+    const wrongMac = await stage(next, { ...signed, macRequirement: "another signer" });
+    expect(channel("register", next, wrongMac).stderr.toString()).toContain(
+      "macRequirement differs",
+    );
+    expect(channel("register", next, await stage(next, signed)).exitCode).toBe(0);
+    expect(channel("activate", next).exitCode).toBe(0);
+    expect(withoutMac("activate", stale).stderr.toString()).toContain("current stable Mac");
+    expect(await readlink(stable)).toBe("releases/" + next);
+    await Bun.write(join(stable, "Overseer-1.0.3-mac-arm64.zip"), "damaged");
+    const damaged = await stage("v1.0.5", partial);
+    expect(withoutMac("register", "v1.0.5", damaged).stderr.toString()).toContain(
+      "Mac release failed verification",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("publishes verified pairs atomically, resumes immutable releases and refuses stale releases", async () => {
   const { root, channel, stage } = await releaseChannel("overseer-release-");
@@ -444,6 +622,59 @@ test("verifyPublishedReleaseOverHttps verifies detached .sig and linux feed sign
       digestServed: badFeed.digestServed,
     }),
   ).rejects.toThrow("Linux feed signature");
+});
+
+test("checks the carried feed and downloads the Mac ZIP from its original release", async () => {
+  const zip = "original Mac ZIP";
+  let feed = "";
+  let archive = zip;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/releases/v1.0.1/mac-arm64.json":
+          return new Response(feed);
+        case "/releases/v1.0.0/Overseer-1.0.0-mac-arm64.zip":
+          return new Response(archive);
+        default:
+          return new Response(null, { status: 404 });
+      }
+    },
+  });
+  try {
+    const baseUrl = server.url.origin;
+    const tag = "v1.0.1";
+    const version = "1.0.0";
+    const url = `${baseUrl}/releases/v1.0.0/Overseer-1.0.0-mac-arm64.zip`;
+    const verify = (target: string) => {
+      const updateTo = { version, url: target, sha256: hash(zip), size: zip.length };
+      feed = JSON.stringify({ currentRelease: version, releases: [{ version, updateTo }] });
+      return verifyPublishedReleaseOverHttps({
+        baseUrl,
+        tag,
+        record: {
+          tag,
+          commit,
+          arch: "arm64",
+          macTag: "v1.0.0",
+          macRequirement: "test requirement",
+          androidSigner: "test signer",
+          files: { "mac-arm64.json": hash(feed) },
+        },
+        digestServed: async (requestedUrl) => {
+          const bytes = await (await fetch(requestedUrl)).text();
+          return { sha256: hash(bytes), size: bytes.length };
+        },
+      });
+    };
+    await verify(url);
+    await expect(verify(url.replace("v1.0.0", "v1.0.1"))).rejects.toThrow("original release");
+    archive = "different ZIP";
+    await expect(verify(url)).rejects.toThrow("HTTPS download failed");
+  } finally {
+    server.stop(true);
+  }
 });
 
 test("runWithBackgroundTask runs work concurrently and settles background rejections on primary failure", async () => {

@@ -1517,7 +1517,7 @@ function createWindow() {
   );
   window.webContents.ipc.handle("settings-phone-line-get", (event) =>
     fromDesktopPage(event)
-      ? controlHttpRequest("/v1/settings/phone-line")
+      ? controlHttpRequest("/v1/settings/phone-line?pairing=1")
       : {
           available: false,
           reason: "Phone line settings are only available from the desktop window.",
@@ -1525,8 +1525,20 @@ function createWindow() {
   );
   window.webContents.ipc.handle("settings-phone-line-put", (event, body) =>
     fromDesktopPage(event)
-      ? controlHttpRequest("/v1/settings/phone-line", {
+      ? controlHttpRequest("/v1/settings/phone-line?pairing=1", {
           method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      : {
+          available: false,
+          reason: "Phone line settings are only available from the desktop window.",
+        },
+  );
+  window.webContents.ipc.handle("settings-phone-choice", (event, body) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/phone-line", {
+          method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         })

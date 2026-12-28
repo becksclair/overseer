@@ -83,7 +83,7 @@ function dueReminder(ledger: Ledger, title: string) {
   return ledger.reminders.fireDue(runAt, runAt)[0]!.id;
 }
 
-function phone(ledger: Ledger, displayName: string) {
+function phone(ledger: Ledger, displayName: string, phoneKey?: string) {
   const deviceId = crypto.randomUUID();
   const { payload } = ledger.createAndroidEnrollmentTicket({
     displayName,
@@ -93,6 +93,7 @@ function phone(ledger: Ledger, displayName: string) {
     deviceId,
     displayName,
     credential: crypto.randomUUID(),
+    ...(phoneKey ? { canCall: true, phoneKey } : {}),
     ticket: JSON.parse(payload).ticket,
   });
   return deviceId;
@@ -127,6 +128,23 @@ const itemIds = (pending: ReturnType<PhoneInboxDelivery["pending"]>) =>
   pending.items.map(({ itemId }) => itemId);
 
 describe("phone inbox delivery to a closed app", () => {
+  test("pairing the same phone again preserves unread results and pending decisions", () => {
+    const ledger = openLedger();
+    const key = "a".repeat(64);
+    const old = phone(ledger, "Old", key);
+    const card = decision(ledger);
+    errand(ledger).upsertInboxItem(result("finished"));
+    const { inbox, recipient } = delivery(ledger, async () => {}, old);
+    inbox.acknowledge(old, ["item:finished"]);
+    const next = phone(ledger, "New", key);
+    recipient.deviceId = next;
+    expect(ledger.phoneLineSettings().outboundCompanionDeviceId).toBe(next);
+    expect(itemIds(inbox.pending(next))).toEqual(["finished"]);
+    expect(inbox.pending(next).pendingDecisions).toMatchObject([
+      { cardId: card.cardId, state: "pending" },
+    ]);
+  });
+
   test("offers a job's result with how it stands, and without private text", () => {
     const ledger = openLedger();
     const deviceId = phone(ledger, "Phone");
