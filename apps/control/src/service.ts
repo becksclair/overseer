@@ -455,6 +455,7 @@ import {
   clearPhoneChoice,
   pairingRouting,
   reportPhoneCapabilities,
+  resolveSolePendingPhone,
 } from "./phone-pairing.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
@@ -3149,12 +3150,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
 
   const revokeAndroidDevice = async (deviceId: string) => {
-    if (!options.revokeAndroidDevice)
-      return errorResponse("unavailable", "Android revocation is unavailable", 503);
+    const revoke = options.revokeAndroidDevice;
+    if (!revoke) return errorResponse("unavailable", "Android revocation is unavailable", 503);
     try {
-      const revoked = options.revokeAndroidDevice(deviceId);
+      const change = ledger.database
+        .transaction(() => {
+          const previous = ledger.phoneLineSettings();
+          const revoked = revoke(deviceId);
+          resolveSolePendingPhone(
+            ledger,
+            previous,
+            phoneLineControl.environmentFullLineDeviceId?.() ?? null,
+          );
+          return { revoked, previous, saved: ledger.phoneLineSettings() };
+        })
+        .immediate();
+      if (change.previous.revision !== change.saved.revision)
+        publishPhoneSettings(change.previous, change.saved);
       await disconnectAndroidDevice(deviceId);
-      return json(revoked);
+      return json(change.revoked);
     } catch (error) {
       return requestFailure(error, "invalid_request");
     }

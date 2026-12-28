@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,7 +10,9 @@ import {
 } from "../apps/desktop/src/linux-release-signature.ts";
 import { parseStableReleaseRecord } from "./ipad-updater";
 import {
+  LINUX_TEMP_DIR_SCRIPT,
   REMOTE_LINUX_REPO_EXPAND_SNIPPET,
+  fetchReleaseFile,
   loadLinuxSigningKey,
   parseRemoteLinuxOut,
   readApkSigner,
@@ -41,6 +43,58 @@ function expandRemoteRepoInBash(repo: string, home = "/home/tester"): string {
 test("expands ~/ repo paths in bash without mangling literal tilde", () => {
   expect(expandRemoteRepoInBash("~/projects/overseer")).toBe("/home/tester/projects/overseer");
   expect(expandRemoteRepoInBash("/srv/overseer")).toBe("/srv/overseer");
+});
+
+function prepareLinuxTempDir(TMPDIR: string) {
+  return Bun.spawnSync({
+    cmd: ["bash", "-c", `${LINUX_TEMP_DIR_SCRIPT}printf '%s' "$TMPDIR"`],
+    env: { ...process.env, TMPDIR },
+    stderr: "pipe",
+  });
+}
+
+test("the builder validates TMPDIR before creating the Linux worktree", () => {
+  const dir = prepareLinuxTempDir("/var/tmp///").stdout.toString();
+  expect(dir).toBe("/var/tmp");
+  expect(prepareLinuxTempDir("/tmp/.hidden").exitCode).toBe(1);
+  expect(prepareLinuxTempDir("/tmp/../other").exitCode).toBe(1);
+});
+
+test("HTTPS verification aborts stalled requests and renews the deadline on progress", async () => {
+  jest.useFakeTimers();
+  try {
+    const stalled = fetchReleaseFile(
+      "https://example.invalid",
+      false,
+      (async (_, init) =>
+        new Promise((_resolve, reject) => {
+          const signal = init!.signal!;
+          signal.addEventListener("abort", () => reject(signal.reason));
+        })) as typeof fetch,
+    );
+    jest.advanceTimersByTime(60_000);
+    await expect(stalled).rejects.toThrow("HTTPS verification stalled");
+
+    const bytes = await fetchReleaseFile("https://example.invalid", true, (async (_, init) => {
+      let count = 0;
+      return new Response(
+        new ReadableStream(
+          {
+            pull(controller) {
+              jest.advanceTimersByTime(40_000);
+              init!.signal!.throwIfAborted();
+              controller.enqueue(Uint8Array.of(++count));
+              if (count === 3) controller.close();
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+      );
+    }) as typeof fetch);
+    expect(bytes).toEqual(Buffer.from([1, 2, 3]));
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 test("parses only anchored remote Linux output paths from sentinel output", () => {

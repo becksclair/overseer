@@ -64,6 +64,18 @@ function shellQuote(value: string): string {
 export const REMOTE_LINUX_REPO_EXPAND_SNIPPET =
   'case "$repo" in "~/"*) repo="$HOME/${repo:2}" ;; esac';
 
+const linuxTempPath = "(/[A-Za-z0-9_][A-Za-z0-9._-]*)*";
+const linuxOutputPath = new RegExp(`^${linuxTempPath}/overseer-linux-release-[A-Za-z0-9]{6,}/out$`);
+
+export const LINUX_TEMP_DIR_SCRIPT = `
+export TMPDIR="\${TMPDIR:-/var/tmp}"
+while [[ "$TMPDIR" == */ ]]; do TMPDIR="\${TMPDIR%/}"; done
+if [[ -z "$TMPDIR" || ! "$TMPDIR" =~ ^${linuxTempPath}$ ]]; then
+  echo "Unsupported Linux release TMPDIR: $TMPDIR" >&2
+  exit 1
+fi
+`;
+
 const LINUX_BUILD_SCRIPT = `
 set -euo pipefail
 repo="$1"
@@ -96,7 +108,7 @@ if [ "$resolved" != "$commit" ]; then
   exit 1
 fi
 # /tmp is often a RAM disk that fills up, so the whole build uses temporary space on disk.
-export TMPDIR="\${TMPDIR:-/var/tmp}"
+${LINUX_TEMP_DIR_SCRIPT}
 work="$(mktemp -d "$TMPDIR/overseer-linux-release-XXXXXX")"
 wt="$work/repo"
 out="$work/out"
@@ -153,11 +165,7 @@ export function parseRemoteLinuxOut(stdout: string): string {
     .map((line) => line.trim())
     .filter((line) => line.startsWith(REMOTE_LINUX_OUT_PREFIX));
   const remoteOut = lines.at(-1)?.slice(REMOTE_LINUX_OUT_PREFIX.length) ?? "";
-  if (
-    !/^\/(?:[A-Za-z0-9_][A-Za-z0-9._-]*\/)*overseer-linux-release-[A-Za-z0-9]{6,}\/out$/.test(
-      remoteOut,
-    )
-  ) {
+  if (!linuxOutputPath.test(remoteOut)) {
     throw new Error(`unexpected remote Linux build output directory: ${remoteOut}`);
   }
   return remoteOut;
@@ -235,7 +243,7 @@ type ServedFile = { sha256: string; size: number };
 const REMOTE_DIGEST_SCRIPT = `
 set -euo pipefail
 address="$(tailscale ip -4 | head -n 1)"
-curl -fsS --proto =https --max-time 300 --resolve "$1:$2:$address" -- "$3" |
+curl -fsS --proto =https --connect-timeout 60 --speed-limit 1 --speed-time 60 --resolve "$1:$2:$address" -- "$3" |
   python3 -c 'import hashlib, sys
 digest, size = hashlib.sha256(), 0
 while chunk := sys.stdin.buffer.read(1 << 20):
@@ -335,6 +343,36 @@ export async function runWithBackgroundTask<Primary, Background>(
   return { primary: primaryResult, background: backgroundResult };
 }
 
+export async function fetchReleaseFile(url: string, small: boolean, fetchImpl: typeof fetch) {
+  const controller = new AbortController();
+  const idle = setTimeout(
+    () => controller.abort(new Error(`HTTPS verification stalled: ${url}`)),
+    60_000,
+  );
+  try {
+    const response = await fetchImpl(url, {
+      method: small ? "GET" : "HEAD",
+      redirect: "error",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (response.status !== 200) throw new Error(`HTTPS download failed verification: ${url}`);
+    if (!small) return response.headers;
+
+    idle.refresh();
+    const chunks: Uint8Array[] = [];
+    if (response.body) {
+      for await (const chunk of response.body) {
+        idle.refresh();
+        chunks.push(chunk);
+      }
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    clearTimeout(idle);
+  }
+}
+
 export async function verifyPublishedReleaseOverHttps(options: {
   baseUrl: string;
   tag: string;
@@ -365,21 +403,14 @@ export async function verifyPublishedReleaseOverHttps(options: {
   const verifyFile = async (releaseTag: string, name: string, digest: string) => {
     const url = `${baseUrl}/releases/${releaseTag}/${name}`;
     const small = name.endsWith(".json") || name.endsWith(".sig");
-    const response = await fetchImpl(url, {
-      method: small ? "GET" : "HEAD",
-      redirect: "error",
-      cache: "no-store",
-    });
-    if (response.status !== 200) throw new Error(`HTTPS download failed verification: ${url}`);
-
+    const result = await fetchReleaseFile(url, small, fetchImpl);
     let actualSha: string;
-    if (small) {
-      const bytes = Buffer.from(await response.arrayBuffer());
-      actualSha = createHash("sha256").update(bytes).digest("hex");
-      texts.set(name, bytes.toString("utf8"));
+    if (Buffer.isBuffer(result)) {
+      actualSha = createHash("sha256").update(result).digest("hex");
+      texts.set(name, result.toString("utf8"));
     } else {
       const served = await digestServed(url);
-      if (Number(response.headers.get("content-length")) !== served.size) {
+      if (Number(result.get("content-length")) !== served.size) {
         throw new Error(`HTTPS download failed verification: ${url}`);
       }
       actualSha = served.sha256;
