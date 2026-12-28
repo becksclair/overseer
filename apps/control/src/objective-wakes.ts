@@ -77,6 +77,8 @@ export type PreparedObjectiveRun = {
    * here, so that all that is behind it also stands behind what the run writes.
    */
   read: (id?: string) => Objective | undefined;
+  /** New evidence since the run last looked, while the owner's instructions still hold. */
+  newFacts?: (revision: number) => Objective | undefined;
   /**
    * All of this objective, for a run that cannot do without what is kept out. From then on
    * everything that it writes is kept out too.
@@ -114,6 +116,13 @@ export type ObjectiveRunner = {
   /** Writes the post and inbox entry in the check transaction. Publish only after commit. */
   deliver?: ObjectiveDelivery;
   postsInChat?: () => boolean;
+  explainStop?: (
+    objective: Objective,
+    origin: ObjectiveOrigin | null,
+    receipt: string,
+    signal: AbortSignal,
+  ) => Promise<string | undefined>;
+  passReply?: (objective: Objective, receipt: NonNullable<PreparedObjectiveRun["receipt"]>) => void;
   forget?: (id: string) => void;
   run: (prepared: PreparedObjectiveRun) => Promise<ObjectiveRunResult>;
 };
@@ -193,6 +202,7 @@ export class ObjectiveWakes {
   readonly #onArmed: () => void;
   readonly #onError?: (error: unknown) => void;
   readonly #open = new Map<string, OpenRun>();
+  readonly #explaining = new Map<string, AbortController>();
   /** What became of runs, by their ID, while it could not be written. */
   readonly #unsaved = new Map<string, { id: string; record: CheckRecord }>();
   /** Objectives whose wake was not written since the start. */
@@ -273,6 +283,7 @@ export class ObjectiveWakes {
   /** Call while the ledger is still open. What is cut off here is made up for by the next start. */
   stop(): void {
     this.#isStopped = true;
+    for (const controller of this.#explaining.values()) controller.abort();
     for (const id of this.#open.keys())
       this.#attempt(() => this.#interrupt(id, "Overseer stopped during this check"));
     for (const runId of this.#unsaved.keys()) this.#attempt(() => this.#saveAgain(runId));
@@ -421,42 +432,58 @@ export class ObjectiveWakes {
   }
 
   /** A late receipt is news for the owner. It never gives a stopped errand another turn. */
-  #reportLateReceipts(id: string) {
-    const { deliver } = this.#runner;
-    if (!deliver || !this.#store.nextReceipt(id)) return;
-    const current = this.#store.readable(id);
-    if (!current || (isObjectiveOpen(current) && !isHeld(current))) return;
-    const publish = this.#database
-      .transaction(() => {
-        const saves: Array<() => void> = [];
-        for (let receipt; (receipt = this.#store.nextReceipt(id));) {
-          const { evidenceId, chatId } = receipt;
+  #reportLateReceipts(id: string, report?: { evidenceId: string; message?: string }) {
+    const { deliver, explainStop } = this.#runner;
+    if (!deliver || this.#explaining.has(id)) return;
+    for (let receipt; (receipt = this.#store.nextReceipt(id));) {
+      const current = this.#store.readable(id);
+      if (!current || (isObjectiveOpen(current) && !isHeld(current))) return;
+      const { evidenceId, chatId, explain } = receipt;
+      const fact =
+        !current.isUnconfirmed && current.evidence.find((item) => item.id === evidenceId);
+      if (fact && explain && explainStop && report?.evidenceId !== evidenceId) {
+        const controller = new AbortController();
+        this.#explaining.set(id, controller);
+        // Keep the receipt pending until the post commits. An interrupted report resumes at startup.
+        void explainStop(
+          seenByOthers(current),
+          this.#store.origin(current),
+          fact.text,
+          controller.signal,
+        )
+          .catch(() => undefined)
+          .then((message) => {
+            this.#explaining.delete(id);
+            if (!this.#isStopped)
+              this.#attempt(() => this.#reportLateReceipts(id, { evidenceId, message }));
+          });
+        return;
+      }
+      const publish = this.#database
+        .transaction(() => {
+          if (chatId && fact) this.#runner.passReply?.(current, receipt);
           this.#store.received(id, evidenceId);
-          const fact = current.evidence.find((item) => item.id === evidenceId);
-          if (chatId || !fact || current.isUnconfirmed) continue;
+          if (!fact || chatId) return;
           const { text, at, sources } = fact;
           const runId = `receipt-${evidenceId}`;
-          saves.push(
-            deliver({
-              objective: current,
-              check: {
-                runId,
-                at,
-                claimedAt: at,
-                dueAt: at,
-                text,
-                outcome: "completed",
-                author: { by: "overseer", sources },
-              },
-              message: text,
-              eventId: `own-post:objective:${id}:${runId}`,
-            }),
-          );
-        }
-        return saves;
-      })
-      .immediate();
-    for (const notify of publish) notify();
+          return deliver({
+            objective: current,
+            check: {
+              runId,
+              at,
+              claimedAt: at,
+              dueAt: at,
+              text,
+              outcome: "completed",
+              author: { by: "overseer", sources },
+            },
+            message: report?.evidenceId === evidenceId ? (report.message ?? text) : text,
+            eventId: `own-post:objective:${id}:${runId}`,
+          });
+        })
+        .immediate();
+      publish?.();
+    }
   }
 
   /** A cut-off run, a paused owner or a lost stream can leave no assistant message. A receipt
@@ -662,7 +689,7 @@ export class ObjectiveWakes {
     let posted: RoutineOutcome | undefined;
     let result: ObjectiveRunResult;
     try {
-      const prepared = this.#prepare(run, objective, dueAt);
+      const prepared = this.#prepare(run, objective, dueAt, order.only);
       if (order.only) prepared.orderOnly = true;
       if (receipt) prepared.receipt = receipt;
       prepared.postPurchase = (proposal) => {
@@ -825,6 +852,12 @@ export class ObjectiveWakes {
           )
             record.questionEventId = current.waitingFor.eventId;
         }
+        if (message && this.#runner.deliver && current.limits.some((l) => l.grant) && !decision.end)
+          record.toOwner = message;
+        if (decision.passReply && record.receipt && record.outcome === "completed") {
+          const receipt = this.#store.nextReceipt(id);
+          if (receipt?.evidenceId === record.receipt) this.#runner.passReply?.(current, receipt);
+        }
         this.#store.recordCheck(id, record);
         const objective = this.#store.readable(id);
         if (!objective || objective.lastCheck?.isRemoved) return;
@@ -841,13 +874,22 @@ export class ObjectiveWakes {
       .immediate();
   }
 
-  #prepare(run: OpenRun, objective: Objective, dueAt: string): PreparedObjectiveRun {
+  #prepare(
+    run: OpenRun,
+    objective: Objective,
+    dueAt: string,
+    orderOnly: boolean,
+  ): PreparedObjectiveRun {
     const { id } = objective;
     const { signal } = run.abort;
     const origin = this.#store.origin(objective);
     run.reply = this.#store.lastReply(id);
     const tools = chooseObjectiveTools(
-      this.#runner.offers(objective, signal, origin, (current) => run.seen.push(current)),
+      this.#runner
+        .offers(objective, signal, origin, (current) => run.seen.push(current))
+        .map((offer) =>
+          orderOnly && offer.grant ? Object.assign({}, offer, { grant: undefined }) : offer,
+        ),
       objective,
     );
     const by = (drawnOn: RunSources) => {
@@ -887,6 +929,20 @@ export class ObjectiveWakes {
             signal: call.signal ? AbortSignal.any([signal, call.signal]) : signal,
           });
         },
+      },
+      newFacts: (revision) => {
+        const current = this.#store.readable(id);
+        if (
+          !current ||
+          current.revision <= revision ||
+          this.#store.ownerRevision(id) > revision ||
+          !isObjectiveOpen(current) ||
+          isHeld(current)
+        )
+          return;
+        const shown = seenByOthers(current, { withPlan: true });
+        run.seen.push(shown);
+        return shown;
       },
       read: (wanted = id) =>
         read(wanted, (current) => seenByOthers(current, { withPlan: wanted === id })),

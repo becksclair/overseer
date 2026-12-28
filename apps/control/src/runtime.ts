@@ -413,6 +413,7 @@ import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts
 import { MessageWakes } from "./message-wakes.ts";
 import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
+import { ObjectiveMessages } from "./objective-messages.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
 import { ObjectiveBookings } from "./objective-bookings.ts";
 import { GoalCalls } from "./phone-errand-goal.ts";
@@ -1408,6 +1409,7 @@ export type OperatorRuntimeOptions = Omit<
   /** The zone the phone line's calendar is kept in. */
   phoneTimeZone?: string;
   whatsappRead?: WhatsAppRead;
+  whatsappCall?: import("./portable-mcp-pool.ts").PortableMcpPool["callTool"];
   whatsappEnabled?: () => boolean | undefined;
   readWhatsAppAudio?: (itemId: string) => Promise<Buffer>;
   backgroundChecksEnabled?: boolean;
@@ -6954,17 +6956,31 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const bookings = new ObjectiveBookings(ledger.database, ledger.objectives);
   const purchases = ledger.objectives.purchases;
+  const objectiveMessages =
+    options.objectiveBrain && options.whatsappRead && options.whatsappCall
+      ? new ObjectiveMessages(ledger, options.whatsappRead, options.whatsappCall, whatsappAvailable)
+      : undefined;
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
       brainObjectiveRunner({
         ...options.objectiveBrain,
         purchases,
+        messages: objectiveMessages,
+        timeZone: () => options.ownerClock?.timeZone,
+        passReply(objective, receipt) {
+          objectiveMessages?.passReply(objective.id, receipt.receiptId, messageWakes);
+        },
         offers: objectiveLookups({
           bookings,
           phone: () => outboundErrands,
           ...options.objectiveBrain,
           purchases,
+          grants: ledger.objectives.grants,
+          messages: objectiveMessages,
+          timeZone: () => options.ownerClock?.timeZone,
+          calendar: (id, current) =>
+            options.phoneCalendar?.(id, ledger.phoneLineSettings(), current),
           reads: (sessionId, signal) => ownerReads(options, ledger, { sessionId, signal }),
         }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
@@ -11308,7 +11324,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 const open = objectiveBrief(objectives, service.checkingObjective);
                 return {
                   text: [
-                    "You can use the Brain to start or change lasting work, look into it and answer here. A run can research and alert the owner. If asked to buy, explain up front that it cannot buy automatically yet.",
+                    "Use the Brain for lasting work and to stop it immediately on request. For one goal, explain what you will arrange and whom you will contact. A clear complete instruction or one confirmation covers work within those terms, including any authorized purchase. Check which tools are connected before promising a call or booking. Para un objetivo, explica qué vas a gestionar y con quién. Basta un encargo claro y completo o una confirmación. Si te piden parar, hazlo de inmediato.",
                     open,
                   ]
                     .filter(Boolean)
@@ -16244,6 +16260,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             data.chat_kind === "direct"
             ? messageWakes
             : undefined,
+          data.chat_kind === "direct" ? objectiveMessages : undefined,
         ),
     );
     if (!fresh.length || delivery === "badge") return;

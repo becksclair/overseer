@@ -35,7 +35,7 @@ import { ObjectiveGrants, checkWithdrawals } from "./objective-grants.ts";
 import {
   ObjectivePurchases,
   phonePurchaseSource,
-  withdrawPurchase,
+  withdrawPermissions,
 } from "./objective-purchase-store.ts";
 import {
   clipAtWordBoundary,
@@ -211,6 +211,7 @@ export type ObjectiveDecision = {
   end?: Omit<ObjectiveEnd, "expectedRevision">;
   message?: string;
   paymentQuestion?: boolean;
+  passReply?: boolean;
   reportsFailure?: boolean;
   failureSummary?: string;
   unfinished?: Objective["unfinished"];
@@ -237,12 +238,27 @@ export class ObjectiveStore {
     database.exec(`CREATE TABLE IF NOT EXISTS objective_receipts (
       objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
       receipt_id TEXT NOT NULL, evidence_id TEXT NOT NULL, pending INTEGER NOT NULL DEFAULT 1,
-      chat_id TEXT, message_id TEXT,
+      chat_id TEXT, message_id TEXT, fallback TEXT, explain INTEGER NOT NULL,
       PRIMARY KEY (objective_id, receipt_id)
     ) STRICT;
     CREATE INDEX IF NOT EXISTS pending_objective_receipts ON objective_receipts(objective_id) WHERE pending=1`);
+    database.exec(`CREATE TABLE IF NOT EXISTS objective_owner_revisions (
+      objective_id TEXT PRIMARY KEY REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL
+    ) STRICT`);
     this.grants = new ObjectiveGrants(database, this, () => now().getTime());
     this.purchases = new ObjectivePurchases(database, this, () => now().getTime());
+  }
+
+  /** Only a change by the owner supersedes instructions. Evidence and reports have their own revisions. */
+  ownerRevision(id: string): number {
+    return (
+      this.#database
+        .query<{ revision: number }, [string]>(
+          "SELECT revision FROM objective_owner_revisions WHERE objective_id=?",
+        )
+        .get(id)?.revision ?? 0
+    );
   }
 
   /** Not there while the move to the main conversation could not be made. */
@@ -285,6 +301,10 @@ export class ObjectiveStore {
       sources?: Sources;
       at?: string;
       reply?: { chatId: string; messageId: string };
+      fallback?: string;
+      explain?: boolean;
+      /** The running check is already looking at this result. */
+      observed?: boolean;
     },
   ): boolean {
     return inOneTransaction(this.#database, () => {
@@ -298,9 +318,17 @@ export class ObjectiveStore {
       );
       const saved = this.#database
         .query(
-          "INSERT OR IGNORE INTO objective_receipts(objective_id,receipt_id,evidence_id,chat_id,message_id) VALUES(?,?,?,?,?)",
+          "INSERT OR IGNORE INTO objective_receipts(objective_id,receipt_id,evidence_id,chat_id,message_id,fallback,explain) VALUES(?,?,?,?,?,?,?)",
         )
-        .run(id, receiptId, fact.id, reply?.chatId ?? null, reply?.messageId ?? null);
+        .run(
+          id,
+          receiptId,
+          fact.id,
+          reply?.chatId ?? null,
+          reply?.messageId ?? null,
+          receipt.fallback ?? null,
+          Number(!!receipt.explain),
+        );
       if (!saved.changes) return false;
       const changed: Objective = {
         ...current,
@@ -308,7 +336,8 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: "overseer",
       };
-      this.#save(this.#wakeForReceipt(changed, now));
+      if (receipt.observed) this.received(id, fact.id);
+      this.#save(receipt.observed ? changed : this.#wakeForReceipt(changed, now));
       return true;
     });
   }
@@ -333,15 +362,26 @@ export class ObjectiveStore {
 
   nextReceipt(id: string) {
     return this.#database
-      .query<{ evidenceId: string; chatId: string | null; messageId: string | null }, [string]>(
-        "SELECT evidence_id AS evidenceId,chat_id AS chatId,message_id AS messageId FROM objective_receipts WHERE objective_id=? AND pending=1 ORDER BY rowid LIMIT 1",
+      .query<
+        {
+          receiptId: string;
+          evidenceId: string;
+          chatId: string | null;
+          messageId: string | null;
+          explain: number;
+        },
+        [string]
+      >(
+        "SELECT receipt_id AS receiptId,evidence_id AS evidenceId,chat_id AS chatId,message_id AS messageId,explain FROM objective_receipts WHERE objective_id=? AND pending=1 ORDER BY rowid LIMIT 1",
       )
       .get(id);
   }
 
   received(id: string, evidenceId: string) {
     this.#database
-      .query("UPDATE objective_receipts SET pending=0 WHERE objective_id=? AND evidence_id=?")
+      .query(
+        "UPDATE objective_receipts SET pending=0, fallback=NULL WHERE objective_id=? AND evidence_id=?",
+      )
       .run(id, evidenceId);
   }
 
@@ -474,7 +514,9 @@ export class ObjectiveStore {
       const changed = this.#apply(current, next ? { next } : {}, author, now);
       const granted = this.grants.allow(changed, input.grant, author, now);
       const objective = input.purchase
-        ? this.purchases.allow(granted, input.purchase, author, now)
+        ? this.purchases.allow(granted, input.purchase, author, now, {
+            purchaseGrantId: granted.limits.find((item) => item.grant)!.id,
+          })
         : granted;
       return { objective: this.#save(withoutTellingIds(objective, current)) };
     });
@@ -507,7 +549,9 @@ export class ObjectiveStore {
       return {
         objective: this.#save(
           withoutTellingIds(
-            this.purchases.allow(changed, input.terms, author, now, input.afterOrders),
+            this.purchases.allow(changed, input.terms, author, now, {
+              afterOrders: input.afterOrders,
+            }),
             current,
           ),
         ),
@@ -707,6 +751,13 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: "overseer",
       };
+      if (check.toOwner && !isRemoved && !isDiscarded) {
+        const sent = newEvidence(
+          { text: "Sent to the owner: " + check.toOwner, sources: [] },
+          stamper(author, check.at, current.evidence),
+        );
+        checked.evidence = [...current.evidence, sent];
+      }
       if (
         check.receipt &&
         outcome === "completed" &&
@@ -715,9 +766,16 @@ export class ObjectiveStore {
         !isDiscarded
       ) {
         this.received(id, check.receipt);
-        if (this.nextReceipt(id) && isObjectiveOpen(checked) && !isHeld(checked))
-          return this.#save(this.#wakes({ ...checked, nextWakeAt: now }, now));
       }
+      // A receipt can arrive after this check took its snapshot, including the first reply.
+      if (
+        outcome === "completed" &&
+        !check.unfinished &&
+        isObjectiveOpen(checked) &&
+        !isHeld(checked) &&
+        this.nextReceipt(id)
+      )
+        return this.#save(this.#wakes({ ...checked, nextWakeAt: now }, now));
       if (check.unfinished && outcome === "completed" && isDue(checked, check.dueAt)) {
         // This is still the same look, even on the end date. Preserve any question and cadence.
         const nextWakeAt = new Date(
@@ -753,6 +811,11 @@ export class ObjectiveStore {
         )
           throw new Refused({ ok: false, reason: "source_unavailable" });
         const made = work(this.#now().toISOString());
+        if (this.#isOwner(author))
+          this.#database
+            .query(`INSERT INTO objective_owner_revisions VALUES (?,?)
+            ON CONFLICT(objective_id) DO UPDATE SET revision=excluded.revision`)
+            .run(made.objective.id, made.objective.revision);
         return { ok: true as const, ...made, objective: shownTo(author, made.objective) };
       });
     } catch (error) {
@@ -937,6 +1000,7 @@ const DAEMON: ObjectiveAuthor = { by: "overseer" };
 /** What a run hands back, in the words of whoever made it. */
 export type CheckRecord = {
   receipt?: string;
+  toOwner?: string;
   runId: string;
   /** The wake that it was for. */
   dueAt: string;
@@ -1112,7 +1176,7 @@ function linkTurns(database: Database, objective: Objective): void {
 /** Writes the next revision with its pointer. Belongs in a transaction. */
 function saveObjective(database: Database, changed: Objective): Objective {
   const objective = objectiveSchema.parse({
-    ...withBoundedTurns(withdrawPurchase(changed)),
+    ...withBoundedTurns(withdrawPermissions(changed)),
     revision: changed.revision + 1,
   });
   const { id, state, nextWakeAt, updatedAt } = objective;

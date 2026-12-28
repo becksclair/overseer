@@ -132,7 +132,10 @@ export const objectiveLimitSchema = objectiveStampSchema.extend({
   id,
   ...limitFields,
   purchase: purchaseTermsSchema.optional(),
+  /** If this order was confirmed as part of arranging the goal. */
+  purchaseGrantId: id.optional(),
   grant: objectiveGrantSchema.optional(),
+  previousGrant: objectiveGrantSchema.optional(),
 });
 export type ObjectiveLimit = z.infer<typeof objectiveLimitSchema>;
 

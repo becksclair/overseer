@@ -115,7 +115,7 @@ The daemon offers these reads through `ownerReads`. It can read a synced vault w
 A paired Android phone updates the daemon’s copy of its shared calendar when the calendar changes. The daemon keeps the latest shared location with the time of the fix. For an older observation it can ask the phone to refresh it by silent push. A fresh fix while the app is closed needs Android’s background permission. If the phone cannot answer, Kate gives the age of what she has. No observation means she does not know.
 
 - **Off switch:** the owner can turn this off. No model then runs unasked outside a call.
-- **What she may do:** read, look things up and write to the owner. A wake cannot send, buy, book, change or delete anything, and it cannot open an approval card. If the owner takes up a suggestion, that reply is an ordinary owner turn.
+- **What she may do:** read, look things up and write to the owner. An ordinary wake cannot act on the owner’s behalf or open an approval card. A goal with the permission below can act within its terms. If the owner takes up a suggestion, that reply is an ordinary owner turn.
 - **Delivery:** her message appears in the chat and as a phone alert. The `assistant_message` notice names the assistant and opens that turn. Older apps get an update without job status and can read the message in the inbox.
 - **Reliability:** wakes use the durable run entry point from ADR 0004. A burst becomes one wake, and one cause wakes her at most once across reconnects and restarts. She sees what she already suggested, so she does not repeat it.
 - **Privacy:** the text and context used go to the provider of the main model. Settings must say so next to the switch.
@@ -172,16 +172,13 @@ What she needs is often not in her context: a note, an older call, opening hours
 - **Kate decides and writes.** A subagent never messages the owner. She waits for what her answer depends on, and drops the suggestion if the answer comes too late to be useful.
 - **When the facts change** or the owner turns this off, open lookups that no longer matter are cancelled.
 
-#### Later: "Handle this entirely on your end"
+#### Amended on 28 December 2026 — “Handle this entirely on your end”
 
-For now a wake only reads and suggests. The owner intends to let Kate finish some goals alone: act, write to people, and report when it is done. The design leaves room for that and does not enable it.
+The owner can entrust one goal to Kate. She says what she will do and whom she will contact, and the owner confirms once in the conversation. A clear instruction that already covers both counts. Only the owner's own words can give or extend this permission.
 
-- The owner grants it in their own turn, for one goal. Kate records her understanding as structured data: what she may do, whom she may contact, what she may share, how much she may spend and when it ends. `phoneErrandPolicySchema` already does this for phone calls and is the starting point.
-- Wakes that belong to the goal may then act within that grant without a card for each step. Anything outside it comes back to the owner.
-- The grant is visible and can be withdrawn at once. A message from someone else can supply facts, but never widen it.
-- She reports what she did and what it led to.
+An ordinary card still covers one effect. The goal carries a different kind of permission. Its wakes can write to the agreed people, settle details, make the booking and put the arrangement in the owner's calendar. Kate records the owner's limits on sharing, spending and time when given. Silence on any of these adds no limit. A paid commitment also uses the permission to buy in [ADR 0006](0006-persistent-objectives.md#authority). The same owner turn can confirm both.
 
-This is a separate decision with its own tests, because it changes the rule that one approval covers one effect.
+The owner sees the agreement in the goal and can stop it from chat, a call or the goal view. A reply can change the facts, never the agreement. Kate keeps progress in the goal and writes in chat with the outcome, or when she needs the owner to resolve something. No yes/no card.
 
 ### 6. Models, lanes and devices
 
@@ -223,7 +220,7 @@ A request that is using the source at that moment stops and is not sent again. T
 
 - Calls with other people keep the `external_phone` fence. They receive a short task brief and return an outcome. Such a call starts with nothing of the owner's conversation, jobs or memory, also in a session the owner called from before. The owner's passphrase counts for one call.
 - Public personas learn nothing private.
-- One exact approval covers one exact effect, on whichever device it was given.
+- One approval card covers one exact effect, on whichever device it was answered. A confirmed grant belongs to one goal.
 - A task reaches the operator at most once.
 - A client's connection alone never grants a revoked or different device any authority.
 - Instructions are never interpreted with patterns or keywords.

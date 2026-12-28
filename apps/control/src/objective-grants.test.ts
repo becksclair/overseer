@@ -57,7 +57,7 @@ function setup() {
   };
 }
 
-test("only the owner's turn grants authority, bound to this revision and exact contact", () => {
+test("only the owner grants authority, bound to their latest instructions and the exact contact", () => {
   const { store, id, revision, allow } = setup();
   expect(
     store.allowGrant(id, { grant, expectedRevision: revision }, { by: "kate", sources: [] }),
@@ -78,6 +78,16 @@ test("only the owner's turn grants authority, bound to this revision and exact c
       { by: "kate", sources: [] },
     ),
   );
+  expect(grants.permission(current)?.terms).toEqual(grant);
+  expect(store.ownerRevision(id)).toBe(current.revision);
+  const updated = ok(
+    store.update(
+      id,
+      { expectedRevision: store.read(id)!.revision, latest: { text: "Friday only" } },
+      { by: "user" },
+    ),
+  );
+  expect(store.ownerRevision(id)).toBe(updated.revision);
   expect(grants.permission(current)).toBeUndefined();
 });
 
@@ -89,6 +99,8 @@ test("pause withdraws immediately and resuming cannot replay the old turn", asyn
   store.grants.onWithdrawal(id, live.id, () => stopped++);
   const paused = ok(store.pause(id, { expectedRevision: current.revision }, author));
   expect(store.grants.current(id)).toBeUndefined();
+  expect(paused.limits[0]?.previousGrant).toEqual(grant);
+  expect(paused.limits[0]?.grant).toBeUndefined();
   await Promise.resolve();
   expect(stopped).toBe(1);
   const resumed = ok(

@@ -321,17 +321,44 @@ export function ObjectiveView({
       {limits.length > 0 && (
         <Section title="Your limits">
           <ul className="objectives__limits">
-            {limits.map((limit) => (
-              <li key={limit.id}>
-                {limit.text}
-                {limit.spend && (
-                  <span className="objectives__quiet">
-                    {" "}
-                    · Spends at most {amountText(limit.spend)}
-                  </span>
-                )}
-              </li>
-            ))}
+            {limits.map((limit) => {
+              const terms = limit.grant ?? limit.previousGrant;
+              const spend = limit.spend ?? terms?.spend;
+              return (
+                <li key={limit.id}>
+                  {limit.text}
+                  {terms && (
+                    <div className="objectives__quiet">
+                      {limit.previousGrant && <strong>Past agreement · </strong>}
+                      {terms.actions.join(", ")}
+                      {terms.contacts.map((contact, index) => {
+                        if ("role" in contact) return <div key={index}>{contact.role}</div>;
+                        const target = contact.destination;
+                        const address =
+                          target.kind === "phone"
+                            ? target.number
+                            : target.kind === "whatsapp"
+                              ? target.chatId
+                              : target.origin;
+                        return (
+                          <div key={index}>
+                            {contact.name} · {address}
+                          </div>
+                        );
+                      })}
+                      {terms.sharing && <div>Sharing · {terms.sharing}</div>}
+                      {terms.expires && <div>Until {new Date(terms.expires).toLocaleString()}</div>}
+                    </div>
+                  )}
+                  {spend && (
+                    <span className="objectives__quiet">
+                      {" "}
+                      · {limit.previousGrant ? "Limit was" : "Spends at most"} {amountText(spend)}
+                    </span>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </Section>
       )}

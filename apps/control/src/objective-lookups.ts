@@ -1,4 +1,8 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { OBJECTIVE_MESSAGE_TOOLS, type ObjectiveMessages } from "./objective-messages.ts";
+import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+import type { ObjectiveGrants } from "./objective-grants.ts";
+import { goalCalendar } from "./objective-calendar.ts";
 import type { Browse } from "./objective-browse.ts";
 import { BOOKING_RESULT, type ObjectiveBookings } from "./objective-bookings.ts";
 import { GOAL_CALL } from "./phone-errand-goal.ts";
@@ -52,6 +56,8 @@ const reserved = new Set<string>([
   BOOKING_RESULT,
   GOAL_CALL,
   ...OBJECTIVE_BROWSER_TOOLS,
+  ...OBJECTIVE_MESSAGE_TOOLS,
+  paCalendarCreateEventToolName,
   "find_nearby_place",
   "open_evidence",
   "open_kept_out",
@@ -67,6 +73,10 @@ export function objectiveLookups(options: {
   bookings?: ObjectiveBookings;
   phone?: () => OutboundErrandOrchestrator | undefined;
   purchases?: ObjectivePurchases | undefined;
+  messages?: ObjectiveMessages | undefined;
+  grants?: ObjectiveGrants;
+  timeZone?: () => string | undefined;
+  calendar?: (id: string, current: () => boolean) => OperatorToolBinding | undefined;
   reads?: (id: string, signal: AbortSignal) => OperatorToolBinding;
 }) {
   return (
@@ -99,6 +109,12 @@ export function objectiveLookups(options: {
       offers.push(
         objectiveBrowser(options.browse, options.purchases, objective, undefined, onSeen),
       );
+    if ("limits" in objective && options.messages) offers.push(options.messages.offer(objective));
+    if ("limits" in objective && objective.limits.some((limit) => limit.grant)) {
+      const current = () => !signal.aborted && !!options.grants?.permission(objective);
+      const calendar = current() && options.calendar?.(id, current);
+      if (calendar) offers.push(goalCalendar(id, calendar, current, options.timeZone?.()));
+    }
     if (options.reads) {
       const binding = options.reads(id, signal);
       offers.push({

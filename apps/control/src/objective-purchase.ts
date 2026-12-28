@@ -1,5 +1,6 @@
 import {
   objectiveUpdateSchema,
+  objectiveGrantSchema,
   purchaseTermsSchema,
   type Sources,
   type TurnRef,
@@ -27,6 +28,16 @@ export const allowPurchaseSchema = objectiveUpdateSchema
       ),
   });
 
+export const allowGrantSchema = allowPurchaseSchema
+  .pick({ id: true, expectedRevision: true, next: true })
+  .extend({
+    action: z.literal("allow_grant"),
+    grant: objectiveGrantSchema,
+    terms: purchaseTermsSchema
+      .optional()
+      .describe("For a paid booking, the order the owner authorized in this same conversation."),
+  });
+
 export type ObjectiveLine = {
   callId: () => Promise<string | undefined>;
   afterHangUp: () => boolean;
@@ -43,7 +54,7 @@ export const missingPhoneTurn = (line: ObjectiveLine) =>
 export async function allowPurchase(
   ledger: Ledger,
   thread: ThreadObjectives,
-  request: z.output<typeof allowPurchaseSchema>,
+  request: z.output<typeof allowPurchaseSchema | typeof allowGrantSchema>,
   sources: Sources,
   turn: () => TurnRef | TurnRef[] | undefined,
   browse: Browse | undefined,
@@ -59,15 +70,15 @@ export async function allowPurchase(
   };
   const unavailable = {
     kind: "denied",
-    reason:
-      "The confirmation service could not check this request. Retry allow_purchase yourself. Do not ask the owner to confirm again.",
+    reason: `The confirmation service could not check this request. Retry ${request.action} yourself. Do not ask the owner to confirm again.`,
   };
   if (!judge) return unavailable;
   const requestTurns = () => {
     const current = turn();
     return Array.isArray(current) ? current : current ? [current] : [];
   };
-  const { id, terms, expectedRevision, next, anotherOrder } = request;
+  const { id, terms, expectedRevision, next } = request;
+  const anotherOrder = request.action === "allow_purchase" && request.anotherOrder;
   const opened = thread.read(id);
   if (!opened) return { kind: "denied" as const, reason: "No such objective" };
   if (opened.objective.isUnconfirmed)
@@ -91,11 +102,11 @@ export async function allowPurchase(
         "The order already went through. Tell the owner. Only an informed request for another purchase can start one.",
     },
   });
-  if (bought().length && !anotherOrder) return alreadyBought();
+  if (terms && bought().length && !anotherOrder) return alreadyBought();
   // Check connectivity concurrently, but even a stalled relay cannot delay the grant.
   let ready: boolean | undefined = browse ? undefined : false;
   const probe = new AbortController();
-  if (browse)
+  if (browse && terms)
     void browserReady(browse, AbortSignal.any([signal, probe.signal])).then((value) => {
       ready = value;
     });
@@ -132,7 +143,9 @@ export async function allowPurchase(
           turn: words.map((word) => withoutCredentials(word.text)).join("\n"),
           at: words.at(-1)!.at,
           timeZone,
-          terms,
+          ...(request.action === "allow_grant"
+            ? { grant: request.grant, goal: opened.objective.goal, ...(terms && { terms }) }
+            : { terms: request.terms }),
           ...(anotherOrder && orders.length && { previousOrders: orders }),
         },
         signal,
@@ -157,19 +170,24 @@ export async function allowPurchase(
   } finally {
     probe.abort();
   }
-  if (bought().some((row) => !orders.some((order) => order.attempt === row.attempt)))
+  if (terms && bought().some((row) => !orders.some((order) => order.attempt === row.attempt)))
     return alreadyBought();
-  const { sources: sourceLabels, ...data } = thread.change(
-    "allowPurchase",
-    { turn: from, earlier: turns.slice(0, -1), sources, ...(phoneCall && { phoneCall }) },
-    id,
-    {
+  const by = { turn: from, earlier: turns.slice(0, -1), sources, ...(phoneCall && { phoneCall }) };
+  if (request.action === "allow_grant") {
+    const { sources: sourceLabels, ...data } = thread.change("allowGrant", by, id, {
       expectedRevision,
-      terms,
       next,
-      ...(anotherOrder && { afterOrders: orders.map((order) => order.attempt) }),
-    },
-  );
+      grant: request.grant,
+      ...(terms && { purchase: terms }),
+    });
+    return { kind: "untrusted", source: "objective", sourceLabels, data };
+  }
+  const { sources: sourceLabels, ...data } = thread.change("allowPurchase", by, id, {
+    expectedRevision,
+    terms: request.terms,
+    next,
+    ...(anotherOrder && { afterOrders: orders.map((order) => order.attempt) }),
+  });
   return {
     kind: "untrusted",
     source: "objective",
