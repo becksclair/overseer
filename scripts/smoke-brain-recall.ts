@@ -8,10 +8,7 @@ import {
 } from "../packages/brain-operator/src/testing/codex-sse-fixture.ts";
 import type { EventEnvelope } from "../packages/protocol/src/index.ts";
 
-export function taskEnd(
-  socket: WebSocket,
-  request: Pick<ReturnType<typeof task>, "sessionId" | "connectionEpoch" | "commandId" | "taskId">,
-) {
+export function taskEnd(socket: WebSocket, request: ReturnType<typeof task>) {
   return new Promise<EventEnvelope>((resolve) => {
     function receive({ data }: MessageEvent) {
       const frame = JSON.parse(String(data));
@@ -40,12 +37,9 @@ export async function startBrainRecall(home: string, cleanup: DisposableStack) {
   const instruction = 'call:memory_recall {"query":"Synthetic query"}';
   const codex = startCodexSseFixture();
   cleanup.defer(codex.stop);
-  // The daemon searches with the words of the request first, and then the tool does. Hold the answer
-  // after the tool call. Cancelling there exercises the return path without producing any assistant
-  // text for the daemon's external reply judges.
-  const memory = startHindsightStub((recalls) => {
-    if (recalls === 2) codex.holdUntilDisconnect(instruction);
-  });
+  // Hold the answer after the tool call. Cancelling there exercises the return path without
+  // producing any assistant text for the daemon's external reply judges.
+  const memory = startHindsightStub(() => codex.holdUntilDisconnect(instruction));
   cleanup.defer(memory.stop);
   return {
     environment: {
@@ -57,11 +51,7 @@ export async function startBrainRecall(home: string, cleanup: DisposableStack) {
     },
     async recall(socket: WebSocket, sessionId: string, epoch: number) {
       // The first task must fail unsent. Keep any unexpected response away from reply judges.
-      // It is kept out of memory, so nothing is searched for it.
-      const probe = {
-        ...task(sessionId, epoch, "without-grant", "Check admission"),
-        ingestionPolicy: "exclude",
-      } as const;
+      const probe = task(sessionId, epoch, "without-grant", "Check admission");
       codex.holdUntilDisconnect(probe.payload.instruction);
       const firstRequest = codex.nextRequest();
       const refused = taskEnd(socket, probe);
@@ -118,8 +108,8 @@ export async function startBrainRecall(home: string, cleanup: DisposableStack) {
         throw new Error("Expected the recall task to be cancelled");
     },
     verify() {
-      if (memory.recalls !== 2 || codex.requests.length !== 2 || codex.cancelled !== 1)
-        throw new Error("Expected two recalls, one return to the Brain and one cancelled response");
+      if (memory.recalls !== 1 || codex.requests.length !== 2 || codex.cancelled !== 1)
+        throw new Error("Expected one recall, one return to the Brain and one cancelled response");
     },
   };
 }

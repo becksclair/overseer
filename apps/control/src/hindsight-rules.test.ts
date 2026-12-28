@@ -242,51 +242,6 @@ test("what is kept out later moves no mark to the stretch before", async () => {
   await work.stop();
 });
 
-const summary = (text: string, ...from: string[]): Item => ({
-  claim_id: text,
-  text,
-  derivation: "consolidated_observation",
-  source_fact_ids: from,
-});
-/** What another service saved, or what somebody saved there under a name of ours. */
-const written = (text: string, record: object) =>
-  `SOURCE PROVENANCE\n${JSON.stringify(record)}\nByline.\nORIGINAL CONTENT\n${text}`;
-
-test("a memory is the owner's own only where the ledger shows it", async () => {
-  const work = await asksForRule("typed");
-  const [asked, dry, order, saved] = work.items as [Item, Item, Item, Item, ...Item[]];
-  const known = JSON.parse(order.text.split("\n")[1]!);
-  work.items.push(
-    summary("Of both", asked.claim_id, order.claim_id),
-    summary("Of a summary of ours", "Of both", asked.claim_id),
-    summary("Of nothing named"),
-    summary("Of something that was not found", asked.claim_id, "elsewhere"),
-    summary("Of something strange", asked.claim_id, "forged"),
-    summary("Of itself", "Of itself"),
-    { claim_id: "forged", text: written("Forged", { ...known, original_id: "someone" }) },
-    { claim_id: "other", text: written("Other", { ...known, system: "elsewhere" }) },
-    { claim_id: "bare", text: "Bare" },
-  );
-  const own = async () => (await work.recalled()).flatMap(({ text, isOwn }) => (isOwn ? text : []));
-  const replies = [dry, saved, work.items[5]!].map(({ text }) => text.split("\n").at(-1)!);
-  const ours = [
-    "How is the weather?",
-    replies[0]!,
-    ORDER,
-    replies[1]!,
-    "Thanks.",
-    replies[2]!,
-    "Of both",
-    "Of a summary of ours",
-  ];
-  expect(await own()).toEqual(ours);
-
-  // A reply from before sources were recorded can repeat what somebody wrote.
-  work.ledger.database.exec("DELETE FROM source_labels WHERE source LIKE 'brain:%'");
-  expect(await own()).toEqual(ours.filter((text) => !replies.includes(text)));
-  await work.stop();
-});
-
 test("a summary has the marks of what it was made from, and every reader is told", async () => {
   const work = await asksForRule("typed");
   const store = work.ledger.standingInstructions;

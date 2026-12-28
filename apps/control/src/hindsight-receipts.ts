@@ -2,7 +2,6 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { skipSpeech } from "./hindsight-live.ts";
 import { hindsightDocumentId } from "./hindsight-memory.ts";
-import { hasSourceLabels } from "./source-labels.ts";
 
 export type HindsightScope = { sessionId: string; threadGeneration: number };
 type RetainOrigin = "tool" | "capture";
@@ -22,9 +21,6 @@ type HindsightReceipt = {
   contentDigest: string;
   status: "reserved" | RetainOutcome;
 };
-
-/** One that was saved, by the ID of its request and when it was said. */
-type Statement = { id: string; at: string };
 
 export function hindsightRequestId(scope: HindsightScope, origin: RetainOrigin, callId: string) {
   return createHash("sha256")
@@ -232,68 +228,15 @@ export class HindsightReceipts {
    * said, however that time is written. One is left out if the ledger no longer has what was said,
    * or never knew it.
    */
-  spoken(statements: readonly Statement[]) {
-    return this.#saidWhere(
-      statements,
-      `
-        SELECT created_at AS at FROM session_events
-        WHERE session_id = ?1 AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
-          AND event_id >= 'voice:' AND event_id < 'voice;'
-          AND created_at IN (SELECT value FROM json_each(?2))
-        UNION
-        SELECT committed_at FROM brain_transcript_entries
-        WHERE voice_session_id = ?1 AND capture_role = 'user'
-          AND committed_at IN (SELECT value FROM json_each(?2))
-          AND payload ->> '$.commandId' IN (
-            SELECT command_id FROM delegations WHERE session_id = ?1
-            UNION SELECT steer_id FROM delegation_steers WHERE session_id = ?1)
-      `,
-    );
-  }
-
-  /**
-   * Which of these statements the ledger shows to be from the owner's own conversation, with
-   * everything known that they drew on. The owner's words are their own. A reply counts only if its
-   * sources were recorded, because an older one can repeat what somebody wrote without saying so.
-   */
-  owners(statements: readonly (Statement & { role?: "user" | "assistant" })[]) {
-    const by = (role: "user" | "assistant") => statements.filter((one) => one.role === role);
-    const said = this.#kept(by("user")).map(({ id }) => id);
-    if (!hasSourceLabels(this.database)) return new Set(said);
-    const answered = this.#saidWhere(
-      by("assistant"),
-      `
-        SELECT created_at AS at FROM session_events
-        JOIN source_labels l ON l.session_id = session_events.session_id AND l.source = event_id
-        WHERE session_events.session_id = ?1 AND event_type = 'AssistantTurnFinal'
-          AND event_id >= 'voice:' AND event_id < 'voice;'
-          AND created_at IN (SELECT value FROM json_each(?2))
-        UNION
-        SELECT committed_at FROM brain_transcript_entries
-        JOIN source_labels l ON l.session_id = voice_session_id
-          AND l.source = 'brain:' || thread_generation || ':' || sequence
-        WHERE voice_session_id = ?1 AND capture_role = 'assistant'
-          AND committed_at IN (SELECT value FROM json_each(?2))
-      `,
-    );
-    return new Set([...said, ...answered]);
-  }
-
-  /** Those that were saved from a conversation, with which one. */
-  #kept(statements: readonly Statement[]) {
-    if (!statements.length) return [];
-    return this.database
+  spoken(statements: readonly { id: string; at: string }[]): ReadonlySet<string> {
+    const spoken = new Set<string>();
+    if (!statements.length) return spoken;
+    const kept = this.database
       .query<{ id: string; sessionId: string }, [string]>(`
         SELECT request_id AS id, session_id AS sessionId FROM hindsight_retain_receipts
         WHERE origin = 'capture' AND request_id IN (SELECT value FROM json_each(?))
       `)
       .all(JSON.stringify(statements.map(({ id }) => id)));
-  }
-
-  /** Those of them that were said at one of the times that `times` finds for their session. */
-  #saidWhere(statements: readonly Statement[], times: string): ReadonlySet<string> {
-    const found = new Set<string>();
-    const kept = this.#kept(statements);
     const saidAt = new Map(statements.map(({ id, at }) => [id, Date.parse(at)]));
     for (const sessionId of new Set(kept.map((record) => record.sessionId))) {
       const records = kept.filter((record) => record.sessionId === sessionId);
@@ -302,15 +245,27 @@ export class HindsightReceipts {
         const at = saidAt.get(id)!;
         return Number.isNaN(at) ? [] : [new Date(at).toISOString()];
       });
-      const at = new Set(
+      const times = new Set(
         this.database
-          .query<{ at: string }, [string, string]>(times)
+          .query<{ at: string }, [string, string]>(`
+            SELECT created_at AS at FROM session_events
+            WHERE session_id = ?1 AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+              AND event_id >= 'voice:' AND event_id < 'voice;'
+              AND created_at IN (SELECT value FROM json_each(?2))
+            UNION
+            SELECT committed_at FROM brain_transcript_entries
+            WHERE voice_session_id = ?1 AND capture_role = 'user'
+              AND committed_at IN (SELECT value FROM json_each(?2))
+              AND payload ->> '$.commandId' IN (
+                SELECT command_id FROM delegations WHERE session_id = ?1
+                UNION SELECT steer_id FROM delegation_steers WHERE session_id = ?1)
+          `)
           .all(sessionId, JSON.stringify(wanted))
-          .map((said) => Date.parse(said.at)),
+          .map(({ at }) => Date.parse(at)),
       );
-      for (const { id } of records) if (at.has(saidAt.get(id)!)) found.add(id);
+      for (const { id } of records) if (times.has(saidAt.get(id)!)) spoken.add(id);
     }
-    return found;
+    return spoken;
   }
 
   settle(id: string, status: RetainOutcome) {

@@ -66,8 +66,6 @@ export type HindsightBackgroundItem = {
   rulesChanged?: number;
   /** What it drew on outside. What it says of them is their claim. */
   sources?: readonly SourceLabel[];
-  /** The ledger shows that it is from the owner's own conversation. */
-  isOwn?: true;
 };
 
 export type HindsightToolResult =
@@ -347,18 +345,14 @@ export class HindsightIntegration {
     };
     assertOpen();
     if (!trimmed) return [];
-    const found: {
-      results: readonly Claim[];
-      distinct?: readonly Claim[];
-      own?: ReadonlySet<Claim>;
-    } = await this.memory.recall(
+    const found = await this.memory.recall(
       { query: trimmed.slice(0, 2_000) },
       () => !this.#closing && !options.signal?.aborted,
       options.signal,
     );
     assertOpen();
     const items: HindsightBackgroundItem[] = [];
-    for (const entry of found.distinct ?? found.results) {
+    for (const entry of ("distinct" in found ? found.distinct : found.results) as Claim[]) {
       const text = entry.text.trim();
       if (!text) continue;
       const { domain, sourceRole, sourceAuthor, eventTime, derived, heard } = entry;
@@ -376,7 +370,6 @@ export class HindsightIntegration {
         ...(rulesRemoved && { rulesRemoved }),
         ...(rulesChanged && { rulesChanged }),
         ...(sources.length && { sources }),
-        ...(found.own?.has(entry) && { isOwn: true }),
       });
     }
     return items;

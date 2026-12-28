@@ -14,11 +14,7 @@ import { hindsightProfile } from "./hindsight-profile.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { claimLine } from "./claim-line.ts";
 import { formatHindsightMemories, noteTold, type ToldTimes } from "./live-context-briefing.ts";
-import {
-  HindsightReceipts,
-  hindsightRequestId,
-  hindsightRetainRequest,
-} from "./hindsight-receipts.ts";
+import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 
@@ -512,42 +508,6 @@ test("the production companion can read shared and own results, a capture grant 
     memory.capture(scope, (_, after, limit) => source.read(after, limit), binding.isCurrent),
   ).rejects.toThrow("Collective memory settings");
   expect(paths).toEqual(["recall", "identity"]);
-  await memory.close();
-});
-
-test("a record of ours counts as the owner's own among their own memories, not among shared ones", async () => {
-  using source = setup();
-  const { id, documentId } = hindsightRetainRequest(scope, "capture", "1", bank, "Note");
-  source.receipts.reserve({
-    id,
-    scope,
-    origin: "capture",
-    documentId,
-    destination: bank,
-    contentDigest: "",
-  });
-  const text = envelope("Note", { original_id: id, author: "bex", event_time: at(1) });
-  const memory = configureHindsight(
-    source.ledger.database,
-    production,
-    fail,
-    "production",
-    async () =>
-      Response.json({
-        bank_id: bank,
-        viewer: "kate",
-        domains: ["shared", "private:kate"],
-        items: [
-          { domain: "shared", owner: null, text },
-          { domain: "private:kate", owner: "kate", text },
-        ],
-      }),
-  )!;
-  const found = await memory.recallBackground(query);
-  expect(found.map(({ domain, isOwn }) => [domain, isOwn])).toEqual([
-    ["shared", undefined],
-    ["private:kate", true],
-  ]);
   await memory.close();
 });
 
