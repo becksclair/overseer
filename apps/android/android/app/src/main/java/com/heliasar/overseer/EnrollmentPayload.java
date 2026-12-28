@@ -10,6 +10,8 @@ final class EnrollmentPayload {
         "version", "origin", "displayName", "ticket", "expiresAt"
     );
 
+    static final class Expired extends IllegalArgumentException {}
+
     record Value(String origin, String displayName, String ticket, long expiresAtMs) {}
 
     static Value parse(String raw, long nowMs) throws Exception {
@@ -27,7 +29,7 @@ final class EnrollmentPayload {
         long expiresAtMs = Instant.parse(value.getString("expiresAt")).toEpochMilli();
         if (displayName.isEmpty() || displayName.length() > 80 || ticket.length() < 32 || ticket.length() > 256)
             throw new IllegalArgumentException("Enrollment QR fields are invalid");
-        if (nowMs >= expiresAtMs) throw new IllegalArgumentException("Enrollment QR has expired");
+        if (nowMs >= expiresAtMs) throw new Expired();
         return new Value(origin.toString(), displayName, ticket, expiresAtMs);
     }
 

@@ -153,6 +153,27 @@ public class PhoneLineCallControlTest {
     }
 
     @Test
+    public void aNewComputerCannotRearmThePreviousRingingCall() {
+        var timer = new FakeTimerScheduler(10_000L);
+        var trigger = new RecordingTrigger();
+        var scheduler = buildScheduler(timer, trigger, new RecordingListener());
+        scheduler.configure(true, 2);
+        scheduler.onCallStateChanged("previous", PhoneLineCallState.STATE_RINGING, timer.nowMs);
+        ScheduledTask previous = timer.last();
+
+        scheduler.forgetPairing();
+        assertTrue(previous.handle.cancelled);
+        assertFalse(scheduler.snapshot().enabled());
+        scheduler.configure(true, 1);
+        assertNull(scheduler.snapshot().pendingCallId());
+        timer.nowMs += 7_000L;
+        previous.fire();
+        assertTrue(trigger.triggeredCallIds.isEmpty());
+        scheduler.onCallStateChanged("new", PhoneLineCallState.STATE_RINGING, timer.nowMs);
+        assertEquals("new", scheduler.snapshot().pendingCallId());
+    }
+
+    @Test
     public void autoAnswerFiresAtExactTargetTimeWhenEnabledAndRinging() {
         FakeTimerScheduler timer = new FakeTimerScheduler(10_000L);
         RecordingTrigger trigger = new RecordingTrigger();

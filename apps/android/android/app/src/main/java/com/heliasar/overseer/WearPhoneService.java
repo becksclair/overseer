@@ -135,6 +135,7 @@ public final class WearPhoneService extends WearableListenerService {
             || WearProtocol.OFFER.equals(path) || WearProtocol.END.equals(path)))
             return null;
         Context app = getApplicationContext();
+        String pairing = SecureCredentialPlugin.pairing(app);
         return Tasks.call(Network.IO, () -> {
             JSONObject response;
             try {
@@ -143,7 +144,7 @@ public final class WearPhoneService extends WearableListenerService {
                 if (!SecureCredentialPlugin.hasStoredEnrollment(app))
                     throw new WristError("Enroll Overseer on your phone first.");
                 JSONObject body = new JSONObject(new String(request, StandardCharsets.UTF_8));
-                var device = SecureCredentialPlugin.config(app);
+                var device = SecureCredentialPlugin.config(app, pairing);
                 if (WearProtocol.THREADS.equals(path)) {
                     response = threads(app, device, body);
                 } else if (WearProtocol.MESSAGES.equals(path)) {

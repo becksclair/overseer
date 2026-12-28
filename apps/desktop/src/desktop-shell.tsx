@@ -95,11 +95,34 @@ function enrollmentDate(value: string) {
   );
 }
 
+type PairingCode = Pick<AndroidEnrollmentQr, "displayName" | "expiresAt"> & {
+  text: string;
+  dataUrl: string;
+};
+
+function CopyPairingCode({ qr }: { qr: PairingCode }) {
+  const [label, setLabel] = useState("Copy pairing code");
+  return (
+    <Button
+      onClick={async () => {
+        if (secondsUntilExpiration(qr.expiresAt) <= 0) return;
+        try {
+          await navigator.clipboard.writeText(qr.text);
+          setLabel("Copied");
+        } catch {
+          setLabel("Copy failed. Try again");
+        }
+      }}
+    >
+      <span aria-live="polite">{label}</span>
+    </Button>
+  );
+}
+
 function DeviceManagementPanel() {
   const active = usePanelActive("devices");
   const [devices, setDevices] = useState<EnrolledAndroidDevice[]>([]);
-  const [qr, setQr] = useState<AndroidEnrollmentQr>();
-  const [qrDataUrl, setQrDataUrl] = useState<string>();
+  const [qr, setQr] = useState<PairingCode>();
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [loadingQr, setLoadingQr] = useState(false);
   const [loadingDevices, setLoadingDevices] = useState(false);
@@ -138,7 +161,6 @@ function DeviceManagementPanel() {
         if (enrolled) {
           setEnrolledLabel(enrolled.displayName);
           setQr(undefined);
-          setQrDataUrl(undefined);
           baselineIds.current = new Set(currentDevices.map(({ deviceId }) => deviceId));
         }
       } else {
@@ -162,22 +184,21 @@ function DeviceManagementPanel() {
     setError(undefined);
     setEnrolledLabel(undefined);
     setQr(undefined);
-    setQrDataUrl(undefined);
     try {
       const result = await window.overseer.devices.issueEnrollment();
       if (!result.available) throw new Error(result.reason);
       const code = androidEnrollmentQrResponseSchema.safeParse(result.body);
       if (!code.success) throw new Error("The enrollment code was invalid. Generate a new code.");
       const issued = code.data.qr;
-      const dataUrl = await QRCode.toDataURL(JSON.stringify(issued), {
+      const text = JSON.stringify(issued);
+      const dataUrl = await QRCode.toDataURL(text, {
         errorCorrectionLevel: "M",
         width: 320,
         margin: 4,
         color: { dark: "#000000", light: "#ffffff" },
       });
       if (generation !== requestGeneration.current) return;
-      setQr(issued);
-      setQrDataUrl(dataUrl);
+      setQr({ displayName: issued.displayName, expiresAt: issued.expiresAt, text, dataUrl });
       setSecondsLeft(secondsUntilExpiration(issued.expiresAt));
     } catch (cause) {
       if (generation === requestGeneration.current)
@@ -192,7 +213,6 @@ function DeviceManagementPanel() {
       requestGeneration.current += 1;
       panelGeneration.current += 1;
       setQr(undefined);
-      setQrDataUrl(undefined);
       setSecondsLeft(0);
       setEnrolledLabel(undefined);
       setError(undefined);
@@ -278,29 +298,30 @@ function DeviceManagementPanel() {
 
       <section className="enrollment-card">
         <div className="enrollment-card__copy">
-          <h3>Enroll an Android device</h3>
-          <p>Open Overseer on Android and scan this one-time code.</p>
+          <h3>Connect an Android device</h3>
+          <p>Scan or paste this code in Overseer. It works once and expires in five minutes.</p>
         </div>
         {loadingQr ? (
           <div className="qr-placeholder" role="status">
             Generating code…
           </div>
         ) : null}
-        {qrDataUrl && qr ? (
-          <div className="qr-frame" data-expired={expired}>
-            <img src={qrDataUrl} alt={`Enrollment QR for ${qr.displayName}`} />
-            {expired ? <span aria-hidden="true">Expired</span> : null}
-          </div>
-        ) : null}
         {qr ? (
-          <div className="qr-meta">
-            <strong>{qr.displayName}</strong>
-            <span role={expired ? "status" : "timer"}>
-              {expired
-                ? "Code expired"
-                : `Expires in ${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")}`}
-            </span>
-          </div>
+          <>
+            <div className="qr-frame" data-expired={expired}>
+              <img src={qr.dataUrl} alt={`Pairing QR for ${qr.displayName}`} />
+              {expired ? <span aria-hidden="true">Expired</span> : null}
+            </div>
+            <div className="qr-meta">
+              <strong>{qr.displayName}</strong>
+              <span role={expired ? "status" : "timer"}>
+                {expired
+                  ? "Code expired"
+                  : `Expires in ${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")}`}
+              </span>
+            </div>
+            {!expired ? <CopyPairingCode qr={qr} /> : null}
+          </>
         ) : null}
         {enrolledLabel ? (
           <p className="device-success" role="status">

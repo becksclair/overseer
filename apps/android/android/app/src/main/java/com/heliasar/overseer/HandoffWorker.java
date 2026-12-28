@@ -58,50 +58,64 @@ public final class HandoffWorker extends Worker {
     }
 
     static void sync(Context context) {
-        enqueue(context, LIST, false, ExistingWorkPolicy.REPLACE);
+        enqueue(context, LIST, false);
         fetchInbox(context, false);
         if (!FirebaseApp.getApps(context).isEmpty()) refreshToken(context);
     }
 
     static void refreshToken(Context context) {
-        enqueue(context, TOKEN, false, ExistingWorkPolicy.REPLACE);
+        enqueue(context, TOKEN, false);
     }
 
     static void fetch(Context context, String id, boolean urgent) {
-        if (PhoneAction.validId(id)) enqueue(context, id, urgent, ExistingWorkPolicy.KEEP);
+        // The previous computer might still have the push token. Never forward a pushed ID
+        // to the current computer. Discover its own pending handoffs instead.
+        if (PhoneAction.validId(id)) enqueue(context, LIST, urgent);
     }
 
     /** Each wake restarts the fetch, so it never waits for an earlier attempt's backoff. */
     static void fetchInbox(Context context, boolean urgent) {
-        enqueue(context, INBOX, urgent, ExistingWorkPolicy.REPLACE);
+        enqueue(context, INBOX, urgent);
     }
 
-    private static void enqueue(Context context, String operation, boolean urgent, ExistingWorkPolicy policy) {
+    private static void enqueue(Context context, String operation, boolean urgent) {
+        enqueue(context, operation, urgent, SecureCredentialPlugin.pairing(context));
+    }
+
+    private static void enqueue(Context context, String operation, boolean urgent, String pairing) {
+        if (pairing == null) return;
         OneTimeWorkRequest.Builder work = new OneTimeWorkRequest.Builder(HandoffWorker.class)
-            .setInputData(new Data.Builder().putString("operation", operation).build())
+            .setInputData(new Data.Builder().putString("operation", operation).putString("pairing", pairing)
+                .putBoolean("urgent", urgent).build())
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build());
         if (urgent) {
             work.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST);
         }
-        WorkManager.getInstance(context).enqueueUniqueWork("walking-handoff-" + operation, policy, work.build());
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            "walking-handoff-" + pairing + "-" + operation, ExistingWorkPolicy.REPLACE, work.build());
     }
 
     @Override @NonNull public Result doWork() {
         Context context = getApplicationContext();
         String operation = getInputData().getString("operation");
-        Result result = run(context, operation);
+        String pairing = getInputData().getString("pairing");
+        if (!SecureCredentialPlugin.samePairing(pairing, SecureCredentialPlugin.pairing(context)))
+            return Result.success();
+        Result result = run(context, operation, pairing);
         // Right after a reboot the first attempt often fails because the network is still coming up.
         boolean checkAgainFirst = Result.retry().equals(result) && getRunAttemptCount() == 0;
-        if (INBOX.equals(operation) && !checkAgainFirst) PhoneInboxNotifications.restoreFollowed(context);
+        if (INBOX.equals(operation) && !checkAgainFirst && pairing.equals(SecureCredentialPlugin.pairing(context)))
+            PhoneInboxNotifications.restoreFollowed(context);
         return result;
     }
 
-    private Result run(Context context, String operation) {
+    private Result run(Context context, String operation, String pairing) {
         try {
-            SecureCredentialPlugin.DeviceConfig device = SecureCredentialPlugin.config(context);
+            SecureCredentialPlugin.DeviceConfig device = SecureCredentialPlugin.config(context, pairing);
             if (INBOX.equals(operation)) {
                 boolean delivered = deliverInbox(Network.HTTP, device, PhoneInboxNotifications::beginRead,
-                    (pending, read) -> PhoneInboxNotifications.show(context, pending, read));
+                    (pending, read) -> pairing.equals(SecureCredentialPlugin.pairing(context))
+                        ? PhoneInboxNotifications.show(context, pending, read) : List.of());
                 return delivered ? Result.success() : retryTransient();
             }
             boolean enabled = walkingDirectionsEnabled(context);
@@ -114,18 +128,20 @@ public final class HandoffWorker extends Worker {
                     PhoneAction.mapsIntent("google.navigation:q=0,0&mode=w").resolveActivity(context.getPackageManager()) != null);
             } else if (enabled && LIST.equals(operation)) {
                 JSONArray ids = request(Network.HTTP, device, HANDOFFS, "GET", null).getJSONArray("ids");
+                boolean urgent = getInputData().getBoolean("urgent", false);
                 for (int i = 0; i < ids.length(); i++) {
                     String id = ids.optString(i);
                     // This successful fetch supersedes any older attempt waiting for network backoff.
-                    if (PhoneAction.validId(id)) enqueue(context, id, false, ExistingWorkPolicy.REPLACE);
+                    if (PhoneAction.validId(id)) enqueue(context, id, urgent, pairing);
                 }
             } else if (enabled) {
-                deliver(Network.HTTP, device, operation, handoff -> post(context, handoff));
+                deliver(Network.HTTP, device, operation, handoff -> post(context, pairing, handoff));
             }
             return Result.success();
         } catch (SecureCredentialPlugin.HttpStatusException status) {
             // This phone no longer receives the owner's results, so what it still shows is not for it either.
-            if (INBOX.equals(operation) && (status.code == 401 || status.code == 403)) {
+            if (pairing.equals(SecureCredentialPlugin.pairing(context)) && INBOX.equals(operation)
+                    && (status.code == 401 || status.code == 403)) {
                 PhoneInboxNotifications.clearFollowed(context);
             }
             // Includes revoked enrollment (401), expired/acknowledged handoffs (404) and older servers.
@@ -200,7 +216,16 @@ public final class HandoffWorker extends Worker {
         return manager.getNotificationChannel(CHANNEL).getImportance() != NotificationManager.IMPORTANCE_NONE;
     }
 
-    private static boolean post(Context context, WalkingHandoff handoff) {
+    static synchronized void clearDirections(Context context) {
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        for (var entry : manager.getActiveNotifications()) {
+            if (CHANNEL.equals(entry.getNotification().getChannelId()))
+                manager.cancel(entry.getTag(), entry.getId());
+        }
+    }
+
+    private static synchronized boolean post(Context context, String pairing, WalkingHandoff handoff) {
+        if (!pairing.equals(SecureCredentialPlugin.pairing(context))) return false;
         PhoneAction action = handoff.action();
         Intent maps = action.mapsIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         ResolveInfo target = context.getPackageManager().resolveActivity(maps, 0);

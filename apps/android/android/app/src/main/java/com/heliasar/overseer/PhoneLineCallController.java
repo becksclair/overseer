@@ -584,6 +584,39 @@ final class PhoneLineCallController {
         }
     }
 
+    /** The process can outlive both the WebView and the computer that configured this line. */
+    void forgetPairing() {
+        daemonTransport.forgetPairing();
+        autoAnswerScheduler.forgetPairing();
+        cancelActiveDtmf(null);
+        companionGuard.disarmIfCallMatches(null);
+        manuallyRoutedCallId = null;
+        takenOverFullLineCallId = null;
+        stopNativeAudioSession("pairing_ended");
+        PhoneLineCompanionService.stop(appContext);
+        releaseWakeLock();
+        teardownCompanionPreciseCallObserver();
+        // Keep the process generation monotonic. An absent ring preference defaults to two rings.
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(PREF_AUTO_ANSWER_DESIRED, false)
+            .putInt(PREF_ANSWER_RING_DELAY, 0)
+            .remove(PREF_DEVICE_ROLE)
+            .remove(PREF_COMPANION_MODE_ENABLED)
+            .remove(PREF_AUDIO_BACKEND)
+            .remove(PREF_ALLOW_BLUETOOTH_LISTEN_IN)
+            .apply();
+        syncCompanionPreferences();
+        syncAudioBackendFromPreferences();
+        vocalisGatewayHealthy = false;
+        lastCallLatencyMetrics = null;
+        failedNativeCallId = null;
+        manualFallbackActive = false;
+        manualFallbackReason = null;
+        manualFallbackCallId = null;
+        stateTracker.clearToIdle(System.currentTimeMillis());
+        refreshAudioAndRoleMetadata();
+    }
+
     PhoneLineDaemonTransport daemonTransport() {
         return daemonTransport;
     }
@@ -1309,6 +1342,7 @@ final class PhoneLineCallController {
         boolean companionOutbound,
         boolean markActiveImmediately
     ) {
+        String pairing = SecureCredentialPlugin.pairing(appContext);
         final PhoneLineNativeWebRtcSession[] holder = new PhoneLineNativeWebRtcSession[1];
         final AtomicBoolean duplexFailureHandled = new AtomicBoolean(false);
         PhoneLineNativeWebRtcSession created = new PhoneLineNativeWebRtcSession(
@@ -1341,9 +1375,11 @@ final class PhoneLineCallController {
                     PhoneLineReadinessGate.ActionableAlert alert,
                     PhoneLineDuplexMonitor.LatencyMetricsSnapshot metrics
                 ) {
+                    if (!SecureCredentialPlugin.samePairing(pairing, SecureCredentialPlugin.pairing(appContext))) return;
                     duplexFailureHandled.set(true);
                     emitCallLatencyMetrics(metrics);
                     controlExecutor.execute(() -> {
+                        if (!SecureCredentialPlugin.samePairing(pairing, SecureCredentialPlugin.pairing(appContext))) return;
                         // S10: On Redmi full_line native attach failure, cleanly choose EITHER
                         // Vocalis USB fallback OR safe manual handset fallback — never race both!
                         if (roleHeld && PhoneLineDuplexMonitor.REASON_NATIVE_AUDIO_ATTACH_FAILED.equals(reason)) {
@@ -1381,7 +1417,8 @@ final class PhoneLineCallController {
 
                 @Override
                 public void onLatencyMetrics(PhoneLineDuplexMonitor.LatencyMetricsSnapshot metrics) {
-                    emitCallLatencyMetrics(metrics);
+                    if (SecureCredentialPlugin.samePairing(pairing, SecureCredentialPlugin.pairing(appContext)))
+                        emitCallLatencyMetrics(metrics);
                 }
 
                 @Override

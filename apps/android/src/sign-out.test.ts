@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
-import { createSignOut } from "./sign-out.ts";
+import { createSignOut, requestRevocation } from "./sign-out.ts";
 
 ownClock();
 
@@ -90,3 +90,26 @@ test("a full storage and steps that fail or never end keep nobody signed in", ()
     expect(steps).toEqual(ALL);
     expect(start().hasLeft("phone-1")).toBe(true);
   }));
+
+test("local removal requires an unreachable computer and a separate confirmation", async () => {
+  const error = { code: "COMPUTER_UNREACHABLE" };
+  const offline = () => Promise.reject(error);
+  expect(await requestRevocation(offline, () => false)).toBe(false);
+  expect(await requestRevocation(offline, () => true)).toBe(true);
+  await expect(requestRevocation(offline)).rejects.toMatchObject({ code: "COMPUTER_UNREACHABLE" });
+});
+
+test("successful revoke, refusals and local errors never offer the offline choice", async () => {
+  let prompts = 0;
+  const confirm = () => {
+    prompts++;
+    return true;
+  };
+  expect(await requestRevocation(async () => ({ revoked: true }), confirm)).toBe(true);
+  for (const code of ["HTTP_403", "HTTP_503", "TRANSPORT_ERROR"]) {
+    await expect(requestRevocation(() => Promise.reject({ code }), confirm)).rejects.toMatchObject({
+      code,
+    });
+  }
+  expect(prompts).toBe(0);
+});

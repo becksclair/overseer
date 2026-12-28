@@ -388,10 +388,11 @@ public final class PhoneLineControlPlugin extends Plugin {
 
     @PluginMethod
     public void postCallStateToDaemon(PluginCall call) {
+        String pairing = SecureCredentialPlugin.pairing(getContext());
         JSObject data = call.getData();
         stateUploadExecutor.execute(() -> {
             try {
-                JSONObject response = controller.daemonTransport().postCallStateSync(new JSONObject(data.toString()));
+                JSONObject response = controller.daemonTransport().postCallStateSync(pairing, new JSONObject(data.toString()));
                 call.resolve(JSObject.fromJSONObject(response));
             } catch (Exception error) {
                 call.reject("Failed to post call state to daemon", "TRANSPORT_ERROR", error);
@@ -401,10 +402,11 @@ public final class PhoneLineControlPlugin extends Plugin {
 
     @PluginMethod
     public void postCommandAckToDaemon(PluginCall call) {
+        String pairing = SecureCredentialPlugin.pairing(getContext());
         JSObject data = call.getData();
         ackUploadExecutor.execute(() -> {
             try {
-                JSONObject response = controller.daemonTransport().postCommandAckSync(new JSONObject(data.toString()));
+                JSONObject response = controller.daemonTransport().postCommandAckSync(pairing, new JSONObject(data.toString()));
                 call.resolve(JSObject.fromJSONObject(response));
             } catch (Exception error) {
                 call.reject("Failed to post command ack to daemon", "TRANSPORT_ERROR", error);

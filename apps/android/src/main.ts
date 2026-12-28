@@ -122,7 +122,7 @@ import { createLiveCameraControls } from "./live-camera.ts";
 import { createMobileLiveVideoStatsPublisher } from "./live-video-stats.ts";
 import type { ControlMessage } from "./control-messages.ts";
 import { createSurfacedOutcomes } from "./surfaced-outcomes.ts";
-import { createSignOut } from "./sign-out.ts";
+import { createSignOut, requestRevocation } from "./sign-out.ts";
 import { mountCallOutputPicker } from "./call-output-picker.tsx";
 import {
   liveInterruptInstruction,
@@ -228,6 +228,7 @@ type NativeBridge = {
   }): Promise<CallMotionPreferences>;
   checkPermissions(): Promise<{ microphone: string }>;
   requestPermissions(options: { permissions: ["microphone"] }): Promise<{ microphone: string }>;
+  enterPairingCode(options: { appearance: string }): Promise<EnrollmentStatus>;
   scanEnrollment(): Promise<EnrollmentStatus>;
   status(): Promise<EnrollmentStatus>;
   firstScreenReady(): Promise<void>;
@@ -423,6 +424,7 @@ const enrollment = $("#enrollment");
 const voice = $("#voice");
 const conversationPanel = $("#conversation-panel");
 const settingsPanel = $("#settings-panel");
+let revoking = false;
 const revokeButton = $("#revoke") as HTMLButtonElement;
 const conversation = $("#conversation");
 const connection = $("#connection");
@@ -1414,6 +1416,7 @@ const signOut = createSignOut({
     () => (enrolled = false),
     forgetUnsent,
     forgetChat,
+    () => phoneLineController?.stop(),
     surfacedOutcomes.clear,
     () =>
       setResult(
@@ -1424,7 +1427,11 @@ const signOut = createSignOut({
   ],
   endCall,
   unenroll: () => Native.revoke({ local: true }),
-  show: () => Native.status().then(displayApp),
+  async show() {
+    // Drop the Android controller, pending callbacks and cached settings before another pairing.
+    if (Capacitor.getPlatform() === "android") window.location.reload();
+    else await Native.status().then(displayApp);
+  },
 });
 /** The daemon does not know this enrolment any more. */
 function removed(enrolment: string | undefined) {
@@ -1584,7 +1591,7 @@ function renderControls() {
   publishSettingsScope();
   voiceToggle.disabled =
     lifecycleBusy || (voiceCall.phase !== "idle" && voiceCall.phase !== "active");
-  revokeButton.disabled = lifecycleBusy;
+  revokeButton.disabled = lifecycleBusy || revoking;
   updateComposer();
 }
 
@@ -3409,10 +3416,18 @@ if (isIPad) {
   });
 }
 
-const scanButton = $("#scan");
-scanButton.addEventListener("click", () => {
+const scanButton = $<HTMLButtonElement>("#scan");
+const enterButton = $<HTMLButtonElement>("#enter-code");
+enterButton.hidden = Capacitor.getPlatform() !== "android";
+scanButton.addEventListener("click", () => connectPhone(() => Native.scanEnrollment()));
+enterButton.addEventListener("click", () =>
+  connectPhone(() => Native.enterPairingCode({ appearance: currentAppearance() })),
+);
+
+function connectPhone(pair: () => Promise<EnrollmentStatus>) {
   setResult("");
-  void Native.scanEnrollment()
+  scanButton.disabled = enterButton.disabled = true;
+  void pair()
     .then(
       () => {
         // Nothing of an earlier enrolment goes on in the new one.
@@ -3425,8 +3440,11 @@ scanButton.addEventListener("click", () => {
         else if (error?.code !== "CANCELLED") showError(error);
       },
     )
-    .catch(showError);
-});
+    .catch(showError)
+    .finally(() => {
+      scanButton.disabled = enterButton.disabled = false;
+    });
+}
 function toggleVoice() {
   if (
     voiceCall.phase === "connecting" ||
@@ -3739,13 +3757,35 @@ revokeButton.addEventListener("click", () => {
     showError(new Error("Wait until your history is changed, then try again."));
     return;
   }
-  if (!confirm("Revoke this device? A new one-time QR will be required.")) return;
+  if (revoking || !enrolled) return;
+  if (
+    !confirm("Revoke this device? Unsent work will be lost. You’ll need a new code to reconnect.")
+  )
+    return;
   const deviceId = androidDeviceId;
-  // Without the daemon the device stays enrolled, and keeps what it has.
+  revoking = revokeButton.disabled = true;
   void endCall()
-    .then(() => Native.revoke())
-    .then(() => signOut.leave(deviceId))
-    .catch(showError);
+    .then(() =>
+      requestRevocation(
+        () => Native.revoke(),
+        isIPad
+          ? undefined
+          : () =>
+              enrolled &&
+              deviceId === androidDeviceId &&
+              confirm(
+                "Couldn’t reach the computer. Forget it on this phone? Unsent work will be lost. The computer will still list this phone until you remove it there.",
+              ),
+      ),
+    )
+    .then((leave) => {
+      if (leave && enrolled && deviceId === androidDeviceId) return signOut.leave(deviceId);
+    })
+    .catch(showError)
+    .finally(() => {
+      revoking = false;
+      revokeButton.disabled = lifecycleBusy;
+    });
 });
 
 void Native.addListener(

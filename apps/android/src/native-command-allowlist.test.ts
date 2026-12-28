@@ -25,7 +25,8 @@ test("revoking tells the daemon, unless it does not know this device any more", 
   expect(source).toMatch(
     /getBoolean\("local"\)\)\) \{[\s\S]*?\} else revokeEnrollment\(config\(\)\);/u,
   );
-  expect(source).toContain('execute(device, "/v1/android/devices/self", "DELETE", null)');
+  expect(source).toContain("requestRevocation(Clients.REQUEST, device)");
+  expect(source).toContain('authenticated(device, "/v1/android/devices/self").delete()');
 });
 
 test("both bridges pass on that a connection is only a visit", async () => {

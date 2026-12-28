@@ -168,6 +168,22 @@ final class PhoneLineDaemonTransport {
         streamExecutor.execute(() -> runCommandStream(generation));
     }
 
+    synchronized void forgetPairing() {
+        stop();
+        lastDaemonActivityMs = 0;
+        synchronized (dedupLock) {
+            seenCommands.clear();
+        }
+        synchronized (stateUploadLock) {
+            lastUploadedContentKey = null;
+            stateUploadInFlight = false;
+        }
+    }
+
+    private boolean current(String pairing) {
+        return SecureCredentialPlugin.samePairing(pairing, SecureCredentialPlugin.pairing(appContext));
+    }
+
     void stop() {
         synchronized (streamLock) {
             running = false;
@@ -188,9 +204,10 @@ final class PhoneLineDaemonTransport {
 
     void queueCallStateUpload(PhoneLineCallState.Snapshot snapshot, boolean force) {
         if (snapshot == null) return;
-        if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
+        String pairing = SecureCredentialPlugin.pairing(appContext);
         String key = snapshot.protocolContentKey();
         synchronized (stateUploadLock) {
+            if (!current(pairing)) return;
             if (pendingStateUpload != null && pendingStateUpload.sequence() > snapshot.sequence()) return;
             if (!force && key.equals(lastUploadedContentKey) && pendingStateUpload == null) {
                 return;
@@ -203,7 +220,7 @@ final class PhoneLineDaemonTransport {
             if (stateUploadInFlight) return;
             stateUploadInFlight = true;
         }
-        stateHttpExecutor.execute(this::drainStateUploads);
+        stateHttpExecutor.execute(() -> drainStateUploads(pairing));
     }
 
     static PhoneLineCallState.Snapshot snapshotForRetry(
@@ -212,10 +229,11 @@ final class PhoneLineDaemonTransport {
         return pending == null || pending.sequence() < failed.sequence() ? failed : pending;
     }
 
-    private void drainStateUploads() {
+    private void drainStateUploads(String pairing) {
         while (true) {
             PhoneLineCallState.Snapshot next;
             synchronized (stateUploadLock) {
+                if (!current(pairing)) return;
                 next = pendingStateUpload;
                 pendingStateUpload = null;
                 if (next == null) {
@@ -224,9 +242,10 @@ final class PhoneLineDaemonTransport {
                 }
             }
             try {
-                postCallStateSync(next.toProtocolJson());
-                lastDaemonActivityMs = System.currentTimeMillis();
+                postCallStateSync(pairing, next.toProtocolJson());
                 synchronized (stateUploadLock) {
+                    if (!current(pairing)) return;
+                    lastDaemonActivityMs = System.currentTimeMillis();
                     lastUploadedContentKey = next.protocolContentKey();
                     stateUploadRetryAttempt = 0;
                 }
@@ -234,6 +253,7 @@ final class PhoneLineDaemonTransport {
                 Log.w(TAG, "Failed uploading phone-line call state: " + error.getMessage());
                 boolean terminal = isTerminalHttpError(error);
                 synchronized (stateUploadLock) {
+                    if (!current(pairing)) return;
                     stateUploadInFlight = false;
                     if (!terminal && isRunning()) {
                         // Preserve latest unsent snapshot so a transient error never leaves the daemon stale.
@@ -243,7 +263,7 @@ final class PhoneLineDaemonTransport {
                         if (stateUploadRetryFuture != null) {
                             stateUploadRetryFuture.cancel(false);
                         }
-                        stateUploadRetryFuture = reconnectExecutor.schedule(this::triggerRetryUpload, delayMs, TimeUnit.MILLISECONDS);
+                        stateUploadRetryFuture = reconnectExecutor.schedule(() -> triggerRetryUpload(pairing), delayMs, TimeUnit.MILLISECONDS);
                     }
                 }
                 return;
@@ -251,13 +271,14 @@ final class PhoneLineDaemonTransport {
         }
     }
 
-    private void triggerRetryUpload() {
+    private void triggerRetryUpload(String pairing) {
         synchronized (stateUploadLock) {
+            if (!current(pairing)) return;
             stateUploadRetryFuture = null;
             if (!isRunning() || pendingStateUpload == null || stateUploadInFlight) return;
             stateUploadInFlight = true;
         }
-        stateHttpExecutor.execute(this::drainStateUploads);
+        stateHttpExecutor.execute(() -> drainStateUploads(pairing));
     }
 
     private static boolean isTerminalHttpError(Exception error) {
@@ -268,8 +289,8 @@ final class PhoneLineDaemonTransport {
         return false;
     }
 
-    JSONObject postCallStateSync(JSONObject body) throws Exception {
-        SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
+    JSONObject postCallStateSync(String pairing, JSONObject body) throws Exception {
+        SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext, pairing);
         JSONObject response = SecureCredentialPlugin.executeRequest(
             Clients.HTTP,
             config,
@@ -278,6 +299,7 @@ final class PhoneLineDaemonTransport {
             body,
             MAX_DAEMON_RESPONSE_BYTES
         );
+        if (!current(pairing)) throw new IllegalStateException("Pairing changed");
         PhoneLineCallState.Snapshot current = controller.recoverRejectedUpload(
             body.optLong("sequence", -1), response
         );
@@ -285,8 +307,8 @@ final class PhoneLineDaemonTransport {
         return response;
     }
 
-    JSONObject postCommandAckSync(JSONObject body) throws Exception {
-        SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
+    JSONObject postCommandAckSync(String pairing, JSONObject body) throws Exception {
+        SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext, pairing);
         return SecureCredentialPlugin.executeRequest(
             Clients.HTTP,
             config,
@@ -297,10 +319,10 @@ final class PhoneLineDaemonTransport {
         );
     }
 
-    void postCommandAckAsync(JSONObject ack) {
+    private void postCommandAckAsync(String pairing, JSONObject ack) {
         ackHttpExecutor.execute(() -> {
             try {
-                postCommandAckSync(ack);
+                postCommandAckSync(pairing, ack);
             } catch (Exception error) {
                 Log.w(TAG, "Failed posting phone-line command ack: " + error.getMessage());
             }
@@ -309,37 +331,38 @@ final class PhoneLineDaemonTransport {
 
     /** Best-effort per-device health upload (never blocks call state or command acks). */
     void postDeviceHealthAsync(JSONObject deviceHealthJson) {
-        if (deviceHealthJson == null || !SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
-        telemetryHttpExecutor.execute(() -> postBestEffort("/v1/phone-line/device-health", deviceHealthJson));
+        postBestEffort("/v1/phone-line/device-health", deviceHealthJson);
     }
 
     /** Best-effort zero-audio call latency metrics upload. */
     void postCallLatencyMetricsAsync(JSONObject metricsJson) {
-        if (metricsJson == null || !SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
-        telemetryHttpExecutor.execute(() -> postBestEffort("/v1/phone-line/call-metrics", metricsJson));
+        postBestEffort("/v1/phone-line/call-metrics", metricsJson);
     }
 
     /** Best-effort actionable readiness / manual-fallback alert upload. */
     void postReadinessAlertAsync(JSONObject alertEventJson) {
-        if (alertEventJson == null || !SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
-        telemetryHttpExecutor.execute(() -> postBestEffort("/v1/phone-line/alerts", alertEventJson));
+        postBestEffort("/v1/phone-line/alerts", alertEventJson);
     }
 
     private void postBestEffort(String path, JSONObject body) {
-        try {
-            SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
-            SecureCredentialPlugin.executeRequest(
-                Clients.HTTP,
-                config,
-                path,
-                "POST",
-                body,
-                MAX_DAEMON_RESPONSE_BYTES
-            );
-            lastDaemonActivityMs = System.currentTimeMillis();
-        } catch (Exception error) {
-            Log.d(TAG, "Best-effort phone-line telemetry POST " + path + " failed: " + error.getMessage());
-        }
+        String pairing = SecureCredentialPlugin.pairing(appContext);
+        if (body == null || pairing == null) return;
+        telemetryHttpExecutor.execute(() -> {
+            try {
+                SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext, pairing);
+                SecureCredentialPlugin.executeRequest(
+                    Clients.HTTP,
+                    config,
+                    path,
+                    "POST",
+                    body,
+                    MAX_DAEMON_RESPONSE_BYTES
+                );
+                if (current(pairing)) lastDaemonActivityMs = System.currentTimeMillis();
+            } catch (Exception error) {
+                Log.d(TAG, "Best-effort phone-line telemetry POST " + path + " failed: " + error.getMessage());
+            }
+        });
     }
 
     private void cancelActiveStreamLocked() {
@@ -476,12 +499,15 @@ final class PhoneLineDaemonTransport {
             lastDaemonActivityMs = System.currentTimeMillis();
 
             if (line.isEmpty()) {
-                if ("command".equals(currentEvent) && dataBuf.length() > 0) {
-                    handleInboundCommandJson(dataBuf.toString());
-                } else if ("settings_updated".equals(currentEvent) && dataBuf.length() > 0) {
-                    handleSettingsUpdatedJson(dataBuf.toString());
-                } else if ("vocalis_health".equals(currentEvent) && dataBuf.length() > 0) {
-                    handleVocalisHealthJson(dataBuf.toString());
+                synchronized (this) {
+                    if (!isCurrentGeneration(generation)) return;
+                    if ("command".equals(currentEvent) && dataBuf.length() > 0) {
+                        handleInboundCommandJson(dataBuf.toString());
+                    } else if ("settings_updated".equals(currentEvent) && dataBuf.length() > 0) {
+                        handleSettingsUpdatedJson(dataBuf.toString());
+                    } else if ("vocalis_health".equals(currentEvent) && dataBuf.length() > 0) {
+                        handleVocalisHealthJson(dataBuf.toString());
+                    }
                 }
                 currentEvent = null;
                 dataBuf.setLength(0);
@@ -560,6 +586,8 @@ final class PhoneLineDaemonTransport {
     }
 
     private void handleInboundCommandJson(String rawJson) {
+        String pairing = SecureCredentialPlugin.pairing(appContext);
+        if (pairing == null) return;
         JSONObject cmd;
         try {
             cmd = new JSONObject(rawJson);
@@ -573,7 +601,7 @@ final class PhoneLineDaemonTransport {
         synchronized (dedupLock) {
             if (seenCommands.containsKey(commandId)) {
                 JSONObject cachedAck = seenCommands.get(commandId);
-                if (cachedAck != null) postCommandAckAsync(cachedAck);
+                if (cachedAck != null) postCommandAckAsync(pairing, cachedAck);
                 return;
             }
             seenCommands.put(commandId, null);
@@ -585,7 +613,7 @@ final class PhoneLineDaemonTransport {
             int pauseMs = cmd.optInt("pauseMs", PhoneLineDtmfPlayer.DEFAULT_PAUSE_MS);
             controller.executeDtmfAsync(callId, digits, pauseMs, result -> {
                 JSONObject ack = buildAckJson(commandId, result.ok(), result.error(), result.digitsSent());
-                cacheAndSendAck(commandId, ack);
+                cacheAndSendAck(pairing, commandId, ack);
             });
             return;
         }
@@ -594,14 +622,16 @@ final class PhoneLineDaemonTransport {
             String route = cmd.optString("route", PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET);
             // Dedicated audio-route executor so 3 s CallEndpoint waits never block end_call/answer.
             controller.executeAudioRouteAsync(() -> {
+                if (!current(pairing)) return;
                 PhoneLineCallController.CommandOutcome outcome = controller.routeAudio(route, false);
                 JSONObject ack = buildAckJson(commandId, outcome.ok(), outcome.error(), null);
-                cacheAndSendAck(commandId, ack);
+                cacheAndSendAck(pairing, commandId, ack);
             });
             return;
         }
 
         controller.executeControlAsync(() -> {
+            if (!current(pairing)) return;
             PhoneLineCallController.CommandOutcome outcome = switch (type) {
                 case "answer" -> controller.answerCall(optNullableString(cmd, "callId"), false);
                 case "end_call" -> controller.endCall(
@@ -617,15 +647,16 @@ final class PhoneLineDaemonTransport {
                 default -> PhoneLineCallController.CommandOutcome.failure("Unsupported command type: " + type);
             };
             JSONObject ack = buildControlAck(commandId, type, outcome);
-            cacheAndSendAck(commandId, ack);
+            cacheAndSendAck(pairing, commandId, ack);
         });
     }
 
-    private void cacheAndSendAck(String commandId, JSONObject ack) {
+    private void cacheAndSendAck(String pairing, String commandId, JSONObject ack) {
         synchronized (dedupLock) {
+            if (!current(pairing)) return;
             seenCommands.put(commandId, ack);
         }
-        postCommandAckAsync(ack);
+        postCommandAckAsync(pairing, ack);
     }
 
     private static String optNullableString(JSONObject obj, String key) {

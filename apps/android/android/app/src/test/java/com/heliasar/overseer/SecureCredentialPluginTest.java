@@ -26,6 +26,53 @@ import org.junit.Test;
 
 public class SecureCredentialPluginTest {
     @Test
+    public void onlyAnUnansweredDeleteOffersLocalRemoval() throws Exception {
+        var device = new SecureCredentialPlugin.DeviceConfig("https://example.invalid/", "test", "Phone", "test");
+        for (int status : new int[] {204, 401, 403, 409, 503}) {
+            var client = new OkHttpClient.Builder().addInterceptor(chain -> {
+                assertEquals("DELETE", chain.request().method());
+                assertEquals("/v1/android/devices/self", chain.request().url().encodedPath());
+                assertEquals("Bearer test", chain.request().header("Authorization"));
+                return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(status).message("Fixture").body(ResponseBody.create("", null)).build();
+            }).build();
+            if (status == 204 || status == 401) SecureCredentialPlugin.requestRevocation(client, device);
+            else {
+                var refused = assertThrows(IOException.class,
+                    () -> SecureCredentialPlugin.requestRevocation(client, device));
+                assertEquals("HTTP_" + status, SecureCredentialPlugin.safeCode(refused));
+            }
+        }
+        var offline = new OkHttpClient.Builder().addInterceptor(chain -> {
+            throw new java.net.ConnectException();
+        }).build();
+        var failed = assertThrows(IOException.class, () -> SecureCredentialPlugin.requestRevocation(offline, device));
+        assertEquals("COMPUTER_UNREACHABLE", SecureCredentialPlugin.safeCode(failed));
+        assertEquals("TRANSPORT_ERROR", SecureCredentialPlugin.safeCode(new IOException("Credential removal failed")));
+    }
+
+    @Test
+    public void pairingErrorsNeverRepeatTheInput() {
+        var malformed = assertThrows(Exception.class, () -> EnrollmentPayload.parse("private input", 0));
+        assertEquals("Invalid pairing code. Copy the whole code and try again.",
+            SecureCredentialPlugin.pairingError(malformed, false));
+        assertEquals("This code has expired. Get a new one.",
+            SecureCredentialPlugin.pairingError(new EnrollmentPayload.Expired(), false));
+        assertEquals("This code is no longer valid. Get a new one.",
+            SecureCredentialPlugin.pairingError(new IOException("HTTP_400"), true));
+    }
+
+    @Test
+    public void queuedWorkCannotBorrowTheNextCredential() {
+        assertTrue(SecureCredentialPlugin.samePairing("first", "first"));
+        assertTrue(SecureCredentialPlugin.samePairing("", ""));
+        assertFalse(SecureCredentialPlugin.samePairing("", "next"));
+        assertFalse(SecureCredentialPlugin.samePairing("first", "next"));
+        assertFalse(SecureCredentialPlugin.samePairing("first", null));
+        assertFalse(SecureCredentialPlugin.samePairing(null, null));
+    }
+
+    @Test
     public void pairingUsesOnlyVoicePhonesOutsideVirtualDevices() {
         assertTrue(SecureCredentialPlugin.canCall(true, false, "chip", "phone", "release"));
         assertFalse(SecureCredentialPlugin.canCall(false, false, "chip", "phone", "release"));

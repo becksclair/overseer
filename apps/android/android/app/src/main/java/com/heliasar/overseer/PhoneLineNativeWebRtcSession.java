@@ -585,6 +585,7 @@ final class PhoneLineNativeWebRtcSession {
 
     private volatile boolean duplexPipesStarted;
 
+    private final String pairing;
     private volatile SecureCredentialPlugin.DeviceConfig prewarmedConfig;
     private volatile NativePhoneRtcPeer prewarmedPeer;
 
@@ -625,6 +626,7 @@ final class PhoneLineNativeWebRtcSession {
         Listener listener
     ) {
         this.appContext = appContext.getApplicationContext();
+        pairing = SecureCredentialPlugin.pairing(this.appContext);
         this.callId = callId;
         this.mode = mode;
         this.callerNumber = callerNumber;
@@ -936,7 +938,7 @@ final class PhoneLineNativeWebRtcSession {
                 stop("enrollment_required");
                 return;
             }
-            SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
+            SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext, pairing);
 
             // 1. Open /v1/control WS and allocate the phone_call session BEFORE starting cellular
             //    VOICE_DOWNLINK pumping so pipes never accumulate ~680 ms of stale audio during
@@ -1657,7 +1659,7 @@ final class PhoneLineNativeWebRtcSession {
 
     private void deleteOpenAiCallQuietly(String sid, int epoch) {
         try {
-            SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
+            SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext, pairing);
             JSONObject body = new JSONObject();
             body.put("sessionId", sid);
             body.put("connectionEpoch", epoch);
