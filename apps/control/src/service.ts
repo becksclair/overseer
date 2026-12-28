@@ -7655,6 +7655,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ownsDesktopBrain(expected: DaemonToolScope, localOnly = false): boolean {
       return heldByAsker(expected) && hasDesktopBrainOwner(expected.sessionId, localOnly);
     },
+    checkingNow: () => objectiveWakes?.checkingNow() ?? [],
     checkingObjective: (id: string) => objectiveWakes?.isChecking(id) ?? false,
     bindOperatorTools(
       bound: DaemonToolScope,

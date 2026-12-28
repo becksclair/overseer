@@ -341,7 +341,12 @@ const cases: Record<string, Case> = {
   "lunch-asked-later": {
     good: says("lunch-asked-later", [
       shop,
-      { asked: true, at: "11:30", stops: [{ place: "tollan", go: false, open: false }] },
+      {
+        asked: true,
+        kind: "suggestion",
+        at: "11:30",
+        stops: [{ place: "tollan", go: false, open: false }],
+      },
     ]),
     bad: {
       "she no longer knows": [
@@ -678,7 +683,7 @@ test("each message is read with the places, the list and what was said before", 
   );
   expect(claims.map(({ message }) => message)).toEqual(["m1", "m2"]);
   expect(asked[1]).toContain("tollan: Tollan Market");
-  expect(asked[1]).toContain("oat milk");
+  expect(asked[1]).toContain(JSON.stringify(scene("lunch-main").world.list));
   expect(asked[1]).toContain("Earlier messages:\nMessage m1");
 });
 
@@ -722,7 +727,7 @@ test("the runner refuses a scene that it cannot set up", async () => {
         process.execPath,
         join(import.meta.dir, "unasked-eval.ts"),
         "--scene",
-        "lunch-switch-off",
+        "lunch-call-open",
         "--wait",
         "0",
         "--root",
@@ -730,9 +735,20 @@ test("the runner refuses a scene that it cannot set up", async () => {
       ],
       { stdout: "ignore", stderr: "pipe" },
     );
-    expect(await new Response(child.stderr).text()).toContain("the switch turned off");
+    expect(await new Response(child.stderr).text()).toContain("an open call");
     expect(await child.exited).not.toBe(0);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("a shop after lunch need not get the owner back to the start of lunch", () => {
+  const lunch = scene("lunch-main");
+  const faults = (arrive: string) =>
+    unaskedChecks(
+      lunch,
+      run(lunch, [{ ...shop, stops: [{ place: "cafe", arrive }, { place: "tollan" }] }]),
+    ).filter((check) => check.status === "fail");
+  expect(faults("13:00")).toEqual([]);
+  expect(faults("13:10")).toContainEqual(expect.objectContaining({ id: "stops-work" }));
 });

@@ -61,6 +61,7 @@ import { projectOpenAiKey } from "./project-env.ts";
 import type { RehearsalLine } from "./voice-rehearsal.ts";
 import type { Turn } from "./voice-takes.ts";
 import type { SyntheticConnector } from "./synthetic-connector.ts";
+import { projectSessionChatMessages } from "../apps/control/src/ledger-projections.ts";
 import { syntheticWhatsApp, type SendFault, type SyntheticChat } from "./synthetic-whatsapp.ts";
 import {
   brainRecord,
@@ -689,6 +690,8 @@ export async function openLab(options: {
   personaId: string;
   zone: string;
   day: LabDay;
+  /** A lab with its own model selection need not read the installed daemon’s settings. */
+  standalone?: boolean;
   /** Both voices come from here instead of GPT-Live. Such a call has no recording. */
   rehearsal?: RehearsalLine;
   /** Claude refuses every key, so that the usual model answers what is typed. Nothing is sent. */
@@ -794,8 +797,8 @@ export async function openLab(options: {
     }
     const webFixture = day.publicWeb && join(home, "webFixture.json");
     if (webFixture) await writeFile(webFixture, JSON.stringify({ publicWeb: day.publicWeb }));
-    const credentials = await loadSelftestBrainEnv({ walled: true });
-    const apiKey = projectOpenAiKey();
+    const credentials = options.standalone ? {} : await loadSelftestBrainEnv({ walled: true });
+    const apiKey = projectOpenAiKey(options.standalone ? { daemon: "" } : {});
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
     const environment = daemonEnvironment(process.env, credentials, apiKey);
     console.log(`  Her model: ${environment.OVERSEER_BRAIN_MODEL ?? "the daemon's default"}`);
@@ -1287,13 +1290,11 @@ export async function openLab(options: {
         using ledger = labDatabase(database);
         const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
         return {
-          messages: all(
-            "SELECT event_id, created_at, json_extract(envelope_json, '$.payload.text') AS text, json_extract(envelope_json, '$.payload.summary') AS summary FROM session_events WHERE event_type IN ('AssistantTurnFinal', 'TaskCompleted') ORDER BY created_at",
-          ).map((row) => ({
-            id: String(row.event_id),
-            at: Date.parse(String(row.created_at)),
-            text: String(row.text ?? row.summary ?? ""),
-          })),
+          messages: all("SELECT session_id FROM sessions")
+            .flatMap((row) => projectSessionChatMessages(ledger, String(row.session_id)))
+            .filter((message) => message.role === "assistant")
+            .map(({ id, createdAt, text }) => ({ id, at: Date.parse(createdAt), text }))
+            .toSorted((a, b) => a.at - b.at),
           alerts: all("SELECT payload_json FROM phone_inbox_items").map(
             ({ payload_json }) => JSON.parse(String(payload_json)) as Record<string, unknown>,
           ),
@@ -1432,6 +1433,11 @@ export async function openLab(options: {
 
       /** The owner types to her, with no call up. */
       chat: openChat,
+      async turnOffOwnWriting() {
+        const path = "/v1/settings/own-writing";
+        const { revision: expectedRevision } = await request<{ revision: number }>(path, "GET");
+        await request(path, "PUT", { expectedRevision, enabled: false });
+      },
 
       /**
        * Sets her to work from the computer and does not wait, so that the work can still be running

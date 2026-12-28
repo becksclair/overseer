@@ -1854,6 +1854,18 @@ const toldOnCall = (...of: Parameters<typeof readTyped>) =>
     .text.split("\n")
     .find((line) => line.includes("Send the menu"));
 
+test("the context for a wake carries the kind of another device's sources without its identifiers", () => {
+  exchange(MAC, "Any news?", "The ferry runs today.", [
+    { kind: "mail", name: "Port office", ref: "port" },
+  ]);
+  expect(readConversation(ledger.database, PHONE).sources()).toEqual([
+    { kind: "mail", isCarried: true },
+  ]);
+  expect(readConversation(ledger.database, MAC).sources()).toEqual([
+    { kind: "mail", name: "Port office", ref: "port", isCarried: true },
+  ]);
+});
+
 describe("a call that starts", () => {
   test("knows what was typed elsewhere, without other calls and its own session", () => {
     exchange(PHONE, "Buy candles", "Added.");

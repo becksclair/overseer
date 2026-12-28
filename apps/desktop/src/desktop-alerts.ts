@@ -32,7 +32,13 @@ export type Alert = {
 const keysOf = ({ key, covers = [] }: Alert) => [key, ...covers];
 type Pending = {
   current: string[];
-  items: { itemId: string; errandId?: string; job?: string }[];
+  items: {
+    itemId: string;
+    errandId?: string;
+    job?: string;
+    kind?: string;
+    lockScreenSummary?: string;
+  }[];
   pendingDecisions: { cardId: string; revision: number }[];
   reminders: { id: string; title: string }[];
 };
@@ -55,8 +61,13 @@ function alerts({ items, pendingDecisions, reminders }: Pending): Alert[] {
     ...pendingDecisions.map(({ cardId, revision }) =>
       generic(`card:${cardId}:${revision}`, "A phone errand needs your decision."),
     ),
-    ...items.map(({ itemId, errandId, job }) =>
-      generic(`item:${itemId}`, resultBody(errandId, job)),
+    ...items.map(({ itemId, errandId, job, kind, lockScreenSummary }) =>
+      generic(
+        `item:${itemId}`,
+        kind === "assistant_message" && lockScreenSummary
+          ? lockScreenSummary
+          : resultBody(errandId, job),
+      ),
     ),
   ];
 }
