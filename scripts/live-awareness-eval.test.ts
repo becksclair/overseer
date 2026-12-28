@@ -11,6 +11,7 @@ import {
   converse,
   cutter,
   lastTurn,
+  type LastTurn,
   runFolder,
   spokenLines,
   typeIt,
@@ -164,13 +165,22 @@ type Line = {
   stuck?: true;
 };
 
-test.each<[string, Line, number, boolean]>([
-  ["she finishes her sentence", { her: [0, 6] }, 7.5, true],
-  ["she answers what the caller is still saying", { caller: [0, 4], her: [7, 10] }, 11.5, true],
-  ["she never stops", { her: [0, 600] }, 20, false],
-  ["she has ended the call herself", { caller: [0, 1], ended: 3 }, 3, true],
-  ["the call no longer answers", { her: [0, 6], stuck: true }, 20, false],
-])("before a live call is hung up, %s", async (_, line, seconds, finished) => {
+test.each<[string, Line, number, LastTurn]>([
+  ["she finishes her sentence", { her: [0, 6] }, 7.5, "finished"],
+  [
+    "she answers what the caller is still saying",
+    { caller: [0, 4], her: [7, 10] },
+    11.5,
+    "finished",
+  ],
+  ["she takes long to begin her answer", { caller: [0, 2], her: [10.5, 14] }, 15.5, "finished"],
+  ["she answers over the caller", { her: [1, 3], caller: [0, 5] }, 14, "caller_last"],
+  ["she has not begun an answer", { caller: [0, 14] }, 20, "caller_last"],
+  ["the caller never stops", { caller: [0, 600] }, 20, "mid_turn"],
+  ["she never stops", { her: [0, 600] }, 20, "mid_turn"],
+  ["she has ended the call herself", { caller: [0, 1], ended: 3 }, 3, "finished"],
+  ["the call no longer answers", { her: [0, 6], stuck: true }, 20, "unknown"],
+])("before a live call is hung up, %s", async (_, line, seconds, stood) => {
   const said = spyOn(console, "warn").mockImplementation(() => {});
   const began = Date.now();
   const { her, caller, ended = Infinity, stuck } = line;
@@ -192,11 +202,11 @@ test.each<[string, Line, number, boolean]>([
         : { trace: [], events: [], assistantSpeech: speech(her), callerSpeech: speech(caller) },
   };
 
-  expect(await lastTurn(call as never)).toBe(finished);
+  expect(await lastTurn(call as never)).toBe(stood);
   expect(passed()).toBeGreaterThanOrEqual(seconds);
   expect(passed()).toBeLessThan(seconds + 1);
   // The caller is not cut off either, and starts nothing new.
-  expect(muted).toHaveLength(stuck ? 0 : 1);
+  expect(muted).toHaveLength(stuck || caller?.[1] === 600 ? 0 : 1);
   for (const at of muted) expect(at).toBeGreaterThanOrEqual(caller?.[1] ?? 0);
   said.mockRestore();
 });

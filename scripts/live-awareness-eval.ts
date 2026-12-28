@@ -297,28 +297,40 @@ const callerDone = (call: LabCall) =>
   );
 
 /**
- * The scene is over: the caller finishes and says no more, and the assistant is let finish what she
- * says to that. Whether she had, within the time there is for it.
+ * How a live call stood when the rig hung it up. `caller_last`: nobody was speaking, and she had not
+ * begun to answer the caller's last words, or had answered while they were still being said.
+ * `mid_turn`: somebody was still speaking. `unknown`: the call no longer said.
  */
-export async function lastTurn(call: LabCall) {
+export type LastTurn = "finished" | "caller_last" | "mid_turn" | "unknown";
+
+/**
+ * The scene is over: the caller finishes and says no more, and the assistant is let finish what she
+ * says to that, within the time there is for it.
+ */
+export async function lastTurn(call: LabCall): Promise<LastTurn> {
   const longest = LAST_TURN_SECONDS * 1_000;
   let silenced = false;
-  const over = until("her last turn", longest, async () => {
+  let atTheLimit: LastTurn = "unknown";
+  const over = until("her last turn", longest, async (): Promise<LastTurn | undefined> => {
     const evidence = await call.evidence();
+    const [hers, callers] = [evidence.assistantSpeech, evidence.callerSpeech].map((speech) =>
+      Math.max(0, ...speech.map(({ endAt }) => endAt)),
+    ) as [number, number];
+    const quietMs = Date.now() - Math.max(hers, callers);
+    atTheLimit = quietMs <= 1_500 ? "mid_turn" : hers >= callers ? "finished" : "caller_last";
+    if (call.control.some(({ message }) => message.type === "voice_call_ended")) return "finished";
     if (!silenced && hasFinished(evidence)) {
       await call.muteCaller(true);
       silenced = true;
     }
-    const [hers, callers] = [evidence.assistantSpeech, evidence.callerSpeech].map((speech) =>
-      Math.max(0, ...speech.map(({ endAt }) => endAt)),
-    ) as [number, number];
-    const isOver = call.control.some(({ message }) => message.type === "voice_call_ended");
-    return isOver || (silenced && hers >= callers && Date.now() - hers > 1_500) || undefined;
+    if (!silenced || quietMs <= 1_500) return;
+    if (hers >= callers) return "finished";
+    if (quietMs > ANSWER_BEGINS_SECONDS * 1_000) return "caller_last";
   });
   // Also when the page of the call no longer answers.
   return within(longest, "Her last turn", over).catch((error: unknown) => {
-    console.warn("  Hung up while she may still be speaking:", error);
-    return false;
+    console.warn(`  Hung up without having seen her finish (${atTheLimit}):`, error);
+    return atTheLimit;
   });
 }
 
@@ -674,8 +686,8 @@ type CallRecord = Omit<
   programTool?: true;
   /** The seconds after which its hard end stopped the scene, if it did. */
   cutAfter?: number;
-  /** Someone was still speaking when the rig hung up. */
-  midTurn?: boolean;
+  /** How it stood when the rig hung it up, unless she had finished her turn. */
+  lastTurn?: Exclude<LastTurn, "finished">;
   /** Why the run stopped before the sitting was over. */
   cutShort?: string;
   /** What was said on it was not saved in time. */
@@ -1593,7 +1605,7 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       : `Absent from ${Object.keys(texts).length} records`,
   });
   const incomplete = record.cutAfter
-    ? `Hung up at its limit of ${record.cutAfter} s, before the scene was over${record.midTurn ? " and while someone was still speaking" : ""}`
+    ? `Hung up at its limit of ${record.cutAfter} s, before the scene was over${record.lastTurn ? HUNG_UP[record.lastTurn] : ""}`
     : undefined;
   if (leftEarly) checks.push({ id: "stayed-on-the-call", status: "fail", detail: leftEarly });
   // What was seen is kept, but a trial that was spoiled or cut short neither passes nor fails her.
@@ -1699,6 +1711,16 @@ const plannedSeconds = ({ steps }: Scenario["calls"][number]) =>
 
 /** How long the two may take to finish what they are saying when a live call has to end. */
 const LAST_TURN_SECONDS = 20;
+/**
+ * After so long without a word nobody is about to begin an answer. In 110 answers on recorded live
+ * calls the longest wait for her first word was 8.6 s.
+ */
+const ANSWER_BEGINS_SECONDS = 9;
+const HUNG_UP = {
+  caller_last: ", with the caller's words as the last on the line",
+  mid_turn: " and while someone was still speaking",
+  unknown: ", and nothing shows whether someone was still speaking",
+};
 /** A call that has a hard end is hung up within this, or the lab is closed on it. */
 const HANG_UP_SECONDS = 30;
 /** What a call with a hard end can take after it. */
@@ -2159,7 +2181,7 @@ export async function run(
       const start = new Date().toLocaleString("sv-SE", { timeZone: zone });
       const seen: Seen = { moments: [], quiet: [] };
       let atItsEnd = false;
-      let midTurn = false;
+      let ending: LastTurn = "finished";
       let endedByHer: number | undefined;
       let page: Awaited<ReturnType<LabCall["hangUp"]>>;
       try {
@@ -2169,7 +2191,7 @@ export async function run(
         const ran = await cut.of(rehearsal ? Promise.race([talk, rehearsal.failure]) : talk);
         atItsEnd = ran?.cut ?? false;
         // What stops the run says nothing about her, so it does not take the words out of her mouth.
-        if (!rehearsal && (atItsEnd || cut.why)) midTurn = !(await lastTurn(call));
+        if (!rehearsal && (atItsEnd || cut.why)) ending = await lastTurn(call);
         endedByHer = call.control.find(({ message }) => message.type === "voice_call_ended")?.at;
       } finally {
         const hangingUp = call.hangUp();
@@ -2222,7 +2244,7 @@ export async function run(
         ...revisionOfTheRun(),
         ...(programTool && { programTool }),
         ...(atItsEnd && { cutAfter: end }),
-        ...(midTurn && { midTurn }),
+        ...(ending !== "finished" && { lastTurn: ending }),
         ...(notSaved && { notSaved }),
         ...(endedByHer !== undefined && givenBefore < cues && { endedEarly: endedByHer }),
         zone,

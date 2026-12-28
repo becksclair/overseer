@@ -490,9 +490,9 @@ recordedTest("the limit does not hang up in the middle of what she says", async 
   const plan = { endsAfter: 30 };
   const nothing = [undefined, undefined, undefined] as const;
   // The scene ends after 30 s, and she speaks on for longer than that.
-  for (const [speaks, upFor, midTurn] of [
+  for (const [speaks, upFor, stood] of [
     [40, 41.5, undefined],
-    [600, 50, true],
+    [600, 50, "mid_turn"],
   ] as const) {
     judges = readings();
     const call = await capped(0, plan, [{ do: "talk", seconds: 60 }], ...nothing, speaks);
@@ -501,9 +501,9 @@ recordedTest("the limit does not hang up in the middle of what she says", async 
     expect(call.upFor()).toBeGreaterThanOrEqual(upFor);
     expect(call.upFor()).toBeLessThan(upFor + 2);
     const kept = await saved(call.home, "runs/*/private/call.json");
-    expect([kept.cutAfter, kept.midTurn]).toEqual([30, midTurn]);
+    expect([kept.cutAfter, kept.lastTurn]).toEqual([30, stood]);
     const { incomplete } = await saved(call.home, "runs/*/private/report.json");
-    expect(incomplete.includes("still speaking")).toBe(!!midTurn);
+    expect(incomplete.includes("still speaking")).toBe(!!stood);
     expect(booked(call.path)).toBeLessThanOrEqual(liveUsd(2, 30 + 20 + 30));
   }
 });
