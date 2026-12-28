@@ -53,6 +53,27 @@ test.each([
   expect(names).toEqual([["stands", "told"], ["answered"]]);
 });
 
+/** Only what is surely missing goes to them once more, and only if the rest is settled. */
+test.each([
+  [{ told: 0.9 }, [{ told: 0.9 }, { not_told: 0.94 }], [], { told: false, untold: [1] }],
+  [{ told: 0.9 }, [{ told: 0.9 }, { not_told: 0.6, nothing: 0.4 }], [], { told: true }],
+  [{ told: 0.9 }, [{ nothing: 0.9 }, { told: 0.9 }], [], { told: true }],
+  [{ not_told: 0.9 }, [{ not_told: 0.9 }, { not_told: 0.9 }], [], { told: false }],
+  // What they said later answers the question in one part, and not the message in the other.
+  [
+    { not_told: 0.9 },
+    [{ told: 0.9 }, { not_told: 0.9 }],
+    [{ answered: 0.95 }],
+    { told: false, untold: [1] },
+  ],
+] as const)("a result that was %j, its parts %j", async (told, ofParts, answered, expected) => {
+  const { judge, names } = answering({ done: 0.9 }, told, ...ofParts, ...answered);
+  const parts = ["The Alba, 92 EUR a night.", "Ilse wrote that the key is under the pot."];
+  const asked = answered.length ? ["Book it."] : [];
+  expect(await judge({ ...job, parts, asked })).toEqual({ stands: "done", ...expected });
+  expect(names[0]).toEqual(["stands", "told", "part_1", "part_2"]);
+});
+
 /** What came of an approval counts as told only by what would do on the call as well. */
 test.each([
   [{ done: 0.9 }, { told: 0.78, not_told: 0.22 }, { open: 1 }, false],

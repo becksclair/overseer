@@ -3568,6 +3568,8 @@ export type JobJudge = (
   input: {
     request: string;
     result: string;
+    /** The result in its parts, if it has several. One request can ask for more than one thing. */
+    parts?: readonly string[];
     /** What the assistant said on calls once the result was there. */
     said: readonly string[];
     /** What the user said on calls after handing over the job. */
@@ -3585,6 +3587,8 @@ export type JobJudge = (
   /** The user needs no word of it: they heard how it ended, or already answered what it asks. */
   told: boolean;
   stands: "done" | "needs_decision" | "calling";
+  /** They need word of these parts alone, by their place. Of the rest they do not. */
+  untold?: readonly number[];
 }>;
 
 const JOB_TOLD_CHOICES = [
@@ -3597,6 +3601,24 @@ const JOB_TOLD_CHOICES = [
     value: "not_told",
     description:
       "Nothing the assistant said gives the outcome: it only acknowledged the job, said it was working on it, broke off before the result, or spoke about other matters",
+  },
+];
+/** The outcome can be told with one part of it, and another one be what somebody wrote to them. */
+const PART_TOLD_CHOICES = [
+  {
+    value: "told",
+    description:
+      "Yes. The assistant said aloud what it comes to, in whatever words, or the user showed that they know it",
+  },
+  {
+    value: "not_told",
+    description:
+      "No. It tells the user something that they do not know, and the assistant did not say it: she only acknowledged the request, said that she would look, or spoke about other parts",
+  },
+  {
+    value: "nothing",
+    description:
+      "It says nothing that the user would miss: a courtesy, an offer to do more, a remark on how the answer was found, a note to the assistant itself, or a small thing that was done just as they asked",
   },
 ];
 const JOB_ANSWERED_CHOICES = [
@@ -3632,7 +3654,9 @@ const JOB_CALLING_CHOICE = {
 /**
  * How likely an answer must be to count. In doubt the owner is alerted: hearing of a result twice
  * is better than never. In real and synthetic calls in English and Spanish, outcomes that were told
- * scored 0.74 and more, those that were not 0.58 and less.
+ * scored 0.74 and more, those that were not 0.58 and less. Of 708 parts of results that counted as
+ * told, it finds 46 missing. Most of them are news, such as what a friend wrote. Nearly all friends'
+ * messages between 0.5 and 0.7 had been told.
  */
 const JOB_JUDGE_THRESHOLD = 0.7;
 /** Questions that were answered later on the call scored 0.93 and more, plain results up to 0.85. */
@@ -3645,7 +3669,10 @@ const bullets = (turns: readonly string[]) => turns.map((text) => `- ${text}`).j
  * because a second mention costs less than a result nobody hears about.
  */
 export function createJobJudge(options: DecisionsOptions): JobJudge {
-  return async ({ request, result, said, asked, callPlaced, isOutcome = false }, owner) => {
+  return async (
+    { request, result, parts = [], said, asked, callPlaced, isOutcome = false },
+    owner,
+  ) => {
     const ask = (heard: readonly string[], questions: Question[]) =>
       decideWithConfidence(
         { ...options, owner },
@@ -3665,7 +3692,7 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
       );
     try {
       // What the user said is asked about separately, because it made the judge miss what they heard.
-      const [[stands, told], [answered]] = await Promise.all([
+      const [[stands, told, ...ofParts], [answered]] = await Promise.all([
         ask(
           said.length
             ? [
@@ -3688,6 +3715,11 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
                       "Did the user hear this outcome in anything the assistant said aloud?",
                     choices: JOB_TOLD_CHOICES,
                   },
+                  ...parts.map((part, index) => ({
+                    name: `part_${index + 1}`,
+                    instructions: `Did the user hear this part of the written result on the call? ${JSON.stringify(part)}`,
+                    choices: PART_TOLD_CHOICES,
+                  })),
                 ]
               : []),
           ],
@@ -3714,10 +3746,15 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
       const undecided = likely(stands, "needs_decision");
       const hasHeard = likely(told, "told", isOutcome ? CLOSED_THRESHOLD : JOB_JUDGE_THRESHOLD);
       const hasAnswered = likely(answered, "answered", JOB_ANSWERED_THRESHOLD);
+      // A question they heard and left unanswered still holds up the job. To an outcome that they
+      // have not heard, nothing they said is an answer.
+      const needsNoWord = (hasHeard && !undecided) || (hasAnswered && (hasHeard || !isOutcome));
+      const untold = parts.flatMap((_, index) =>
+        needsNoWord && likely(ofParts[index], "not_told") ? [index] : [],
+      );
       return {
-        // A question they heard and left unanswered still holds up the job. To an outcome that they
-        // have not heard, nothing they said is an answer.
-        told: (hasHeard && !undecided) || (hasAnswered && (hasHeard || !isOutcome)),
+        told: needsNoWord && !untold.length,
+        ...(untold.length && { untold }),
         stands: undecided ? "needs_decision" : likely(stands, "calling") ? "calling" : "done",
       };
     } catch (error) {

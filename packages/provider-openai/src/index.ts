@@ -92,6 +92,7 @@ import {
   requestsIn,
   type KeptResult,
   type NoteToHer,
+  partsOf,
   roomFor,
   type StoredAnswer,
   type UnheardAnswer,
@@ -123,6 +124,7 @@ import { type CodeEar, codesIn } from "./code-ear.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { withMarkedCodes, withSpokenCodes };
+export { partsOf };
 export type { HeardState, LookKind, NoteToHer, StoredAnswer };
 export { LiveCreditsExhausted, LiveSessionRateLimit, liveSessionRefusal, isOutOfCredits };
 export {

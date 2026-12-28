@@ -527,7 +527,10 @@ start whether the screen is locked, and again each time it needs to know, until 
 owner unlocks it. It may have missed the unlock, and a Mac that slept without a lock screen counts as
 locked and reports none. Without an answer within five seconds the screen counts as not locked. If no app reports it, a judge compares the result with what was said
 on the call. A question is settled once they answer it on the call. If they only heard it, it still
-alerts them. The judge also says whether the result asks the owner something. It is not asked about a
+alerts them. If a result has several parts, the judge is asked about each of them, because one that
+gives the outcome can stand beside a friend's message that she never got to. When the rest counts as
+told, the owner is alerted to the parts that were not, and to these alone. What was left for the voice
+alone is no such part. The judge also says whether the result asks the owner something. It is not asked about a
 job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in
 the phone inbox. `CardAlerts` brings it to the device they are at, as it does with a card: the Mac
 or iPad in use at once, and the companion phone if the item is still unread 20 seconds later, or if

@@ -302,6 +302,32 @@ describe("a delegated job", () => {
     expect(jobs(job.runtime.ledger)).toEqual([]);
   });
 
+  test.each([
+    ["when she told them the rest", "done"],
+    ["when they answered what it asks", "needs_decision"],
+  ] as const)("brings only what they did not hear, %s", async (_, stands) => {
+    const letter = "Ilse wrote: “The spare key is with Mrs Pellworm at the kiosk.”";
+    const job = await delegated(({ parts }) => ({ stands, untold: [parts!.indexOf(letter)] }));
+    operatorReply(job.operator, "reply", `${RESULT}\n\n${letter}`);
+    operatorFinish(job.operator, "done");
+    await until(() => job.types().includes("TaskCompleted"));
+    job.says("Take Hotel Sol, it costs 90 euros.");
+    await job.hangUp();
+    await job.settled();
+    expect(job.judged).toMatchObject([{ parts: [RESULT, letter] }]);
+    expect(jobs(job.runtime.ledger)).toMatchObject([
+      { priority: "high", summary: letter, job: { status: "finished" } },
+    ]);
+  });
+
+  test("is not taken apart when it says one thing", async () => {
+    const job = await delegated();
+    await job.finish();
+    await job.hangUp();
+    await job.settled();
+    expect(job.judged[0]).not.toHaveProperty("parts");
+  });
+
   test("keeps the tables and code that she cannot say aloud", async () => {
     const job = await delegated();
     // Only a Brain reply is rewritten for speech.
@@ -552,12 +578,12 @@ function withWorkers(
   const received: string[] = [];
   const known = new Map<string, ResultItem>();
   /** What the judge finds, and since when it was known what came of what they approved. */
-  const about: { told: boolean; knownAt?: number } = { told: false };
+  const about: { told: boolean; knownAt?: number; untold?: number[] } = { told: false };
   const alerts = new JobAlerts({
     ledger,
     judge: async (input) => {
       said.push([input.result]);
-      return { told: about.told, stands: "done" };
+      return { told: about.told, stands: "done", ...(about.untold && { untold: about.untold }) };
     },
     callActive: () => false,
     mayBeSeen,
@@ -708,6 +734,39 @@ describe("a job that left work to background workers", () => {
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
     expect(jobs(ledger)).toHaveLength(alerted);
+  });
+
+  test("what they heard of it is not told once more in the inbox, and she knows of it", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, about } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    const letter = "Ilse wrote that the key is under the pot.";
+    workers.running = false;
+    workers.finished = [
+      { at: later(-8), text: `Luna is full.\n\n${letter}`, said: "no", sources: [] },
+    ];
+    about.untold = [1];
+    alerts.changed("voice-1");
+    await until(() => offered.length > 0);
+    expect(offered[0]).toMatchObject({
+      outcome: expect.stringContaining(letter),
+      heardBefore: expect.stringContaining("heard some of this"),
+    });
+    offered[0]!.settle("alert");
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([letter]);
+  });
+
+  test("what came of an approval is told whole while it may have been missed", async () => {
+    const { ledger, workers, alerts, about } = await handedOn();
+    const text = "Nora did not get it.\n\nHer number is not on WhatsApp.";
+    Object.assign(about, { untold: [1], knownAt: 1 });
+    workers.running = false;
+    workers.finished = [{ at: later(-8), text, said: "partly", sources: [] }];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([`${text}\n\n${RESULT}`]);
   });
 
   test("tells the result while the last worker waits for a card, and only what follows after it", async () => {

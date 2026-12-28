@@ -6,7 +6,7 @@ import {
   type PhoneInboxItem,
   type Sources,
 } from "@overseer/protocol";
-import type { JobJudge } from "@overseer/provider-openai";
+import { type JobJudge, partsOf } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
 import { readRepliesSince } from "./said-elsewhere.ts";
 import { saveJobItem } from "./job-items.ts";
@@ -373,6 +373,8 @@ export class JobAlerts {
     const forVoice =
       !isAnswerTold && "forVoice" in terminal.payload ? terminal.payload.forVoice : undefined;
     const updates = later.map(({ text }) => text);
+    // One job can hold several answers, and they can have heard one and not the next.
+    const parts = [...updates, answer ?? ""].flatMap(partsOf);
 
     if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();
     const cleared = readCleared(this.#database, sessionId);
@@ -396,6 +398,7 @@ export class JobAlerts {
             {
               request: this.#request(row),
               result: [wholeReply(answer, forVoice), ...updates].filter(Boolean).join("\n\n"),
+              ...(parts.length > 1 && { parts }),
               said,
               asked,
               callPlaced: ledger.phoneErrands
@@ -411,19 +414,30 @@ export class JobAlerts {
     if (this.#closed || callActive(sessionId)) return;
     // That it did not work out is no news to them then, but why is.
     const isReasonOwed = hasFailed && ledger.wasToldWithoutReason(terminal);
+    // What they heard need not reach their phone again.
+    const untold = isReasonOwed || isLeftOpen ? undefined : verdict?.untold;
     // An errand reports its own outcome.
-    if ((verdict?.told && !isReasonOwed && !isLeftOpen) || verdict?.stands === "calling")
+    if (
+      (verdict?.told && !isReasonOwed && !isLeftOpen) ||
+      (verdict?.stands === "calling" && !untold)
+    )
       return settle();
     // They may have read it meanwhile.
     if (!later.length && this.#seenThrough(key) >= terminalSequence) return settle();
-    const status =
-      verdict?.stands === "needs_decision" ? "needs_decision" : hasFailed ? "failed" : "finished";
+    // Once only a part is missing, they have answered what it asked.
+    const isUndecided = verdict?.stands === "needs_decision" && !untold;
+    const status = isUndecided ? "needs_decision" : hasFailed ? "failed" : "finished";
     const save = (priority?: "normal") =>
       this.#save(
         this.#subject(row),
         status,
         // Lead with what came in since the reply, which they may already have read.
-        [...updates, wholeReply(answer, forVoice && this.options.leftForCall(sessionId, forVoice))]
+        (
+          untold?.map((index) => parts[index]) ?? [
+            ...updates,
+            wholeReply(answer, forVoice && this.options.leftForCall(sessionId, forVoice)),
+          ]
+        )
           .filter(Boolean)
           .join("\n\n") || "The job finished without a written result.",
         later.length ? undefined : terminalSequence,
@@ -461,7 +475,7 @@ export class JobAlerts {
       ...(isOutcome && { approved: { isDone, mayHaveRead } }),
       forCall: [`${about}: ${outcome(updates)}`, stillOpen].filter(Boolean).join("\n\n"),
       ...(stillOpen && { stillOpen }),
-      ...(later.some((result) => result.said === "partly") && {
+      ...((untold || later.some((result) => result.said === "partly")) && {
         heardBefore: "They may have heard some of this on a call already, but perhaps not all.",
       }),
       ...(readable && { sources: workerSources }),
