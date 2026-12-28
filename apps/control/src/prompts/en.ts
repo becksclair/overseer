@@ -341,7 +341,7 @@ export const canBeRepeat = ({
   earlier,
   mayRepeat,
 }: Pick<PluginApprovalChange, "state" | "earlier" | "mayRepeat">) =>
-  mayRepeat ||
+  !!mayRepeat ||
   (MAYBE_DONE.has(earlier) &&
     (state === "waiting" || state === "approved" || MAYBE_DONE.has(state)));
 
@@ -373,10 +373,12 @@ function lineBefore(change: PluginApprovalChange, history: History) {
   const { earlier, mayRepeat, last, isPurchase, state } = change;
   if (history === "none") return "";
   const first = state === "waiting" ? ", worth hearing first" : "";
-  if (history === "short") return canBeRepeat(change) ? ` It can be a repeat${first}.` : "";
+  const short = canBeRepeat(change) ? ` It can be a repeat${first}.` : "";
+  if (history === "short") return short;
   // It can have gone out without a card, as exactly what they had asked for.
   if (earlier)
     return ` They already gave the go-ahead for the same, and ${CAME_OF[earlier]}${canBeRepeat(change) ? `, so this one can be a repeat${first}` : ""}.`;
+  if (mayRepeat === "alike") return short;
   if (mayRepeat)
     return ` ${isPurchase ? "Earlier in this request they approved another purchase" : "Earlier in this request another message with a recipient in common may have gone out"}, so this one can be a repeat${first}.`;
   if (!last) return "";

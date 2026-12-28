@@ -2255,7 +2255,6 @@ describe("what a call knows of the cards before a new one", () => {
     await put(mail, "approve", true);
     mail.state.chat = { ...syntheticChatDraft(), ...says, service: "Signal" };
     const other = await put(mail, "deny", true);
-    // The card can still warn of it, as nobody can rule it out.
     expect([other.earlier, other.mayRepeat]).toEqual([undefined, undefined]);
 
     const { digest } = mail.state.chat as { digest: string };
@@ -2267,6 +2266,20 @@ describe("what a call knows of the cards before a new one", () => {
     };
     expect(await again("approve")).not.toHaveProperty("earlier");
     expect(await again("deny")).toMatchObject({ earlier: "done" });
+
+    // Nobody can rule out that this is the same group, so that is all she is told.
+    const alike = await put(mail, "deny", true);
+    expect([alike.earlier, alike.mayRepeat]).toEqual([undefined, "alike"]);
+    for (const locale of ["en", "es-ES"] as const) {
+      const { approvalCardBrief, cardStillWaits } = controlPrompts(locale);
+      for (const tell of [approvalCardBrief, cardStillWaits]) {
+        const told = tell(alike);
+        expect(told).toMatch(CAN_REPEAT[locale]);
+        expect(told).not.toMatch(/go-ahead|earlier|before|visto bueno|antes/iu);
+      }
+    }
+    mail.state.chat = { ...(mail.state.chat as object), text: "Hello again" };
+    expect(await put(mail, "deny", true)).not.toHaveProperty("mayRepeat");
   });
 
   test.each([

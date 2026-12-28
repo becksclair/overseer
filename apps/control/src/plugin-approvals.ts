@@ -175,9 +175,10 @@ export type PluginApprovalChange = {
   earlier?: AllowedCallOutcome | "done_and_unknown";
   /**
    * Only while it waits. Another message to one of the same people may have gone out in this request,
-   * or another purchase was approved in it, and `earlier` does not warn of that already.
+   * or another purchase was approved in it, and `earlier` does not warn of that already. `alike`: all
+   * that is known is that this very message may have gone out to a chat of the same name.
    */
-  mayRepeat?: true;
+  mayRepeat?: true | "alike";
   /**
    * Only while it waits. The last card for one of the same people, or for another use of the tool,
    * that the call had word of went without a yes. What the owner heard of it does not hold for this.
@@ -305,14 +306,22 @@ function earlierOf(
   return earlier ? { earlier } : {};
 }
 
-/** Whether another card of the request may have paid or written to one of the same people already. */
-const mayRepeat = (card: OwnerCard, others: readonly OwnerCard[]) =>
-  others.some(
+/** Whether another card may have paid or written to one of the same people already. */
+function mayRepeat(
+  card: OwnerCard,
+  cards: readonly OwnerCard[],
+): PluginApprovalChange["mayRepeat"] {
+  const others = cards.filter(({ state }) => MAY_BE_DONE.has(state));
+  const isKnown = others.some(
     (other) =>
       other.taskId === card.taskId &&
-      MAY_BE_DONE.has(other.state) &&
       (card.isPurchase ? other.isPurchase : surelyShare(card, other)),
   );
+  if (isKnown) return true;
+  const isAlike = (other: OwnerCard) =>
+    isSame(other, card) && other.matches.at(-1) === card.matches.at(-1);
+  return card.sendsMessage && others.some(isAlike) ? "alike" : undefined;
+}
 
 /** What became of a call that the owner approved, or that needed no approval. */
 const BECAME: Record<Acted["state"] | PhoneActionOpen, string> = {
@@ -1972,13 +1981,14 @@ export class PluginApprovals {
       const standing = (state: PluginApprovalChange["state"]): PluginApprovalChange => {
         const others = this.#before(shown);
         const earlier = earlierOf(shown, others);
+        const repeats =
+          state === "waiting" && !MAY_BE_DONE.has(earlier.earlier) && mayRepeat(shown, others);
         return {
           ...about,
           ...(state === "waiting" && {
             expiresAt: first.card.expiresAt,
             ...(message && { message: messageOnCard(message, author) }),
-            ...(!MAY_BE_DONE.has(earlier.earlier) &&
-              mayRepeat(shown, others) && { mayRepeat: true as const }),
+            ...(repeats && { mayRepeat: repeats }),
           }),
           state,
           ...earlier,
