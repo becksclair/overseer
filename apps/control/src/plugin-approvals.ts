@@ -50,6 +50,7 @@ import { type MessageOnCard, messageOnCard } from "./message-on-card.ts";
 import type { ReviewedFiles } from "./message-review.ts";
 import {
   AskedByOwner,
+  addressesOf,
   contentKey,
   deliveredText,
   recipientKeys,
@@ -154,6 +155,11 @@ export type PluginApprovalChange = {
   isPurchase?: true;
   /** Whom the message is for, in the plugin's words, or the shop and the total of a purchase. */
   to?: string;
+  /**
+   * Fingerprints of everyone a message goes to, of the name where nothing else is known of them. What
+   * no other message can have by chance is there once more, marked as `SURE`.
+   */
+  addresses?: readonly string[];
   /** No card was shown, because the owner had asked for exactly this. */
   isAsked?: true;
   /** Only while the card waits. It is not kept with what became of the card. */
@@ -167,6 +173,16 @@ export type PluginApprovalChange = {
    * another may have been as well.
    */
   earlier?: AllowedCallOutcome | "done_and_unknown";
+  /**
+   * Only while it waits. Another message to one of the same people may have gone out in this request,
+   * or another purchase was approved in it, and `earlier` does not warn of that already.
+   */
+  mayRepeat?: true;
+  /**
+   * Only while it waits. The last card for one of the same people, or for another use of the tool,
+   * that the call had word of went without a yes. What the owner heard of it does not hold for this.
+   */
+  last?: "unanswered" | "declined";
 };
 
 /**
@@ -175,7 +191,7 @@ export type PluginApprovalChange = {
  */
 export type OwnerCard = Omit<
   PluginApprovalChange,
-  "state" | "earlier" | "message" | "expiresAt"
+  "state" | "earlier" | "message" | "expiresAt" | "mayRepeat" | "last"
 > & {
   /** When it went up or, once approved, when the owner tapped it. */
   at: number;
@@ -187,8 +203,6 @@ export type OwnerCard = Omit<
    * it says or does, and one before it is of the draft, which can say something else by then.
    */
   matches: readonly string[];
-  /** Address fingerprints, separate because two messages to the same person can be different. */
-  addresses?: readonly string[];
   /**
    * The text of a message, unless it may hold what is kept from other models. The ledger keeps
    * nothing of what a message says, so this is gone after a restart.
@@ -236,18 +250,69 @@ export const cameToNothing = (
 /** What a later try has to know first: whether it was done already, or may have been. */
 const MOST_TELLING = ["done", "unknown", "unreadable", "refused", "not_run"] as const;
 
+/** Marks the fingerprint of an address with its kind, or of a draft in the very words it has now. */
+export const SURE = "sure:";
+/**
+ * Whether two messages surely go to one of the same people, or are the same draft. Two that only
+ * share a name can be to different people. A card may warn of that, but it is no history to tell.
+ */
+const surelyShare = (one: Pick<OwnerCard, "addresses">, other: Pick<OwnerCard, "addresses">) =>
+  !!one.addresses?.some((key) => key.startsWith(SURE) && other.addresses?.includes(key));
+
+/** A card that a call has had word of, as far as another one is compared with it. */
+export type KnownCard = Pick<
+  PluginApprovalChange,
+  "taskId" | "sendsMessage" | "plugin" | "tool" | "addresses" | "state"
+>;
+
+/** How the last card went, of those before this one that a call knows of, if that was without a yes. */
+export function lastBefore(
+  card: Pick<PluginApprovalChange, "taskId" | "sendsMessage" | "plugin" | "tool" | "addresses">,
+  known: readonly KnownCard[],
+): PluginApprovalChange["last"] {
+  const state = known.findLast(
+    (other) =>
+      other.taskId === card.taskId &&
+      (card.sendsMessage
+        ? surelyShare(card, other)
+        : !other.sendsMessage && other.plugin === card.plugin && other.tool === card.tool),
+  )?.state;
+  if (!state || ["waiting", "approved", ...MOST_TELLING].includes(state)) return;
+  return state === "declined" ? "declined" : "unanswered";
+}
+
+/** Nobody can rule out that it was done. */
+const MAY_BE_DONE: ReadonlySet<string | undefined> = new Set([
+  "approved",
+  "done",
+  "done_and_unknown",
+  "unknown",
+  "unreadable",
+]);
+
 /** What became of those of these cards that asked for the same as this one. */
 function earlierOf(
   card: OwnerCard,
   others: readonly OwnerCard[],
 ): Pick<PluginApprovalChange, "earlier"> {
   // One that is still under way says nothing yet, and may end while this card is up.
-  const before = new Set(others.filter((other) => isSame(other, card)).map(({ state }) => state));
+  const isIt = (other: OwnerCard) =>
+    isSame(other, card) && (!card.addresses || surelyShare(card, other));
+  const before = new Set(others.filter(isIt).map(({ state }) => state));
   const most = MOST_TELLING.find((outcome) => before.has(outcome));
   const isAnotherUnknown = before.has("unknown") || before.has("unreadable");
   const earlier = most === "done" && isAnotherUnknown ? "done_and_unknown" : most;
   return earlier ? { earlier } : {};
 }
+
+/** Whether another card of the request may have paid or written to one of the same people already. */
+const mayRepeat = (card: OwnerCard, others: readonly OwnerCard[]) =>
+  others.some(
+    (other) =>
+      other.taskId === card.taskId &&
+      MAY_BE_DONE.has(other.state) &&
+      (card.isPurchase ? other.isPurchase : surelyShare(card, other)),
+  );
 
 /** What became of a call that the owner approved, or that needed no approval. */
 const BECAME: Record<Acted["state"] | PhoneActionOpen, string> = {
@@ -593,6 +658,19 @@ function matchesOf(
   const deliveries = recipientKeys(message).map((recipient) => fingerprint({ recipient, text }));
   return [...saved, ...deliveries, fingerprint({ content })];
 }
+
+/** What says for sure that another message is to the same people, or is this draft unchanged. */
+const sureKeys = (
+  plugin: string,
+  subject: readonly unknown[] | undefined,
+  message: OutgoingMessage,
+): string[] =>
+  [
+    ...addressesOf(message),
+    ...(subject
+      ? [{ plugin, subject, to: recipientKeys(message), says: contentKey(message) }]
+      : []),
+  ].map((key) => SURE + fingerprint(key));
 
 export function recipients(message: OutgoingMessage): string | undefined {
   const names =
@@ -1069,8 +1147,8 @@ export class PluginApprovals {
     return this.#everywhere(sessionId).flatMap((card, index, cards) => {
       const state = MOST_TELLING.find((outcome) => outcome === card.state);
       if (!state || card.since < since || card.toldOnCall?.includes(callId)) return [];
-      const { threadGeneration, approvalId, taskId, plugin, tool, sendsMessage, to, isAsked } =
-        card;
+      const { threadGeneration, approvalId, taskId, plugin, tool, sendsMessage } = card;
+      const { to, addresses, isAsked } = card;
       const of = { sessionId: card.sessionId, threadGeneration, taskId, approvalId };
       const about = {
         ...of,
@@ -1078,6 +1156,7 @@ export class PluginApprovals {
         tool,
         sendsMessage,
         ...(to && { to }),
+        ...(addresses && { addresses }),
         ...(isAsked && { isAsked }),
       };
       return [{ ...about, state, ...earlierOf(card, cards.slice(0, index)) }];
@@ -1662,6 +1741,7 @@ export class PluginApprovals {
         sendsMessage: withMessage,
         ...(purchase && { isPurchase: true as const }),
         ...(to && { to }),
+        ...(message && { addresses: [...addresses, ...sureKeys(plugin, subject, message)] }),
       };
       // What it did before, or after they had their answer, the card says.
       if (requestChanged) doubt = DOUBTS.hasAdded;
@@ -1735,7 +1815,7 @@ export class PluginApprovals {
           const sent: OwnerCard = {
             ...change,
             matches: withClaims(),
-            ...(message && { addresses, ...said }),
+            ...said,
             ...times,
             state: "approved",
           };
@@ -1871,7 +1951,7 @@ export class PluginApprovals {
       const shown: OwnerCard = {
         ...about,
         matches: withClaims(),
-        ...(message && { addresses, ...said }),
+        ...said,
         at: since,
         since,
         state: "waiting",
@@ -1889,15 +1969,21 @@ export class PluginApprovals {
         if (mayBeDone(shown, tries)) return repeat;
         return otherInDoubt ? earlierWarning : first;
       };
-      const standing = (state: PluginApprovalChange["state"]): PluginApprovalChange => ({
-        ...about,
-        ...(state === "waiting" && {
-          expiresAt: first.card.expiresAt,
-          ...(message && { message: messageOnCard(message, author) }),
-        }),
-        state,
-        ...earlierOf(shown, this.#before(shown)),
-      });
+      const standing = (state: PluginApprovalChange["state"]): PluginApprovalChange => {
+        const others = this.#before(shown);
+        const earlier = earlierOf(shown, others);
+        return {
+          ...about,
+          ...(state === "waiting" && {
+            expiresAt: first.card.expiresAt,
+            ...(message && { message: messageOnCard(message, author) }),
+            ...(!MAY_BE_DONE.has(earlier.earlier) &&
+              mayRepeat(shown, others) && { mayRepeat: true as const }),
+          }),
+          state,
+          ...earlier,
+        };
+      };
       const report = (state: PluginApprovalChange["state"]) => this.#report(standing(state));
       // It asks because they had said nothing. Once they do, on a call, the request has to read that
       // instead of waiting here. A worker reads nothing of it, so its card stays.

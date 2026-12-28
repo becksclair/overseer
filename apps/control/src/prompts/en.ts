@@ -1,5 +1,5 @@
 import type { BRAIN_FAILURES } from "@overseer/brain-operator";
-import { APPEND_TOKENS, type AskedOn } from "@overseer/provider-openai";
+import { APPEND_TOKENS, roomWithin, type AskedOn } from "@overseer/provider-openai";
 import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
@@ -225,20 +225,28 @@ function readableBytes(name: string) {
   return labelBytes(name);
 }
 
+type Written = (lesser: string, main: string) => string;
 /**
  * A note around two names from outside, quoted so that each stays a label in what she is told: a
  * JSON string, with the marks that look like its quotes escaped as well. `write` uses each at most
- * once. Names that would not let the note fit one append are cut and marked, so that nothing else in
- * the note is what gets lost. `lesser` gives way first, as far as it can still be read: a long plugin
- * name does not cost her who a message is for.
+ * once. With `shorter` ways to write it, the first that leaves room for both is taken. Names that
+ * would not let the note fit one append are cut and marked, so that nothing else in the note is what
+ * gets lost. `lesser` gives way first, as far as it can still be read: a long plugin name does not
+ * cost her who a message is for.
  */
 export function withQuotedNames(
   [lesser, main]: readonly [lesser: string, main: string],
-  write: (lesser: string, main: string) => string,
+  ...ways: [Written, ...shorter: Written[]]
 ): string {
-  const note = write(quotedLabel(lesser), quotedLabel(main));
-  if (Buffer.byteLength(note) <= APPEND_TOKENS) return note;
-  const room = APPEND_TOKENS - Buffer.byteLength(write("", ""));
+  const labels = [quotedLabel(lesser), quotedLabel(main)] as const;
+  const needed = labelBytes(lesser) + labelBytes(main);
+  for (const write of ways) {
+    const note = write(...labels);
+    if (Buffer.byteLength(note) <= APPEND_TOKENS || needed <= roomWithin(write("", "")))
+      return note;
+  }
+  const write = ways.at(-1)!;
+  const room = roomWithin(write("", ""));
   const mainRoom = Math.max(room - readableBytes(lesser), readableBytes(main));
   const cutMain = cutName(main, Math.min(mainRoom, room - labelBytes(CUT)));
   const cutLesser = cutName(lesser, room - labelBytes(cutMain));
@@ -328,8 +336,51 @@ const MAYBE_DONE: ReadonlySet<string | undefined> = new Set([
 ]);
 
 /** Whether an earlier card may have done what this one can still do, or may have done as well. */
-export const canBeRepeat = ({ state, earlier }: Pick<PluginApprovalChange, "state" | "earlier">) =>
-  MAYBE_DONE.has(earlier) && (state === "waiting" || state === "approved" || MAYBE_DONE.has(state));
+export const canBeRepeat = ({
+  state,
+  earlier,
+  mayRepeat,
+}: Pick<PluginApprovalChange, "state" | "earlier" | "mayRepeat">) =>
+  mayRepeat ||
+  (MAYBE_DONE.has(earlier) &&
+    (state === "waiting" || state === "approved" || MAYBE_DONE.has(state)));
+
+const unsure = "nobody knows whether that went through";
+const CAME_OF = {
+  not_run: "that came to nothing before it reached the plugin",
+  refused: "the plugin answered with an error",
+  unreadable: unsure,
+  unknown: unsure,
+  done: "the plugin answered that without an error",
+  done_and_unknown: "the plugin answered that without an error, and another's outcome is unknown",
+} as const;
+
+/**
+ * How much a note says of the cards before its own, the first that leaves the names whole. If they
+ * have to be cut in any case, that it can be a repeat is worth its few words.
+ */
+const HISTORY = ["line", "short", "none", "short"] as const;
+export type History = (typeof HISTORY)[number];
+
+export const waysToWrite = (write: (history: History) => Written) =>
+  HISTORY.map(write) as [Written, ...Written[]];
+
+/**
+ * What a note says of the cards before its own: the one thing that is most telling, or nothing. It
+ * makes way for everything else in the note.
+ */
+function lineBefore(change: PluginApprovalChange, history: History) {
+  const { earlier, mayRepeat, last, isPurchase, state } = change;
+  if (history === "none") return "";
+  const first = state === "waiting" ? ", worth hearing first" : "";
+  if (history === "short") return canBeRepeat(change) ? ` It can be a repeat${first}.` : "";
+  if (earlier)
+    return ` They approved an earlier card for the same, and ${CAME_OF[earlier]}${canBeRepeat(change) ? `, so this one can be a repeat${first}` : ""}.`;
+  if (mayRepeat)
+    return ` ${isPurchase ? "Earlier in this request they approved another purchase" : "Earlier in this request another message with a recipient in common may have gone out"}, so this one can be a repeat${first}.`;
+  if (!last) return "";
+  return ` It is another card than the one before, which ${last === "declined" ? "they declined" : "went away unanswered"}, and it can say something else.`;
+}
 
 /** What names a card: who the message is for, the shop and total of a purchase, or the action. */
 export const namedOn = ({ sendsMessage, isPurchase, to, tool }: PluginApprovalChange) =>
@@ -495,9 +546,9 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   leftToVoice:
     "The rest was left to you alone, because it rests on a calendar that only you hold on this call. There is nothing to check first: what you were told of that calendar, and as of when, is all that this call can see of it. Answer from it now, in your own voice. If it is no longer shared, or leaves something open, say openly what you cannot see.",
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
-  approvalCardBrief: (change, toSay) =>
-    withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
-      const { sendsMessage, state, earlier, keptTo, isAsked, hasEnded, openUntil } = change;
+  approvalCardBrief: (change, toSay) => {
+    const write = (history: History) => (plugin: string, name: string) => {
+      const { sendsMessage, state, keptTo, isAsked, hasEnded, openUntil } = change;
       const isIn = hasEnded
         ? "comes by itself, on this call or in the chat: the request itself was answered before"
         : "is in the task's result";
@@ -508,22 +559,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       // A spoken "I tapped it" must not outweigh what she would have been told.
       const saysTapped = `even if they say that they tapped ${sendsMessage ? "Send" : "it"}`;
       const none = `An approval would have reached you as a note like this one, and none has, ${saysTapped}.`;
-      const unsure = "nobody knows whether that went through";
-      const became =
-        earlier &&
-        {
-          not_run: "that came to nothing before it reached the plugin",
-          refused: "the plugin answered with an error",
-          unreadable: unsure,
-          unknown: unsure,
-          done: "the plugin answered that without an error",
-          done_and_unknown:
-            "the plugin answered that without an error, and another's outcome is unknown",
-        }[earlier];
-      // The one place that says what the cards before this one came to, whatever became of this one.
-      const before = became
-        ? ` They approved an earlier card for the same, and ${became}${canBeRepeat(change) ? `, so this one can be a repeat${state === "waiting" ? ", worth hearing first" : ""}` : ""}.`
-        : "";
+      const before = lineBefore(change, history);
       const say = toSay
         ? `${toSay === "new card" ? " A new card is up, unanswered." : " No card waits for them now."} Unless you told them, it helps them now, with what could be done and its risk, in your own words.`
         : "";
@@ -550,7 +586,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       }
       switch (state) {
         case "waiting":
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${openUntil ? ` Left alone, it stays open until ${openUntil} and then closes by itself, with nothing ${did} through it.` : ""}${before} You hear of an answer at once${before ? ", so a tap they speak of was on an earlier card" : `. Until then nothing is known to be ${did}, ${saysTapped}`}.`;
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${openUntil ? ` Left alone, it stays open until ${openUntil} and then closes by itself, with nothing ${did} through it.` : ""}${before} You hear of an answer at once${change.earlier || change.mayRepeat ? ", so a tap they speak of was not on this one" : `. Until then nothing is known to be ${did}, ${saysTapped}`}.`;
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":
@@ -569,12 +605,17 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         default:
           return `The card with ${subject} is no longer on screen and the owner had not answered it. ${nothing}. ${none}${before}`;
       }
-    }),
-  cardStillWaits: (change) =>
-    withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
+    };
+    return withQuotedNames([change.plugin, namedOn(change)], ...waysToWrite(write));
+  },
+  cardStillWaits: (change) => {
+    const write = (history: History) => (plugin: string, name: string) => {
       const { subject, nothing, did } = onCard(change, plugin, name);
-      return `Not ${did} yet: ${subject}. It waits for their tap on an approval card that is open. ${nothing}.`;
-    }),
+      const before = lineBefore(change, history);
+      return `Not ${did} yet: ${subject}. It waits for their tap on an approval card that is open. ${nothing}.${before}`;
+    };
+    return withQuotedNames([change.plugin, namedOn(change)], ...waysToWrite(write));
+  },
   typedBrief: ({ askedOn, request, isBehindCard }) => {
     return withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
       return `This is only for you to know, for when they come to it. The owner has just typed a request ${whereAsked(askedOn, device)}${request === undefined ? ", about something private" : `: ${quoted}`}. It was not said to you on this call. ${isBehindCard ? "The chat has not started on it, because earlier work is waiting for the owner's approval on a card. It starts by itself once they have answered that card and that work is done, and then writes its answer there." : "The chat is writing its answer there."} It does not have all that you were given for this call. What it writes is told to you here.`;
@@ -641,7 +682,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       withQuotedNames(
         [plugin, to ?? ""],
         (through, name) =>
-          `The message ${to ? `to ${name} ` : ""}through ${through} on the approval card, as the owner sees it there. Whoever wrote it may not have had the words that you told them, so it can differ from those.`,
+          `The approval card shows the owner the whole message ${to ? `to ${name} ` : ""}through ${through}, word for word. Whoever wrote it may not have had the words that you told them, so it can differ from those.`,
       ),
       ...messageLines(message, {
         labels: {

@@ -11,8 +11,34 @@ import {
   quotedNames,
   spelledDuration,
   withQuotedNames,
+  waysToWrite,
   type ControlPrompts,
+  type History,
 } from "./en.ts";
+
+const unsure = "no se sabe si llegó a hacerse";
+const CAME_OF = {
+  not_run: "se quedó en nada antes de llegar al plugin",
+  refused: "el plugin respondió con un error",
+  unreadable: unsure,
+  unknown: unsure,
+  done: "el plugin respondió sin error",
+  done_and_unknown: "el plugin respondió sin error, y de otra no se sabe",
+} as const;
+
+/** What a note says of the cards before its own, as in English. */
+function lineBefore(change: PluginApprovalChange, history: History) {
+  const { earlier, mayRepeat, last, isPurchase, state } = change;
+  if (history === "none") return "";
+  const first = state === "waiting" ? ": avísale" : "";
+  if (history === "short") return canBeRepeat(change) ? ` Puede ser una repetición${first}.` : "";
+  if (earlier)
+    return ` Ya aprobó antes otra tarjeta para lo mismo, y ${CAME_OF[earlier]}${canBeRepeat(change) ? `, así que esta puede ser una repetición${first}` : ""}.`;
+  if (mayRepeat)
+    return ` ${isPurchase ? "Antes, en esta misma petición, ya aprobó otra compra" : "Antes, en esta misma petición, puede haber salido otro mensaje con algún destinatario en común"}, así que esta tarjeta puede ser una repetición${first}.`;
+  if (!last) return "";
+  return ` No es la tarjeta de antes, que ${last === "declined" ? "rechazó" : "se fue sin respuesta"}, y puede decir otra cosa.`;
+}
 
 function doneInWords(done: Exclude<DoneThing, { did: "refused" }>, name: string) {
   switch (done.kind) {
@@ -187,9 +213,9 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "Lo demás se te ha dejado solo a ti, porque depende de un calendario que en esta llamada solo tienes tú. No hay nada que comprobar antes: lo que te han dicho de ese calendario, y de cuándo es, es todo lo que esta llamada puede ver de él. Responde ahora a partir de ahí, con tu propia voz. Si ya no se comparte o deja algo sin resolver, di abiertamente lo que no puedes ver.",
   watchedUpdateBrief: (source, kind, detail) =>
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
-  approvalCardBrief: (change, toSay) =>
-    withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
-      const { sendsMessage, state, earlier, keptTo, isAsked, hasEnded, openUntil } = change;
+  approvalCardBrief: (change, toSay) => {
+    const write = (history: History) => (plugin: string, name: string) => {
+      const { sendsMessage, state, keptTo, isAsked, hasEnded, openUntil } = change;
       const isIn = hasEnded
         ? "llega por sí solo, en esta llamada o en el chat: a la petición en sí ya se respondió antes"
         : "está en el resultado de la tarea";
@@ -199,20 +225,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       const once = `Una tarjeta admite un solo toque y se cierra, así que otro toque en esta no hace nada: ${tapped}.`;
       const saysTapped = `aunque diga que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}`;
       const none = `Una aprobación te habría llegado en una nota como esta, y no ha llegado ninguna, ${saysTapped}.`;
-      const unsure = "no se sabe si llegó a hacerse";
-      const became =
-        earlier &&
-        {
-          not_run: "se quedó en nada antes de llegar al plugin",
-          refused: "el plugin respondió con un error",
-          unreadable: unsure,
-          unknown: unsure,
-          done: "el plugin respondió sin error",
-          done_and_unknown: "el plugin respondió sin error, y de otra no se sabe",
-        }[earlier];
-      const before = became
-        ? ` Ya aprobó antes otra tarjeta para lo mismo, y ${became}${canBeRepeat(change) ? `, así que esta puede ser una repetición${state === "waiting" ? ": avísale" : ""}` : ""}.`
-        : "";
+      const before = lineBefore(change, history);
       const say = toSay
         ? `${toSay === "new card" ? " Ahora hay otra tarjeta, sin responder." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, le sirve saberlo ya, con lo que se podría hacer y su riesgo, en tus palabras.`
         : "";
@@ -236,7 +249,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       }
       switch (state) {
         case "waiting":
-          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${openUntil ? ` Si no le da, sigue abierta hasta el ${openUntil} y luego se cierra sola, sin que se haya ${did} nada con ella.` : ""}${before} Si responde a esta, lo sabrás al momento${before ? "; si dice que ya le dio, fue a una anterior" : `. Hasta entonces no consta que se haya ${did} nada, ${saysTapped}`}.`;
+          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${openUntil ? ` Si no le da, sigue abierta hasta el ${openUntil} y luego se cierra sola, sin que se haya ${did} nada con ella.` : ""}${before} Si responde a esta, lo sabrás al momento${change.earlier || change.mayRepeat ? "; si dice que ya le dio, no fue a esta" : `. Hasta entonces no consta que se haya ${did} nada, ${saysTapped}`}.`;
         case "approved":
           return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.${before} ${once}`;
         case "done":
@@ -255,7 +268,9 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         default:
           return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${nothing}. ${none}${before}`;
       }
-    }),
+    };
+    return withQuotedNames([change.plugin, namedOn(change)], ...waysToWrite(write));
+  },
   workDoneBrief: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) =>
       done.did === "refused"
@@ -266,11 +281,14 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     withQuotedNames(["", nameOfDone(done)], (_, name) => `Hecho: ${doneInWords(done, name)}.`),
   doneNoLongerHolds:
     "Una de las cosas que en esta llamada te han dado por hechas se ha cambiado o quitado después. Lo que ha sido de ella forma parte de algo privado, así que no se te dice cuál es ni cómo está. Antes de decir cómo está cualquiera de ellas, haz que se compruebe o di que puede haber cambiado.",
-  cardStillWaits: (change) =>
-    withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
+  cardStillWaits: (change) => {
+    const write = (history: History) => (plugin: string, name: string) => {
       const { subject, nothing, did } = onCard(change, plugin, name);
-      return `Aún sin ${{ pedido: "pedir", enviado: "enviar", hecho: "hacer" }[did]}: ${subject}. Espera a que le dé un toque en una tarjeta que está abierta. ${nothing}.`;
-    }),
+      const before = lineBefore(change, history);
+      return `Aún sin ${{ pedido: "pedir", enviado: "enviar", hecho: "hacer" }[did]}: ${subject}. Espera a que le dé un toque en una tarjeta que está abierta. ${nothing}.${before}`;
+    };
+    return withQuotedNames([change.plugin, namedOn(change)], ...waysToWrite(write));
+  },
   typedBrief: ({ askedOn, request, isBehindCard }) => {
     return withQuotedNames([askedOn?.name ?? "", request ?? ""], (device, quoted) => {
       return `Esto es solo para que lo sepas, por si sale el tema. La usuaria acaba de pedir algo por escrito ${whereAsked(askedOn, device)}${request === undefined ? ", sobre algo privado" : `: ${quoted}`}. No te lo ha dicho en esta llamada. ${isBehindCard ? "El chat no ha empezado con ello, porque un trabajo anterior espera la aprobación de la usuaria en una tarjeta. Empezará solo cuando ella haya respondido a esa tarjeta y ese trabajo termine, y entonces escribirá allí su respuesta." : "El chat está escribiendo allí su respuesta."} No tiene todo lo que se te ha dado para esta llamada. Aquí se te dice lo que escriba.`;
@@ -320,7 +338,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       withQuotedNames(
         [plugin, to ?? ""],
         (through, name) =>
-          `El mensaje ${to ? `para ${name} ` : ""}por ${through} de la tarjeta, tal como se ve en ella. Quien lo escribió puede no haber tenido las palabras que tú le dijiste a la usuaria, así que puede ser distinto de esas.`,
+          `La tarjeta le enseña a la usuaria el mensaje ${to ? `para ${name} ` : ""}por ${through} entero, palabra por palabra. Quien lo escribió puede no haber tenido las palabras que tú le dijiste a la usuaria, así que puede ser distinto de esas.`,
       ),
       ...messageLines(message, {
         labels: {

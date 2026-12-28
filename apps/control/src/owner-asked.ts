@@ -257,6 +257,16 @@ export function recipientKeys(message: OutgoingMessage): string[] {
   return [number ? addressKey(number) : nameKey(name)];
 }
 
+/**
+ * Those of them that only one person or chat has, each with what it is. A name is none, whatever it
+ * looks like: others can have the same, and of a group often nothing else is known.
+ */
+export function addressesOf(message: OutgoingMessage): { kind: string; address: string }[] {
+  if ("kind" in message && !message.recipient.number) return [];
+  const kind = "kind" in message ? message.recipient.kind : "email";
+  return recipientKeys(message).map((address) => ({ kind, address }));
+}
+
 /** The words delivered, independent of the draft, display name and subject line. */
 export const deliveredText = (message: OutgoingMessage) => words(message.text);
 
