@@ -125,9 +125,8 @@ const isLeg = ({ conversation, database }: Ledger, sessionId: string) =>
   conversation.id !== undefined && readableConversation(database, sessionId) === conversation.id;
 
 /**
- * Whether a request may be named where the call can say it. What is done on their Mac may be
- * private, and so is what may only show on one device. One that is kept out of memory can say more
- * than their own words, as what was read from their screen.
+ * Whether a request may be named where the call can say it. These names are given as the owner’s own
+ * words. A visual task can instead have a host instruction, including an earlier offer.
  */
 export function mayName(
   { service }: Pick<Options, "service">,

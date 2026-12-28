@@ -158,7 +158,7 @@ import {
   chatGptFetch,
   wasTooLongForChatGpt,
 } from "./chatgpt.ts";
-import { EXCLUDE_CAPTURE, resultDetails, resultSources } from "./source-labels.ts";
+import { EXCLUDE_CAPTURE, SHOWN_RECEIPT, resultDetails, resultSources } from "./source-labels.ts";
 export {
   claudeBrainCatalog,
   isClaudeBrainModel,
@@ -2500,6 +2500,7 @@ class BrainOperator implements OperatorContract {
         const untrusted = new Set<string>(late ? (late.untrusted ?? ["background"]) : []);
         if (action.background !== undefined || listed || attachments) untrusted.add("background");
         const promptSources = joinSources([
+          ...(deviceContext && action.deviceSources ? [action.deviceSources] : []),
           ...(action.background === undefined
             ? []
             : [asCarried(action.backgroundSources ?? "unknown")]),
@@ -3015,7 +3016,7 @@ class BrainOperator implements OperatorContract {
         const observation = this.#observation;
         if (observation && message.role === "toolResult") {
           const trustedAdapter =
-            message.details === EXCLUDE_CAPTURE && FROM_ADAPTER.has(message.content);
+            message.details === SHOWN_RECEIPT && FROM_ADAPTER.has(message.content);
           if (
             message.isError ||
             !trustedAdapter ||
@@ -5008,7 +5009,7 @@ function agentTools(
           const result = await abortable(async () => {
             if (observation) {
               const receipt = await observation.invoke(name, args, call);
-              return { ...toolText(receipt), details: EXCLUDE_CAPTURE };
+              return { ...toolText(receipt), details: SHOWN_RECEIPT };
             }
             const reopened = name === PEEK && reopen?.(args);
             if (reopened) return reopened;

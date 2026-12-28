@@ -16,9 +16,8 @@ export function createCallLimits(database: Database): void {
       provider_session_id TEXT NOT NULL,
       -- 'context': the call was given something that may not be named. 'unrecorded': it was given
       -- something from before sources were recorded, which only memory has to leave out. 'reset': it
-      -- still knows what was cleared, so the owner's words stay out too. Otherwise the ID of a turn
-      -- that may be about the screen. Only a verdict that it was not removes a row, and only that
-      -- one.
+      -- still knows what was cleared, so the owner's words stay out too. Older screen judgments
+      -- can also have a row by turn ID. Existing limits still apply.
       cause TEXT NOT NULL,
       -- The last event before it came up.
       after_sequence INTEGER NOT NULL,
@@ -118,7 +117,7 @@ export function limitCallsAtReset(database: Database, sessionId: string): void {
   reportLimits(database, sessionId, added);
 }
 
-/** The turn was not about the screen. Returns the event after which it had limited the call. */
+/** The turn was resolved. Returns the event after which it had limited the call. */
 export function liftLimit(
   database: Database,
   sessionId: string,

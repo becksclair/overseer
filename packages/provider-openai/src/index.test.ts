@@ -541,8 +541,6 @@ describe("what memory may keep of a call", () => {
     const settled: boolean[] = [];
     r.gateway.setMemoryObserver({
       contextUnnamed() {},
-      turnUndecided() {},
-      turnOrdinary() {},
       lastWords() {},
       turnsSettled: () => settled.push(!r.gateway.hasUnsettledTurns(ids)),
     });
@@ -561,7 +559,7 @@ describe("what memory may keep of a call", () => {
     expect(memorable(r.turns).toSorted()).toEqual([100, 155]);
   });
 
-  test("words that nobody can judge count as about the screen for all that the call does next", async () => {
+  test("a failed screen judgment keeps the exchange and later replies", async () => {
     // Without an answer about the screen, being unsure what the owner wants settles nothing.
     const r = dialogueHarness({
       inspection: true,
@@ -571,8 +569,6 @@ describe("what memory may keep of a call", () => {
     const heard: string[] = [];
     r.gateway.setMemoryObserver({
       contextUnnamed: () => heard.push("context"),
-      turnUndecided: (_, startMs) => heard.push(`undecided ${startMs}`),
-      turnOrdinary: (_, startMs) => heard.push(`ordinary ${startMs}`),
       turnsSettled() {},
       lastWords() {},
     });
@@ -585,27 +581,29 @@ describe("what memory may keep of a call", () => {
     r.pair(700);
     await Bun.sleep(100);
     r.gateway.closeCall("voice-1");
-    expect(heard).toEqual([
-      "undecided 100",
-      "context",
-      "undecided 400",
-      "ordinary 400",
-      "undecided 700",
-      "ordinary 700",
-    ]);
-    expect(r.turns.at(-1)).toMatchObject({ role: "assistant", sources: "kept-out" });
+    expect(heard).toEqual([]);
+    expect(memorable(r.turns)).toEqual([100, 155, 400, 455, 700, 755]);
+    expect(r.turns.at(-1)?.sources).toMatchObject([{ kind: "shown" }]);
   });
 
-  test("words about the screen stay out, and so does what she says from then on", async () => {
+  test("a resolved look and later replies are saved with their source", async () => {
     const r = dialogueHarness({ inspection: true, intent: "visual" });
+    r.gateway.setMemoryObserver({
+      contextUnnamed() {
+        throw new Error("A resolved look must not limit the call");
+      },
+      turnsSettled() {},
+      lastWords() {},
+    });
     await r.start();
     r.pair();
-    await Bun.sleep(100);
+    await until(() => memorable(r.turns).includes(155));
     r.state.intent = "none";
     r.pair(400);
-    await Bun.sleep(100);
+    await until(() => memorable(r.turns).includes(455));
     r.gateway.closeCall("voice-1");
-    expect(memorable(r.turns)).toEqual([400]);
+    expect(memorable(r.turns)).toEqual([100, 155, 400, 455]);
+    expect(r.turns.at(-1)?.sources).toMatchObject([{ kind: "shown" }]);
   });
 
   test("an answer that was over before its question opened Analysis Mode is taken back too", async () => {
@@ -632,8 +630,6 @@ describe("what memory may keep of a call", () => {
     r.gateway.setMemoryObserver({
       contextUnnamed: (call) => void unnamed.push(call),
       turnsSettled() {},
-      turnUndecided() {},
-      turnOrdinary() {},
       lastWords() {},
     });
     await r.start();
@@ -5118,7 +5114,10 @@ describe("Decisions judges", () => {
       expect(live.calls).toEqual([]);
       expect(live.passedOffers).toEqual([]);
       if (choice === "unsure") expect(live.appends("commentary")[0].content).toContain("clear yes");
-      else expect(live.turns).toEqual([]);
+      else
+        expect(live.turns).toMatchObject([
+          { role: "user", text: words, visual: true, shown: true, sources: [] },
+        ]);
       live.gateway.closeAll();
     },
   );

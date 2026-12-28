@@ -261,6 +261,34 @@ test("the assistant's record names the sources of all its turns, and the owner's
   await memory.close();
 });
 
+test("a resolved look saves the offer and later work with the source, without lifting another limit", async () => {
+  using f = fixture();
+  const memory = f.configure();
+  const { database } = f.ledger;
+  const call = "synthetic-call";
+  const sources = [{ kind: "shown" }] as const;
+  limitCall(database, sessionId, call, { turnId: "look" });
+  f.turn("assistant", "North Quay offers the cabin for €425 from 8 to 11 June.", { sources });
+  clearTurn(database, sessionId, call, "look");
+  f.turn("assistant", "The comparison is ready.", {
+    sources: [{ kind: "shown", isCarried: true }],
+  });
+  const excluded = f.turn("assistant", "Withdrawn offer", { sources });
+  f.ledger.setEventIngestionPolicy(excluded, "exclude");
+  limitCall(database, sessionId, call, { turnId: "other" });
+  clearTurn(database, sessionId, call, "look");
+  f.turn("assistant", "Still undecided", { sources });
+  await save(memory);
+  expect(f.saved).toEqual([
+    [
+      "assistant",
+      "North Quay offers the cabin for €425 from 8 to 11 June.\nThe comparison is ready.",
+    ],
+  ]);
+  expect(f.records[0]?.text).toContain('"kind":"shown"');
+  await memory.close();
+});
+
 test("a turn that must stay out is left out of its stretch, and the others are saved", async () => {
   using f = fixture();
   const memory = f.configure();

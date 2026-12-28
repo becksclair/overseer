@@ -62,7 +62,7 @@ A small store of its own holds this. Steps reuse the revision check of `session_
 
 The owner sees all of an objective in the app. Every other reader gets the same view of it: the main chat, a call, a run, another objective, and whatever opens, lists or searches its pointer.
 
-- **Only a text whose own label is `kept-out` is hidden.** In its place stands a fixed line that a part is not shown here. So Kate can say so, and look at the source again if it matters. The rest stays visible. Which sources keep a text out is decided by [the labels](../source-labels.md), not here.
+- **Only a text whose own label is `kept-out` is hidden.** In its place stands a fixed line that a part is not shown here. So Kate can say so, and look at the source again if it matters. The rest stays visible. The [source labels](../source-labels.md) decide this. New findings from a camera or screen carry `shown`. The offer’s price, dates and seller remain available as outside evidence. Earlier exclusions still apply.
 - **The label does not travel on by itself.** A run gets the same view, so what it writes does not rest on the hidden part. Neither does a text that replaces a hidden one. A text that newly cites hidden evidence does. The daemon decides this from what it handed out. The writer has no say in it.
 - **A run needs the goal and the limits of its own objective** and always gets them. If they are kept out, so is everything that it writes.
 - **A run that cannot do without a hidden part** can open its own objective whole. Everything that it writes from then on is kept out. Nothing else can do this.

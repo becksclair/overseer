@@ -6,6 +6,8 @@ import {
 } from "@overseer/operator-contract";
 import { COMPUTER_SOURCE } from "./computer-use.ts";
 
+/** Only a verified observation has this receipt. Older fences keep their old meaning. */
+export const SHOWN_RECEIPT = "owner-shown";
 /** What stays out of memory. An earlier version had only this, and no labels. */
 export const EXCLUDE_CAPTURE = "exclude-from-memory";
 
@@ -91,6 +93,7 @@ export const outsideSources = (result: { source: string }): Sources =>
 
 /** What a stored tool result comes from. One without labels is known by its fence alone. */
 export function resultSources(source: string, details: unknown): Sources {
+  if (source === COMPUTER_SOURCE && details === SHOWN_RECEIPT) return [{ kind: "shown" }];
   if (KEPT_OUT.has(source)) return "kept-out";
   if (details && typeof details === "object" && "sourceLabels" in details)
     return fromStored(sourcesSchema.safeParse(details.sourceLabels).data ?? "kept-out");

@@ -94,7 +94,7 @@ test("window lookup confirmation sends fixed instruction and strict target witho
   expect(parsed).toMatchObject({
     type: "TaskSteer",
     source: "desktop",
-    ingestionPolicy: "exclude",
+    ingestionPolicy: "eligible",
   });
   expect(parsed.payload).toEqual({
     instruction: WINDOW_LOOKUP_INSTRUCTION,

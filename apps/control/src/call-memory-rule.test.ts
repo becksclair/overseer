@@ -37,7 +37,7 @@ type Verdict = (typeof VERDICTS)[number] | "open" | "never";
 type Judged = { verdict: Verdict };
 type Spoken = { text: string; isOwner: boolean; call: Call; asked?: Judged; isCleared?: true };
 /** Something the call got, or may have got, before the turn at `at` was said. */
-type Limit = { at: number; cause: "source" | "reset" | Judged };
+type Limit = { at: number; cause: "source" | "reset" };
 type Call = { limits: Limit[] };
 
 /** What memory may keep, said as directly as possible. */
@@ -48,18 +48,11 @@ class Model {
   #asked: Judged | undefined;
 
   isKept({ call, isOwner, asked }: Spoken, at: number): boolean {
-    // A turn about the screen stays out with what she answers to it.
-    if (asked && asked.verdict !== "ordinary") return false;
-    return !call.limits.some(
-      (limit) =>
-        limit.at <= at &&
-        (limit.cause === "reset" ||
-          (!isOwner && (limit.cause === "source" || limit.cause.verdict !== "ordinary"))),
-    );
+    if (asked && (asked.verdict === "open" || asked.verdict === "never")) return false;
+    return !call.limits.some((limit) => limit.at <= at && (limit.cause === "reset" || !isOwner));
   }
 
   owner(text: string, asked?: Judged) {
-    if (asked) this.limit(asked);
     this.#asked = asked;
     this.turns.push({ text, isOwner: true, call: this.call, asked });
   }
@@ -85,13 +78,9 @@ class Model {
     );
   }
 
-  /** Another connection goes on with the call. It counts what is still open as a limit. */
+  /** A pending screen judgment on the old connection doesn't limit the next one. */
   takeOver() {
     this.#asked = undefined;
-    const isLimited = this.call.limits.some(
-      ({ cause }) => typeof cause === "string" || cause.verdict !== "ordinary",
-    );
-    if (isLimited) this.limit("source");
   }
 
   /** A new call gets the last turns, without what was cleared or is kept out. */

@@ -28,6 +28,7 @@ const SOURCE_NAMES: Record<SourceKind, string> = {
   phone: "Phone call",
   connector: "Connected service",
   outside: "Someone else",
+  shown: "Camera or screen",
 };
 export const OUTPUT_NAMES: Record<ObjectiveOutput["kind"], string> = {
   message: "Message",

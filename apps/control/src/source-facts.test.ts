@@ -456,7 +456,7 @@ describe("what a turn knows about the sources it has", () => {
         "google-calendar": "connected",
         gmail: "expired",
         fastmail: "disconnected",
-        // Nothing here knows these. One is a chat, the other shows a camera.
+        // The first has no known kind. The second is a camera, not a mail source.
         "pigeon-post": "connected",
         "cam-kontrol": "connected",
       },
@@ -465,13 +465,14 @@ describe("what a turn knows about the sources it has", () => {
       reach(
         "errand lists, notes, past conversations, reminders",
         `${FILES}, notes`,
+        "cam-kontrol",
         "google-calendar for calendar",
         "pigeon-post",
       ) +
-        // For all that is known here, the second could hold mail.
+        // For all that is known here, pigeon-post could hold mail.
         ` Not known to be in reach: mail, ${NOT_EMPTY}`,
     );
-    expect(facts).not.toMatch(/gmail|fastmail|cam-kontrol/u);
+    expect(facts).not.toMatch(/gmail|fastmail/u);
   });
 
   test("a plugin is named from the first request on, and after each change", async () => {
