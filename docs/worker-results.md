@@ -376,11 +376,13 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     more words came after that. If something keeps them from listening, or the judge is unsure or
     late, the third note is silent as well. So it is if the words may be for the camera or, with
     Computer Use on, for the computer. There is one such cue, and no silence is broken for it after
-    that. If several are open, only the last result is the cue, and a line ahead says that they are
-    there to choose from, not to read out. The cue is on all that is open of that result, in its
-    order and not shortened. If that takes more than one append, they are all silent, and the cue
-    after them says how many there are and on which request. Otherwise she would take the last piece
-    for all of it.
+    that. One text that fits into an append is the cue itself. Otherwise what is open is with her in
+    silent notes, in its order and not shortened, after a line that says that they are there to
+    choose from, not to read out. The cue after them holds the news itself, of every result and in
+    short if it is long, and leaves it to her what she says of it and how. In replays of 18 goodbyes,
+    three times each, she passed on a friend's message in 14 of 33 when only the last result was the
+    cue or the cue pointed to the notes, and in 27 of 33 with this one. What they may have heard, or
+    what only says that something was done, is in the cue only if nothing else is open.
   - If they end the call with these words, there is no later reply. So all that is open is given to
     her to say then, however few notes she has read of it, with one cue. To hear something twice costs
     them less than never to hear it. So that goes also for what she has perhaps or probably told, if

@@ -1973,13 +1973,15 @@ const requestOfAll = (parts: readonly UnheardAnswer[]) =>
   parts.every(({ answers }) => answers)
     ? [...new Set(parts.map(({ answers }) => answers))].join("\n")
     : parts[0]?.request;
+/** They can have heard it, or some of it. */
+const isPerhapsOpen = (answer: UnheardAnswer) => answer.isLikelyTold === true || isHedged(answer);
 /**
  * What may be told already comes before what is surely open, and what proves her wrong or was left
  * for her to deal with after it. Word that something was done is first.
  */
 const rankOf = (answer: UnheardAnswer) => {
   if (answer.isDone) return 0;
-  const isSure = !answer.isLikelyTold && !isHedged(answer);
+  const isSure = !isPerhapsOpen(answer);
   return 1 + 2 * Number(isSure) + Number(Boolean(wrongWords(answer) || answer.isForHer));
 };
 /** The parts of a result stay together in their order, and it stands where the last of them would. */
@@ -2264,6 +2266,15 @@ function desktopReport(summary: string, hostLabel?: DesktopHostLabel): DesktopRe
 
 /** Counted in bytes, because text in other scripts takes far more tokens per character. */
 const byteLength = (text: string) => Buffer.byteLength(text);
+/** Some of each paragraph, in so many bytes. */
+function inShortWithin(text: string, bytes: number, more: (count: number) => string): string {
+  let chars = bytes;
+  let short = inShort(text, chars, { more });
+  // No character takes more than four bytes.
+  for (let over; (over = byteLength(short) - bytes) > 0; short = inShort(text, chars, { more }))
+    chars -= Math.ceil(over / 4);
+  return short;
+}
 
 /** Splits into `<= maxChars` character-bounded chunks for `session.*.append`, never dropping text or splitting UTF-16 surrogate pairs. */
 function chunkAppendText(text: string, maxChars: number): string[] {
@@ -5062,9 +5073,9 @@ export class OpenAiLiveGateway {
    * a long one that she has in short. Each has a note of its own, with what was asked for, as far as
    * that is known. Every append says what it is, because a silent text without that reads like
    * background, and marks what can hold the words of others. What proves her wrong comes after what
-   * she had said. As a cue she gets the last result, with all that is open of it. If that takes more
-   * than one append, the cue comes after them and says so: their last piece would pass for all of it.
-   * Returns those that were sent.
+   * she had said. If a cue is on more than one append, they are all silent, and the cue after them
+   * holds the news of each: one that only pointed to them was mostly passed over, and so was
+   * whatever stood beside the one that it held. Returns those that were sent.
    */
   private noteAnswers(
     call: ActiveCall,
@@ -5074,10 +5085,22 @@ export class OpenAiLiveGateway {
     hasRead = ({ isNoted, isKnown }: UnheardAnswer) => isNoted === true || isKnown?.() === true,
   ): UnheardAnswer[] {
     const prompts = openAiPrompts(call.locale);
-    const { shortened, forRequest, forTask, fromOutside, saidOtherwise, overtaken, piecesBefore } =
-      prompts.functionOutput;
+    const {
+      shortened,
+      forRequest,
+      forTask,
+      fromOutside,
+      saidOtherwise,
+      overtaken,
+      stillMissing,
+      unanswered,
+    } = prompts.functionOutput;
     const results = byResult(answers);
-    const cued = kind === "commentary" ? results.at(-1)! : [];
+    // What only confirms something, or they may have heard, does not press her beside anything else.
+    const news = answers.filter(({ isDone }) => !isDone);
+    const sure = news.filter((answer) => !isPerhapsOpen(answer));
+    const toSay = [sure, news, answers].find(({ length }) => length) ?? [];
+    const cued = kind === "commentary" ? toSay : [];
     const about = (answer: UnheardAnswer, isRestOfIt: boolean) => {
       const { task, about: text } = answer;
       const isShort = !cued.includes(answer) && hasRead(answer) && text.length > REMINDER_CHARS;
@@ -5102,11 +5125,10 @@ export class OpenAiLiveGateway {
         return { answer, pieces: splitText(plain, roomWithin(worded(""))).map(worded) };
       }),
     );
-    const isInPieces =
-      notes.flatMap(({ answer, pieces }) => (cued.includes(answer) ? pieces : [])).length > 1;
+    const last = notes.at(-1);
+    const isOne = cued.length === 1 && cued[0] === last?.answer && last?.pieces.length === 1;
     /** By what they correct, the appends that quote it. */
     const quotes = new Map<object, string[]>();
-    let sentBefore = 0;
     const sent: UnheardAnswer[] = [];
     for (const [index, { answer, pieces }] of notes.entries()) {
       const { sources, corrects, whole = answer } = answer;
@@ -5135,9 +5157,7 @@ export class OpenAiLiveGateway {
         if (!this.append(call, "thinking", undefined, overtaken(change), [])) return sent;
         note.add(appendId("thinking", call.appends));
       }
-      const isCued = cued.includes(answer);
-      if (isNext) sentBefore = call.appends;
-      const as = isCued && !isInPieces ? "commentary" : "thinking";
+      const as = isOne && answer === cued[0] ? "commentary" : "thinking";
       for (const piece of pieces) {
         if (!this.append(call, as, undefined, piece, sources)) return sent;
         note.add(appendId(as, call.appends));
@@ -5146,11 +5166,14 @@ export class OpenAiLiveGateway {
       sent.push(answer);
       if (corrects) corrects.isQuoted = true;
     }
-    if (!isInPieces) return sent;
-    const count = call.appends - sentBefore;
-    const requests = requestsIn(requestOfAll(cued), REQUEST_CHARS);
-    const named = piecesBefore(count, requests);
-    const cue = byteLength(named) <= APPEND_TOKENS ? named : piecesBefore(count, []);
+    if (!cued.length || isOne) return sent;
+    const worded = (text: string) => fromOutside(stillMissing(`<<<facts\n${text}\nfacts>>>`));
+    const text = cued
+      .map((answer) =>
+        (answer.isAsked ? unanswered(answer.about) : answer.about).replace(/>{3,}/gu, ">"),
+      )
+      .join("\n\n");
+    const cue = worded(inShortWithin(text, roomWithin(worded("")), prompts.andMore));
     const ofCued = joinSources(cued.map(({ sources }) => sources));
     if (this.append(call, "commentary", undefined, cue, ofCued))
       for (const answer of cued)
@@ -5543,7 +5566,7 @@ export class OpenAiLiveGateway {
 
   /**
    * That these are open, and how each of them stands. The `late` ones she has read before. One cue
-   * is enough for all of it, so only the last result is one.
+   * is enough for all of it.
    */
   private noteOpen(
     call: ActiveCall,

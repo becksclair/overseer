@@ -8,6 +8,7 @@ import { ownClock } from "@overseer/test-support/clock";
 import type { ContextSnapshot } from "@overseer/protocol";
 import { budget, FakeSocket } from "./gateway-fixture.ts";
 import {
+  APPEND_TOKENS,
   type HeardState,
   type LiveGatewayOptions,
   type TurnIntent,
@@ -2118,9 +2119,12 @@ test("of several open answers she reads those that still count, oldest first", a
   expect(c.notes()).toEqual([ROSES, NEWER].map((each) => expect.stringContaining(`“${each}”`)));
   await longSilence();
   expect(read(c.asked[1]!)).toEqual([ROSES, NEWER]);
-  // Each comes by itself, and only the last is a cue.
-  expect(c.notes().slice(2)).toEqual([expect.stringContaining(`“${ROSES}”`)]);
-  expect(c.cues()).toEqual([expect.stringContaining(`“${NEWER}”`)]);
+  // Each comes by itself, and one cue holds both.
+  expect(c.notes().slice(2)).toEqual(
+    [ROSES, NEWER].map((each) => expect.stringContaining(`“${each}”`)),
+  );
+  expect(flat(facts([c.contents("commentary").at(-1)!]))).toBe(`${ROSES} ${NEWER}`);
+  expect(c.contents("commentary").slice(3)).toHaveLength(1);
 });
 
 describe("that something they asked for is done", () => {
@@ -3703,15 +3707,18 @@ describe("only a turn that says it settles an answer", () => {
       c.owner(at * 1_000, at * 1_000 + 900, "And now?");
       await turnEnds();
     }
-    expect(c.notes().slice(4)).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
-    expect(c.cues()).toEqual([expect.stringContaining(`“${ROSES}”`)]);
+    expect(c.notes().slice(4)).toEqual(
+      [TULIPS, ROSES].map((each) => expect.stringContaining(`“${each}”`)),
+    );
+    const cues = () => c.contents("commentary").slice(2);
+    expect(cues().map((cue) => flat(facts([cue])))).toEqual([`${TULIPS} ${ROSES}`]);
     // She knows ahead of them that they are not a list to read out.
     const several = c
       .contents("thinking")
       .findIndex((text) => text.startsWith("The notes that follow"));
     expect(c.contents("thinking").slice(several + 1)).toEqual(c.notes().slice(4));
     for (let silence = 0; silence < 2; silence += 1) await longSilence();
-    expect(c.cues()).toHaveLength(1);
+    expect(cues()).toHaveLength(1);
   });
 
   test("one that came later has a cue of its own in the silence", async () => {
@@ -4067,6 +4074,18 @@ describe("a question that she took on herself", () => {
     await exchange(c, 40, BYE);
     expect(about(c)).toHaveLength(1);
     expect(about(c, "commentary")).toEqual([expect.stringContaining(`“${STIFF}”`)]);
+  });
+
+  test("is called that beside other news in one cue", async () => {
+    const c = await call(() => "awaited", { ...asksIn(STIFF), mayBegin: () => true });
+    await asksHer(c, 0);
+    await c.result(ROSES, 10_000);
+    const { length } = c.contents("commentary");
+    await longSilence();
+    const cues = c.contents("commentary").slice(length);
+    expect(cues).toHaveLength(1);
+    const { unanswered } = openAiPrompts("en").functionOutput;
+    expect(facts(cues).split("\n\n").toSorted()).toEqual([ROSES, unanswered(STIFF)].toSorted());
   });
 
   test("goes before the sound for other work, also if the judge is slow", async () => {
@@ -5014,7 +5033,7 @@ describe("a long result that is brought up again", () => {
     "Ilse wrote this morning at seven minutes past nine. She says that the spare key to the studio is with the kiosk, which shuts at two on Saturdays. The skylight is mended on Thursday between nine and eleven, so somebody needs to be in. She has moved the drying rack off the landing, and it now stands behind the bicycle. The lamp above the door is new, and its switch is on the left as you come in.";
   const REST = `${"The kiln was still warm when she left. ".repeat(12)}The last tile is blue.`;
   const input = { request: "Did Ilse write?", sources: [{ kind: "mail" as const }] };
-  test("is all with her in its order before the cue, which names it", async () => {
+  test("is all with her in its order before the cue, which holds some of it", async () => {
     const c = await call(() => "awaited");
     await c.result(ILSE, 1_000, input);
     const { length } = c.sent();
@@ -5023,10 +5042,11 @@ describe("a long result that is brought up again", () => {
     expect(notes.map(({ kind }) => kind)).toEqual(["thinking", "thinking", "commentary"]);
     const [first, second, cue] = notes.map(({ content }) => content);
     expect(flat(facts([first!, second!]))).toBe(`About “Did Ilse write?”: ${ILSE}`);
-    expect(cue).toContain("the 2 silent notes just before this one, in its order");
-    expect(cue).toContain("“Did Ilse write?”");
     // What Ilse wrote is hers, so none of it stands without its marks.
-    expect(cue).not.toContain("drying rack");
+    const some = facts([cue!]);
+    expect(some).toEndWith("…");
+    expect(ILSE).toStartWith(some.slice(0, -1));
+    expect(cue!.replace(some, "")).not.toContain("Ilse");
   });
 
   test("is not shortened there, also if she has read all of it", async () => {
@@ -5046,7 +5066,7 @@ describe("a long result that is brought up again", () => {
     await turnEnds();
     const notes = since(c, length);
     expect(notes.at(-1)).toMatchObject({ kind: "commentary" });
-    expect(flat(facts(notes.map(({ content }) => content)))).toBe(
+    expect(flat(facts(notes.slice(0, -1).map(({ content }) => content)))).toBe(
       `About “Did Ilse write?”: ${REST}`,
     );
   });
@@ -5058,7 +5078,7 @@ describe("a long result that is brought up again", () => {
     const { length } = c.sent();
     await longSilence();
     const notes = since(c, length);
-    expect(notes.at(-1)!.content).toContain("the 3 silent notes just before this one");
+    expect(flat(facts([notes.at(-1)!.content]))).toBe(parts.join(" "));
     expect(notes.slice(1, -1).map(({ content }) => /“(.*)”/u.exec(content)![1])).toEqual(parts);
     expect(notes.slice(0, -1).every(({ kind }) => kind === "thinking")).toBeTrue();
   });
@@ -5081,7 +5101,7 @@ describe("a long result that is brought up again", () => {
       expect.stringContaining(`“${wrong[1]}”`),
       expect.stringContaining(TULIPS),
       expect.stringContaining(ROSES),
-      expect.stringContaining("the 2 silent notes just before this one"),
+      expect.stringContaining(`${TULIPS}\n\n${ROSES}`),
     ]);
   });
 
@@ -5094,7 +5114,7 @@ describe("a long result that is brought up again", () => {
     expect(quotes(c)).toEqual([wrong]);
   });
 
-  test("keeps them so as they leave, with what she has probably told", async () => {
+  test("has only what is surely open as the cue as they leave", async () => {
     const BYE = "Bye then!";
     const c = await call((text) => (text === TULIPS ? "likely_told" : "awaited"), {
       mayAdd: () => true,
@@ -5109,21 +5129,22 @@ describe("a long result that is brought up again", () => {
     const { length } = c.sent();
     c.owner(10_000, 11_000, BYE);
     await turnEnds();
-    const notes = since(c, length).map(({ content }) => content);
-    expect(notes.slice(-3)).toEqual([
-      expect.stringContaining(TULIPS),
-      expect.stringContaining(ROSES),
-      expect.stringContaining("the 2 silent notes just before this one"),
+    expect(since(c, length).slice(-2)).toEqual([
+      { kind: "thinking", content: expect.stringContaining(TULIPS) },
+      { kind: "commentary", content: expect.stringContaining(`“${ROSES}”`) },
     ]);
   });
 
-  test("is brought up without a request that is too long to name", async () => {
+  test("is cut to the bytes that one append holds", async () => {
     const c = await call(() => "awaited");
-    await c.result(ILSE, 1_000, { ...input, request: "Писала ли сегодня Ильзе? ".repeat(20) });
+    await c.result("Ильзе писала сегодня. ".repeat(30), 1_000, input);
     await longSilence();
     const cue = c.contents("commentary").at(-1)!;
-    expect(cue).toContain("silent notes just before this one");
-    expect(cue).not.toContain("Ильзе");
+    const some = facts([cue]);
+    expect(some).toStartWith("Ильзе писала сегодня.");
+    // Our own prose takes a token for two bytes at most.
+    const around = Buffer.byteLength(cue.replace(some, ""));
+    expect(Math.ceil(around / 2) + Buffer.byteLength(some)).toBeLessThanOrEqual(APPEND_TOKENS);
   });
 
   test("leaves out what they have heard of it", async () => {
