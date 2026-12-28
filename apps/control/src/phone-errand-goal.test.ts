@@ -923,6 +923,15 @@ test("a stop on a callback leaves another caller alone and cancels the queued er
   expect(f.goals.waiting()).toEqual([]);
 });
 
+async function removeConversation(f: ReturnType<typeof setup>, session = "owner") {
+  startSession(f.ledger, "other");
+  const finalize = beginDeletion(f.ledger, "other", session);
+  f.calls.forgetSession(session);
+  finalize();
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(f.read().isUnconfirmed).toBe(true);
+}
+
 function watchDeletion(f: ReturnType<typeof setup>) {
   const messages: string[] = [];
   const titles: string[] = [];
@@ -949,12 +958,7 @@ function watchDeletion(f: ReturnType<typeof setup>) {
     titles,
     messages,
     async remove(session = "owner") {
-      startSession(f.ledger, "other");
-      const finalize = beginDeletion(f.ledger, "other", session);
-      f.calls.forgetSession(session);
-      finalize();
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(f.read().isUnconfirmed).toBe(true);
+      await removeConversation(f, session);
       wakes.catchUp();
     },
   };
@@ -1187,3 +1191,98 @@ test.each(["checking", "booked"])(
     expect(f.store.nextReceipt(f.read().id)).toBeNull();
   },
 );
+
+test("a live call cannot use a revision from before its goal merged into another", async () => {
+  const f = setup();
+  const goal = f.read();
+  const target = ok(
+    f.store.create(
+      {
+        title: "Friday",
+        goal: grant.what,
+        next: { kind: "wake" },
+        seenOpen: [goal.id],
+        limits: [{ op: "add", text: "Spend at most €40." }],
+      },
+      f.author,
+    ),
+  );
+  // The queued revision can exceed the revision of the surviving goal.
+  f.store.recordReceipt(goal.id, { receiptId: "time", text: "Dinner at eight." });
+  await f.dial();
+  const id = f.connect()!.errandId;
+  const source = f.read();
+  const merged = ok(
+    f.store.merge(
+      {
+        from: { id: source.id, expectedRevision: source.revision },
+        into: { id: target.id, expectedRevision: target.revision },
+      },
+      { by: "user" },
+    ),
+  );
+  expect(merged.revision).toBeLessThanOrEqual(source.revision);
+  expect(f.bookings.get(id)?.objective).toBe(merged.id);
+  expect(await f.proposal(fits, 55)).toMatchObject({
+    data: { ...refused.data, note: expect.stringContaining("End the conversation courteously") },
+  });
+});
+
+test.each(["already reported", "finished before recovery"])(
+  "deleting an uncertain call's conversation raises no new alarm when %s",
+  async (phase) => {
+    const f = setup();
+    await f.dial();
+    const attempt = f.connect()!.errandId;
+    f.sim.review = { verdict: "unverified" };
+    await f.end("Checking for you.");
+    const goal = f.read();
+    const receipt = f.store.nextReceipt(goal.id)!;
+    f.store.received(goal.id, receipt.evidenceId);
+    if (phase === "already reported")
+      f.bookings.reported(goal.id, [{ attempt, state: "checking" }]);
+    else
+      ok(
+        f.store.end(
+          goal.id,
+          {
+            expectedRevision: goal.revision,
+            state: "stopped",
+            result: { text: "I'll take it from here." },
+          },
+          { by: "user" },
+        ),
+      );
+    await removeConversation(f);
+    expect(f.bookings.get(attempt)?.state).toBe("checking");
+    const { messages } = watchDeletion(f);
+    expect(messages).toEqual([]);
+    expect(f.store.nextReceipt(goal.id)).toBeNull();
+  },
+);
+
+test("recording a confirmation retires the earlier warning about the interrupted call", async () => {
+  const f = setup();
+  await f.dial();
+  const attempt = f.connect()!.errandId;
+  f.sim.review = { verdict: "unverified" };
+  await f.end("Let me check.");
+  const { id } = f.read();
+  expect(f.store.nextReceipt(id)?.receiptId).toBe(`booking:${attempt}:checking`);
+  expect(
+    await f.run().invoke(
+      BOOKING_RESULT,
+      {
+        attempt,
+        verifiedBy: "mail",
+        outcome: "booked",
+        evidence: "Confirmation for Friday.",
+      },
+      { toolCallId },
+    ),
+  ).toMatchObject({ recorded: "booked" });
+  expect(f.store.nextReceipt(id)?.receiptId).toBe(`booking:${attempt}:booked`);
+  f.stop();
+  const { messages } = watchDeletion(f);
+  expect(messages).toEqual([expect.stringContaining("Confirmation for Friday.")]);
+});

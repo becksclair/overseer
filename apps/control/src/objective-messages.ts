@@ -203,7 +203,7 @@ export class ObjectiveMessages {
         if (
           database
             .query(
-              "UPDATE objective_bookings SET state='checking' WHERE attempt=? AND state='absent'",
+              "UPDATE objective_bookings SET state='checking', notice=NULL, reported=NULL WHERE attempt=? AND state='absent'",
             )
             .run(attempt.attempt).changes
         )
