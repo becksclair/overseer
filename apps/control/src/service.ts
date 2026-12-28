@@ -3277,6 +3277,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           request,
           match: objectiveRoute,
           store: ledger.objectives,
+          enabled: !!objectiveWakes,
           readBody: readBoundedRequestBody,
         });
       const conversationRoute = matchConversationRoute(url.pathname);

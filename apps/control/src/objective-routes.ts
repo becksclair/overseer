@@ -52,11 +52,13 @@ export async function handleObjectiveRoute({
   request,
   match: { id, action },
   store,
+  enabled,
   readBody,
 }: {
   request: Request;
   match: { id?: string; action?: string };
   store: ObjectiveStore;
+  enabled: boolean;
   readBody: (request: Request, maxBytes: number) => Promise<string>;
 }): Promise<Response> {
   if (!store.isAvailable)
@@ -65,7 +67,7 @@ export async function handleObjectiveRoute({
   try {
     if (!id)
       return method === "GET"
-        ? respond({ objectives: store.list() })
+        ? respond({ enabled, objectives: store.list() })
         : errorResponse("method_not_allowed", "Objectives start in the conversation", 405);
     if (method === "GET" && !action) {
       const objective = store.read(id);

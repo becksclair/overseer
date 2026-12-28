@@ -1899,6 +1899,32 @@ async function startDaemon(
       routineTandems: new Map([[LEARNING_EXECUTOR, subagents.learning]]),
     }),
     routineOwner,
+    ...(process.env.OVERSEER_OBJECTIVES === "1" && {
+      objectiveBrain: {
+        brain: brain.manager,
+        model: defaultGeneralSubagentModel,
+        web: (addresses) =>
+          phoneToolsFixture?.publicWeb && memoryProfile !== "production"
+            ? createFixturePublicWebVerifyBinding(
+                phoneToolsFixture,
+                ledger.phoneLineSettings().ownerPhoneNumbers,
+                true,
+              )
+            : createPublicWebVerifyBinding({
+                ownerResearch: true,
+                addresses,
+                openAiApiKey,
+                onUsage: onAuxiliaryUsage,
+                braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
+                ownerPhoneNumbers: ledger.phoneLineSettings().ownerPhoneNumbers,
+              }),
+        ...(!phoneToolsFixture && {
+          search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
+            ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
+            : photonPlaceSearch(),
+        }),
+      },
+    }),
     handoffPush: process.env.OVERSEER_FCM_PROJECT_ID
       ? fcmHandoffPush(process.env.OVERSEER_FCM_PROJECT_ID)
       : undefined,

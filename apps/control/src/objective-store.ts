@@ -410,6 +410,10 @@ export class ObjectiveStore {
       const { failedChecks = 0, ...rest } = current;
       const checked: Objective = {
         ...rest,
+        ...(check.questionEventId &&
+          rest.waitingFor?.kind === "owner" && {
+            waitingFor: { ...rest.waitingFor, eventId: check.questionEventId },
+          }),
         lastCheck: { ...saw, ...(!text && isRemoved && { isRemoved: true }), runId, outcome },
         ...(outcome === "failed" && { failedChecks: failedChecks + 1 }),
         updatedAt: now,
@@ -605,6 +609,7 @@ export type CheckRecord = {
   text: string;
   evidence?: string[];
   author: ObjectiveAuthor;
+  questionEventId?: string;
   /** It was cut off rather than tried, so the first time it is made up for at once. */
   isInterrupted?: boolean;
   /** How this run decided that it goes on, each time, as others than the owner read it. */

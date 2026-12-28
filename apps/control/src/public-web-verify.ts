@@ -16,6 +16,13 @@ import { protectText } from "./diagnostic-note.ts";
 import { normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
 import { TWO_PART_PUBLIC_SUFFIXES } from "./public-suffixes.ts";
 
+/** Only a complete, successful response can stand in for the same page on a later check.
+ * Hash the whole download, including content outside the excerpt the model read. */
+const fingerprints = new WeakMap<object, string>();
+export function publicPageFingerprint(result: unknown) {
+  return result && typeof result === "object" ? fingerprints.get(result) : undefined;
+}
+
 export const PUBLIC_WEB_SEARCH_TOOL_NAME = "public_web_search" as const;
 export const PUBLIC_WEB_FETCH_TOOL_NAME = "public_web_fetch" as const;
 export const PUBLIC_WEB_TOOL_NAMES = [
@@ -2286,13 +2293,27 @@ export function createPublicWebVerifyBinding(
           ? extractPlainTextFromHtml(decodedBody, owner ? fetched.finalUrl : undefined, links)
           : { text: decodedBody.trim() };
         addresses.opened(input.url, fetched.finalUrl, links, extracted.text);
-        return pageResult(fetched.finalUrl, {
+        const result = pageResult(fetched.finalUrl, {
           ...extracted,
           contentType: fetched.contentType,
           status: fetched.status,
           truncated: fetched.truncated,
           nextOffset: 0,
         });
+        if (
+          fetched.status === 200 &&
+          !result.data.truncated &&
+          result.data.text &&
+          fetched.finalUrl === input.url
+        )
+          fingerprints.set(
+            result,
+            new Bun.CryptoHasher("sha256")
+              .update(fetched.contentType)
+              .update(fetched.bytes)
+              .digest("hex"),
+          );
+        return result;
       } finally {
         if (voiceSearch) searching = false;
         cleanup();

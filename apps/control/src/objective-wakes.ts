@@ -4,6 +4,8 @@ import {
   joinSources,
   type Objective,
   type ObjectiveOrigin,
+  type ObjectiveUpdate,
+  type ObjectiveEnd,
   type ObjectiveResult,
   type Sources,
   type TurnRef,
@@ -79,16 +81,37 @@ export type PreparedObjectiveRun = {
   signal: AbortSignal;
 };
 
-export type ObjectiveRunResult = RunSources &
-  (
+/** A proposal from one look. Nothing leaves the daemon until this revision is committed. */
+export type ObjectiveDecision = {
+  revision: number;
+  progress?: Pick<ObjectiveUpdate, "steps" | "evidence" | "latest" | "next">;
+  end?: Omit<ObjectiveEnd, "expectedRevision">;
+  message?: string;
+};
+
+export type ObjectiveDelivery = (input: {
+  objective: Objective;
+  check: CheckRecord;
+  message?: string;
+  eventId: string;
+}) => () => void;
+
+export type ObjectiveRunResult = RunSources & { decision?: ObjectiveDecision } & (
     | { outcome: "completed"; saw: string; evidence?: string[] }
     /** It could not look. That is never an answer to what it looked for. */
     | { outcome: "failed"; reason: string }
   );
 
-/** Thinks about one objective, once. The real one comes with the unprompted wakes of ADR 0005. */
+/** Thinks about one objective, once. */
 export type ObjectiveRunner = {
-  offers: (objective: Objective) => readonly ObjectiveToolOffer[];
+  offers: (
+    objective: Objective,
+    signal: AbortSignal,
+    origin: ObjectiveOrigin | null,
+  ) => readonly ObjectiveToolOffer[];
+  /** Writes the post and inbox entry in the check transaction. Publish only after commit. */
+  deliver?: ObjectiveDelivery;
+  forget?: (id: string) => void;
   run: (prepared: PreparedObjectiveRun) => Promise<ObjectiveRunResult>;
 };
 
@@ -235,7 +258,10 @@ export class ObjectiveWakes {
   }
 
   #changed(id: string, isForgotten: boolean): void {
-    if (isForgotten) this.#forget(id);
+    if (isForgotten) {
+      this.#runner.forget?.(id);
+      this.#forget(id);
+    }
     const run = this.#open.get(id);
     if (run && !run.isInterrupted && !run.hasEndedIt) {
       const objective = this.#store.readable(id);
@@ -371,7 +397,7 @@ export class ObjectiveWakes {
     if (run.isInterrupted) this.#saveAgain(runId);
     if (run.isInterrupted || (isUnwanted && result.outcome === "failed")) return FAILED;
     const { outcome } = result;
-    this.#record(id, {
+    const record: CheckRecord = {
       runId,
       dueAt,
       claimedAt,
@@ -382,14 +408,77 @@ export class ObjectiveWakes {
       ...(outcome === "completed"
         ? { outcome, text: result.saw, evidence: result.evidence }
         : { outcome, text: result.reason }),
-    });
+    };
+    if (result.decision) {
+      let publish: (() => void) | undefined;
+      try {
+        publish = this.#commit(id, record, result.decision);
+      } catch (error) {
+        this.#onError?.(error);
+        this.#recordInterruption(id, claim, "The check could not be saved");
+        return FAILED;
+      }
+      if (publish) this.#attempt(publish);
+    } else this.#record(id, record);
     return outcome === "completed" ? { status: "completed" } : FAILED;
+  }
+
+  #commit(id: string, record: CheckRecord, decision: ObjectiveDecision) {
+    return this.#database
+      .transaction(() => {
+        const current = this.#store.readable(id);
+        if (!current) return;
+        if (current.revision !== decision.revision || !isDue(current, record.dueAt)) {
+          // A later answer may change the question this run was answering.
+          this.#store.recordCheck(id, {
+            ...record,
+            outcome: "failed",
+            isInterrupted: true,
+            author: { by: "overseer" },
+            text: "The objective changed during the check",
+            evidence: [],
+          });
+          return;
+        }
+        let expectedRevision = current.revision;
+        if (decision.progress) {
+          const updated = this.#store.update(
+            id,
+            { expectedRevision, ...decision.progress },
+            record.author,
+          );
+          if (!updated.ok) throw new Error(`Objective progress refused: ${updated.reason}`);
+          expectedRevision = updated.objective.revision;
+          if (decision.progress.next) record.chosen = [goingOf(updated.objective)];
+        }
+        if (decision.end) {
+          const ended = this.#store.end(id, { expectedRevision, ...decision.end }, record.author);
+          if (!ended.ok) throw new Error(`Objective result refused: ${ended.reason}`);
+          record.hasEndedIt = true;
+        }
+        const eventId = `own-post:objective:${id}:${record.runId}`;
+        const next = decision.progress?.next;
+        if (next?.kind === "waiting" && next.for === "owner" && decision.message)
+          record.questionEventId = eventId;
+        this.#store.recordCheck(id, record);
+        const objective = this.#store.readable(id);
+        if (!objective || objective.lastCheck?.isRemoved) return;
+        if (decision.message || objective.failedChecks === 2)
+          return this.#runner.deliver?.({
+            objective,
+            check: record,
+            message: decision.message,
+            eventId,
+          });
+      })
+      .immediate();
   }
 
   #prepare(run: OpenRun, objective: Objective, dueAt: string): PreparedObjectiveRun {
     const { id } = objective;
     const { signal } = run.abort;
-    const tools = chooseObjectiveTools(this.#runner.offers(objective));
+    const origin = this.#store.origin(objective);
+    const tools = chooseObjectiveTools(this.#runner.offers(objective, signal, origin), objective);
     const by = (drawnOn: RunSources) => {
       signal.throwIfAborted();
       return authorOf(run, drawnOn);
@@ -410,7 +499,7 @@ export class ObjectiveWakes {
       runId: run.claim.runId,
       dueAt,
       objective,
-      origin: this.#store.origin(objective),
+      origin,
       signal,
       tools: {
         tools: tools.tools,

@@ -339,6 +339,7 @@ type SessionSettingsRow = {
 };
 
 export type EventDraft = Event & {
+  objectives?: EventEnvelope["objectives"];
   eventId: string;
   source: EventEnvelope["source"];
   ingestionPolicy: EventEnvelope["ingestionPolicy"];
@@ -9913,6 +9914,7 @@ export class Ledger {
       connectionEpoch,
       sequence: allocated.last_event_sequence,
       eventId: draft.eventId,
+      ...(draft.objectives?.length && { objectives: draft.objectives }),
       causationId: draft.causationId,
       commandId,
       taskId: draft.taskId,

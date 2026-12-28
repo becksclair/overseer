@@ -406,6 +406,9 @@ import {
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
+import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts";
+import { objectiveLookups } from "./objective-lookups.ts";
+import { saveJobItem } from "./job-items.ts";
 import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
 import { codingEnd, codingResultSources, isEndToldByWatch } from "./worker-jobs.ts";
 import {
@@ -995,6 +998,7 @@ export type OperatorRuntimeOptions = Omit<
 > & {
   /** The daemon stops up to so many milliseconds later, because the last words of a call are open. */
   onStopDelayed?(ms: number): void;
+  objectiveBrain?: ObjectiveBrain;
   courierReceiptMail?: ControlServiceOptions["fastmailRead"];
   camera?: CameraSessions;
   analysisMode?: {
@@ -6819,6 +6823,74 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return ledger.ownWriting().enabled ? "yes" : { no: "The owner has turned this off" };
   };
 
+  function postToOwner(
+    sessionId: string,
+    text: string,
+    sources: Sources,
+    works: readonly Pick<EndedWork, "about" | "status">[],
+    turnId = `own-post:${crypto.randomUUID()}` as string,
+    objectives?: EventEnvelope["objectives"],
+  ) {
+    const { connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
+
+    const isNamed = areNamed(sources);
+    recordSources(ledger.database, sessionId, turnId, sources);
+    const event = ledger.appendEvent(sessionId, connectionEpoch, {
+      eventId: turnId,
+      objectives,
+      source: "system",
+      // Nothing hides a message without a task from a later reader, so one that may repeat what
+      // stays out of memory is kept out as a whole.
+      ingestionPolicy: isNamed ? "eligible" : "exclude",
+      type: "AssistantTurnFinal",
+      payload: { turnId, text },
+    });
+    const alert = jobAlerts.posted(sessionId, event, text, works);
+    return () => {
+      service.publish(event);
+      alert();
+    };
+  }
+
+  const objectiveRunner =
+    options.objectiveRunner ??
+    (options.objectiveBrain &&
+      brainObjectiveRunner({
+        ...options.objectiveBrain,
+        offers: objectiveLookups({ ...options.objectiveBrain, memory: options.hindsight }),
+        rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
+        deliver({ objective, check, message, eventId }) {
+          const { id, title, origin } = objective;
+          const sessionId = origin?.sessionId;
+          if (!sessionId || !ledger.conversation.has(sessionId) || !isOwnerThere(sessionId))
+            throw new Error("No private conversation for this objective");
+          const status =
+            check.outcome === "failed"
+              ? "failed"
+              : objective.waitingFor?.kind === "owner"
+                ? "needs_decision"
+                : "finished";
+          if (message && ledger.ownWriting().enabled)
+            return postToOwner(
+              sessionId,
+              message,
+              check.author.sources ?? [],
+              [{ about: title, status }],
+              eventId,
+              [{ id, title }],
+            );
+          // A provider outage cannot write a chat message. Leave one durable service alert instead.
+          saveJobItem(ledger.phoneErrands, {
+            sessionId,
+            dedupeKey: eventId,
+            title,
+            text: message ?? `Repeated checks have failed. ${check.text}`,
+            status,
+          });
+          return () => service.resultSaved(sessionId, eventId);
+        },
+      }));
+
   /** What she writes to the owner by herself once work has ended. */
   const ownPosts = new OwnPosts({
     mayWrite: mayWriteUnasked,
@@ -6850,26 +6922,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ),
       };
     },
-    post(sessionId, text, sources, works) {
-      const { connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
-      const turnId = `own-post:${crypto.randomUUID()}`;
-      const isNamed = areNamed(sources);
-      recordSources(ledger.database, sessionId, turnId, sources);
-      const event = ledger.appendEvent(sessionId, connectionEpoch, {
-        eventId: turnId,
-        source: "system",
-        // Nothing hides a message without a task from a later reader, so one that may repeat what
-        // stays out of memory is kept out as a whole.
-        ingestionPolicy: isNamed ? "eligible" : "exclude",
-        type: "AssistantTurnFinal",
-        payload: { turnId, text },
-      });
-      const alert = jobAlerts.posted(sessionId, event, text, works);
-      return () => {
-        service.publish(event);
-        alert();
-      };
-    },
+    post: postToOwner,
     recheck: (sessionId) => jobAlerts.changed(sessionId),
     tellCall,
     whenFree: () => drainSoon(),
@@ -9875,6 +9928,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   try {
     service = createControlService({
       ...options,
+      objectiveRunner,
       hasLiveCall,
       ownerSpeechPending: (sessionId) => {
         if (speechPending(sessionId)) return true;
