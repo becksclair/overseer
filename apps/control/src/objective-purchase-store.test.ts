@@ -250,19 +250,26 @@ test("the owner can allow fewer units, and a fee is part of the price only", () 
   expect(purchases.claim(objective, offer(2), signal).kind).toBe("claimed");
 });
 
-test("a later smaller spending limit also applies", () => {
-  const { store, allow, author, purchases } = setup();
-  const original = allow();
-  const lower = ok(
+test("only the owner's purchase ceiling applies, including corrections on the same turn", () => {
+  const { store, initial, author, purchases, fresh } = setup();
+  const id = initial.id;
+  const snacks = ok(
     store.update(
-      original.id,
+      id,
       {
-        expectedRevision: original.revision,
-        limits: [{ op: "add", text: "At most €80", spend: { max: 80, currency: "EUR" } }],
+        expectedRevision: initial.revision,
+        limits: [{ op: "add", text: "For snacks", spend: { max: 20, currency: "EUR" } }],
       },
       author,
     ),
   );
+  const price = (expectedRevision: number, maxTotal: number, by = author) =>
+    store.allowPurchase(id, { expectedRevision, terms: { ...terms, maxTotal } }, by);
+  const mistake = ok(price(snacks.revision, 10));
+  const corrected = ok(price(mistake.revision, 100));
+  expect(purchases.permission(corrected)?.terms.maxTotal).toBe(100);
+  const lower = ok(price(corrected.revision, 80, fresh()));
+  expect(price(lower.revision, 100).ok).toBe(false);
   expect(purchases.claim(lower, order, signal).kind).toBe("denied");
   expect(purchases.claim(lower, { ...order, total: 80 }, signal).kind).toBe("claimed");
 });
@@ -357,4 +364,92 @@ test("the last permission check and claim share the write transaction", () => {
   };
   expect(purchases.claim(objective, order, signal).kind).toBe("claimed");
   expect(inTransaction).toBe(true);
+});
+
+test.each(["raise", "retry", "merge", "also bought"])("a late receipt survives %s", (scenario) => {
+  const { store, purchases, allow, author, fresh } = setup();
+  const original = allow();
+  const first = purchases.claim(original, order, signal);
+  if (first.kind !== "claimed") throw new Error(first.reason);
+  expect(purchases.settle(original.id, first.attempt, "failed")).toBe(true);
+  expect(
+    store.allowPurchase(original.id, { expectedRevision: original.revision, terms }, author).ok,
+  ).toBe(false);
+  let current = original;
+  if (scenario === "raise")
+    current = ok(
+      store.allowPurchase(
+        original.id,
+        { expectedRevision: original.revision, terms: { ...terms, maxTotal: 110 } },
+        fresh(),
+      ),
+    );
+  else if (scenario === "merge") {
+    const second = ok(
+      store.create(
+        { title: "Same show", goal: terms.what, next: { kind: "wake" }, seenOpen: [original.id] },
+        fresh(),
+      ),
+    );
+    const grant = ok(
+      store.allowPurchase(second.id, { expectedRevision: second.revision, terms }, fresh()),
+    );
+    current = ok(
+      store.merge(
+        {
+          from: { id: original.id, expectedRevision: original.revision },
+          into: { id: grant.id, expectedRevision: grant.revision },
+        },
+        author,
+      ),
+    );
+  } else {
+    const next = purchases.claim(original, order, signal);
+    if (next.kind !== "claimed") throw new Error(next.reason);
+    expect(
+      purchases.settle(original.id, next.attempt, scenario === "retry" ? "failed" : "bought"),
+    ).toBe(true);
+  }
+  expect(purchases.settle(original.id, first.attempt, "bought")).toBe(true);
+  expect(purchases.claim(current, order, signal).kind).toBe("denied");
+  expect(purchases.attempts(current.id).filter((row) => row.state === "bought")).toHaveLength(
+    scenario === "also bought" ? 2 : 1,
+  );
+});
+
+test("merging a separate completed purchase leaves the other permission in place", () => {
+  const { store, purchases, allow, author, fresh } = setup();
+  const source = allow();
+  const claim = purchases.claim(source, order, signal);
+  if (claim.kind !== "claimed") throw new Error(claim.reason);
+  purchases.settle(source.id, claim.attempt, "bought");
+  const other = ok(
+    store.create(
+      {
+        title: "Another show",
+        goal: "Another concert",
+        next: { kind: "wake" },
+        seenOpen: [source.id],
+      },
+      fresh(),
+    ),
+  );
+  const grant = ok(
+    store.allowPurchase(
+      other.id,
+      { expectedRevision: other.revision, terms: { ...terms, what: "Another concert" } },
+      fresh(),
+    ),
+  );
+  const combined = ok(
+    store.merge(
+      {
+        from: { id: source.id, expectedRevision: source.revision },
+        into: { id: grant.id, expectedRevision: grant.revision },
+        differentPurchases: true,
+      },
+      author,
+    ),
+  );
+  expect(purchases.permission(combined)?.terms.what).toBe("Another concert");
 });

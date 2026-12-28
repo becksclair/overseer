@@ -64,54 +64,102 @@ export class ObjectivePurchases {
     private readonly now = Date.now,
   ) {
     db.exec(`CREATE TABLE IF NOT EXISTS objective_purchases (
-      objective_id TEXT PRIMARY KEY REFERENCES objectives(objective_id) ON DELETE CASCADE,
-      confirmation TEXT NOT NULL, attempt TEXT,
-      state TEXT NOT NULL CHECK(state IN ('ready','checking','failed','bought')),
-      expired INTEGER NOT NULL DEFAULT 0
-    ) STRICT`);
+      objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      confirmation TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      claimed INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(objective_id,confirmation)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS objective_purchase_attempts (
+      attempt TEXT PRIMARY KEY,
+      original TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      covers TEXT REFERENCES objectives(objective_id) ON DELETE SET NULL,
+      state TEXT NOT NULL CHECK(state IN ('checking','failed','bought'))
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS purchases_covered ON objective_purchase_attempts(covers)`);
   }
 
   allow(objective: Objective, terms: PurchaseTerms, author: ObjectiveAuthor, now: string) {
     const changed = withPurchase(objective, terms, author, now);
     if (!author.turn)
-      throw new InvalidObjectiveChange("This purchase requires the owner’s confirmation.");
-    const confirmation = digest(turnKey(author.turn));
-    const { changes } = this.db
-      .query(`INSERT INTO objective_purchases(objective_id,confirmation,state)
-      VALUES (?,?,'ready') ON CONFLICT(objective_id) DO UPDATE SET
-        confirmation=excluded.confirmation, state='ready', attempt=NULL, expired=0
-      WHERE state<>'checking' AND confirmation<>excluded.confirmation`)
-      .run(objective.id, confirmation);
-    if (!changes)
+      throw new InvalidObjectiveChange("This purchase requires the owner's confirmation.");
+    const { id } = objective;
+    const state = this.attempt(id)?.state;
+    if (state === "checking")
       throw new InvalidObjectiveChange(
-        this.attempt(objective.id)?.state === "checking"
-          ? "Check the outstanding order before changing its permission."
-          : "This owner turn has already been used for this purchase.",
+        "Check the outstanding order before changing its permission.",
       );
+    const confirmation = digest(turnKey(author.turn));
+    const previous = this.db
+      .query<{ active: number; claimed: number }, [string, string]>(
+        "SELECT active,claimed FROM objective_purchases WHERE objective_id=? AND confirmation=?",
+      )
+      .get(id, confirmation);
+    if (previous) {
+      if (
+        !previous.active ||
+        previous.claimed ||
+        state === "bought" ||
+        !objective.limits.some((limit) => limit.purchase)
+      )
+        throw new InvalidObjectiveChange(
+          "This owner turn has already been used for this purchase.",
+        );
+      return changed;
+    }
+
+    // Only an explicit fresh order after success starts a different purchase. A change of ceiling
+    // still covers the same order, including any receipt that arrives late.
+    if (state === "bought")
+      this.db.query("UPDATE objective_purchase_attempts SET covers=NULL WHERE covers=?").run(id);
+    this.db.query("UPDATE objective_purchases SET active=0 WHERE objective_id=?").run(id);
+    this.db
+      .query("INSERT INTO objective_purchases(objective_id,confirmation) VALUES (?,?)")
+      .run(id, confirmation);
     return changed;
   }
 
-  merge(source: Objective, combined: Objective) {
+  merge(source: Objective, combined: Objective, differentPurchases = false) {
     const state = this.attempt(source.id)?.state;
     if (state === "checking" || this.attempt(combined.id)?.state === "checking")
       throw new InvalidObjectiveChange(
         "Check the outstanding order before combining these objectives.",
       );
+    if (differentPurchases) {
+      if (source.limits.some((limit) => limit.purchase) && state !== "bought")
+        throw new InvalidObjectiveChange(
+          "Merge into the objective with the active permission to keep it.",
+        );
+      return combined;
+    }
+    this.db
+      .query("UPDATE objective_purchase_attempts SET covers=? WHERE covers=?")
+      .run(combined.id, source.id);
     return state === "bought" ? withoutPurchase(combined) : combined;
+  }
+
+  attempts(id: string) {
+    return this.db
+      .query<Attempt, [string]>(
+        "SELECT attempt,state FROM objective_purchase_attempts WHERE covers=? ORDER BY rowid DESC",
+      )
+      .all(id);
   }
 
   attempt(id: string) {
     return this.db
-      .query<Attempt, [string]>(
-        "SELECT attempt, state FROM objective_purchases WHERE objective_id = ? AND attempt IS NOT NULL",
-      )
+      .query<
+        Attempt,
+        [string]
+      >(`SELECT attempt,state FROM objective_purchase_attempts WHERE covers=?
+      ORDER BY state='checking' DESC, state='bought' DESC, rowid DESC LIMIT 1`)
       .get(id);
   }
 
   outstanding() {
     return this.db
       .query<{ id: string; attempt: string }, []>(
-        "SELECT objective_id AS id, attempt FROM objective_purchases WHERE state='checking'",
+        "SELECT covers AS id, attempt FROM objective_purchase_attempts WHERE state='checking'",
       )
       .all();
   }
@@ -122,24 +170,21 @@ export class ObjectivePurchases {
       return;
     const limit = current.limits.find((item) => item.purchase);
     if (!limit?.purchase) return;
+    const state = this.attempt(id)?.state;
+    if (state === "checking" || state === "bought") return;
     const active = this.db
       .query<{ confirmation: string }, [string]>(
-        "SELECT confirmation FROM objective_purchases WHERE objective_id=? AND state IN ('ready','failed') AND expired=0",
+        "SELECT confirmation FROM objective_purchases WHERE objective_id=? AND active=1",
       )
       .get(id);
     if (!active) return;
     if (Date.parse(limit.purchase.expires) <= this.now()) {
       this.db
-        .query("UPDATE objective_purchases SET expired=1 WHERE objective_id=? AND confirmation=?")
+        .query("UPDATE objective_purchases SET active=0 WHERE objective_id=? AND confirmation=?")
         .run(id, active.confirmation);
       return;
     }
-    const terms = limit.purchase;
-    const maxTotal = current.limits.reduce(
-      (max, { spend }) => (spend?.currency === terms.currency ? Math.min(max, spend.max) : max),
-      terms.maxTotal,
-    );
-    return { id: limit.id, terms: { ...terms, maxTotal } };
+    return { id: limit.id, terms: limit.purchase };
   }
 
   /** Commit uncertainty before handing the one click to the bridge. No await between the two. */
@@ -164,8 +209,13 @@ export class ObjectivePurchases {
         );
       const attempt = crypto.randomUUID();
       this.db
-        .query("UPDATE objective_purchases SET attempt=?,state='checking' WHERE objective_id=?")
-        .run(attempt, objective.id);
+        .query("UPDATE objective_purchases SET claimed=1 WHERE objective_id=? AND active=1")
+        .run(objective.id);
+      this.db
+        .query(
+          "INSERT INTO objective_purchase_attempts(attempt,original,covers,state) VALUES (?,?,?,'checking')",
+        )
+        .run(attempt, objective.id, objective.id);
       return { kind: "claimed" as const, attempt };
     });
   }
@@ -174,9 +224,9 @@ export class ObjectivePurchases {
     return (
       this.db
         .query(
-          "UPDATE objective_purchases SET state=? WHERE objective_id=? AND attempt=? AND (state='checking' OR (state='failed' AND ?='bought'))",
+          "UPDATE objective_purchase_attempts SET state=? WHERE (original=? OR covers=?) AND attempt=? AND (state='checking' OR (state='failed' AND ?='bought'))",
         )
-        .run(state, id, attempt, state).changes === 1
+        .run(state, id, id, attempt, state).changes === 1
     );
   }
 }

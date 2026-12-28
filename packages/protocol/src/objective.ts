@@ -362,6 +362,12 @@ export const objectiveEndSchema = z.strictObject({
 export type ObjectiveEnd = z.input<typeof objectiveEndSchema>;
 
 export const objectiveMergeSchema = z.strictObject({
+  differentPurchases: z
+    .boolean()
+    .optional()
+    .describe(
+      "True when an order on one objective is separate from the purchase on the other. Merge into the objective whose permission should remain active.",
+    ),
   from: z.strictObject({ id, expectedRevision }),
   into: z.strictObject({ id, expectedRevision }),
 });

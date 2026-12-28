@@ -356,7 +356,7 @@ export class ObjectiveStore {
   /** Moves the work of one objective into another. The first one ends and names the other. */
   merge(input: ObjectiveMerge, author: ObjectiveAuthor): ObjectiveResult {
     return this.#change(author, undefined, (now) => {
-      const { from, into } = objectiveMergeSchema.parse(input);
+      const { from, into, differentPurchases } = objectiveMergeSchema.parse(input);
       if (from.id === into.id)
         throw new InvalidObjectiveChange("An objective cannot be merged into itself");
       const source = this.#current(author, from.id, from.expectedRevision);
@@ -370,7 +370,10 @@ export class ObjectiveStore {
           "The owner asked for both to be checked, each at its own interval",
         );
       const by = { updatedAt: now, updatedBy: author.by };
-      const merged = { ...this.purchases.merge(source, absorb(target, source)), ...by };
+      const merged = {
+        ...this.purchases.merge(source, absorb(target, source), differentPurchases),
+        ...by,
+      };
       const objective = this.#save(
         merged.nextWakeAt === target.nextWakeAt ? merged : this.#wakes(merged, now),
       );
