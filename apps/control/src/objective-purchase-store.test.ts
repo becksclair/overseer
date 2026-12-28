@@ -217,18 +217,12 @@ test("the permission is never copied when objectives merge", () => {
       author,
     ),
   );
-  const merged = ok(
-    store.merge(
-      {
-        from: { id: first.id, expectedRevision: first.revision },
-        into: { id: second.id, expectedRevision: second.revision },
-      },
-      author,
-    ),
-  );
-  expect(merged.limits.some((limit) => limit.purchase)).toBe(false);
-  expect(purchases.permission(merged)).toBeUndefined();
-  expect(purchases.permission(first)).toBeUndefined();
+  const from = { id: first.id, expectedRevision: first.revision };
+  const into = { id: second.id, expectedRevision: second.revision };
+  expect(store.merge({ from, into }, author).ok).toBe(false);
+  expect(purchases.permission(first)).toBeDefined();
+  const merged = ok(store.merge({ from: into, into: from }, author));
+  expect(purchases.permission(merged)).toEqual(purchases.permission(first));
 });
 
 const offer = (quantity: number) => ({

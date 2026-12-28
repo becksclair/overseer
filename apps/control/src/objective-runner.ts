@@ -328,6 +328,15 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
             const parsed = finishSchema.safeParse(args);
             if (!parsed.success) return denied(z.prettifyError(parsed.error));
             const input = parsed.data;
+            if (run.orderOnly) {
+              decision = answer(
+                objective,
+                { outcome: input.outcome, observation: input.observation, message: input.message },
+                joinSources([...read, call.sources ?? []]),
+              );
+              accept(decision);
+              return { submitted: true };
+            }
             const waiting = objective.waitingFor;
             const next = input.next;
             if (next?.kind === "waiting" && next.for === "owner") {
@@ -447,6 +456,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
             lastReply: run.lastReply,
             freshPage,
             purchase,
+            orderOnly: run.orderOnly,
             ...(shopping && { previousOrders: options.purchases?.orders(objective.id) }),
           }),
           backgroundSources: joinSources([objectiveSources(objective), ...read]),

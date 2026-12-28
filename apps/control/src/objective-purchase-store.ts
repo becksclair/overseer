@@ -86,7 +86,7 @@ export class ObjectivePurchases {
     CREATE TABLE IF NOT EXISTS objective_order_totals (
       attempt TEXT PRIMARY KEY REFERENCES objective_purchase_attempts(attempt) ON DELETE CASCADE,
       started_on TEXT NOT NULL, quantity INTEGER NOT NULL, total REAL NOT NULL,
-      currency TEXT NOT NULL, submitted_at TEXT NOT NULL
+      currency TEXT NOT NULL, submitted_at TEXT NOT NULL, reported TEXT, check_at INTEGER
     ) STRICT`);
   }
 
@@ -148,13 +148,17 @@ export class ObjectivePurchases {
       throw new InvalidObjectiveChange(
         "Check the outstanding order before combining these objectives.",
       );
-    if (differentPurchases) {
-      if (source.limits.some((limit) => limit.purchase) && state !== "bought")
-        throw new InvalidObjectiveChange(
-          "Merge into the objective with the active permission to keep it.",
-        );
-      return combined;
-    }
+    const live = this.permission(source);
+    if (
+      live &&
+      (differentPurchases ||
+        (!Bun.deepEquals(live.terms, this.permission(combined)?.terms) &&
+          this.attempt(combined.id)?.state !== "bought"))
+    )
+      throw new InvalidObjectiveChange(
+        "Merge into the objective with the active permission to keep it. Resolve differing terms first.",
+      );
+    if (differentPurchases) return combined;
     this.db
       .query(
         "UPDATE objective_purchase_attempts SET original=?,covers=CASE WHEN covers IS NULL THEN NULL ELSE ? END WHERE original=?",
@@ -164,10 +168,19 @@ export class ObjectivePurchases {
   }
 
   /** Keep completed totals visible after a fresh order, without addresses, payment details or page text. */
-  orders(id: string) {
+  orders(id: string, state: "checking" | "bought" = "bought") {
     return this.db
-      .query<RecordedOrder, [string]>(
-        "SELECT attempt,state,quantity,total,currency,submitted_at AS submittedAt FROM objective_purchase_attempts a JOIN objective_order_totals USING(attempt) WHERE a.original=? AND state='bought' ORDER BY a.rowid DESC",
+      .query<RecordedOrder, [string, string]>(
+        "SELECT attempt,state,quantity,total,currency,submitted_at AS submittedAt FROM objective_purchase_attempts a JOIN objective_order_totals USING(attempt) WHERE a.original=? AND state=? ORDER BY a.rowid DESC",
+      )
+      .all(id, state);
+  }
+
+  /** A fresh additional order releases the old grant. A delayed receipt can still correct it. */
+  history(id: string) {
+    return this.db
+      .query<Attempt, [string]>(
+        "SELECT attempt,state FROM objective_purchase_attempts WHERE original=? ORDER BY rowid DESC",
       )
       .all(id);
   }
@@ -190,6 +203,10 @@ export class ObjectivePurchases {
       .get(id);
   }
 
+  pending(id: string) {
+    return this.orders(id, "checking");
+  }
+
   outstanding() {
     return this.db
       .query<{ id: string; attempt: string }, []>(
@@ -198,12 +215,60 @@ export class ObjectivePurchases {
       .all();
   }
 
-  permission({ id, revision }: Objective) {
+  /** This work survives a pause, an end, and a crash between recording and reporting a receipt. */
+  followUps() {
+    return this.db
+      .query<{ id: string }, []>(
+        `SELECT DISTINCT original AS id FROM objective_purchase_attempts JOIN objective_order_totals USING(attempt)
+       WHERE state='checking' OR reported IS NOT state`,
+      )
+      .all();
+  }
+
+  updates(id: string) {
+    return this.db
+      .query<RecordedOrder, [string]>(
+        `SELECT attempt,state,quantity,total,currency,submitted_at AS submittedAt
+       FROM objective_purchase_attempts JOIN objective_order_totals USING(attempt)
+       WHERE original=? AND reported IS NOT state ORDER BY submitted_at`,
+      )
+      .all(id);
+  }
+
+  reported(id: string) {
+    this.db
+      .query(`UPDATE objective_order_totals SET reported=a.state
+      FROM objective_purchase_attempts a WHERE a.original=? AND a.attempt=objective_order_totals.attempt`)
+      .run(id);
+  }
+
+  /** If the run could not finish, look again immediately. Keep checking while the bank may be
+   * waiting, then slow down for a delayed receipt. The owner's own earlier wake still wins. */
+  nextCheck(id: string, advance = false) {
+    const row = this.db
+      .query<{ attempt: string; at: number | null; submitted: string }, [string]>(
+        `SELECT attempt,check_at AS at,submitted_at AS submitted FROM objective_purchase_attempts
+       JOIN objective_order_totals USING(attempt) WHERE original=? AND state='checking'`,
+      )
+      .get(id);
+    if (!row) return;
+    if (advance || row.at === null) {
+      const now = this.now();
+      const delay =
+        row.at === null ? 1 : now - Date.parse(row.submitted) < 3 * 60_000 ? 15_000 : 15 * 60_000;
+      row.at = now + delay;
+      this.db
+        .query("UPDATE objective_order_totals SET check_at=? WHERE attempt=?")
+        .run(row.at, row.attempt);
+    }
+    return row.at;
+  }
+
+  permission({ id, limits }: Objective) {
     const current = this.store.readable(id);
-    if (!current || current.revision !== revision || isHeld(current) || !isObjectiveOpen(current))
-      return;
+    if (!current || isHeld(current) || !isObjectiveOpen(current)) return;
     const limit = current.limits.find((item) => item.purchase);
-    if (!limit?.purchase) return;
+    if (!limit?.purchase || !limits.some((item) => item.id === limit.id && item.purchase)) return;
     const state = this.attempt(id)?.state;
     if (state === "checking" || state === "bought") return;
     const active = this.db

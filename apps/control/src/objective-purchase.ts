@@ -32,7 +32,7 @@ export async function allowPurchase(
   thread: ThreadObjectives,
   request: z.output<typeof allowPurchaseSchema>,
   sources: Sources,
-  turn: () => TurnRef | undefined,
+  turn: () => TurnRef | TurnRef[] | undefined,
   browse: Browse | undefined,
   judge: PurchaseJudge | undefined,
   signal: AbortSignal,
@@ -43,10 +43,16 @@ export async function allowPurchase(
     reason:
       "The owner's words did not establish this permission. Discuss what remains unclear in the conversation.",
   };
-  const from = turn();
-  if (!from || !judge) return refused;
-  const words = ledger.objectives.origin({ origin: from });
-  if (!words) return refused;
+  const unavailable = {
+    kind: "denied",
+    reason:
+      "The confirmation service could not check this request. Retry allow_purchase yourself. Do not ask the owner to confirm again.",
+  };
+  if (!judge) return unavailable;
+  const requestTurns = () => {
+    const current = turn();
+    return Array.isArray(current) ? current : current ? [current] : [];
+  };
   const { id, terms, expectedRevision, next, anotherOrder } = request;
   const opened = thread.read(id);
   if (!opened || opened.objective.isUnconfirmed) return refused;
@@ -65,36 +71,58 @@ export async function allowPurchase(
     },
   });
   if (bought().length && !anotherOrder) return alreadyBought();
-  const conversation = () => readConversation(ledger.database, from.sessionId).lines;
-  const byOwner = (lines: ReturnType<typeof conversation>) =>
-    lines.filter((line) => line.role !== "assistant");
-  const dialogue = conversation();
-  const [yes, ready] = await Promise.all([
-    judge(
-      {
-        dialogue,
-        turn: withoutCredentials(words.text),
-        at: words.at,
-        timeZone,
-        terms,
-        ...(anotherOrder && orders.length && { previousOrders: orders }),
-      },
-      signal,
-    ),
-    browserReady(browse, signal),
-  ]);
-  if (
-    !yes ||
-    signal.aborted ||
-    !Bun.deepEquals(from, turn()) ||
-    !Bun.deepEquals(byOwner(dialogue), byOwner(conversation()))
-  )
-    return refused;
+  // Check connectivity concurrently, but even a stalled relay cannot delay the grant.
+  let ready: boolean | undefined = browse ? undefined : false;
+  const probe = new AbortController();
+  if (browse)
+    void browserReady(browse, AbortSignal.any([signal, probe.signal])).then((value) => {
+      ready = value;
+    });
+  let turns: TurnRef[];
+  let from: TurnRef;
+  try {
+    let retry = true;
+    for (;;) {
+      turns = requestTurns();
+      const last = turns.at(-1);
+      if (!last || signal.aborted) return refused;
+      from = last;
+      const words = turns.flatMap((origin) => ledger.objectives.origin({ origin }) ?? []);
+      if (words.length !== turns.length) return refused;
+      const conversation = () => readConversation(ledger.database, last.sessionId).lines;
+      const byOwner = (lines: ReturnType<typeof conversation>) =>
+        lines.filter((line) => line.role !== "assistant");
+      const dialogue = conversation();
+      const yes = await judge(
+        {
+          dialogue,
+          turn: words.map((word) => withoutCredentials(word.text)).join("\n"),
+          at: words.at(-1)!.at,
+          timeZone,
+          terms,
+          ...(anotherOrder && orders.length && { previousOrders: orders }),
+        },
+        signal,
+      ).catch(() => undefined);
+      if (signal.aborted) return unavailable;
+      if (
+        !Bun.deepEquals(turns, requestTurns()) ||
+        !Bun.deepEquals(byOwner(dialogue), byOwner(conversation()))
+      )
+        continue;
+      if (yes) break;
+      if (yes === false) return refused;
+      if (!retry) return unavailable;
+      retry = false;
+    }
+  } finally {
+    probe.abort();
+  }
   if (bought().some((row) => !orders.some((order) => order.attempt === row.attempt)))
     return alreadyBought();
   const { sources: sourceLabels, ...data } = thread.change(
     "allowPurchase",
-    { turn: from, sources },
+    { turn: from, earlier: turns.slice(0, -1), sources },
     id,
     {
       expectedRevision,
@@ -110,9 +138,12 @@ export async function allowPurchase(
     data: {
       ...data,
       ...(data.ok && { objective: { ...data.objective, orders } }),
-      browser: ready
-        ? "connected"
-        : "unavailable — tell the owner now and arrange a check before the sale",
+      browser:
+        ready === undefined
+          ? "not checked yet — check before the sale"
+          : ready
+            ? "connected"
+            : "unavailable — tell the owner now and arrange a check before the sale",
     },
   };
 }

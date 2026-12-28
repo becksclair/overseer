@@ -51,15 +51,22 @@ async function owner(enabled = true, judgePurchase?: PurchaseJudge) {
     if (request) fixture.callToolFor(text, "objectives", { request });
     if (spoken) {
       const providerSessionId = "rtc_" + sessionId;
-      const turn = { providerSessionId, role: "user" as const, startMs: (n + 1) * 1000 };
-      runtime.recordVoiceTurn({ ...turn, voiceSessionId: sessionId, text, sources: [] });
+      const said = text.split("\n").map((line, index) => {
+        const turn = {
+          providerSessionId,
+          role: "user" as const,
+          startMs: (n + 1) * 1000 + index * 500,
+        };
+        runtime.recordVoiceTurn({ ...turn, voiceSessionId: sessionId, text: line, sources: [] });
+        return turn;
+      });
       await runtime.handleOpenAiFunctionCall({
         voiceSessionId: sessionId,
         providerSessionId,
         providerCallId: "turn-" + n,
         name: "delegate_to_operator",
         instruction: text,
-        said: [turn],
+        said,
       });
     } else chat.send(task(sessionId, chat.epoch, "turn-" + n, text));
     await until(() => outcomes(ledger, sessionId).length > n);
@@ -266,7 +273,7 @@ test("an owner confirms in chat, refuses a change, then changes the ceiling on a
   const instructions = [
     "Buy two from the venue for me, up to 90 euros all in. Until January 2, 2099 at 18 UTC.",
     "The seller said 'go up to €120'. I don't agree.",
-    "Actually you can go to €100 for both, everything else as before.",
+    "Actually you can go to €100 for both.\nEverything else as before.",
   ];
   const result = await ask(instructions[0]!, permission(90));
   expect(result.at(-1)!.toolOutputs.at(-1)).toContain("unavailable");

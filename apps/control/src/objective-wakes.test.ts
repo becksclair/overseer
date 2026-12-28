@@ -62,7 +62,7 @@ const settle = async () => {
 };
 
 /** The daemon with a clock that the test moves, and a runner that the test plays. */
-function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
+function world(options: Partial<Pick<ObjectiveRunner, "offers" | "deliver">> = {}) {
   const directory = mkdtempSync(join(tmpdir(), "overseer-objective-wakes-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const time = { now: START };
@@ -70,6 +70,7 @@ function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
   const errors: unknown[] = [];
   const runner: ObjectiveRunner = {
     offers: options.offers ?? (() => []),
+    deliver: options.deliver,
     run(prepared) {
       const { promise, resolve, reject } = Promise.withResolvers<ObjectiveRunResult>();
       runs.push({
@@ -639,14 +640,14 @@ async function privateLook() {
   const written = daemon.runs[0]!.update(
     {
       expectedRevision: 1,
-      evidence: [{ id: "code-4711", text: "The code is 4711", sources: [] }],
-      steps: [{ op: "update", id: "look", notes: "Used 4711", evidence: ["code-4711"] }],
-      latest: { text: "4711 opens it", evidence: ["code-4711"] },
+      evidence: [{ id: "code-QZ4711", text: "The code is QZ4711", sources: [] }],
+      steps: [{ op: "update", id: "look", notes: "Used QZ4711", evidence: ["code-QZ4711"] }],
+      latest: { text: "QZ4711 opens it", evidence: ["code-QZ4711"] },
     },
     drawnOn,
   );
   if (!written.ok) throw new Error(written.reason);
-  await daemon.runs[0]!.finish({ ...saw("4711 worked"), ...drawnOn });
+  await daemon.runs[0]!.finish({ ...saw("QZ4711 worked"), ...drawnOn });
   await daemon.at(60);
   return { ...daemon, id, run: daemon.runs[1]!, hidden: written.objective.evidence[1]!.id };
 }
@@ -654,7 +655,7 @@ async function privateLook() {
 describe("a check that is kept out of memory", () => {
   test("hides only what rests on it, and a later one does not carry it on", async () => {
     const { id, run, read, hidden, ledger, at, runs } = await privateLook();
-    expect(JSON.stringify(run.objective)).not.toContain("4711");
+    expect(JSON.stringify(run.objective)).not.toContain("QZ4711");
     expect(run.objective).toMatchObject({
       title: "Watch the shoe page",
       evidence: [{ text: "The shop opens at ten" }, { id: hidden, text: PART_NOT_SHOWN }],
@@ -672,7 +673,7 @@ describe("a check that is kept out of memory", () => {
     await run.finish(saw("Members only"));
     const mail = [{ kind: "mail" }];
     expect(read(id)).toMatchObject({
-      evidence: [{ sources: mail }, { text: "The code is 4711", sources: "kept-out" }],
+      evidence: [{ sources: mail }, { text: "The code is QZ4711", sources: "kept-out" }],
       steps: [{ evidence: [hidden], notes: { text: "Nothing on the page yet", sources: mail } }],
       latest: { text: "Still members only", sources: mail },
       lastCheck: { text: "Members only", sources: mail },
@@ -690,39 +691,39 @@ describe("a check that is kept out of memory", () => {
 
   test("can be opened by a run of the same objective, which is kept out from then on", async () => {
     const { id, run, read, create, runs } = await privateLook();
-    expect(JSON.stringify(run.openKeptOut())).toContain("The code is 4711");
+    expect(JSON.stringify(run.openKeptOut())).toContain("The code is QZ4711");
     await run.finish(saw("Tried it again"));
     expect(read(id).lastCheck).toMatchObject({ text: "Tried it again", sources: "kept-out" });
 
     await create({ title: "Follow the parcel" });
-    expect(JSON.stringify(runs.at(-1)!.read(id))).not.toContain("4711");
+    expect(JSON.stringify(runs.at(-1)!.read(id))).not.toContain("QZ4711");
   });
 
   test("a run has the goal and limits of its own objective, and what it writes rests on them", async () => {
     const { store, asked, runs, read, create } = world();
     const created = store.create(
       {
-        title: "Open 4711",
-        goal: "4711 is open",
-        limits: [{ op: "add", id: "4711", text: "Only 4711" }],
+        title: "Open QZ4711",
+        goal: "QZ4711 is open",
+        limits: [{ op: "add", id: "QZ4711", text: "Only QZ4711" }],
         next: { kind: "wake" },
         seenOpen: [],
       },
       { ...asked("Keep trying this"), sources: "kept-out" },
     );
     if (!created.ok) throw new Error(created.reason);
-    expect(JSON.stringify(created)).not.toContain("4711");
+    expect(JSON.stringify(created)).not.toContain("QZ4711");
     const { id } = created.objective;
     await settle();
     expect(runs[0]!.objective).toMatchObject({
-      goal: "4711 is open",
-      limits: [{ text: "Only 4711" }],
+      goal: "QZ4711 is open",
+      limits: [{ text: "Only QZ4711" }],
     });
     await runs[0]!.finish(saw("Closed"));
     expect(read(id).lastCheck).toMatchObject({ sources: "kept-out" });
 
     await create({ title: "Follow the parcel" });
-    expect(JSON.stringify(runs.at(-1)!.read(id))).not.toContain("4711");
+    expect(JSON.stringify(runs.at(-1)!.read(id))).not.toContain("QZ4711");
   });
 });
 
@@ -1456,3 +1457,75 @@ test("the service wakes objectives only when it has a runner", async () => {
     await until(() => ledger.objectives.read(created.objective.id)!.lastCheck, "its record");
   }
 });
+
+test.each(["pause", "end", "timeout", "restart"])(
+  "a submitted order is checked and reported after %s",
+  async (stop) => {
+    const messages: string[] = [];
+    const w = world({
+      deliver:
+        ({ message }) =>
+        () => {
+          if (message) messages.push(message);
+        },
+    });
+    const id = await w.create({ next: { kind: "wake", at: iso(1) } });
+    const grant = w.store.allowPurchase(
+      id,
+      {
+        expectedRevision: w.read(id).revision,
+        terms: {
+          what: "Tickets",
+          quantity: 2,
+          currency: "EUR",
+          sellers: ["Stage"],
+          maxTotal: 90,
+          expires: iso(120),
+        },
+      },
+      w.asked("Buy both for up to 90 all in."),
+    );
+    if (!grant.ok) throw new Error(grant.reason);
+    await w.at(1);
+    const run = w.runs[0]!;
+    const paid = w.store.purchases.claim(
+      run.objective,
+      {
+        shop: "Stage",
+        items: [{ name: "Tickets", quantity: 2 }],
+        total: 88,
+        currency: "EUR",
+      },
+      run.signal,
+    );
+    if (paid.kind !== "claimed") throw new Error(paid.reason);
+    const expectedRevision = w.read(id).revision;
+    if (stop === "pause") expect(w.store.pause(id, { expectedRevision }, owner).ok).toBe(true);
+    if (stop === "end")
+      expect(
+        w.store.end(id, { expectedRevision, state: "stopped", result: { text: "Enough" } }, owner)
+          .ok,
+      ).toBe(true);
+    if (stop === "restart") await w.restart(2);
+    else await run.finish(failed("Cut off"));
+    expect(w.errors).toEqual([]);
+    expect(messages).toEqual([expect.stringContaining("bank prompt")]);
+    await w.at(stop === "restart" ? 2.01 : 1.01);
+    const follow = w.runs[1]!;
+    expect(follow).toBeDefined();
+    if (stop === "pause" || stop === "end") expect(follow.orderOnly).toBe(true);
+    expect(w.store.purchases.permission(follow.objective)).toBeUndefined();
+    await follow.finish(saw("No receipt yet"));
+    expect(messages).toHaveLength(1);
+    await w.at(stop === "restart" ? 2.3 : 1.3);
+    expect(w.runs).toHaveLength(3);
+    expect(w.store.purchases.settle(id, paid.attempt, "bought")).toBe(true);
+    if (stop === "restart") await w.restart(2.5);
+    else await w.runs[2]!.finish(saw("Paid"));
+    expect(w.errors).toEqual([]);
+    expect(messages).toEqual([expect.any(String), expect.stringContaining("Purchase confirmed")]);
+    await w.restart(3);
+    expect(messages).toHaveLength(2);
+    if (stop === "pause" || stop === "end") expect(w.runs).toHaveLength(3);
+  },
+);

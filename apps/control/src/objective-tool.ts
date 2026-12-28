@@ -121,7 +121,7 @@ export class ObjectiveTool {
   constructor(
     private readonly ledger: Ledger,
     private readonly task: { sessionId: string; lane: OperatorLane },
-    private readonly turn: () => TurnRef | undefined,
+    private readonly turn: () => TurnRef | TurnRef[] | undefined,
     private readonly running: (id: string) => boolean,
     private readonly browse?: Browse,
   ) {}
@@ -168,6 +168,15 @@ export class ObjectiveTool {
           isOpen: request.which === "all" ? undefined : request.which === "open",
         });
         if (request.which !== "finished") this.#seenOpen = listed.objectives.map(({ id }) => id);
+        const { purchases } = this.ledger.objectives;
+        const pending = new Set(purchases.outstanding().map(({ id }) => id));
+        for (const objective of listed.objectives) {
+          if (
+            pending.has(objective.id) &&
+            !this.ledger.objectives.readable(objective.id)?.isUnconfirmed
+          )
+            Object.assign(objective, { pendingOrders: purchases.pending(objective.id) });
+        }
         return listed;
       }
       if (request.action === "open") {
@@ -180,14 +189,16 @@ export class ObjectiveTool {
               ...previewLookups(opened.objective, request.evidenceId),
               ...(!opened.objective.isUnconfirmed && {
                 orders: this.ledger.objectives.purchases.orders(request.id),
+                pendingOrders: this.ledger.objectives.purchases.pending(request.id),
               }),
             },
           }
         );
       }
+      const words = silent ? undefined : this.turn();
       const result = change(
         this.thread,
-        { turn: silent ? undefined : this.turn(), sources },
+        { turn: Array.isArray(words) ? words.at(-1) : words, sources },
         this.#seenOpen,
         request,
       );
@@ -196,7 +207,18 @@ export class ObjectiveTool {
         if (request.action === "merge") this.touched.add(request.from.id);
         if (request.action === "start") this.#seenOpen.push(result.objective.id);
       } else if (result.reason === "unseen") this.#seenOpen = result.open.map(({ id }) => id);
-      if (result.ok) return { ...result, objective: previewLookups(result.objective) };
+      if (result.ok) {
+        const pendingOrders = this.ledger.objectives.purchases.pending(result.objective.id);
+        return {
+          ...result,
+          objective: previewLookups(result.objective),
+          ...(pendingOrders.length && {
+            pendingOrders,
+            notice:
+              "An order may have gone through. Checking it continues even after pausing or ending. Tell the owner.",
+          }),
+        };
+      }
       if ("current" in result) return { ...result, current: previewLookups(result.current) };
       return result;
     };

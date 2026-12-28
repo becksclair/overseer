@@ -124,6 +124,10 @@ This keeps the rule in ADR 0004 for external effects without a conclusive receip
 
 An unattended run can read pages in its own tabs. With permission it can prepare an order in a checkout tab kept across checks. Kate recognizes which control commits the order and reports its contents, just as for a purchase card. The host checks those terms and records the attempt before sending that click. A restart cannot turn an unresolved attempt into a fresh permission.
 
+Pausing or ending withdraws permission to buy. Checking a payment already submitted continues until the outcome is known. If a check breaks off after the click, the daemon alerts the owner and schedules a look at the order immediately, even for a closed objective. While the bank may be waiting it checks frequently, then spaces out the checks. The recorded outcome and whether the owner has heard it survive a restart.
+
+A late receipt corrects a failed attempt and uses up permission for its replacement. A separate purchase the owner knowingly requested on top of a completed order remains authorized. Kate can still correct the old record and tell the owner about both.
+
 ### A corrected fact travels
 
 When a fact turns out wrong, Kate corrects everything that was built on it: what she told the owner, a route already sent, a note and the steps of the objective. Evidence is recorded per step, so she can find what depended on it. Changing a note or a route still follows the usual approval.

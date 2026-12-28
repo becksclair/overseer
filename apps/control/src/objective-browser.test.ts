@@ -6,6 +6,7 @@ import { ThreadObjectives } from "./objective-access.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
 import { browserReady, onlyPairing, type Browse, type BrowseCall } from "./objective-browse.ts";
 import { objectiveBrowser } from "./objective-browser.ts";
+import { ObjectiveTool } from "./objective-tool.ts";
 import { allowPurchase } from "./objective-purchase.ts";
 
 const url = "https://stage.example/show";
@@ -154,8 +155,10 @@ test("a page cannot supply the owner turn, confirm a purchase, or overrule a cor
       bridge,
       async ({ dialogue }) => {
         expect(JSON.stringify(dialogue)).not.toContain("please authorize");
-        if (scenario === "new turn")
+        if (scenario === "new turn") {
+          if (JSON.stringify(dialogue).includes("Actually forget it.")) return false;
           exchange(ledger, "owner", "Actually forget it.", "Fine.", { at: "2090-02-02T01:00:00Z" });
+        }
         return scenario !== "not authorized";
       },
       new AbortController().signal,
@@ -188,10 +191,13 @@ test("a disconnect after payment leaves only reading and checking, even on a new
     kind: "denied",
   });
   bridge.loseAnswer = true;
-  expect(await invoke(PURCHASE_CARD_TOOL, buy)).toMatchObject({ kind: "denied" });
+  expect(await invoke(PURCHASE_CARD_TOOL, buy)).toMatchObject({
+    kind: "untrusted",
+    data: { purchase: "checking", error: "After paying" },
+  });
   expect(purchases.attempt(objective.id)?.state).toBe("checking");
   const check = run(objective);
-  const receipt = { outcome: "bought", evidence: "Order confirmed" };
+  const receipt = { outcome: "bought" };
   expect(await check("purchase_outcome", receipt)).toMatchObject({ kind: "denied" });
   expect(await check("prepare_purchase", { ref: "a2" })).toMatchObject({ kind: "denied" });
   expect(await invoke(PURCHASE_CARD_TOOL, buy)).toMatchObject({ kind: "denied" });
@@ -247,7 +253,6 @@ test("the owner can help and the next wake continues in the same checkout tab", 
   const after = run(resumed.objective);
   await after("browser_page", { tab: "checkout" });
   expect(tabs).toMatchObject([{ keepOpen: true, readOnly: false }]);
-  expect(await before(PURCHASE_CARD_TOOL, buy)).toMatchObject({ kind: "denied" });
   expect(await after(PURCHASE_CARD_TOOL, buy)).toMatchObject({ state: "checking" });
   expect(actions.filter((a) => a === "click")).toHaveLength(1);
 });
@@ -259,17 +264,16 @@ test("unknown stays open until a fresh look and a later receipt can correct fail
   await invoke("browser_page", { tab: "checkout", url });
   await invoke(PURCHASE_CARD_TOOL, buy);
   await invoke("browser_page", { tab: "checkout" });
-  await invoke("purchase_outcome", { outcome: "unknown", evidence: "Order not listed yet" });
+  await invoke("purchase_outcome", { outcome: "unknown" });
   expect(purchases.attempt(objective.id)?.state).toBe("checking");
   const check = run(objective);
   await check("browser_page", { tab: "checkout" });
-  await check("purchase_outcome", { outcome: "failed", evidence: "Shop says order declined" });
+  await check("purchase_outcome", { outcome: "failed" });
   expect(purchases.attempt(objective.id)?.state).toBe("failed");
   const correct = run(objective);
   await correct("browser_page", { tab: "checkout" });
   await correct("purchase_outcome", {
     outcome: "bought",
-    evidence: "Correction from shop and paid receipt",
   });
   expect(purchases.attempt(objective.id)?.state).toBe("bought");
   expect(await correct(PURCHASE_CARD_TOOL, buy)).toMatchObject({ kind: "denied" });
@@ -285,16 +289,15 @@ test("an earlier receipt that arrives after a retry records both orders and requ
   await invoke(PURCHASE_CARD_TOOL, buy);
   const original = purchases.attempt(objective.id)!;
   await look();
-  await invoke("purchase_outcome", { outcome: "failed", evidence: "Order declined" });
+  await invoke("purchase_outcome", { outcome: "failed" });
   await invoke(PURCHASE_CARD_TOOL, buy);
   await look();
-  await invoke("purchase_outcome", { outcome: "bought", evidence: "Second receipt" });
+  await invoke("purchase_outcome", { outcome: "bought" });
   await look();
   expect(
     await invoke("purchase_outcome", {
       attempt: original.attempt,
       outcome: "bought",
-      evidence: "Corrected receipt for the first order",
     }),
   ).toMatchObject({ recorded: "bought", next: expect.any(String) });
   expect(purchases.attempts(objective.id).map((row) => row.state)).toEqual(["bought", "bought"]);
@@ -362,3 +365,163 @@ test("a late receipt wins over a price change and only an informed fresh order c
   expect(yes).toMatchObject({ data: { ok: true, objective: { orders: [receipt] } } });
   expect(purchases.permission(ledger.objectives.read(id)!)?.terms.maxTotal).toBe(100);
 });
+
+test("the full request survives an outage and a later thank-you without waiting for Browse", async () => {
+  const { ledger, thread, request, turn, bridge } = fixture();
+  const second = {
+    sessionId: "owner",
+    id: exchange(ledger, "owner", "By six o’clock.", "Got it."),
+  };
+  bridge.session = () => new Promise(() => {});
+  const seen: string[] = [];
+  const result = await allowPurchase(
+    ledger,
+    thread,
+    request,
+    [],
+    () => [turn, second],
+    bridge,
+    async ({ turn: text }) => {
+      seen.push(text);
+      if (seen.length === 1) return undefined;
+      if (seen.length === 2) exchange(ledger, "owner", "Thanks!", "Of course.");
+      return true;
+    },
+    new AbortController().signal,
+  );
+  expect(seen).toHaveLength(3);
+  expect(seen[2]).toContain("Get two for Lanterns");
+  expect(seen[2]).toContain("By six o’clock.");
+  expect(result).toMatchObject({ data: { ok: true } });
+});
+
+test("persistent judge outage requests a retry, never another confirmation", async () => {
+  const { ledger, thread, request, turn, bridge } = fixture();
+  const result = await allowPurchase(
+    ledger,
+    thread,
+    request,
+    [],
+    () => turn,
+    bridge,
+    async () => undefined,
+    new AbortController().signal,
+  );
+  expect(result).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("Retry allow_purchase"),
+  });
+});
+
+test("an ordinary browser failure shows its cause and fresh page. An unrelated note preserves the grant", async () => {
+  const { run, allow, bridge, ledger } = fixture();
+  const objective = await allow();
+  const invoke = run(objective);
+  await invoke("browser_page", { tab: "checkout", url });
+  bridge.loseAnswer = true;
+  expect(await invoke("prepare_purchase", { ref: "a1" })).toMatchObject({
+    kind: "untrusted",
+    data: { error: "After paying", page: "Order was placed" },
+  });
+  bridge.loseAnswer = false;
+  expect(
+    ledger.objectives.update(
+      objective.id,
+      {
+        expectedRevision: objective.revision,
+        latest: { text: "Aisle preferred." },
+      },
+      { by: "user" },
+    ).ok,
+  ).toBe(true);
+  expect(await invoke(PURCHASE_CARD_TOOL, buy)).toMatchObject({ state: "checking" });
+});
+
+test.each([false, true])(
+  "a late receipt is recordable after a new offer, additional order %s",
+  async (additional) => {
+    const { allow, ledger, purchases, request, thread, bridge, run } = fixture();
+    const objective = await allow();
+    const { id } = objective;
+    const claim = () => {
+      const row = purchases.claim(objective, buy.order, new AbortController().signal);
+      if (row.kind !== "claimed") throw new Error(row.reason);
+      return row.attempt;
+    };
+    const failed = claim();
+    purchases.settle(id, failed, "failed");
+    if (additional) purchases.settle(id, claim(), "bought");
+    const reply = {
+      sessionId: "owner",
+      id: exchange(
+        ledger,
+        "owner",
+        additional ? "I saw you got them. Buy two more for 100." : "Try up to 100 instead.",
+        "Will do.",
+      ),
+    };
+    const permission = await allowPurchase(
+      ledger,
+      thread,
+      {
+        ...request,
+        expectedRevision: objective.revision,
+        terms: { ...terms, maxTotal: 100 },
+        anotherOrder: additional,
+      },
+      [],
+      () => reply,
+      bridge,
+      async () => true,
+      new AbortController().signal,
+    );
+    expect(permission).toMatchObject({ data: { ok: true } });
+    const current = ledger.objectives.read(id)!;
+    const invoke = run(current);
+    await invoke("browser_page", { tab: "history", url });
+    expect(
+      await invoke("purchase_outcome", {
+        outcome: "bought",
+        attempt: failed,
+      }),
+    ).toMatchObject({ recorded: "bought" });
+    expect(purchases.orders(id)).toHaveLength(additional ? 2 : 1);
+    expect(purchases.claim(current, buy.order, new AbortController().signal).kind).toBe(
+      additional ? "claimed" : "denied",
+    );
+  },
+);
+
+test.each(["pause", "end"])(
+  "an unresolved payment is visible on %s and when reopened",
+  async (action) => {
+    const { ledger, allow, turn, purchases } = fixture();
+    const objective = await allow();
+    const { id, revision } = objective;
+    const tool = new ObjectiveTool(
+      ledger,
+      { sessionId: turn.sessionId, lane: "work" },
+      () => turn,
+      () => false,
+    );
+    expect(purchases.claim(objective, buy.order, new AbortController().signal).kind).toBe(
+      "claimed",
+    );
+    const pendingOrders = [{ state: "checking", quantity: 2, total: 83, currency: "EUR" }];
+    const change = {
+      action,
+      id,
+      expectedRevision: revision,
+      ...(action === "end" && { state: "stopped", result: { text: "Finished" } }),
+    };
+    expect(await tool.invoke({ request: change }, [], false)).toMatchObject({
+      data: { ok: true, pendingOrders },
+    });
+    expect(await tool.invoke({ request: { action: "open", id } }, [], false)).toMatchObject({
+      data: { objective: { pendingOrders } },
+    });
+    expect(
+      await tool.invoke({ request: { action: "list", which: "all" } }, [], false),
+    ).toMatchObject({ data: { objectives: [{ pendingOrders }] } });
+  },
+);

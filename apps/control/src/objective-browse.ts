@@ -45,12 +45,13 @@ export function localBrowse(env = process.env): Browse | undefined {
         return await work(async (name, args) => {
           signal.throwIfAborted();
           const result = await client.callTool({ name, arguments: args }, undefined, { signal });
-          if (result.isError) throw new Error("Browse did not complete the action");
-          if (name !== "snapshot" && result.structuredContent) return result.structuredContent;
+
           const text = z
             .array(z.object({ type: z.string(), text: z.string().optional() }))
             .parse(result.content)
             .find((part) => part.type === "text")?.text;
+          if (result.isError) throw new Error(text ?? "Browse did not complete the action");
+          if (name !== "snapshot" && result.structuredContent) return result.structuredContent;
           if (text === undefined) throw new Error("No Browse reply");
           return name === "snapshot" ? text : JSON.parse(text);
         }, browser);

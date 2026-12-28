@@ -53,6 +53,8 @@ type Bound<K extends "update" | "correct" | "end"> = (
 
 /** Everything that a run needs, up to the point where a model starts to think. */
 export type PreparedObjectiveRun = {
+  /** Check only the outcome of an earlier click. Even a closed goal can owe the owner a receipt. */
+  orderOnly?: boolean;
   runId: string;
   /** The time it was to look. Any others that passed since then are part of this one. */
   dueAt: string;
@@ -228,6 +230,7 @@ export class ObjectiveWakes {
       changed: (id, isForgotten) => this.#attempt(() => this.#changed(id, isForgotten)),
     });
     for (const { id } of this.#store.list({ isOpen: true })) this.#behind.add(id);
+    for (const { id } of this.#store.purchases.followUps()) this.#behind.add(id);
     this.catchUp();
   }
 
@@ -240,7 +243,10 @@ export class ObjectiveWakes {
     for (const id of this.#behind)
       this.#attempt(() => {
         const objective = this.#store.readable(id);
-        if (objective && !this.#makeUpFor(objective)) this.#follow(objective);
+        if (objective) {
+          this.#reportOrders(objective);
+          if (!this.#makeUpFor(objective)) this.#follow(objective);
+        }
         this.#behind.delete(id);
       });
     this.#onArmed();
@@ -271,7 +277,10 @@ export class ObjectiveWakes {
     const run = this.#open.get(id);
     if (run && !run.isInterrupted && !run.hasEndedIt) {
       const objective = this.#store.readable(id);
-      if (!objective || objective.isPaused || !isObjectiveOpen(objective)) run.abort.abort();
+      if (!objective || objective.isPaused || !isObjectiveOpen(objective)) {
+        run.abort.abort();
+        if (objective && !isForgotten) this.#reportOrders(objective);
+      }
     }
     this.#onArmed();
   }
@@ -330,7 +339,13 @@ export class ObjectiveWakes {
   }
 
   /** Lets the one-time routine of an objective follow its next wake. */
-  #follow({ id, nextWakeAt, createdAt }: Objective): void {
+  #follow({ id, nextWakeAt, createdAt, isUnconfirmed }: Objective): void {
+    const orderAt = !isUnconfirmed && this.#store.purchases.nextCheck(id);
+    if (orderAt && (!nextWakeAt || orderAt < Date.parse(nextWakeAt))) {
+      let at = orderAt;
+      while (this.#runFor(id, new Date(at).toISOString())) at++;
+      nextWakeAt = new Date(at).toISOString();
+    }
     if (!nextWakeAt) {
       this.#database
         .query("UPDATE routines SET next_due_at = NULL WHERE routine_id = ?")
@@ -376,20 +391,102 @@ export class ObjectiveWakes {
     return true;
   }
 
+  /** A cut-off run, a paused owner or a lost stream can leave no assistant message. A receipt
+   * and the notice that it is still pending each go out once, even after daemon recovery. */
+  #reportOrders(objective: Objective, result?: { message: string; check: CheckRecord }) {
+    const { id } = objective;
+    const { purchases } = this.#store;
+    const { deliver } = this.#runner;
+    if (objective.isUnconfirmed || !deliver) return;
+    const publish = this.#database
+      .transaction(() => {
+        const updates = purchases.updates(id);
+        const last = updates.at(-1);
+        if (!last && !result) return;
+        const at = this.#isoNow();
+        const message =
+          result?.message ??
+          updates
+            .map(({ state, total, currency, quantity }) => {
+              const order = `${objective.title} (${quantity} items, ${currency} ${total} total)`;
+              if (state === "checking")
+                return `${order} may have gone through. Check for a bank prompt now. Order verification is still in progress.`;
+              return state === "bought"
+                ? `Purchase confirmed: ${order}.`
+                : `No order or charge was made for ${order}.`;
+            })
+            .join("\n");
+        const runId = result?.check.runId ?? `${last!.attempt}:${last!.state}`;
+        const check: CheckRecord = result?.check ?? {
+          runId,
+          at,
+          dueAt: at,
+          claimedAt: at,
+          text: message,
+          outcome: "completed",
+          author: { by: "overseer" },
+        };
+        const notify = deliver({
+          objective,
+          check,
+          message,
+          eventId: `own-post:objective:${id}:${runId}`,
+        });
+        purchases.reported(id);
+        return notify;
+      })
+      .immediate();
+    if (publish) this.#attempt(publish);
+  }
+
   async #run(claim: RoutineClaim, admitted: Promise<boolean>): Promise<RoutineOutcome> {
     if (!(await admitted) || this.#isStopped) return FAILED;
-    const { runId, claimedAt, dueAt } = claim;
+    const { dueAt } = claim;
     const id = objectiveIdOf(claim);
     const current = this.#store.readable(id);
-    // The owner paused, moved or ended it after this was claimed. Then nothing is left to do.
-    if (!current || !isDue(current, dueAt)) return { status: "completed" };
+    if (!current || current.isUnconfirmed) return { status: "completed" };
+    const orderOnly = !isDue(current, dueAt);
+    const orderAt = this.#store.purchases.nextCheck(id);
+    if (orderOnly && (!orderAt || orderAt > Date.parse(dueAt))) return { status: "completed" };
+    try {
+      return await this.#check(claim, current, orderOnly);
+    } finally {
+      if (!this.#isStopped)
+        this.#attempt(() => {
+          const latest = this.#store.readable(id);
+          if (!latest || latest.isUnconfirmed) return;
+          // A normal decision may already have scheduled the first check. Advance only after it ran.
+          if (orderAt || this.#store.purchases.pending(id).length) {
+            this.#store.purchases.nextCheck(id, !!orderAt);
+            this.#follow(latest);
+            this.#onArmed();
+          }
+          try {
+            this.#reportOrders(latest);
+          } catch (error) {
+            this.#behind.add(id);
+            throw error;
+          }
+        });
+    }
+  }
+
+  async #check(
+    claim: RoutineClaim,
+    current: Objective,
+    orderOnly: boolean,
+  ): Promise<RoutineOutcome> {
+    const { runId, claimedAt, dueAt } = claim;
+    const { id } = current;
     const objective = seenByOthers(current, { withPlan: true });
 
     const run: OpenRun = { claim, abort: new AbortController(), seen: [objective], chosen: [] };
     this.#open.set(id, run);
     let result: ObjectiveRunResult;
     try {
-      result = await this.#runner.run(this.#prepare(run, objective, dueAt));
+      const prepared = this.#prepare(run, objective, dueAt);
+      if (orderOnly) prepared.orderOnly = true;
+      result = await this.#runner.run(prepared);
     } catch (error) {
       if (!run.abort.signal.aborted) this.#onError?.(error);
       // An error can repeat what a tool returned, and nobody knows where that came from.
@@ -415,6 +512,12 @@ export class ObjectiveWakes {
         ? { outcome, text: result.saw, evidence: result.evidence }
         : { outcome, text: result.reason }),
     };
+    if (orderOnly) {
+      const latest = this.#store.readable(id);
+      if (latest?.revision === current.revision && result.decision?.message)
+        this.#reportOrders(latest, { message: result.decision.message, check: record });
+      return outcome === "completed" ? { status: "completed" } : FAILED;
+    }
     if (result.decision) {
       let publish: (() => void) | undefined;
       try {
@@ -508,6 +611,7 @@ export class ObjectiveWakes {
         this.#store.recordCheck(id, record);
         const objective = this.#store.readable(id);
         if (!objective || objective.lastCheck?.isRemoved) return;
+        if (message && this.#runner.deliver) this.#store.purchases.reported(id);
         if (message || record.reported)
           return this.#runner.deliver?.({
             objective,

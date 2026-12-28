@@ -46,22 +46,27 @@ const payment = z.strictObject({
     ),
 });
 const result = z.strictObject({
-  outcome: z.enum(["bought", "failed", "unknown"]),
+  outcome: z
+    .enum(["bought", "failed", "unknown"])
+    .describe(
+      "What the shop or bank actually confirmed. Absence from a list does not prove failure.",
+    ),
   attempt: z
     .string()
     .optional()
     .describe(
-      "Which attempt this evidence concerns. Defaults to the pending one. Specify the earlier attempt for a late correction.",
-    ),
-  evidence: z
-    .string()
-    .trim()
-    .min(1)
-    .describe(
-      "What the shop or bank actually confirmed. Absence from a list does not prove failure.",
+      "Which attempt this outcome concerns. Defaults to the pending one. Specify the earlier attempt for a late correction.",
     ),
 });
 const denied = (reason: string) => ({ kind: "denied", reason });
+class ActionFailed extends Error {
+  constructor(
+    message: string,
+    readonly snapshot: unknown,
+  ) {
+    super(message);
+  }
+}
 const unavailable =
   "The chosen browser or tab is unavailable. Tell the owner promptly, including the deadline. If payment may have started, check the order first and never pay twice.";
 const tool = (name: string, inputSchema: z.ZodType, description: string) => ({
@@ -85,7 +90,7 @@ export function objectiveBrowser(
   const grant = () => purchases.permission(objective);
   const allows = (name: string) =>
     name === CHECK
-      ? !!grant() || purchases.attempts(id).some((row) => row.state !== "bought")
+      ? !!grant() || purchases.history(id).some((row) => row.state !== "bought")
       : !!grant();
   let observed: string[] = [];
   let busy = false;
@@ -140,7 +145,7 @@ export function objectiveBrowser(
           )
             return denied("Read the order status first and identify the attempt.");
           observed = [];
-          const history = purchases.attempts(id);
+          const history = purchases.history(id);
           const multiple =
             history.some((row) => row.state === "bought") &&
             history.filter((row) => row.state !== "failed").length > 1;
@@ -154,12 +159,29 @@ export function objectiveBrowser(
         }
         busy = true;
         try {
-          return await browse.session(signal, async (send, browser) => {
-            const tabs = await inspectBrowse(send, browser);
+          return await browse.session(signal, async (callBrowser, browser) => {
+            const tabs = await inspectBrowse(callBrowser, browser);
+            const send: typeof callBrowser = async (action, input) => {
+              try {
+                return await callBrowser(action, input);
+              } catch (error) {
+                if (signal.aborted) throw error;
+                const view =
+                  action !== "snapshot" && input.tab && attempt()?.state !== "checking"
+                    ? await callBrowser("snapshot", { tab: input.tab, mode: "aria" }).catch(
+                        () => undefined,
+                      )
+                    : undefined;
+                throw new ActionFailed(
+                  error instanceof Error ? error.message : String(error),
+                  view,
+                );
+              }
+            };
             const current = attempt();
             const sheet = async (target: string, scope: object = {}) => {
               const view = await send("snapshot", { tab: target, mode: "aria", ...scope });
-              const history = purchases.attempts(id);
+              const history = purchases.history(id);
               observed = history.map((row) => row.attempt);
               return {
                 kind: "untrusted",
@@ -223,7 +245,20 @@ export function objectiveBrowser(
               next: "Read checkout without refreshing or open order history separately, then record purchase_outcome. Do not repeat the click.",
             };
           });
-        } catch {
+        } catch (error) {
+          if (error instanceof ActionFailed)
+            return {
+              kind: "untrusted",
+              source: "objective-browser",
+              data: {
+                error: error.message,
+                page: error.snapshot,
+                ...(attempt()?.state === "checking" && {
+                  purchase: "checking",
+                  next: "The payment may have gone through. Read the order first. Never repeat the click.",
+                }),
+              },
+            };
           if (attempt()?.state === "checking")
             return denied(
               "An order may have gone through. Read checkout or order history without paying again. Tell the owner right away if you cannot determine what happened.",
