@@ -91,8 +91,9 @@ the same name and question on the same worker for this request reuses an open re
 turns and restarts. Two questions can share a name without either answer closing the other.
 
 A worker can report again in the same turn after the owner answers a card. If the read already
-answered, found nothing or was stopped, that report keeps the original handle. A new instruction
-can start a fresh read. After a failure or expiry, even the same turn can try again.
+answered, found nothing, reported that the records were inconclusive or was stopped, that report
+keeps the original handle. A new instruction can start a fresh read. After a failure or expiry,
+even the same turn can try again.
 
 Between checks the read remains visible in open work and can be stopped. It takes no worker place
 and does not prevent a model change. A full session waits for a place. A plugin update lets the read
@@ -105,9 +106,11 @@ After a restart a due read can safely run again, even if the daemon stopped mid-
 can file further findings with a fresh delay while the source is still getting ready. Its first
 deadline stands. If sleep or downtime skipped a scheduled check past that deadline, the worker gets
 the remaining time it would have had on schedule. It can retry temporary outages within that
-window. Its end is saved before the check and cannot move. If the usual delay would miss that
-end, the worker splits the remaining time between waiting and reading. Only the first outage on
-waking can shorten that delay below a second.
+window. Its end is saved before the check and cannot move.
+
+Whether awake or just waking up, if the usual delay after an outage would use up the time left,
+the worker splits it between waiting and reading. Only the first outage on waking can shorten
+that delay below a second.
 
 A stop, withholding the conversation or an answer from another worker to the same part of this
 request ends the wait. Kate can also close the handle when the owner has the answer another way.

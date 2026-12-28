@@ -1009,8 +1009,8 @@ describe("a source still preparing the answer", () => {
     },
   );
 
-  test.each([1, 3, 4])(
-    "a brief outage on wake retries within the saved final window (delay %is)",
+  test.each([1, 2.5, 3, 4])(
+    "a brief outage on wake retries within the saved final window (delay %ss)",
     async (delay) => {
       using clock = stoppedClock();
       const path = ledgerPath();
@@ -1035,12 +1035,85 @@ describe("a source still preparing the answer", () => {
       expect(last!.final).toBe(woke + (5 - delay) * 1000);
       expect(last!.due).toBeLessThan(last!.final!);
       if (delay === 1) expect(last!.due).toBe(woke + 1000);
+      if (delay === 2.5) {
+        await advance(clock, last!.due - Date.now());
+        await until(() => pending()[0]!.due > last!.due);
+        expect(pending()[0]!.due - last!.due).toBe(1000);
+      }
       offline = false;
-      await advance(clock, last!.due - Date.now());
+      await advance(clock, pending()[0]!.due - Date.now());
       await until(() => !pending().length);
       expect(second.results()!.at(-1)).toMatchObject(free);
     },
   );
+
+  test("a brief outage while awake leaves time to read before the deadline", async () => {
+    using clock = stoppedClock();
+    let offline = false;
+    const made = session(
+      async (id, prompt, turn, tools, signal) => {
+        if (prompt !== schedule.message) return lookupHandler(id, prompt, turn, tools, signal);
+        await report(tools, { ...unfinished, lookAgain: { ...laterRead, afterSeconds: 3 } });
+        return "filed";
+      },
+      { offline: () => offline },
+    );
+    await made.call("spawn_agent", schedule, 1, "kiln");
+    offline = true;
+    const pending = () => made.coordinator.results.pendingLookups()[0]!;
+    const start = pending();
+    await advance(clock, 3000);
+    await until(() => pending().due > start.due);
+    expect(pending().due).toBeLessThan(start.deadline);
+    offline = false;
+    await advance(clock, pending().due - Date.now());
+    await until(() => !pending());
+    expect(made.results()!.at(-1)).toMatchObject(free);
+  });
+
+  test("shutdown interrupts a read waiting for plugin replacement", async () => {
+    using clock = stoppedClock();
+    const made = session(lookupHandler);
+    const { data } = await made.call("spawn_agent", notesJob, 1, "kiln");
+    await made.call("close_agent", { target: data.agentId });
+    const release = made.pool.beginReplacement("notes")!;
+    try {
+      await advance(clock, 1000);
+      let closed = false;
+      void made.coordinator.close().then(() => {
+        closed = true;
+      });
+      await clock.pass(1);
+      expect(closed).toBeTrue();
+      expect(made.coordinator.results.pendingLookups()).toHaveLength(1);
+    } finally {
+      release();
+    }
+  });
+
+  test("shutdown waits for a read that is still opening to release its worker", async () => {
+    using clock = stoppedClock();
+    const made = session(lookupHandler);
+    await made.call("spawn_agent", schedule, 1, "kiln");
+    const [read] = made.coordinator.results.pendingLookups();
+    const create = made.brain.createSubagent.bind(made.brain);
+    const opening = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    made.brain.createSubagent = async (...args) => {
+      opening.resolve();
+      await resume.promise;
+      return create(...args);
+    };
+    await advance(clock, 1000);
+    await opening.promise;
+    const closing = made.coordinator
+      .close()
+      .then(() => made.brain.discarded.includes("subagent:" + read!.agentId));
+    await clock.pass(1);
+    resume.resolve();
+    expect(await closing).toBeTrue();
+    expect(made.coordinator.results.pendingLookups()).toEqual([read!]);
+  });
 
   test.each(["another question", "stop", "close session"])(
     "a read in progress when the owner chooses %s",
