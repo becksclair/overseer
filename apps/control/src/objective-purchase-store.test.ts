@@ -1,9 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type ObjectiveResult, type PurchaseTerms } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
-import { append, exchange, startSession } from "./main-conversation-fixture.ts";
+import { append, exchange, reset, startSession } from "./main-conversation-fixture.ts";
 import { ObjectiveStore } from "./objective-store.ts";
-import { ObjectivePurchases } from "./objective-purchase-store.ts";
+import { seenByOthers } from "./objective-changes.ts";
 
 const terms: PurchaseTerms = {
   what: "Lanterns at Lake Hall",
@@ -25,19 +28,25 @@ const ok = (result: ObjectiveResult) => {
 };
 const signal = new AbortController().signal;
 const ledgers: Ledger[] = [];
+const directories: string[] = [];
 afterEach(() => {
   for (const ledger of ledgers.splice(0)) ledger.close();
+  for (const path of directories.splice(0)) rmSync(path, { recursive: true });
 });
 
-function setup() {
-  const ledger = new Ledger(":memory:");
+function setup(path = ":memory:") {
+  const ledger = new Ledger(path);
   ledgers.push(ledger);
   const sessionId = "today";
   startSession(ledger, sessionId);
   let now = Date.parse("2027-01-01T10:00:00Z");
   const store = new ObjectiveStore(ledger.database, { now: () => new Date(now) });
-  const connect = () => new ObjectivePurchases(ledger.database, store, () => now);
-  const purchases = connect();
+  const connect = () => {
+    const second = new Ledger(path);
+    ledgers.push(second);
+    return new ObjectiveStore(second.database, { now: () => new Date(now) }).purchases;
+  };
+  const purchases = store.purchases;
   const turn = {
     sessionId,
     id: exchange(
@@ -54,8 +63,21 @@ function setup() {
       author,
     ),
   );
+  const fresh = () => ({
+    ...author,
+    turn: {
+      sessionId,
+      id: exchange(ledger, sessionId, "Please buy two more on those terms.", "I will."),
+    },
+  });
   const allow = (expectedRevision = initial.revision) =>
-    ok(store.allowPurchase(initial.id, { expectedRevision, terms }, author));
+    ok(
+      store.allowPurchase(
+        initial.id,
+        { expectedRevision, terms },
+        expectedRevision === initial.revision ? author : fresh(),
+      ),
+    );
   return {
     ledger,
     store,
@@ -63,6 +85,10 @@ function setup() {
     initial,
     purchases,
     connect,
+    fresh,
+    rewind() {
+      now = Date.parse(terms.expires) - 1;
+    },
     allow,
     expire() {
       now = Date.parse(terms.expires);
@@ -101,7 +127,7 @@ test("only an owner turn can give or widen permission, in chat or on a call", ()
 });
 
 test("exact quantity across lines, currency and all-in amount, including expiry at the boundary", () => {
-  const { purchases, allow, expire } = setup();
+  const { purchases, allow, expire, rewind } = setup();
   const objective = allow();
   for (const change of [
     { total: 100.01 },
@@ -114,6 +140,8 @@ test("exact quantity across lines, currency and all-in amount, including expiry 
     expect(purchases.claim(objective, { ...order, ...change }, signal).kind).toBe("denied");
   expect(purchases.attempt(objective.id)).toBeNull();
   expire();
+  expect(purchases.permission(objective)).toBeUndefined();
+  rewind();
   expect(purchases.claim(objective, order, signal).kind).toBe("denied");
 });
 
@@ -128,7 +156,9 @@ test("pause then resume, ending and cancellation cannot revive a permission", ()
   );
   for (const old of [objective, paused, resumed])
     expect(purchases.claim(old, order, signal).kind).toBe("denied");
+  expect(resumed.limits).toEqual([]);
   const again = allow(resumed.revision);
+  expect(again.limits).toHaveLength(1);
   const ended = ok(
     store.end(
       id,
@@ -139,8 +169,10 @@ test("pause then resume, ending and cancellation cannot revive a permission", ()
   for (const old of [again, ended]) expect(purchases.permission(old)).toBeUndefined();
 });
 
-test("a lost answer stays open across connections. Only an identical proven failure can retry once", () => {
-  const { allow, purchases, connect } = setup();
+test("a lost answer stays open across connections until certain failure or success", () => {
+  const path = mkdtempSync(join(tmpdir(), "objective-claim-"));
+  directories.push(path);
+  const { allow, purchases, connect, store, fresh, author } = setup(join(path, "ledger"));
   const objective = allow();
   const { id } = objective;
   const first = purchases.claim(
@@ -157,20 +189,20 @@ test("a lost answer stays open across connections. Only an identical proven fail
   if (first.kind !== "claimed") throw new Error(first.reason);
   const next = connect();
   expect(next.claim(objective, order, signal).kind).toBe("denied");
+  const grant = { expectedRevision: objective.revision, terms };
+  expect(store.allowPurchase(id, grant, fresh()).ok).toBe(false);
   expect(next.settle(id, first.attempt, "failed")).toBe(true);
-  for (const change of [
-    { total: 99 },
-    { shop: "Another Hall" },
-    { delivery: "mail" },
-    { items: [{ name: "Another show", quantity: 2 }] },
-  ])
-    expect(next.claim(objective, { ...order, ...change }, signal).kind).toBe("denied");
-  const second = next.claim(objective, order, signal);
+  const second = next.claim(
+    objective,
+    { ...order, shop: "Another Hall", total: 80, delivery: "mail" },
+    signal,
+  );
   if (second.kind !== "claimed") throw new Error(second.reason);
   expect(next.settle(id, first.attempt, "failed")).toBe(false);
   expect(next.settle(id, second.attempt, "bought")).toBe(true);
   expect(next.claim(objective, order, signal).kind).toBe("denied");
-  expect(next.claim(allow(objective.revision), order, signal).kind).toBe("denied");
+  expect(store.allowPurchase(id, grant, author).ok).toBe(false);
+  expect(next.claim(allow(objective.revision), order, signal).kind).toBe("claimed");
 });
 
 test("the permission is never copied when objectives merge", () => {
@@ -194,4 +226,134 @@ test("the permission is never copied when objectives merge", () => {
   expect(merged.limits.some((limit) => limit.purchase)).toBe(false);
   expect(purchases.permission(merged)).toBeUndefined();
   expect(purchases.permission(first)).toBeUndefined();
+});
+
+test("the owner can allow fewer units, and a fee is part of the price only", () => {
+  const { store, initial, author, purchases } = setup();
+  const objective = ok(
+    store.allowPurchase(
+      initial.id,
+      { expectedRevision: initial.revision, terms: { ...terms, minimum: 2, quantity: 4 } },
+      author,
+    ),
+  );
+  const offer = (quantity: number) => ({
+    ...order,
+    items: [
+      { name: "Pair", quantity },
+      { name: "Service fee", quantity: 0 },
+    ],
+  });
+  for (const units of [0, 1, 5])
+    expect(purchases.claim(objective, offer(units), signal).kind).toBe("denied");
+  expect(purchases.claim(objective, offer(2), signal).kind).toBe("claimed");
+});
+
+test("a later smaller spending limit also applies", () => {
+  const { store, allow, author, purchases } = setup();
+  const original = allow();
+  const lower = ok(
+    store.update(
+      original.id,
+      {
+        expectedRevision: original.revision,
+        limits: [{ op: "add", text: "At most €80", spend: { max: 80, currency: "EUR" } }],
+      },
+      author,
+    ),
+  );
+  expect(purchases.claim(lower, order, signal).kind).toBe("denied");
+  expect(purchases.claim(lower, { ...order, total: 80 }, signal).kind).toBe("claimed");
+});
+
+test("an order initially believed to have failed can still be confirmed before a retry", () => {
+  const { allow, purchases } = setup();
+  const objective = allow();
+  const first = purchases.claim(objective, order, signal);
+  if (first.kind !== "claimed") throw new Error(first.reason);
+  expect(purchases.settle(objective.id, first.attempt, "failed")).toBe(true);
+  expect(purchases.settle(objective.id, first.attempt, "bought")).toBe(true);
+  expect(purchases.claim(objective, order, signal).kind).toBe("denied");
+});
+
+test("a merge cannot lose an unclear order or spend a second permission after it was bought", () => {
+  const { store, allow, author, purchases, fresh } = setup();
+  const source = allow();
+  const other = ok(
+    store.create(
+      { title: "Same show", goal: terms.what, next: { kind: "wake" }, seenOpen: [source.id] },
+      author,
+    ),
+  );
+  const target = ok(
+    store.allowPurchase(other.id, { terms, expectedRevision: other.revision }, fresh()),
+  );
+  const merge = () =>
+    store.merge(
+      {
+        from: { id: source.id, expectedRevision: source.revision },
+        into: { id: target.id, expectedRevision: target.revision },
+      },
+      author,
+    );
+  const first = purchases.claim(source, order, signal);
+  if (first.kind !== "claimed") throw new Error(first.reason);
+  expect(merge().ok).toBe(false);
+  expect(purchases.settle(source.id, first.attempt, "bought")).toBe(true);
+  const merged = ok(merge());
+  expect(purchases.claim(merged, order, signal).kind).toBe("denied");
+  expect(merged.limits).toEqual([]);
+});
+
+test("kept-out terms never appear in other readers' views", () => {
+  const { store, initial, author } = setup();
+  const kept = ok(
+    store.allowPurchase(
+      initial.id,
+      { terms, expectedRevision: initial.revision },
+      { ...author, sources: "kept-out" },
+    ),
+  );
+  expect(store.read(kept.id)!.limits[0]?.purchase).toBeDefined();
+  expect(seenByOthers(store.read(kept.id)!).limits[0]?.purchase).toBeUndefined();
+  expect(JSON.stringify(seenByOthers(store.read(kept.id)!).limits)).not.toContain(
+    "venue box office",
+  );
+});
+
+test.each(["pause", "end", "reset"])(
+  "%s withdraws permission but retains the attempt for checking",
+  (action) => {
+    const { store, allow, author, purchases, ledger } = setup();
+    const { id, revision } = allow();
+    const first = purchases.claim(store.read(id)!, order, signal);
+    if (first.kind !== "claimed") throw new Error(first.reason);
+    if (action === "reset") reset(ledger, "today");
+    else if (action === "pause") ok(store.pause(id, { expectedRevision: revision }, author));
+    else
+      ok(
+        store.end(
+          id,
+          { expectedRevision: revision, state: "stopped", result: { text: "Finished" } },
+          author,
+        ),
+      );
+    expect(store.read(id)!.limits.some((limit) => limit.purchase)).toBe(false);
+    expect(purchases.outstanding()).toEqual([{ id, attempt: first.attempt }]);
+    expect(purchases.settle(id, first.attempt, "bought")).toBe(true);
+    expect(purchases.outstanding()).toEqual([]);
+  },
+);
+
+test("the last permission check and claim share the write transaction", () => {
+  const { ledger, store, allow, purchases } = setup();
+  const objective = allow();
+  const read = store.readable.bind(store);
+  let inTransaction = false;
+  store.readable = (id) => {
+    inTransaction = ledger.database.inTransaction;
+    return read(id);
+  };
+  expect(purchases.claim(objective, order, signal).kind).toBe("claimed");
+  expect(inTransaction).toBe(true);
 });

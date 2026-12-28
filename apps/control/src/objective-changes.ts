@@ -359,7 +359,7 @@ export function absorb(into: Objective, other: Objective): Objective {
   return {
     ...into,
     state: first ? "waiting" : "active",
-    limits: [...into.limits, ...from.limits.map((limit) => ({ ...limit, purchase: undefined }))],
+    limits: [...into.limits, ...from.limits.filter((limit) => !limit.purchase)],
     ...(until !== into.until && { plan: mixedWith(from.plan, into.plan) }),
     evidence: [...into.evidence, ...from.evidence],
     steps: [...into.steps, ...from.steps],

@@ -206,7 +206,7 @@ const unasked = (reason: string) => ({
 });
 
 /** The same order is the same however its items are listed. */
-export function inOneOrder(items: { name: string; quantity: number }[]) {
+function inOneOrder(items: { name: string; quantity: number }[]) {
   const quantities = new Map<string, number>();
   for (const { name, quantity } of items)
     quantities.set(name, (quantities.get(name) ?? 0) + quantity);
@@ -215,13 +215,30 @@ export function inOneOrder(items: { name: string; quantity: number }[]) {
     .toSorted((one, other) => (one.name < other.name ? -1 : 1));
 }
 
-/** Both kinds of permission see exactly the same order, without card numbers. */
-export function checkPurchase(args: unknown) {
+/** Count the units the owner specified. Delivery and fees still contribute to the total. */
+export const objectiveOrder = schema.extend({
+  items: z
+    .array(
+      schema.shape.items.element.extend({
+        quantity: z
+          .int()
+          .nonnegative()
+          .describe(
+            "Number of units the owner asked for. Count a pair as two tickets or one pair, according to their terms. Use zero for fees or delivery.",
+          ),
+      }),
+    )
+    .min(1)
+    .describe("Every line on the final order, including fees."),
+});
+
+export function checkPurchase(args: unknown, forObjective = false) {
   const read = asCharacters(args);
+  const refuse = forObjective ? (reason: string) => ({ kind: "denied" as const, reason }) : unasked;
   if (JSON.stringify(withoutCardNumbers(read)).includes(CARD_NUMBER))
-    return unasked("Leave out the number of the card and ask again.");
-  const parsed = schema.safeParse(read);
-  if (!parsed.success) return unasked(z.prettifyError(parsed.error));
+    return refuse("Leave out the number of the card and ask again.");
+  const parsed = (forObjective ? objectiveOrder : schema).safeParse(read);
+  if (!parsed.success) return refuse(z.prettifyError(parsed.error));
   // Why it asks again does not make it another purchase.
   const { changed, ...order } = parsed.data;
   return { changed, order };

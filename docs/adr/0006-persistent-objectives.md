@@ -103,7 +103,7 @@ The owner can ask for something like "check this page every two hours and tell m
 
 An objective grants nothing by itself. While it works alone, it can read, look things up and write to the owner, like any wake in ADR 0005. The later "handle this entirely on your end" grant attaches to one objective.
 
-**A permission to buy.** Decided by the owner on 28 December 2026 and not built yet. One kind of permission can be attached to an objective: to buy a named thing, such as concert tickets, once it is available. The owner confirms once, when the goal is set, that this is what they want. Kate then buys without asking again before the last click. Without that confirmation, finding something does not authorize buying it.
+**A permission to buy.** One kind of permission can be attached to an objective: to buy a named thing, such as concert tickets, once it is available. The owner confirms once, when the goal is set, that this is what they want. Kate then buys without asking again before the last click. Without that confirmation, finding something does not authorize buying it.
 
 - **What is confirmed is structured data:** what, how many, the highest total with fees, which seller or kind of seller, and until when.
 - **Code enforces** the amount, the quantity, the expiry and a withdrawal. Whether an offer is what the owner meant is Kate's judgment. She asks if it falls outside.
@@ -114,7 +114,7 @@ An objective grants nothing by itself. While it works alone, it can read, look t
 
 **Continuing after an interruption.** When an approved action breaks off, Kate first checks the real state, such as the booking or the order.
 
-- **It clearly did not happen:** she may continue under the same approval if the effect, amount and payee are unchanged and the approval has not expired or been withdrawn.
+- **It clearly did not happen:** she may continue under the same approval if the effect, amount and payee are unchanged and the approval has not expired or been withdrawn. For a permission to buy within agreed limits, a certain failure leaves any offer within those limits covered.
 - **It happened:** she records the result and does not repeat it.
 - **It cannot be determined:** she stops and asks the owner. She does not try again, since that could charge twice.
 

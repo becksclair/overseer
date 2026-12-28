@@ -87,7 +87,12 @@ const limitFields = {
 /** Terms the owner confirmed for a single order. A plain spending limit never grants this. */
 export const purchaseTermsSchema = z.strictObject({
   what: text,
-  quantity: z.int().positive(),
+  quantity: z.int().positive().describe("Exact quantity, or maximum if a minimum was agreed."),
+  minimum: z
+    .int()
+    .positive()
+    .optional()
+    .describe("Only if the owner accepts fewer. Use 1 for any positive quantity."),
   maxTotal: z.number().nonnegative().describe("Highest total including fees, delivery and tax."),
   currency: z.string().regex(/^[A-Z]{3}$/),
   sellers: z.array(text).min(1).describe("Sellers or kinds of seller the owner accepts."),

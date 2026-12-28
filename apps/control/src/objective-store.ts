@@ -29,7 +29,7 @@ import {
   type TurnRef,
 } from "@overseer/protocol";
 import { z } from "zod";
-import { withPurchase, withdrawPurchase } from "./objective-purchase-store.ts";
+import { ObjectivePurchases, withdrawPurchase } from "./objective-purchase-store.ts";
 import {
   clipAtWordBoundary,
   CONTEXT_POINTER_MAX_OPEN_LOOP_CHARS,
@@ -203,11 +203,13 @@ function readObjective(database: Database, id: string): Objective | undefined {
 
 export class ObjectiveStore {
   readonly #database: Database;
+  readonly purchases: ObjectivePurchases;
   readonly #now: () => Date;
 
   constructor(database: Database, { now = () => new Date() }: { now?: () => Date } = {}) {
     this.#database = database;
     this.#now = now;
+    this.purchases = new ObjectivePurchases(database, this, () => now().getTime());
   }
 
   /** Not there while the move to the main conversation could not be made. */
@@ -314,7 +316,7 @@ export class ObjectiveStore {
       const changed = this.#apply(current, next ? { next } : {}, author, now);
       return {
         objective: this.#save(
-          withoutTellingIds(withPurchase(changed, input.terms, author, now), current),
+          withoutTellingIds(this.purchases.allow(changed, input.terms, author, now), current),
         ),
       };
     });
@@ -368,7 +370,7 @@ export class ObjectiveStore {
           "The owner asked for both to be checked, each at its own interval",
         );
       const by = { updatedAt: now, updatedBy: author.by };
-      const merged = { ...absorb(target, source), ...by };
+      const merged = { ...this.purchases.merge(source, absorb(target, source)), ...by };
       const objective = this.#save(
         merged.nextWakeAt === target.nextWakeAt ? merged : this.#wakes(merged, now),
       );
