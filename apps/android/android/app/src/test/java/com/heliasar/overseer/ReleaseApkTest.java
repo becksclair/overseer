@@ -41,6 +41,7 @@ public class ReleaseApkTest {
     private volatile String range;
     private volatile boolean ignoreRange;
     private volatile boolean wrongRange;
+    private volatile String exhaustedRange = "bytes */" + bytes.length;
     private volatile int limit = bytes.length;
 
     @Before public void start() throws Exception {
@@ -58,7 +59,8 @@ public class ReleaseApkTest {
                     }
                     int start = range == null || ignoreRange ? 0 : Integer.parseInt(range.substring(6, range.length() - 1));
                     String status = "200 OK";
-                    if (start >= bytes.length) status = "416 End\r\nContent-Range: bytes */" + bytes.length;
+                    if (start >= bytes.length) status = "416 End"
+                        + (exhaustedRange == null ? "" : "\r\nContent-Range: " + exhaustedRange);
                     else if (start > 0) status = "206 Partial Content\r\nContent-Range: bytes "
                         + (wrongRange ? 0 : start) + "-" + (bytes.length - 1) + "/" + bytes.length;
                     int length = Math.max(0, bytes.length - start);
@@ -160,6 +162,33 @@ public class ReleaseApkTest {
         assertEquals(release, ReleaseApk.ready(directory, root, 1));
     }
 
+    @Test public void exhaustedRangeWithoutUsableSizeStillChecksDigest() throws Exception {
+        for (String header : new String[] { null, "bytes */*" }) {
+            exhaustedRange = header;
+            Files.write(release.file(directory).toPath(), bytes);
+            download(release);
+            assertEquals(release, ReleaseApk.ready(directory, root, 1));
+            assertNull(ReleaseApk.ready(directory, root, 2));
+            Files.write(release.file(directory).toPath(), new byte[bytes.length + 1]);
+            assertThrows(IOException.class, () -> download(release));
+            assertFalse(release.file(directory).exists());
+        }
+    }
+
+    @Test public void brokenMarkerCannotBlockNewChecksOrLoseUnverifiedBytes() throws Exception {
+        File marker = new File(directory, "ready.json");
+        download(release);
+        for (String bad : new String[] { "", "{", "{\"url\":\"not-a-url\"}",
+                "{\"url\":\"https://example.invalid/app.apk\"}" }) {
+            Files.write(marker.toPath(), bad.getBytes(StandardCharsets.UTF_8));
+            assertNull(ReleaseApk.ready(directory, root, 1));
+            assertFalse(marker.exists());
+            download(release);
+            assertEquals("bytes=" + bytes.length + "-", range);
+            assertEquals(release, ReleaseApk.ready(directory, root, 1));
+        }
+    }
+
     @Test public void oversizedCorruptPrefixDoesNotLoopOnRangeErrors() throws Exception {
         Files.write(release.file(directory).toPath(), new byte[bytes.length + 1]);
         assertThrows(IOException.class, () -> download(release));
@@ -192,6 +221,43 @@ public class ReleaseApkTest {
         ReleaseApk.clean(directory, next, null);
         assertFalse(release.file(directory).exists());
         assertEquals(next, ReleaseApk.ready(directory, root, 1));
+    }
+
+    @Test public void cleanupDuringVerificationCannotDiscardTheNewMarker() throws Exception {
+        download(release);
+        bytes[0]++;
+        ReleaseApk next = metadata(3);
+        Files.write(next.file(directory).toPath(), bytes);
+        next.publish(directory, (apk, version, name) -> {
+            assertNull(ReleaseApk.ready(directory, root, release.version()));
+            assertFalse(release.file(directory).exists());
+        });
+        ReleaseApk.clean(directory, next, null);
+        assertEquals(next, ReleaseApk.ready(directory, root, release.version()));
+    }
+
+    @Test public void installerUsesLatestAtTapAndKeepsThatFileUntilClose() throws Exception {
+        download(release);
+        ReleaseApk prompted = ReleaseApk.ready(directory, root, 1);
+        bytes[0]++;
+        ReleaseApk atTap = metadata(3);
+        download(atTap);
+        ReleaseApk.clean(directory, atTap, null);
+        assertFalse(prompted.file(directory).exists());
+
+        File grant = ReleaseApk.forInstaller(directory, root, 1);
+        assertTrue(Files.isSameFile(grant.toPath(), atTap.file(directory).toPath()));
+        byte[] selected = bytes.clone();
+        bytes[1]++;
+        ReleaseApk newer = metadata(4);
+        download(newer);
+        ReleaseApk.clean(directory, newer, null);
+        assertFalse(atTap.file(directory).exists());
+        assertArrayEquals(selected, Files.readAllBytes(grant.toPath()));
+
+        ReleaseApk.installerClosed(directory);
+        assertFalse(grant.exists());
+        assertEquals(newer, ReleaseApk.ready(directory, root, 1));
     }
 
     @Test public void packageRejectionDoesNotPublish() throws Exception {

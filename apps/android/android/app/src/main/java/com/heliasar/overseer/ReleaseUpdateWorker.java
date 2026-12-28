@@ -31,6 +31,9 @@ import okhttp3.Response;
 /** Interruptible work: Android can stop a transfer at any point and resume it in another job. */
 public final class ReleaseUpdateWorker extends Worker {
     private static final String CHANNEL = "release-updates";
+    private static final String RETRY = CHANNEL + "-retry";
+    private static final Constraints NETWORK = new Constraints.Builder()
+        .setRequiredNetworkType(NetworkType.CONNECTED).build();
     private static final int NOTICE = 7301;
     private static final OkHttpClient HTTP = new OkHttpClient.Builder()
         .followRedirects(false).readTimeout(2, TimeUnit.MINUTES).build();
@@ -45,12 +48,26 @@ public final class ReleaseUpdateWorker extends Worker {
 
     static void schedule(Context context) {
         WorkManager manager = WorkManager.getInstance(context);
-        Constraints network = new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build();
         manager.enqueueUniquePeriodicWork(CHANNEL + "-poll", ExistingPeriodicWorkPolicy.KEEP,
             new PeriodicWorkRequest.Builder(ReleaseUpdateWorker.class, 1, TimeUnit.HOURS)
-                .setInitialDelay(1, TimeUnit.HOURS).setConstraints(network).build());
-        manager.enqueueUniqueWork(CHANNEL, ExistingWorkPolicy.KEEP,
-            new OneTimeWorkRequest.Builder(ReleaseUpdateWorker.class).setConstraints(network).build());
+                .setInitialDelay(1, TimeUnit.HOURS).setConstraints(NETWORK).build());
+        wake(context);
+    }
+
+    // Opening the app or regaining a network can bypass backoff without cancelling an active transfer.
+    static void wake(Context context) {
+        WorkManager.getInstance(context).enqueueUniqueWork(CHANNEL, ExistingWorkPolicy.KEEP,
+            new OneTimeWorkRequest.Builder(ReleaseUpdateWorker.class).setConstraints(NETWORK).build());
+    }
+
+    private Result retry(boolean advanced) {
+        if (!advanced && getTags().contains(RETRY)) return Result.retry();
+        // Only consecutive failures with no progress should accumulate exponential backoff.
+        WorkManager.getInstance(getApplicationContext()).enqueueUniqueWork(RETRY,
+            advanced ? ExistingWorkPolicy.REPLACE : ExistingWorkPolicy.KEEP,
+            new OneTimeWorkRequest.Builder(ReleaseUpdateWorker.class).addTag(RETRY)
+                .setConstraints(NETWORK).setInitialDelay(advanced ? 10 : 30, TimeUnit.SECONDS).build());
+        return Result.success();
     }
 
     @Override public void onStopped() {
@@ -70,6 +87,7 @@ public final class ReleaseUpdateWorker extends Worker {
         Context context = getApplicationContext();
         File directory = ReleaseUpdates.directory(context);
         ReleaseApk next = null;
+        long offset = 0;
         try {
             File[] legacy = context.getCacheDir().listFiles((dir, name) ->
                 name.equals("overseer-system-update.apk") || (name.startsWith("overseer-update-") && name.endsWith(".apk")));
@@ -89,14 +107,15 @@ public final class ReleaseUpdateWorker extends Worker {
             Files.createDirectories(directory.toPath());
             ReleaseApk.clean(directory, ready, next);
             File apk = next.file(directory);
-            progress(apk.length(), -1);
-            try (Response response = get(next.request(apk.length()))) {
+            offset = apk.length();
+            progress(offset, -1);
+            try (Response response = get(next.request(offset))) {
                 next.append(apk, response, this::progress);
             }
             show("Verifying update…", -1, true);
             next.publish(directory, (file, version, name) -> ReleaseUpdates.verifyPackage(context, file, version, name));
             ReleaseApk.clean(directory, next, null);
-            show("Update ready", -1, false);
+            show(ReleaseUpdates.READY, -1, false);
             ReleaseUpdates.downloaded();
             return Result.success();
         } catch (Exception e) {
@@ -105,7 +124,7 @@ public final class ReleaseUpdateWorker extends Worker {
                 String saved = lastPercent > 0 && lastPercent < 100 ? " at " + lastPercent + "%" : "";
                 show("Update paused" + saved + " · Will retry", lastPercent, false);
             }
-            return Result.retry();
+            return retry(next != null && next.file(directory).length() > offset);
         } finally {
             TRANSFER.unlock();
         }

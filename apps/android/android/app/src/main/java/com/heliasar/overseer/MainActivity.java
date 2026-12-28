@@ -146,11 +146,7 @@ public class MainActivity extends BridgeActivity {
             // manual dial/in-call confirmation UI (never silently discarding the phone number).
             PhoneLineCallController phoneLine = PhoneLineCallController.getInstance(getApplicationContext());
             boolean roleHeld = PhoneLineCallController.isDialerRoleHeld(getApplicationContext());
-            String state = phoneLine.currentCallState().state();
-            boolean callLive = phoneLine.isInCallServiceBound()
-                && (PhoneLineCallState.STATE_RINGING.equals(state)
-                    || PhoneLineCallState.STATE_DIALING.equals(state)
-                    || PhoneLineCallState.STATE_ACTIVE.equals(state));
+            boolean callLive = phoneLine.hasBoundCall();
             if (callLive || roleHeld) {
                 Intent dialUi = new Intent(this, PhoneLineInCallActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -227,6 +223,7 @@ public class MainActivity extends BridgeActivity {
         String status = getSharedPreferences("release-updates", 0).getString("status", "");
         JSObject data = new JSObject();
         data.put("status", status);
+        data.put("ready", ReleaseUpdates.READY.equals(status));
         bridge.triggerWindowJSEvent("overseer-update", data.toString());
     }
 

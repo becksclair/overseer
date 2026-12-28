@@ -237,6 +237,7 @@ type NativeBridge = {
   status(): Promise<EnrollmentStatus | { pending: true }>;
   status(options: { wait: true }): Promise<EnrollmentStatus>;
   firstScreenReady(): Promise<void>;
+  installUpdate(): Promise<void>;
   /** With `local` only on this device, because the daemon does not know it any more. */
   revoke(options?: { local: boolean }): Promise<{ revoked: boolean }>;
   getSessionCatalogPage(options: { limit: number; cursor?: string }): Promise<unknown>;
@@ -1536,11 +1537,16 @@ document.addEventListener("overseer-appearance-change", () => {
 });
 document.addEventListener("overseer-panel-change", () => syncSystemBars(callField));
 syncNativeAppearance();
+const updateButtons = document.querySelectorAll<HTMLButtonElement>(".release-update");
+for (const button of updateButtons) {
+  button.addEventListener("click", () => void Native.installUpdate().catch(showError));
+}
 window.addEventListener("overseer-update", (event) => {
-  const { status } = event as Event & { status: string };
-  for (const label of document.querySelectorAll<HTMLElement>(".release-update")) {
-    label.textContent = status;
-    label.hidden = !status;
+  const { status, ready } = event as Event & { status: string; ready: boolean };
+  for (const button of updateButtons) {
+    button.textContent = ready ? status + " · Install" : status;
+    button.disabled = !ready;
+    button.hidden = !status;
   }
 });
 window.addEventListener("overseer-system-bars-reset", () => {

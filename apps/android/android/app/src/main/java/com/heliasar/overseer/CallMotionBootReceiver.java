@@ -15,6 +15,7 @@ public final class CallMotionBootReceiver extends BroadcastReceiver {
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
                 || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             if (!BuildConfig.DEBUG && Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+                context.getSharedPreferences("release-updates", 0).edit().remove("remind-after").apply();
                 ReleaseUpdateWorker.clear(context);
                 ReleaseUpdateWorker.schedule(context);
             }

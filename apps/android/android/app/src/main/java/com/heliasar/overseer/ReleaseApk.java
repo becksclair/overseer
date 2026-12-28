@@ -23,6 +23,7 @@ import org.json.JSONObject;
 
 /** The feed digest identifies immutable bytes, even across a process restart. */
 record ReleaseApk(long version, String name, HttpUrl url, String digest) {
+    private static final String INSTALLER = "installer.apk";
     private static final Pattern RANGE = Pattern.compile("bytes (\\d+)-(\\d+)/(\\d+)");
 
     enum Action { WAIT, PERMISSION, SYSTEM_INSTALLER, SESSION }
@@ -59,11 +60,33 @@ record ReleaseApk(long version, String name, HttpUrl url, String digest) {
     static synchronized ReleaseApk ready(File directory, HttpUrl root, long installed) throws Exception {
         File marker = new File(directory, "ready.json");
         if (!marker.exists()) return null;
-        ReleaseApk release = parse(root, new String(Files.readAllBytes(marker.toPath()), StandardCharsets.UTF_8));
+        ReleaseApk release;
+        try {
+            release = parse(root, new String(Files.readAllBytes(marker.toPath()), StandardCharsets.UTF_8));
+        } catch (JSONException | IOException | IllegalArgumentException invalid) {
+            // Recover from a broken marker or an origin change. The feed can identify and recheck the APK.
+            Files.deleteIfExists(marker.toPath());
+            return null;
+        }
         if (release.version > installed && release.file(directory).isFile()) return release;
         Files.deleteIfExists(marker.toPath());
         Files.deleteIfExists(release.file(directory).toPath());
+        Files.deleteIfExists(new File(directory, INSTALLER).toPath());
         return null;
+    }
+
+    // A FileProvider grant outlives the tap. Keep the chosen inode readable through later cleanup.
+    static synchronized File forInstaller(File directory, HttpUrl root, long installed) throws Exception {
+        ReleaseApk current = ready(directory, root, installed);
+        if (current == null) throw new IOException("No verified update available");
+        File link = new File(directory, INSTALLER);
+        Files.deleteIfExists(link.toPath());
+        Files.createLink(link.toPath(), current.file(directory).toPath());
+        return link;
+    }
+
+    static void installerClosed(File directory) {
+        new File(directory, INSTALLER).delete();
     }
 
     /** Publish the marker last. A failed transfer must leave the previous verified release usable. */
@@ -83,14 +106,21 @@ record ReleaseApk(long version, String name, HttpUrl url, String digest) {
         File marker = new File(directory, "ready.tmp");
         String json = new JSONObject().put("versionCode", version).put("versionName", name)
             .put("url", url.toString()).put("sha256", digest).toString();
-        Files.write(marker.toPath(), json.getBytes(StandardCharsets.UTF_8));
-        Files.move(marker.toPath(), new File(directory, "ready.json").toPath(), StandardCopyOption.ATOMIC_MOVE);
+        try (FileOutputStream output = new FileOutputStream(marker)) {
+            output.write(json.getBytes(StandardCharsets.UTF_8));
+            output.getFD().sync();
+        }
+        synchronized (ReleaseApk.class) {
+            Files.move(marker.toPath(), new File(directory, "ready.json").toPath(),
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
     static void clean(File directory, ReleaseApk ready, ReleaseApk downloading) throws IOException {
         File[] files = directory.listFiles();
         if (files == null) return;
         for (File file : files) {
+            if (file.getName().equals(INSTALLER)) continue;
             if (ready != null && ready.file(directory).equals(file)) continue;
             if (downloading != null && downloading.file(directory).equals(file)) continue;
             if (file.getName().endsWith(".apk")) Files.deleteIfExists(file.toPath());
@@ -108,10 +138,7 @@ record ReleaseApk(long version, String name, HttpUrl url, String digest) {
         long total = response.body().contentLength();
         // Death after the final write can leave a complete file without its marker.
         // Let the digest settle whether an exhausted range is complete or corrupt.
-        if (response.code() == 416 && offset > 0) {
-            String range = response.header("Content-Range", "");
-            if (range.startsWith("bytes */") && Long.parseLong(range.substring(8)) <= offset) return;
-        }
+        if (response.code() == 416 && offset > 0) return;
         if (response.code() == 200 && offset > 0 && total >= 0 && offset >= total) return;
         if (response.code() == 206) {
             Matcher range = RANGE.matcher(response.header("Content-Range", ""));
