@@ -936,6 +936,8 @@ public class SecureCredentialPlugin extends Plugin {
 
     private static void resolveEnrollment(Context context, PairingQueue.Reply reply, DeviceConfig config) {
         HandoffWorker.sync(context);
+        CalendarChanges.sync(context);
+        PhoneReading.syncLocation(context);
         JSObject result = new JSObject();
         result.put("enrolled", true);
         result.put("deviceId", config.deviceId());
@@ -1100,7 +1102,10 @@ public class SecureCredentialPlugin extends Plugin {
 
     @PermissionCallback private void calendarDecision(PluginCall call) {
         Boolean enabled = call.getBoolean("enabled");
-        if (enabled != null) CallCalendar.enable(getContext(), enabled);
+        if (enabled != null) {
+            CallCalendar.enable(getContext(), enabled);
+            CalendarChanges.sync(getContext());
+        }
         call.resolve(new JSObject().put("enabled", CallCalendar.enabled(getContext()))
             .put("permission", CallCalendar.permitted(getContext()) ? "allowed" : "off"));
     }

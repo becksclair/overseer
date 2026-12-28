@@ -15,6 +15,8 @@ public final class CallMotionBootReceiver extends BroadcastReceiver {
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
                 || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             CallMotion.syncRegistration(context);
+            CalendarChanges.sync(context);
+            PhoneReading.syncLocation(context);
             PhoneInboxNotifications.repost(context);
             HandoffWorker.fetchInbox(context, false);
         }

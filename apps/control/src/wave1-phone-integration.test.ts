@@ -15,6 +15,7 @@ import type { CameraSessions } from "./camera-sessions.ts";
 import { clearRuntimeSecrets, sanitize as sanitizeDiagnostics } from "./diagnostic-sanitize.ts";
 import { bindOwnerEscalationTool } from "./phone-escalation-tool.ts";
 import { Ledger } from "./ledger.ts";
+import { exchange, startSession } from "./main-conversation-fixture.ts";
 import {
   appendNowFollowupToolName,
   configureNowFollowupWrite,
@@ -189,6 +190,7 @@ async function expectOnlyHangUpAllowed(
     "escalate_to_owner",
     "list_watch_rules",
     "portable_owner_read",
+    "objectives",
     "onepassword_list_items",
     "spawn_agent",
     "node_repl",
@@ -472,6 +474,12 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
   const runtime = await createOperatorRuntime({
     ledger,
     operators,
+    objectiveRunner: {
+      offers: () => [],
+      run: async () => {
+        throw new Error("Nothing is due");
+      },
+    },
     openAiRealtime: realtime,
     authenticate: () => ({ kind: "admin", ownedDesktop: true }),
     desktop: {
@@ -1894,6 +1902,35 @@ describe("Wave 1 phone end-to-end integration", () => {
           expect(names).not.toContain("add_standing_instruction");
           expect(names).toContain("list_reminders");
           expect(names).toContain("read_errand_lists");
+          expect(names).toContain("objectives");
+          const title = "Check the workshop timetable";
+          startSession(fixture.ledger, "chat");
+          const turn = {
+            sessionId: "chat",
+            id: exchange(fixture.ledger, "chat", title, "I will."),
+          };
+          expect(
+            fixture.ledger.objectives.create(
+              {
+                title,
+                goal: "Know when the kiln is free",
+                seenOpen: [],
+                next: { kind: "waiting", for: "person", text: "The workshop replies" },
+              },
+              { by: "kate", turn, sources: [] },
+            ),
+          ).toMatchObject({ ok: true });
+          expect(
+            await ownerTools.invoke(
+              "objectives",
+              { request: { action: "list", which: "open" } },
+              { toolCallId: "objective-list" },
+            ),
+          ).toMatchObject({
+            kind: "untrusted",
+            source: "objective",
+            data: { objectives: [{ title }] },
+          });
           expect(
             await ownerTools.invoke("read_errand_lists", {}, { toolCallId: "owner-list" }),
           ).toMatchObject({ kind: "untrusted", data: { lists: ["Bread"] } });

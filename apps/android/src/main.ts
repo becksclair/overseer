@@ -3119,6 +3119,9 @@ const callCalendarEnabled = $<HTMLInputElement>("#call-calendar-enabled");
 const calendarPermission = $<HTMLButtonElement>("#calendar-permission");
 const calendarSelection = $<HTMLButtonElement>("#calendar-selection");
 if (isIPad) {
+  $("#location-label").textContent = "Use my location during calls";
+  $("#location-help").hidden = true;
+  $("#calendar-label").textContent = "Share calendar in private OpenAI calls";
   $("#calendar-help").textContent =
     "During private calls, share event titles and times from calendars you choose for the past two days, today and the next three days, including changes. iPadOS requires Full Access to read events. Overseer never edits them.";
 }
