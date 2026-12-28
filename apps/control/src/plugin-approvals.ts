@@ -157,7 +157,8 @@ export type PluginApprovalChange = {
   to?: string;
   /**
    * Fingerprints of everyone a message goes to, of the name where nothing else is known of them. What
-   * no other message can have by chance is there once more, marked as `SURE`.
+   * no other message can have by chance is there once more, marked as `SURE`. `HAS_FILES` is there if
+   * files go with it.
    */
   addresses?: readonly string[];
   /** No card was shown, because the owner had asked for exactly this. */
@@ -291,17 +292,22 @@ const MAY_BE_DONE: ReadonlySet<string | undefined> = new Set([
   "unreadable",
 ]);
 
+/** Among the addresses of a message with files, of which only the name and the size are compared. */
+const HAS_FILES = "files";
+
 /** Whether two cards say or do the same, to the letter. */
 const saysSame = (one: OwnerCard, other: OwnerCard) => one.matches.at(-1) === other.matches.at(-1);
 
 /**
  * What became of those of these cards that asked for the same as this one. She tells the owner that
- * they agreed to it, so of a message it has to be the whole of it, to surely the same people.
+ * they agreed to it, so of a message it has to be the whole of it, to surely the same people. Of one
+ * with files nobody can tell.
  */
 function earlierOf(
   card: OwnerCard,
   others: readonly OwnerCard[],
 ): Pick<PluginApprovalChange, "earlier"> {
+  if (card.addresses?.includes(HAS_FILES)) return {};
   // One that is still under way says nothing yet, and may end while this card is up.
   const isIt = (other: OwnerCard) =>
     isSame(other, card) && saysSame(other, card) && (!card.addresses || surelyShare(card, other));
@@ -1750,7 +1756,13 @@ export class PluginApprovals {
         sendsMessage: withMessage,
         ...(purchase && { isPurchase: true as const }),
         ...(to && { to }),
-        ...(message && { addresses: [...addresses, ...sureKeys(asksFor, subject, message)] }),
+        ...(message && {
+          addresses: [
+            ...addresses,
+            ...sureKeys(asksFor, subject, message),
+            ...(message.attachments.length ? [HAS_FILES] : []),
+          ],
+        }),
       };
       // What it did before, or after they had their answer, the card says.
       if (requestChanged) doubt = DOUBTS.hasAdded;

@@ -1251,11 +1251,12 @@ test("a second card says what became of the one the owner had approved", async (
       )) as { data: { agentId: string; ownerCards?: string } }
     ).data;
   const outcomes = () => mail.changes.map(({ state, earlier }) => earlier ?? state);
+  mail.state.draft = { ...syntheticDraft(), attachments: [] };
   try {
     const sending = spawn(true);
     const first = await mail.card();
     await mail.disconnect();
-    mail.state.draft = { ...syntheticDraft(), text: "Something else" };
+    mail.state.draft = { ...mail.state.draft, text: "Something else" };
     mail.answer(first.approvalId, "approve");
     // The operator hears of it from the first worker that answers it afterwards, once.
     const sent = await sending;
@@ -1306,6 +1307,7 @@ test("a card that is up hears what becomes of an earlier one whose call was stil
   const started = Promise.withResolvers<void>();
   const delivered = Promise.withResolvers<void>();
   mail.state.sending = { started: started.resolve, delivered: delivered.promise };
+  mail.state.draft = { ...syntheticDraft(), attachments: [] };
   const sending = mail.run(send);
   const first = await mail.card();
   mail.answer(first.approvalId, "approve");
@@ -2183,7 +2185,7 @@ describe("what a call knows of the cards before a new one", () => {
     await sending;
     return mail.changes.findLast(({ state }) => state === "waiting")!;
   };
-  const NOBODY = { to: [], cc: [], bcc: [] };
+  const BARE = { to: [], cc: [], bcc: [], attachments: [] };
   const MARA = { name: "Mara", email: "mara@example.com" };
   const TEO = { name: "Teo", email: "teo@example.com" };
   const LINES = ["to", "cc", "bcc"] as const;
@@ -2196,7 +2198,7 @@ describe("what a call knows of the cards before a new one", () => {
         const others = line === "to" ? {} : { to: [{ email: `${says}@example.com` }] };
         mail.state.draft = {
           ...syntheticDraft(),
-          ...NOBODY,
+          ...BARE,
           ...others,
           [line]: [whom],
           text: says,
@@ -2239,7 +2241,7 @@ describe("what a call knows of the cards before a new one", () => {
   test("a yes to a draft is none to what it says after a change", async () => {
     await using mail = await mailbox();
     const writes = (says: string) => {
-      mail.state.draft = { ...syntheticDraft(), ...NOBODY, to: [MARA], text: says };
+      mail.state.draft = { ...syntheticDraft(), ...BARE, to: [MARA], text: says };
     };
     writes("Confirm the transfer.");
     await next(mail, "approve", async () => {
@@ -2263,7 +2265,7 @@ describe("what a call knows of the cards before a new one", () => {
   test("a yes to a message is none to the same words for somebody else", async () => {
     await using mail = await mailbox();
     const writes = (whom: object) => {
-      mail.state.draft = { ...syntheticDraft(), ...NOBODY, to: [whom], bcc: [TEO], text: "Hello" };
+      mail.state.draft = { ...syntheticDraft(), ...BARE, to: [whom], bcc: [TEO], text: "Hello" };
     };
     writes(MARA);
     await put(mail, "approve");
@@ -2272,6 +2274,23 @@ describe("what a call knows of the cards before a new one", () => {
     claimsNoYes(await put(mail, "deny"), true);
     writes(MARA);
     expect(await put(mail, "deny")).toMatchObject({ earlier: "done" });
+  });
+
+  test("a yes to one recording is none to another of the same name and size", async () => {
+    await using mail = await mailbox();
+    const writes = (recording: string) => {
+      const attachments = [attached(recording, "audio/ogg")];
+      mail.state.draft = { ...syntheticDraft(), ...BARE, to: [MARA], text: "Hello", attachments };
+    };
+    writes("I will come.");
+    await next(mail, "approve");
+    expect(mail.state.sent).toHaveLength(1);
+    writes("I won't come");
+    claimsNoYes(await next(mail, "deny"), true);
+    // Nor in what a later call is told of it.
+    await next(mail, "approve");
+    expect(mail.changes.at(-1)).toMatchObject({ state: "done" });
+    expect(mail.changes.at(-1)).not.toHaveProperty("earlier");
   });
 
   test.each([
@@ -2300,7 +2319,7 @@ describe("what a call knows of the cards before a new one", () => {
   test("only what may have gone out can be repeated, and the same words are named as such", async () => {
     await using mail = await mailbox();
     const writes = (says: string) => {
-      mail.state.draft = { ...syntheticDraft(), ...NOBODY, to: [TEO], text: says };
+      mail.state.draft = { ...syntheticDraft(), ...BARE, to: [TEO], text: says };
     };
     writes("one");
     await put(mail, "deny");
@@ -2338,7 +2357,8 @@ describe("what a call knows of the cards before a new one", () => {
 
   test("the same words to a group of the same name are no history, unless it is the same draft", async () => {
     await using mail = await mailbox();
-    const says = { recipient: { kind: "group", name: "Book club" }, text: "Hello" };
+    const recipient = { kind: "group", name: "Book club" };
+    const says = { recipient, text: "Hello", attachments: [] };
     mail.state.chat = { ...syntheticChatDraft(), ...says, service: "WhatsApp" };
     await put(mail, "approve", true);
     mail.state.chat = { ...syntheticChatDraft(), ...says, service: "Signal" };
@@ -2386,7 +2406,7 @@ describe("what a call knows of the cards before a new one", () => {
         recipient: { kind: "person", name: "Mara", number: "+1 202 555 0123" },
         text: "two",
       };
-    else mail.state.draft = { ...syntheticDraft(), ...NOBODY, to: [MARA], text: "two" };
+    else mail.state.draft = { ...syntheticDraft(), ...BARE, to: [MARA], text: "two" };
     const person = await put(mail, "deny", isNumber);
     expect([person.earlier, person.mayRepeat]).toEqual([undefined, undefined]);
     expect(lastBefore(person, [{ ...group, state: "declined" }])).toBeUndefined();
@@ -2459,19 +2479,19 @@ describe("what a card is about is told before what came before it", () => {
     },
   );
 
-  test("it is one sentence, the one that matters most", () => {
-    const { approvalCardBrief } = controlPrompts("en");
+  test.each([
+    ["en", ["for the same", "a recipient in common", "another card than"]],
+    ["es-ES", ["el visto bueno a lo mismo", "destinatario en común", "No es la tarjeta de antes"]],
+  ] as const)("it is one sentence, the one that matters most (%s)", (locale, all) => {
+    const { approvalCardBrief } = controlPrompts(locale);
     const about = { ...card, sendsMessage: true, to: "Nora" };
+    const [agreed, mayRepeat, another] = all;
     const told = (history: Partial<PluginApprovalChange>) =>
-      ["for the same", "a recipient in common", "another card than"].filter((words) =>
-        approvalCardBrief({ ...about, ...history }).includes(words),
-      );
-    expect(told({ earlier: "refused", mayRepeat: true, last: "declined" })).toEqual([
-      "a recipient in common",
-    ]);
-    expect(told({ earlier: "refused", last: "declined" })).toEqual(["for the same"]);
-    expect(told({ mayRepeat: true, last: "declined" })).toEqual(["a recipient in common"]);
-    expect(told({ last: "declined" })).toEqual(["another card than"]);
+      all.filter((words) => approvalCardBrief({ ...about, ...history }).includes(words));
+    expect(told({ earlier: "refused", mayRepeat: true, last: "declined" })).toEqual([mayRepeat]);
+    expect(told({ earlier: "refused", last: "declined" })).toEqual([agreed]);
+    expect(told({ mayRepeat: true, last: "declined" })).toEqual([mayRepeat]);
+    expect(told({ last: "declined" })).toEqual([another]);
     expect(told({})).toEqual([]);
   });
 
