@@ -174,7 +174,10 @@ export const objectiveSchema = z
     lastCheck: objectiveCheckSchema.optional(),
     /** How many looks failed since the last one that worked. */
     failedChecks: z.number().int().positive().optional(),
+    /** The owner already heard about this outage, through chat or the service alert. */
     failureReported: z.literal(true).optional(),
+    /** The last stretch saved lookups but did not settle the check. */
+    unfinished: z.literal(true).optional(),
     result: learnedSchema.optional(),
     /** The objective that has its work now. It stands for a result. */
     mergedInto: id.optional(),

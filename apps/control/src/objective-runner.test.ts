@@ -553,3 +553,122 @@ test("unfinished work continues on the end date, then the owner hears the final 
   expect(last.waitingFor?.text).toBe(question);
   expect(w.deliveries.map((d) => d.message)).toEqual([question]);
 });
+
+test("an alert holds back only another automatic alert, including on the final day", async () => {
+  const fail = { outcome: "failed", observation: "Shop unavailable" };
+  const news = "Fern has them for €60. Want those?";
+  const question = "The date is here and I never got in. Go on?";
+  const w = await shop(
+    [
+      ...finish(fail),
+      ...finish(fail),
+      ...finish({ ...fail, message: news }),
+      ...finish({ ...fail, message: question }),
+    ],
+    { until: at(6) },
+  );
+  await w.check(0);
+  await w.check(2);
+  expect((await w.check(4)).failureReported).toBe(true);
+  const last = await w.check(6);
+  expect(w.deliveries.map((d) => d.message)).toEqual([undefined, news, question]);
+  expect(last.lastCheck?.outcome).toBe("failed");
+  expect(last.waitingFor?.text).toBe(question);
+  expect(last.nextWakeAt).toBeUndefined();
+});
+
+test("a change of goal or resumption starts a fresh failure count", async () => {
+  const fail = finish({ outcome: "failed", observation: "Network offline" });
+  const w = await shop([...fail, ...fail, ...fail, ...fail]);
+  await w.check(0);
+  await w.check(2);
+  expect(
+    w.store.update(
+      w.id,
+      { expectedRevision: w.read().revision, goal: "Try the Bay shop instead" },
+      { by: "user" },
+    ).ok,
+  ).toBe(true);
+  expect(w.read().failureReported).toBeUndefined();
+  expect(w.read().failedChecks).toBeUndefined();
+  await w.check(4);
+  await w.check(6);
+  expect(w.deliveries).toHaveLength(2);
+  expect(w.store.pause(w.id, { expectedRevision: w.read().revision }, { by: "user" }).ok).toBe(
+    true,
+  );
+  expect(
+    w.store.update(
+      w.id,
+      { expectedRevision: w.read().revision, next: { kind: "wake" } },
+      { by: "user" },
+    ).ok,
+  ).toBe(true);
+  expect(w.read().failureReported).toBeUndefined();
+  expect(w.read().failedChecks).toBeUndefined();
+});
+
+test("unfinished checks keep the last observation, back off after one continuation and retain the alert", async () => {
+  const part = Array.from({ length: 25 }, () => look);
+  const fail = finish({ outcome: "failed", observation: "Network offline" });
+  const w = await shop(
+    [
+      ...finish({ observation: "Members only", next: { kind: "wake", at: at(1) } }),
+      ...part,
+      ...part,
+      ...part,
+      ...fail,
+      ...fail,
+    ],
+    { once: true },
+  );
+  await w.check(0);
+  const one = await w.check(1, "<p>First price</p>");
+  expect(one.latest?.text).toBe("Members only");
+  expect(one.nextWakeAt).toBe(new Date(Date.parse(at(1)) + 1).toISOString());
+  const two = await w.check(2, "<p>Second price</p>");
+  expect(two.nextWakeAt).toBe(at(2.25));
+  expect(two.lastCheck?.outcome).toBe("failed");
+  expect(two.failureReported).toBe(true);
+  expect(two.evidence).toHaveLength(48);
+  const three = await w.check(2.25, "<p>Third price</p>");
+  expect(three.nextWakeAt).toBe(at(2.75));
+  expect(three.failureReported).toBe(true);
+  await w.check(2.75);
+  await w.check(3.75);
+  expect(w.deliveries).toHaveLength(1);
+});
+
+test("a pending question restated in next stays linked to the original post", async () => {
+  const ask = finish({
+    observation: "Over budget",
+    next: { kind: "waiting", for: "owner", text: "Station or €220?" },
+  });
+  const w = await shop([...ask, ...ask, ...ask]);
+  const first = await w.check(0);
+  await w.check(2);
+  const last = await w.check(4);
+  expect(w.deliveries.map((d) => d.message)).toEqual(["Station or €220?"]);
+  expect(last.waitingFor).toEqual(first.waitingFor);
+});
+
+test("a changed objective comes back in the refusal for the same check to reconsider", async () => {
+  const turns = [
+    ...finish({ observation: "Original plan" }).slice(0, 1),
+    ...finish({ observation: "Updated plan" }),
+  ];
+  const w = await shop(() => {
+    if (turns.length === 3)
+      w.store.update(
+        w.id,
+        { expectedRevision: w.read().revision, goal: "Watch only size 42" },
+        { by: "user" },
+      );
+    return turns.shift();
+  });
+  const result = await w.check(0);
+  expect(JSON.stringify(w.provider.requests[1])).toContain("Watch only size 42");
+  expect(result.latest?.text).toBe("Updated plan");
+  expect(result.goal).toBe("Watch only size 42");
+  expect(result.failedChecks).toBeUndefined();
+});
