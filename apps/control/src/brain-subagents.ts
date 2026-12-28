@@ -844,8 +844,8 @@ export class BrainSubagentCoordinator {
     const { voiceSessionId, threadGeneration, taskId, agentType, plugins } = parent;
     // The worker can file the same progress again after a card. It must not restart the clock.
     if (!taskId) return;
-    const existing = this.results.lookupHandle(parent.agentId, taskId, name, plan.question);
-    if (existing) return this.results.linkLookup(origin, existing);
+    const existing = this.results.lookupHandle(origin, name, plan.question);
+    if (existing) return this.results.linkLookup(origin, existing, plan.question);
     const agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const model = parent.operator.target.model;
     const worker = store.create({
@@ -870,7 +870,7 @@ export class BrainSubagentCoordinator {
       profile: tier?.profile ?? undefined,
       requestedTier: tier?.requestedTier ?? undefined,
     });
-    this.results.linkLookup(origin, agentId);
+    this.results.linkLookup(origin, agentId, plan.question);
     this.results.defer(seq, plan);
   }
 
@@ -970,7 +970,15 @@ export class BrainSubagentCoordinator {
 
   #retryLookup(run: LookupRun) {
     if (this.#closed || !this.results.pendingLookups(run.agentId).length) return;
-    this.results.defer(run.seq, { ...run, due: Date.now() + run.delayMs });
+    const now = Date.now();
+    let delay = run.delayMs;
+    // A missed check can have less time left than the original wait. Split that time
+    // between recovery and the read. Only the first outage can shorten it below a second.
+    if (run.final && now + delay >= run.final) {
+      const first = run.due < run.deadline;
+      delay = Math.max(first ? 1 : 1000, Math.ceil((run.final - now) / 2));
+    }
+    this.results.defer(run.seq, { ...run, due: now + delay });
   }
 
   async #checkLookup(run: LookupRun, signal: AbortSignal) {

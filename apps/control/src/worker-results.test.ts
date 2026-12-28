@@ -828,6 +828,121 @@ describe("a source still preparing the answer", () => {
     expect(made.results()!.some((r) => r.decision === free.decision)).toBeTrue();
   });
 
+  test("reuse follows the worker, request, cleaned name and question across turns", async () => {
+    using clock = stoppedClock();
+    const made = session(async (_id, prompt, _turn, tools) => {
+      const about =
+        prompt === "change"
+          ? "A different calendar"
+          : prompt === "again"
+            ? "The  kiln\nschedule"
+            : laterRead.about;
+      const result = { ...unfinished, lookAgain: { ...laterRead, about } };
+      await report(tools, result);
+      await report(tools, result);
+      return "filed";
+    });
+    const first = await made.call("spawn_agent", schedule, 1, "kiln");
+    const parent = first.data.agentId;
+    const pending = () => made.coordinator.results.pendingLookups();
+    const [original] = pending();
+    const links = () => made.results()!.find((r) => r.handle === parent)?.lookupHandles;
+    expect(links()).toEqual([original!.agentId]);
+    const ask = (message: string, taskId = "kiln") =>
+      made.call("send_input", { target: parent, message, wait: true }, 1, taskId);
+    await ask("again");
+    expect(pending()).toEqual([original!]);
+    expect(links()).toEqual([original!.agentId]);
+    await ask("change");
+    expect(pending()).toHaveLength(2);
+    expect(links()).toHaveLength(1);
+    expect(links()).not.toContain(original!.agentId);
+    await ask("again", "other request");
+    expect(pending().filter((r) => r.taskId === "other request")).toHaveLength(1);
+    const second = await made.call("spawn_agent", schedule, 1, "kiln");
+    expect(pending().filter((r) => r.parent === second.data.agentId)).toHaveLength(1);
+    expect(pending()).toHaveLength(4);
+    await clock.pass(1);
+  });
+
+  test("only an open read survives a restart as work to resume", async () => {
+    using clock = stoppedClock();
+    const path = ledgerPath();
+    const first = session(lookupHandler, { path });
+    const { data } = await first.call("spawn_agent", schedule, 1, "kiln");
+    const [original] = first.coordinator.results.pendingLookups();
+    await first.coordinator.close();
+    const second = workers(lookupHandler, { path });
+    second.coordinator.resumeLookups();
+    const ask = () =>
+      second.call(
+        "send_input",
+        { target: data.agentId, message: schedule.message, wait: true },
+        1,
+        "kiln",
+      );
+    await ask();
+    expect(second.coordinator.results.pendingLookups()).toEqual([original!]);
+    await advance(clock, 1000);
+    await until(() => !second.coordinator.jobWorkers(SESSION, 1, "kiln").running);
+    await ask();
+    const [fresh] = second.coordinator.results.pendingLookups();
+    expect(fresh).toBeDefined();
+    expect(fresh!.agentId).not.toBe(original!.agentId);
+    second.ledger.subagents.updateStatus(data.agentId, "idle");
+    expect(second.ledger.subagents.atWork(SESSION, 1).map((w) => w.agentId)).toEqual([
+      fresh!.agentId,
+    ]);
+  });
+
+  test("a report repeated in the same turn after expiry can start a fresh read", async () => {
+    using clock = stoppedClock();
+    const filed = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const made = session(async (_id, prompt, _turn, tools) => {
+      if (prompt === schedule.message) {
+        await report(tools, unfinished);
+        filed.resolve();
+        await resume.promise;
+        await report(tools, unfinished);
+      } else await report(tools, { ...unfinished, lookAgain: { ...laterRead, afterSeconds: 10 } });
+      return "filed";
+    });
+    const task = made.call("spawn_agent", schedule, 1, "kiln");
+    await filed.promise;
+    const pending = () => made.coordinator.results.pendingLookups();
+    const [first] = pending();
+    await advance(clock, 1000);
+    await until(() => made.brain.discarded.length > 0);
+    await advance(clock, 4000);
+    expect(pending()).toEqual([]);
+    resume.resolve();
+    await task;
+    expect(pending()).toHaveLength(1);
+    expect(pending()[0]!.agentId).not.toBe(first!.agentId);
+  });
+
+  test("a delayed answer still settles an ordinary worker's empty result", async () => {
+    using clock = stoppedClock();
+    const made = session(async (id, prompt, turn, tools, signal) => {
+      if (prompt !== "Ordinary") return lookupHandler(id, prompt, turn, tools, signal);
+      await report(tools, EMPTY);
+      return "filed";
+    });
+    const ordinary = await made.call(
+      "spawn_agent",
+      { ...schedule, message: "Ordinary" },
+      1,
+      "kiln",
+    );
+    await made.call("spawn_agent", schedule, 1, "kiln");
+    await advance(clock, 1000);
+    await until(() => !made.coordinator.jobWorkers(SESSION, 1, "kiln").running);
+    const results = made.results()!;
+    const empty = results.find((r) => r.handle === ordinary.data.agentId)!;
+    expect(made.coordinator.isFoundElsewhere(empty, results)).toBeTrue();
+  });
+
   test("two questions outlive the order, a repeated question shares the same read across turns", async () => {
     using clock = stoppedClock();
     const reads: string[] = [];
@@ -894,27 +1009,38 @@ describe("a source still preparing the answer", () => {
     },
   );
 
-  test("a brief outage on wake retries within the saved final window", async () => {
-    using clock = stoppedClock();
-    const path = ledgerPath();
-    const first = session(lookupHandler, { path });
-    await first.call("spawn_agent", schedule, 1, "kiln");
-    await first.coordinator.close();
-    await advance(clock, 6000);
-    let offline = true;
-    const second = workers(lookupHandler, { path, offline: () => offline });
-    const pending = () => second.coordinator.results.pendingLookups();
-    const woke = Date.now();
-    second.coordinator.resumeLookups();
-    await until(() => !pending().length || pending()[0]!.due > woke);
-    expect(pending()).toHaveLength(1);
-    const [last] = pending();
-    expect(last).toMatchObject({ due: woke + 1000, final: woke + 4000 });
-    offline = false;
-    await advance(clock, last!.due - Date.now());
-    await until(() => !pending().length);
-    expect(second.results()!.at(-1)).toMatchObject(free);
-  });
+  test.each([1, 3, 4])(
+    "a brief outage on wake retries within the saved final window (delay %is)",
+    async (delay) => {
+      using clock = stoppedClock();
+      const path = ledgerPath();
+      const first = session(
+        async (_id, _prompt, _turn, tools) => {
+          await report(tools, { ...unfinished, lookAgain: { ...laterRead, afterSeconds: delay } });
+          return "filed";
+        },
+        { path },
+      );
+      await first.call("spawn_agent", schedule, 1, "kiln");
+      await first.coordinator.close();
+      await advance(clock, 6000);
+      let offline = true;
+      const second = workers(lookupHandler, { path, offline: () => offline });
+      const pending = () => second.coordinator.results.pendingLookups();
+      const woke = Date.now();
+      second.coordinator.resumeLookups();
+      await until(() => !pending().length || pending()[0]!.due > woke);
+      expect(pending()).toHaveLength(1);
+      const [last] = pending();
+      expect(last!.final).toBe(woke + (5 - delay) * 1000);
+      expect(last!.due).toBeLessThan(last!.final!);
+      if (delay === 1) expect(last!.due).toBe(woke + 1000);
+      offline = false;
+      await advance(clock, last!.due - Date.now());
+      await until(() => !pending().length);
+      expect(second.results()!.at(-1)).toMatchObject(free);
+    },
+  );
 
   test.each(["another question", "stop", "close session"])(
     "a read in progress when the owner chooses %s",

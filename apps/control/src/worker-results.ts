@@ -608,21 +608,26 @@ export class WorkerResultStore {
     );
   }
 
-  /** A repeated report shares the open read. An ended read cannot answer a fresh request. */
-  lookupHandle(parent: string, taskId: string, about: string, question: string) {
+  /** A card can outlive a read. Only a new instruction can ask again for a settled answer. */
+  lookupHandle(origin: number, about: string, question: string) {
     return this.#db()
-      .query<{ handle: string }, string[]>(`
-        SELECT agent_id AS handle FROM brain_worker_runs
-        WHERE lookup IS NOT NULL AND lookup ->> 'parent' = ? AND task_id = ?
-          AND about = ? AND lookup ->> 'question' = ?`)
-      .get(parent, taskId, about, question)?.handle;
+      .query<{ handle: string }, [number, string | null, string]>(`
+        SELECT child.agent_id AS handle FROM brain_worker_runs current
+        JOIN brain_worker_runs report ON report.agent_id = current.agent_id AND report.task_id = current.task_id
+        JOIN json_each(report.lookup_links) link
+        JOIN brain_worker_runs child ON child.agent_id = link.key
+        WHERE current.seq = ? AND child.about = ? AND link.value = ?
+          AND (child.lookup IS NOT NULL OR
+            (report.seq = current.seq AND child.state IN ('answered', 'empty', 'cancelled')))
+        ORDER BY child.seq DESC LIMIT 1`)
+      .get(origin, clean(about), question)?.handle;
   }
 
-  linkLookup(seq: number, handle: string) {
+  linkLookup(seq: number, handle: string, question: string) {
     this.#db().run(
-      `UPDATE brain_worker_runs SET lookup_links = json_insert(coalesce(lookup_links, '[]'), '$[#]', ?)
-       WHERE seq = ? AND NOT EXISTS (SELECT 1 FROM json_each(lookup_links) WHERE value = ?)`,
-      [handle, seq, handle],
+      `UPDATE brain_worker_runs SET lookup_links = json_insert(coalesce(lookup_links, '{}'), ?, ?)
+       WHERE seq = ?`,
+      [`$.${handle}`, question, seq],
     );
   }
 
@@ -1080,7 +1085,7 @@ export class WorkerResultStore {
         ...(run.profile && { profile: run.profile }),
         ...(run.about && { about: run.about }),
         ...(run.lookup_links && {
-          lookupHandles: JSON.parse(run.lookup_links) as string[],
+          lookupHandles: Object.keys(JSON.parse(run.lookup_links)),
         }),
         ...(run.project && {
           source: {
