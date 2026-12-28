@@ -35,6 +35,7 @@ import {
   voiceCallEndedControlMessageSchema,
   OPENAI_OUT_OF_CREDITS,
   alertedCard,
+  assistantMessageSequence,
   type CallConnectLatencySample,
   type CallConnectSurface,
   type ConversationLeg,
@@ -620,6 +621,7 @@ phoneInboxHost = createAndroidPhoneInboxHost({
     }),
   checkEligibility: phoneInboxEligible,
   showCard: showWaitingCard,
+  showMessage: showInChat,
   ...(phoneInboxNotifications ? { notifications: phoneInboxNotifications } : {}),
   onRefreshed: () => void phoneInboxOpener.refreshed(),
 });
@@ -1631,7 +1633,7 @@ async function showInChat(sessionId: string, item: PhoneInboxItem) {
   const found = await chat.find({
     sessionId,
     at: Date.parse(item.createdAt),
-    sequence: item.job?.eventSequence,
+    sequence: item.job?.eventSequence ?? assistantMessageSequence(item),
   });
   if (found === "gone") setResult("This is no longer in your conversation.");
   if (found === "unreachable")
@@ -3117,6 +3119,9 @@ const callCalendarEnabled = $<HTMLInputElement>("#call-calendar-enabled");
 const calendarPermission = $<HTMLButtonElement>("#calendar-permission");
 const calendarSelection = $<HTMLButtonElement>("#calendar-selection");
 if (isIPad) {
+  $("#location-label").textContent = "Use my location during calls";
+  $("#location-help").hidden = true;
+  $("#calendar-label").textContent = "Share calendar in private OpenAI calls";
   $("#calendar-help").textContent =
     "During private calls, share event titles and times from calendars you choose for the past two days, today and the next three days, including changes. iPadOS requires Full Access to read events. Overseer never edits them.";
 }

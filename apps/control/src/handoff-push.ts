@@ -1,5 +1,6 @@
 import { GoogleAuth } from "google-auth-library";
 import type { HandoffPush, PhoneLineWakePush } from "./android-handoffs.ts";
+import type { PhoneRefresh } from "./phone-readings.ts";
 import type { PhoneInboxPush } from "./phone-inbox-delivery.ts";
 
 export function fcmHandoffPush(projectId: string): HandoffPush {
@@ -73,13 +74,33 @@ export function fcmPhoneLineWakePush(projectId: string): PhoneLineWakePush {
  * which then fetches everything.
  */
 export function fcmPhoneInboxPush(projectId: string): PhoneInboxPush {
+  const send = phonePush(projectId);
+  return (token, id, wake) => send(token, "phoneInbox", id, wake);
+}
+
+/** A silent, collapsible request. The answer travels over the paired device connection. */
+export function fcmPhoneRefresh(projectId: string): PhoneRefresh {
+  const send = phonePush(projectId);
+  return (token, kind) =>
+    send(token, kind === "location" ? "phoneLocation" : "phoneCalendar", crypto.randomUUID(), {
+      ttlSeconds: 15,
+      urgent: false,
+    });
+}
+
+function phonePush(projectId: string) {
   const auth = new GoogleAuth({
     projectId,
     scopes: ["https://www.googleapis.com/auth/firebase.messaging"],
   });
-  return async (token, wakeId, { ttlSeconds, urgent }) => {
+  return async (
+    token: string,
+    key: string,
+    wakeId: string,
+    { ttlSeconds, urgent }: Parameters<PhoneInboxPush>[2],
+  ) => {
     const accessToken = await auth.getAccessToken();
-    if (!accessToken) throw new Error("FCM phone inbox wake unavailable");
+    if (!accessToken) throw new Error("FCM phone wake unavailable");
     const response = await fetch(
       `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`,
       {
@@ -88,12 +109,12 @@ export function fcmPhoneInboxPush(projectId: string): PhoneInboxPush {
         body: JSON.stringify({
           message: {
             token,
-            data: { phoneInbox: wakeId },
+            data: { [key]: wakeId },
             android: {
               ttl: `${ttlSeconds}s`,
               ...(urgent
                 ? { priority: "HIGH" }
-                : { priority: "NORMAL", collapse_key: "phone-inbox" }),
+                : { priority: "NORMAL", collapse_key: key === "phoneInbox" ? "phone-inbox" : key }),
             },
           },
         }),
@@ -101,6 +122,6 @@ export function fcmPhoneInboxPush(projectId: string): PhoneInboxPush {
       },
     );
     await response.body?.cancel();
-    if (!response.ok) throw new Error(`FCM phone inbox wake failed (HTTP ${response.status})`);
+    if (!response.ok) throw new Error(`FCM phone wake failed (HTTP ${response.status})`);
   };
 }

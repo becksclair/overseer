@@ -745,7 +745,7 @@ On Android, Kate can also search a named installed app for actions and run a res
 
 To enable hands-free playback, open **Settings → Hands-free music playback** in Overseer and allow notification access in Android. Overseer uses this grant to send the request to the selected player’s active media session. The same setting lets you revoke access. When access is off or the player has no session that accepts music searches, Overseer opens the player with the requested selection. If the phone is locked or Overseer is not visible, it posts a notification to tap instead. Some players then require a tap on Play.
 
-On first launch, the Android app requests precise location while the app is in use. Android also offers approximate access. You can change call location sharing in Overseer Settings. When a GPT-Live call starts, Kate and the foreground operator receive the device’s locality and the time of the fix as soon as available. A nearby-business search can still take its own fresh fix. On a Mac, automatic locality uses an existing location grant.
+On first launch, the Android app requests precise location while the app is in use. Android also offers approximate access. After a foreground grant, the app offers **Allow all the time** once. With it the phone can answer a location request while the app is closed. Without it, the paired computer can use the last fix sent while the app was open. **Share my location with my assistant** controls both uses. The computer keeps the coordinates, fix time and accuracy when available. When a GPT-Live call starts, Kate and the foreground operator receive the device’s locality and the time of the fix as soon as available. A nearby-business search can still take its own fresh fix. On a Mac, automatic locality uses an existing location grant.
 
 With background checks enabled, the daemon requests current conditions from Open-Meteo using coordinates rounded to a tenth of a degree. Kate receives the timestamped weather silently. With the WhatsApp plugin enabled, [WhatsApp awareness](docs/connector-events.md#whatsapp-during-a-call) silently supplies unread and potentially actionable DMs and owner mentions to Kate and the foreground operator at call startup. Set `OVERSEER_WHATSAPP_UNREAD=0` to skip this startup check without disabling live events. The call can start and continue while any startup lookup is pending or unavailable. Set `OVERSEER_BACKGROUND_CHECKS=0` to disable background checks, including weather and startup unread WhatsApp lookups. [Weather data by Open-Meteo](https://open-meteo.com/)
 
@@ -830,7 +830,7 @@ All directories shown above exist. Platform-specific media, lifecycle, and secur
 - On desktop and Android, attach up to five files to a DeepSeek message (10 MiB each, 20 MiB total). A HEIC photo is kept as it is, and a JPEG stands in for it where the apps or the Brain show or read it. That needs Sharp and either macOS or `heif-dec` from libheif on Linux. Without them HEIC is refused. Brain reads UTF-8 text, PDFs with extractable text and still images. It can pass audio and video on, and cannot listen to or watch them. PDF extraction omits graphics. Send scans or individual pages as images. Image processing requires the local Sky CUA installation with Sharp.
 - The Brain is told which files came with a typed message and keeps its tools. It can hand a file to a plugin worker by reference, then or in a later turn, for example to send a photo to someone. To look inside, it opens the files with `open_attachments`, and from then on that turn has no tools. A file's content therefore cannot start a worker, choose a recipient or change what is sent. With a photo that is larger than messaging services take (8 megapixels, 4096 pixels on a side), that is not JPEG or PNG, or that holds its location or other hidden details, the worker also gets an upright copy that fits and has none of them. It sends that as a photo, says when it is smaller, and sends the original as a file if the owner asks for it. If no copy can be made, the worker and the Brain are told. A message typed while she is busy waits its turn, also through a restart, and then runs with the same tools and rules. On the desktop that needs the owner's app to be connected. The desktop app reopens that conversation when it is started again. Overseer's own check of a reply is the exception: a new message ends it, withdraws its open card on every device and runs at once, and the reply stands. A waiting message never runs in a phone call, and a conversation whose provider is unavailable does not hold up the others. Cancel removes it from the queue. A spoken request held during an outage still runs without tools, as does a message with files on T3.
 - Work typed on an enrolled phone or tablet belongs to that device and conversation, not to its connection. It goes on when the owner leaves the app, locks the screen or loses the network, and a waiting message starts in its turn. An approval it needs waits up to an hour, is shown again when they return, and is never granted by default. While no app is connected, the phone inbox announces a waiting approval and a finished result. On iPad that alert comes only while the app runs or refreshes in the background. An action on the phone itself still needs the phone. An orderly daemon restart ends a request that is running or waiting for an approval. It is not repeated, and the inbox says that it stopped and that part of it may already be done. Cancel, a handoff, removing the device or a phone call in the same conversation ends the work's access to tools and cards as before. Work typed on the desktop still needs its connection, but its result or failure is announced in the same way. Only one request runs at a time, so an approval that waits on a phone or tablet holds up other work, which is told why.
-- Each request in the owner's own conversation tells the Brain where it can look for something of the owner's and how: with its own tools (such as past conversations, long-term memory and reminders, for what the owner types also the calendar and notes, and on the desktop their mail), through a general worker (files and notes), or through a plugin worker, with every installed plugin that is enabled and signed in. The list says that its order means nothing. Tools that search only the world outside, such as the web, are not in it. A tool that nobody has placed yet is listed by its own name. The request also hears which of the calendar, mail and notes are out of reach, so that they are not taken for empty, or only that they are not known to be in reach if a plugin is there whose contents Overseer does not know. It hears too whether a request typed in an app or the voice assistant of the current call has them, and if no Google Calendar is connected at all. This comes from the tools bound to that request, including those that wait behind the tool search, and from the plugins found. A follow-up that Overseer sends to finish a request is told the same as the request. If it has no tools, as after a restart of the daemon, it is told that it cannot look anything up or act, and after another desktop app took the conversation over, that it can only follow what was already started. Requests typed on a phone or tablet get the calendar and note tools, and not those for mail. Work handed over in a call, wakes and callers get none of them, and a public persona gets no calendar or notes on any device.
+- Each request in the owner's own conversation tells the Brain where it can look for something of the owner's and how: with its own tools (including past conversations, long-term memory, reminders, connected apps, calendars, location, notes, lists and mail), through a general worker (files and notes), or through a plugin worker, with every installed plugin that is enabled and signed in. The list says that its order means nothing. Tools that search only the world outside, such as the web, are not in it. A tool that nobody has placed yet is listed by its own name. The request also hears which of the calendar, mail and notes are out of reach, so that they are not taken for empty, or only that they are not known to be in reach if a plugin is there whose contents Overseer does not know. It hears too what the voice assistant of the current call has, and if no Google Calendar is connected at all. This comes from the tools bound to that request, including those that wait behind the tool search, and from the plugins found. A follow-up that Overseer sends to finish a request is told the same as the request. If it has no tools, as after a restart of the daemon, it is told that it cannot look anything up or act, and after another desktop app took the conversation over, that it can only follow what was already started. The same sources are available in private chat and calls, after the owner unlocks the phone line, and when working alone on objectives or wakes. Public personas and other callers get no private reads.
 - The daemon checks the upload owner, session, connection and file integrity. It fits images and budgets the entire set against available context, and tells the Brain why if it cannot include everything. The original files stay in session history. Only the current request receives their contents, and the answer may quote them. Attach them again for another inspection. Passing one on needs no second upload.
 - Enrollment QR issuance, active-device listing, and generic device revocation are admin-only. An enrolled Android device may revoke only itself through the dedicated self endpoint.
 
@@ -1186,39 +1186,38 @@ If two minutes have passed, it also asks Google Calendar and WhatsApp again and 
 time. New messages and changes on a shared device calendar arrive as they happen. She receives
 only the difference, in silence: a moved event replaces the old time, and an item you check off
 or remove is marked as done. The plans of a calendar you stop sharing are withdrawn and not
-called cancelled. Nothing runs while nobody speaks, and nothing is written to disk. The public
+called cancelled. The in-call briefing lives in memory. The Android copies described below also serve requests outside a call. The public
 personas receive none of this.
 
 The next private call also learns what changed since the last one in the calendars and the open
 items of the notes. Kate and Marta share this memory. It lives in the daemon and is forgotten
 when the daemon restarts or you delete a session.
 
-On Android and iPad enable **Share calendar in private OpenAI calls** and grant calendar
-access. Android uses visible calendars. On iPad use **Choose calendars** to select the
+On Android, enable **Share my calendar with my assistant** and grant calendar access.
+Android uses visible calendars. On iPad enable **Share calendar in private OpenAI calls**,
+grant access and use **Choose calendars** to select the
 calendars to share. Each supported private mobile connection sends a snapshot with titles
 and times from two days ago through three days ahead, including all-day dates. Android also
 sends whether an event is marked as free and, from your own calendars, what you answered to an
 invitation. In a calendar that somebody shares with you the answer is theirs and stays on the
 device. Kate hears of a declined or free event with that mark, and no time is counted down to
-it. While that
-call is live, an edited, moved or deleted event sends a fresh snapshot within about two
-seconds. The device neither reads nor watches the calendar outside these calls and never
-polls it. Turn sharing off at any time, also during a call, to withdraw what was shared.
+it. During the call, edits reach her within about two seconds. Work she hands over and
+the chat can both check the calendar shared with that call. iPad sharing ends with the call.
 
-On a call she answers questions about your day herself, from the shared calendar and from the next
-36 hours of your Google calendar. She is told when each of them was read, how far that reaches and
-what it leaves out, so she can say as of when something holds. If a calendar cannot be read, or not
-in full, she is told that as well, and does not take a gap in it for free time. The operator that
-takes work from the call sees neither calendar. It leaves such a question to her, with the day and
-time that it is about. For a day that neither of them holds she says that she cannot look it up on
-the call. What you type in an app can read further ahead.
+**Without a call.** The paired computer keeps the latest shared Android calendar and location
+for each phone. It stores one copy of each in the session ledger. Turning sharing off withdraws
+that copy when the phone next reaches the computer. Removing the phone clears both.
+Android sends a new calendar snapshot when the app opens, at boot and after changes reported
+by the calendar provider. There is no polling.
 
-What you type during a call is answered in the app. When it is about your day, the chat can look
-in the calendar that the phone shares with that call, as it is at that moment, also if you type on
-another device. Nothing is sent for it that the call does not hold already. It can no longer look
-once you turn sharing off on a call, remove the phone, or delete what was said there. A request
-typed after the call cannot look there. Kate is told on the
-call that you typed something and what the chat wrote back, so she can tell you what it left open.
+If the latest observation is at least a minute old, the daemon can request a fresh one by silent
+push. It uses the same Firebase setup and token as inbox alerts. Android can delay these pushes.
+The daemon waits up to five seconds and gives Kate the last observation with its age if a fresh
+answer has not arrived. She can tell you when it was taken. An unknown day is never an empty day.
+
+Calendar changes cost a short job and an upload, with no GPS use. Location sharing reuses fixes
+the app already takes. Only a request for a fresh location starts an extra fix, for up to four
+seconds, with background permission. Concurrent requests for the same source share one push.
 
 Ask in Analysis mode what she knew at any earlier turn. `inspect_context_at_turn` keeps a record
 for each answer that later deliveries never change:
@@ -1237,13 +1236,13 @@ end with the call. They hold no note text, event titles, messages, names or IDs 
 ### Read an exact Obsidian note
 
 Set `OVERSEER_OBSIDIAN_VAULT_ROOT` to the absolute path of a vault directory or
-subdirectory you want the daemon to read. The option is off by default. It offers
-`obsidian_read_note` during an admitted request that the owner types on the brain
-driver, in the desktop app or on an enrolled phone or tablet. Ask for the exact
-root-relative `.md` path. Public personas do not get the tool.
-
-The read returns one regular UTF-8 note of at most 16 KiB from a visible path
-inside the configured directory. Links and embeds stay literal text.
+subdirectory you want the daemon to read. If you have only set
+`OVERSEER_AMBIENT_VAULT_ROOT`, the owner can read that vault directly.
+`obsidian_read_note` takes the exact root-relative `.md` path. It reads a regular UTF-8 note
+from a visible path inside the configured directory in pages of up to 16 KiB. Pass `next`
+as the next `offset`. Links and embeds stay literal text. `read_errand_lists` has the same
+paging for Groceries.md and Shopping.md, using the ambient vault when set.
+`find_vault_notes` searches Markdown in a synced vault by text and optional subfolder.
 If the directory is unavailable or replaced, restore the configuration and
 restart the daemon to use the reader again.
 
@@ -1252,7 +1251,7 @@ Automatic Hindsight capture never saves the note itself. It saves the answer and
 later replies as [claims of your notes](#capture-boundaries). An eligible request can
 still contain a note path, a search term or text you paste into chat.
 
-To look up a note without knowing its path, also set
+For a separate search of selected notes, set
 `OVERSEER_OBSIDIAN_DISCOVERY_PATHS` to a JSON array of 1–32 distinct, visible
 Markdown paths relative to that directory, for example
 `["Projects/Plans.md","Journal/2026.md"]`. This separately enables
@@ -1268,10 +1267,12 @@ A subsequent exact read checks the selected note again.
 ### Read selected mail, calendar, contacts and Drive metadata
 
 Five personal reads are off by default. Each is enabled by one daemon setting that names the
-absolute path of a JSON file you create, and each offers one tool during an admitted request from
-the owning admin desktop session on the brain driver. The Calendar tool also answers what the owner
-types on an enrolled phone or tablet, and public personas do not get it. Overseer never provisions these grants or runs a sign-in for
-them.
+absolute path of a JSON file you create. The owner's private reads include Calendar, Fastmail
+and Gmail. The selected Contacts and Drive lookups below still use the desktop request that
+names the contact or document. Overseer never provisions these grants or runs a sign-in for them.
+A plugin with its own sign-in can offer other reads through `list_connected_reads` and
+`read_connected_app`. Large search results keep the server's order and give a continuation
+offset. The plugin's usual approvals still apply to actions.
 
 | Setting                                | File fields                                        | Tool and result                                                                                  |
 | -------------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
@@ -1285,8 +1286,8 @@ The Calendar tool reads one calendar, ahead from now. Each result names that cal
 the list covers, and what it leaves out: out-of-office and focus blocks, bookings that Gmail added,
 birthdays and every other calendar. Each event says whether it is marked as busy or free, and what the
 owner answered to an invitation. A read that fails, times out or is refused by Google says so, and
-that what is on the calendar is unknown, not empty. Typed chat does not read the calendar of a phone
-or tablet, which its app shares only during private calls.
+that what is on the calendar is unknown, not empty. The Android copy is separate from the Google grant.
+Typed chat can also read a calendar shared with an ongoing private call.
 
 For Google, supply your own OAuth client's `clientId`, `clientSecret` and `refreshToken`.
 This example shows the four fields in a Calendar file.

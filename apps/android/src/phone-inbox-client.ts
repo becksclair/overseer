@@ -1,4 +1,5 @@
 import {
+  inboxForDisplay,
   PhoneDecisionReplyRequestSchema,
   phoneInboxSnapshotSchema,
   phoneInboxWsRequestSchema,
@@ -163,7 +164,7 @@ export function createAndroidPhoneInboxClient(
           if (!result.ok) throw new PhoneInboxRequestRejectedError(result.reason);
         });
       }
-      return response.snapshot;
+      return inboxForDisplay(response.snapshot);
     },
 
     async reply(input: PhoneDecisionReplyRequest): Promise<PhoneDecisionReplyResponse> {

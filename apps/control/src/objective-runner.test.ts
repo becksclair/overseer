@@ -2,6 +2,7 @@ import { expect, test, jest } from "bun:test";
 import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { z } from "zod";
+import { assistantMessageSequence } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { task } from "./brain-driver-fixture.ts";
 import {
@@ -387,7 +388,10 @@ test("an over-budget quote reaches the conversation and main phone once and the 
     objectives: [{ id, title }],
   });
   expect(pushes).toEqual(["fixture-main"]);
-  expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toHaveLength(1);
+  const items = ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+  expect(items).toHaveLength(1);
+  expect(assistantMessageSequence(items[0]!)).toBe(posts[0]!.sequence);
+  expect(items[0]!.job).toEqual({ status: "needs_decision", eventSequence: posts[0]!.sequence });
   await runtime.close();
   ledger.close();
   stopped = true;

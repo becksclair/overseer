@@ -81,9 +81,10 @@ export function OwnWritingSetting({ api }: { api: OwnWritingApi }) {
         />
       </label>
       <p className="chat-preferences-note" id="own-writing-note">
-        Applies to all your devices. If work ends while you are not on a call, your assistant can
-        tell you in the chat. For that, the result and your conversation go to the provider of your
-        Brain model (Voice & replies). If this is off, you get the result as it came in.
+        Applies to all your devices. Outside a call, your assistant can tell you when work ends or
+        suggest something useful when a direct WhatsApp message arrives. The message or result, your
+        conversation and relevant context such as your calendar and lists go to the provider of the
+        model handling it. If this is off, you still get work results as they came in.
       </p>
       {unsaved !== undefined && (
         <p className="chat-preferences-note" role="alert">

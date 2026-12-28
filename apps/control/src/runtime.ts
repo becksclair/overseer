@@ -178,6 +178,7 @@ import {
   type HeardElsewhere,
   joinLate,
   listApprovals,
+  readConversation,
   readHeardElsewhere,
   readRefusedWords,
   readSaidElsewhere,
@@ -406,6 +407,8 @@ import { JobAlerts } from "./job-alerts.ts";
 import { ObjectiveTool, objectiveBrief } from "./objective-tool.ts";
 import { ThreadObjectives } from "./objective-access.ts";
 import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts";
+import { MessageWakes } from "./message-wakes.ts";
+import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
 import { saveJobItem } from "./job-items.ts";
@@ -1000,6 +1003,7 @@ export type OperatorRuntimeOptions = Omit<
   /** The daemon stops up to so many milliseconds later, because the last words of a call are open. */
   onStopDelayed?(ms: number): void;
   objectiveBrain?: ObjectiveBrain;
+  messageBrain?: ObjectiveBrain;
   courierReceiptMail?: ControlServiceOptions["fastmailRead"];
   camera?: CameraSessions;
   analysisMode?: {
@@ -2866,17 +2870,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? "chat"
       : "work";
   };
-  /** For a request that the owner typed: what was said on other devices and on calls meanwhile. */
+  /** Work from a call needs the same conversation as the chat, including other devices. */
   const saidElsewhere = (
     { sessionId, taskId: asked, lane }: TaskDispatch,
     signed: readonly number[] = [],
-    isPromise = false,
   ) => {
     const generation = ledger.operatorGeneration(sessionId, lane)?.threadGeneration;
     if (!generation) return;
-    // The voice says what else a request from a call has to know, but not what the chat has done. A
-    // promise can come long after the call.
-    const isFromCall = !isPromise && ledger.delegationForTask(sessionId, asked) !== null;
     const mayTell = canPeekContext(sessionId);
 
     return (told: readonly unknown[], failed: ReturnType<typeof readFailedRequests>) => {
@@ -2888,7 +2888,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             sessionId,
             lane,
             threadId: `${sessionId}/${generation}`,
-            onlyOtherLane: isFromCall || !mayTell,
+            onlyOtherLane: !mayTell,
             isWithheld: !mayTell,
             // A request of the call brings what is said on it. The chat has none of that.
             withoutOwnCalls: lane === "work" && liveCallId(sessionId) !== undefined,
@@ -5762,6 +5762,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const beforeReset: ControlServiceOptions["beforeReset"] = async (command) => {
     const { sessionId, connectionEpoch } = command;
+    messageWakes?.clear();
     await ownPosts.stop();
     // Each lane can have one, and the Reset ends the threads of both.
     const unknown = runningIn(sessionId).filter(({ state }) => state === "indeterminate");
@@ -5871,6 +5872,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return duplicate ? { ...finalized, duplicate: true } : finalized;
     }
     const sessionIds = ledger.deletionSessionIds(operation.deletionOperationId);
+    messageWakes?.clear();
     await ownPosts.stop();
     for (const line of allLines) {
       const threadId = line.subscribed?.operator.target.threadId;
@@ -6835,7 +6837,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     sessionId: string,
     text: string,
     sources: Sources,
-    works: readonly Pick<EndedWork, "about" | "status">[],
+    works: readonly Pick<EndedWork, "about" | "status">[] | undefined,
     turnId = `own-post:${crypto.randomUUID()}` as string,
     objectives?: EventEnvelope["objectives"],
   ) {
@@ -6860,6 +6862,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
   }
 
+  function ownerSession(preferred?: string) {
+    if (preferred && ledger.conversation.isWithheld(preferred) === false && isOwnerThere(preferred))
+      return preferred;
+    const sessions = ledger.database.query<{ id: string }, []>(
+      "SELECT session_id AS id FROM conversation_legs WHERE kind='session' AND withheld=0 ORDER BY joined_at DESC, rowid DESC",
+    );
+    for (const { id } of sessions.iterate()) if (isOwnerThere(id)) return id;
+  }
+
   const purchases = ledger.objectives.purchases;
   const objectiveRunner =
     options.objectiveRunner ??
@@ -6876,18 +6887,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         postsInChat: () => ledger.ownWriting().enabled,
         deliver({ objective, check, message, failureSummary, eventId }) {
           const { id, title, origin } = objective;
-          const sessionId =
-            origin &&
-            ledger.conversation.isWithheld(origin.sessionId) === false &&
-            isOwnerThere(origin.sessionId)
-              ? origin.sessionId
-              : ledger.database
-                  .query<{ id: string }, []>(`
-              SELECT session_id AS id FROM conversation_legs
-              WHERE kind = 'session' AND withheld = 0 ORDER BY joined_at DESC
-            `)
-                  .all()
-                  .find((leg) => isOwnerThere(leg.id))?.id;
+          const sessionId = ownerSession(origin?.sessionId);
           if (!sessionId) throw new Error("No private conversation for this objective");
           const status =
             check.outcome === "failed"
@@ -6918,6 +6918,57 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           return () => service.resultSaved(sessionId, eventId);
         },
       }));
+
+  const { messageBrain } = options;
+  const canWrite = () => !closing && ledger.ownWriting().enabled;
+  const messageWakes =
+    messageBrain &&
+    new MessageWakes(ledger.database, {
+      available: () => canWrite() && whatsappAvailable(),
+      busy: () =>
+        isOwnerOnCall() || allLines.some((line) => !line.slot.free && !heldByApproval(line)),
+      onError: (error) => options.onError?.(error),
+      async run(messages, signal) {
+        const sessionId = ownerSession();
+        if (!sessionId) return;
+        const runId = "message-" + crypto.randomUUID();
+        const answer = await considerMessages({
+          brain: messageBrain,
+          runId,
+          signal,
+          messages,
+          reads: (id, bound) => ownerReads(options, ledger, { sessionId: id, signal: bound }),
+          conversation() {
+            const conversation = readConversation(ledger.database, sessionId);
+            const checks = service.checkingNow();
+            return {
+              lines: conversation.lines,
+              checking: checks.map(({ title, goal }) => ({ title, goal })),
+              sources: joinSources([
+                conversation.sources(),
+                ...checks.map((check) => check.sources),
+              ]),
+            };
+          },
+          rules: () => ownerRules(sessionId),
+          timeZone: options.ownerClock?.timeZone,
+        });
+        const text = answer.message;
+        if (!text) return;
+        return {
+          save() {
+            if (
+              !canWrite() ||
+              isOwnerOnCall() ||
+              !isOwnerThere(sessionId) ||
+              ledger.conversation.isWithheld(sessionId) !== false
+            )
+              return;
+            return postToOwner(sessionId, text, answer.sources, undefined, `own-post:${runId}`);
+          },
+        };
+      },
+    });
 
   /** What she writes to the owner by herself once work has ended. */
   const ownPosts = new OwnPosts({
@@ -6961,8 +7012,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   });
 
   /** The owner sent a message in this session. Once she goes on, she is given her answers since. */
-  const stopWritingFor = (sessionId: string) =>
-    ownPosts.stop({ sessionId, after: ledger.sessionEventSequence(sessionId) });
+  const stopWritingFor = (sessionId: string) => {
+    messageWakes?.interrupt();
+    return ownPosts.stop({ sessionId, after: ledger.sessionEventSequence(sessionId) });
+  };
 
   /**
    * No call has this session any more, also after one that never got a line. What ended meanwhile,
@@ -7611,9 +7664,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ) =>
                   (news = newsForOperator(claimed, currentTrustTier === "owner", told, ...beside))
               : undefined;
-          const readSaid = isTold
-            ? saidElsewhere(claimed, wait?.hidden, promised !== undefined)
-            : undefined;
+          const readSaid = isTold ? saidElsewhere(claimed, wait?.hidden) : undefined;
           const readFailed = isTold ? failedRequests(claimed) : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
@@ -7631,10 +7682,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               isTold &&
               foregroundTools &&
               !inline &&
-              !currentPhoneTrust &&
-              (effectiveTrigger === "user" || allowVoicePlugins) &&
-              isPrivateTask(claimed) &&
-              isOwnerThere(claimed.sessionId)
+              (currentPhoneTrust
+                ? currentPhoneTrust.authState === "owner_unlocked"
+                : (effectiveTrigger === "user" || allowVoicePlugins) &&
+                  isPrivateTask(claimed) &&
+                  isOwnerThere(claimed.sessionId))
                 ? new ObjectiveTool(
                     ledger,
                     claimed,
@@ -7855,7 +7907,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     const failed = readFailed?.(told, results?.agentIds);
                     const said = readSaid?.(told, failed);
                     const late = joinLate(
-                      objectives?.brief(),
+                      !currentPhoneTrust || sessionAuthState(claimed.sessionId) === "owner_unlocked"
+                        ? objectives?.brief()
+                        : undefined,
                       canReachOtherWork && !lookup ? otherWorkFor(claimed) : undefined,
                       said,
                       failed,
@@ -10036,6 +10090,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onAppLeft: () => jobAlerts.appLeft(),
       // One that is under way posts nothing once this is off, and what it was to tell goes out raw.
       onOwnWritingChanged() {
+        messageWakes?.clear();
         void ownPosts.stop();
         drainSoon();
       },
@@ -10858,6 +10913,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             creatingOpenAiCalls.set(sessionId, creation);
             // The call comes first, and she may tell them there. It does not wait for this.
             if (isOwnersSession(sessionId)) {
+              messageWakes?.interrupt();
               void ownPosts.stop();
               jobAlerts.callStarted();
             }
@@ -12775,6 +12831,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** The same for a request on a call, which cannot wait in the queue. */
   async function makeWayForCall(): Promise<void> {
+    messageWakes?.interrupt();
     await ownPosts.stop();
     if (!isOwnCheck(workSlot.task)) return;
     await makeWay(lineOf.work);
@@ -13003,7 +13060,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             }
           : output;
       const newest = output.status === "partial" ? replies.at(-1) : undefined;
-      const open = newest ? addedSince(task, newest) : [];
+      const additions = newest ? additionsTo(task) : [];
+      const open = newest ? addedSince(task, newest, additions) : [];
+      // Pending words cannot settle this reply either, but the work has not taken them yet.
+      const pendingAdditions = additions
+        .flatMap(({ state, instruction }) => (state === "pending" ? [inOneLine(instruction)] : []))
+        .filter(Boolean);
       // One that was typed on a device that is withheld or was Reset since is blank.
       const added = open.map(({ instruction }) => inOneLine(instruction)).filter(Boolean);
       const kept = await options.openAiRealtime.sendFunctionOutput({
@@ -13011,7 +13073,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         providerCallId: delegation.providerCallId,
         ...withNotesToHer(
           task.sessionId,
-          { ...spoken, ...(added.length > 0 && { added }) },
+          {
+            ...spoken,
+            ...(added.length > 0 && { added }),
+            ...(pendingAdditions.length > 0 && { pendingAdditions }),
+          },
           repliesOf(task),
         ),
         createResponse: false,
@@ -13695,11 +13761,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /** What the owner added that a reply came too early to answer. */
-  const addedSince = (task: ActiveTask, reply: Reply) => {
+  const addedSince = (task: ActiveTask, reply: Reply, additions: DurableDelegationSteer[]) => {
     const until = answersUntil.get(reply);
     // Nobody knows which of them were lost, and those are not with the work.
     if (until === undefined || task.hasLostAddition) return [];
-    const additions = additionsTo(task);
     const last = additions.findIndex(({ steerId }) => steerId === until);
     const isTheirs = last >= 0 || until === task.commandId;
     // The daemon prompted that itself, and it is in no list but the one of what was accepted. After a
@@ -14135,6 +14200,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isAnswering = !lineOf.chat.slot.free && !heldByApproval(lineOf.chat);
     if (workSlot.free && !heads.length && !requestsOnCalls && !isAnswering) ownPosts.next();
     else ownPosts.heldUp(() => heldByApproval(lineOf.work) !== undefined);
+    if (!heads.length && !requestsOnCalls) messageWakes?.resume();
   }
 
   /** Tries the queue once the current caller has let go of the operator. */
@@ -16027,7 +16093,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const fresh = pending.filter(
       (u) =>
         holding.every((held) => held(u)) &&
-        recordWhatsApp(ledger, u, !!u.failed || plans.some((plan) => plan?.announce.has(u.key))),
+        recordWhatsApp(
+          ledger,
+          u,
+          !!u.failed || plans.some((plan) => plan?.announce.has(u.key)),
+          !calls.length &&
+            delivery !== "badge" &&
+            delivery !== "silent" &&
+            data.chat_kind === "direct"
+            ? messageWakes
+            : undefined,
+        ),
     );
     if (!fresh.length || delivery === "badge") return;
     const failed = fresh
@@ -18317,6 +18393,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     async close() {
       closing = true;
       jobAlerts.close();
+      messageWakes?.close();
       ownPosts.close();
       clearTimeout(cutShortTimer);
       episodeRefinerAbort.abort();

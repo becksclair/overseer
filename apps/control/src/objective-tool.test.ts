@@ -222,7 +222,7 @@ test("a request on the call starts one, chat can pause, resume, merge and stop i
   expect(ledger.objectives.list({ isOpen: true })).toEqual([]);
 });
 
-test("the phone line has neither the owner's brief nor the tool", async () => {
+test("an unauthenticated caller has neither the owner's brief nor the tool", async () => {
   const { ask, runtime, calls, fixture, ledger } = await owner();
   await ask("Keep looking for the rental.", startRequest);
   const sessionId = "phone";

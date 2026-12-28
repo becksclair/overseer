@@ -9,6 +9,7 @@ import { recalledSources } from "./hindsight-recall.ts";
 import type { Ledger } from "./ledger.ts";
 import { errandNotes } from "./live-context-briefing.ts";
 import { obsidianReadNoteToolName } from "./obsidian-read.ts";
+import { phoneReadNames } from "./phone-readings.ts";
 import type { ControlServiceOptions } from "./service.ts";
 import { pluginSources } from "./source-labels.ts";
 import { workerFiles } from "./worker-files.ts";
@@ -62,6 +63,7 @@ type Options = Pick<
   | "googleCalendarRead"
   | "hindsight"
   | "portableRead"
+  | "phoneReadings"
   | "ownerConnections"
 >;
 type Run =
@@ -131,7 +133,7 @@ function extraReads(
   return combineOperatorToolBindings([
     binding,
     {
-      tools: portable.tools.filter((tool) => !own.has(tool.name)),
+      tools: portable.tools.filter((tool) => !own.has(tool.name) && !phoneReadNames.has(tool.name)),
       async invoke(name, args, call) {
         const result = await portable.invoke(name, args, call);
         if (result.kind !== "result") return result;
@@ -176,6 +178,7 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
     options.googleCalendarRead?.bind(isCurrent),
     options.fastmailRead?.bind(isCurrent),
     options.gmailLabelRead?.bind(scope, isCurrent),
+    options.phoneReadings?.bind(),
     ...(options.ownerConnections?.(isCurrent) ?? []),
     ...("scope" in run
       ? [run.callCalendar?.bind(isCurrent)]
@@ -215,10 +218,12 @@ export function ownerFiles(
       text: z.string().optional(),
       folder: z
         .string()
-        .refine((value) =>
-          value
-            .split("/")
-            .every((part) => part.length > 0 && !part.startsWith(".") && !part.includes("\\")),
+        .refine(
+          (value) =>
+            !value.startsWith("/") &&
+            value
+              .split("/")
+              .every((part) => part === "." || (!part.startsWith(".") && !part.includes("\\"))),
         )
         .optional(),
     }),

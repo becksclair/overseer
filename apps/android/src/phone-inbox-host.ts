@@ -27,6 +27,7 @@ export type AndroidPhoneInboxHostOptions = {
   checkEligibility: () => boolean | Promise<boolean>;
   /** Shows a card that waits in the conversation. Returns whether it is still there. */
   showCard?: (cardId: string) => boolean;
+  showMessage?: (sessionId: string, item: PhoneInboxSnapshot["items"][number]) => Promise<void>;
   /** Native private notification presentation; snapshots are passed in memory only. */
   notifications?: AndroidPhoneInboxNotificationBridge;
   /** The mounted inbox loaded a current snapshot. */
@@ -110,7 +111,7 @@ export function phoneInboxNotificationTargetMatches(
         item.itemId === target.itemId &&
         // Reconnecting to its conversation marks a job's result read before the tap is handled.
         (item.state === "unread" ||
-          (item.job && item.state === "read") ||
+          ((item.job || item.kind === "assistant_message") && item.state === "read") ||
           // It says that the card was answered in the meantime.
           alertedCard(item) !== undefined),
     );
@@ -268,6 +269,11 @@ export function createAndroidPhoneInboxHost(
     if (controller === null || token !== mountToken) throw new Error(INTERRUPTED);
     if (!phoneInboxNotificationTargetMatches(snapshot, target)) return false;
     const item = snapshot.items.find(({ itemId }) => itemId === target.itemId);
+    if (item?.kind === "assistant_message" && item.sessionId && options.showMessage) {
+      controller.close();
+      await options.showMessage(item.sessionId, item);
+      return true;
+    }
     const cardId = item && alertedCard(item);
     if (cardId !== undefined && options.showCard?.(cardId)) return true;
     controller.open(

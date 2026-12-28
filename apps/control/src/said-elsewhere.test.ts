@@ -276,7 +276,7 @@ describe("a rule that the owner removed in Settings", () => {
     removeOne();
     minutes(1);
     const mac = threadOf(MAC);
-    // What a call hands over is not told of the other sessions.
+    // When access to other sessions is off, only the other lane of this one is read.
     exchange(MAC, "How is the weather?", "Dry.");
     const call = readSaidElsewhere(
       ledger.database,
@@ -1294,6 +1294,13 @@ test("each reply brings its sources without names, and what they count as", () =
     ],
     untrusted: ["background"],
   });
+  exchange(PHONE, "Any more?", "Nothing new.", [{ kind: "session" }, { kind: "mail" }]);
+  expect(mac.ask()!.untrusted).toEqual(["background"]);
+  exchange(PHONE, "Did you see the calculation?", "Yes.", [{ kind: "session" }]);
+  expect(mac.ask()).toMatchObject({
+    sources: [{ kind: "session", isCarried: true }],
+    untrusted: [],
+  });
   exchange(PHONE, "Good", "Yes.");
   expect(mac.ask()!.untrusted).toEqual([]);
   say(PHONE, "first", "user", "Hello there.");
@@ -1846,6 +1853,18 @@ const toldOnCall = (...of: Parameters<typeof readTyped>) =>
   readTyped(...of)!
     .text.split("\n")
     .find((line) => line.includes("Send the menu"));
+
+test("the context for a wake carries the kind of another device's sources without its identifiers", () => {
+  exchange(MAC, "Any news?", "The ferry runs today.", [
+    { kind: "mail", name: "Port office", ref: "port" },
+  ]);
+  expect(readConversation(ledger.database, PHONE).sources()).toEqual([
+    { kind: "mail", isCarried: true },
+  ]);
+  expect(readConversation(ledger.database, MAC).sources()).toEqual([
+    { kind: "mail", name: "Port office", ref: "port", isCarried: true },
+  ]);
+});
 
 describe("a call that starts", () => {
   test("knows what was typed elsewhere, without other calls and its own session", () => {

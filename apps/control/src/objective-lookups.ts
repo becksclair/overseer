@@ -51,6 +51,7 @@ const reserved = new Set<string>([
   "open_evidence",
   "open_kept_out",
   "finish_check",
+  "write_to_owner",
 ]);
 
 /** The shared owner binding admits only reads, including at the connected app boundary. */
@@ -62,7 +63,7 @@ export function objectiveLookups(options: {
   reads?: (id: string, signal: AbortSignal) => OperatorToolBinding;
 }) {
   return (
-    objective: Pick<Objective, "id" | "limits" | "revision">,
+    objective: Pick<Objective, "id" | "limits" | "revision"> | Pick<Objective, "id">,
     signal: AbortSignal,
     _origin?: ObjectiveOrigin | null,
     onSeen?: (current: Objective) => void,
@@ -82,7 +83,7 @@ export function objectiveLookups(options: {
         binding: places(options.search),
         effectOf: (name) => (name === "find_nearby_place" ? "read" : undefined),
       });
-    if (options.browse && options.purchases)
+    if ("limits" in objective && options.browse && options.purchases)
       offers.push(
         objectiveBrowser(options.browse, options.purchases, objective, undefined, onSeen),
       );

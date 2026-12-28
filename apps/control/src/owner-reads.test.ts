@@ -113,7 +113,7 @@ test.each(["typed", "call", "independent", "objective"])(
     });
     const binding =
       where === "objective"
-        ? chooseObjectiveTools(offers({ id: "run", limits: [], revision: 1 }, stop.signal))
+        ? chooseObjectiveTools(offers({ id: "run" }, stop.signal))
         : where === "independent"
           ? reads("run", stop.signal)
           : where === "typed"
@@ -149,10 +149,16 @@ test.each(["typed", "call", "independent", "objective"])(
     });
     mkdirSync(join(vault, "Recipes"));
     writeFileSync(join(vault, "Recipes", "Lunch.md"), "Soup");
-    expect(await read("find_vault_notes", { folder: "Recipes" })).toMatchObject({
-      data: { found: [{ path: "Lunch.md" }] },
-    });
-    expect(await read("find_vault_notes", { folder: "../" })).toMatchObject({ kind: "denied" });
+    for (const folder of ["Recipes", "Recipes/"])
+      expect(await read("find_vault_notes", { folder })).toMatchObject({
+        data: { found: [{ path: "Lunch.md" }] },
+      });
+    for (const folder of ["", "."])
+      expect(await read("find_vault_notes", { folder, text: "kiln" })).toMatchObject({
+        data: { found: [{ path: "Workshop.md" }] },
+      });
+    for (const folder of ["../", "Recipes/../", "/", "/Recipes", ".private"])
+      expect(await read("find_vault_notes", { folder })).toMatchObject({ kind: "denied" });
     expect(await read("find_vault_notes", { text: "kiln" })).toMatchObject({
       source: "obsidian",
       data: { found: [{ path: "Workshop.md" }] },

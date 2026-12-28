@@ -105,6 +105,7 @@ const KIND_LABELS: Record<PhoneInboxItemKind, string> = {
   auth_alert: "Auth alert",
   whatsapp: "WhatsApp",
   job_result: "Job",
+  assistant_message: "Message",
 };
 
 const JOB_LABELS: Record<NonNullable<PhoneInboxItem["job"]>["status"], string> = {
@@ -145,6 +146,7 @@ function isPast(isoTimestamp: string): boolean {
 
 function kindIcon(kind: PhoneInboxItemKind) {
   switch (kind) {
+    case "assistant_message":
     case "whatsapp":
       return <MessageSquare size={14} aria-hidden="true" />;
     case "call_summary":
@@ -314,7 +316,8 @@ export function PhoneInboxItemCard({
   onLoadAudio,
 }: PhoneInboxItemCardProps) {
   const isClosedCard = item.state === "acted" && alertedCard(item) !== undefined;
-  const canOpenConversation = item.job && item.sessionId && onOpenConversation;
+  const canOpenConversation =
+    (item.job || item.kind === "assistant_message") && item.sessionId && onOpenConversation;
   const [busyOperation, setBusyOperation] = useState<"action" | "review" | "delete" | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [error, setError] = useState<ItemError | null>(null);
@@ -470,7 +473,7 @@ export function PhoneInboxItemCard({
         <p className="phone-inbox__summary">
           This does not wait for you any more. It was answered, or it ended without an answer.
         </p>
-      ) : item.job ? (
+      ) : item.job || item.kind === "assistant_message" ? (
         <JobResult text={item.summary} openLink={openLink} />
       ) : (
         <p className="phone-inbox__summary" dir="auto">

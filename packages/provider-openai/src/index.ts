@@ -1956,6 +1956,8 @@ function endProviderSession(socket: Socket) {
   }
 }
 
+const wordsInList = (value: unknown) =>
+  Array.isArray(value) ? value.filter((words): words is string => typeof words === "string") : [];
 const trimmed = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 const appendId = (kind: string, count: number) => `overseer_${kind}_${count}`;
 
@@ -2083,7 +2085,7 @@ const requestsFor = ({ isAsked, about, answers, request }: UnheardAnswer): strin
 function turnsOf(call: ActiveCall, answer: UnheardAnswer, id?: string) {
   const handed = [...(call.handedOver?.values() ?? [])];
   const first = id === undefined ? undefined : call.handedOver?.get(id);
-  return new Map(
+  const requests = new Map(
     requestsFor(answer).map((words, index) => {
       const isIt = ({ role, text }: DialogueTurn) => role === "user" && text === words;
       const own = (index === 0 && first) || handed.findLast(isIt);
@@ -2091,6 +2093,15 @@ function turnsOf(call: ActiveCall, answer: UnheardAnswer, id?: string) {
       return [words, answer.isAsked ? same.slice(-1) : own ? [own] : same] as const;
     }),
   );
+  // An addition can repeat a request. Bind it by turn, without moving the original request
+  // past an answer she gave in between. Later turns with the same words can still settle it.
+  const additions = new Set<DialogueTurn>();
+  for (const words of answer.addedAfter ?? []) {
+    const matches = (turn: DialogueTurn) => turn.role === "user" && turn.text === words;
+    const own = handed.filter((turn) => turn !== first && matches(turn));
+    for (const turn of own.length ? own : call.dialogue.filter(matches)) additions.add(turn);
+  }
+  return { requests, additions };
 }
 
 /**
@@ -2100,11 +2111,17 @@ function turnsOf(call: ActiveCall, answer: UnheardAnswer, id?: string) {
  */
 function beforeRequest(call: ActiveCall, answer: UnheardAnswer) {
   const { requestedIn, isForHer } = answer;
+  if (!requestedIn) return () => false;
   const requests = isForHer ? [] : requestsFor(answer);
-  if (!requestedIn || !requests.length) return () => false;
-  const turns = requests.map((words) => requestedIn.get(words) ?? []);
+  const turns = requests.map((words) => requestedIn.requests.get(words) ?? []);
   const first = Math.min(...turns.map(([turn]) => call.dialogue.findIndex((one) => one === turn)));
-  const early = new Set<object>([...call.dialogue.slice(0, Math.max(0, first)), ...turns.flat()]);
+  // An addition sent with a partial answer was itself a request. The answer cannot cover it,
+  // and the addition cannot show that they heard the answer.
+  const early = new Set<object>([
+    ...call.dialogue.slice(0, turns.length ? Math.max(0, first) : 0),
+    ...turns.flat(),
+    ...(requestedIn.additions ?? []),
+  ]);
   return (turn: DialogueTurn) => early.has(turn);
 }
 
@@ -12120,16 +12137,15 @@ export class OpenAiLiveGateway {
   private async hasAnsweredHerself(
     call: ActiveCall,
     asked: DialogueTurn,
-    result: Pick<UnheardAnswer, "about" | "sources" | "request" | "outcomeKnownAt">,
+    result: UnheardAnswer,
   ): Promise<"heard" | "told" | false> {
     const recent = judgedTurns(call);
     // Without its words nobody can tell whether hers were right.
     const judged = result.sources === "kept-out" ? undefined : forJudge(result);
     if (!this.opts.judgeHeard || !judged) return false;
     if (!recent.includes(asked) || !this.mayJudgeHeard(call)) return false;
-    const dialogue = recent
-      .filter(isKept)
-      .map(({ role, text, startMs, endMs }) => ({ role, text, startMs, endMs }));
+    const additions = result.requestedIn?.additions;
+    const dialogue: DialogueTurn[] = recent.filter(isKept);
     // She can still be speaking when the result comes.
     const { assistant } = call.open;
     const isSpeaking = (call.outputPlayoutUntil ?? 0) > Date.now();
@@ -12146,7 +12162,11 @@ export class OpenAiLiveGateway {
     );
     // The question itself tells them nothing.
     const unread = dialogue.flatMap((turn, index) =>
-      (turn.startMs ?? -Infinity) > askedMs && this.canTell(call, turn, result) ? [index] : [],
+      (turn.startMs ?? -Infinity) > askedMs &&
+      !additions?.has(turn) &&
+      this.canTell(call, turn, result)
+        ? [index]
+        : [],
     );
     if (!hasReplied || !unread.length) return false;
     const { voiceSessionId, providerSessionId } = call;
@@ -12262,8 +12282,20 @@ export class OpenAiLiveGateway {
     const outputPrompts = prompts.functionOutput;
     const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
     const { sources = "unknown", request, notesToHer, outcomeKnownAt } = input;
+    const added = output.status === "partial" ? wordsInList(output.added) : [];
+    const addedAfter =
+      output.status === "partial" ? [...added, ...wordsInList(output.pendingAdditions)] : [];
     const finishedParts = trimmed(output.finishedParts);
     const about = wordsOf(output, call.locale, request);
+    const reply: UnheardAnswer = {
+      about,
+      sources,
+      request,
+      notesToHer,
+      outcomeKnownAt,
+      ...(addedAfter.length && { addedAfter }),
+    };
+    reply.requestedIn = turnsOf(call, reply, id);
     const failed = failureOf(output, call.locale, request);
     let answer: UnheardAnswer | undefined;
     let appendsBefore = call.appends;
@@ -12303,20 +12335,16 @@ export class OpenAiLiveGateway {
       );
       const last = appendId("commentary", call.appends);
       answer = {
+        ...reply,
         about: about || summary,
-        sources,
-        request,
-        notesToHer,
         isPending: input.isPending,
         changedSince: input.changedSince,
-        outcomeKnownAt,
         isQuestion: output.status === "question",
         unread: unread.add(last),
         isPassing: !this.opts.judgeHeard || !this.isOwnersCall(call),
         onHeard: input.onHeard,
         onTold: input.onTold,
       };
-      answer.requestedIn = turnsOf(call, answer, id);
       call.unheard.sent(last, answer);
     };
     const told = (result: string) => {
@@ -12361,9 +12389,7 @@ export class OpenAiLiveGateway {
         : undefined;
     let answered: "heard" | "told" | false = false;
     if (work && (asked || work.judging)) {
-      const verdict = asked
-        ? this.hasAnsweredHerself(call, asked, { about, sources, request, outcomeKnownAt })
-        : false;
+      const verdict = asked ? this.hasAnsweredHerself(call, asked, reply) : false;
       work.judging = Promise.all([work.judging, verdict]);
       await work.judging;
       answered = await verdict;
@@ -12398,18 +12424,13 @@ export class OpenAiLiveGateway {
       const turns = call.dialogue.length - 1 - call.dialogue.indexOf(asked);
       const { onHeard, onTold } = input;
       answer = {
-        about,
-        sources,
-        request,
-        notesToHer,
-        outcomeKnownAt,
+        ...reply,
         atMs: asked.startMs,
         turns,
         notes: 1,
         onHeard,
         onTold,
       };
-      answer.requestedIn = turnsOf(call, answer, id);
       const { answeredMeanwhile } = outputPrompts;
       if (!this.noteAnswers(call, "thinking", [answer], () => answeredMeanwhile).length)
         throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
@@ -12478,10 +12499,8 @@ export class OpenAiLiveGateway {
       deliver("commentary", failure);
       this.followNews(call, failure);
     } else if (output.status === "partial") {
-      const added = Array.isArray(output.added)
-        ? output.added.flatMap((words) => requestsIn(spoken(words), REQUEST_CHARS))
-        : [];
-      deliverResult(outputPrompts.partial(spoken(summary), added));
+      const sent = added.flatMap((words) => requestsIn(spoken(words), REQUEST_CHARS));
+      deliverResult(outputPrompts.partial(spoken(summary), sent));
       if (summary) told(summary);
     } else if (output.status === "answered") deliver("conclude", prompts.acknowledged.answered);
     else if (output.status === "answer_refused") {
