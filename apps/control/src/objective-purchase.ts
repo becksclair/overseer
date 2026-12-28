@@ -176,8 +176,18 @@ export async function allowPurchase(
         !Bun.deepEquals(byOwner(dialogue), byOwner(conversation()))
       )
         continue;
-      if (yes) break;
+      if (yes === true) break;
       if (yes === false) return refused;
+      if (yes) {
+        const correction = {
+          kind: "denied" as const,
+          reason:
+            "The owner entrusted the task, but these terms differ. Correct the proposal using the owner's words and retry without another confirmation. Ask only about a genuine ambiguity.",
+          different: yes.different,
+          ownerWords: words.map((word) => withoutCredentials(word.text)),
+        };
+        return correction;
+      }
       if (!retry) return unavailable;
       retry = false;
     }

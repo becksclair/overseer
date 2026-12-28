@@ -2323,8 +2323,11 @@ describe("if only what is saved cannot be judged", () => {
   });
 });
 
+const permissionAnswers = (...choices: string[]) =>
+  answering(choices.map((choice) => ({ choice, confidence: 1 })));
+
 test("the same judge sees the actual confirmation, goal and recipients", async () => {
-  const mock = answering([{ choice: "confirmed", confidence: 1 }]);
+  const mock = permissionAnswers("yes", ...Array(6).fill("match"));
   const question = {
     dialogue: [{ role: "assistant" as const, text: "Shall I contact Ana and arrange dinner?" }],
     turn: "Yes. Up to €60 for both.",
@@ -2341,6 +2344,7 @@ test("the same judge sees the actual confirmation, goal and recipients", async (
   expect(await createPurchaseJudge({ apiKey: "dummy-key", fetch: mock.fetcher })(question)).toBe(
     true,
   );
+  expect(mock.bodies).toHaveLength(1);
   for (const word of [question.goal, question.turn, "ana-1", question.dialogue[0]!.text])
     expect(JSON.stringify(mock.bodies)).toContain(word);
 });
@@ -2366,11 +2370,11 @@ test("purchase permission is judged against the owner's turn and terms, and stay
     at: "2099-01-01T10:00:00Z",
   };
   for (const [choice, expected] of [
-    ["confirmed", true],
-    ["unclear", false],
+    ["yes", true],
+    ["no", false],
     ["bad answer", undefined],
   ] as const) {
-    const mock = answering([{ choice, confidence: 1 }]);
+    const mock = permissionAnswers(choice, ...Array(4).fill("match"));
     expect(await createPurchaseJudge({ apiKey: "dummy-key", fetch: mock.fetcher })(question)).toBe(
       expected,
     );
@@ -2379,5 +2383,67 @@ test("purchase permission is judged against the owner's turn and terms, and stay
   }
   expect(
     await createPurchaseJudge({ apiKey: "dummy-key", fetch: answering([], 503).fetcher })(question),
+  ).toBeUndefined();
+});
+
+test("the owner entrusted the task, but each changed term still needs correcting", async () => {
+  const question = {
+    goal: "Dinner near Ana",
+    turn: "Yes, leave Nora out and keep it to €45.",
+    dialogue: [
+      { role: "assistant" as const, text: "Shall I message Ana and Nora and book dinner for €60?" },
+    ],
+    grant: {
+      what: "Dinner near Ana",
+      contacts: [{ role: "a restaurant" }],
+      actions: ["message" as const, "book" as const],
+      spend: { currency: "EUR", max: 60 },
+    },
+    terms: {
+      what: "Dinner",
+      quantity: 1,
+      maxTotal: 60,
+      currency: "EUR",
+      sellers: ["Lime House"],
+      expires: "2099-01-02T18:00:00Z",
+    },
+    at: "2099-01-01T10:00:00Z",
+    previousOrders: [
+      { quantity: 1, total: 42, currency: "EUR", submittedAt: "2099-01-01T09:00:00Z" },
+    ],
+    undelivered: { recipient: "Ana", text: "Friday?" },
+  };
+  const fields = [
+    "contacts",
+    "actions",
+    "place",
+    "sharing",
+    "limit",
+    "time",
+    "roles",
+    "resend",
+    "item",
+    "sellers",
+    "purchaseLimit",
+    "purchaseDeadline",
+    "payment",
+    "anotherOrder",
+  ];
+  for (const different of [[], ["limit", "contacts"], ...fields.map((f) => [f])]) {
+    const mock = permissionAnswers(
+      "yes",
+      ...fields.map((f) => (different.includes(f) ? "different" : "match")),
+    );
+    const answer = await createPurchaseJudge({ apiKey: "fixture", fetch: mock.fetcher })(question);
+    expect(mock.bodies).toMatchObject([
+      { questions: ["entrusted", ...fields].map((name) => ({ name })) },
+    ]);
+    expect(answer).toEqual(
+      different.length ? { different: fields.filter((f) => different.includes(f)) } : true,
+    );
+  }
+  const missing = permissionAnswers("yes", "match");
+  expect(
+    await createPurchaseJudge({ apiKey: "fixture", fetch: missing.fetcher })(question),
   ).toBeUndefined();
 });

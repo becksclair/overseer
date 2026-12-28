@@ -1,3 +1,4 @@
+import { createPurchaseJudge } from "@overseer/provider-openai";
 import { ObjectiveTool } from "./objective-tool.ts";
 import { afterEach, expect, test } from "bun:test";
 import type { ObjectiveGrant, ObjectiveResult } from "@overseer/protocol";
@@ -274,3 +275,86 @@ test("merging a limit into the goal retires work that predates it even without a
   expect(store.grants.permission(goal, "message")).toBeUndefined();
   expect(store.grants.permission(merged, "message")).toBeDefined();
 });
+
+test("the owner corrects the budget once, and Kate can correct the proposal on that turn", async () => {
+  const { ledger, store, id, revision } = setup();
+  const ownerWords = "Sí, pero baja el tope a 45 €.";
+  const turn = { sessionId: "owner", id: exchange(ledger, "owner", ownerWords, "Entendido.") };
+  const tool = new ObjectiveTool(
+    ledger,
+    { sessionId: "owner", lane: "work" },
+    () => turn,
+    () => false,
+  );
+  const ask = (max: number) =>
+    tool.invoke(
+      {
+        request: {
+          action: "allow_grant",
+          id,
+          expectedRevision: revision,
+          grant: { ...grant, spend: { currency: "EUR", max } },
+          next: { kind: "wake" },
+        },
+      },
+      [],
+      false,
+      async ({ grant: proposal }) =>
+        proposal?.spend?.max === 45 ? true : { different: ["limit"] },
+    );
+  expect(await ask(60)).toMatchObject({
+    kind: "denied",
+    ownerWords: [ownerWords],
+    different: ["limit"],
+  });
+  expect(store.grants.current(id)).toBeUndefined();
+  expect(await ask(45)).toMatchObject({ data: { ok: true } });
+  expect(store.grants.current(id)?.terms.spend?.max).toBe(45);
+});
+
+test.each(["timeout", "unavailable"])(
+  "confirmation %s leaves the goal without permission and explains the outage",
+  async (mode) => {
+    const { ledger, store, id, revision, author } = setup();
+    const tool = new ObjectiveTool(
+      ledger,
+      { sessionId: "owner", lane: "work" },
+      () => author.turn,
+      () => false,
+    );
+    let attempts = 0;
+    const judge = createPurchaseJudge({
+      apiKey: "fixture",
+      timeoutMs: 1,
+      fetch: (async (_url, init) => {
+        attempts++;
+        if (mode === "unavailable") return new Response(null, { status: 503 });
+        const deadline = init!.signal!;
+        deadline.throwIfAborted();
+        return new Promise<Response>((_, reject) =>
+          deadline.addEventListener("abort", () => reject(deadline.reason), { once: true }),
+        );
+      }) as typeof fetch,
+    });
+    const result = await tool.invoke(
+      {
+        request: {
+          action: "allow_grant",
+          id,
+          expectedRevision: revision,
+          grant,
+          next: { kind: "wake" },
+        },
+      },
+      [],
+      false,
+      judge,
+    );
+    expect(attempts).toBe(2);
+    expect(result).toMatchObject({
+      kind: "denied",
+      reason: expect.stringContaining("tell the owner the check failed and nothing was authorized"),
+    });
+    expect(store.grants.current(id)).toBeUndefined();
+  },
+);
