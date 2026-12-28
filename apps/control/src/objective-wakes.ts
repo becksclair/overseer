@@ -17,6 +17,7 @@ import {
 import {
   authorTurns,
   everythingBehind,
+  isHeld,
   objectiveSources,
   objectiveTurns,
   seenByOthers,
@@ -87,6 +88,7 @@ export type ObjectiveDelivery = (input: {
   objective: Objective;
   check: CheckRecord;
   message?: string;
+  failureSummary?: string;
   eventId: string;
 }) => () => void;
 
@@ -447,6 +449,24 @@ export class ObjectiveWakes {
       .transaction(() => {
         const current = this.#store.readable(id);
         if (!current) return;
+        if (decision.unfinished && isObjectiveOpen(current) && !isHeld(current)) {
+          // Carry over only observations. The owner may have changed both the goal and its next look.
+          const evidence = decision.progress?.evidence;
+          if (!isDue(current, record.dueAt)) {
+            const kept = this.#store.update(
+              id,
+              { expectedRevision: current.revision, evidence },
+              record.author,
+            );
+            if (!kept.ok) throw new Error(`Objective evidence refused: ${kept.reason}`);
+            return;
+          }
+          decision = {
+            revision: current.revision,
+            unfinished: decision.unfinished,
+            progress: { evidence },
+          };
+        }
         if (current.revision !== decision.revision || !isDue(current, record.dueAt)) {
           // A later answer may change the question this run was answering.
           this.#store.recordCheck(id, {
@@ -471,7 +491,9 @@ export class ObjectiveWakes {
           failed &&
           !!this.#runner.deliver &&
           !current.failureReported &&
-          (message ? !!decision.reportsFailure : !!current.failedChecks || !!current.unfinished);
+          (message
+            ? !!decision.reportsFailure
+            : !!current.failedChecks || current.unfinished?.bound === "time");
         const eventId = `own-post:objective:${id}:${record.runId}`;
         const next = decision.progress?.next;
         if (next?.kind === "waiting" && next.for === "owner") {
@@ -491,6 +513,7 @@ export class ObjectiveWakes {
             objective,
             check: record,
             message,
+            failureSummary: decision.failureSummary,
             eventId,
           });
       })

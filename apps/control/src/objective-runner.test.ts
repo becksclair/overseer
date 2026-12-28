@@ -44,7 +44,7 @@ const found = finish({
 
 async function shop(
   turns: Parameters<typeof reviewProvider>[0],
-  options: { until?: string; stall?: boolean; once?: boolean } = {},
+  options: { until?: string; stall?: boolean; once?: boolean; places?: boolean } = {},
 ) {
   const provider = reviewProvider(turns);
   onCleanup(provider.stop);
@@ -97,11 +97,16 @@ async function shop(
     "memory_retain",
   ];
   const offers = objectiveLookups({
+    search: options.places ? async () => [] : undefined,
     web: (addresses, maxLookupsPerCall) => {
       const web = createPublicWebVerifyBinding({
         addresses,
         maxLookupsPerCall,
         ownerResearch: true,
+        searchBackend: async () => ({
+          backend: "selftest-fixture",
+          results: [{ title: "Vale", url: page, snippet: "Closed" }],
+        }),
         dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
         fetch: (async (input) => {
           opened.push(String(input));
@@ -259,6 +264,7 @@ test("a fetch failure cannot settle the watch, and repeated trouble is reported 
   expect(await w.check(4)).toMatchObject({ failedChecks: 3, nextWakeAt: at(6) });
   expect(w.deliveries).toHaveLength(1);
   expect(w.deliveries[0]?.check.outcome).toBe("failed");
+  expect(w.deliveries[0]?.failureSummary).toBe("The page did not load");
 });
 
 test("an over-budget quote reaches the conversation and main phone once and the owner answers after restart", async () => {
@@ -605,37 +611,53 @@ test("a change of goal or resumption starts a fresh failure count", async () => 
   expect(w.read().failedChecks).toBeUndefined();
 });
 
-test("repeated identical lookups keep the last observation, back off and retain the alert", async () => {
-  const part = Array.from({ length: 25 }, () => look);
-  const fail = finish({ outcome: "failed", observation: "Network offline" });
-  const w = await shop(
-    [
-      ...finish({ observation: "Members only", next: { kind: "wake", at: at(1) } }),
-      ...part,
-      ...part,
-      ...part,
-      ...fail,
-      ...fail,
-    ],
-    { once: true },
-  );
-  await w.check(0);
-  const one = await w.check(1, "<p>First price</p>");
-  expect(one.latest?.text).toBe("Members only");
-  expect(one.nextWakeAt).toBe(new Date(Date.parse(at(1)) + 1).toISOString());
-  const two = await w.check(2, "<p>First price</p>");
-  expect(two.nextWakeAt).toBe(at(2.25));
-  expect(two.lastCheck?.outcome).toBe("failed");
-  expect(two.failureReported).toBe(true);
-  expect(two.evidence).toHaveLength(48);
-  const three = await w.check(2.25, "<p>First price</p>");
-  expect(three.nextWakeAt).toBe(at(2.75));
-  expect(three.failureReported).toBe(true);
-  await w.check(2.75);
-  await w.check(3.75);
-  expect(w.deliveries).toHaveLength(1);
-});
-
+test.each(["query", "counter", "place"])(
+  "repeated timeouts after a changing %s back off and alert once",
+  async (kind) => {
+    let turn = 0;
+    const w = await shop(
+      () => {
+        turn++;
+        if (turn % 2 === 0) {
+          jest.advanceTimersByTime(180000);
+          return { text: "Cut off." };
+        }
+        if (kind === "query")
+          return { calls: [{ name: "public_web_search", args: { query: "Vale shoes " + turn } }] };
+        if (kind === "place")
+          return {
+            calls: [
+              {
+                name: "find_nearby_place",
+                args: { query: "Vale", center: { latitude: 44, longitude: 10 } },
+              },
+            ],
+          };
+        return look;
+      },
+      { once: true, places: true },
+    );
+    jest.useFakeTimers();
+    try {
+      const first = await w.check(0, "<p>First price, visitor 1</p>");
+      expect(first.nextWakeAt).toBe(new Date(opening + 1).toISOString());
+      expect(first.unfinished).toEqual({ bound: "time", stretches: 1 });
+      const two = await w.check(2, "<p>First price, visitor 2</p>");
+      expect(two.nextWakeAt).toBe(at(2.25));
+      expect(two.lastCheck?.outcome).toBe("failed");
+      expect(two.failureReported).toBe(true);
+      expect(two.evidence).toHaveLength(2);
+      const three = await w.check(2.25, "<p>First price, visitor 3</p>");
+      expect(three.nextWakeAt).toBe(at(2.75));
+      expect(three.failureReported).toBe(true);
+      expect(three.unfinished?.stretches).toBe(3);
+      expect(w.deliveries).toHaveLength(1);
+      expect(w.deliveries[0]?.failureSummary).toBeUndefined();
+    } finally {
+      jest.useRealTimers();
+    }
+  },
+);
 test("a pending question restated in next stays linked to the original post", async () => {
   const ask = finish({
     observation: "Over budget",
@@ -706,7 +728,7 @@ test("news on a failed look leaves an outage alert due if checks keep failing", 
   expect(w.deliveries.map((item) => item.message)).toEqual([message, undefined]);
 });
 
-test("new evidence across stretches is progress and an owner edit keeps the raw lookups", async () => {
+test("lookup limits keep the last observation and evidence across stretches and an owner edit", async () => {
   const part = Array.from({ length: 25 }, () => look);
   const turns = [...part, ...part, ...part, ...found];
   const w = await shop(() => {
@@ -718,15 +740,47 @@ test("new evidence across stretches is progress and an owner edit keeps the raw 
       );
     return turns.shift();
   });
+  expect(
+    w.store.update(
+      w.id,
+      { expectedRevision: w.read().revision, latest: { text: "Members only" } },
+      { by: "user" },
+    ).ok,
+  ).toBe(true);
   for (const hour of [0, 1, 2]) {
-    const result = await w.check(hour, "<p>New offer " + hour + "</p>");
+    const result = await w.check(hour, "<p>The same offer</p>");
+    expect(result.latest?.text).toBe("Members only");
     expect(result.failedChecks).toBeUndefined();
     expect(result.nextWakeAt).toBe(hour === 0 ? new Date(opening + 1).toISOString() : at(hour));
     expect(result.evidence).toHaveLength(24 * (hour + 1));
+    expect(result.unfinished).toEqual({ bound: "tools", stretches: hour + 1 });
   }
   expect(w.read().goal).toBe("Only size 42");
   expect(w.deliveries).toEqual([]);
   const done = await w.check(3);
   expect(done.state).toBe("done");
   expect(w.deliveries.map((d) => d.message)).toEqual([posted]);
+});
+
+test("an owner edit that reschedules a look keeps the observations and the new time", async () => {
+  const turns = Array.from({ length: 25 }, () => look);
+  const w = await shop(() => {
+    if (turns.length === 1)
+      w.store.update(
+        w.id,
+        {
+          expectedRevision: w.read().revision,
+          goal: "Only size 41",
+          next: { kind: "wake", at: at(12) },
+        },
+        { by: "user" },
+      );
+    return turns.shift();
+  });
+  const result = await w.check(0, "<p>Before the edit</p>");
+  expect(result.goal).toBe("Only size 41");
+  expect(result.nextWakeAt).toBe(at(12));
+  expect(result.evidence).toHaveLength(24);
+  expect(result.failedChecks).toBeUndefined();
+  expect(w.deliveries).toEqual([]);
 });

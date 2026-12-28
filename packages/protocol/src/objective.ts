@@ -177,7 +177,12 @@ export const objectiveSchema = z
     /** The owner already heard about this outage, through chat or the service alert. */
     failureReported: z.literal(true).optional(),
     /** The last stretch saved lookups but did not settle the check. */
-    unfinished: z.literal(true).optional(),
+    unfinished: z
+      .strictObject({
+        stretches: z.number().int().positive(),
+        bound: z.enum(["time", "tools"]),
+      })
+      .optional(),
     result: learnedSchema.optional(),
     /** The objective that has its work now. It stands for a result. */
     mergedInto: id.optional(),
