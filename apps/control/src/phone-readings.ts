@@ -68,7 +68,8 @@ export class PhoneReadings {
   ) {}
 
   accept(id: string, { kind, revision, reading, canRefresh }: Update) {
-    if (!this.isOwnerPhone(id)) return false;
+    // A device moved to the phone line can still withdraw its own old copy.
+    if (reading !== null && !this.isOwnerPhone(id)) return false;
     const updated = this.database
       .query(`
       INSERT INTO phone_readings(device_id, kind, revision, reading, can_refresh)

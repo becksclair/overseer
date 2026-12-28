@@ -58,6 +58,28 @@ public class HandoffDeliveryTest {
         assertEquals(List.of("PUT /v1/android/devices/self/reading " + reading), events);
     }
 
+    @Test public void aWithdrawalKeepsRetryingUntilTheDaemonAcknowledgesIt() throws Exception {
+        OkHttpClient offline = new OkHttpClient.Builder().addInterceptor(chain -> {
+            throw new java.io.IOException("No connection");
+        }).build();
+        OkHttpClient unavailable = new OkHttpClient.Builder().addInterceptor(chain ->
+            new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(503).message("Offline").body(ResponseBody.create("", MediaType.get("application/json")))
+                .build()).build();
+        for (String kind : List.of("calendar", "location")) {
+            for (int attempt = 1; attempt <= 20; attempt++) {
+                JSONObject withdrawal = PhoneReading.update(kind, attempt, false, false, null);
+                assertEquals(HandoffWorker.Result.retry(), HandoffWorker.share(
+                    attempt % 2 == 0 ? offline : unavailable, device, withdrawal));
+            }
+            assertEquals(HandoffWorker.Result.success(),
+                HandoffWorker.share(client, device, PhoneReading.update(kind, 21, false, false, null)));
+            // A missing fix or query is not a withdrawal and follows ordinary retry handling.
+            assertThrows(java.io.IOException.class, () -> HandoffWorker.share(offline, device,
+                PhoneReading.update(kind, 22, true, true, null)));
+        }
+    }
+
     @Test public void acknowledgesOnlyAfterPostingTheAuthenticatedWalkingDestination() throws Exception {
         HandoffWorker.deliver(client, device, ID, handoff -> {
             events.add("post " + handoff.action().label() + " " + handoff.action().mapsUri());

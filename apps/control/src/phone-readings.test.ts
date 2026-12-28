@@ -204,6 +204,10 @@ test.each(["revoked", "line"])(
     f.clock.timeout.abort();
     expect(await pending).toMatchObject({ kind: "unavailable" });
     expect(await f.put({ ...location, revision: 2 })).toBe(403);
+    expect(await f.put({ ...location, reading: null, revision: 3 })).toBe(
+      how === "line" ? 204 : 403,
+    );
+    f.clock.line = false;
     expect(f.bind().tools.map((tool) => tool.name)).not.toContain("read_phone_location");
   },
 );

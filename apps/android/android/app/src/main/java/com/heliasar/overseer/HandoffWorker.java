@@ -116,7 +116,7 @@ public final class HandoffWorker extends Worker {
                     || PhoneReading.LAST.equals(operation)) {
                 JSONObject update = PhoneReading.read(context, pairing, operation, getRunAttemptCount() == 0);
                 if (!isStopped() && pairing.equals(SecureCredentialPlugin.pairing(context)))
-                    share(Network.HTTP, device, update);
+                    return share(Network.HTTP, device, update);
                 return Result.success();
             }
             if (INBOX.equals(operation)) {
@@ -176,9 +176,22 @@ public final class HandoffWorker extends Worker {
             .put("walkingDirections", token != null && walkingDirections));
     }
 
-    static void share(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, JSONObject reading)
+    static Result share(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, JSONObject reading)
             throws Exception {
-        request(client, device, DEVICE + "/reading", "PUT", reading);
+        try {
+            request(client, device, DEVICE + "/reading", "PUT", reading);
+            return Result.success();
+        } catch (Exception failure) {
+            // WorkManager persists this network-constrained job, with backoff, across process
+            // death and reboot. Never exhaust the ordinary handoff attempts on a withdrawal.
+            // Each attempt checks the pairing and reads today's sharing choice again.
+            if (reading.has("reading") && reading.isNull("reading")) {
+                if (failure instanceof SecureCredentialPlugin.HttpStatusException status && status.code == 401)
+                    return Result.success(); // Revocation already removed both copies.
+                return Result.retry();
+            }
+            throw failure;
+        }
     }
 
     static void deliver(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, String id,
