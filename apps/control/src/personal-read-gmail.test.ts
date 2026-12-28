@@ -3,6 +3,8 @@ import { chmod, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gmailLabelReadToolName } from "./gmail-label-read.ts";
+import { Ledger } from "./ledger.ts";
+import { ownerReads } from "./owner-reads.ts";
 import { configureGmailLabelRead } from "./personal-read-startup.ts";
 import { scopeOf, rejectionOf, tokenReply } from "./personal-read-fixture.ts";
 
@@ -214,4 +216,19 @@ test.each([
 ])("startup refuses %s without echoing secrets", async (_, contents) => {
   const { configure } = await fixture(contents);
   rejection(() => configure());
+});
+
+test("two independent runs of one session can each read the label once", async () => {
+  const { configure, gmail } = await fixture();
+  const ledger = new Ledger(":memory:");
+  using _ = { [Symbol.dispose]: () => ledger.close() };
+  const options = { gmailLabelRead: configure() };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const run = new AbortController();
+    const reads = ownerReads(options, ledger, { sessionId: "ongoing", signal: run.signal });
+    expect(await reads.invoke(gmailLabelReadToolName, {}, call)).toEqual(counts);
+    expect(await reads.invoke(gmailLabelReadToolName, {}, call)).toMatchObject({ kind: "denied" });
+    run.abort();
+  }
+  expect(gmail).toHaveLength(2);
 });
