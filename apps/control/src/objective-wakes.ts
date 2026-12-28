@@ -77,6 +77,8 @@ export type PreparedObjectiveRun = {
    * here, so that all that is behind it also stands behind what the run writes.
    */
   read: (id?: string) => Objective | undefined;
+  /** New evidence since the run last looked, while the owner's instructions still hold. */
+  newFacts?: (revision: number) => Objective | undefined;
   /**
    * All of this objective, for a run that cannot do without what is kept out. From then on
    * everything that it writes is kept out too.
@@ -927,6 +929,20 @@ export class ObjectiveWakes {
             signal: call.signal ? AbortSignal.any([signal, call.signal]) : signal,
           });
         },
+      },
+      newFacts: (revision) => {
+        const current = this.#store.readable(id);
+        if (
+          !current ||
+          current.revision <= revision ||
+          this.#store.ownerRevision(id) > revision ||
+          !isObjectiveOpen(current) ||
+          isHeld(current)
+        )
+          return;
+        const shown = seenByOthers(current, { withPlan: true });
+        run.seen.push(shown);
+        return shown;
       },
       read: (wanted = id) =>
         read(wanted, (current) => seenByOthers(current, { withPlan: wanted === id })),

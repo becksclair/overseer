@@ -268,6 +268,21 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
     const { origin, tools, runId, dueAt } = run;
     let { objective } = run;
     let opened: Objective | undefined;
+    const newFacts = () => {
+      if (run.orderOnly) return;
+      const current = run.newFacts?.(objective.revision);
+      if (!current) return;
+      objective = current;
+      opened = undefined;
+      const sources = objectiveSources(current);
+      read.push(sources);
+      return {
+        kind: "untrusted",
+        source: "objective",
+        sourceLabels: sources,
+        data: previewLookups(current),
+      };
+    };
     const isLastLook = () => !!objective.until && objective.until <= run.claimedAt;
     const admit = () => !signal.aborted;
     const post = (proposal: ObjectiveRunResult) =>
@@ -364,6 +379,14 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
       ],
       async invoke(name, args, call) {
         if (!admit() || call.signal?.aborted || decision) return denied("This check is over");
+        const update = newFacts();
+        if (update)
+          return {
+            submitted: false,
+            reason:
+              "New information arrived before this action. Reconsider using the updated goal.",
+            update,
+          };
         if (name !== FINISH && ++calls > CALLS) {
           exhausted = true;
           if (!pending) budget.abort("tools");
@@ -549,7 +572,8 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
           });
           signal.throwIfAborted();
           observe(name, args, result);
-          return result;
+          const changed = newFacts();
+          return changed ? { result, update: changed } : result;
         } finally {
           pending--;
           if (!pending && exhausted) budget.abort("tools");

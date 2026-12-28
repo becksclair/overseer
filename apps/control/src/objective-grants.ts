@@ -30,7 +30,7 @@ export function checkWithdrawals(db: Database, id: string) {
 export class ObjectiveGrants {
   constructor(
     private readonly db: Database,
-    private readonly store: Pick<ObjectiveStore, "readable">,
+    private readonly store: Pick<ObjectiveStore, "readable" | "ownerRevision">,
     private readonly now = Date.now,
   ) {
     db.exec(`CREATE TABLE IF NOT EXISTS objective_grants (
@@ -75,12 +75,12 @@ export class ObjectiveGrants {
     return { ...objective, limits: [...objective.limits.map(archiveGrant), limit] };
   }
 
-  /** New notes require reconsideration at dispatch, but do not withdraw a running errand. */
+  /** The owner can change instructions while a run or an outbound call is waiting. */
   permission(objective: Snapshot, action?: Action) {
     const live = this.current(objective.id);
     if (
       !live ||
-      live.revision !== objective.revision ||
+      this.store.ownerRevision(objective.id) > objective.revision ||
       !objective.limits.some((l) => l.id === live.id && l.grant) ||
       (action && !live.terms.actions.includes(action))
     )

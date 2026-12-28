@@ -103,7 +103,7 @@ export function forgetPhonePurchases(db: Database, sessionId: string) {
 export class ObjectivePurchases {
   constructor(
     private readonly db: Database,
-    private readonly store: Pick<ObjectiveStore, "readable">,
+    private readonly store: Pick<ObjectiveStore, "readable" | "ownerRevision">,
     private readonly now = Date.now,
   ) {
     db.exec(`CREATE TABLE IF NOT EXISTS objective_purchases (
@@ -370,8 +370,10 @@ export class ObjectivePurchases {
       const grant = this.permission(objective);
       if (!grant || signal.aborted)
         return denied("No current permission. Check any outstanding order first.");
-      // A note need not withdraw permission. It does mean the offer must be judged with that note.
-      const current = this.changedSince(objective.id, objective.revision);
+      // An owner correction needs reconsideration. Recording a result does not revoke the order.
+      const current =
+        this.store.ownerRevision(objective.id) > objective.revision &&
+        this.changedSince(objective.id, objective.revision);
       if (current)
         return {
           kind: "changed" as const,

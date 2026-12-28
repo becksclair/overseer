@@ -57,7 +57,7 @@ function setup() {
   };
 }
 
-test("only the owner's turn grants authority, bound to this revision and exact contact", () => {
+test("only the owner grants authority, bound to their latest instructions and the exact contact", () => {
   const { store, id, revision, allow } = setup();
   expect(
     store.allowGrant(id, { grant, expectedRevision: revision }, { by: "kate", sources: [] }),
@@ -78,6 +78,16 @@ test("only the owner's turn grants authority, bound to this revision and exact c
       { by: "kate", sources: [] },
     ),
   );
+  expect(grants.permission(current)?.terms).toEqual(grant);
+  expect(store.ownerRevision(id)).toBe(current.revision);
+  const updated = ok(
+    store.update(
+      id,
+      { expectedRevision: store.read(id)!.revision, latest: { text: "Friday only" } },
+      { by: "user" },
+    ),
+  );
+  expect(store.ownerRevision(id)).toBe(updated.revision);
   expect(grants.permission(current)).toBeUndefined();
 });
 

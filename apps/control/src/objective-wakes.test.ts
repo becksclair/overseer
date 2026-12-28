@@ -2144,3 +2144,52 @@ describe("receipts from an errand", () => {
     expect(w.errors).toEqual([]);
   });
 });
+
+test("the running goal sees fresh facts and its own receipts without losing the owner's instruction", async () => {
+  const w = world();
+  const id = await w.create({});
+  const run = w.runs[0]!;
+  const { revision } = run.objective;
+  w.store.recordReceipt(id, { receiptId: "observed", text: "A table is free.", observed: true });
+  expect(w.store.nextReceipt(id)).toBeNull();
+  const checked = run.newFacts!(revision)!;
+  expect(checked.evidence.at(-1)?.text).toBe("A table is free.");
+  expect(w.store.ownerRevision(id)).toBe(revision);
+  expect(run.newFacts!(checked.revision)).toBeUndefined();
+  await run.finish({
+    ...saw("Heard"),
+    decision: {
+      revision: checked.revision,
+      progress: { next: { kind: "waiting", for: "person", text: "Waiting for Ana" } },
+    },
+  });
+  await w.restart(2);
+  expect(w.runs).toHaveLength(1);
+  expect(w.store.ownerRevision(id)).toBe(revision);
+  await w.update(id, { latest: { text: "Friday only" } }, w.asked("Friday only, please."));
+  expect(w.store.ownerRevision(id)).toBe(w.read(id).revision);
+  expect(w.errors).toEqual([]);
+});
+
+test("the first reply arrives during a check and still has its own wake after restart", async () => {
+  const w = world();
+  const id = await w.create({});
+  const run = w.runs[0]!;
+  w.store.recordReceipt(id, { receiptId: "ana", text: "Friday instead!" });
+  const current = run.newFacts!(run.objective.revision)!;
+  expect(current.evidence.at(-1)?.text).toBe("Friday instead!");
+  await run.finish({
+    ...saw("Asked Ana"),
+    decision: {
+      revision: current.revision,
+      progress: { next: { kind: "waiting", for: "person", text: "Waiting for Ana" } },
+    },
+  });
+  await w.restart(2);
+  expect(w.runs[1]?.receipt?.receiptId).toBe("ana");
+  await w.runs[1]!.finish(saw("Heard"));
+  await w.restart(3);
+  expect(w.store.nextReceipt(id)).toBeNull();
+  expect(w.runs).toHaveLength(2);
+  expect(w.errors).toEqual([]);
+});

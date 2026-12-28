@@ -242,8 +242,23 @@ export class ObjectiveStore {
       PRIMARY KEY (objective_id, receipt_id)
     ) STRICT;
     CREATE INDEX IF NOT EXISTS pending_objective_receipts ON objective_receipts(objective_id) WHERE pending=1`);
+    database.exec(`CREATE TABLE IF NOT EXISTS objective_owner_revisions (
+      objective_id TEXT PRIMARY KEY REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL
+    ) STRICT`);
     this.grants = new ObjectiveGrants(database, this, () => now().getTime());
     this.purchases = new ObjectivePurchases(database, this, () => now().getTime());
+  }
+
+  /** Only a change by the owner supersedes instructions. Evidence and reports have their own revisions. */
+  ownerRevision(id: string): number {
+    return (
+      this.#database
+        .query<{ revision: number }, [string]>(
+          "SELECT revision FROM objective_owner_revisions WHERE objective_id=?",
+        )
+        .get(id)?.revision ?? 0
+    );
   }
 
   /** Not there while the move to the main conversation could not be made. */
@@ -288,6 +303,8 @@ export class ObjectiveStore {
       reply?: { chatId: string; messageId: string };
       fallback?: string;
       explain?: boolean;
+      /** The running check is already looking at this result. */
+      observed?: boolean;
     },
   ): boolean {
     return inOneTransaction(this.#database, () => {
@@ -319,7 +336,8 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: "overseer",
       };
-      this.#save(this.#wakeForReceipt(changed, now));
+      if (receipt.observed) this.received(id, fact.id);
+      this.#save(receipt.observed ? changed : this.#wakeForReceipt(changed, now));
       return true;
     });
   }
@@ -748,9 +766,16 @@ export class ObjectiveStore {
         !isDiscarded
       ) {
         this.received(id, check.receipt);
-        if (this.nextReceipt(id) && isObjectiveOpen(checked) && !isHeld(checked))
-          return this.#save(this.#wakes({ ...checked, nextWakeAt: now }, now));
       }
+      // A receipt can arrive after this check took its snapshot, including the first reply.
+      if (
+        outcome === "completed" &&
+        !check.unfinished &&
+        isObjectiveOpen(checked) &&
+        !isHeld(checked) &&
+        this.nextReceipt(id)
+      )
+        return this.#save(this.#wakes({ ...checked, nextWakeAt: now }, now));
       if (check.unfinished && outcome === "completed" && isDue(checked, check.dueAt)) {
         // This is still the same look, even on the end date. Preserve any question and cadence.
         const nextWakeAt = new Date(
@@ -786,6 +811,11 @@ export class ObjectiveStore {
         )
           throw new Refused({ ok: false, reason: "source_unavailable" });
         const made = work(this.#now().toISOString());
+        if (this.#isOwner(author))
+          this.#database
+            .query(`INSERT INTO objective_owner_revisions VALUES (?,?)
+            ON CONFLICT(objective_id) DO UPDATE SET revision=excluded.revision`)
+            .run(made.objective.id, made.objective.revision);
         return { ok: true as const, ...made, objective: shownTo(author, made.objective) };
       });
     } catch (error) {
