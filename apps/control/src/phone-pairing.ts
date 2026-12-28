@@ -126,6 +126,21 @@ function retirePhone(ledger: Ledger, old: string, deviceId: string, now: number)
   return { deviceId: old, sessionIds };
 }
 
+export function resolveSolePendingPhone(
+  ledger: Ledger,
+  settings: PhoneLineSettingsRecord,
+  environmentId: string | null,
+) {
+  const active = phones(ledger);
+  const sole = active[0];
+  if (
+    active.length === 1 &&
+    sole?.pending &&
+    assignOnlyPhone(ledger, settings, environmentId, sole.deviceId)
+  )
+    clearPhoneChoice(ledger, sole.deviceId);
+}
+
 export function reportPhoneCapabilities(
   ledger: Ledger,
   deviceId: string,
@@ -151,16 +166,7 @@ export function reportPhoneCapabilities(
         `)
         .run(canCall ? 1 : 0, key, deviceId, key, deviceId);
       if (!result.changes) return;
-      if (!canCall) {
-        const active = phones(ledger);
-        const sole = active[0];
-        if (
-          active.length === 1 &&
-          sole?.pending &&
-          assignOnlyPhone(ledger, previous, environmentId, sole.deviceId)
-        )
-          clearPhoneChoice(ledger, sole.deviceId);
-      }
+      if (!canCall) resolveSolePendingPhone(ledger, previous, environmentId);
       return { previous, saved: ledger.phoneLineSettings() };
     })
     .immediate();

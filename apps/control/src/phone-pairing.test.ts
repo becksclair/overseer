@@ -27,6 +27,7 @@ function fixture(environmentId?: string, phoneLinePassphrase?: PhoneLinePassphra
     },
     exchangeAndroidEnrollment: (request, env) =>
       ledger.enrollAndroidDevice(request, Date.now(), env),
+    revokeAndroidDevice: (id) => ledger.revokeAndroidDevice(id),
     onAndroidDeviceRevoked: (id) => {
       revoked.push(id);
     },
@@ -81,7 +82,12 @@ function fixture(environmentId?: string, phoneLinePassphrase?: PhoneLinePassphra
       headers: { authorization },
       body: JSON.stringify(body),
     });
-  return { ledger, bridge, send, settings, enroll, revoked, report };
+  const remove = (deviceId: string) =>
+    fetch(`${base}/android/devices/${deviceId}`, {
+      method: "DELETE",
+      headers: { authorization: "admin" },
+    });
+  return { ledger, bridge, send, settings, enroll, revoked, report, remove };
 }
 
 test("only a calling phone can set up outbound calls automatically", async () => {
@@ -433,6 +439,34 @@ test("an admin save cannot dismiss a question that arrives during its snapshot",
   resume();
   expect((await saving).status).toBe(200);
   expect((await settings(third.credential)).routing?.pendingDeviceId).toBe(third.deviceId);
+});
+
+test("removing the other candidate resolves a pending phone and updates live routing", async () => {
+  const { bridge, enroll, settings, remove } = fixture();
+  const old = await enroll("Old", { canCall: true });
+  const next = await enroll("New", { canCall: true });
+  expect((await settings(next.credential)).routing?.choices).toHaveLength(2);
+  expect((await remove(old.deviceId)).status).toBe(200);
+  const resolved = await settings(next.credential);
+  expect(resolved.routing).toBeUndefined();
+  expect(resolved.outboundCompanionDeviceId).toBe(next.deviceId);
+  expect(bridge.outboundCompanionDeviceId()).toBe(next.deviceId);
+});
+
+test("removing the chosen phone does not switch calls to a phone the owner declined", async () => {
+  const { enroll, settings, send, remove } = fixture();
+  const chosen = await enroll("Chosen", { canCall: true });
+  const other = await enroll("Other", { canCall: true });
+  const { revision } = await settings(other.credential);
+  expect(
+    (await send("admin", { expectedRevision: revision, deviceId: chosen.deviceId })).status,
+  ).toBe(200);
+  const before = await settings();
+  expect((await remove(chosen.deviceId)).status).toBe(200);
+  expect(await settings()).toMatchObject({
+    revision: before.revision,
+    outboundCompanionDeviceId: chosen.deviceId,
+  });
 });
 
 test("an unassigned legacy tablet cannot be retired and reporting it resolves the sole phone", async () => {
