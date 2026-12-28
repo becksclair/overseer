@@ -496,7 +496,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     `A code or number you just said came out wrong, though you meant it right. What you meant: "${said}" What they heard: "${heard}" The one to put right: "${code}" They may be writing down the wrong one, so correct it now in your own words, the way you would catch any slip of the tongue. If they already have it right, leave it.`,
 
   folded:
-    "This handoff started nothing of its own. What you were last told about these words stands. No separate reply.",
+    "This handoff started nothing of its own. Whatever you were last told about these words, if anything, still stands. No separate reply.",
   foldedInto: {
     completed:
       "This was taken up together with the earlier request, and that work is done. What came of it follows. No separate reply.",

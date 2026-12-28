@@ -45,6 +45,8 @@ import {
   type ChangeByHand,
   changesByHand,
   lastRuleChange,
+  type OwnerSaid,
+  type RefusedChange,
   type RuleWord,
   type SaveOutdated,
   removalTimes,
@@ -1670,6 +1672,46 @@ export function readTypedSince(database: Database, readerId: string, since: stri
       ),
     given: givenIn(typed),
   };
+}
+
+/**
+ * What the owner said where a change of a rule was refused, by rule, oldest first. Only where this
+ * session may know every part of it: one that is missing can turn the rest around. `mayTell`: it is
+ * told what was said in others. `given` is for the record of what its thread was lent.
+ */
+export function readRefusedWords(
+  database: Database,
+  readerId: string,
+  refused: readonly RefusedChange[],
+  mayTell: boolean,
+): { said: ReadonlyMap<string, readonly OwnerSaid[]>; given: Opened[] } {
+  const said = new Map<string, OwnerSaid[]>();
+  const shown: (Said & { isGiven: boolean })[] = [];
+  if (refused.length === 0 || !hasLegs(database)) return { said, given: [] };
+  const conversationId = mayTell ? conversationOf(database, readerId) : undefined;
+  const more = conversationId === undefined ? moreInSession : moreByPeek;
+  const read = ({ sessionId, sequence }: RefusedChange["words"][number]) => {
+    const isOwn = sessionId === readerId;
+    if (!isOwn && (!conversationId || conversationOf(database, sessionId) !== conversationId))
+      return [];
+    const [turn] = readSharedTurns(database, sessionId, { sequences: [sequence] }).turns;
+    if (turn?.message.role !== "user") return [];
+    const { createdAt: at, laterWordsNotShown } = turn.message;
+    const whole = scrubOwnerPointerText(turn.message.text, { preserveNewlines: true });
+    if (!whole) return [];
+    const { text, more: rest } = beginning(whole, MESSAGE_BYTES, at, more);
+    const words = [text, rest && `(${rest})`, laterWordsNotShown && LATER_WORDS_NOT_SHOWN];
+    // What was typed here is the session's own, and not something that a thread of it read.
+    const isGiven = !isOwn || turn.event.type !== "TaskAccepted";
+    return [{ sessionId, sequence, isGiven, at, words: words.filter(Boolean).join(" ") }];
+  };
+  for (const { ruleId, words } of refused) {
+    const parts = words.flatMap(read);
+    if (parts.length < words.length) continue;
+    shown.push(...parts);
+    said.set(ruleId, [...(said.get(ruleId) ?? []), ...parts.toSorted(byTime)]);
+  }
+  return { said, given: givenIn(shown) };
 }
 
 /** When the owner said or wrote something in a conversation since a time, shown to a model or not. */

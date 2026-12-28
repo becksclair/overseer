@@ -8,6 +8,7 @@ import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
 import { type FunctionCall, type LiveGatewayOptions, OpenAiLiveGateway } from "./index.ts";
 import type { HeardJudge, HeardVerdict } from "./intent.ts";
+import { openAiPrompts } from "./prompts/index.ts";
 
 ownClock();
 
@@ -527,6 +528,34 @@ test("work whose result is told no more is over all the same", async () => {
   const { length } = c.spoken();
   await Bun.sleep(60_000);
   expect(c.spoken()).toHaveLength(length);
+});
+
+test("after a Reset, an addition is not promised how the work ended", async () => {
+  const verdict = Promise.withResolvers<HeardVerdict>();
+  let task: string | undefined;
+  const c = await asked({ heard: () => verdict.promise }, HERS, {
+    classify: async ({ dialogue }) => (dialogue.at(-1)!.text === QUESTION ? "delegate" : "steer"),
+    activeTask: () => task,
+  });
+  await handedOver();
+  task = QUESTION;
+  c.owner(20_000, 21_000, "And note it down.");
+  c.socket.emit({
+    type: "session.delegation.created",
+    event_id: crypto.randomUUID(),
+    delegation: { id: "extra", type: "delegation", target: "client" },
+  });
+  // The judge still reads when the words are handed on, about a second after they were said.
+  await Bun.sleep(800);
+  const part = c.answer({ status: "partial", summary: RESULT });
+  await Bun.sleep(300);
+  expect(c.calls.at(-1)).toMatchObject({ name: "steer_operator", providerCallId: "extra" });
+  const result = c.answer({ summary: RESULT });
+  c.gateway.forgetConversation("session");
+  verdict.resolve("awaited");
+  expect(await Promise.all([part, result])).toEqual(["dropped", "dropped"]);
+  const closed = c.socket.sent.filter(({ delegation_id }) => delegation_id === "extra");
+  expect(closed.map(({ content }) => content)).toEqual([openAiPrompts("en").folded]);
 });
 
 test("a question that was answered on its card while it waited is not asked", async () => {

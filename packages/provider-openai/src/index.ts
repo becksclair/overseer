@@ -9818,7 +9818,9 @@ export class OpenAiLiveGateway {
       call.work = {
         callId: providerCallId,
         folded: [...before, ...folded],
-        took: new Map([[words, "confirmed"]]),
+        took: new Map(
+          (source ? [source] : [providerCallId, ...folded]).map((took) => [took, "confirmed"]),
+        ),
         nudges: 0,
         startedAt: Date.now(),
         ...(delegationId === undefined && { asked: source }),
@@ -11796,10 +11798,10 @@ export class OpenAiLiveGateway {
     call.work = undefined;
     call.workEndedAt = Date.now();
     const { folded, foldedInto, additionOpen } = openAiPrompts(call.locale);
-    const notes = {
-      confirmed: end === "dropped" ? folded : foldedInto[end],
-      unconfirmed: additionOpen,
-    };
+    const notes =
+      end === "dropped"
+        ? { confirmed: folded, unconfirmed: folded }
+        : { confirmed: foldedInto[end], unconfirmed: additionOpen };
     for (const id of work.folded) {
       const took = work.took.get(call.handedOver?.get(id) ?? id);
       this.tell(call, id, took ? notes[took] : folded);

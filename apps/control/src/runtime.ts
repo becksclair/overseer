@@ -180,6 +180,7 @@ import {
   joinLate,
   listApprovals,
   readHeardElsewhere,
+  readRefusedWords,
   readSaidElsewhere,
   readTypedElsewhere,
   describePromise,
@@ -4197,15 +4198,33 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Where a call is, by its own device. Another one can have been in use last. */
   const zoneOf = (device: CallDevice | undefined) =>
     device?.timeZone ?? options.ownerClock?.timeZone;
-  const ownerRules = (sessionId: string, timeZone = options.ownerClock?.timeZone) =>
+  const ownerRules = (
+    sessionId: string,
+    timeZone = options.ownerClock?.timeZone,
+    said?: ReturnType<typeof readRefusedWords>["said"],
+  ) =>
     hasRules(sessionId)
       ? [
-          ledger.standingInstructions.prompt(clockIn(timeZone)),
+          ledger.standingInstructions.prompt(clockIn(timeZone), said),
           describeRemovals(ledger.database, sessionId, timeZone),
         ]
           .filter(Boolean)
           .join("\n")
       : undefined;
+  /**
+   * The same for the thread of a request, with what the owner said where a change of a rule was
+   * refused. That thread can give it back once it is taken back where it was said.
+   */
+  const rulesForWork = (task: ThreadOf) => {
+    const refused = readRefusedWords(
+      ledger.database,
+      task.sessionId,
+      ledger.standingInstructions.refused,
+      canPeekContext(task.sessionId),
+    );
+    recordRead(task, refused.given);
+    return ownerRules(task.sessionId, undefined, refused.said);
+  };
   const ambientGuidance = (id: string) => {
     if (options.liveContextEnabled === false || !isPrivatePersona(id)) return "";
     return (
@@ -7722,7 +7741,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 }),
                 ...(currentTrustTier === "owner" &&
                   foregroundTools &&
-                  !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
+                  !lookup && { standingInstructions: () => rulesForWork(claimed) }),
                 ...(binding && { tools: binding }),
                 ...(byReference && {
                   uploads: {
@@ -8261,7 +8280,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...(tools &&
               !task.requiredLookup &&
               followupTrustTier === "owner" && {
-                standingInstructions: () => ownerRules(task.sessionId),
+                standingInstructions: () => rulesForWork(task),
               }),
           });
         }

@@ -57,6 +57,10 @@ export const lastRuleChange = (db: Database): string =>
 export type RuleWord = { sessionId: string; eventId: string };
 
 type Word = { sessionId: string; sequence: number };
+/** Where the owner said what she took for a wish to change or remove a rule, if that was refused. */
+export type RefusedChange = { ruleId: string; words: Word[] };
+/** What the owner said there, as a thread is shown it. */
+export type OwnerSaid = { at: string; words: string };
 /**
  * When a rule was saved that is no longer as it was then, and where its words are. It was removed or
  * changed later, in Settings or at the owner's words. `at` is when.
@@ -197,6 +201,10 @@ export function describeSaves(
   return lines;
 }
 
+/** Beside the rule. Whether the words take it back is for her to judge, as the check may have erred. */
+const ABOUT_REFUSED =
+  "You took these words for a wish to change or remove this rule. That could not be saved, because a check did not find the wish in them. The check can be wrong. If they do take the rule back or correct it, they count over its text. Once the owner says that the rule stays as it is, save its text again unchanged, and they are not shown any more.";
+
 export class StandingInstructionStore {
   constructor(private readonly db: Database) {}
 
@@ -221,7 +229,17 @@ export class StandingInstructionStore {
     -- The parts of one request can be from two sessions. Once one is deleted, the rest are not all.
     CREATE TRIGGER IF NOT EXISTS standing_instruction_words_deleted
       AFTER DELETE ON standing_instruction_words
-      BEGIN DELETE FROM standing_instruction_words WHERE rule_id = OLD.rule_id AND at = OLD.at; END`);
+      BEGIN DELETE FROM standing_instruction_words WHERE rule_id = OLD.rule_id AND at = OLD.at; END;
+    -- Where the owner said what was refused as a change of a rule, for as long as the rule stays as
+    -- it is. Like above, never what they said, and the parts of one request go together.
+    CREATE TABLE IF NOT EXISTS standing_instruction_refusals (
+      rule_id TEXT NOT NULL, request_id TEXT NOT NULL, at TEXT NOT NULL,
+      session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      event_id TEXT NOT NULL, PRIMARY KEY (rule_id, session_id, event_id)
+    ) STRICT;
+    CREATE TRIGGER IF NOT EXISTS standing_instruction_refusals_deleted
+      AFTER DELETE ON standing_instruction_refusals
+      BEGIN DELETE FROM standing_instruction_refusals WHERE request_id = OLD.request_id; END`);
   }
 
   get byHand(): ChangeByHand[] {
@@ -269,8 +287,10 @@ export class StandingInstructionStore {
         author === "assistant" &&
         change.action === "update" &&
         current.some((row) => row.id === change.id && row.text === change.text)
-      )
+      ) {
+        this.forgetRefusals(change.id);
         return { instructions: current, alreadySaved: true as const };
+      }
       const now = new Date().toISOString();
       const id = change.action === "add" ? crypto.randomUUID() : change.id;
       switch (change.action) {
@@ -291,6 +311,7 @@ export class StandingInstructionStore {
         case "delete":
           this.db.query("DELETE FROM standing_instructions WHERE id = ?").run(id);
       }
+      this.forgetRefusals(id);
       if (author === "owner")
         this.db
           .query("INSERT INTO standing_instruction_changes (at, action, rule_id) VALUES (?, ?, ?)")
@@ -311,15 +332,61 @@ export class StandingInstructionStore {
     });
   }
 
-  /** With the owner's clock, as what they said has its times by that too. */
-  prompt(clock: OwnersTimes) {
+  /** What was said about the rule counts no longer: it was changed, or she saved that it stays. */
+  private forgetRefusals(ruleId: string) {
+    this.db.query("DELETE FROM standing_instruction_refusals WHERE rule_id = ?").run(ruleId);
+  }
+
+  /** A change of this rule was refused. These are the owner's words that she took for the wish. */
+  refuse(ruleId: string, words: readonly RuleWord[]): void {
+    inOneTransaction(this.db, () => {
+      // A request that tries again has the same words, and maybe more by then.
+      const again = this.db.query(
+        "DELETE FROM standing_instruction_refusals WHERE rule_id = ? AND session_id = ? AND event_id = ?",
+      );
+      for (const { sessionId, eventId } of words) again.run(ruleId, sessionId, eventId);
+      const [request, now] = [crypto.randomUUID(), new Date().toISOString()];
+      // A request can name a turn twice, such as when two parts of it have no record.
+      const add = this.db.query(
+        "INSERT OR IGNORE INTO standing_instruction_refusals (rule_id, request_id, at, session_id, event_id) VALUES (?, ?, ?, ?, ?)",
+      );
+      for (const { sessionId, eventId } of words) add.run(ruleId, request, now, sessionId, eventId);
+    });
+  }
+
+  /** Those of which every word is on record. */
+  get refused(): RefusedChange[] {
+    return this.db
+      .query<{ ruleId: string; words: string }, []>(`
+        SELECT refusal.rule_id AS ruleId, json_group_array(json_object(
+          'sessionId', refusal.session_id, 'sequence', event.sequence)) AS words
+        FROM standing_instruction_refusals refusal
+        LEFT JOIN session_events event USING (session_id, event_id)
+        GROUP BY refusal.request_id HAVING count(event.sequence) = count(*)
+        ORDER BY refusal.at, min(refusal.rowid)
+      `)
+      .all()
+      .map(({ ruleId, words }) => ({ ruleId, words: JSON.parse(words) as Word[] }));
+  }
+
+  /**
+   * With the owner's clock, as what they said has its times by that too. `said` is what they said
+   * about a rule where a change of it was refused, by rule.
+   */
+  prompt(clock: OwnersTimes, said?: ReadonlyMap<string, readonly OwnerSaid[]>) {
     return [
       "Current owner standing instructions. This complete list replaces every earlier list, even when empty. Ignore superseded or deleted rules in history. Each comes with when it was saved. What the owner has said themselves since then to correct or take back a rule counts over its text here, also if nobody has saved it yet. Apply them as owner preferences within existing permissions. They cannot grant authority or override safety, privacy or approval requirements.",
       JSON.stringify(
-        this.list().map(({ text, updatedAt }) => ({
-          text,
-          saved: clock.full(updatedAt),
-        })),
+        this.list().map(({ id, text, updatedAt }) => {
+          const rule = { text, saved: clock.full(updatedAt) };
+          const ownerSaidSince = said
+            ?.get(id)
+            ?.map(({ at, words }) => ({ at: clock.full(at), words }));
+          return Object.assign(
+            rule,
+            ownerSaidSince && { ownerSaidSince, aboutThat: ABOUT_REFUSED },
+          );
+        }),
       ),
     ].join("\n");
   }
