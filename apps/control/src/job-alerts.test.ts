@@ -584,6 +584,28 @@ async function handedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => voi
   return withWorkers(job, mayBeSeen, tell);
 }
 
+/** The same for work that was typed after the call. */
+async function typedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => void) {
+  const job = await delegated();
+  await job.hangUp();
+  await job.finish();
+  await job.settled();
+  const taskId = "task-flowers";
+  job.inbox.socket.send(
+    JSON.stringify({
+      ...taskCommand("voice-1", job.session.connectionEpoch, "flowers"),
+      taskId,
+      payload: { instruction: "Order tulips" },
+    }),
+  );
+  await until(() => job.operator.actions.length === 2);
+  operatorReply(job.operator, "tulips", RESULT);
+  operatorFinish(job.operator, "tulips-done");
+  await until(() => job.types().filter((type) => type === "TaskCompleted").length === 2);
+  await job.settled();
+  return withWorkers({ ...job, taskId }, mayBeSeen, tell);
+}
+
 function withWorkers(
   { runtime, taskId }: Awaited<ReturnType<typeof delegated>>,
   mayBeSeen: () => boolean,
@@ -633,14 +655,20 @@ function withWorkers(
   return { ledger, taskId, workers, alerts, said, received, known, about };
 }
 const RULE = { kind: "rule", did: "saved", id: "coffee", text: "Order the Marlin" } as const;
-type LeftCase = Partial<Verdict> & { knownAt?: number; isOnCall?: true; isRule?: true };
+type OnCall = "AssistantTurnFinal" | "UserTurnFinal";
+type LeftCase = Partial<Verdict> & {
+  knownAt?: number;
+  isTyped?: true;
+  onCall?: OnCall;
+  isRule?: true;
+};
 
-const saysOnCall = (ledger: Ledger, text: string) =>
+const saysOnCall = (ledger: Ledger, text: string, type: OnCall = "AssistantTurnFinal") =>
   ledger.appendEvent("voice-1", ledger.currentSessionConnection("voice-1")!.connectionEpoch, {
     eventId: "told",
     source: "openai",
     ingestionPolicy: "eligible",
-    type: "AssistantTurnFinal",
+    type,
     payload: { turnId: "told", text },
   });
 
@@ -1031,19 +1059,33 @@ describe("a job that left work to background workers", () => {
   });
 
   test.each([
-    ["ordinary news", {}, FULL, "normal"],
-    ["news that two readings of the call found open", { isOnCall: true }, FULL, "high"],
+    ["ordinary news of typed work", { isTyped: true }, FULL, "normal"],
+    [
+      "news of typed work that two readings of a call since then found open",
+      { isTyped: true, onCall: "AssistantTurnFinal" },
+      FULL,
+      "high",
+    ],
+    [
+      "the same of work from a call on which she spoke",
+      { onCall: "AssistantTurnFinal" },
+      FULL,
+      "high",
+    ],
+    ["and on which only the owner said goodbye", { onCall: "UserTurnFinal" }, FULL, "high"],
+    ["and on which nobody spoke", {}, FULL, "high"],
     ["a failure", { doubtful: [0] }, { ...FULL, failed: true }, "high"],
     ["a decision", { doubtful: [0], stands: "needs_decision" }, FULL, "high"],
     ["what came of an approval", { doubtful: [0], knownAt: 1 }, FULL, "high"],
     ["a saved rule", { doubtful: [0], isRule: true }, FULL, "high"],
   ] as const)(
     "she finds it not worth a message: %s",
-    async (_, { isOnCall, isRule, ...verdict }: LeftCase, result, priority) => {
+    async (_, { isTyped, onCall, isRule, ...verdict }: LeftCase, result, priority) => {
       const { offered, offer } = leavesAll();
-      const { ledger, workers, alerts, about, taskId } = await handedOn(() => false, offer);
+      const start = isTyped ? typedOn : handedOn;
+      const { ledger, workers, alerts, about, taskId } = await start(() => false, offer);
       if (isRule) alerts.ruleChanged(taskId, RULE);
-      if (isOnCall) saysOnCall(ledger, "Let me look.");
+      if (onCall) saysOnCall(ledger, "Well, bye.", onCall);
       Object.assign(about, { open: [0], ...verdict });
       workers.running = false;
       workers.finished = [result];

@@ -401,6 +401,8 @@ export class JobAlerts {
     const { terminalEventSequence: terminalSequence, commandId } = job;
     if (!terminalSequence || callActive(sessionId)) return;
     const terminal = this.#event(sessionId, terminalSequence);
+    const task = ledger.taskDispatchForCommand(commandId);
+    const isFromCall = task !== null && ledger.isFromCall(task);
     const drop = () => this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [key]);
     if (!terminal) return void drop();
     // What the owner cancelled is no news to them. Work that stopped by itself says why.
@@ -631,13 +633,13 @@ export class JobAlerts {
           this.#isOpen(row)
         );
       },
-      // She can leave ordinary news to the inbox, but not what both readings of the call found untold.
-      // If she said nothing on one, there was nothing to read.
+      // She can leave ordinary news to the inbox, but not what both readings of a call found untold.
+      // It was asked for on one, or she spoke on one since. Of typed work there was no call to read.
       alertsAnyway: () =>
         isOutcome ||
         !isDone ||
         rules.length > 0 ||
-        (said.length > 0 &&
+        ((isFromCall || said.length > 0) &&
           verdict !== undefined &&
           open.some((part) => !verdict.doubtful?.includes(parts.indexOf(part)))),
       // Hearing a result leaves open a decision or the reason for a failure.
