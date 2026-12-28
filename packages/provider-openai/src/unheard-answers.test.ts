@@ -83,6 +83,8 @@ async function call(
     language?: "en" | "es-ES";
     /** What an earlier process had stored of this call, which goes on here. */
     stored?: StillUnheard;
+    /** What the ledger still has of it then. */
+    saved?: ContextSnapshot;
   } = {},
 ) {
   const asked: Asked[] = [];
@@ -100,6 +102,7 @@ async function call(
     isMissed = () => true,
     language = "en",
     stored,
+    saved,
     ...rest
   } = options;
   const gateway = new OpenAiLiveGateway({
@@ -174,7 +177,7 @@ async function call(
         language,
       },
     });
-  await connect(stored !== undefined);
+  await connect(stored !== undefined, undefined, saved);
   const push = (type: string, data: object = {}) =>
     socket.emit({ type, event_id: crypto.randomUUID(), ...data });
   const speaks = (side: "input" | "output") => (startMs: number, endMs: number, delta: string) =>
@@ -372,6 +375,57 @@ describe("the words in which they asked for it cannot show that they have heard 
     await verdict();
     const offered = c.asked.flatMap((asked) => newTo(TULIPS, asked));
     expect(offered).toEqual(["They cost four euros.", "Thank you."]);
+  });
+
+  test("so can they if Live never said where it put the answer", async () => {
+    const c = await call(() => "awaited");
+    c.owner(0, 500, "Thank you.");
+    await turnEnds();
+    await c.result(TULIPS, undefined, { request: "Thank you." });
+    await c.talk(1, 2_000);
+    c.she(5_000, 5_500, "They cost four euros.");
+    await turnEnds();
+    c.owner(7_000, 7_500, "Thank you.");
+    await turnEnds();
+    // Only once not all since then can be read again is a judge asked about it.
+    for (let turn = 0; turn < 10; turn++) {
+      const at = 10_000 + turn * 2_000;
+      (turn % 2 ? c.owner : c.she)(at, at + 500, "And so on.");
+      await turnEnds();
+    }
+    c.owner(31_000, 31_500, "So?");
+    await verdict();
+    expect(c.asked).toHaveLength(1);
+    expect(newTo(TULIPS, c.asked[0]!).slice(0, 2)).toEqual(["They cost four euros.", "Thank you."]);
+  });
+
+  test("nor can it once the call goes on over a new connection", async () => {
+    const c = await call(() => "awaited");
+    c.owner(0, 500, ALL);
+    await turnEnds();
+    await c.result(TULIPS, 11_000, { request: ALL });
+    await c.reconnect(snapshot("I see.", ALL, "Hi there."));
+    c.owner(100, 900, "Can you hear me?");
+    await turnEnds();
+    expect(c.asked.at(-1)!.dialogue.map(({ text }) => text)).toContain(ALL);
+    expect(newTo(TULIPS, c.asked.at(-1)!)).toEqual(["I see."]);
+  });
+
+  test.each([
+    ["that they said once", ["I see.", ALL, "Hi there."], ["I see."]],
+    // Nobody knows which one it was for.
+    ["that they said twice", ["I see.", ALL, "Hm.", ALL, "Hi there."], ["Hm.", "I see."]],
+  ])("nor after a restart, by words %s", async (_, texts, isNew) => {
+    const { stored } = storedAnswer([]);
+    const answers = stored.answers.map((answer) => ({ ...answer, request: ALL }));
+    const c = await call(() => "awaited", {
+      stored: { ...stored, answers },
+      saved: snapshot(...texts),
+    });
+    c.owner(100, 900, "Can you hear me?");
+    await turnEnds();
+    expect(c.asked.at(-1)!.dialogue.map(({ text }) => text)).toContain(ALL);
+    expect(newTo(TULIPS, c.asked.at(-1)!)).toEqual(isNew);
   });
 
   test("a request that nobody can find among the turns rules none out", async () => {

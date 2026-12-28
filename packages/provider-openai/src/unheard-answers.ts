@@ -118,6 +118,8 @@ export type UnheardAnswer = {
    * them. It names an answer whose own words no judge may read.
    */
   request?: string | undefined;
+  /** The turns in which they asked for it on this connection, by their words, as far as known. */
+  requestedIn?: ReadonlyMap<string, readonly object[]> | undefined;
   /**
    * It is no answer, but what they asked her in these words. No work was started on it, so nothing
    * else brings it back. She gets it once silently and once as a cue, and in doubt it is let go.
@@ -915,6 +917,7 @@ export class UnheardAnswers {
         atMs: -Infinity,
         readToMs: undefined,
         judgedIn: undefined,
+        requestedIn: undefined,
         isLeftToHer: undefined,
         doubtful: new Set(answer.doubtful),
       };
