@@ -124,7 +124,7 @@ export class ThreadObjectives {
     if (!objective) return undefined;
     this.#pointers.recordRead(this.#sessionId, this.#threadId, [pointer]);
     const shown = seenByOthers(objective);
-    this.#given.set(id, objectiveSources(shown));
+    this.#given.set(id, this.#sourcesOf([shown]));
     return shown;
   }
 

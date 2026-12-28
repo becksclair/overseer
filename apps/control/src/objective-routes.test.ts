@@ -106,7 +106,7 @@ test("the owner changes, pauses and ends one, and an old revision changes nothin
 
 test("without the main conversation there are no objectives", async () => {
   const { ledger, call } = start();
-  ledger.database.run("DROP TABLE objective_sources");
+  ledger.database.run("DROP TABLE objective_turns");
   ledger.database.run("DROP TABLE objectives");
   expect((await call("")).status).toBe(503);
 });

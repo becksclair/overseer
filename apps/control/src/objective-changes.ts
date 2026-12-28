@@ -25,7 +25,7 @@ import { lentSources } from "./source-labels.ts";
 export type ObjectiveAuthor = {
   /** The owner's turn that this answers. */
   turn?: TurnRef;
-  /** Turns of other sessions that it read. What it writes goes with them. */
+  /** Turns whose words it was given. What it writes goes with them. */
   read?: readonly TurnRef[];
 } & ({ by: "user" | "overseer"; sources?: Sources } | { by: "kate"; sources: Sources });
 
@@ -34,12 +34,15 @@ export class InvalidObjectiveChange extends Error {}
 
 const newId = (kind: string) => `${kind}_${crypto.randomUUID().slice(0, 8)}`;
 
+/** Equal for the same turn. */
+export const turnKey = ({ sessionId, id }: TurnRef) => JSON.stringify([sessionId, id]);
+
 /** A long objective has thousands of turns, so each one is looked at once. */
 function unique(turns: readonly TurnRef[]): TurnRef[] {
   const known = new Set<string>();
-  return turns.filter(({ sessionId, id }) => {
+  return turns.filter((turn) => {
     const before = known.size;
-    return known.add(JSON.stringify([sessionId, id])).size > before;
+    return known.add(turnKey(turn)).size > before;
   });
 }
 
@@ -54,6 +57,7 @@ const asStored = (sources: Sources): Sources =>
       )
     : sources;
 const sourcesOf = ({ sources }: ObjectiveStamp): Sources => fromStored(sources);
+const isKeptOut = ({ sources }: ObjectiveStamp) => sources === "kept-out";
 
 /** What nobody can tell now stays out of memory for good, as in `recordSources`. */
 const told = (sources: Sources): ObjectiveStamp["sources"] => {
@@ -82,8 +86,11 @@ const joined = (all: readonly Behind[]) => ({
   sources: told(joinSources(all.map(({ sources }) => sources))),
 });
 
-/** Makes the stamp for what an author writes now, resting on this evidence. */
-export type Stamper = (cited?: readonly string[]) => ObjectiveStamp;
+/**
+ * Makes the stamp for what an author writes now, resting on this evidence. What was cited there
+ * already and is kept out was not shown to them, so nothing that they write can come from it.
+ */
+export type Stamper = (cited?: readonly string[], already?: readonly string[]) => ObjectiveStamp;
 export function stamper(
   author: ObjectiveAuthor,
   now: string,
@@ -91,19 +98,28 @@ export function stamper(
 ): Stamper {
   const { by, sources = [] } = author;
   const own = { from: authorTurns(author), sources };
-  return (cited = []) => {
-    const facts = cited.map((id) => {
+  return (cited = [], already = []) => {
+    const facts = cited.flatMap((id) => {
       const fact = evidence.find((known) => known.id === id);
       if (!fact) throw new InvalidObjectiveChange(`There is no evidence ${id}`);
-      return fact;
+      return by !== "user" && isKeptOut(fact) && already.includes(id) ? [] : fact;
     });
     return { by, at: now, ...joined([own, ...facts]) };
   };
 }
 
-/** Whoever writes a text again has the old one before them, so what was behind that stays. */
+/** For a text that still has something of the one before it. */
+export const mixedWith = <T extends ObjectiveStamp>(before: ObjectiveStamp, now: T): T => ({
+  ...now,
+  ...joined([before, now]),
+});
+
+/**
+ * Whoever writes a text again has the old one before them, so what was behind that stays. Only the
+ * owner sees one that is kept out. A run that opened it has it among what it read.
+ */
 export const addedTo = <T extends ObjectiveStamp>(before: ObjectiveStamp | undefined, now: T): T =>
-  before ? { ...now, ...joined([before, now]) } : now;
+  before && (now.by === "user" || !isKeptOut(before)) ? mixedWith(before, now) : now;
 
 export const learned = (
   { text, evidence = [] }: { text: string; evidence?: string[] },
@@ -191,7 +207,7 @@ export function applyStepOps(
     }
     const { op: _, id: __, text, notes, ...fields } = op;
     const { notes: noted, ...kept } = { ...step, ...fields };
-    const written = stamp(kept.evidence);
+    const written = stamp(kept.evidence, step.evidence);
     const note = notes === undefined ? noted : notes && { text: notes, ...addedTo(noted, written) };
     result[index] = {
       ...kept,
@@ -261,6 +277,55 @@ export function affectedBy(objective: Objective, evidenceId: string): ObjectiveA
 /** Only the owner lets it go on: it was paused, or they took back something behind its plan. */
 export const isHeld = ({ isPaused, isUnconfirmed }: Objective) => !!(isPaused || isUnconfirmed);
 
+type NewIds = Record<"facts" | "steps" | "limits", ReadonlyMap<string, string>>;
+/** The same objective under other IDs. */
+function withIds(objective: Objective, { facts, steps, limits }: NewIds): Objective {
+  const fact = (id: string) => facts.get(id) ?? id;
+  const step = (id: string) => steps.get(id) ?? id;
+  const cited = <T extends { evidence: string[] }>(text: T): T => ({
+    ...text,
+    evidence: text.evidence.map(fact),
+  });
+  const { latest, lastCheck, waitingFor, result } = objective;
+  return {
+    ...objective,
+    limits: objective.limits.map((limit) => ({ ...limit, id: limits.get(limit.id) ?? limit.id })),
+    evidence: objective.evidence.map(({ correctedBy, ...rest }) => ({
+      ...rest,
+      id: fact(rest.id),
+      ...(correctedBy && { correctedBy: fact(correctedBy) }),
+    })),
+    steps: objective.steps.map((known) => ({
+      ...cited(known),
+      id: step(known.id),
+      dependsOn: known.dependsOn.map(step),
+      outputs: known.outputs.map(cited),
+    })),
+    ...(latest && { latest: cited(latest) }),
+    ...(lastCheck && { lastCheck: cited(lastCheck) }),
+    ...(waitingFor && { waitingFor: cited(waitingFor) }),
+    ...(result && { result: cited(result) }),
+  };
+}
+
+/** Whoever writes can choose an ID, and its words can say what the text does. */
+export function withoutTellingIds(objective: Objective, before?: Objective): Objective {
+  type Item = ObjectiveStamp & { id: string };
+  const renaming = (kind: string, items: readonly Item[], known: readonly Item[] = []) => {
+    const old = new Set(known.map(({ id }) => id));
+    return new Map(
+      items
+        .filter((item) => isKeptOut(item) && !old.has(item.id))
+        .map(({ id }) => [id, newId(kind)]),
+    );
+  };
+  return withIds(objective, {
+    facts: renaming("fact", objective.evidence, before?.evidence),
+    steps: renaming("step", objective.steps, before?.steps),
+    limits: renaming("limit", objective.limits, before?.limits),
+  });
+}
+
 const renamed = (
   kind: string,
   own: readonly { id: string }[],
@@ -272,21 +337,18 @@ const renamed = (
 const earliest = (a?: string, b?: string) => [a, b].filter((at) => !!at).toSorted()[0];
 
 /** Adds the steps, evidence and limits of another objective, under new IDs where they collide. */
-export function absorb(into: Objective, from: Objective): Objective {
-  const facts = renamed("fact", into.evidence, from.evidence);
-  const steps = renamed("step", into.steps, from.steps);
-  const limits = renamed("limit", into.limits, from.limits);
-  const cited = <T extends { evidence: string[] }>(text: T): T => ({
-    ...text,
-    evidence: text.evidence.map((id) => facts.get(id)!),
+export function absorb(into: Objective, other: Objective): Objective {
+  const from = withIds(other, {
+    facts: renamed("fact", into.evidence, other.evidence),
+    steps: renamed("step", into.steps, other.steps),
+    limits: renamed("limit", into.limits, other.limits),
   });
 
   // How a paused one would have gone on no longer counts.
   const { waitingFor, nextWakeAt: otherWake } = isHeld(into) || isHeld(from) ? into : from;
-  const waits = [
-    into.waitingFor,
-    waitingFor && waitingFor !== into.waitingFor ? cited(waitingFor) : undefined,
-  ].filter((wait) => !!wait);
+  const waits = [into.waitingFor, waitingFor !== into.waitingFor ? waitingFor : undefined].filter(
+    (wait) => !!wait,
+  );
   // A question to the owner must not pass for something that happens by itself.
   const first =
     waits.find((wait) => needsOwnerWords({ waitingFor: wait })) ??
@@ -297,28 +359,10 @@ export function absorb(into: Objective, from: Objective): Objective {
   return {
     ...into,
     state: first ? "waiting" : "active",
-    limits: [
-      ...into.limits,
-      ...from.limits.map((limit) => ({ ...limit, id: limits.get(limit.id)! })),
-    ],
-    ...(until !== into.until && { plan: addedTo(from.plan, into.plan) }),
-    evidence: [
-      ...into.evidence,
-      ...from.evidence.map(({ correctedBy, ...fact }) => ({
-        ...fact,
-        id: facts.get(fact.id)!,
-        ...(correctedBy && { correctedBy: facts.get(correctedBy) ?? correctedBy }),
-      })),
-    ],
-    steps: [
-      ...into.steps,
-      ...from.steps.map((step) => ({
-        ...cited(step),
-        id: steps.get(step.id)!,
-        dependsOn: step.dependsOn.map((id) => steps.get(id)!),
-        outputs: step.outputs.map(cited),
-      })),
-    ],
+    limits: [...into.limits, ...from.limits],
+    ...(until !== into.until && { plan: mixedWith(from.plan, into.plan) }),
+    evidence: [...into.evidence, ...from.evidence],
+    steps: [...into.steps, ...from.steps],
     ...(until && { until }),
     ...(from.every && !into.every && { every: from.every }),
     ...(nextWakeAt && { nextWakeAt }),
@@ -347,6 +391,44 @@ const stampsOf = ({ plan, limits, evidence, steps, ...objective }: Objective): O
     objective.waitingFor,
     objective.result,
   ].filter((text) => !!text);
+
+/** The same objective with every text of it changed. The plan stands for title, goal and end date. */
+function mapTexts(
+  objective: Objective,
+  change: <T extends ObjectiveStamp>(text: T) => T,
+): Objective {
+  const { latest, lastCheck, waitingFor, result } = objective;
+  return {
+    ...objective,
+    plan: change(objective.plan),
+    limits: objective.limits.map(change),
+    evidence: objective.evidence.map(change),
+    steps: objective.steps.map((step) => {
+      const { notes, outputs, ...changed } = change(step);
+      return {
+        ...changed,
+        ...(notes && { notes: change(notes) }),
+        outputs: outputs.map(change),
+      };
+    }),
+    ...(latest && { latest: change(latest) }),
+    ...(lastCheck && { lastCheck: change(lastCheck) }),
+    ...(waitingFor && { waitingFor: change(waitingFor) }),
+    ...(result && { result: change(result) }),
+  };
+}
+
+/** How many turns a text names itself. A check every hour would add thousands in a year. */
+export const MAX_TURNS_NAMED = 100;
+
+/**
+ * A text with more turns behind it than that names the objective instead, whose own list has them
+ * all. So more of it is forgotten than has to be, and never less.
+ */
+export const withBoundedTurns = (objective: Objective): Objective =>
+  mapTexts(objective, (text) =>
+    text.from.length > MAX_TURNS_NAMED ? { ...text, from: [everythingBehind(objective.id)] } : text,
+  );
 
 /** All that it says draws on. */
 export const objectiveSources = (objective: Objective): Sources =>
@@ -459,12 +541,37 @@ export function failedText({ lastCheck, failedChecks = 1 }: Objective): string |
 /** Above a result that nobody changes any more. */
 export const RESULT_CORRECTED = "The result rests on a fact that was corrected later.";
 
+/** In place of a text that is kept out, so that a reader can say so and look at its source again. */
+export const PART_NOT_SHOWN = "(This part is kept out of memory and not shown here.)";
+
+/** Nothing of the text is left, so nothing is behind what stands there. */
+const hideKeptOut = <T extends ObjectiveStamp & { text?: string }>(text: T): T =>
+  isKeptOut(text)
+    ? {
+        ...text,
+        // One that was removed has no words any more, and still says so.
+        ...(text.text && { text: PART_NOT_SHOWN }),
+        ref: undefined,
+        spend: undefined,
+        from: [],
+        sources: [],
+      }
+    : text;
+
 /**
- * What anyone but the owner reads of it. While they have to confirm it, its texts may repeat what was
- * taken back, so nothing but its state is left.
+ * What anyone but the owner reads of it, by the rule for later models in `docs/source-labels.md`. Of
+ * a kept-out text only that there is one. A run needs the goal and the limits of its own objective,
+ * which then stand behind all that it writes. While the owner has to confirm it, its texts may repeat
+ * what was taken back, so nothing but its state is left.
  */
-export function seenByOthers(objective: Objective): Objective {
-  if (!objective.isUnconfirmed) return objective;
+export function seenByOthers(objective: Objective, { withPlan = false } = {}): Objective {
+  if (!objective.isUnconfirmed) {
+    const shown = mapTexts(objective, hideKeptOut);
+    if (withPlan) return { ...shown, plan: objective.plan, limits: objective.limits };
+    if (!isKeptOut(objective.plan)) return shown;
+    const { until: _, ...rest } = shown;
+    return { ...rest, title: "Objective", goal: PART_NOT_SHOWN };
+  }
   const { id, revision, state, isPaused, createdAt, updatedAt, updatedBy, endedAt } = objective;
   const waitingFor = askToGoOn("The owner has to say whether it goes on", updatedAt);
   const { by, from, sources, at } = waitingFor;
