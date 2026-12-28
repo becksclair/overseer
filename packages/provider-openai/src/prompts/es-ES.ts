@@ -89,7 +89,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     `Un código o un número que acabas de decir te ha salido mal, aunque lo tenías bien. Lo que querías decir: «${said}» Lo que se ha oído: «${heard}» El que hay que arreglar: «${code}» Puede que estén apuntando el que no es, así que corrígelo ahora con tus palabras, como cuando te das cuenta de que se te ha trabado la lengua. Si ya lo tienen bien, déjalo.`,
 
   folded:
-    "Este traspaso no ha puesto en marcha nada propio. Sigue valiendo lo último que se te dijo sobre estas palabras. No hace falta una respuesta aparte.",
+    "Este traspaso no ha puesto en marcha nada propio. Si se te dijo algo sobre estas palabras, sigue valiendo lo último. No hace falta una respuesta aparte.",
   foldedInto: {
     completed:
       "Esto se atendió junto con la petición anterior, y ese trabajo está terminado. A continuación tienes lo que ha salido de él. No hace falta una respuesta aparte.",

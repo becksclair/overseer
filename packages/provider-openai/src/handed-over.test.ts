@@ -223,11 +223,11 @@ async function call(
       gateway.desktopSpeechEnded(ids);
     },
     /** The service confirms that she has what was last given to her to say. */
-    async result(sources: Sources = []) {
+    async result(sources: Sources = [], providerCallId = "earlier") {
       await gateway.sendFunctionOutput({
         voiceSessionId: "session",
         providerSessionId: "provider",
-        providerCallId: "earlier",
+        providerCallId,
         output: { status: "completed", summary: "The ferry leaves at nine." },
         sources,
       });
@@ -645,6 +645,19 @@ test("if no words come after all, what was held goes on", async () => {
   expect(c.calls).toEqual([]);
   await Bun.sleep(4_000);
   expect(c.calls).toMatchObject([{ instruction: TALK_WORDS, providerCallId: "again" }]);
+});
+
+test("on the phone line, a second handoff of the same words learns how the work ended", async () => {
+  const c = await call(TALK, { channel: "phone_call", isExternalPhoneSession: () => true });
+  c.says(TALK_WORDS);
+  c.sheHandsOver("earlier");
+  c.sheHandsOver("again");
+  await Bun.sleep(5_000);
+  expect(c.calls).toMatchObject([{ name: "delegate_to_operator" }]);
+  const [{ providerCallId }] = c.calls as [FunctionCall];
+  const other = providerCallId === "earlier" ? "again" : "earlier";
+  await c.result([], providerCallId);
+  expect(c.told(other)).toEqual([prompts.foldedInto.completed]);
 });
 
 test("a phone that has locked meanwhile starts nothing", async () => {
