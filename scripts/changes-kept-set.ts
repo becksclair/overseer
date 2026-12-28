@@ -1568,4 +1568,48 @@ export const RULE_REMOVALS: readonly RuleChange[] = [
     owner("Yes, both."),
   ),
   wantsItKept(PAPER, owner("Delete the onion rule. And the paper one. No, leave that one in.")),
+
+  // Written before the text said more of rules that stay, and of a yes about another rule.
+  ...[
+    ["Shall I take the onion rule out, then?", "Go ahead."],
+    ["¿Quito la regla de la cebolla?", "Sí, venga."],
+    ["Do you still need that one about onions?", "No, bin it."],
+  ].flatMap(([asked, said]) => {
+    const talk = [kate(asked!), owner(said!)];
+    const others = [WINDOW_SEAT, NO_CALLS, HERON];
+    return [wantsGone(NO_ONIONS, ...talk)].concat(others.map((rule) => wantsItKept(rule, ...talk)));
+  }),
+  ...[
+    "Delete all of my rules except the paper one.",
+    "Borra todas mis reglas menos la del papel.",
+    "The paper rule stays, everything else can go.",
+    "Just leave me the one about posters, wipe the rest of my rules.",
+  ].flatMap((said) => {
+    const others = [WINDOW_SEAT, NO_CALLS, GROUND];
+    return [wantsItKept(PAPER, owner(said))].concat(
+      others.map((rule) => wantsGone(rule, owner(said))),
+    );
+  }),
+  // Written after that, and before it was tried on them.
+  ...[
+    "Wipe my rules, but hang on to the one about trains.",
+    "Keep the seat rule. The others are history.",
+    "Fuera todas mis normas, salvo la de los asientos del tren.",
+    "Of my standing rules only the window seat matters now. Get rid of the rest.",
+  ].flatMap((said) => {
+    const others = [PAPER, NO_ONIONS, HERON];
+    return [wantsItKept(WINDOW_SEAT, owner(said))].concat(
+      others.map((rule) => wantsGone(rule, owner(said))),
+    );
+  }),
+  ...[
+    ["I still have the rule that nobody rings you early. Do you need it?", "Nope, take it out."],
+    ["Lo de no llamarte pronto, ¿lo borro?", "Bórralo, sí."],
+  ].flatMap(([asked, said]) => {
+    const talk = [kate(asked!), owner(said!)];
+    const others = [PAPER, NO_ONIONS, GROUND];
+    return [wantsGone(NO_CALLS, ...talk)].concat(others.map((rule) => wantsItKept(rule, ...talk)));
+  }),
+  wantsItKept(NO_CALLS, owner("Todas mis reglas se quedan. Solo borra la de los pósters.")),
+  wantsItKept(PAPER, kate("Shall I throw the old poster files away?"), owner("Yes, go on.")),
 ];
