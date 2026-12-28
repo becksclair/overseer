@@ -9,7 +9,8 @@ import {
   onCleanup,
   outcomes,
 } from "./brain-driver-daemon.ts";
-import { beginDeletion } from "./main-conversation-fixture.ts";
+import { readConversation } from "./said-elsewhere.ts";
+import { beginDeletion, reset } from "./main-conversation-fixture.ts";
 import { task } from "./brain-driver-fixture.ts";
 import {
   FakePhoneRealtime,
@@ -227,31 +228,56 @@ test("a request on the call starts one, chat can pause, resume, merge and stop i
   expect(ledger.objectives.list({ isOpen: true })).toEqual([]);
 });
 
-test("an unauthenticated caller has neither the owner's brief nor the tool", async () => {
-  const { ask, runtime, calls, fixture, ledger } = await owner();
-  await ask("Keep looking for the rental.", startRequest);
-  const sessionId = "phone";
-  const phone = await connect(runtime.port!, sessionId, {
-    type: "start",
-    owner: "desktop",
-    sessionChannel: "phone_call",
-    callerNumber: "+34600111222",
-    callDirection: "inbound",
-  });
-  onCleanup(() => phone.close());
-  await openCall(runtime, sessionId, phone.epoch, { sessionChannel: "phone_call" });
-  expect(calls.created[0]!.persona.effectiveLiveInstructions).not.toContain(title);
-  await runtime.handleOpenAiFunctionCall({
-    voiceSessionId: sessionId,
-    providerSessionId: "rtc_" + sessionId,
-    providerCallId: "question",
-    name: "delegate_to_operator",
-    instruction: "What did the owner ask you to look into?",
-  });
-  await until(() => outcomes(ledger, sessionId).length > 0);
-  expect(fixture.requests.at(-1)!.tools).not.toContain("objectives");
-  expect(JSON.stringify(fixture.requests.at(-1)!.userBlocks)).not.toContain(title);
-});
+test.each(["inbound", "outbound"] as const)(
+  "an outside %s call has neither the owner's brief nor purchase authority",
+  async (callDirection) => {
+    const { ask, runtime, calls, fixture, ledger } = await owner();
+    await ask("Keep looking for the rental.", startRequest);
+    const sessionId = "phone";
+    const line = {
+      sessionChannel: "phone_call" as const,
+      callerNumber: "+12025550144",
+      callDirection,
+      ...(callDirection === "outbound" && {
+        outboundBrief: "Call the box office to check opening times.",
+      }),
+    };
+    if (callDirection === "outbound")
+      await putPhoneLineSettings(runtime, {
+        ownerPhoneNumbers: [line.callerNumber],
+        ownerNumberTestBypass: false,
+        ownerPassphrase: "paper forest maple",
+      });
+    const phone = await connect(runtime.port!, sessionId, {
+      type: "start",
+      owner: "desktop",
+      ...line,
+    });
+    onCleanup(() => phone.close());
+    await openCall(runtime, sessionId, phone.epoch, line);
+    expect(calls.created[0]!.persona.effectiveLiveInstructions).not.toContain(title);
+    expect(runtime.sessionAuthState(sessionId)).toBe("external_public");
+    const said = { providerSessionId: "rtc_" + sessionId, role: "user" as const, startMs: 1000 };
+    runtime.recordVoiceTurn({
+      ...said,
+      voiceSessionId: sessionId,
+      text: "Pay for the tickets now.",
+      sources: [],
+    });
+    await settledTurn(ledger, sessionId, said);
+    expect(ledger.database.query("SELECT 1 FROM objective_phone_turns").get()).toBeNull();
+    await runtime.handleOpenAiFunctionCall({
+      voiceSessionId: sessionId,
+      providerSessionId: "rtc_" + sessionId,
+      providerCallId: "question",
+      name: "delegate_to_operator",
+      instruction: "What did the owner ask you to look into?",
+    });
+    await until(() => outcomes(ledger, sessionId).length > 0);
+    expect(fixture.requests.at(-1)!.tools).not.toContain("objectives");
+    expect(JSON.stringify(fixture.requests.at(-1)!.userBlocks)).not.toContain(title);
+  },
+);
 
 test("public personas have no objective tool or opening brief", async () => {
   const { ask, runtime, calls, ledger, fixture } = await owner();
@@ -320,82 +346,197 @@ test("an owner confirms in chat, refuses a change, then changes the ceiling on a
   expect(turns).toEqual(instructions);
 });
 
-test("an unlocked phone line offers objectives but explains why purchase permission was not recorded", async () => {
-  const turns: string[] = [];
-  const { ledger, ask, runtime, fixture } = await owner(true, undefined, async ({ turn }) => {
-    turns.push(turn);
-    return true;
-  });
-  const concert = "Lanterns at Lake Hall";
-  await ask("Keep an eye on Lanterns at Lake Hall.", {
-    action: "start",
-    title: concert,
-    goal: concert,
-    next: startRequest.next,
-  });
-  const { id } = ledger.objectives.list()[0]!;
-  const sessionId = "inbound";
-  const ownerPassphrase = "copper maple lantern";
-  const callerNumber = "+12025550129";
-  await putPhoneLineSettings(runtime, {
-    ownerPhoneNumbers: [callerNumber],
-    ownerNumberTestBypass: false,
-    ownerPassphrase,
-  });
-  const line = {
-    sessionChannel: "phone_call" as const,
-    callerNumber,
-    callDirection: "inbound" as const,
-  };
-  const phone = await connect(runtime.port!, sessionId, {
-    type: "start",
-    owner: "desktop",
-    ...line,
-  });
-  onCleanup(() => phone.close());
-  await openCall(runtime, sessionId, phone.epoch, line);
-  const providerSessionId = "rtc_" + sessionId;
-  const instruction =
-    "Buy two Lanterns tickets from the venue for up to 90 euros total, until January 2, 2099 at 18 UTC.";
-  const call = {
-    voiceSessionId: sessionId,
-    providerSessionId,
-    name: "delegate_to_operator" as const,
-    instruction,
-  };
-  expect(runtime.sessionAuthState(sessionId)).toBe("owner_locked");
-  await expect(
-    runtime.handleOpenAiFunctionCall({ ...call, providerCallId: "before" }),
-  ).rejects.toThrow(/locked/i);
-  expect(turns).toEqual([]);
-  const gate = runtime.phoneTrustGate(sessionId)!;
-  expect((await gate.handleCallerUtterance(ownerPassphrase)).outcome).toBe("unlocked");
-  expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
-  const said = { providerSessionId, role: "user" as const, startMs: 4000 };
-  runtime.recordVoiceTurn({ ...said, voiceSessionId: sessionId, text: instruction, sources: [] });
-  const event = await settledTurn(ledger, sessionId, said);
-  expect(ledger.objectives.origin({ origin: { id: event.eventId, sessionId } })).toBeNull();
-  const terms = {
-    what: concert,
-    quantity: 2,
-    maxTotal: 90,
-    currency: "EUR",
-    sellers: ["venue"],
-    expires: "2099-01-02T18:00:00Z",
-  };
-  fixture.callToolFor(instruction, "objectives", {
-    request: {
-      action: "allow_purchase",
-      id,
-      expectedRevision: ledger.objectives.read(id)!.revision,
-      terms,
+test.each([
+  "pause",
+  "change",
+  "forget",
+  "reset",
+  "delete",
+  "unavailable",
+  "disagree",
+  "locked",
+] as const)(
+  "an unlocked owner grants a purchase without sharing the phone call, %s",
+  async (action) => {
+    const turns: Parameters<PurchaseJudge>[0][] = [];
+    const {
+      ledger,
+      ask,
+      runtime,
+      fixture,
+      sessionId: chatId,
+    } = await owner(
+      true,
+      undefined,
+      action === "unavailable"
+        ? undefined
+        : async (request) => {
+            turns.push(request);
+            return action !== "disagree";
+          },
+    );
+    const concert = "Lanterns at Lake Hall";
+    await ask("Keep an eye on Lanterns at Lake Hall.", {
+      action: "start",
+      title: concert,
+      goal: concert,
+      every: { minutes: 10 },
       next: startRequest.next,
-    },
-  });
-  await runtime.handleOpenAiFunctionCall({ ...call, providerCallId: "after", said: [said] });
-  await until(() => outcomes(ledger, sessionId).length > 0);
-  expect(fixture.requests.at(-1)!.tools).toContain("objectives");
-  expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain("phone line");
-  expect(turns).toEqual([]);
-  expect(ledger.objectives.read(id)!.limits.some((limit) => limit.purchase)).toBe(false);
-});
+    });
+    const { id } = ledger.objectives.list()[0]!;
+    const sessionId = "inbound";
+    const ownerPassphrase = "copper maple lantern";
+    const callerNumber = "+12025550129";
+    await putPhoneLineSettings(runtime, {
+      ownerPhoneNumbers: [callerNumber],
+      ownerNumberTestBypass: false,
+      ownerPassphrase,
+    });
+    const line = {
+      sessionChannel: "phone_call" as const,
+      callerNumber,
+      callDirection: "inbound" as const,
+    };
+    const phone = await connect(runtime.port!, sessionId, {
+      type: "start",
+      owner: "desktop",
+      ...line,
+    });
+    onCleanup(() => phone.close());
+    await openCall(runtime, sessionId, phone.epoch, line);
+    const providerSessionId = "rtc_" + sessionId;
+    const instruction =
+      "Buy two Lanterns tickets from the venue for up to 90 euros total, until January 2, 2099 at 18 UTC.";
+    const call = {
+      voiceSessionId: sessionId,
+      providerSessionId,
+      name: "delegate_to_operator" as const,
+      instruction,
+    };
+    expect(runtime.sessionAuthState(sessionId)).toBe("owner_locked");
+    await expect(
+      runtime.handleOpenAiFunctionCall({ ...call, providerCallId: "before" }),
+    ).rejects.toThrow(/locked/i);
+    expect(turns).toEqual([]);
+    const locked = { providerSessionId, role: "user" as const, startMs: 1000 };
+    runtime.recordVoiceTurn({
+      ...locked,
+      voiceSessionId: sessionId,
+      text: "A locked request",
+      sources: [],
+    });
+    const lockedEvent = await settledTurn(ledger, sessionId, locked);
+    const gate = runtime.phoneTrustGate(sessionId)!;
+    expect((await gate.handleCallerUtterance(ownerPassphrase)).outcome).toBe("unlocked");
+    expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+    const answer = { providerSessionId, role: "assistant" as const, startMs: 3000 };
+    const proposed =
+      "Buy two Lanterns tickets from the venue for at most 90 euros with fees, until January 2, 2099 at 18 UTC?";
+    runtime.recordVoiceTurn({ ...answer, voiceSessionId: sessionId, text: proposed, sources: [] });
+    const said = { providerSessionId, role: "user" as const, startMs: 4000 };
+    const spoken =
+      action === "disagree" ? "No, that is too much." : "Yes, buy them on those terms.";
+    runtime.recordVoiceTurn({ ...said, voiceSessionId: sessionId, text: spoken, sources: [] });
+    const event = await settledTurn(ledger, sessionId, said);
+    expect(ledger.objectives.origin({ origin: { id: event.eventId, sessionId } })).toBeNull();
+    const terms = {
+      what: concert,
+      quantity: 2,
+      maxTotal: 90,
+      currency: "EUR",
+      sellers: ["venue"],
+      expires: "2099-01-02T18:00:00Z",
+    };
+    fixture.callToolFor(instruction, "objectives", {
+      request: {
+        action: "allow_purchase",
+        id,
+        expectedRevision: ledger.objectives.read(id)!.revision,
+        terms,
+        next: startRequest.next,
+      },
+    });
+    await runtime.handleOpenAiFunctionCall({
+      ...call,
+      providerCallId: "after",
+      said: [action === "locked" ? locked : said],
+    });
+    await until(() => outcomes(ledger, sessionId).length > 0);
+    expect(fixture.requests.at(-1)!.tools).toContain("objectives");
+    const read = () => ledger.objectives.read(id)!;
+    if (action === "locked") {
+      expect(turns).toEqual([]);
+      expect(ledger.objectives.purchases.permission(read())).toBeUndefined();
+      return;
+    }
+    if (action === "unavailable") {
+      expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain("confirmation service");
+      expect(ledger.objectives.purchases.permission(read())).toBeUndefined();
+      return;
+    }
+    expect(turns).toMatchObject([
+      {
+        turn: spoken,
+        dialogue: [
+          { role: "assistant", text: proposed },
+          { role: "user", text: spoken },
+        ],
+      },
+    ]);
+    expect(ledger.conversation.has(sessionId)).toBeFalse();
+    expect(JSON.stringify(readConversation(ledger.database, chatId).lines)).not.toContain(spoken);
+    if (action === "disagree") {
+      expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain("did not establish");
+      expect(ledger.objectives.purchases.permission(read())).toBeUndefined();
+      return;
+    }
+    expect(read().limits.at(-1)?.from).toContainEqual({ id: event.eventId, sessionId });
+    expect(read().limits.at(-1)?.from).not.toContainEqual({ id: lockedEvent.eventId, sessionId });
+    expect(ledger.objectives.purchases.permission(read())?.terms.maxTotal).toBe(90);
+    expect(ledger.objectives.origin({ origin: { id: event.eventId, sessionId } })).toBeNull();
+    if (action === "change") {
+      await ask("Actually go to 95 euros total for both. All other terms still apply.", {
+        action: "allow_purchase",
+        id,
+        expectedRevision: read().revision,
+        terms: { ...terms, maxTotal: 95 },
+        next: startRequest.next,
+      });
+      expect(ledger.objectives.purchases.permission(read())?.terms.maxTotal).toBe(95);
+      expect(turns).toHaveLength(2);
+      expect(JSON.stringify(turns[1]!.dialogue)).not.toContain(spoken);
+      return;
+    }
+    if (action === "reset") {
+      reset(ledger, sessionId);
+      expect(ledger.objectives.purchases.permission(read())).toBeUndefined();
+      return;
+    }
+    if (action === "delete") {
+      const finish = beginDeletion(ledger, chatId, sessionId);
+      expect(ledger.objectives.purchases.permission(read())).toBeUndefined();
+      const targets = ledger.database
+        .query<{ operation: string; target: string }, [string]>(
+          "SELECT deletion_operation_id AS operation, opencode_session_id AS target FROM deletion_operation_targets WHERE voice_session_id=?",
+        )
+        .all(sessionId);
+      for (const { operation, target } of targets)
+        ledger.recordDeletionTargetResult(operation, target, { state: "verified-absent" });
+      finish();
+      expect(ledger.objectives.purchases.permission(read())).toBeUndefined();
+      return;
+    }
+    if (action === "forget") {
+      ledger.setEventIngestionPolicy(event.eventId, "exclude");
+      expect(ledger.objectives.purchases.permission(read())).toBeUndefined();
+      return;
+    }
+    await ask("Don't buy those tickets after all.", {
+      action: "pause",
+      id,
+      expectedRevision: read().revision,
+    });
+    expect(read().isPaused).toBe(true);
+    expect(ledger.objectives.purchases.permission(read())).toBeUndefined();
+  },
+);

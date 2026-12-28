@@ -37,6 +37,7 @@ export async function allowPurchase(
   judge: PurchaseJudge | undefined,
   signal: AbortSignal,
   timeZone?: string,
+  purchaseLine?: () => Promise<string | undefined>,
 ) {
   const refused = {
     kind: "denied",
@@ -55,8 +56,19 @@ export async function allowPurchase(
   };
   const { id, terms, expectedRevision, next, anotherOrder } = request;
   const opened = thread.read(id);
-  if (!opened || opened.objective.isUnconfirmed) return refused;
+  if (!opened) return { kind: "denied" as const, reason: "No such objective" };
+  if (opened.objective.isUnconfirmed)
+    return {
+      kind: "denied" as const,
+      reason: "The owner needs to confirm that this objective should continue.",
+    };
   const { purchases } = ledger.objectives;
+  const phoneCall = purchaseLine && (await purchaseLine());
+  if (purchaseLine && !phoneCall)
+    return {
+      kind: "denied" as const,
+      reason: "There is no saved owner turn on this unlocked call.",
+    };
   const orders = purchases.orders(id);
   const bought = () => purchases.attempts(id).filter((row) => row.state === "bought");
   const alreadyBought = () => ({
@@ -87,12 +99,23 @@ export async function allowPurchase(
       const last = turns.at(-1);
       if (!last || signal.aborted) return refused;
       from = last;
-      const words = turns.flatMap((origin) => ledger.objectives.origin({ origin }) ?? []);
+      const onLine = () =>
+        phoneCall ? purchases.phoneDialogue(last.sessionId, phoneCall) : undefined;
+      const spoken = onLine();
+      const words = spoken
+        ? turns.flatMap((origin) =>
+            origin.sessionId === last.sessionId
+              ? spoken.filter((line) => line.role === "user" && line.id === origin.id)
+              : [],
+          )
+        : turns.flatMap((origin) => ledger.objectives.origin({ origin }) ?? []);
       if (words.length !== turns.length) return refused;
-      const conversation = () => readConversation(ledger.database, last.sessionId).lines;
+      const conversation = (lines = onLine()) =>
+        lines?.map(({ role, text }) => ({ role, text: withoutCredentials(text) })) ??
+        readConversation(ledger.database, last.sessionId).lines;
       const byOwner = (lines: ReturnType<typeof conversation>) =>
         lines.filter((line) => line.role !== "assistant");
-      const dialogue = conversation();
+      const dialogue = conversation(spoken);
       const yes = await judge(
         {
           dialogue,
@@ -104,6 +127,7 @@ export async function allowPurchase(
         },
         signal,
       ).catch(() => undefined);
+      if (purchaseLine && (await purchaseLine()) !== phoneCall) return refused;
       if (signal.aborted) return unavailable;
       if (
         !Bun.deepEquals(turns, requestTurns()) ||
@@ -128,6 +152,7 @@ export async function allowPurchase(
       expectedRevision,
       terms,
       next,
+      ...(phoneCall && { phoneCall }),
       ...(anotherOrder && { afterOrders: orders.map((order) => order.attempt) }),
     },
   );

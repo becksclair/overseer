@@ -4002,6 +4002,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     hasExplicitCallerMeta?: boolean;
     /** True once the unlock hot-swap + `phone_auth_unlocked` broadcast have been emitted. */
     unlockNotified?: boolean;
+    /** Identifies only the turns recorded after this particular line was unlocked. */
+    purchaseCall?: string;
     /** True once the permanent lockout update + broadcast have been emitted. */
     lockoutNotified?: boolean;
     /** Regular owner persona ID activated upon `owner_locked` -> `owner_unlocked`. */
@@ -4407,6 +4409,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
       return { trustTier: "owner" };
     };
+  const purchaseLine = (sessionId: string) => {
+    const entry = phoneTrustSessions.get(sessionId);
+    return async () => {
+      await phoneTurnQueues.get(sessionId);
+      if (
+        entry &&
+        phoneTrustSessions.get(sessionId) === entry &&
+        entry.gate.authState === "owner_unlocked" &&
+        entry.gate.trustTier === "owner"
+      )
+        return entry.purchaseCall;
+      return undefined;
+    };
+  };
   const externalPhoneBindOptions = (sessionId: string): ExternalPhoneBindOptions | undefined => {
     const entry = phoneTrustSessions.get(sessionId);
     if (entry) {
@@ -7705,7 +7721,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     },
                     service.checkingObjective,
                     options.objectiveBrain?.browse,
-                    !!currentPhoneTrust,
+                    currentPhoneTrust ? purchaseLine(claimed.sessionId) : undefined,
                   )
                 : undefined;
             claimed.objectives = objectives;
@@ -17237,7 +17253,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         },
       });
       // A provisional turn receives its sources once it is resolved.
-      if (!mustExclude) label();
+      if (!mustExclude) {
+        label();
+        if (
+          phoneEntry &&
+          optionsOverride?.preSanitized &&
+          phoneTrustSessions.get(turn.voiceSessionId) === phoneEntry &&
+          phoneEntry.gate.authState === "owner_unlocked" &&
+          connection.providerSessionIds?.has(turn.providerSessionId) &&
+          phoneCallMeta.get(turn.voiceSessionId)?.callDirection !== "outbound" &&
+          !phoneCallMeta.get(turn.voiceSessionId)?.errandId
+        )
+          ledger.objectives.purchases.notePhoneTurn(
+            turn.voiceSessionId,
+            (phoneEntry.purchaseCall ??= crypto.randomUUID()),
+            turnId,
+          );
+      }
       return added;
     });
     service.publish(event);

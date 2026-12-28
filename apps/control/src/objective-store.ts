@@ -29,7 +29,11 @@ import {
   type TurnRef,
 } from "@overseer/protocol";
 import { z } from "zod";
-import { ObjectivePurchases, withdrawPurchase } from "./objective-purchase-store.ts";
+import {
+  ObjectivePurchases,
+  phonePurchaseSource,
+  withdrawPurchase,
+} from "./objective-purchase-store.ts";
 import {
   clipAtWordBoundary,
   CONTEXT_POINTER_MAX_OPEN_LOOP_CHARS,
@@ -159,6 +163,11 @@ function isReadable(database: Database, { sessionId, id }: TurnRef): boolean {
       `)
       .get(sessionId, id) !== null
   );
+}
+
+/** A purchase can depend on a phone turn without making that call readable elsewhere. */
+function availableSource(database: Database, turn: TurnRef): boolean {
+  return isReadable(database, turn) || phonePurchaseSource(database, turn);
 }
 
 /**
@@ -362,11 +371,13 @@ export class ObjectiveStore {
     input: Pick<ObjectiveUpdate, "expectedRevision" | "next"> & {
       terms: PurchaseTerms;
       afterOrders?: string[];
+      phoneCall?: string;
     },
-    author: ObjectiveAuthor,
+    speaker: ObjectiveAuthor,
   ): ObjectiveResult {
+    const author = { ...speaker, purchaseCall: input.phoneCall };
     return this.#change(author, id, (now) => {
-      if (!author.turn || !ownerWords(this.#database, author.turn))
+      if (!author.turn || !this.#ownerTurn(author))
         throw new Refused({
           ok: false,
           reason: "needs_owner",
@@ -535,7 +546,7 @@ export class ObjectiveStore {
       const { runId, outcome } = check;
       const isRemoved =
         check.isRemoved ||
-        authorTurns(check.author).some((turn) => !isReadable(this.#database, turn));
+        authorTurns(check.author).some((turn) => !availableSource(this.#database, turn));
       const isDiscarded = !isObjectiveOpen(current) && !check.hasEndedIt;
       const text = isDiscarded ? DISCARDED : isRemoved ? "" : check.text;
       const evidence = isDiscarded ? [] : check.evidence;
@@ -593,7 +604,10 @@ export class ObjectiveStore {
   ): ({ ok: true } & T) | ObjectiveRefusal {
     try {
       return inOneTransaction(this.#database, () => {
-        if (authorTurns(author).some((turn) => !isReadable(this.#database, turn)))
+        if (
+          (author.turn && !author.purchaseCall && !isReadable(this.#database, author.turn)) ||
+          author.read?.some((turn) => !availableSource(this.#database, turn))
+        )
           throw new Refused({ ok: false, reason: "source_unavailable" });
         const made = work(this.#now().toISOString());
         return { ok: true as const, ...made, objective: shownTo(author, made.objective) };
@@ -629,8 +643,15 @@ export class ObjectiveStore {
   }
 
   /** Whether the owner asks for this, in the app or in the turn that is answered. */
-  #isOwner({ by, turn }: ObjectiveAuthor): boolean {
-    return by === "user" || (!!turn && ownerWords(this.#database, turn) !== undefined);
+  #ownerTurn({ turn, purchaseCall }: ObjectiveAuthor): boolean {
+    if (!turn) return false;
+    return purchaseCall
+      ? phonePurchaseSource(this.#database, turn, purchaseCall)
+      : ownerWords(this.#database, turn) !== undefined;
+  }
+
+  #isOwner(author: ObjectiveAuthor): boolean {
+    return author.by === "user" || this.#ownerTurn(author);
   }
 
   #needsOwner(
@@ -1021,7 +1042,7 @@ function writePointer(database: Database, objective: Objective): void {
  */
 export function forgetInObjectives(database: Database, sessionId: string, turnId?: string): void {
   if (!tableExists(database, "objectives")) return;
-  if (turnId && isReadable(database, { sessionId, id: turnId })) return;
+  if (turnId && availableSource(database, { sessionId, id: turnId })) return;
   // It can be the session of an objective that is about to be deleted.
   announce(database, sessionId, true);
   const gone = database
@@ -1030,7 +1051,7 @@ export function forgetInObjectives(database: Database, sessionId: string, turnId
       FROM objective_turns WHERE session_id = ?
     `)
     .all(sessionId)
-    .filter((turn) => !isReadable(database, turn));
+    .filter((turn) => !availableSource(database, turn));
   const why = turnId ? "kept-out" : "cleared";
   for (const [id, turns] of lostWith(database, gone)) forget(database, id, turns, why);
 }
@@ -1062,7 +1083,7 @@ function forget(database: Database, id: string, turns: readonly TurnRef[], why: 
   const now = new Date().toISOString();
   const gone = new Set(turns.map(turnKey));
   const objective = readObjective(database, id)!;
-  const canStillBeRead = (turn: TurnRef) => isReadable(database, turn);
+  const canStillBeRead = (turn: TurnRef) => availableSource(database, turn);
   const isGone = (turn: TurnRef) => gone.has(turnKey(turn));
   const cleaned = withoutTurns(objective, isGone, now, canStillBeRead);
   if (cleaned !== objective)

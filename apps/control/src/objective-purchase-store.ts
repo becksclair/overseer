@@ -4,7 +4,9 @@ import {
   purchaseTermsSchema,
   type Objective,
   type PurchaseTerms,
+  type TurnRef,
 } from "@overseer/protocol";
+import { tableExists } from "./main-conversation.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import {
   InvalidObjectiveChange,
@@ -63,6 +65,34 @@ type RecordedOrder = Attempt & {
 };
 const denied = (reason: string) => ({ kind: "denied" as const, reason });
 
+// The phone line has no conversation leg. Retain only the identity of turns that were
+// saved on the unlocked part of this call. The text stays in the original call record.
+const fromLine = `FROM objective_phone_turns t JOIN session_events e ON e.event_id=t.event_id
+  JOIN sessions s ON s.session_id=e.session_id AND s.history_generation=e.history_generation
+  WHERE e.session_id=?1 AND e.envelope_json ->> '$.ingestionPolicy' = 'eligible'
+    AND NOT EXISTS (SELECT 1 FROM deletion_operation_sessions d
+      JOIN deletion_operations o USING(deletion_operation_id)
+      WHERE d.session_id=e.session_id AND o.state <> 'finalized')`;
+
+/** Check a reference that is already in a purchase, without sharing the words with another leg. */
+export function phonePurchaseSource(db: Database, turn: TurnRef, call?: string) {
+  return (
+    tableExists(db, "objective_phone_turns") &&
+    !!db
+      .query(`SELECT 1 ${fromLine} AND t.event_id=?2 AND e.event_type='UserTurnFinal'
+            AND (?3 IS NULL OR t.call_id=?3)`)
+      .get(turn.sessionId, turn.id, call ?? null)
+  );
+}
+
+/** Called before the original words disappear, so their dependants are withdrawn too. */
+export function forgetPhonePurchases(db: Database, sessionId: string) {
+  return (
+    tableExists(db, "objective_phone_turns") &&
+    db.query("DELETE FROM objective_phone_turns WHERE session_id=?").run(sessionId).changes > 0
+  );
+}
+
 /** An attempt outlives the grant, the wake and a crash while the shop was answering. */
 export class ObjectivePurchases {
   constructor(
@@ -88,7 +118,32 @@ export class ObjectivePurchases {
       attempt TEXT PRIMARY KEY REFERENCES objective_purchase_attempts(attempt) ON DELETE CASCADE,
       started_on TEXT NOT NULL, quantity INTEGER NOT NULL, total REAL NOT NULL,
       currency TEXT NOT NULL, submitted_at TEXT NOT NULL, reported TEXT, check_at INTEGER
-    ) STRICT`);
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS objective_phone_turns (
+      event_id TEXT PRIMARY KEY REFERENCES session_events(event_id) ON DELETE CASCADE,
+      session_id TEXT NOT NULL, call_id TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS objective_phone_session ON objective_phone_turns(session_id);
+    CREATE INDEX IF NOT EXISTS objective_phone_call ON objective_phone_turns(call_id)`);
+  }
+
+  notePhoneTurn(sessionId: string, call: string, eventId: string) {
+    this.db
+      .query("INSERT INTO objective_phone_turns(session_id,event_id,call_id) VALUES (?,?,?)")
+      .run(sessionId, eventId, call);
+  }
+
+  phoneDialogue(sessionId: string, call: string) {
+    return this.db
+      .query<
+        { id: string; role: "user" | "assistant"; text: string; at: string },
+        [string, string]
+      >(
+        `SELECT e.event_id AS id, iif(e.event_type='UserTurnFinal','user','assistant') AS role,
+        e.envelope_json ->> '$.payload.text' AS text,e.created_at AS at
+        ${fromLine} AND t.call_id=?2 ORDER BY e.sequence`,
+      )
+      .all(sessionId, call);
   }
 
   allow(
