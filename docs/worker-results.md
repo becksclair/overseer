@@ -566,6 +566,9 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   owner knows something already, or leaves it in the inbox. If she thinks they already know, the
   result still stays unread in the inbox without an alert, just as when she decides it needs no
   message. What she writes outside the tool is not shown.
+  The other tools of the conversation are withdrawn for this turn. The next request brings them back
+  by name (`tools-again.ts`), so a report does not add all of their definitions to the conversation
+  again. Only a tool that is new or has changed is declared in full.
 - **Who knows the report.** She writes on the work thread, which receives the full reports it may
   read, including references and corrections. Only those reports count as given to that thread.
   When the chat has its own thread, it keeps its own record of which reports it has received.

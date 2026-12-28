@@ -27,6 +27,7 @@ import {
   type MutableModels,
   type Provider,
   type SimpleStreamOptions,
+  type StreamOptions,
   type Usage,
 } from "@earendil-works/pi-ai";
 import {
@@ -169,6 +170,7 @@ export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
 import { RoutineBudget } from "./routine-budget.ts";
 import { ANSWER_LOST, mayHaveActed, NO_SUCH_TOOL, toolFailure } from "./tool-failure.ts";
+import { codexToolsAgain } from "./tools-again.ts";
 import {
   OLLAMA_CLOUD_BASE_URL,
   OLLAMA_CLOUD_PROVIDER,
@@ -526,7 +528,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
         ? { credentials: new FileCredentialStore(options.credentialsFile) }
         : {},
     );
-    this.#models.setProvider(openaiCodexProvider());
+    this.#models.setProvider(codexProvider());
     this.#unsubscribe = options.transcripts?.onCut?.((threadId) =>
       this.#operators.get(threadId)?.cut(),
     );
@@ -1487,6 +1489,24 @@ type Takeover = {
 
 /** The tier a Codex request asks for. The standard one is asked for by naming none. */
 const codexTier = (speed: BrainSpeed | undefined) => (speed === "standard" ? undefined : speed);
+
+const withToolsAgain = <T extends StreamOptions>(options: T | undefined) =>
+  ({
+    ...options,
+    onPayload: async (body, model) =>
+      codexToolsAgain((await options?.onPayload?.(body, model)) ?? body),
+  }) as T;
+
+/** Pi's provider for ChatGPT, which declares a tool again only if it has changed. */
+function codexProvider(): ReturnType<typeof openaiCodexProvider> {
+  const provider = openaiCodexProvider();
+  return {
+    ...provider,
+    stream: (model, context, options) => provider.stream(model, context, withToolsAgain(options)),
+    streamSimple: (model, context, options) =>
+      provider.streamSimple(model, context, withToolsAgain(options)),
+  };
+}
 
 /** A payload callback that also asks for `tier`. */
 const withServiceTier =

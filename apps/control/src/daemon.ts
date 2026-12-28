@@ -90,7 +90,7 @@ import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { LEARNING_EXECUTOR } from "./learning-executor.ts";
 import { configureDaemonLearning, daemonLearningExecutors } from "./learning/daemon.ts";
 import { currentOwner } from "./routine-transcripts.ts";
-import { hindsightProfile } from "./hindsight-profile.ts";
+import { hindsightProfile, linuxHindsightProfile } from "./hindsight-profile.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { configureHindsight, offersMemory, startLedgerCapture } from "./hindsight-daemon.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
@@ -207,6 +207,8 @@ async function loadDaemonEnv(): Promise<NodeJS.ProcessEnv> {
         memory[name] = value;
         continue;
       }
+      // These describe one launch. Children must not inherit them.
+      if (name === "OVERSEER_PRIMARY_HOST" || name === "OVERSEER_DESKTOP_INSTANCE") continue;
       // Finder supplies a minimal PATH; allow a configured PATH to locate daemon tools.
       if (value !== undefined && (name === "PATH" || process.env[name] === undefined))
         process.env[name] = value;
@@ -230,6 +232,8 @@ export async function runDaemon(args: string[]): Promise<void> {
   const desktopOwned = args.length === 1 && args[0] === "--desktop-owned";
   const desktopInstance = process.env.OVERSEER_DESKTOP_INSTANCE;
   delete process.env.OVERSEER_DESKTOP_INSTANCE;
+  const primaryHost = process.env.OVERSEER_PRIMARY_HOST;
+  delete process.env.OVERSEER_PRIMARY_HOST;
   const signIn = args.length === 1 && args[0] === "--t3-sign-in";
   let close: (() => Promise<void>) | undefined;
   let stopping = false;
@@ -286,6 +290,7 @@ export async function runDaemon(args: string[]): Promise<void> {
       installedMemory,
       (ms) => exitWithin(ms + DESKTOP_STOP_MS),
       desktopInstance,
+      primaryHost,
     );
   } catch (error) {
     listener.stop(true);
@@ -300,6 +305,7 @@ async function startDaemon(
   installedMemory: NodeJS.ProcessEnv,
   onStopDelayed: (ms: number) => void,
   desktopInstance?: string,
+  primaryHost?: string,
 ) {
   const selection = process.env.OVERSEER_BRAIN_RULE;
   let brainRule: string | undefined;
@@ -480,10 +486,11 @@ async function startDaemon(
   }
 
   const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
+  const owningInstance = macAppOwned ? desktopInstance : undefined;
   const memoryProfile =
     process.platform === "darwin"
-      ? hindsightProfile(ledgerPath, macAppOwned ? desktopInstance : undefined)
-      : "development";
+      ? hindsightProfile(ledgerPath, owningInstance)
+      : linuxHindsightProfile(ledgerPath, owningInstance, primaryHost);
   const operatorWorkspace =
     process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator");
   const t3Operators = new LazyT3OperatorManager({
@@ -1910,7 +1917,8 @@ async function startDaemon(
     },
     createAndroidEnrollmentTicket: (request) => ledger.createAndroidEnrollmentTicket(request),
     createAndroidEnrollmentQr: issueEnrollmentQr,
-    exchangeAndroidEnrollment: (request) => ledger.enrollAndroidDevice(request),
+    exchangeAndroidEnrollment: (request, environmentId) =>
+      ledger.enrollAndroidDevice(request, Date.now(), environmentId),
     listAndroidDevices: () => ledger.androidDevices(),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",

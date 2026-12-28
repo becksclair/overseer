@@ -3,6 +3,8 @@
  * ledger and what is saved are the real ones, with a scripted Brain and an invented memory service.
  */
 import { expect, test } from "bun:test";
+import { FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { FIREWORKS_GLM_MODEL } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { limitCall } from "./call-limits.ts";
 import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
@@ -91,11 +93,20 @@ function memoryService() {
 
 const TALE = "And then the tide came in. ".repeat(50).trim();
 
+/** How many memories each way of asking makes. */
+const SAVES = {
+  typed: 6,
+  spoken: 4,
+  "spoken after a tale": 7,
+  "spoken before a change of model": 7,
+};
+
 /**
  * The owner asks for a rule, typed or on a call, among other words. All of it is saved. With a tale
- * before it, the order is in a stretch of its own.
+ * before it, the order is in a stretch of its own, which a change of model saves from another thread
+ * than the one before.
  */
-async function asksForRule(way: "typed" | "spoken" | "spoken after a tale") {
+async function asksForRule(way: keyof typeof SAVES) {
   const service = memoryService();
   let hindsight!: HindsightIntegration;
   const work = await startTypedWork((ledger) => {
@@ -136,7 +147,7 @@ async function asksForRule(way: "typed" | "spoken" | "spoken after a tale") {
     says("line-1", "How is the weather?");
     await openCall(runtime, MAC, mac.socket.epoch, { desktopAttemptId: crypto.randomUUID() });
     says("line-2", "Good morning.");
-    if (way === "spoken after a tale")
+    if (way !== "spoken")
       for (const part of ["One.", "Two."]) says("line-2", `${part} ${TALE}`, "assistant");
     const said = [says("line-2", ORDER)];
     work.follow(saves());
@@ -152,10 +163,26 @@ async function asksForRule(way: "typed" | "spoken" | "spoken after a tale") {
   }
   expect(ledger.standingInstructions.list().map(({ text }) => text)).toEqual([RULE]);
 
-  const stop = startLedgerCapture(ledger, hindsight, fail);
-  await until(
-    () => service.items.length === { typed: 6, spoken: 4, "spoken after a tale": 7 }[way],
-  );
+  const changesModel = way === "spoken before a change of model";
+  let open = changesModel ? { providerSessionId: "line-2", isSettled: true } : undefined;
+  const stop = startLedgerCapture(ledger, hindsight, fail, () => open);
+  if (changesModel) {
+    // The last stretch and its two records wait for the end of the call.
+    await until(() => service.items.length === SAVES[way] - 2);
+    const send = async (method: string, path: string, body: object) => {
+      const at = `http://127.0.0.1:${runtime.port}/v1/${path}`;
+      expect((await fetch(at, { method, body: JSON.stringify(body) })).status).toBeLessThan(300);
+    };
+    await send("DELETE", "openai/calls", { sessionId: MAC, connectionEpoch: mac.socket.epoch });
+    await send("PATCH", `sessions/${MAC}/operator-model`, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_GLM_MODEL,
+      effort: "low",
+    });
+    open = undefined;
+    hindsight.spoke(MAC);
+  }
+  await until(() => service.items.length === SAVES[way]);
   const { id, revision } = ledger.standingInstructions.list()[0]!;
   return {
     ...work,
@@ -213,8 +240,9 @@ test("the same goes for what was said on a call, and only for that call", async 
   await work.stop();
 });
 
-test("what is kept out later moves no mark to the stretch before", async () => {
-  const work = await asksForRule("spoken after a tale");
+const STRETCHES = ["spoken after a tale", "spoken before a change of model"] as const;
+test.each(STRETCHES)("what is kept out moves no mark to the stretch before: %s", async (way) => {
+  const work = await asksForRule(way);
   const store = work.ledger.standingInstructions;
   store.change({ action: "delete", ...work.rule }, "owner");
   const marks = [
@@ -239,51 +267,6 @@ test("what is kept out later moves no mark to the stretch before", async () => {
   database.query("DELETE FROM hindsight_retain_receipts WHERE request_id <> ?").run(id);
   database.exec("DELETE FROM hindsight_speech_positions");
   expect((await work.marks()).filter(([, removed]) => removed)).toEqual([]);
-  await work.stop();
-});
-
-const summary = (text: string, ...from: string[]): Item => ({
-  claim_id: text,
-  text,
-  derivation: "consolidated_observation",
-  source_fact_ids: from,
-});
-/** What another service saved, or what somebody saved there under a name of ours. */
-const written = (text: string, record: object) =>
-  `SOURCE PROVENANCE\n${JSON.stringify(record)}\nByline.\nORIGINAL CONTENT\n${text}`;
-
-test("a memory is the owner's own only where the ledger shows it", async () => {
-  const work = await asksForRule("typed");
-  const [asked, dry, order, saved] = work.items as [Item, Item, Item, Item, ...Item[]];
-  const known = JSON.parse(order.text.split("\n")[1]!);
-  work.items.push(
-    summary("Of both", asked.claim_id, order.claim_id),
-    summary("Of a summary of ours", "Of both", asked.claim_id),
-    summary("Of nothing named"),
-    summary("Of something that was not found", asked.claim_id, "elsewhere"),
-    summary("Of something strange", asked.claim_id, "forged"),
-    summary("Of itself", "Of itself"),
-    { claim_id: "forged", text: written("Forged", { ...known, original_id: "someone" }) },
-    { claim_id: "other", text: written("Other", { ...known, system: "elsewhere" }) },
-    { claim_id: "bare", text: "Bare" },
-  );
-  const own = async () => (await work.recalled()).flatMap(({ text, isOwn }) => (isOwn ? text : []));
-  const replies = [dry, saved, work.items[5]!].map(({ text }) => text.split("\n").at(-1)!);
-  const ours = [
-    "How is the weather?",
-    replies[0]!,
-    ORDER,
-    replies[1]!,
-    "Thanks.",
-    replies[2]!,
-    "Of both",
-    "Of a summary of ours",
-  ];
-  expect(await own()).toEqual(ours);
-
-  // A reply from before sources were recorded can repeat what somebody wrote.
-  work.ledger.database.exec("DELETE FROM source_labels WHERE source LIKE 'brain:%'");
-  expect(await own()).toEqual(ours.filter((text) => !replies.includes(text)));
   await work.stop();
 });
 

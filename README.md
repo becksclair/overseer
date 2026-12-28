@@ -10,7 +10,7 @@ See the [Halo design reference](docs/design/halo.md), [ADRs](docs/adr/README.md)
 
 The macOS and Android apps share one release on Vesper. Bump **major** for a substantial new capability, **minor** for a smaller feature, and **patch** for bug fixes, dependency updates, or minor tweaks. For a mixed release, use the largest applicable bump.
 
-On Svartal, run `bun run release:publish vX.Y.Z` from the clean checkout at that tag. The update channel's addresses come from `~/.overseer/release.env`, not the repository. See [Publishing Overseer to Vesper](docs/vesper-updates.md) for that file, version examples, tagging, and update verification.
+On Svartal, run `bun run release:publish vX.Y.Z` from the clean checkout at that tag. The update channel's addresses come from `~/.overseer/release.env`, not the repository. See [Publishing Overseer to Vesper](docs/vesper-updates.md) for that file, version examples, tagging, and update verification. [Publishing from Linux](docs/vesper-updates.md#publish-from-linux-without-a-mac) adds `--without-mac` to update Android and Linux while keeping the last Mac build.
 
 ## First workable slice
 
@@ -1638,11 +1638,8 @@ Removing the directory removes the local copy. Revocation is a separate account 
 ### Using Hindsight memory
 
 Brain offers `memory_recall` on admitted foreground tasks. Results reach the model as
-untrusted data. Each request that you make in your own conversation, and what you add to
-it, is also searched for in memory with its own words, and what fits best comes with it.
-A conversation that is kept out of memory is not searched for. Automatic capture is a
-separate opt-in. The daemon talks directly to Collective for personal memory. It does
-not need T3 Code for either operation.
+untrusted data. Automatic capture is a separate opt-in. The daemon talks directly to
+Collective for personal memory. It does not need T3 Code for either operation.
 
 Private Kate and Marta calls share Kate’s Hindsight card about Bex. The installed daemon reads
 `GET /ext/overseer/v1/context/bex` with its production companion grant when a call starts.

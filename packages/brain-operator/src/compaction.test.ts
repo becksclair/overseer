@@ -2,6 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import {
   COMPACTION_SUMMARY_PREFIX,
   DEFAULT_COMPACTION_CONFIG,
@@ -150,6 +152,59 @@ describe("token estimation", () => {
       },
     ];
     expect(estimateMessagesTokens(messages)).toBeLessThan(100);
+  });
+});
+
+const system = (toolsAdded: object[], toolsRemoved: object[] = []) => ({
+  role: "system",
+  content: "",
+  toolsAdded,
+  toolsRemoved,
+});
+
+describe("a tool that comes back as it was declared", () => {
+  const lookup = { name: "lookup", description: "Looks up. ".repeat(500) };
+  const report = [system([], [{ name: "lookup" }]), { role: "user", content: "A report" }];
+
+  test("counts once, and again after it has changed", () => {
+    const once = estimateMessagesTokens([system([lookup])]);
+    const again = [system([lookup]), ...report, system([lookup])];
+    expect(estimateMessagesTokens(again)).toBeLessThan(once * 1.1);
+    const changed = [system([lookup]), ...report, system([{ ...lookup, parameters: {} }])];
+    expect(estimateMessagesTokens(changed)).toBeGreaterThan(once * 2);
+  });
+
+  test("counts in full each time where the first list does not have it", () => {
+    const once = estimateMessagesTokens([system([lookup])]);
+    const write = { name: "write_to_owner", description: "Writes" };
+    const start = [system([write]), { role: "user", content: "A report" }];
+    const returns = [system([lookup], [{ name: "write_to_owner" }]), ...report];
+    expect(estimateMessagesTokens([...start, ...returns, ...returns])).toBeGreaterThan(once * 2);
+
+    // One that changed is no longer what the first list has, also once it has changed back.
+    const changed = [system([lookup]), system([{ ...lookup, parameters: {} }]), system([lookup])];
+    expect(estimateMessagesTokens(changed)).toBeGreaterThan(once * 2.9);
+  });
+
+  const turn = [{ role: "user", content: "A request" }, ...report, system([lookup])];
+
+  test("leaves its room to what was said", () => {
+    const messages = [system([lookup]), ...turn, ...turn, ...turn];
+    const kept = selectCut(messages, 1_000)?.toKeep ?? messages;
+    expect(kept.length).toBeGreaterThan(messages.length - 3);
+  });
+
+  test("is part of what is kept if the cut takes its definition away", () => {
+    const answer = { role: "user", content: "Words. ".repeat(100) };
+    const messages = [system([lookup]), answer, ...turn, answer, ...turn, answer] as AgentMessage[];
+    for (let budget = 200; budget < 3_000; budget++) {
+      const cut = selectCut(messages, budget);
+      if (!cut) continue;
+      // What leads the conversation after this cut, as the operator puts it there.
+      const lead = getCurrentSystemMessage(messages.slice(0, cut.cutIndex))!;
+      const kept = estimateMessagesTokens([lead, ...cut.toKeep]) - estimateMessagesTokens([lead]);
+      expect(kept).toBeLessThanOrEqual(budget);
+    }
   });
 });
 

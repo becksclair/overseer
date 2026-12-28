@@ -113,13 +113,24 @@ const resets = (database: Database, sessionId: string) =>
     .all(sessionId)
     .map(({ start }) => start);
 
+/** The threads that anything of a session was saved from. */
+const savedFrom = (database: Database, sessionId: string) =>
+  database
+    .query<HindsightScope, [string]>(`
+      SELECT DISTINCT session_id AS sessionId, thread_generation AS threadGeneration
+      FROM hindsight_retain_receipts WHERE session_id = ?
+    `)
+    .all(sessionId);
+
+/** The records of the stretch that begins after an event, if it was saved from this thread. */
+const recordsOf = (thread: HindsightScope, from: number) =>
+  (["user", "assistant"] as const).map((role) =>
+    hindsightRequestId(thread, "capture", speechId(role, from)),
+  );
+
 /** For a stretch of a call: all that it surely had. A record has the time of its first turn. */
 function stretchOf(speech: HindsightSpeech, { id, scope, at }: SavedIn): Holds | undefined {
   const { sessionId } = scope;
-  const names = (from: number) =>
-    (["user", "assistant"] as const).map((role) =>
-      hindsightRequestId(scope, "capture", speechId(role, from)),
-    );
   type Turn = { sequence: number; eventId: string };
   const TURNS = `
     SELECT sequence, event_id AS eventId FROM session_events
@@ -143,14 +154,16 @@ function stretchOf(speech: HindsightSpeech, { id, scope, at }: SavedIn): Holds |
       start = sequence;
       break;
     }
-    const isStart = (from: number) => names(from).includes(id);
+    const isStart = (from: number) => recordsOf(scope, from).includes(id);
     let from = [...near, ...resets(speech.database, sessionId), 0].find(isStart);
     for (let event = first.sequence - 1; from === undefined && event >= start; event--)
       if (isStart(event)) from = event;
     if (from === undefined) continue;
 
-    // The next one begins where it ended, or nothing more is saved yet.
+    // The next one begins where it ended, or nothing more is saved yet. With a change of model in
+    // between, it was saved from another thread.
     const { receipts } = speech;
+    const threads = savedFrom(speech.database, sessionId);
     const saved = speech.position(sessionId);
     const turns = [...speech.savedStretch(sessionId, from)];
     const end =
@@ -158,7 +171,9 @@ function stretchOf(speech: HindsightSpeech, { id, scope, at }: SavedIn): Holds |
         ({ sequence }) =>
           sequence === saved?.user ||
           sequence === saved?.assistant ||
-          names(sequence).some((name) => receipts.find(name)),
+          threads.some((thread) =>
+            recordsOf(thread, sequence).some((record) => receipts.find(record)),
+          ),
       ) ?? turns.findLast(({ isSure }) => isSure);
     const [after, through] = [from, end?.sequence ?? first.sequence];
     return (sequence) => sequence > after && sequence <= through;

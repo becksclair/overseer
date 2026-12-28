@@ -28,6 +28,7 @@ import {
 import { PrivateApiKeyFile } from "./chat-completions.ts";
 import { isContextOverflowError } from "./compaction.ts";
 import { providerModelEfforts } from "./model-efforts.ts";
+import { claudeToolsAgain } from "./tools-again.ts";
 
 const LABEL = "Anthropic";
 /** Thinking and the answer share this cap. The hosted models allow 128K. */
@@ -338,10 +339,10 @@ function pinnedApi(id: string): ProviderStreams {
               : connection.signal,
           })) as typeof fetch,
       }),
-      onPayload: (...args: Parameters<NonNullable<StreamOptions["onPayload"]>>) => {
+      onPayload: async (...args: Parameters<NonNullable<StreamOptions["onPayload"]>>) => {
         // The SDK reads its log level when Pi builds its client, which could log this request.
         assertNoAmbientSettings();
-        return options?.onPayload?.(...args);
+        return claudeToolsAgain((await options?.onPayload?.(...args)) ?? args[0]);
       },
       onResponse: (...args: Parameters<NonNullable<StreamOptions["onResponse"]>>) => {
         answering = args[0].status < 400;

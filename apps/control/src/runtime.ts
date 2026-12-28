@@ -69,7 +69,7 @@ import type { BusinessCallModels } from "./business-calls.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { inOneTransaction, recordLegReads } from "./leg-reads.ts";
-import { isKeptOutTask, requestPiece } from "./said-reads.ts";
+import { requestPiece } from "./said-reads.ts";
 import { recordTaskSources, settleIngestion } from "./conversation-archive.ts";
 import { keepsTaskOutOfRecaps, linkWork, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
@@ -366,9 +366,6 @@ import {
   TYPED_BEFORE,
   TYPED_ELSEWHERE,
   TYPED_TOO,
-  MEMORY_FOUND,
-  MEMORY_LEFT_OUT,
-  MEMORY_UNANSWERED,
   NO_TOOLS,
   sourceFacts,
   toolFacts,
@@ -419,7 +416,7 @@ import {
   workerResultState,
 } from "./worker-results.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
-import { isMemorable, mayUsePrivateMemory } from "./private-memory.ts";
+import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
 import { helperNameSources, isVisualTask, mayName, nameOf, openWork } from "./open-work.ts";
 import { describeOtherWork, nothingDone, type OtherWork } from "./other-work.ts";
@@ -635,8 +632,6 @@ type ActiveTask = TaskDispatch & {
   accumulate?: boolean;
   /** What the user added while it ran. */
   additions?: string[];
-  /** Ends once the newest of them is on its way to the thread, or comes to nothing. */
-  lastAddition?: Promise<void>;
   /** Which of them went with its first prompt, so that every reply can answer them. */
   givenAtStart?: string[];
   /** How often they said something, also if it was refused. It only goes up. */
@@ -657,8 +652,6 @@ type ActiveTask = TaskDispatch & {
   replyChecks?: Promise<void>;
   pendingReplyChecks?: number;
   narration?: string[];
-  /** What the operator was told for it from long-term memory. */
-  toldMemories?: ToldTimes;
   /** What the owner is told of a part that stopped, while an addition to it went on. */
   stoppedPart?: string;
   /** How many parts have stopped, so that a reply judged late can be told to be from one of them. */
@@ -855,10 +848,6 @@ const LAST_WORDS_WAIT_MS = 1_000;
 const STOP_LAST_WORDS_WAIT_MS = 5_000;
 /** A lookup beside a worker is mostly done by then. A card or a phone errand is not. */
 const SLOW_TOOL_CALL_MS = 3_000;
-/** How long a request waits for long-term memory, from when it was asked. */
-const RECALL_WAIT_MS = 3_000;
-/** The best matches that are told. A correction can rank a few places below what it corrects. */
-const RECALLED_ITEMS = 8;
 const WAITS_FOR_WORKERS: ReadonlySet<string> = new Set([
   SPAWN_AGENT_TOOL_NAME,
   SEND_INPUT_TOOL_NAME,
@@ -2093,20 +2082,6 @@ type PendingQuietContext = {
   callId?: string;
   current: () => boolean;
 };
-type Memories = readonly HindsightBackgroundItem[];
-type MemoryLookup = {
-  query: string;
-  since: number;
-  grant: number;
-  found: Promise<Memories>;
-  ended: AbortSignal;
-};
-/** What long-term memory has on a request. Without `memories` it did not answer. */
-type Recalled = {
-  memories?: Memories;
-  about: keyof typeof MEMORY_FOUND;
-  isAllowed: () => boolean;
-};
 type MemoryRequest = { call: FunctionCall; lines: readonly string[]; current: () => boolean };
 /** So that she can tell what is still the case from news, and need not say it twice. */
 const FOUND_AGAIN: Record<VoiceLocale, string> = {
@@ -2118,10 +2093,7 @@ type QuietTalk = {
   briefs: LabelledText[];
   /** The latest of the briefs in which each line was found, whether it was told again there or not. */
   foundIn: Map<string, number>;
-  /**
-   * What the voice was told from long-term memory. A request gets what memory has on its own words
-   * instead, so `backgroundFor` leaves these out.
-   */
+  /** Collective recall briefs already injected (kept out of untrusted Brain `backgroundFor`). */
   memoryBriefs: { brief: string; sources: Sources; isAllowed: () => boolean }[];
   /** Normalized conversation fingerprints already completed on this call. */
   completedContextKeys: Set<string>;
@@ -2132,8 +2104,6 @@ type QuietTalk = {
   /** The memory lookup that runs, and what was said since it began, which the next one is for. */
   recall?: { current: () => boolean; abort: AbortController };
   nextRecall?: MemoryRequest;
-  /** The latest of them, which a request of the same words shares. */
-  lookup?: MemoryLookup;
   /** Last conversation key passed to `recallMidCallMemory` so immediate + delayed passes do not duplicate work. */
   lastMemoryRecallKey?: string;
 };
@@ -2372,13 +2342,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   let hasClosed = false;
   // Each effort choice being made, so a Cancel or close stops its probe or pick at once.
   const effortChoicesInFlight = new Map<string, AbortController>();
-  /** What long-term memory is asked, and for the words of which requests, in the same way. */
-  const recallsInFlight = new Map<AbortController, readonly TaskDispatch[]>();
-  const stopRecalls = (concerns: (said: TaskDispatch) => boolean) => {
-    for (const [recall, said] of recallsInFlight) if (said.some(concerns)) recall.abort();
-  };
-  const stopRecallsFor = ({ commandId }: TaskDispatch) =>
-    stopRecalls((said) => said.commandId === commandId);
   for (const line of allLines) {
     const { lane, leftOpen: sessionId } = line;
     if (!sessionId) continue;
@@ -3143,7 +3106,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   );
   const callConnectLatency = new CallConnectLatencyStore();
   /** Hangs up a revoked device's calls here, since the device may never see that it was revoked. */
-  const endCallsForDevice = async (deviceId: string) => {
+  const endCallsForDevice = async (deviceId: string, movedSessions?: readonly string[]) => {
     endCalendarShare(deviceId);
     const endCall = async (sessionId: string) => {
       const intent = androidCallIntents.get(sessionId);
@@ -3170,9 +3133,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...creatingOpenAiCalls.keys(),
       ...androidCallIntents.keys(),
     ]);
+    const moved = new Set(movedSessions);
     await Promise.all(
       [...sessionIds]
-        .filter((sessionId) => ledger.sessionDeviceId(sessionId) === deviceId)
+        .filter(
+          (sessionId) => moved.has(sessionId) || ledger.sessionDeviceId(sessionId) === deviceId,
+        )
         .map((sessionId) => endCall(sessionId).catch((error: unknown) => options.onError?.(error))),
     );
   };
@@ -5622,7 +5588,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
     else committed = save();
     if (terminalState) {
-      stopRecallsFor(task);
       if (spokenDesktop?.run.id === task.commandId) {
         const { run, deliver, hostLabel } = spokenDesktop;
         spokenDesktop = undefined;
@@ -5801,7 +5766,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** A committed Reset leaves the superseded generation's in-process state behind. */
   const afterReset = (sessionId: string) => {
-    stopRecalls((said) => said.sessionId === sessionId);
     invalidateAmbient();
     snapshots.clear(sessionId);
     clearVisualContext(sessionId);
@@ -7297,122 +7261,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
   };
 
-  /**
-   * Whether long-term memory may be asked of its own accord about words of the owner, with which a
-   * request begins or that were typed for it. It is for the owner alone, as `memory_recall` is, and
-   * the words must be such as memory may keep.
-   */
-  const mayRecallFor = (said: TaskDispatch) => {
-    const { sessionId, lane, instruction, ingestionPolicy } = said;
-    const generation = ledger.operatorGeneration(sessionId, lane);
-    return (
-      generation?.driver === "brain" &&
-      isOwnerThere(sessionId) &&
-      isPrivateTask(said) &&
-      ingestionPolicy === "eligible" &&
-      isMemorable({ role: "user", text: instruction, sources: [] }) &&
-      !options.isSessionExcludedFromHindsight?.(sessionId, generation.threadGeneration) &&
-      !isKeptOutTask(ledger.database, sessionId, said.taskId)
-    );
-  };
-
-  /**
-   * Searches long-term memory with the words of a request, or of an addition to it, while the rest
-   * is prepared. On a call the voice has mostly asked for the same words already, and then this is
-   * the same search. Undefined where nothing may be searched for, as for a request that was stopped
-   * already. A stop or any other end of the request also ends the search.
-   */
-  const recallFor = (
-    task: ActiveTask,
-    addition?: DurableDelegationSteer,
-  ): Promise<Recalled> | undefined => {
-    const search = options.hindsight?.recallBackground?.bind(options.hindsight);
-    const grant = recallGrant();
-    const typed = addition && isTypedAddition(addition) ? typedAt(addition) : task;
-    if (!search || !typed) return;
-    const said = { ...typed, instruction: (addition ?? task).instruction };
-    const isAllowed = () =>
-      recallGrant() === grant &&
-      isActive(task) &&
-      !task.cancelledBy &&
-      !task.requiredLookup &&
-      mayRecallFor(task) &&
-      mayRecallFor(said) &&
-      (!addition || stillThere(addition).length > 0);
-    if (!isAllowed()) return;
-
-    const query = said.instruction.trim();
-    const stop = new AbortController();
-    recallsInFlight.set(stop, [task, said]);
-    const limit = (since = performance.now()) =>
-      AbortSignal.any([
-        stop.signal,
-        AbortSignal.timeout(Math.max(0, Math.ceil(since + RECALL_WAIT_MS - performance.now()))),
-      ]);
-    const searchAnew = () => {
-      const signal = limit();
-      return untilAborted(search(query, { signal }), signal);
-    };
-    const { lookup } = quietLanes.get(task.sessionId)?.talk ?? {};
-    const find = async () => {
-      if (lookup?.query !== query || lookup.grant !== grant) return searchAnew();
-      return untilAborted(lookup.found, limit(lookup.since)).catch((error: unknown) => {
-        // It ends with the call, and the request goes on.
-        if (!lookup.ended.aborted) throw error;
-        return searchAnew();
-      });
-    };
-    const about = addition ? "addition" : "request";
-    return find()
-      .then(
-        (memories) => ({ memories, about, isAllowed }) as const,
-        () => ({ about, isAllowed }) as const,
-      )
-      .finally(() => recallsInFlight.delete(stop));
-  };
-
-  /**
-   * What the Brain is told of that, without what it was told for the same request before. A memory
-   * that is the owner's own by the record comes as such. One that holds the words of someone else
-   * makes it outside text. Where the record says neither, the memory itself is left out: told as the
-   * owner's own it could pass for their word, and told as outside text it would ask them for a card
-   * for ordinary work.
-   */
-  const describeRecalled = (
-    task: ActiveTask,
-    { memories, about, isAllowed }: Recalled,
-  ): LateBackground | undefined => {
-    if (!isAllowed()) return;
-    if (!memories) return { text: MEMORY_UNANSWERED[about], sources: [], untrusted: [] };
-    const holding = memories.filter(
-      ({ isOwn, sources = [], rulesRemoved }) =>
-        // Told beside a new order, an old one was followed again although its mark said the rule is gone.
-        !rulesRemoved && (isOwn || holdsOutsideText(sources)),
-    );
-    const leftOut = holding.length < memories.length && MEMORY_LEFT_OUT;
-    const told = formatHindsightMemories(holding, {
-      maxItems: RECALLED_ITEMS,
-      exclude: (task.toldMemories ??= new Map()),
-      timeZone: options.ownerClock?.timeZone,
-    });
-    if (!told.length) return leftOut ? { text: leftOut, sources: [], untrusted: [] } : undefined;
-    noteToldItems(task.toldMemories, told);
-    const lines = told.map(({ text }) => `- ${text}`).join("\n");
-    const sources = asCarried(joinSources(told.map((item) => item.sources ?? [])));
-    return {
-      // Runs of dashes are collapsed so that no memory can spell the end marker.
-      text: [
-        MEMORY_FOUND[about],
-        `--- BEGIN LONG-TERM MEMORY ---\n${lines.replace(/-{3,}/gu, "-")}\n--- END LONG-TERM MEMORY ---`,
-        leftOut,
-      ]
-        .filter(Boolean)
-        .join("\n"),
-      sources,
-      ...(!holdsOutsideText(sources) && { untrusted: [] }),
-    };
-  };
-
   const dispatchPending = async (
     pending: TaskDispatch,
     { background, promised, foregroundTools, lacksCallTools }: DispatchStart = {},
@@ -7431,7 +7279,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (heardOnCall?.isLasting) noteLasting(claimed.taskId);
     slot.claim(claimed);
     options.workGraph?.markDirty(claimed.sessionId);
-    const recalling = recallFor(claimed);
     const callWeather =
       foregroundTools?.trigger === "user" ? weatherForDispatch(foregroundTools.scope) : undefined;
     let result: OperatorResult | undefined;
@@ -7598,7 +7445,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           };
         }
       }
-      const recalled = operator && !result ? await recalling : undefined;
       // Somebody else's phone call has taken the session as its turn came. A request that waited goes
       // back to waiting, and any other can be tried again.
       if (operator && !mayTellThread(claimed)) {
@@ -7851,7 +7697,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               ]);
               result = await operator.dispatch(action, {
                 ...taskContext(claimed, operator, currentTrustTier),
-                ...((readSaid || readFailed || readNews || recalled) && {
+                ...((readSaid || readFailed || readNews) && {
                   background: (told) => {
                     // Read here, so that also the first step already goes by it.
                     const typed = isTold ? ledger.giveHeldAdditions(claimed.commandId) : [];
@@ -7861,7 +7707,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     const failed = readFailed?.(told, results?.agentIds);
                     const said = readSaid?.(told, failed);
                     const late = joinLate(
-                      isTold && recalled ? describeRecalled(claimed, recalled) : undefined,
                       canReachOtherWork && !lookup ? otherWorkFor(claimed) : undefined,
                       said,
                       failed,
@@ -8157,7 +8002,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (claimed.kind === "abort") {
       const slot = slotOf(task);
       task.cancelledBy ??= claimed.commandId;
-      stopRecallsFor(task);
       // The operator never got a task whose prompt is not sent yet, so it is cancelled here
       // without T3: there is nothing to interrupt, and no interrupt is left to stop the next
       // task. A claim still resolving the thread then finds the task ended and sends nothing.
@@ -8519,7 +8363,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Held until all are answered, so that none of them can end the task before the others.
     const answered = slot.beginSend(task);
     try {
-      await Promise.all(unsent.map((steer) => dispatchSteer(steer, "nobody")));
+      for (const steer of unsent) await dispatchSteer(steer, "nobody");
     } finally {
       answered();
     }
@@ -8586,11 +8430,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         });
       });
     };
-    const recalling = recallFor(task, claimed);
-    // Each reaches the work after those that were said before it, whichever search is over first.
-    const before = task.lastAddition;
-    const { promise, resolve: isGone } = Promise.withResolvers<void>();
-    task.lastAddition = promise;
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
     const operator = await resolveOperator(task);
     let result: OperatorResult;
@@ -8599,9 +8438,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!operator) result = { ...NOT_SENT, commandId: claimed.steerId };
     else
       try {
-        // The work can end during this wait, and then the addition goes on with it.
-        if (canStillSend(task, operator)) answered = slotOf(task).beginSend(task);
-        const [recalled] = await Promise.all([recalling, before]);
         const currentDelegation = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
         if (
           !canStillSend(task, operator) ||
@@ -8639,7 +8475,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 .filter(Boolean)
                 .join("\n\n")
             : undefined;
-          answered ??= slotOf(task).beginSend(task);
+          answered = slotOf(task).beginSend(task);
           recordTold(task, driverOf(operator.target), [
             askedSources(ledger.database, claimed.sessionId, claimed.providerSessionId),
             transcriptTail?.sources ?? [],
@@ -8665,15 +8501,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ingestionPolicy: task.ingestionPolicy,
             delivery: "steer" as const,
           };
-          const sent = dispatchFollowup(operator, task, prompt, () =>
-            joinLate(
-              recalled && describeRecalled(task, recalled),
-              isLent ? typedWords(task, stillThere(claimed)) : undefined,
-            ),
+          result = await dispatchFollowup(
+            operator,
+            task,
+            prompt,
+            isLent ? () => typedWords(task, stillThere(claimed)) : undefined,
           );
-          // The next one does not wait for the answer, which can take long or never come.
-          isGone();
-          result = await sent;
         }
       } catch {
         result = {
@@ -8682,7 +8515,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           reason: "Operator steer dispatch threw after the attempt began",
         };
       }
-    isGone();
     // After a restart nobody waits for this answer. An addition that was not taken up stays open
     // until its task ends, so the notice that it was lost outlives another restart.
     const isUnheard = answers === "nobody" && operator?.durableReceipts && isActive(task);
@@ -10726,9 +10558,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         callConnectLatency.record(sample),
       getCallConnectLatency: (surface?: CallConnectSurface) => callConnectLatency.report(surface),
       onSettingsChanged: () => invalidateAmbient(),
-      onAndroidDeviceRevoked: async (deviceId) => {
+      onAndroidDeviceRevoked: async (deviceId, movedSessions) => {
         invalidateAmbient();
-        await endCallsForDevice(deviceId);
+        await endCallsForDevice(deviceId, movedSessions);
       },
       onDeletionPreviewCreated: () => invalidateAmbient(),
       createOpenAiCall: options.openAiRealtime
@@ -14843,10 +14675,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (options.liveContextFixture) {
       recalled.push(...matchFixtureHindsightRecall(options.liveContextFixture, query, 6));
     } else if (options.hindsight?.recallBackground) {
-      const found = options.hindsight.recallBackground(query, { signal });
-      lane.talk.lookup = { query, since: performance.now(), grant, found, ended };
       // The next lookup waits for this one, so it ends with its signal whatever the client does.
-      const remote = await untilAborted(found, signal).catch(() => {
+      const remote = await untilAborted(
+        options.hindsight.recallBackground(query, { signal }),
+        signal,
+      ).catch(() => {
         failed = true;
         return [];
       });
@@ -14867,7 +14700,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const connection = openAiConnections.get(call.voiceSessionId);
     const exclude = briefedOf(connection);
     const formatted = formatHindsightMemories(recalled, {
-      maxItems: RECALLED_ITEMS,
+      // A correction can rank a few places below what it corrects.
+      maxItems: 8,
       exclude,
       locale,
       timeZone: connection?.callDevice?.timeZone,
@@ -18315,7 +18149,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.analysisMode?.spatialTrace?.clearAll();
       desktopAccess?.close();
       for (const choice of effortChoicesInFlight.values()) choice.abort();
-      for (const recall of recallsInFlight.keys()) recall.abort();
       for (const { timer } of queueRetries.values()) clearTimeout(timer);
       for (const line of allLines) {
         clearTimeout(line.recovery?.retry);

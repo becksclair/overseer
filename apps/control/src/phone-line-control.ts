@@ -372,6 +372,10 @@ export class PhoneLineControlBridge {
     }
   }
 
+  environmentFullLineDeviceId(): string | null {
+    return this.#envFullLineDeviceId;
+  }
+
   /** Effective full-line device ID (DB override, falling back to `OVERSEER_PHONE_LINE_DEVICE_ID`). */
   fullLineDeviceId(): string | null {
     return this.#dbFullLineDeviceId ?? this.#envFullLineDeviceId;
