@@ -1753,6 +1753,34 @@ test("words about the screen stay there, however they are taken for a correction
   expect(await takenFor("desktop_followup", keeps, atWork, unsure)).toBe("desktop_followup");
 });
 
+test.each([
+  [0.3, "desktop_followup"],
+  [0.6, "desktop_followup"],
+  [0.8, "delegate"],
+] as const)(
+  "a busy Mac follow-up at 0.6 beside a rule correction at %s goes to %s",
+  async (confidence, expected) => {
+    let lasting = false;
+    const input = {
+      desktopMode: "on" as const,
+      desktopActive: true,
+      desktopReference: true,
+      kept: ["Name my photo folders by date."],
+      onLasting: () => {
+        lasting = true;
+      },
+    };
+    const correction = { choice: "yes", confidence };
+    const computer = { choice: "computer", confidence: 0.58 };
+    expect(await judgeChangesKept("desktop_followup", correction, input, computer).verdict).toBe(
+      expected,
+    );
+    expect(lasting).toBe(expected === "delegate");
+    // A separate request carries no such reference to the current Mac task.
+    expect(await judgeChangesKept("desktop", correction, input, computer).verdict).toBe("delegate");
+  },
+);
+
 test("a correction of what is kept counts beside the screen only if the words need no look at it", async () => {
   const kept = ["For a sitter, ask Nora first."];
   const yes = { choice: "yes", confidence: 0.9 };
