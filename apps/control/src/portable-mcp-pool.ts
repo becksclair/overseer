@@ -587,7 +587,14 @@ export function readContent(content: unknown, structured: unknown, text: string)
         omitted: block?.resource?.mimeType ?? block?.mimeType ?? block?.type ?? "unknown content",
       });
   }
-  const alsoSaid = structured !== undefined && text && text !== JSON.stringify(structured);
+  let alsoSaid = structured !== undefined && text.length > 0;
+  if (alsoSaid) {
+    try {
+      alsoSaid = !isDeepStrictEqual(JSON.parse(text), structured);
+    } catch {
+      // The server also supplied prose. Keep it alongside the structured answer.
+    }
+  }
   if (!extra.length && !alsoSaid) return structured ?? text;
   return {
     result: structured ?? text,

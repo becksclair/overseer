@@ -146,7 +146,13 @@ import {
 } from "./operator-drivers.ts";
 import { LANES } from "./operator-lanes.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
-import { fcmHandoffPush, fcmPhoneInboxPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
+import { PhoneReadings } from "./phone-readings.ts";
+import {
+  fcmPhoneRefresh,
+  fcmHandoffPush,
+  fcmPhoneInboxPush,
+  fcmPhoneLineWakePush,
+} from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
 import {
   ANTHROPIC_PROVIDER,
@@ -1601,6 +1607,13 @@ async function startDaemon(
     },
     obsidianRead: () => obsidian,
     dashboardRead: () => dashboard,
+    phoneReadings: new PhoneReadings(
+      ledger.database,
+      (id) => phoneLineControl.deviceRole(id) !== "full_line",
+      process.env.OVERSEER_FCM_PROJECT_ID
+        ? fcmPhoneRefresh(process.env.OVERSEER_FCM_PROJECT_ID)
+        : undefined,
+    ),
     ownerConnections: (current) => [
       connectedReads(brainSubagents, pluginMcpPool, current),
       ownerFiles(

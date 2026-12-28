@@ -20,6 +20,13 @@ public final class HandoffMessagingService extends FirebaseMessagingService {
         return PhoneAction.validId(wakeId) ? wakeId : null;
     }
 
+    static String reading(Map<String, String> data) {
+        if (data.size() != 1) return null;
+        for (String key : new String[]{PhoneReading.CALENDAR, PhoneReading.LOCATION})
+            if (PhoneAction.validId(data.get(key))) return key;
+        return null;
+    }
+
     @Override public void onMessageReceived(@NonNull RemoteMessage message) {
         Map<String, String> data = message.getData();
         if (data.size() != 1) return;
@@ -27,6 +34,11 @@ public final class HandoffMessagingService extends FirebaseMessagingService {
             if (extractPhoneLineWakeId(data) != null) {
                 PhoneLineCallController.getInstance(getApplicationContext()).onFcmWakeReceived();
             }
+            return;
+        }
+        String operation = reading(data);
+        if (operation != null) {
+            HandoffWorker.enqueue(this, operation, false);
             return;
         }
         boolean urgent = message.getPriority() == RemoteMessage.PRIORITY_HIGH;

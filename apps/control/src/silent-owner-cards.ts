@@ -79,6 +79,8 @@ const ONLY_READ: ReadonlySet<string> = new Set([
   OP_RESOLVE_SECRET_TOOL_NAME,
   PUBLIC_WEB_SEARCH_TOOL_NAME,
   "memory_recall",
+  "read_phone_location",
+  "read_phone_calendar",
   "read_errand_lists",
   "find_files",
   "read_file",
