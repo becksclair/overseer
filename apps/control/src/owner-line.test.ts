@@ -303,32 +303,31 @@ test("no request notice for a failed attempt or just the passphrase", async () =
 
 async function incoming() {
   let receive!: (data: string) => void;
+  let created = 0;
   let runtime!: Awaited<ReturnType<typeof startTypedWork>>["runtime"];
-  const judged: string[] = [];
-  const diagnostics: unknown[] = [];
   const errors: unknown[] = [];
   const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     timing: { userTurnGapMs: 1, missedDelegationMs: 1 },
     fetch: async () =>
-      Response.json({ session: { id: "rtc_" + sessionId }, transport: { sdp: "v=0\r\nanswer" } }),
+      Response.json({
+        session: { id: created++ ? "rtc_studio" : "rtc_" + sessionId },
+        transport: { sdp: "v=0\r\nanswer" },
+      }),
     socketFactory: async () => ({
       on(event, callback) {
         if (event === "open") queueMicrotask(callback);
-        if (event === "message") receive = callback;
+        if (event === "message" && created === 1) receive = callback;
       },
       send() {},
       close() {},
     }),
-    classify: async ({ dialogue }) => {
-      judged.push(dialogue.at(-1)!.text);
-      return "delegate";
-    },
+    activeTask: (id) => runtime.activeTaskInstruction(id),
+    classify: async ({ activeTask }) => (activeTask === undefined ? "delegate" : "steer"),
     isPhoneAuthLocked: (id) => runtime?.sessionAuthState(id) === "owner_locked",
     isExternalPhoneSession: (id) => runtime?.sessionTrustTier(id) === "external_phone",
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
     onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
-    onDiagnostic: (event) => diagnostics.push(event),
     onError: (error) => errors.push(error),
   });
   const result = await setup({ unlock: false, gateway });
@@ -347,7 +346,7 @@ async function incoming() {
     expect(
       (await openAiCall(runtime, "DELETE", { sessionId, connectionEpoch: result.phone.epoch })).ok,
     ).toBe(true);
-  return { ...result, hear, hang, judged, diagnostics, errors };
+  return { ...result, hear, hang, errors };
 }
 
 for (const kind of ["coding", "draft"] as const)
@@ -486,17 +485,19 @@ test("without a paired location the owner can still name a center", async () => 
   expect(calls).toEqual([center]);
 });
 
-async function whileDesktopCallWorks() {
-  const active = await setup({
-    extra: {
-      objectiveRunner: {
-        offers: () => [],
-        run: async () => {
-          throw new Error("Nothing is due");
+async function whileDesktopCallWorks(call?: Awaited<ReturnType<typeof incoming>>) {
+  const active =
+    call ??
+    (await setup({
+      extra: {
+        objectiveRunner: {
+          offers: () => [],
+          run: async () => {
+            throw new Error("Nothing is due");
+          },
         },
       },
-    },
-  });
+    }));
   const { work } = active;
   const desktop = "studio";
   const { socket } = await work.owner(desktop);
@@ -515,6 +516,34 @@ async function whileDesktopCallWorks() {
   const job = { id: work.runtime.foregroundTasks(desktop)[0]!.taskId };
   return { ...active, release, desktop, job };
 }
+
+for (const ended of [true, false])
+  test(`a correction steers phone work beside a desktop call (ended: ${ended})`, async () => {
+    const call = await incoming();
+    await call.say(passphrase);
+    const { work, ledger, ask, release, finished } = await whileDesktopCallWorks(call);
+    const original = "Book a ferry table for two.";
+    await ask(original, [working("ferry table")], work.followInChat);
+    await until(() => work.workers.length === 2);
+    expect(work.runtime.activeTaskInstruction(sessionId)).toBe(original);
+    const phoneJob = work.runtime.foregroundTasks(sessionId)[0]!.taskId;
+    const correction = "Make it four, not two.";
+    call.hear(correction, 3000);
+    if (ended) await call.hang();
+    await until(() => ledger.delegationSteers().length > 0 || call.errors.length > 0);
+    expect(ledger.delegationSteers()).toMatchObject([
+      { sessionId, taskId: phoneJob, instruction: correction },
+    ]);
+    release();
+    await until(() => finished() === 1);
+    expect(
+      work.requests.some(
+        ({ tools, text }) => tools.includes("add_to_other_work") && text.includes(correction),
+      ),
+    ).toBe(true);
+    expect(call.errors).toEqual([]);
+  });
+
 for (const tool of ["add_to_other_work", "stop_other_work"] as const)
   test(`a verified caller can use ${tool} during work on a desktop call`, async () => {
     const { work, ledger, desktop, ask, finished, release, job } = await whileDesktopCallWorks();

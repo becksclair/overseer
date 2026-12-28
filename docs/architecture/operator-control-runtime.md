@@ -135,6 +135,8 @@ An initial `OperatorHandoff`—currently implemented through the older `TaskStee
 5. commit and publish;
 6. only then begin the external operator call.
 
+A spoken correction follows the active job that the call started, including a job on the chat lane while the work lane is busy. This also applies when the last words reach the operator after hang-up.
+
 An active-episode `TaskSteer` is a separate idempotent action against the existing voice-session/`delegationId`/`taskId`. It appends no `TaskAccepted`, creates no delegation/task/dispatch row, and claims no task slot.
 
 OpenAI exposes this path as the dedicated typed `steer_operator` tool with one trimmed instruction capped at 2,000 characters. `overseerd` fences the current connection epoch and provider session, joins the new provider tool-call ID to the still-open delegation and active task, and persists one `delegation_steers` outbox action before a second prompt is sent to the same recorded operator thread. The steering tool-call ID must differ from the initial delegation call and is idempotent within that provider session. Pending actions are safe to claim; a restart quarantines an interrupted dispatch as `indeterminate`; mismatched, duplicate, stale, terminal, or no-longer-active actions fail closed.

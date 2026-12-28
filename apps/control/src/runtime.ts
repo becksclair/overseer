@@ -2258,10 +2258,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   const lineOf = { work: openLine("work"), chat: openLine("chat") };
   const allLines = LANES.map((lane) => lineOf[lane]);
-  /** Work from a call, and everything with the Mac, is always in this one. */
   const workSlot = lineOf.work.slot;
   const slotOf = ({ lane }: Pick<TaskDispatch, "lane">) => lineOf[lane].slot;
-  /** What a session has the operator work on now, in either lane. What calls asked for is first. */
   const runningIn = (sessionId: string) =>
     allLines.flatMap(({ slot }) => (slot.task?.sessionId === sessionId ? [slot.task] : []));
   const runningTask = (sessionId: string, id: string | undefined) =>
@@ -6408,7 +6406,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     fits: (task: ActiveTask) => boolean = () => true,
   ) =>
     runningIn(sessionId).find(
-      (task) => (id === undefined ? task.lane === "work" : task.taskId === id) && fits(task),
+      (task) =>
+        (id === undefined ? task.lane === "work" || ledger.isFromCall(task) : task.taskId === id) &&
+        fits(task),
     );
 
   /**
