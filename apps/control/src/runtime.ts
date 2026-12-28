@@ -7640,10 +7640,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               isTold &&
               foregroundTools &&
               !inline &&
-              !currentPhoneTrust &&
-              (effectiveTrigger === "user" || allowVoicePlugins) &&
-              isPrivateTask(claimed) &&
-              isOwnerThere(claimed.sessionId)
+              (currentPhoneTrust
+                ? currentPhoneTrust.authState === "owner_unlocked"
+                : (effectiveTrigger === "user" || allowVoicePlugins) &&
+                  isPrivateTask(claimed) &&
+                  isOwnerThere(claimed.sessionId))
                 ? new ObjectiveTool(
                     ledger,
                     claimed,
@@ -7861,7 +7862,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     const failed = readFailed?.(told, results?.agentIds);
                     const said = readSaid?.(told, failed);
                     const late = joinLate(
-                      objectives?.brief(),
+                      !currentPhoneTrust || sessionAuthState(claimed.sessionId) === "owner_unlocked"
+                        ? objectives?.brief()
+                        : undefined,
                       canReachOtherWork && !lookup ? otherWorkFor(claimed) : undefined,
                       said,
                       failed,

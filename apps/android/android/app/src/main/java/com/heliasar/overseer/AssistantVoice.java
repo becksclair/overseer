@@ -451,11 +451,13 @@ final class AssistantVoice {
     }
 
     private static Runnable sampleWarmLocation(Context app, Consumer<JSObject> complete) {
+        String pairing = SecureCredentialPlugin.pairing(app);
         PhoneLocationFix sample = new PhoneLocationFix(MAIN, (fix, error) -> {
             if (fix == null) {
                 complete.accept(PhoneActions.unavailable(error));
                 return;
             }
+            PhoneReading.observed(app, pairing, fix);
             JSObject result = new JSObject().put("status", "location").put("latitude", fix.getLatitude())
                 .put("longitude", fix.getLongitude());
             if (fix.hasAccuracy()) result.put("accuracyMeters", (double) fix.getAccuracy());
@@ -481,8 +483,10 @@ final class AssistantVoice {
                 replyLocation(id, null);
                 return;
             }
+            String pairing = SecureCredentialPlugin.pairing(app);
             placeFix = new PhoneLocationFix(MAIN, (fix, error) -> {
                 placeFix = null;
+                if (fix != null) PhoneReading.observed(app, pairing, fix);
                 replyLocation(id, fix);
             });
             placeFix.start(app.getSystemService(android.location.LocationManager.class), 15_000);

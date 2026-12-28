@@ -151,7 +151,7 @@ final class CallCalendar {
         return rows;
     }
 
-    private static JSONObject read(Context app, boolean answers) throws JSONException {
+    static JSONObject read(Context app, boolean answers) throws JSONException {
         ZoneId zone = ZoneId.systemDefault();
         String device = Settings.Secure.getString(app.getContentResolver(), Settings.Secure.ANDROID_ID);
         return read(device, zone, () -> visible(app), () -> events(app, zone, answers));

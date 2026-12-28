@@ -96,7 +96,9 @@ test("a failed read reports sign-in, an outage or the app's own outside words", 
 
 test("a large search keeps server order, counts remaining matches and pages to the last", async () => {
   const matches = Array.from({ length: 217 }, (_, i) => ({ rank: i, text: "x".repeat(1000) }));
-  const read = fixture(() => ({ matches }));
+  const result = { matches };
+  const formatted = JSON.stringify(result, null, 2);
+  const read = fixture(() => readContent([], result, formatted));
   let offset = 0;
   const found: number[] = [];
   while (offset < matches.length) {

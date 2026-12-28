@@ -1878,7 +1878,20 @@ export class Ledger {
         settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
-    if (version < 96) this.database.exec("PRAGMA user_version = 96");
+    if (version < 97)
+      this.transaction(() => {
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS phone_readings (
+            device_id TEXT NOT NULL REFERENCES android_devices(device_id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK (kind IN ('calendar', 'location')),
+            revision INTEGER NOT NULL,
+            reading TEXT,
+            can_refresh INTEGER NOT NULL,
+            PRIMARY KEY (device_id, kind)
+          ) STRICT;
+          PRAGMA user_version = 97;
+        `);
+      });
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */
@@ -3031,6 +3044,7 @@ export class Ledger {
   revokeAndroidDevice(deviceId: string, now = Date.now()): EnrolledAndroidDevice {
     return this.transaction(() => {
       const device = this.#androidEnrollment.revokeAndroidDevice(deviceId, now);
+      this.database.query("DELETE FROM phone_readings WHERE device_id = ?").run(deviceId);
       this.database.query("DELETE FROM android_handoff_tokens WHERE device_id = ?").run(deviceId);
       this.database.query("DELETE FROM android_handoffs WHERE device_id = ?").run(deviceId);
       this.database

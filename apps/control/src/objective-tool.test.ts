@@ -260,7 +260,7 @@ test("stopping an edit tells the call which request ended and what is still save
   expect(ledger.objectives.list({ isOpen: true })).toHaveLength(1);
 });
 
-test("the phone line has neither the owner's brief nor the tool", async () => {
+test("an unauthenticated caller has neither the owner's brief nor the tool", async () => {
   const { ask, runtime, calls, fixture, ledger } = await owner();
   await ask("Keep looking for the rental.", startRequest);
   const sessionId = "phone";

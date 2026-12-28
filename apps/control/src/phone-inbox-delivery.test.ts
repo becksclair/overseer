@@ -6,7 +6,7 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import type { PhoneInboxItem } from "@overseer/protocol";
 import { GoogleAuth } from "google-auth-library";
-import { fcmPhoneInboxPush } from "./handoff-push.ts";
+import { fcmPhoneInboxPush, fcmPhoneRefresh } from "./handoff-push.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import {
@@ -1032,6 +1032,16 @@ test("a push holds an opaque ID only, and only one that alerts the owner is urge
     { ...message, android: { priority: "HIGH", ttl: "3600s" } },
     { ...message, android: { priority: "NORMAL", ttl: "3600s", collapse_key: "phone-inbox" } },
   ]);
+  const refresh = fcmPhoneRefresh("test-project");
+  for (const kind of ["calendar", "location"] as const) {
+    await refresh("test-token", kind);
+    const key = kind === "calendar" ? "phoneCalendar" : "phoneLocation";
+    expect(JSON.parse(String(transport.mock.calls.at(-1)![1]?.body)).message).toEqual({
+      token: "test-token",
+      data: { [key]: expect.stringMatching(/^[a-f0-9-]{36}$/) },
+      android: { priority: "NORMAL", ttl: "15s", collapse_key: key },
+    });
+  }
   transport.mockResolvedValue(new Response(null, { status: 503 }));
   await expect(push("test-token", "opaque-id", { ttlSeconds: 3600, urgent: true })).rejects.toThrow(
     "HTTP 503",

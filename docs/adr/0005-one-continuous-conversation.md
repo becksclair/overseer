@@ -112,6 +112,8 @@ What Kate can read for the owner goes with her into the chat, private calls, obj
 
 The daemon offers these reads through `ownerReads`. It can read a synced vault with `OVERSEER_AMBIENT_VAULT_ROOT` alone. It uses the installed plugins' read-only tools without opening a card. Results are outside data with their source labels, including when no app is open.
 
+A paired Android phone updates the daemon’s copy of its shared calendar when the calendar changes. The daemon keeps the latest shared location with the time of the fix. For an older observation it can ask the phone to refresh it by silent push. A fresh fix while the app is closed needs Android’s background permission. If the phone cannot answer, Kate gives the age of what she has. No observation means she does not know.
+
 - **Off switch:** the owner can turn this off. No model then runs unasked outside a call.
 - **What she may do:** read, look things up and write to the owner. A wake cannot send, buy, book, change or delete anything, and it cannot open an approval card. If the owner takes up a suggestion, that reply is an ordinary owner turn.
 - **Delivery:** her message appears in the chat and as a phone alert. Phone inbox alerts need a new item kind for it.
