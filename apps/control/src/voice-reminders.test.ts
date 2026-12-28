@@ -80,6 +80,33 @@ test.each([
   expect(clock.list().reminders).toEqual([]);
 });
 
+test("the sole remaining reading can go straight back into the tool", () => {
+  const { save } = open();
+  const request = { ...vet, settledBy: null };
+  const result = save({ ...request, dueAt: "2030-01-03T06:00:00+01:00" });
+  if (!("reason" in result)) throw new Error("Expected the remaining time");
+  const dueAt = result.reason.split("Only ")[1]!.split(" ")[0]!;
+  expect(dueAt).toBe(vet.dueAt);
+  expect(save({ ...request, dueAt })).toMatchObject({ saved: true });
+});
+
+test("each choice on a day with a repeated hour can be saved as printed", () => {
+  const { save, time } = open();
+  time.now = Date.parse("2026-10-25T01:45:00+02:00");
+  const result = save({ ...vet, dueAt: "2026-10-25T14:30:00+01:00", settledBy: null });
+  if (!("reason" in result)) throw new Error("Expected the possible times");
+  const choices = result.reason.split("could mean ")[1]!.split(". Ask")[0]!.split(" or ");
+  expect(choices).toEqual([
+    "2026-10-25T02:30:00+02:00",
+    "2026-10-25T02:30:00+01:00",
+    "2026-10-25T14:30:00+01:00",
+  ]);
+  for (const dueAt of choices)
+    expect(save({ ...vet, title: dueAt, dueAt, settledBy: dueAt }, dueAt)).toMatchObject({
+      saved: true,
+    });
+});
+
 test("one with the title of another is saved only if both should ring", () => {
   const { clock, save } = open();
   save(vet);

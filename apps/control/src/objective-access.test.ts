@@ -116,14 +116,14 @@ test("a thread learns that a part is kept out, and its own words stay out of tha
   const car = create("Find a rental car");
   ledger.objectives.update(
     car.id,
-    { expectedRevision: 1, latest: { text: "The code is 4711" } },
+    { expectedRevision: 1, latest: { text: "The code is qz4711" } },
     { by: "kate", sources: "kept-out" },
   );
   const { objectives, by } = request("call", "How is it going?");
   const listed = objectives.list();
   const opened = objectives.read(car.id)!;
   for (const { sources } of [listed, opened]) expect(sources).toEqual([{ kind: "session" }]);
-  expect(JSON.stringify([listed, opened])).not.toContain("4711");
+  expect(JSON.stringify([listed, opened])).not.toContain("qz4711");
   expect(opened.objective).toMatchObject({
     title: "Find a rental car",
     latest: { text: PART_NOT_SHOWN },
