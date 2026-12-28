@@ -1349,6 +1349,30 @@ test("ending a saved watch is work even beside a stop, but withdrawing only an e
   expect(await heard("My sister can lend me hers. Drop the search.", "work")).toBe("steer");
   expect(await heard("Call it off altogether.", "work", false)).toBe("delegate");
   expect(await heard("Never mind that change.", "no")).toBe("cancel");
+  expect(
+    await judgeChangesKept(
+      "cancel",
+      { choice: "work", confidence: 0.35 },
+      { kept: [], activeTask: "Find the blue vase." },
+    ).verdict,
+  ).toBe("cancel");
+  let lasting = false;
+  expect(
+    await judgeChangesKept(
+      "delegate",
+      { choice: "work", confidence: 0.9 },
+      {
+        kept,
+        onLasting: () => {
+          lasting = true;
+        },
+      },
+      undefined,
+      undefined,
+      { choice: "yes", confidence: 0.5 },
+    ).verdict,
+  ).toBe("delegate");
+  expect(lasting).toBe(false);
 });
 
 test("what changes something that is saved for the owner is work, however it was taken", async () => {

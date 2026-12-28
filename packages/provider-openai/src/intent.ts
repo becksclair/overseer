@@ -1852,14 +1852,27 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         !(
           operatesScreen?.choice === "yes" && operatesScreen.confidence >= OFF_SCREEN_MIN_CONFIDENCE
         );
+      // The Mac has its own stop. With no saved work to correct, a stronger cancellation
+      // of the current job also takes precedence over a tentative correction.
+      const stopsMac = desktopActive && answer?.choice === "cancel";
       const changesWork =
-        changesKept?.choice === "work" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE;
+        changesKept?.choice === "work" &&
+        changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE &&
+        (!askScreen || needsNoScreen) &&
+        !stopsMac &&
+        answer?.choice !== "desktop" &&
+        answer?.choice !== "desktop_followup" &&
+        !(
+          answer?.choice === "cancel" &&
+          !kept?.length &&
+          answer.confidence > changesKept.confidence
+        );
       const soundsLikeCorrection =
         changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE;
       // Not held to `isOffScreen` as well: that lost two of 110 counted corrections, which sounded
       // like something to do on the Mac, such as "The sitter rule is wrong, drop the bit about Nora."
       const correctsKept =
-        (soundsLikeCorrection && (!askScreen || needsNoScreen)) ||
+        (soundsLikeCorrection && !stopsMac && (!askScreen || needsNoScreen)) ||
         (putsRight?.choice === "arrangement" &&
           (askScreen
             ? isOffScreen && putsRight.confidence >= PUTS_RIGHT_MIN_CONFIDENCE.offScreen

@@ -981,6 +981,8 @@ test("a rule put right while the Mac is at work goes to the work, and the Mac go
 const TERRACE = "When you book a table, ask for the terrace.";
 test.each([
   ["puts_right", { needs_screen: "no", puts_right: "arrangement" }, [TERRACE]],
+  ["work", { needs_screen: "yes", changes_kept: "work" }, [TERRACE]],
+  ["work with nothing saved", { needs_screen: "yes", changes_kept: "work" }, []],
   ["changes_kept", { needs_screen: "yes", changes_kept: "yes" }, [TERRACE]],
   ["changes_kept, with nothing saved", { needs_screen: "yes", changes_kept: "yes" }, []],
 ])(
@@ -996,6 +998,20 @@ test.each([
     expectOnlyOwnerSpeech(f);
   },
 );
+
+test("a stop on the Mac reaches its search even when it sounds like a saved watch", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Search for blue shoes in this window.", "find");
+  await Bun.sleep(30);
+  expect(f.actions).toHaveLength(1);
+  const classify = answeredWith({ intent: "cancel", changes_kept: "work" });
+  f.state.classify = (request) => classify({ ...request, kept: [TERRACE] });
+  f.speak("Stop the search.");
+  await Bun.sleep(45);
+  expect(f.phases.at(-1)?.phase).toBe("cancel");
+  expect(f.work).toEqual([]);
+});
 
 test("ordinary work and unrelated providers keep their existing routes", async () => {
   const f = await fixture();
